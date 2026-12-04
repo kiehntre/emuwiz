@@ -479,6 +479,37 @@ fn edit_entry(list: &Path, link: &Path, extra: &str) -> String {
     edited
 }
 
+// Restored refusal half (review of 2ce54fa1): a RetroDECK list that cannot
+// be read as a game list stops Undo before anything changes. The links stay,
+// the list's bytes are untouched and the receipt is still found.
+#[test]
+fn retrodeck_direct_unreadable_list_blocks_undo_and_preserves_evidence() {
+    let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
+    let out = f.apply().unwrap();
+    let metadata = &f.projection.es_de_publication.gamelist_path;
+    fs::write(metadata, b"<gameList><game>").unwrap();
+    let result = restore(
+        &f.journal,
+        &out.transaction.transaction_id,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(result.phase, Phase::RecoveryRequired, "{:?}", result.detail);
+    assert!(
+        f.projection
+            .playing_library_plan
+            .operations
+            .iter()
+            .all(|op| op.destination_path.is_symlink())
+    );
+    assert_eq!(fs::read(metadata).unwrap(), b"<gameList><game>");
+    assert_eq!(discover(&f.journal).0.len(), 1);
+    // The preview says so too, and offers nothing.
+    let preview = restore_preview(&f.journal, &out.transaction.transaction_id).unwrap_err();
+    assert!(preview.contains("nothing has been changed"), "{preview}");
+    f.unchanged();
+}
+
 #[test]
 fn retrodeck_direct_undo_after_es_de_dropped_its_entry_removes_links_and_keeps_the_list() {
     let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
@@ -544,6 +575,13 @@ fn retrodeck_direct_undo_keeps_an_entry_es_de_changed_with_its_links() {
     let launcher = f.projection.games[0].launcher.destination_path.clone();
     let played = edit_entry(&metadata, &launcher, "<playcount>2</playcount>");
     let id = out.transaction.transaction_id.clone();
+    let preview = restore_preview(&f.journal, &id).unwrap();
+    assert!(preview.contains("will be taken out"), "{preview}");
+    assert_eq!(
+        fs::read_to_string(&metadata).unwrap(),
+        played,
+        "a preview changes nothing"
+    );
 
     let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
 

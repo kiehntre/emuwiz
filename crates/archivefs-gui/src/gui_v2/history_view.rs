@@ -1652,17 +1652,20 @@ impl super::App {
             let retrodeck = library_index
                 .and_then(|index| self.playing_library_history.get(index))
                 .is_some_and(is_retrodeck_export);
-            if let Some(index) = library_index.filter(|_| !retrodeck)
+            if let Some(index) = library_index
                 && view
                     .game_list_preview
                     .as_ref()
                     .is_none_or(|(previewed, _)| *previewed != id)
             {
-                view.game_list_preview = Some((
-                    id.clone(),
+                // The same plan the Undo carries out, read-only.
+                let preview = if retrodeck {
+                    self.playing_library.retrodeck_undo_preview(&id).map(Some)
+                } else {
                     self.playing_library
-                        .esde_undo_preview(&self.playing_library_history[index]),
-                ));
+                        .esde_undo_preview(&self.playing_library_history[index])
+                };
+                view.game_list_preview = Some((id.clone(), preview));
             }
             let game_list = view
                 .game_list_preview
@@ -1694,7 +1697,12 @@ impl super::App {
                         Some(Err(error)) => {
                             ui.colored_label(
                                 ui.visuals().warn_fg_color,
-                                format!("{GAME_LIST_UNREADABLE} ({error})"),
+                                // RetroDECK's own preview already says why.
+                                if retrodeck {
+                                    error.clone()
+                                } else {
+                                    format!("{GAME_LIST_UNREADABLE} ({error})")
+                                },
                             );
                             true
                         }

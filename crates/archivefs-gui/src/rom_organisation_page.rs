@@ -2801,6 +2801,8 @@ fn apply_playing_library_action(
                 state.confirm_apply()
             }
         },
+        PlayingLibraryPageAction::RequestUndo(target) => state.request_undo(target),
+        PlayingLibraryPageAction::CancelUndo => state.cancel_undo(),
         PlayingLibraryPageAction::RollbackLast => state.rollback_last(),
         PlayingLibraryPageAction::SelectEsdePlatform(platform_id) => {
             state.select_esde_platform(Some(platform_id))

@@ -493,7 +493,7 @@ fn restore_inner(
     // whole list is put back, as before. Changed since, by ES-DE or by the
     // person: only the entries EmuWiz added and nobody changed are taken
     // out, and every link the list still points at stays (owner 2026-12-04).
-    let selective = match selective_metadata_undo(dir, &receipt, &transaction) {
+    let selective = match selective_metadata_undo(dir, &receipt, &transaction, true) {
         Ok(selective) => selective,
         Err(error) => {
             let detail = Some(error.to_string());
@@ -566,7 +566,7 @@ fn restore_inner(
     } else {
         rollback_retrodeck_links_keeping(&mut transaction, dir, cancel, &trusted, &keep)
     };
-    let partial = selective.as_ref().map(SelectiveUndo::describe);
+    let partial = selective.as_ref().map(|selective| selective.describe(true));
     let (phase, detail) = match result {
         Ok(outcome)
             if matches!(outcome.result, RollbackResult::FullyRolledBack)
@@ -589,11 +589,24 @@ fn restore_inner(
         {
             (Phase::Completed, partial)
         }
+        // Say what already happened to the list, never only the failure.
         Ok(outcome) => (
             Phase::RecoveryRequired,
-            Some(format!("link rollback incomplete: {:?}", outcome.result)),
+            Some(match &partial {
+                Some(partial) => format!(
+                    "link rollback incomplete: {:?}. Before that: {partial}",
+                    outcome.result
+                ),
+                None => format!("link rollback incomplete: {:?}", outcome.result),
+            }),
         ),
-        Err(error) => (Phase::RecoveryRequired, Some(error)),
+        Err(error) => (
+            Phase::RecoveryRequired,
+            Some(match &partial {
+                Some(partial) => format!("{error}. Before that: {partial}"),
+                None => error,
+            }),
+        ),
     };
     checkpoint(dir, &receipt, phase, detail.clone())?;
     Ok(OperationOutcome {
@@ -608,10 +621,12 @@ struct SelectiveUndo {
     removed: usize,
     changed: usize,
     keep: std::collections::BTreeSet<PathBuf>,
+    /// Kept sheets that could not be read: their whole folder was kept.
+    unreadable_sheets: Vec<PathBuf>,
 }
 
 impl SelectiveUndo {
-    fn describe(&self) -> String {
+    fn describe(&self, done: bool) -> String {
         let entries = |count: usize| {
             if count == 1 {
                 "1 entry".to_string()
@@ -619,11 +634,19 @@ impl SelectiveUndo {
                 format!("{count} entries")
             }
         };
-        let mut text = format!(
-            "ES-DE's list had changed since, so only what EmuWiz added was taken out: {} removed with {} links",
-            entries(self.removed),
-            if self.removed == 1 { "its" } else { "their" },
-        );
+        let mut text = if done {
+            format!(
+                "ES-DE's list had changed since, so only what EmuWiz added was taken out: {} removed with {} links",
+                entries(self.removed),
+                if self.removed == 1 { "its" } else { "their" },
+            )
+        } else {
+            format!(
+                "ES-DE's list has changed since, so only what EmuWiz added will be taken out: {} to be removed with {} links",
+                entries(self.removed),
+                if self.removed == 1 { "its" } else { "their" },
+            )
+        };
         if self.changed > 0 {
             text.push_str(&format!(
                 "; {} changed since (by you or by ES-DE) kept",
@@ -657,8 +680,45 @@ impl SelectiveUndo {
                 }
             ));
         }
-        text.push_str(". Nothing else in the list was touched.");
+        if !self.unreadable_sheets.is_empty() {
+            text.push_str(&format!(
+                "; every link beside {} kept too, because it could not be read to see which files it needs",
+                self.unreadable_sheets
+                    .iter()
+                    .map(|sheet| {
+                        sheet
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        text.push_str(if done {
+            ". Nothing else in the list was touched."
+        } else {
+            ". Nothing else in the list will be touched."
+        });
         text
+    }
+}
+
+/// What Undo would do with this RetroDECK operation's game list and links,
+/// read-only: the same plan the Undo carries out. `Err` when the list
+/// cannot be checked safely, in which case Undo is not offered.
+pub fn restore_preview(dir: &Path, id: &str) -> Result<String, String> {
+    let (receipt, _, _) = load(dir, id)?;
+    let transaction = bound_transaction(dir, &receipt)?;
+    match selective_metadata_undo(dir, &receipt, &transaction, false) {
+        Ok(Some(selective)) => Ok(selective.describe(false)),
+        Ok(None) => Ok(
+            "ES-DE's game list has not been changed since this export, so it goes back to exactly how it was before, and the export's links are removed."
+                .into(),
+        ),
+        Err(error) => Err(format!(
+            "ES-DE's game list cannot be checked safely ({error}). Undo is not offered; nothing has been changed."
+        )),
     }
 }
 
@@ -674,6 +734,7 @@ fn selective_metadata_undo(
     dir: &Path,
     receipt: &Receipt,
     transaction: &RenameTransaction,
+    apply: bool,
 ) -> Result<Option<SelectiveUndo>, EsDePublicationError> {
     let metadata = &receipt.metadata;
     let path = &metadata.gamelist_path;
@@ -699,18 +760,35 @@ fn selective_metadata_undo(
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis());
-    apply_es_de_gamelist_removal(
-        &removal,
-        &link_journal.with_extension(format!("retrodeck-gamelist-before-undo-{stamp}")),
-    )?;
-    let references = removal.references_after(None)?;
+    if apply && removal.changes_the_list() {
+        apply_es_de_gamelist_removal(
+            &removal,
+            &link_journal.with_extension(format!("retrodeck-gamelist-before-undo-{stamp}")),
+        )?;
+    }
+    let mut references = removal.references_after(None)?;
+    // The other system lists of the same ES-DE (RetroDECK's) can list the
+    // same links; one that cannot be checked keeps what it could point at.
+    for sibling in super::removal::sibling_gamelists(path)? {
+        references.extend(es_de_gamelist_references(&sibling, None)?);
+    }
+    // Every link that may still exist, so a retried Undo (a link left
+    // RollbackFailed) is checked against the list like any other.
     let live: Vec<&Path> = transaction
         .entries
         .iter()
-        .filter(|entry| entry.state == EntryState::Applied)
+        .filter(|entry| {
+            !matches!(
+                entry.state,
+                EntryState::Planned
+                    | EntryState::PreflightPassed
+                    | EntryState::Skipped
+                    | EntryState::RolledBack
+            )
+        })
         .map(|entry| entry.destination_path.as_path())
         .collect();
-    let keep = with_companions(
+    let (keep, unreadable_sheets) = with_companions(
         live.iter()
             .filter(|link| references.references(link))
             .map(|link| link.to_path_buf())
@@ -721,6 +799,7 @@ fn selective_metadata_undo(
         removed: removal.removed.len(),
         changed: removal.changed_since.len(),
         keep,
+        unreadable_sheets,
     }))
 }
 

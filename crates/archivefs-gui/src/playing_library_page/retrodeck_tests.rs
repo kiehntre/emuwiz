@@ -119,7 +119,14 @@ fn retrodeck_campaign_genuine_preview_block_confirmation_completion_uptodate_and
     let (_, action) = campaign_click(&ctx, &mut restart, &label);
     assert!(action.is_none());
     assert_eq!(restart.retrodeck_phase, Some(Phase::Completed));
+    // Undo previews first, then runs from the preview's own button.
     let (_, action) = campaign_click(&ctx, &mut restart, "Roll back RetroDECK Library");
+    assert!(matches!(
+        action,
+        Some(PlayingLibraryPageAction::RequestUndo(UndoTarget::RetroDeck))
+    ));
+    restart.request_undo(UndoTarget::RetroDeck);
+    let (_, action) = campaign_click(&ctx, &mut restart, "Undo now");
     assert!(matches!(
         action,
         Some(PlayingLibraryPageAction::RollbackRetroDeck)
@@ -140,6 +147,47 @@ fn retrodeck_campaign_genuine_preview_block_confirmation_completion_uptodate_and
 // "changed XML keeps recovery available" test, whose refusal the owner's
 // rule supersedes; recovery rendering stays covered by the interrupted and
 // changed-output tests.)
+// Restored refusal half (review of 2ce54fa1): a RetroDECK list that cannot
+// be read as a game list stops Undo before anything changes; the receipt
+// stays listed and recovery is shown.
+#[test]
+fn retrodeck_campaign_unreadable_list_keeps_links_and_recovery_available() {
+    use archivefs_core::launch::es_de_publish::operation::Phase;
+    let fixture = Fixture::new("retrodeck-campaign-unreadable-list");
+    let (mut state, source) = reviewed_profile_fixture(&fixture, true);
+    apply_reviewed_profile(&mut state, true);
+    let gamelist = state
+        .retrodeck_projection
+        .as_ref()
+        .unwrap()
+        .es_de_publication
+        .gamelist_path
+        .clone();
+    std::fs::write(&gamelist, "<gameList><game>").unwrap();
+    state.request_undo(UndoTarget::RetroDeck);
+    assert!(
+        state.undo_review(UndoTarget::RetroDeck).unwrap().is_err(),
+        "no Undo offered"
+    );
+    state.rollback_retrodeck();
+    assert_eq!(state.retrodeck_phase, Some(Phase::RecoveryRequired));
+    assert_eq!(std::fs::read(&gamelist).unwrap(), b"<gameList><game>");
+    assert!(
+        state
+            .retrodeck_applied
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|entry| entry.destination_path.is_symlink())
+    );
+    assert_eq!(state.retrodeck_operations.len(), 1);
+    let ctx = egui::Context::default();
+    let (output, _) = render(&ctx, &mut state, campaign_input());
+    assert!(rendered_text_contains(&output, "Recover RetroDECK Library"));
+    assert_eq!(std::fs::read(source).unwrap(), b"test");
+}
+
 #[test]
 fn retrodeck_campaign_list_rewritten_without_its_entry_is_undone_and_left_as_is() {
     use archivefs_core::launch::es_de_publish::operation::Phase;

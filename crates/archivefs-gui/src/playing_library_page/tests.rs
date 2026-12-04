@@ -1805,12 +1805,12 @@ mod esde {
             .unwrap()
             .expect("a reference");
         assert!(
-            preview.contains("1 link will be kept because ES-DE still lists it"),
+            preview.contains("Retained: 1 link will be kept because ES-DE still lists it"),
             "{preview}"
         );
         assert!(preview.contains("EmuWiz has no record of adding those entries"));
         let name = link.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(preview.contains(&format!("Kept: {name}.")), "{preview}");
+        assert!(preview.contains(&format!(": {name}.")), "{preview}");
 
         state.rollback_last();
 
@@ -1861,25 +1861,141 @@ mod esde {
         );
     }
 
+    // Owner 2026-12-04 point 5 (replaces the full stop of 2ce54fa1): a list
+    // that cannot be checked does not block Undo. It is left exactly as it
+    // is, and every link it could point at is kept and named, ready for a
+    // later Undo. Here ES-DE wrote a shape this parser does not accept
+    // (<alternativeEmulator> before <gameList>) that names the link.
     #[test]
-    fn undo_touches_nothing_when_an_es_de_game_list_is_unreadable() {
-        let (fixture, mut state) = library_and_esde_home("esde-unreadable-other");
+    fn an_unreadable_list_that_could_point_at_a_link_keeps_it_and_says_why() {
+        let (fixture, mut state) = library_and_esde_home("esde-unreadable-names-it");
         let link = state.applied().unwrap().entries[0].destination_path.clone();
+        let name = link.file_name().unwrap().to_string_lossy().into_owned();
         let list = gamelist_path(&fixture.path("es-de-home"));
         std::fs::create_dir_all(list.parent().unwrap()).unwrap();
-        std::fs::write(&list, "<gameList><game>").unwrap();
+        let text = format!(
+            "<alternativeEmulator><label>x</label></alternativeEmulator>\n<gameList><game><path>./{name}</path><name>n</name></game></gameList>\n"
+        );
+        std::fs::write(&list, &text).unwrap();
 
-        // History's preview: no Undo offered, and the list is named.
-        let preview = state.esde_undo_preview(state.applied().unwrap());
-        let error = preview.expect_err("an unreadable list is never previewed as safe");
-        assert!(error.contains(&list.display().to_string()), "{error}");
+        let preview = state
+            .esde_undo_preview(state.applied().unwrap())
+            .unwrap()
+            .expect("the unchecked list is reported");
+        assert!(preview.contains(&list.display().to_string()), "{preview}");
+        assert!(preview.contains("could not be checked"), "{preview}");
+        assert!(preview.contains(&name), "{preview}");
 
         state.rollback_last();
 
-        let message = state.apply_error().unwrap();
-        assert!(message.contains("Nothing was undone"), "{message}");
-        assert!(message.contains(&list.display().to_string()), "{message}");
-        assert!(link.is_symlink());
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(link.is_symlink(), "it could still be listed");
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            text,
+            "never edited"
+        );
+        assert_eq!(state.applied().unwrap().state, TransactionState::Applied);
+        let summary = state.esde_undo_summary().unwrap();
+        assert!(summary.contains("Undo them later"), "{summary}");
+    }
+
+    // Owner point 5: an unreadable list of another system, which does not
+    // name the link, does not block an unrelated Undo.
+    #[test]
+    fn an_unreadable_list_of_another_system_does_not_block_undo() {
+        let (fixture, mut state) = library_and_esde_home("esde-unreadable-other-system");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        assert!(
+            !link.components().any(|part| part.as_os_str() == "nes"),
+            "fixture: the link is not in a folder named nes"
+        );
+        let list = fixture
+            .path("es-de-home")
+            .join("gamelists/nes/gamelist.xml");
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::fs::write(&list, "<gameList><game>").unwrap();
+
+        let preview = state
+            .esde_undo_preview(state.applied().unwrap())
+            .unwrap()
+            .expect("the unchecked list is reported");
+        assert!(preview.contains(&list.display().to_string()), "{preview}");
+
+        state.rollback_last();
+
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(std::fs::read(&list).unwrap(), b"<gameList><game>");
+    }
+
+    // Review B1: a stock ES-DE home has no custom systems, but keeps a list
+    // per standard system under gamelists/. Those are checked too.
+    #[test]
+    fn undo_checks_a_standard_systems_list_not_only_custom_ones() {
+        let (fixture, mut state) = library_and_esde_home("esde-standard-system");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        let name = link.file_name().unwrap().to_string_lossy().into_owned();
+        // `nes` is not defined in custom_systems: a standard system.
+        let list = fixture
+            .path("es-de-home")
+            .join("gamelists/nes/gamelist.xml");
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        let text = format!(
+            "<gameList>\n\t<game>\n\t\t<path>./{name}</path>\n\t\t<name>Played</name>\n\t\t<playcount>2</playcount>\n\t</game>\n</gameList>\n"
+        );
+        std::fs::write(&list, &text).unwrap();
+
+        state.rollback_last();
+
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(
+            link.is_symlink(),
+            "a standard system's list still points at it"
+        );
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), text);
+    }
+
+    // Review B3: a link an earlier Undo attempt left RollbackFailed is still
+    // checked against ES-DE's lists, so a retry never removes it while a
+    // list points at it.
+    #[test]
+    fn a_retried_undo_checks_links_an_earlier_attempt_left_behind() {
+        let (fixture, state) = library_and_esde_home("esde-retry");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        listed_by_es_de(&fixture, &link);
+        let mut retried = state.applied().unwrap().clone();
+        retried.entries[0].state =
+            archivefs_core::dat::rename_apply::model::EntryState::RollbackFailed;
+        let preview = state
+            .esde_undo_preview(&retried)
+            .unwrap()
+            .expect("the reference is found");
+        assert!(
+            preview.contains("Retained: 1 link will be kept because ES-DE still lists it"),
+            "{preview}"
+        );
+    }
+
+    // Owner rule A: every Undo that can change a game list shows what will
+    // be removed and kept first, and runs only from that preview.
+    #[test]
+    fn undo_on_the_page_shows_a_preview_before_anything_changes() {
+        let ctx = egui::Context::default();
+        let (fixture, mut state) = library_and_esde_home("esde-undo-preview-step");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        listed_by_es_de(&fixture, &link);
+        let (output, action) = render(&ctx, &mut state, base_input());
+        assert!(!rendered_text_contains(&output, "Before you undo"));
+        let _ = action;
+        state.request_undo(UndoTarget::Linked);
+        let (output, _) = render(&ctx, &mut state, base_input());
+        assert!(rendered_text_contains(&output, "Before you undo"));
+        assert!(rendered_text_contains(&output, "Undo now"));
+        assert!(link.is_symlink(), "a preview changes nothing");
+        state.cancel_undo();
+        let (output, _) = render(&ctx, &mut state, base_input());
+        assert!(!rendered_text_contains(&output, "Before you undo"));
     }
 
     #[test]

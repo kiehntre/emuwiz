@@ -1312,7 +1312,10 @@ fn rollback_transaction_inner(
     // nothing to process and was recorded as a full rollback.
     for (index, entry) in transaction.entries.iter().enumerate() {
         let already_reported = reported.contains(&index);
-        if entry.state == EntryState::RollbackFailed && !already_reported {
+        // A link the caller keeps (a game list still points at it) is not
+        // part of this Undo, whatever an earlier attempt recorded.
+        let kept = keep.is_some_and(|keep| keep.contains(&entry.destination_path));
+        if entry.state == EntryState::RollbackFailed && !already_reported && !kept {
             let earlier = entry
                 .failure_reason
                 .as_deref()
@@ -1338,10 +1341,17 @@ fn rollback_transaction_inner(
 
     let entries_kept = keep.is_some_and(|keep| {
         transaction.entries.iter().any(|entry| {
-            entry.state == EntryState::Applied && keep.contains(&entry.destination_path)
+            matches!(
+                entry.state,
+                EntryState::Applied | EntryState::RollbackFailed | EntryState::RollingBack
+            ) && keep.contains(&entry.destination_path)
         })
     });
-    transaction.state = if (only_sets.is_some() || entries_kept) && fully_rolled_back {
+    transaction.state = if entries_kept && fully_rolled_back {
+        // Everything else was put back; the kept links are still in place,
+        // so the export is still applied and a later Undo covers them.
+        TransactionState::Applied
+    } else if only_sets.is_some() && fully_rolled_back {
         // Only the named sets were put back: the transaction keeps its state
         // (the other entries are untouched and a normal Undo still covers them).
         state_before

@@ -2022,6 +2022,8 @@ impl App {
                 };
                 self.start_playing_library_job(kind);
             }
+            RequestUndo(target) => self.playing_library.request_undo(target),
+            CancelUndo => self.playing_library.cancel_undo(),
             RollbackLast => {
                 self.start_playing_library_job(PlayingLibraryJobKind::Rollback);
             }

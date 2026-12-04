@@ -94,8 +94,15 @@ impl PlayingLibraryPageState {
         self.esde_undo_summary = None;
     }
 
+    /// What Undo of this RetroDECK operation would remove and keep,
+    /// read-only (History's preview). `Err`: Undo is not offered.
+    pub(crate) fn retrodeck_undo_preview(&self, id: &str) -> Result<String, String> {
+        operation::restore_preview(&self.journal_dir, id)
+    }
+
     pub(crate) fn rollback_retrodeck(&mut self) {
         self.esde_undo_summary = None;
+        self.undo_review = None;
         let Some(id) = self.retrodeck_selected_id.clone() else {
             self.retrodeck_error =
                 Some("Recovery needs review: select the original combined RetroDECK receipt; legacy link-only evidence cannot authorize metadata rollback.".into());
@@ -193,17 +200,31 @@ pub(super) fn show_operations(
         if let Some(error) = &state.retrodeck_error {
             ui.colored_label(theme::warning(ui), error);
         }
-        if state.retrodeck_phase.is_some_and(|p| p != Phase::Restored) {
-            let label = if state.retrodeck_phase == Some(Phase::Completed) {
-                "Roll back RetroDECK Library"
-            } else {
-                "Recover RetroDECK Library"
-            };
-            if widgets::action_button(ui, label, widgets::ActionStyle::Quiet, !state.async_busy)
-                .clicked()
-            {
-                *action = Some(PlayingLibraryPageAction::RollbackRetroDeck);
-            }
+        if state.retrodeck_phase == Some(Phase::Completed) && !state.async_busy {
+            // An Undo: preview of what will be removed and kept first.
+            super::show_undo_step(
+                ui,
+                state,
+                super::UndoTarget::RetroDeck,
+                "Roll back RetroDECK Library",
+                PlayingLibraryPageAction::RollbackRetroDeck,
+                action,
+            );
+        } else if state.retrodeck_phase.is_some_and(|p| p != Phase::Restored)
+            && widgets::action_button(
+                ui,
+                if state.retrodeck_phase == Some(Phase::Completed) {
+                    "Roll back RetroDECK Library"
+                } else {
+                    "Recover RetroDECK Library"
+                },
+                widgets::ActionStyle::Quiet,
+                !state.async_busy,
+            )
+            .clicked()
+        {
+            // Recovery of an interrupted operation, not an Undo.
+            *action = Some(PlayingLibraryPageAction::RollbackRetroDeck);
         }
     });
 }
