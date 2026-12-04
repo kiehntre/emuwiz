@@ -1187,6 +1187,16 @@ pub fn is_lossless_recompress_output(transaction: &RenameTransaction) -> bool {
     transaction.unknown.contains_key(RECEIPT_KEY)
 }
 
+/// For the second journal of a conversion (the original's move into the
+/// recoverable folder): the id of the output journal it belongs to. History
+/// shows the pair as one conversion with one Undo.
+pub fn recompress_output_id_of(transaction: &RenameTransaction) -> Option<&str> {
+    transaction
+        .unknown
+        .get(OUTPUT_ID_KEY)
+        .and_then(serde_json::Value::as_str)
+}
+
 /// The receipt stored in an output journal, if it is one.
 pub fn receipt_of(transaction: &RenameTransaction) -> Option<RecompressReceipt> {
     recovery_link(transaction)

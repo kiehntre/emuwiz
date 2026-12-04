@@ -10,10 +10,10 @@ use crate::ui::theme;
 use archivefs_core::dat::rename_apply::RollbackResult;
 use archivefs_core::job_progress::JobProgress;
 use archivefs_core::lossless_recompress::{
-    RecompressCandidate, RecompressError, RecompressPhase, RecompressReceipt,
-    RecompressSourceCleanup, RecompressSourceMode, RecompressTool,
+    RECOMPRESS_QUARANTINE_SUBDIR, RecompressCandidate, RecompressError, RecompressPhase,
+    RecompressReceipt, RecompressSourceCleanup, RecompressSourceMode, RecompressTool,
     execute_recompress_with_progress, plan_recompress, preview_recompress, rollback_output_journal,
-    rom_converto_candidates,
+    rom_converto_candidates, worst_case_tool_time,
 };
 use archivefs_core::repair::execute::RepairExecutionOptions;
 use archivefs_core::safe_read::TrustedRoots;
@@ -26,6 +26,7 @@ pub(super) const UNKNOWN_SAVING: &str = "How much space this frees is not known 
 pub(super) const KEEP_ORIGINAL: &str = "The original is kept. EmuWiz makes an RVZ copy beside it, restores that copy again to prove it is byte-for-byte identical, and only then publishes it. Keeping both frees no space.";
 pub(super) const MOVE_ORIGINAL: &str =
     "Move the original to EmuWiz's recoverable folder after the copy is verified";
+pub(super) const UNDO_CONFIRM: &str = "EmuWiz will first check that the original is back at its place, moving it back from the recoverable folder if it was moved there. Only then is the RVZ copy removed. If the original cannot be proven, nothing is removed and EmuWiz tells you why.";
 const SHOWN: usize = 12;
 
 /// What the storage review found, computed on the worker.
@@ -91,6 +92,8 @@ pub(super) struct Done {
     pub receipt: RecompressReceipt,
     pub cleanup: RecompressSourceCleanup,
     pub journal_dir: PathBuf,
+    /// The folder the original is moved to, when moving it was asked for.
+    pub recoverable: Option<PathBuf>,
 }
 
 /// Worker: plan (all refusals come from here, in the core's words), convert,
@@ -152,10 +155,15 @@ pub(super) fn run(
         },
     )
     .map_err(explain)?;
+    let recoverable = quarantine_root.map(|root| {
+        root.join(RECOMPRESS_QUARANTINE_SUBDIR)
+            .join(receipt.source_sha256.get(..16).unwrap_or_default())
+    });
     Ok(Done {
         receipt,
         cleanup: transaction.source_cleanup,
         journal_dir: locations.journal_dir,
+        recoverable,
     })
 }
 
@@ -196,8 +204,21 @@ pub(super) fn result_lines(done: &Done) -> Vec<String> {
         RecompressSourceCleanup::NotRequested => format!(
             "The RVZ is {smaller} smaller. The original was kept, so no space is freed yet."
         ),
-        RecompressSourceCleanup::QuarantineFailed { detail, .. } => format!(
+        RecompressSourceCleanup::QuarantineFailed {
+            detail,
+            source_restored: true,
+        } => format!(
             "The RVZ is {smaller} smaller, but the original could not be moved and is still in place: {detail}"
+        ),
+        RecompressSourceCleanup::QuarantineFailed {
+            detail,
+            source_restored: false,
+        } => format!(
+            "The RVZ is {smaller} smaller, but moving the original did not finish and it could not be put back. Nothing was deleted: the original may now be in the recoverable folder ({}) instead of its usual place. Use Undo here or in History to move it back. Details: {detail}",
+            done.recoverable
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "lossless-recompress, inside the source folder".into())
         ),
     });
     lines.push("Emulator start-up was not tested. Scan the source again to list the RVZ.".into());
@@ -280,6 +301,13 @@ impl App {
         self.storage.recompress.undo_job = None;
         self.storage.recompress.result = None;
         self.storage.recompress.message = Some(message);
+        self.reload_history_after_recompress();
+    }
+
+    /// History reads the journals from disk, so it shows what Undo did.
+    fn reload_history_after_recompress(&mut self) {
+        self.history_view.built_for = None;
+        self.send(0, Command::LoadRepairHistory);
     }
 
     /// Whether `id` was one of this card's jobs (it then owns the error).
@@ -289,6 +317,9 @@ impl App {
             state.job = None;
         } else if state.undo_job == Some(id) {
             state.undo_job = None;
+            state.error = Some(error.to_string());
+            self.reload_history_after_recompress();
+            return true;
         } else {
             return false;
         }
@@ -305,6 +336,36 @@ impl App {
             done.journal_dir.clone(),
             done.receipt.transaction_id.clone(),
         );
+        self.start_recompress_undo_for(Some(journal_dir), transaction_id);
+    }
+
+    /// Undo of one conversion by its output journal id: from this card, or
+    /// from History after a restart (`journal_dir` then is EmuWiz's own).
+    pub(super) fn start_recompress_undo_for(
+        &mut self,
+        journal_dir: Option<PathBuf>,
+        transaction_id: String,
+    ) {
+        let state = &self.storage.recompress;
+        if state.job.is_some() || state.undo_job.is_some() {
+            return;
+        }
+        let journal_dir = journal_dir
+            .or_else(|| state.locations.as_ref().map(|at| at.journal_dir.clone()))
+            .map(Ok)
+            .unwrap_or_else(|| {
+                archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
+                    .map_err(|error| error.to_string())
+            });
+        let journal_dir = match journal_dir {
+            Ok(journal_dir) => journal_dir,
+            Err(error) => {
+                self.storage.recompress.error = Some(format!(
+                    "Undo was not started; nothing was changed. {error}"
+                ));
+                return;
+            }
+        };
         let id = self.activity.queue(
             "Undoing the RVZ conversion",
             Route::Section(Section::Storage),
@@ -312,6 +373,12 @@ impl App {
         );
         self.storage.recompress.undo_job = Some(id);
         self.storage.recompress.error = None;
+        self.history_view
+            .undo_attempts
+            .retain(|_, job| self.activity.jobs.contains_key(job));
+        self.history_view
+            .undo_attempts
+            .insert(transaction_id.clone(), id);
         self.send(
             id,
             Command::RecompressUndo {
@@ -463,6 +530,12 @@ impl App {
                 ui.small("The original is moved, never deleted, and only after the copy is proven. Undo puts it back. This is what frees the space.");
             }
             ui.small(format!(
+                "This can take a while for a large disc. EmuWiz stops the tool if it has not finished after about {} minutes; \"Stop\" takes effect between steps, not in the middle of one.",
+                worst_case_tool_time(confirm.candidate.size_bytes)
+                    .as_secs()
+                    .div_ceil(60)
+            ));
+            ui.small(format!(
                 "Needs room for two full copies while it works. Tool: {} ({}), run without network access.",
                 tool.version,
                 tool.path.display()
@@ -546,7 +619,7 @@ esac
                 size_bytes: self.bytes.len() as u64,
             }
         }
-        fn request(&self, tool: RecompressTool, move_original: bool) -> Request {
+        pub(crate) fn request(&self, tool: RecompressTool, move_original: bool) -> Request {
             Request {
                 candidate: self.candidate(),
                 move_original,
@@ -599,6 +672,35 @@ esac
             assert_eq!(std::fs::read(&fx.iso).unwrap(), fx.bytes);
             assert!(!fx.dir.path().join("games/Game.rvz").exists());
         }
+    }
+
+    #[test]
+    fn a_failed_move_of_the_original_is_described_as_it_really_is() {
+        let fx = Fixture::new();
+        let Some(tool) = fx.tool() else { return };
+        let mut done = run(&fx.request(tool, true), &never(), &mut |_| {}).unwrap();
+        let recoverable = done.recoverable.clone().unwrap();
+        assert!(recoverable.join("Game.iso").is_file());
+        done.cleanup = RecompressSourceCleanup::QuarantineFailed {
+            detail: "disk error".into(),
+            source_restored: true,
+        };
+        let put_back = result_lines(&done).join("\n");
+        assert!(
+            put_back.contains("is still in place: disk error"),
+            "{put_back}"
+        );
+        assert!(!put_back.contains("recoverable folder"));
+        done.cleanup = RecompressSourceCleanup::QuarantineFailed {
+            detail: "disk error".into(),
+            source_restored: false,
+        };
+        let not_put_back = result_lines(&done).join("\n");
+        assert!(!not_put_back.contains("still in place"), "{not_put_back}");
+        assert!(not_put_back.contains("Nothing was deleted"));
+        assert!(not_put_back.contains(&recoverable.display().to_string()));
+        assert!(not_put_back.contains("Undo here or in History"));
+        assert!(not_put_back.contains("disk error"));
     }
 
     /// Both Gold Undo buttons (History and Organise) call this one function

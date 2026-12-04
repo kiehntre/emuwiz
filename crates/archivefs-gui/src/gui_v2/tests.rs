@@ -12662,3 +12662,110 @@ fn gui_v2_storage_page_offers_a_confirmed_rvz_conversion_with_undo() {
     assert!(!taken.exists());
     assert_eq!(std::fs::read(&fx.iso).unwrap(), fx.bytes);
 }
+
+/// After a restart the storage card remembers nothing: History, built only
+/// from the journals on disk, must show the conversion once and undo it.
+#[test]
+fn gui_v2_history_undoes_an_rvz_conversion_after_a_restart() {
+    use super::backend::{Payload, load_repair_history};
+    use super::history_view::{HistorySources, Source, UndoStatus, build_entries};
+    use super::storage_recompress::{self as rvz, tests::Fixture};
+    // Tall enough that the entry and its preview are never below the fold.
+    const SIZE: [f32; 2] = [1280.0, 4000.0];
+    let fx = Fixture::new();
+    let Some(tool) = fx.tool() else { return };
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let done = rvz::run(&fx.request(tool, true), &never, &mut |_| {}).unwrap();
+    let id = done.receipt.transaction_id.clone();
+    let rvz_path = fx.dir.path().join("games/Game.rvz");
+    assert!(!fx.iso.exists() && rvz_path.is_file());
+
+    let from_disk = || {
+        let Payload::RepairHistory {
+            duplicates,
+            playing_libraries,
+            organisations,
+            ..
+        } = load_repair_history(&fx.locations().journal_dir, &[])
+        else {
+            panic!("history payload");
+        };
+        assert!(duplicates.is_empty() && playing_libraries.is_empty());
+        organisations
+    };
+    let entries_of = |organisation: &[_]| {
+        build_entries(
+            &HistorySources {
+                quarantine: &[],
+                playing_library: &[],
+                organisation,
+                mame: &[],
+                evidence: &[],
+            },
+            None,
+        )
+    };
+    let journals = from_disk();
+    assert_eq!(journals.len(), 2, "the RVZ's journal and the original's");
+    let entries = entries_of(&journals);
+    assert_eq!(entries.len(), 1, "one conversion, one entry");
+    assert_eq!(entries[0].transaction_id, id);
+    assert_eq!(entries[0].source, Source::Recompression);
+    assert_eq!(
+        entries[0].summary,
+        "Converted Game.iso to RVZ; the original is in the recoverable folder"
+    );
+    assert_eq!(entries[0].undo, UndoStatus::Available);
+    // The original's journal alone is shown but never separately undoable.
+    let alone: Vec<_> = journals
+        .iter()
+        .filter(|journal| journal.transaction_id != id)
+        .cloned()
+        .collect();
+    let orphan = entries_of(&alone);
+    assert_eq!(orphan.len(), 1);
+    assert_eq!(orphan[0].source, Source::Recompression);
+    assert!(orphan[0].summary.contains("part of an RVZ conversion"));
+    assert!(matches!(orphan[0].undo, UndoStatus::Unavailable(_)));
+
+    // A new session: nothing in memory but what was read from disk.
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.canonical_organisation_history = journals;
+    app.storage.recompress.locations = Some(fx.locations());
+    app.go(Route::Section(Section::History));
+    let has = |strings: &[String], needle: &str| strings.iter().any(|s| s.contains(needle));
+    frame(&context, &mut app, SIZE);
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, "Converted Game.iso to RVZ"), "{strings:?}");
+    assert!(!has(&strings, "Open Organisation"), "{strings:?}");
+    let strings = text(&click_label(&context, &mut app, SIZE, "Preview undo"));
+    assert!(
+        has(&strings, "Only then remove the RVZ copy"),
+        "{strings:?}"
+    );
+    click_label(&context, &mut app, SIZE, "Undo");
+    assert_eq!(app.history_view.confirm_undo.as_deref(), Some(id.as_str()));
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(
+        has(&strings, "Only then is the RVZ copy removed"),
+        "{strings:?}"
+    );
+    assert!(
+        rvz_path.is_file() && !fx.iso.exists(),
+        "nothing before the confirmation"
+    );
+    click_label(&context, &mut app, SIZE, "Undo this conversion");
+    assert!(app.storage.recompress.undo_job.is_some());
+    pump_until(&context, &mut app, SIZE, |app| {
+        app.storage.recompress.undo_job.is_none()
+    });
+    assert_eq!(app.storage.recompress.error, None);
+    assert_eq!(std::fs::read(&fx.iso).unwrap(), fx.bytes);
+    assert!(!rvz_path.exists());
+
+    let after = entries_of(&from_disk());
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].summary, "Converted Game.iso to RVZ");
+    assert_eq!(after[0].undo, UndoStatus::AlreadyUndone);
+}
