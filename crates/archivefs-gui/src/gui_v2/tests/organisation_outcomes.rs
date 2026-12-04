@@ -1217,7 +1217,10 @@ fn history_undoes_an_organisation_itself_and_marks_its_row() {
     app.go(Route::Section(Section::History));
     super::frame(&context, &mut app, size);
     app.history_view.confirm_undo = Some(id.clone());
+    // A new window is measured on its first frame and drawn on the next.
+    super::frame(&context, &mut app, size);
     let output = super::frame(&context, &mut app, size);
+    assert_eq!(app.history_view.confirm_undo.as_ref(), Some(&id));
     assert!(visible_text(&output, ORGANISATION_UNDO_CONFIRM));
     assert!(visible_text(&output, "Nothing changes until you confirm"));
     assert_eq!(app.router.current, Route::Section(Section::History));
