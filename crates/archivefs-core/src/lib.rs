@@ -569,6 +569,10 @@ pub mod xbox360_stfs_evidence;
 /// exposed until an exact reconstruction representation is proven.
 pub mod xiso_reversible_shrink;
 
+/// The xemu project's official blank Xbox hard-disk image: verify a supplied
+/// copy against the pinned SHA-256 and keep it read-only for fresh starts.
+pub mod xemu_blank_hdd;
+
 /// Pure, read-only GameCube/Wii disc-structure evidence, backed by the
 /// `nod` crate rather than a hand-written optical filesystem stack.
 pub mod gamecube_wii_boot_evidence;
