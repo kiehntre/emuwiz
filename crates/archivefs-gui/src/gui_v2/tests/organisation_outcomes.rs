@@ -694,24 +694,24 @@ fn marked(mut transaction: RenameTransaction) -> RenameTransaction {
     transaction
 }
 
-/// An app holding a completed real apply whose entries carry the catalogue
-/// marker from the start, as a real Organisation journal does.
+/// An app holding a completed real apply into a folder inside the library
+/// folder. A real Organisation journal also carries a catalogue binding,
+/// which these journalled fixtures cannot have, so the page is told to
+/// assume the record is an Organisation one (see the seam's own comment);
+/// the gate itself is covered in the refusal tests with the seam unset.
 fn organised_app(fixture: &Fixture, names: &[&str]) -> (App, RenameTransaction) {
     let entries = names
         .iter()
         .map(|name| {
-            let mut entry = entry(
+            entry(
                 &fixture.root,
                 name,
                 fixture.root.join("sorted").join(format!("{name}.new.bin")),
-            );
-            entry
-                .unknown
-                .insert("organisation_catalogue_v1".into(), serde_json::json!({}));
-            entry
+            )
         })
         .collect();
     fs::create_dir_all(fixture.root.join("sorted")).unwrap();
+    crate::rom_organisation_page::ASSUME_ORGANISATION_RECORD_FOR_TEST.with(|flag| flag.set(true));
     let (result, transaction) = real_apply(&fixture.root, &fixture.journal, entries);
     assert!(
         result.is_ok() && transaction.state == TransactionState::Applied,
@@ -847,6 +847,7 @@ fn undo_without_a_configured_folder_refuses_an_unsafe_recorded_folder() {
 
     // A record that is not an Organisation record, a path outside the
     // folder, and a folder that is not a full path are all refused.
+    crate::rom_organisation_page::ASSUME_ORGANISATION_RECORD_FOR_TEST.with(|flag| flag.set(false));
     let fixture = disposable();
     let (_, plain) = real_apply(
         &fixture.root,

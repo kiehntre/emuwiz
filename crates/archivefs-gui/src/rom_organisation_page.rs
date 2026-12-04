@@ -2313,6 +2313,16 @@ impl NameChoice {
 
 /// Whether a preview row can be undone. Only rows that change a file are
 /// journalled; every other row leaves the file exactly as it is.
+#[cfg(test)]
+thread_local! {
+    /// Test seam: a real Organisation record needs a catalogue binding the
+    /// journalled test fixtures do not have. With this set, only the
+    /// "is an Organisation record" gate is assumed; every folder, link and
+    /// file-identity check still runs. The gate itself is tested unset.
+    pub(crate) static ASSUME_ORGANISATION_RECORD_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// The folder an organisation transaction recorded when it was applied, for
 /// Undo when no folder is configured. Fails closed: the caller refuses the
 /// Undo with the returned reason. The folder is used only when
@@ -2344,7 +2354,12 @@ pub(crate) fn recorded_organisation_root(
             .find_map(|folder| std::fs::canonicalize(folder).ok())
     }
 
-    if !archivefs_core::dat::rom_organisation::is_organisation_transaction(transaction) {
+    #[cfg(test)]
+    let assumed = ASSUME_ORGANISATION_RECORD_FOR_TEST.with(|flag| flag.get());
+    #[cfg(not(test))]
+    let assumed = false;
+    if !assumed && !archivefs_core::dat::rom_organisation::is_organisation_transaction(transaction)
+    {
         return Err("this change did not record an organisation folder");
     }
     let root = PathBuf::from(&transaction.source_scan_root);
