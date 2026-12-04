@@ -63,15 +63,24 @@ pub struct VerifiedName {
 }
 
 /// Everything a provider may be asked with. Paths never leave this machine:
-/// only hashes, the serial, the platform and names are sent to a provider.
+/// only hashes, the serial, the platform and names are sent to a provider,
+/// and an unverified name (the file name) only when
+/// [`GameEvidence::send_unverified_name`] says so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameEvidence {
     pub key: GameKey,
     /// Canonical EmuWiz platform id, e.g. `SNES`.
     pub platform: Option<String>,
     pub verified: Option<VerifiedName>,
-    /// A title that is not verified (file name, local catalogue).
+    /// A title that is not verified (file name, local catalogue). Used
+    /// locally to compare with a provider's answer; sent to a provider only
+    /// with [`Self::send_unverified_name`].
     pub title_hint: Option<String>,
+    /// Whether [`Self::title_hint`] may be sent to a provider as a search
+    /// term or as part of a picture address. Off unless the caller turns it
+    /// on for this game: a file name can say more about a private library
+    /// than a catalogue name does.
+    pub send_unverified_name: bool,
     pub crc32: Option<String>,
     pub md5: Option<String>,
     pub sha1: Option<String>,
@@ -88,6 +97,7 @@ impl GameEvidence {
             platform: None,
             verified: None,
             title_hint: None,
+            send_unverified_name: false,
             crc32: None,
             md5: None,
             sha1: None,
@@ -100,13 +110,21 @@ impl GameEvidence {
         self.crc32.is_some() || self.md5.is_some() || self.sha1.is_some()
     }
 
-    /// The best name to search a provider with: the verified name without
-    /// its catalogue tags, else the unverified hint.
+    /// The unverified name, when it may be sent to a provider.
+    pub fn sendable_hint(&self) -> Option<&str> {
+        self.title_hint
+            .as_deref()
+            .filter(|_| self.send_unverified_name)
+    }
+
+    /// The name to search a provider with: the verified name without its
+    /// catalogue tags. The unverified hint is used only when
+    /// [`Self::send_unverified_name`] is on.
     pub fn search_title(&self) -> Option<String> {
         self.verified
             .as_ref()
             .map(|verified| strip_catalogue_tags(&verified.name))
-            .or_else(|| self.title_hint.as_deref().map(strip_catalogue_tags))
+            .or_else(|| self.sendable_hint().map(strip_catalogue_tags))
             .filter(|title| !title.is_empty())
     }
 }
@@ -163,6 +181,7 @@ pub fn evidence_from_view(
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .filter(|stem| !stem.is_empty()),
+        send_unverified_name: false,
         crc32: hash("CRC32"),
         md5: hash("MD5"),
         sha1,
@@ -403,10 +422,13 @@ mod tests {
             evidence.title_hint.as_deref(),
             Some("Super Mario World (USA)")
         );
-        assert_eq!(
-            evidence.search_title().as_deref(),
-            Some("Super Mario World")
-        );
+        // The file name is not a search term unless the caller allows it.
+        assert!(!evidence.send_unverified_name);
+        assert_eq!(evidence.search_title(), None);
+        assert_eq!(evidence.sendable_hint(), None);
+        let mut allowed = evidence.clone();
+        allowed.send_unverified_name = true;
+        assert_eq!(allowed.search_title().as_deref(), Some("Super Mario World"));
         assert_eq!(
             evidence.local_path.as_deref(),
             Some(archive.absolute_path.as_path())

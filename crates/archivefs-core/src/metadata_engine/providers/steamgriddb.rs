@@ -92,6 +92,7 @@ impl<'a> SteamGridDb<'a> {
                     url: url.as_str(),
                     bearer: Some(value),
                     range_start: None,
+                    if_range: None,
                 })
             })
             .map_err(unavailable)?;
@@ -272,6 +273,7 @@ mod tests {
         let mut evidence = GameEvidence::new(GameKey::from_path(Path::new("/games/smw.sfc")));
         evidence.platform = Some("SNES".to_string());
         evidence.title_hint = Some("Super Mario World (USA)".to_string());
+        evidence.send_unverified_name = true;
         evidence
     }
 
@@ -316,6 +318,27 @@ mod tests {
         assert_eq!(paths.len(), 3, "no search when the id is known: {paths:?}");
         assert!(paths[0].contains("types=static&nsfw=false&humor=false&dimensions=600x900"));
         assert!(paths.iter().all(|path| !path.contains(TEST_KEY)));
+    }
+
+    #[test]
+    fn an_unverified_file_name_is_not_sent_unless_the_caller_allows_it() {
+        let server = server();
+        let transport = UreqEngineTransport::new();
+        let base = format!("{}/api/v2", server.origin);
+        let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
+        let mut private = evidence();
+        private.send_unverified_name = false;
+        let outcome = provider.lookup(
+            &ScrapeQuery {
+                evidence: &private,
+                provider_ids: &BTreeMap::new(),
+                want_fields: &[],
+                want_assets: ASSETS,
+            },
+            0,
+        );
+        assert!(matches!(outcome, ScrapeOutcome::NotApplicable { .. }));
+        assert!(server.paths().is_empty(), "no request may be made");
     }
 
     #[test]

@@ -222,6 +222,7 @@ mod tests {
     fn ask(client: &ScreenScraperClient<Fake>, ids: &BTreeMap<Provider, String>) -> ScrapeOutcome {
         let mut evidence = GameEvidence::new(GameKey::from_path(Path::new("/games/smw.sfc")));
         evidence.title_hint = Some("Super Mario World (USA)".to_string());
+        evidence.send_unverified_name = true;
         ScreenScraperProvider::new(client).lookup(
             &ScrapeQuery {
                 evidence: &evidence,

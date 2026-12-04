@@ -23,6 +23,11 @@ pub struct HttpRequest<'a> {
     pub bearer: Option<&'a str>,
     /// Ask for the bytes from this offset on (resuming a download).
     pub range_start: Option<u64>,
+    /// With `range_start`: the validator ([`HttpReply::validator`]) of the
+    /// file the kept bytes came from, sent as `If-Range`. The server then
+    /// sends the rest only when the file is still that one, and the whole
+    /// new file otherwise.
+    pub if_range: Option<&'a str>,
 }
 
 impl<'a> HttpRequest<'a> {
@@ -31,6 +36,7 @@ impl<'a> HttpRequest<'a> {
             url,
             bearer: None,
             range_start: None,
+            if_range: None,
         }
     }
 }
@@ -38,7 +44,38 @@ impl<'a> HttpRequest<'a> {
 pub struct HttpReply {
     pub status: u16,
     pub retry_after_seconds: Option<u64>,
+    /// What identifies this exact version of the file for a later resume:
+    /// a strong `ETag`, else `Last-Modified`. `None` when the server gives
+    /// neither; such a download is never resumed.
+    pub validator: Option<String>,
+    /// The first byte offset of a partial answer (`Content-Range`).
+    pub content_range_start: Option<u64>,
     pub body: Box<dyn Read + Send>,
+}
+
+/// Picks the resume validator from a response's headers. A weak `ETag`
+/// (`W/"..."`) says two versions are "equivalent", not identical, so it is
+/// not accepted for joining bytes.
+pub fn resume_validator(etag: Option<&str>, last_modified: Option<&str>) -> Option<String> {
+    let usable = |value: &str| {
+        let value = value.trim();
+        (!value.is_empty() && value.len() <= 256 && value.is_ascii()).then(|| value.to_string())
+    };
+    etag.filter(|value| !value.trim_start().starts_with("W/"))
+        .and_then(usable)
+        .or_else(|| last_modified.and_then(usable))
+}
+
+/// The start offset in `Content-Range: bytes <start>-<end>/<total>`.
+pub fn content_range_start(value: &str) -> Option<u64> {
+    value
+        .trim()
+        .strip_prefix("bytes ")?
+        .split('-')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 impl HttpReply {
@@ -74,6 +111,8 @@ impl UreqEngineTransport {
                 .timeout_connect(Some(CONNECT_TIMEOUT))
                 .timeout_global(Some(REQUEST_TIMEOUT))
                 .max_redirects(0)
+                // Plain HTTP is only ever spoken to the local test server.
+                .https_only(!cfg!(test))
                 .http_status_as_error(false)
                 .max_response_header_size(MAX_HEADER_BYTES)
                 .user_agent(USER_AGENT)
@@ -98,6 +137,9 @@ impl EngineTransport for UreqEngineTransport {
         }
         if let Some(start) = request.range_start {
             builder = builder.header("Range", format!("bytes={start}-"));
+            if let Some(validator) = request.if_range {
+                builder = builder.header("If-Range", validator);
+            }
         }
         let response = builder.call().map_err(|error| match error {
             ureq::Error::Timeout(_) => "the request timed out".to_string(),
@@ -113,9 +155,19 @@ impl EngineTransport for UreqEngineTransport {
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok());
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+        };
+        let validator = resume_validator(header("etag"), header("last-modified"));
+        let content_range_start = header("content-range").and_then(content_range_start);
         Ok(HttpReply {
             status,
             retry_after_seconds,
+            validator,
+            content_range_start,
             body: Box::new(response.into_body().into_reader()),
         })
     }
@@ -328,6 +380,7 @@ mod tests {
                 url: &url,
                 bearer: Some("test-value"),
                 range_start: Some(7),
+                if_range: Some("\"v1\""),
             })
             .unwrap();
         assert_eq!(reply.status, 200);
@@ -335,6 +388,7 @@ mod tests {
         {
             let requests = server.requests.lock().unwrap();
             assert_eq!(requests[0].header("range"), Some("bytes=7-"));
+            assert_eq!(requests[0].header("if-range"), Some("\"v1\""));
             assert_eq!(
                 requests[0].header("authorization"),
                 Some("Bearer test-value")
@@ -357,8 +411,27 @@ mod tests {
         let reply = HttpReply {
             status: 200,
             retry_after_seconds: None,
+            validator: None,
+            content_range_start: None,
             body: Box::new(std::io::Cursor::new(vec![0u8; 32])),
         };
         assert!(reply.read_limited(16).is_err());
+    }
+
+    #[test]
+    fn only_a_strong_validator_and_a_plain_range_start_are_accepted_for_resuming() {
+        assert_eq!(
+            resume_validator(Some("\"abc\""), Some("Tue, 01 Dec 2026 10:00:00 GMT")).as_deref(),
+            Some("\"abc\"")
+        );
+        assert_eq!(
+            resume_validator(Some("W/\"abc\""), Some("Tue, 01 Dec 2026 10:00:00 GMT")).as_deref(),
+            Some("Tue, 01 Dec 2026 10:00:00 GMT")
+        );
+        assert_eq!(resume_validator(Some("W/\"abc\""), None), None);
+        assert_eq!(resume_validator(Some("  "), None), None);
+        assert_eq!(content_range_start("bytes 1000-4999/5000"), Some(1000));
+        assert_eq!(content_range_start("bytes */5000"), None);
+        assert_eq!(content_range_start("items 0-1/2"), None);
     }
 }

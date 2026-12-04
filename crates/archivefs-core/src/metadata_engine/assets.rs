@@ -4,7 +4,10 @@
 //! and the provider's address for it, so nothing is downloaded twice and no
 //! address or key appears in a file name. A download is written to a `.part`
 //! file beside its destination; if the connection drops, the next attempt
-//! asks the provider for the remaining bytes only. A finished file is checked
+//! asks the provider for the remaining bytes only, and only when the
+//! provider confirms the file is still the same one (`If-Range` with the
+//! validator kept beside the `.part`); otherwise it starts again from the
+//! first byte. A finished file is checked
 //! to be the kind of file it should be, then linked into place: an existing
 //! destination is never replaced or removed.
 //!
@@ -20,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 
 use super::evidence::GameKey;
-use super::http::{EngineTransport, HttpRequest, approved_https_url};
+use super::http::{EngineTransport, HttpRequest, approved_https_url, resume_validator};
 use super::provider::AssetReference;
 use crate::metadata_aggregation::{AssetKind, Provider, artwork_cache_key};
 
@@ -30,6 +33,9 @@ pub const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_VIDEO_BYTES: u64 = 96 * 1024 * 1024;
 pub const MAX_MANUAL_BYTES: u64 = 96 * 1024 * 1024;
 pub const MAX_ATTEMPTS: u32 = 5;
+/// Ceiling for everything in the artwork cache together. A download is not
+/// started once the cache holds this much; nothing is deleted to make room.
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 const MAX_QUEUE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_REMEMBERED_FAILURES: usize = 20_000;
 const DEFAULT_RATE_LIMIT_PAUSE_SECONDS: u64 = 60 * 60;
@@ -85,13 +91,52 @@ pub fn accepted_extension(kind: AssetKind, head: &[u8]) -> Option<&'static str> 
 #[derive(Debug, Clone)]
 pub struct AssetCache {
     root: PathBuf,
+    max_total_bytes: u64,
 }
 
 impl AssetCache {
     pub fn new(engine_root: &Path) -> Self {
         Self {
             root: engine_root.join(ASSETS_DIRECTORY_NAME),
+            max_total_bytes: DEFAULT_MAX_CACHE_BYTES,
         }
+    }
+
+    /// Changes the ceiling for the whole cache.
+    pub fn with_max_total_bytes(mut self, max_total_bytes: u64) -> Self {
+        self.max_total_bytes = max_total_bytes;
+        self
+    }
+
+    /// Refuses a cache folder that is a link or not a folder: a download
+    /// must never be written through a link to somewhere else.
+    fn check_root(&self) -> Result<(), String> {
+        match fs::symlink_metadata(&self.root) {
+            Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
+            Ok(_) => Err("the artwork cache folder is a link or not a folder".to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.kind().to_string()),
+        }
+    }
+
+    /// Bytes held by regular files in the cache (links are not followed).
+    pub fn total_bytes(&self) -> u64 {
+        fn walk(directory: &Path, depth: u32) -> u64 {
+            let Ok(entries) = fs::read_dir(directory) else {
+                return 0;
+            };
+            entries
+                .flatten()
+                .map(|entry| match entry.metadata() {
+                    Ok(metadata) if metadata.file_type().is_file() => metadata.len(),
+                    Ok(metadata) if metadata.file_type().is_dir() && depth < 4 => {
+                        walk(&entry.path(), depth + 1)
+                    }
+                    _ => 0,
+                })
+                .sum()
+        }
+        walk(&self.root, 0)
     }
 
     pub fn root(&self) -> &Path {
@@ -147,6 +192,10 @@ pub enum DownloadError {
     Transient(String),
     Cancelled,
     Storage(String),
+    /// The cache holds as much as it may; nothing more is downloaded.
+    CacheFull {
+        limit: u64,
+    },
 }
 
 impl DownloadError {
@@ -178,6 +227,9 @@ impl DownloadError {
             Self::Transient(detail) => format!("temporary failure: {detail}"),
             Self::Cancelled => "cancelled".to_string(),
             Self::Storage(detail) => format!("could not store the file: {detail}"),
+            Self::CacheFull { limit } => {
+                format!("the artwork cache is full ({limit} bytes); nothing more is downloaded")
+            }
         }
     }
 }
@@ -185,6 +237,8 @@ impl DownloadError {
 pub struct AssetDownloader<'a> {
     cache: &'a AssetCache,
     transport: &'a dyn EngineTransport,
+    /// Bytes in the cache, measured once and then counted up.
+    used_bytes: std::cell::Cell<Option<u64>>,
     #[cfg(test)]
     test_origin: Option<String>,
 }
@@ -194,6 +248,7 @@ impl<'a> AssetDownloader<'a> {
         Self {
             cache,
             transport,
+            used_bytes: std::cell::Cell::new(None),
             #[cfg(test)]
             test_origin: None,
         }
@@ -210,16 +265,29 @@ impl<'a> AssetDownloader<'a> {
         self.cache
     }
 
-    fn check_address(&self, provider: Provider, url: &str) -> Result<(), DownloadError> {
+    /// The address to request: the checked, parsed form, never the text as
+    /// the provider wrote it.
+    fn check_address(&self, provider: Provider, url: &str) -> Result<String, DownloadError> {
         #[cfg(test)]
         if let Some(origin) = &self.test_origin
             && url.starts_with(&format!("{origin}/"))
         {
-            return Ok(());
+            return Ok(url.to_string());
         }
         approved_https_url(url, approved_hosts(provider))
-            .map(|_| ())
+            .map(|parsed| parsed.as_str().to_string())
             .map_err(DownloadError::NotAllowed)
+    }
+
+    fn used_bytes(&self) -> u64 {
+        match self.used_bytes.get() {
+            Some(used) => used,
+            None => {
+                let used = self.cache.total_bytes();
+                self.used_bytes.set(Some(used));
+                used
+            }
+        }
     }
 
     /// Downloads one asset into the cache, resuming a partial file. Returns
@@ -234,17 +302,24 @@ impl<'a> AssetDownloader<'a> {
         if let Some(path) = self.cache.cached(key, provider, reference) {
             return Ok(path);
         }
-        self.check_address(provider, &reference.url)?;
+        let address = self.check_address(provider, &reference.url)?;
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(DownloadError::Cancelled);
         }
+        self.cache.check_root().map_err(DownloadError::Storage)?;
+        if self.used_bytes() >= self.cache.max_total_bytes {
+            return Err(DownloadError::CacheFull {
+                limit: self.cache.max_total_bytes,
+            });
+        }
         let part = self.cache.part_path(key, provider, reference);
+        let validator_path = part.with_extension("part-validator");
         let storage = |error: std::io::Error| DownloadError::Storage(error.kind().to_string());
         if let Some(parent) = part.parent() {
             fs::create_dir_all(parent).map_err(storage)?;
         }
         let limit = max_bytes(reference.kind);
-        let kept = match fs::symlink_metadata(&part) {
+        let mut kept = match fs::symlink_metadata(&part) {
             Ok(metadata) if metadata.file_type().is_file() => metadata.len(),
             Ok(_) => {
                 return Err(DownloadError::Storage(
@@ -253,21 +328,45 @@ impl<'a> AssetDownloader<'a> {
             }
             Err(_) => 0,
         };
+        // The kept bytes are only continued when it is known which version
+        // of the file they came from.
+        let validator = (kept > 0)
+            .then(|| read_small_file(&validator_path))
+            .flatten()
+            .and_then(|text| resume_validator(None, Some(&text)));
+        if validator.is_none() {
+            kept = 0;
+        }
         let reply = self
             .transport
             .get(&HttpRequest {
-                url: &reference.url,
+                url: &address,
                 bearer: None,
                 range_start: (kept > 0).then_some(kept),
+                if_range: validator.as_deref(),
             })
             .map_err(DownloadError::Transient)?;
         let mut written = match reply.status {
             200 => 0,
-            206 if kept > 0 => kept,
+            206 if kept > 0 && reply.content_range_start == Some(kept) => kept,
+            206 => {
+                // Not the bytes that were asked for: never joined on.
+                let _ = fs::remove_file(&validator_path);
+                fs::remove_file(&part)
+                    .or_else(ignore_missing)
+                    .map_err(storage)?;
+                return Err(DownloadError::Transient(
+                    "the provider sent a different part of the file; the download will restart"
+                        .to_string(),
+                ));
+            }
             404 | 410 => return Err(DownloadError::NotFound),
             416 => {
                 // The kept bytes no longer match what the provider has.
-                fs::remove_file(&part).map_err(storage)?;
+                let _ = fs::remove_file(&validator_path);
+                fs::remove_file(&part)
+                    .or_else(ignore_missing)
+                    .map_err(storage)?;
                 return Err(DownloadError::Transient(
                     "the partial download was out of date and will restart".to_string(),
                 ));
@@ -290,13 +389,24 @@ impl<'a> AssetDownloader<'a> {
             }
             status => return Err(DownloadError::Refused { status }),
         };
-        let mut file = fs::OpenOptions::new()
+        if written == 0 {
+            // A new copy: remember which version it is, or that it cannot
+            // be resumed.
+            match &reply.validator {
+                Some(validator) => write_small_file(&validator_path, validator).map_err(storage)?,
+                None => fs::remove_file(&validator_path)
+                    .or_else(ignore_missing)
+                    .map_err(storage)?,
+            }
+        }
+        let mut options = fs::OpenOptions::new();
+        options
             .create(true)
             .write(true)
             .append(written > 0)
-            .truncate(written == 0)
-            .open(&part)
-            .map_err(storage)?;
+            .truncate(written == 0);
+        no_follow(&mut options);
+        let mut file = options.open(&part).map_err(storage)?;
         let mut body = reply.body;
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
@@ -316,6 +426,7 @@ impl<'a> AssetDownloader<'a> {
             written += read as u64;
             if written > limit {
                 drop(file);
+                let _ = fs::remove_file(&validator_path);
                 fs::remove_file(&part).map_err(storage)?;
                 return Err(DownloadError::TooLarge { limit });
             }
@@ -324,8 +435,13 @@ impl<'a> AssetDownloader<'a> {
         file.sync_all().map_err(storage)?;
         drop(file);
 
+        let _ = fs::remove_file(&validator_path);
         let mut head = [0u8; 16];
-        let head_len = fs::File::open(&part)
+        let mut read_options = fs::OpenOptions::new();
+        read_options.read(true);
+        no_follow(&mut read_options);
+        let head_len = read_options
+            .open(&part)
             .and_then(|mut file| file.read(&mut head))
             .map_err(storage)?;
         let Some(extension) = accepted_extension(reference.kind, &head[..head_len]) else {
@@ -340,8 +456,53 @@ impl<'a> AssetDownloader<'a> {
             Err(error) => return Err(storage(error)),
         }
         fs::remove_file(&part).map_err(storage)?;
+        self.used_bytes.set(Some(self.used_bytes() + written));
         Ok(destination)
     }
+}
+
+/// Opens only the file itself, never something a link points to.
+fn no_follow(options: &mut fs::OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = options;
+}
+
+fn ignore_missing(error: std::io::Error) -> std::io::Result<()> {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// A short text file beside a partial download (its resume validator).
+fn read_small_file(path: &Path) -> Option<String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    no_follow(&mut options);
+    let mut text = String::new();
+    options
+        .open(path)
+        .ok()?
+        .take(512)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+fn write_small_file(path: &Path, text: &str) -> std::io::Result<()> {
+    // Replace, never write through: an existing entry (a link included) is
+    // removed first and the new file must be created by this call.
+    fs::remove_file(path).or_else(ignore_missing)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    no_follow(&mut options);
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,6 +687,11 @@ impl DownloadQueue {
                     report.cancelled = true;
                     break;
                 }
+                Err(DownloadError::CacheFull { .. }) => {
+                    // Nothing later in the queue can be stored either.
+                    state.pending[index].last_error = Some("the artwork cache is full".to_string());
+                    break;
+                }
                 Err(error) if error.is_permanent() => {
                     state.pending.remove(index);
                     state.remember_failure(
@@ -647,9 +813,13 @@ mod tests {
             let call = counter.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
                 let mut response = Response::ok(served.clone());
+                response
+                    .headers
+                    .push(("ETag".to_string(), "\"v1\"".to_string()));
                 response.cut_after = Some(1000);
                 return response;
             }
+            assert_eq!(request.header("if-range"), Some("\"v1\""));
             let start: usize = request
                 .header("range")
                 .and_then(|range| range.strip_prefix("bytes="))
@@ -658,6 +828,10 @@ mod tests {
                 .expect("the second request must ask for a range");
             let mut response = Response::ok(served[start..].to_vec());
             response.status = 206;
+            response.headers.push((
+                "Content-Range".to_string(),
+                format!("bytes {start}-{}/{}", served.len() - 1, served.len()),
+            ));
             response
         });
         let root = tempfile::tempdir().unwrap();
@@ -680,6 +854,180 @@ mod tests {
         assert_eq!(
             requests[1].header("range"),
             Some(format!("bytes={bytes_kept}-").as_str())
+        );
+    }
+
+    /// A picture the provider replaced between two attempts: an old head
+    /// must never be joined to a new tail.
+    fn changed_file_server(
+        old: Vec<u8>,
+        new: Vec<u8>,
+        honest: bool,
+    ) -> (TestServer, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let server = TestServer::start(move |request| {
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                let mut response = Response::ok(old.clone());
+                response
+                    .headers
+                    .push(("ETag".to_string(), "\"old\"".to_string()));
+                response.cut_after = Some(1000);
+                return response;
+            }
+            if !honest && call == 1 {
+                // A careless server: answers the range from the NEW file,
+                // from the wrong place, ignoring If-Range.
+                let mut response = Response::ok(new[10..].to_vec());
+                response.status = 206;
+                response.headers.push((
+                    "Content-Range".to_string(),
+                    format!("bytes 10-{}/{}", new.len() - 1, new.len()),
+                ));
+                return response;
+            }
+            // If-Range names the old version, so the whole new file is sent.
+            if call == 1 {
+                assert_eq!(request.header("if-range"), Some("\"old\""));
+            }
+            let mut response = Response::ok(new.clone());
+            response
+                .headers
+                .push(("ETag".to_string(), "\"new\"".to_string()));
+            response
+        });
+        (server, calls)
+    }
+
+    #[test]
+    fn a_file_that_changed_on_the_provider_is_downloaded_again_from_the_start() {
+        let old = test_png(5000);
+        let mut new = test_png(4000);
+        new.extend_from_slice(b"new picture");
+        for honest in [true, false] {
+            let (server, calls) = changed_file_server(old.clone(), new.clone(), honest);
+            let root = tempfile::tempdir().unwrap();
+            let cache = AssetCache::new(root.path());
+            let transport = UreqEngineTransport::new();
+            let downloader =
+                AssetDownloader::new(&cache, &transport).with_test_origin(&server.origin);
+            let asset = reference(&server.origin, "/cover.png", AssetKind::CoverFront);
+            assert!(matches!(
+                downloader.download(&key(), Provider::TheGamesDb, &asset, None),
+                Err(DownloadError::Interrupted { .. })
+            ));
+            let mut result = downloader.download(&key(), Provider::TheGamesDb, &asset, None);
+            if !honest {
+                // The mismatched part is thrown away, never published.
+                assert!(
+                    matches!(result, Err(DownloadError::Transient(_))),
+                    "{result:?}"
+                );
+                assert!(cache.cached(&key(), Provider::TheGamesDb, &asset).is_none());
+                result = downloader.download(&key(), Provider::TheGamesDb, &asset, None);
+                assert_eq!(calls.load(Ordering::SeqCst), 3);
+                let requests = server.requests.lock().unwrap();
+                assert_eq!(requests[2].header("range"), None, "restart from zero");
+            }
+            assert_eq!(fs::read(result.unwrap()).unwrap(), new, "honest={honest}");
+        }
+    }
+
+    #[test]
+    fn a_partial_file_without_a_validator_is_not_resumed() {
+        let body = test_png(3000);
+        let served = body.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let server = TestServer::start(move |_| {
+            let mut response = Response::ok(served.clone());
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                response.cut_after = Some(500);
+            }
+            response
+        });
+        let root = tempfile::tempdir().unwrap();
+        let cache = AssetCache::new(root.path());
+        let transport = UreqEngineTransport::new();
+        let downloader = AssetDownloader::new(&cache, &transport).with_test_origin(&server.origin);
+        let asset = reference(&server.origin, "/cover.png", AssetKind::CoverFront);
+        assert!(
+            downloader
+                .download(&key(), Provider::TheGamesDb, &asset, None)
+                .is_err()
+        );
+        let path = downloader
+            .download(&key(), Provider::TheGamesDb, &asset, None)
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), body);
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests[1].header("range"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_cache_folder_or_partial_file_is_refused_and_a_full_cache_stops_downloads() {
+        let server = TestServer::start(|_| Response::ok(test_png(100)));
+        let transport = UreqEngineTransport::new();
+        let asset = reference(&server.origin, "/cover.png", AssetKind::CoverFront);
+
+        // The cache folder is a link to somewhere else.
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join(ASSETS_DIRECTORY_NAME))
+            .unwrap();
+        let cache = AssetCache::new(root.path());
+        let downloader = AssetDownloader::new(&cache, &transport).with_test_origin(&server.origin);
+        assert!(matches!(
+            downloader.download(&key(), Provider::TheGamesDb, &asset, None),
+            Err(DownloadError::Storage(_))
+        ));
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        assert!(server.paths().is_empty(), "nothing is requested");
+
+        // The partial file is a link to a file outside the cache.
+        let root = tempfile::tempdir().unwrap();
+        let cache = AssetCache::new(root.path());
+        let downloader = AssetDownloader::new(&cache, &transport).with_test_origin(&server.origin);
+        let part = cache.part_path(&key(), Provider::TheGamesDb, &asset);
+        fs::create_dir_all(part.parent().unwrap()).unwrap();
+        let victim = elsewhere.path().join("victim");
+        fs::write(&victim, b"keep me").unwrap();
+        std::os::unix::fs::symlink(&victim, &part).unwrap();
+        assert!(matches!(
+            downloader.download(&key(), Provider::TheGamesDb, &asset, None),
+            Err(DownloadError::Storage(_))
+        ));
+        assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+
+        // A cache at its ceiling starts no download and keeps the queue.
+        let root = tempfile::tempdir().unwrap();
+        let cache = AssetCache::new(root.path()).with_max_total_bytes(150);
+        let downloader = AssetDownloader::new(&cache, &transport).with_test_origin(&server.origin);
+        let second = reference(&server.origin, "/second.png", AssetKind::CoverFront);
+        let third = reference(&server.origin, "/third.png", AssetKind::CoverFront);
+        downloader
+            .download(&key(), Provider::TheGamesDb, &asset, None)
+            .unwrap();
+        downloader
+            .download(&key(), Provider::TheGamesDb, &second, None)
+            .unwrap();
+        assert_eq!(cache.total_bytes(), 216);
+        let before = server.paths().len();
+        assert!(matches!(
+            downloader.download(&key(), Provider::TheGamesDb, &third, None),
+            Err(DownloadError::CacheFull { limit: 150 })
+        ));
+        assert_eq!(server.paths().len(), before);
+        let queue = DownloadQueue::new(root.path());
+        let mut state = DownloadQueueState::default();
+        state.enqueue(&key(), Provider::TheGamesDb, &third);
+        queue.save(&state).unwrap();
+        let report = queue.run(&downloader, 10, 10, None).unwrap();
+        assert_eq!(
+            (report.completed, report.failed, report.deferred),
+            (0, 0, 1)
         );
     }
 

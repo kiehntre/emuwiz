@@ -146,7 +146,7 @@ impl ScrapeProvider for LibretroThumbnails {
             .verified
             .as_ref()
             .map(|verified| verified.name.as_str())
-            .or(evidence.title_hint.as_deref())
+            .or(evidence.sendable_hint())
             .map(str::trim)
             .filter(|name| !name.is_empty())
         else {
@@ -206,7 +206,18 @@ mod tests {
             source: "No-Intro".to_string(),
         });
         evidence.title_hint = hint.map(str::to_string);
+        evidence.send_unverified_name = true;
         evidence
+    }
+
+    #[test]
+    fn a_file_name_is_not_put_in_an_address_unless_the_caller_allows_it() {
+        let mut unverified = evidence(Some("SNES"), None, Some("My Private Dump v3"));
+        unverified.send_unverified_name = false;
+        assert!(matches!(
+            lookup(&unverified),
+            ScrapeOutcome::NotApplicable { .. }
+        ));
     }
 
     #[test]
