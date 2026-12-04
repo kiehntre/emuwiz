@@ -32,7 +32,7 @@ impl FailureNotice {
             Some(report.stderr.as_slice()),
             &Redactor::for_current_user(),
         );
-        (notice.level == NoticeLevel::LaunchFailed).then(|| Self {
+        (notice.level == NoticeLevel::LaunchFailed).then_some(Self {
             headline: notice.headline,
             lines: notice.lines,
             next_step: notice.next_step,
