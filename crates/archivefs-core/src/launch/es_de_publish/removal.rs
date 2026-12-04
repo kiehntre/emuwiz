@@ -735,8 +735,14 @@ pub fn es_de_profile_gamelists(
 ) -> Result<Vec<(PathBuf, Option<PathBuf>)>, EsDePublicationError> {
     let mut lists: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     let mut push = |path: PathBuf, root: Option<PathBuf>| {
-        if !lists.iter().any(|(known, _)| *known == path) {
-            lists.push((path, root));
+        match lists.iter_mut().find(|(known, _)| *known == path) {
+            // The same list again: keep a ROM folder if either knows it.
+            Some((_, known)) => {
+                if known.is_none() {
+                    *known = root;
+                }
+            }
+            None => lists.push((path, root)),
         }
     };
     let settings = &profile.settings_file.path;

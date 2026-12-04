@@ -2136,10 +2136,14 @@ fn undo_checks_the_game_list_of_every_system_not_only_custom_ones() {
         nes_root.is_none(),
         "an unknown ROM folder protects by file name"
     );
-    assert!(
+    // The custom system's list is checked once (with its ROM folder when
+    // ES-DE's settings make it known; this fixture sets none).
+    assert_eq!(
         lists
             .iter()
-            .any(|(path, root)| *path == home.join("gamelists/psx/gamelist.xml") && root.is_some())
+            .filter(|(path, _)| *path == home.join("gamelists/psx/gamelist.xml"))
+            .count(),
+        1
     );
     assert!(
         !lists

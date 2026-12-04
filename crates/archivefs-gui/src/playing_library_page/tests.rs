@@ -1285,8 +1285,12 @@ fn undo_keeps_a_changed_esde_game_list_entry_and_the_link_it_needs() {
     assert_eq!(state.applied().unwrap().state, TransactionState::Applied);
 }
 
+// Owner 2026-12-04 point 5 (replaces the full stop): the list EmuWiz
+// published into can no longer be read. It is left exactly as it is, and
+// the links EmuWiz recorded adding to it are kept (its text no longer
+// showing them is no proof they are free); the result says so.
 #[test]
-fn undo_touches_no_link_when_the_esde_game_list_cannot_be_read() {
+fn undo_keeps_the_links_it_published_when_that_game_list_cannot_be_read() {
     let fixture = Fixture::new("esde-undo-unreadable");
     let (mut state, link, list, _without) = export_with_a_published_game_list(&fixture, &|path| {
         format!("\t<game>\n\t\t<path>{path}</path>\n\t\t<name>Europe</name>\n\t</game>\n")
@@ -1295,9 +1299,13 @@ fn undo_touches_no_link_when_the_esde_game_list_cannot_be_read() {
 
     state.rollback_last();
 
-    assert!(state.apply_error().unwrap().contains("Nothing was undone"));
+    assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
     assert!(link.is_symlink());
     assert_eq!(std::fs::read_to_string(&list).unwrap(), "<gameList><game>");
+    let summary = state.esde_undo_summary().unwrap();
+    assert!(summary.contains("could not be checked"), "{summary}");
+    assert!(summary.contains("Undo them later"), "{summary}");
+    assert_eq!(state.applied().unwrap().state, TransactionState::Applied);
 }
 
 // --- explanation reuses ElectionExplanation, invents nothing new --------

@@ -3724,6 +3724,7 @@ fn esde_gamelist_undo(
     };
     let mut references = publish::EsDeGamelistReferences::default();
     let mut removals = Vec::new();
+    let mut recorded_in_unchecked: Vec<(PathBuf, PathBuf)> = Vec::new();
     for list in record.iter().flat_map(|record| &record.lists) {
         let added: Vec<_> = list
             .added
@@ -3742,6 +3743,13 @@ fn esde_gamelist_undo(
         )
         .map_err(fail)?;
         if !current.unchecked_lists().is_empty() {
+            // EmuWiz put these entries in this list, so it may still point
+            // at their links even if its text no longer shows it: keep them.
+            recorded_in_unchecked.extend(
+                added
+                    .iter()
+                    .map(|entry| (PathBuf::from(&entry.path), list.gamelist_path.clone())),
+            );
             review.unchecked.extend(current.unchecked_lists());
             references.extend(current);
             continue;
@@ -3774,7 +3782,12 @@ fn esde_gamelist_undo(
     // A kept game keeps the tracks or discs its sheet names, too.
     (review.keep, review.unreadable_sheets) = publish::with_companions(
         live.iter()
-            .filter(|link| references.references(link))
+            .filter(|link| {
+                references.references(link)
+                    || recorded_in_unchecked
+                        .iter()
+                        .any(|(recorded, _)| recorded == *link)
+            })
             .map(|link| link.to_path_buf())
             .collect(),
         &live,
@@ -3783,7 +3796,11 @@ fn esde_gamelist_undo(
         if references.checked_references(link) {
             continue;
         }
-        match references.unchecked_reason(link) {
+        let recorded = recorded_in_unchecked
+            .iter()
+            .find(|(recorded, _)| recorded == link)
+            .map(|(_, list)| list.as_path());
+        match recorded.or_else(|| references.unchecked_reason(link)) {
             Some(list) => review
                 .kept_possibly_listed
                 .push((link.clone(), list.to_path_buf())),
