@@ -1455,3 +1455,203 @@ fn a_rate_limited_download_pauses_the_provider_for_the_rest_of_the_run() {
     assert_eq!(report.downloaded, 0);
     assert_eq!(server.paths().len(), 1);
 }
+
+/// The library of the batch tests: `count` games, each with a hash.
+fn library(count: usize) -> Vec<GameEvidence> {
+    (0..count)
+        .map(|index| game(&format!("/games/{index:04}.sfc")))
+        .collect()
+}
+
+/// Runs the next batch (or every batch) of `games` with `scraper`.
+fn run_batches(
+    scraper: &Scraper<'_>,
+    fixture: &Fixture,
+    games: &[GameEvidence],
+    batch_size: usize,
+    all_batches: bool,
+    now: u64,
+) -> super::batches::LibraryRunReport {
+    let name = |game: &GameEvidence| game.key.as_str().to_string();
+    let done = |game: &GameEvidence| {
+        fixture
+            .store
+            .load(&game.key)
+            .is_ok_and(|record| record.has_provider_answers())
+    };
+    let mut item = |game: &GameEvidence| BulkItem {
+        evidence: game.clone(),
+        known: KnownFacts::default(),
+    };
+    scraper
+        .run_library(
+            super::batches::LibraryRun {
+                games,
+                name: &name,
+                done: &done,
+                item: &mut item,
+                selection: "all",
+                batch_size,
+                offset: 0,
+                again: false,
+                all_batches,
+            },
+            &fields_only(GENRE),
+            fixture.root.path(),
+            &|| now,
+            None,
+            &mut |_, _| {},
+        )
+        .unwrap()
+}
+
+fn genre_provider() -> Fake {
+    Fake::new(Provider::TheGamesDb, GENRE, &[], |_| {
+        ScrapeOutcome::Found(vec![candidate(
+            MatchBasis::Hash,
+            "Any",
+            &[(MetadataField::Genre, "Platform")],
+        )])
+    })
+}
+
+fn asked_games(provider: &Fake) -> Vec<String> {
+    provider
+        .calls
+        .borrow()
+        .iter()
+        .map(|call| call.split('|').next().unwrap().to_string())
+        .collect()
+}
+
+/// Owner 2026-12-04: 200 games is the default batch, not a maximum, and a
+/// larger library must still be practical.
+#[test]
+fn a_library_larger_than_a_batch_is_finished_batch_by_batch_without_asking_twice() {
+    assert_eq!(super::batches::DEFAULT_BATCH_SIZE, 200);
+    let games = library(450);
+
+    // One batch per run: each later run continues after the last batch.
+    let fixture = Fixture::new(&["thegamesdb"]);
+    let provider = genre_provider();
+    let scraper = fixture.scraper(vec![&provider]);
+    let sizes: Vec<(usize, bool)> = (0..3)
+        .map(|_| {
+            let report = run_batches(&scraper, &fixture, &games, 200, false, 100);
+            assert!(!report.stopped);
+            (report.games, report.pass_complete)
+        })
+        .collect();
+    assert_eq!(sizes, vec![(200, false), (200, false), (50, true)]);
+    let asked = asked_games(&provider);
+    assert_eq!(asked.len(), 450);
+    assert_eq!(
+        asked
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        450,
+        "no game was asked about twice"
+    );
+    // Everything is done: a further run asks nobody.
+    let report = run_batches(&scraper, &fixture, &games, 200, false, 100);
+    assert_eq!((report.games, report.lookups), (0, 0));
+    assert!(report.pass_complete);
+    assert_eq!(provider.calls(), 450);
+
+    // --all: the same library in one run, three batches.
+    let fixture = Fixture::new(&["thegamesdb"]);
+    let provider = genre_provider();
+    let scraper = fixture.scraper(vec![&provider]);
+    let report = run_batches(&scraper, &fixture, &games, 200, true, 100);
+    assert_eq!(
+        (report.batches, report.games, report.lookups),
+        (3, 450, 450)
+    );
+    assert!(report.pass_complete);
+    assert_eq!(
+        asked_games(&provider)
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        450
+    );
+}
+
+#[test]
+fn a_rate_limit_pause_holds_across_the_batch_boundary_and_into_the_next_run() {
+    let games = library(450);
+    let fixture = Fixture::new(&["thegamesdb"]);
+    let provider = Fake::new(Provider::TheGamesDb, GENRE, &[], {
+        let mut answered = 0;
+        move |_| {
+            answered += 1;
+            if answered == 150 {
+                ScrapeOutcome::RateLimited {
+                    retry_after_seconds: Some(3_600),
+                    detail: "slow down".to_string(),
+                }
+            } else {
+                ScrapeOutcome::Found(vec![candidate(
+                    MatchBasis::Hash,
+                    "Any",
+                    &[(MetadataField::Genre, "Platform")],
+                )])
+            }
+        }
+    });
+
+    // Run 1, --all: limited at game 150 of batch 1; the rest of batch 1
+    // and all of batches 2 and 3 do not ask the paused provider.
+    let scraper = fixture
+        .scraper(vec![&provider])
+        .with_saved_pauses(fixture.root.path())
+        .unwrap();
+    let report = run_batches(&scraper, &fixture, &games, 200, true, 1_000);
+    assert_eq!(report.batches, 3);
+    assert_eq!(provider.calls(), 150, "paused across both batch boundaries");
+    assert_eq!(
+        scraper.paused_until(Provider::TheGamesDb, 1_000),
+        Some(4_600),
+        "the provider's own wait is kept"
+    );
+
+    // Run 2, a new scraper before the wait is over: the saved pause holds.
+    let scraper = fixture
+        .scraper(vec![&provider])
+        .with_saved_pauses(fixture.root.path())
+        .unwrap();
+    let report = run_batches(&scraper, &fixture, &games, 200, false, 2_000);
+    assert_eq!(
+        report.games, 200,
+        "the next pass reaches the games without a result"
+    );
+    assert_eq!(provider.calls(), 150, "nobody asked while paused");
+
+    // Run 3, after the wait: the games still without a result are asked,
+    // each once; the 149 answered games are never asked again.
+    let scraper = fixture
+        .scraper(vec![&provider])
+        .with_saved_pauses(fixture.root.path())
+        .unwrap();
+    assert_eq!(scraper.paused_until(Provider::TheGamesDb, 4_601), None);
+    let report = run_batches(&scraper, &fixture, &games, 200, true, 4_601);
+    assert!(report.pass_complete);
+    let asked = asked_games(&provider);
+    assert_eq!(asked.len(), 150 + 301);
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for key in &asked {
+        *counts.entry(key.as_str()).or_default() += 1;
+    }
+    let twice: Vec<&&str> = counts
+        .iter()
+        .filter(|(_, count)| **count > 1)
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(
+        twice.len(),
+        1,
+        "only the game that met the rate limit is asked again"
+    );
+    assert_eq!(counts.len(), 450);
+}

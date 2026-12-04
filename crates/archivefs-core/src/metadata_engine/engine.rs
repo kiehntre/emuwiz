@@ -9,7 +9,11 @@
 //! not to have leaves that kind missing, and the next provider is tried.
 //!
 //! A bulk run is the same thing over many games with a saved position, so it
-//! can be stopped and continued.
+//! can be stopped and continued. A library larger than one batch is worked
+//! through batch by batch ([`batches`]); a provider's rate-limit pause can be
+//! saved so it holds across batches and runs ([`Scraper::with_saved_pauses`]).
+
+pub mod batches;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,6 +35,9 @@ use super::store::{GameRecord, IDENTITY_FIELDS, MetadataStore, ProviderRecord, R
 use crate::metadata_aggregation::{AssetKind, MetadataField, Provider};
 
 pub const BULK_JOB_FILE_NAME: &str = "bulk-job.json";
+/// Providers paused by a rate limit, with the time each may be asked again.
+pub const PAUSES_FILE_NAME: &str = "provider-pauses.json";
+const MAX_PAUSES_BYTES: u64 = 16 * 1024;
 /// Screenshots kept per provider per game.
 pub const MAX_SCREENSHOTS: usize = 4;
 const DEFAULT_PAUSE_SECONDS: u64 = 60 * 60;
@@ -134,6 +141,8 @@ pub struct Scraper<'a> {
     pub downloader: Option<&'a AssetDownloader<'a>>,
     pub queue: Option<&'a DownloadQueue>,
     paused_until: RefCell<BTreeMap<Provider, u64>>,
+    /// Where pauses are saved, so the next batch or run keeps them.
+    pauses_file: Option<PathBuf>,
 }
 
 impl<'a> Scraper<'a> {
@@ -151,7 +160,44 @@ impl<'a> Scraper<'a> {
             downloader: None,
             queue: None,
             paused_until: RefCell::new(BTreeMap::new()),
+            pauses_file: None,
         }
+    }
+
+    /// Keeps rate-limit pauses in the engine folder: pauses saved by an
+    /// earlier run are honoured, and pauses met in this run are saved, so a
+    /// provider that asked EmuWiz to wait is not asked again by the next
+    /// batch or run before its time.
+    pub fn with_saved_pauses(mut self, engine_root: &Path) -> Result<Self, String> {
+        let path = engine_root.join(PAUSES_FILE_NAME);
+        let saved = super::read_json::<BTreeMap<Provider, u64>>(&path, MAX_PAUSES_BYTES)?
+            .unwrap_or_default();
+        self.paused_until.borrow_mut().extend(saved);
+        self.pauses_file = Some(path);
+        Ok(self)
+    }
+
+    /// When `provider` may be asked again, if it is paused at `now`.
+    pub fn paused_until(&self, provider: Provider, now_unix_seconds: u64) -> Option<u64> {
+        self.paused_until
+            .borrow()
+            .get(&provider)
+            .copied()
+            .filter(|until| *until > now_unix_seconds)
+    }
+
+    fn save_pauses(&self, now_unix_seconds: u64) -> Result<(), String> {
+        let Some(path) = self.pauses_file.as_deref() else {
+            return Ok(());
+        };
+        let current: BTreeMap<Provider, u64> = self
+            .paused_until
+            .borrow()
+            .iter()
+            .filter(|(_, until)| **until > now_unix_seconds)
+            .map(|(provider, until)| (*provider, *until))
+            .collect();
+        super::write_json(path, &current)
     }
 
     pub fn with_downloads(
@@ -253,6 +299,7 @@ impl<'a> Scraper<'a> {
         cancel: Option<&AtomicBool>,
     ) -> Result<ScrapeReport, String> {
         let mut record = self.store.load(&evidence.key)?;
+        let pauses_before = self.paused_until.borrow().clone();
         let mut queue_state = match self.queue {
             Some(queue) => queue.load()?,
             None => DownloadQueueState::default(),
@@ -318,12 +365,7 @@ impl<'a> Scraper<'a> {
                 }
             };
             if needs_lookup {
-                if self
-                    .paused_until
-                    .borrow()
-                    .get(&provider)
-                    .is_some_and(|until| *until > now_unix_seconds)
-                {
+                if self.paused_until(provider, now_unix_seconds).is_some() {
                     report.steps.push((provider, ProviderStep::Paused));
                     continue;
                 }
@@ -407,6 +449,9 @@ impl<'a> Scraper<'a> {
             && queue_state != queue_before
         {
             queue.save(&queue_state)?;
+        }
+        if *self.paused_until.borrow() != pauses_before {
+            self.save_pauses(now_unix_seconds)?;
         }
         if let Some(path) = evidence.local_path.as_deref()
             && !record.is_empty()
@@ -589,13 +634,7 @@ impl<'a> Scraper<'a> {
                 }
                 // The provider asked for a pause (here or in a lookup):
                 // nothing more is requested from it until then.
-                let paused_until = self
-                    .paused_until
-                    .borrow()
-                    .get(&provider)
-                    .copied()
-                    .filter(|until| *until > now_unix_seconds);
-                if let Some(until) = paused_until {
+                if let Some(until) = self.paused_until(provider, now_unix_seconds) {
                     if self.queue.is_some()
                         && queue_state.enqueue_not_before(&record.key, provider, reference, until)
                     {

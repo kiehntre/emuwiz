@@ -17,8 +17,9 @@ use archivefs_core::identity_source::hasheous::client::UreqTransport as Hasheous
 use archivefs_core::identity_source::model::IdentityProvider;
 use archivefs_core::metadata_aggregation::{AggregationInput, AssetKind, MetadataField, Provider};
 use archivefs_core::metadata_engine::assets::{AssetCache, AssetDownloader, DownloadQueue};
+use archivefs_core::metadata_engine::engine::batches::{DEFAULT_BATCH_SIZE, LibraryRun};
 use archivefs_core::metadata_engine::engine::{
-    BulkItem, KnownFacts, ProviderStep, ScrapeReport, ScrapeRequest, Scraper, bulk_job_path,
+    BulkItem, KnownFacts, ProviderStep, ScrapeReport, ScrapeRequest, Scraper,
 };
 use archivefs_core::metadata_engine::evidence::{GameEvidence, GameKey, evidence_from_view};
 use archivefs_core::metadata_engine::http::UreqEngineTransport;
@@ -41,19 +42,23 @@ use archivefs_core::metadata_engine::{default_engine_root, now_unix};
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
 
-const DEFAULT_SCRAPE_LIMIT: usize = 200;
-const MAX_SCRAPE_LIMIT: usize = 100_000;
+/// A sanity bound on one batch, not on a run: `--all` works through any
+/// number of games batch by batch.
+const MAX_BATCH_SIZE: usize = 100_000;
 
 const USAGE: &str = "\
 metadata status
 metadata priority <provider>[,<provider>...]     highest priority first
 metadata enable|disable <provider>
 metadata mode missing-only|refresh
-metadata key-file thegamesdb|steamgriddb <path>|--clear
-metadata scrape [--platform <id>] [--limit <n>] [--offset <n>] [--again] [--file <game>]
-                [--fields-only] [--queue-artwork] [--search-by-file-name]
-    Without --file: the next <n> games (default 200) that have no stored
-    result yet; --again includes games already done; --offset skips games.
+metadata key-file thegamesdb|steamgriddb|hasheous <path>|--clear
+metadata scrape [--platform <id>] [--batch-size <n>] [--all] [--offset <n>] [--again]
+                [--file <game>] [--fields-only] [--queue-artwork] [--search-by-file-name]
+    Without --file: the next batch of <n> games (default 200; any size can be
+    chosen) that have no stored result yet. The next run continues after the
+    last batch; --all keeps going batch by batch until every game is done.
+    A provider that asks EmuWiz to slow down stays paused across batches and
+    runs. --again includes games already done; --offset skips games.
 metadata downloads [--limit <n>]                  continue waiting artwork downloads
 metadata show --file <game>
 metadata set --file <game> <field> <value>        a correction that survives every refresh
@@ -64,7 +69,8 @@ metadata confirm|dismiss --file <game> <provider> review a suggestion
 Options: --root <engine folder>, --database <library database>
 
 What a scrape sends, and to whom:
-  hasheous             the game's MD5, SHA-1 and CRC only
+  hasheous             the game's MD5, SHA-1 and CRC only; your application key if
+                       you set one (optional)
   libretro-thumbnails  the verified catalogue name and the system, as a picture address
   thegamesdb           a game id from Hasheous, or the verified catalogue name without
                        its tags plus the platform; your key
@@ -78,7 +84,7 @@ Its file name is sent to libretro-thumbnails, thegamesdb and steamgriddb only wi
 /// What each provider receives, for `status`.
 fn sent_to(provider: Provider) -> &'static str {
     match provider {
-        Provider::Hasheous => "sent: MD5, SHA-1 and CRC only",
+        Provider::Hasheous => "sent: MD5, SHA-1 and CRC only; your application key if you set one",
         Provider::LibretroThumbnails => "sent: verified catalogue name + system (picture address)",
         Provider::TheGamesDb => {
             "sent: game id from Hasheous, or verified name without tags + platform; your key"
@@ -90,25 +96,6 @@ fn sent_to(provider: Provider) -> &'static str {
         Provider::ScreenScraper => "sent: nothing from the command line",
         _ => "sent: nothing",
     }
-}
-
-/// The next games to work on: up to `limit` of `games`, after skipping
-/// `offset` of them and, unless `again`, every game `done` says already has
-/// a stored result. Without this a limited run would pick the same first
-/// games every time.
-fn next_page<T>(
-    games: impl IntoIterator<Item = T>,
-    limit: usize,
-    offset: usize,
-    again: bool,
-    done: impl Fn(&T) -> bool,
-) -> Vec<T> {
-    games
-        .into_iter()
-        .filter(|game| again || !done(game))
-        .skip(offset)
-        .take(limit)
-        .collect()
 }
 
 struct Context {
@@ -164,6 +151,13 @@ fn status(context: &Context, args: Vec<String>) -> CliResult {
         let setup = match provider {
             Provider::TheGamesDb => key_state(keys.thegamesdb_key_file.as_deref()),
             Provider::SteamGridDb => key_state(keys.steamgriddb_key_file.as_deref()),
+            Provider::Hasheous => match keys.hasheous_key_file.as_deref() {
+                None => {
+                    "no account needed (optional application key: metadata key-file hasheous <path>)"
+                }
+                Some(path) if path.is_file() => "application key file set",
+                Some(_) => "application key file set, but the file is missing; asked without a key",
+            },
             Provider::ScreenScraper => {
                 "account is set in EmuWiz Settings; not used from the command line"
             }
@@ -299,6 +293,7 @@ fn key_file(context: &Context, mut args: Vec<String>) -> CliResult {
     match provider {
         Provider::TheGamesDb => files.thegamesdb_key_file = path,
         Provider::SteamGridDb => files.steamgriddb_key_file = path,
+        Provider::Hasheous => files.hasheous_key_file = path,
         other => return Err(format!("{} does not use a key file", other.label()).into()),
     }
     save_provider_key_files(&context.root, &files)?;
@@ -402,74 +397,86 @@ fn print_report(name: &str, report: &ScrapeReport) {
     }
 }
 
-fn scrape(context: &Context, mut args: Vec<String>) -> CliResult {
-    let platform = take_value(&mut args, "--platform")?;
-    let limit = match take_value(&mut args, "--limit")? {
-        Some(value) => value
-            .parse::<usize>()
-            .map_err(|_| "--limit takes a whole number")?
-            .clamp(1, MAX_SCRAPE_LIMIT),
-        None => DEFAULT_SCRAPE_LIMIT,
-    };
-    let offset = match take_value(&mut args, "--offset")? {
-        Some(value) => value
-            .parse::<usize>()
-            .map_err(|_| "--offset takes a whole number")?,
-        None => 0,
-    };
-    let again = take_flag(&mut args, "--again");
-    let file = take_value(&mut args, "--file")?.map(PathBuf::from);
-    let fields_only = take_flag(&mut args, "--fields-only");
-    let queue_artwork = take_flag(&mut args, "--queue-artwork");
-    let search_by_file_name = take_flag(&mut args, "--search-by-file-name");
-    reject_extra(&args, "scrape")?;
+/// What `metadata scrape` was asked to do.
+#[derive(Debug, PartialEq, Eq)]
+struct ScrapeOptions {
+    platform: Option<String>,
+    batch_size: usize,
+    offset: usize,
+    all_batches: bool,
+    again: bool,
+    file: Option<PathBuf>,
+    fields_only: bool,
+    queue_artwork: bool,
+    search_by_file_name: bool,
+}
+
+impl ScrapeOptions {
+    fn parse(mut args: Vec<String>) -> Result<Self, String> {
+        let platform = take_value(&mut args, "--platform")?;
+        // `--limit` is the older name of `--batch-size`.
+        let size = match take_value(&mut args, "--batch-size")? {
+            Some(value) => Some(value),
+            None => take_value(&mut args, "--limit")?,
+        };
+        let batch_size = match size {
+            Some(value) => value
+                .parse::<usize>()
+                .map_err(|_| "--batch-size takes a whole number")?
+                .clamp(1, MAX_BATCH_SIZE),
+            None => DEFAULT_BATCH_SIZE,
+        };
+        let offset = match take_value(&mut args, "--offset")? {
+            Some(value) => value
+                .parse::<usize>()
+                .map_err(|_| "--offset takes a whole number")?,
+            None => 0,
+        };
+        let options = Self {
+            platform,
+            batch_size,
+            offset,
+            all_batches: take_flag(&mut args, "--all"),
+            again: take_flag(&mut args, "--again"),
+            file: take_value(&mut args, "--file")?.map(PathBuf::from),
+            fields_only: take_flag(&mut args, "--fields-only"),
+            queue_artwork: take_flag(&mut args, "--queue-artwork"),
+            search_by_file_name: take_flag(&mut args, "--search-by-file-name"),
+        };
+        reject_extra(&args, "scrape")?;
+        Ok(options)
+    }
+}
+
+/// The user's Hasheous application key, when one is set and usable.
+/// Without one Hasheous is asked without a key, as it allows; a key file
+/// that cannot be used is reported once (by path and reason, never its
+/// contents) and Hasheous is asked without it.
+fn optional_hasheous_key(path: Option<&Path>) -> Option<ProviderKey> {
+    let path = path?;
+    match ProviderKey::load("Hasheous", Some(path)) {
+        Ok(key) => Some(key),
+        Err(why) => {
+            eprintln!("Hasheous application key not used: {why}. Hasheous is asked without it.");
+            None
+        }
+    }
+}
+
+fn scrape(context: &Context, args: Vec<String>) -> CliResult {
+    let options = ScrapeOptions::parse(args)?;
 
     // One scrape or download run at a time, in any EmuWiz process.
     let _job = archivefs_core::metadata_engine::EngineLock::try_job(&context.root)?;
     let policy = load_policy(&context.root)?;
     let store = MetadataStore::new(&context.root);
-    let mut items = Vec::new();
-    if let Some(file) = &file {
-        items.push(BulkItem {
-            evidence: evidence_for_file(context, file)?,
-            known: KnownFacts::default(),
-        });
-    } else {
-        let database_path = context
-            .database
-            .as_deref()
-            .ok_or("metadata scrape needs the library database")?;
-        let database = archivefs_core::Database::open_read_only(database_path)?;
-        let wanted = database.load_archives()?.into_iter().filter(|archive| {
-            platform
-                .as_deref()
-                .is_none_or(|wanted| archive.platform.as_deref() == Some(wanted))
-        });
-        // A refresh is meant to ask again, so it does not skip done games.
-        let again = again || policy.mode == ScrapeMode::Refresh;
-        for archive in next_page(wanted, limit, offset, again, |archive| {
-            matches!(store.find(None, &archive.absolute_path), Ok(Some(_)))
-        }) {
-            items.push(BulkItem {
-                evidence: evidence_of(&database, &archive),
-                known: KnownFacts::default(),
-            });
-        }
-    }
-    // A file name leaves this machine only when asked for.
-    for item in &mut items {
-        item.evidence.send_unverified_name = search_by_file_name;
-    }
-    if items.is_empty() {
-        println!("No games to scrape.");
-        return Ok(());
-    }
-
     let key_files = load_provider_key_files(&context.root)?;
     let assets = AssetCache::new(&context.root);
     let transport = UreqEngineTransport::new();
     let hasheous_transport = HasheousUreq::default();
-    let hasheous = HasheousBridge::new(&hasheous_transport);
+    let hasheous = HasheousBridge::new(&hasheous_transport).with_client_key(optional_hasheous_key(
+        key_files.hasheous_key_file.as_deref(),
+    ));
     let thumbnails = LibretroThumbnails;
     let thegamesdb = TheGamesDb::new(
         &transport,
@@ -494,48 +501,140 @@ fn scrape(context: &Context, mut args: Vec<String>) -> CliResult {
         vec![&hasheous, &thumbnails, &thegamesdb, &steamgriddb, &romm];
     let downloader = AssetDownloader::new(&assets, &transport);
     let queue = DownloadQueue::new(&context.root);
+    // A provider's rate-limit pause holds across batches and runs.
     let scraper = Scraper::new(&store, &assets, &policy, providers)
-        .with_downloads((!queue_artwork).then_some(&downloader), Some(&queue));
+        .with_downloads(
+            (!options.queue_artwork).then_some(&downloader),
+            Some(&queue),
+        )
+        .with_saved_pauses(&context.root)?;
     let mut request = ScrapeRequest::default();
-    if fields_only {
+    if options.fields_only {
         request.want_assets.clear();
     }
+    let result = scrape_with(context, &options, &scraper, &store, &request);
+    if hasheous.key_refused() {
+        eprintln!(
+            "Hasheous refused the application key, so it was asked without it. \
+             Put a working key in the key file, or remove it with \
+             `metadata key-file hasheous --clear`."
+        );
+    }
+    result
+}
 
-    if let [item] = items.as_slice() {
+fn scrape_with(
+    context: &Context,
+    options: &ScrapeOptions,
+    scraper: &Scraper<'_>,
+    store: &MetadataStore,
+    request: &ScrapeRequest,
+) -> CliResult {
+    if let Some(file) = &options.file {
+        let mut evidence = evidence_for_file(context, file)?;
+        // A file name leaves this machine only when asked for.
+        evidence.send_unverified_name = options.search_by_file_name;
         let report =
-            scraper.scrape_game(&item.evidence, &item.known, &request, now_unix(), None)?;
-        let name = file
-            .as_deref()
-            .map(|file| file.display().to_string())
-            .unwrap_or_else(|| item.evidence.key.as_str().to_string());
-        print_report(&name, &report);
+            scraper.scrape_game(&evidence, &KnownFacts::default(), request, now_unix(), None)?;
+        print_report(&file.display().to_string(), &report);
         return Ok(());
     }
-    let total = items.len();
-    let state = scraper.run_bulk(
-        &items,
-        &request,
-        &bulk_job_path(&context.root),
+    let database_path = context
+        .database
+        .as_deref()
+        .ok_or("metadata scrape needs the library database")?;
+    let database = archivefs_core::Database::open_read_only(database_path)?;
+    let games: Vec<archivefs_core::PersistedArchive> = database
+        .load_archives()?
+        .into_iter()
+        .filter(|archive| {
+            options
+                .platform
+                .as_deref()
+                .is_none_or(|wanted| archive.platform.as_deref() == Some(wanted))
+        })
+        .collect();
+    // A refresh is meant to ask again, so it does not skip done games.
+    let again = options.again || scraper.policy.mode == ScrapeMode::Refresh;
+    let selection = format!(
+        "platform={:?};file-names={}",
+        options.platform, options.search_by_file_name
+    );
+    let name = |archive: &archivefs_core::PersistedArchive| {
+        archive.absolute_path.to_string_lossy().into_owned()
+    };
+    let done = |archive: &archivefs_core::PersistedArchive| {
+        matches!(
+            store.find(None, &archive.absolute_path),
+            Ok(Some(record)) if record.has_provider_answers()
+        )
+    };
+    let mut item = |archive: &archivefs_core::PersistedArchive| {
+        let mut evidence = evidence_of(&database, archive);
+        evidence.send_unverified_name = options.search_by_file_name;
+        BulkItem {
+            evidence,
+            known: KnownFacts::default(),
+        }
+    };
+    let report = scraper.run_library(
+        LibraryRun {
+            games: &games,
+            name: &name,
+            done: &done,
+            item: &mut item,
+            selection: &selection,
+            batch_size: options.batch_size,
+            offset: options.offset,
+            again,
+            all_batches: options.all_batches,
+        },
+        request,
+        &context.root,
         &now_unix,
         None,
-        &mut |state| {
-            if state.next_index % 25 == 0 || state.next_index == total {
-                eprintln!("  {} of {} games", state.next_index, state.total);
+        &mut |batch, state| {
+            if state.next_index % 25 == 0 || state.next_index == state.total {
+                eprintln!(
+                    "  batch {batch}: {} of {} games",
+                    state.next_index, state.total
+                );
             }
         },
     )?;
+    if report.games == 0 && !report.stopped {
+        println!("No games to scrape.");
+        return Ok(());
+    }
     println!(
-        "{} of {} games done: {} provider lookups, {} pictures downloaded, {} queued, {} suggestions to review, {} errors.",
-        state.next_index,
-        state.total,
-        state.lookups,
-        state.downloaded,
-        state.queued,
-        state.suggestions,
-        state.errors
+        "{} games in {} batch(es) of up to {}: {} provider lookups, {} pictures downloaded, {} queued, {} suggestions to review, {} errors.",
+        report.games,
+        report.batches,
+        options.batch_size,
+        report.lookups,
+        report.downloaded,
+        report.queued,
+        report.suggestions,
+        report.errors
     );
-    if !state.finished {
-        println!("Run the same command again to continue.");
+    if report.stopped {
+        println!("Stopped inside a batch. Run the same command again to continue it.");
+    } else if report.pass_complete {
+        println!("Every selected game has now been worked through.");
+    } else {
+        println!(
+            "More games are waiting. Run the same command again for the next batch, \
+             or add --all to keep going batch by batch."
+        );
+    }
+    for provider in scraper.policy.enabled_order() {
+        if let Some(until) = scraper.paused_until(provider, now_unix()) {
+            println!(
+                "{} asked EmuWiz to slow down; it is not asked again for {} more minute(s), in this or any later run.",
+                provider.label(),
+                until.saturating_sub(now_unix()).div_ceil(60)
+            );
+        }
     }
     Ok(())
 }
@@ -877,15 +976,60 @@ mod tests {
         );
     }
 
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|argument| argument.to_string()).collect()
+    }
+
     #[test]
-    fn a_limited_run_moves_on_to_games_not_done_yet() {
-        let games = ["a", "b", "c", "d", "e"];
-        let done = |game: &&str| matches!(*game, "a" | "b" | "d");
-        assert_eq!(next_page(games, 2, 0, false, done), vec!["c", "e"]);
-        assert_eq!(next_page(games, 2, 0, true, done), vec!["a", "b"]);
-        assert_eq!(next_page(games, 2, 3, true, done), vec!["d", "e"]);
-        assert_eq!(next_page(games, 1, 1, false, done), vec!["e"]);
-        assert!(next_page(games, 5, 9, true, done).is_empty());
+    fn a_batch_is_200_games_by_default_and_any_size_can_be_chosen() {
+        assert_eq!(DEFAULT_BATCH_SIZE, 200);
+        let default = ScrapeOptions::parse(Vec::new()).unwrap();
+        assert_eq!(default.batch_size, 200);
+        assert!(!default.all_batches);
+        let larger = ScrapeOptions::parse(strings(&["--batch-size", "5000", "--all"])).unwrap();
+        assert_eq!(larger.batch_size, 5000, "200 is a default, not a maximum");
+        assert!(larger.all_batches);
+        let older_name = ScrapeOptions::parse(strings(&["--limit", "450"])).unwrap();
+        assert_eq!(older_name.batch_size, 450);
+        assert_eq!(
+            ScrapeOptions::parse(strings(&["--batch-size", "0"]))
+                .unwrap()
+                .batch_size,
+            1
+        );
+        assert!(ScrapeOptions::parse(strings(&["--batch-size", "many"])).is_err());
+        assert!(ScrapeOptions::parse(strings(&["--everything"])).is_err());
+    }
+
+    #[test]
+    fn a_hasheous_key_file_is_optional_and_recorded_by_path_only() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(optional_hasheous_key(None).is_none());
+        let key = root.path().join("hasheous-key");
+        // Not shaped like any real key.
+        std::fs::write(&key, "hasheous-test-word\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+            // An unusable file is reported and Hasheous is asked without it.
+            assert!(optional_hasheous_key(Some(&key)).is_none());
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(optional_hasheous_key(Some(&key)).is_some());
+        let key_text = key.display().to_string();
+        run_in(root.path(), &["key-file", "hasheous", &key_text]).unwrap();
+        let saved = std::fs::read_to_string(root.path().join("providers.json")).unwrap();
+        assert!(saved.contains("hasheous-key"));
+        assert!(!saved.contains("hasheous-test-word"));
+        run_in(root.path(), &["status"]).unwrap();
+        run_in(root.path(), &["key-file", "hasheous", "--clear"]).unwrap();
+        assert!(
+            load_provider_key_files(root.path())
+                .unwrap()
+                .hasheous_key_file
+                .is_none()
+        );
     }
 
     #[test]

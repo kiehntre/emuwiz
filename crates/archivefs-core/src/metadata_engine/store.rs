@@ -125,6 +125,14 @@ impl GameRecord {
             && self.manual_assets.is_empty()
     }
 
+    /// True when a provider has answered for this game (a result, a
+    /// suggestion or "not found"): a missing-only bulk run treats the game
+    /// as done. A record holding only the user's corrections, or written
+    /// after a lookup that was rate limited or failed, is not done.
+    pub fn has_provider_answers(&self) -> bool {
+        !self.providers.is_empty() || !self.not_found.is_empty()
+    }
+
     /// Stores a provider's new answer without weakening what is there:
     /// - what the user reviewed (confirmed or dismissed) keeps its state
     ///   against every new answer. When the new answer is for the same
