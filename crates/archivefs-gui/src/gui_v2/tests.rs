@@ -12540,3 +12540,115 @@ fn restoring_a_games_first_cheats_shows_them_on_its_card() {
         vec!["Infinite lives".to_string()]
     );
 }
+
+/// The storage page's RVZ card: preview, one confirm, a worker run with the
+/// (sandboxed) fake converter, the result with Undo, a refusal with its
+/// reason, and a missing converter explained instead of a dead button.
+#[test]
+fn gui_v2_storage_page_offers_a_confirmed_rvz_conversion_with_undo() {
+    use super::storage_recompress::{self as rvz, Offer, tests::Fixture};
+    use super::storage_review::StorageReview;
+    const SIZE: [f32; 2] = [1100.0, 900.0];
+    let fx = Fixture::new();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library = Arc::new(Library::new(vec![archive(1, "Game", Some("GameCube"))]));
+    let review_with = |tool| {
+        Arc::new(StorageReview {
+            total_logical: 64 * 1024,
+            recompress: Offer {
+                candidates: vec![fx.candidate()],
+                candidate_bytes: 64 * 1024,
+                skipped: 1,
+                tool: Some(tool),
+                looked: vec!["/fixture/bin/rom-converto-cli".into()],
+            },
+            ..Default::default()
+        })
+    };
+    let has = |strings: &[String], needle: &str| strings.iter().any(|s| s.contains(needle));
+    app.go(Route::Section(Section::Storage));
+    app.storage.for_library = Arc::as_ptr(&app.library) as usize;
+
+    // No converter: said plainly, with where EmuWiz looked, and no button.
+    app.storage.review = Some(review_with(Err("rom-converto-cli is not installed".into())));
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, rvz::TITLE));
+    assert!(has(&strings, "not known in advance"));
+    assert!(has(&strings, "EmuWiz looked here"));
+    assert!(has(&strings, "/fixture/bin/rom-converto-cli"));
+    assert!(has(&strings, "rom-converto-cli is not installed"));
+    assert!(!has(&strings, "Convert to RVZ"));
+
+    let Some(tool) = fx.tool() else { return };
+    app.storage.review = Some(review_with(Ok(tool)));
+    app.storage.recompress.locations = Some(fx.locations());
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, "1 disc image(s)"));
+    assert!(has(&strings, "Game.iso"));
+    assert!(!has(&strings, "Convert and verify"));
+
+    // The row button only opens the confirmation; nothing starts yet.
+    let strings = text(&click_label(&context, &mut app, SIZE, "Convert to RVZ…"));
+    assert!(has(&strings, "The original is kept."));
+    assert!(has(
+        &strings,
+        "recoverable folder after the copy is verified"
+    ));
+    assert!(app.storage.recompress.job.is_none());
+    assert!(
+        !app.storage
+            .recompress
+            .confirm
+            .as_ref()
+            .unwrap()
+            .move_original
+    );
+    assert_eq!(
+        std::fs::read_dir(fx.dir.path().join("games"))
+            .unwrap()
+            .count(),
+        1
+    );
+
+    // "Not now" closes it without doing anything.
+    click_label(&context, &mut app, SIZE, "Not now");
+    assert!(app.storage.recompress.confirm.is_none() && app.storage.recompress.job.is_none());
+
+    // A refusal is shown with the core's reason.
+    let taken = fx.dir.path().join("games/Game.rvz");
+    std::fs::write(&taken, b"mine").unwrap();
+    click_label(&context, &mut app, SIZE, "Convert to RVZ…");
+    click_label(&context, &mut app, SIZE, "Convert and verify");
+    assert!(app.storage.recompress.job.is_some());
+    pump_until(&context, &mut app, SIZE, |app| {
+        app.storage.recompress.job.is_none()
+    });
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, "already exists"));
+    assert!(has(&strings, "The original was not changed."));
+    assert_eq!(std::fs::read(&taken).unwrap(), b"mine");
+    std::fs::remove_file(&taken).unwrap();
+
+    // Confirmed run: verified result, honest about space, with Undo.
+    click_label(&context, &mut app, SIZE, "Convert to RVZ…");
+    click_label(&context, &mut app, SIZE, "Convert and verify");
+    pump_until(&context, &mut app, SIZE, |app| {
+        app.storage.recompress.job.is_none()
+    });
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(app.storage.recompress.error.is_none(), "{strings:?}");
+    assert!(has(&strings, "restores to the identical original"));
+    assert!(has(&strings, "no space is freed yet"));
+    assert!(taken.is_file());
+    assert_eq!(std::fs::read(&fx.iso).unwrap(), fx.bytes);
+
+    click_label(&context, &mut app, SIZE, "Undo this conversion");
+    pump_until(&context, &mut app, SIZE, |app| {
+        app.storage.recompress.undo_job.is_none()
+    });
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, "Undone."));
+    assert!(!taken.exists());
+    assert_eq!(std::fs::read(&fx.iso).unwrap(), fx.bytes);
+}
