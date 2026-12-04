@@ -126,7 +126,13 @@ pub(super) fn review(cue: &Path, patch: &Path, declared_disc: u32) -> Result<Rev
     };
     let plan = review_saturn_patch(patch, &destination, &binding)
         .map_err(|error| format!("This patch cannot be applied to this disc: {error}"))?;
+    let copy_mib = plan.max_total_bytes() >> 20;
     let mut lines = vec![
+        format!(
+            "Needs about {} MiB free beside the disc for the copy, and about {} MiB of memory while the track file is patched.",
+            copy_mib.max(1),
+            (component.size_bytes.saturating_mul(2) >> 20).max(1)
+        ),
         format!(
             "Patch: {} ({:?}, {} bytes)",
             patch.display(),

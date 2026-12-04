@@ -1,5 +1,6 @@
 use super::*;
 use crate::patch_output_recovery::tree::{TreePatchState, inspect, publish, undo};
+use crate::standalone_patch::{build_standalone_patch_apply_plan, prepare_standalone_patch_output};
 fn var(mut value: u64) -> Vec<u8> {
     let mut encoded = Vec::new();
     loop {
@@ -402,6 +403,58 @@ fn native_ordinal_and_logical_size_policy_refused() {
         .set_len(MAX_SOURCE_BYTES + 1)
         .unwrap();
     assert!(Contents::read(&plan.source, MAX_SOURCE_BYTES).is_err());
+}
+
+#[test]
+fn free_space_is_checked_before_the_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    require_free_space(temp.path(), 0).unwrap();
+    let error = require_free_space(temp.path(), u64::MAX / 2).unwrap_err();
+    assert!(error.to_string().contains("not enough free space"));
+    assert!(require_free_space(&temp.path().join("missing"), 0).is_err());
+}
+
+/// A retail-sized data track: 520 MiB, above the old 512 MiB cap. The source
+/// is sparse, but the copy and the hashing are real (about 0.5 GiB written,
+/// 1.1 GiB of memory, minutes in a debug build), so it runs on request:
+/// `cargo test -- --ignored retail_sized`.
+#[test]
+#[ignore = "writes about 0.5 GiB and needs about 1.1 GiB of memory"]
+fn retail_sized_data_track_above_the_old_cap_is_patched() {
+    use std::os::unix::fs::FileExt;
+    const TRACK_BYTES: u64 = 520 * 1024 * 1024;
+    const { assert!(TRACK_BYTES > 512 * 1024 * 1024 && TRACK_BYTES <= MAX_COMPONENT_BYTES) };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    fs::create_dir(&root).unwrap();
+    let cue = root.join("game.cue");
+    fs::write(
+        &cue,
+        "FILE \"data.bin\" BINARY\n TRACK 01 MODE1/2048\n INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    let data = fs::File::create(root.join("data.bin")).unwrap();
+    data.set_len(TRACK_BYTES).unwrap();
+    data.write_all_at(&system_id(), 0).unwrap();
+    drop(data);
+    // One byte at 3 MiB; IPS output keeps the base length.
+    let patch = temp.path().join("patch.ips");
+    fs::write(&patch, b"PATCH\x30\x00\x00\x00\x01\x33EOF").unwrap();
+    let manifest = inspect_saturn_disc(&cue).unwrap();
+    let destination = temp.path().join("published");
+    let plan = review_saturn_patch(&patch, &destination, &binding(&manifest, &patch)).unwrap();
+    let prepared = plan.prepare().unwrap();
+    publish(&prepared.journal_path).unwrap();
+    let output = fs::File::open(destination.join("data.bin")).unwrap();
+    assert_eq!(output.metadata().unwrap().len(), TRACK_BYTES);
+    let mut byte = [0u8; 1];
+    output.read_exact_at(&mut byte, 0x30_0000).unwrap();
+    assert_eq!(byte, [0x33]);
+    let original = fs::File::open(root.join("data.bin")).unwrap();
+    original.read_exact_at(&mut byte, 0x30_0000).unwrap();
+    assert_eq!(byte, [0], "original unchanged");
+    undo(&prepared.journal_path).unwrap();
+    assert!(!destination.exists());
 }
 
 fn raw_fixture(mode2: bool) -> (tempfile::TempDir, SaturnPatchPlan, PathBuf) {

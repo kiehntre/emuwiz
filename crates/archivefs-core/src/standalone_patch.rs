@@ -28,6 +28,18 @@ pub const MAX_DECLARED_OUTPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Applying is deliberately more conservative than inspection: the first
 /// implementation keeps the selected base and staged result bounded in RAM.
 pub const MAX_APPLY_BYTES: u64 = 512 * 1024 * 1024;
+/// Ceiling for a caller that chooses its own apply limit: one track file of
+/// a CD image. The appliers hold the whole base and the whole result in RAM,
+/// so one apply at this limit needs about 1.6 GiB. Everything else keeps
+/// [`MAX_APPLY_BYTES`].
+pub const MAX_OPTICAL_APPLY_BYTES: u64 = 800 * 1024 * 1024;
+
+fn checked_apply_limit(limit: u64) -> Result<u64, StandalonePatchError> {
+    if limit == 0 || limit > MAX_OPTICAL_APPLY_BYTES {
+        return Err(StandalonePatchError::TooLarge);
+    }
+    Ok(limit)
+}
 
 /// Wall-clock ceiling for one supervised `xdelta3` decode. Decoding a patch
 /// bounded by [`MAX_APPLY_BYTES`] is a seconds-scale operation; a minute is
@@ -385,6 +397,28 @@ pub fn build_standalone_patch_apply_plan_with_header(
     approved_output_root: impl AsRef<Path>,
     header_adjustment: HeaderAdjustment,
 ) -> Result<StandalonePatchApplyPlan, StandalonePatchError> {
+    build_standalone_patch_apply_plan_within(
+        inspection,
+        base_path,
+        output_path,
+        approved_output_root,
+        header_adjustment,
+        MAX_APPLY_BYTES,
+    )
+}
+
+/// The same review with a caller-chosen base size limit, at most
+/// [`MAX_OPTICAL_APPLY_BYTES`]. Pass the same limit to
+/// [`prepare_standalone_patch_output_within`].
+pub fn build_standalone_patch_apply_plan_within(
+    inspection: &StandalonePatchInspection,
+    base_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    approved_output_root: impl AsRef<Path>,
+    header_adjustment: HeaderAdjustment,
+    limit: u64,
+) -> Result<StandalonePatchApplyPlan, StandalonePatchError> {
+    let limit = checked_apply_limit(limit)?;
     if !matches!(
         inspection.format,
         StandalonePatchFormat::Ips
@@ -398,7 +432,7 @@ pub fn build_standalone_patch_apply_plan_with_header(
         ));
     }
     let base = fs::read(base_path.as_ref()).map_err(|e| StandalonePatchError::Io(e.to_string()))?;
-    if base.len() as u64 > MAX_APPLY_BYTES {
+    if base.len() as u64 > limit {
         return Err(StandalonePatchError::TooLarge);
     }
     let base_sha256 = hex_digest(&base);
@@ -640,9 +674,19 @@ pub fn apply_standalone_patch(
 pub fn prepare_standalone_patch_output(
     plan: &StandalonePatchApplyPlan,
 ) -> Result<PreparedPatchOutput, StandalonePatchError> {
+    prepare_standalone_patch_output_within(plan, MAX_APPLY_BYTES)
+}
+
+/// The same verified apply with a caller-chosen limit for the base and the
+/// result, at most [`MAX_OPTICAL_APPLY_BYTES`]. xdelta keeps its own bound.
+pub fn prepare_standalone_patch_output_within(
+    plan: &StandalonePatchApplyPlan,
+    limit: u64,
+) -> Result<PreparedPatchOutput, StandalonePatchError> {
+    let limit = checked_apply_limit(limit)?;
     let base =
         fs::read(&plan.reviewed.base_path).map_err(|e| StandalonePatchError::Io(e.to_string()))?;
-    if base.len() as u64 > MAX_APPLY_BYTES {
+    if base.len() as u64 > limit {
         return Err(StandalonePatchError::TooLarge);
     }
     let base_hash = hex_digest(&base);
@@ -672,9 +716,18 @@ pub fn prepare_standalone_patch_output(
         ));
     }
     let (output, application) = match inspection.format {
-        StandalonePatchFormat::Ips => (apply_ips(patch_input, &patch)?, "EmuWiz IPS applier"),
-        StandalonePatchFormat::Bps => (apply_bps(patch_input, &patch)?, "EmuWiz BPS applier"),
-        StandalonePatchFormat::Ups => (apply_ups(patch_input, &patch)?, "EmuWiz UPS applier"),
+        StandalonePatchFormat::Ips => (
+            apply_ips_within(patch_input, &patch, limit)?,
+            "EmuWiz IPS applier",
+        ),
+        StandalonePatchFormat::Bps => (
+            apply_bps_within(patch_input, &patch, limit)?,
+            "EmuWiz BPS applier",
+        ),
+        StandalonePatchFormat::Ups => (
+            apply_ups_within(patch_input, &patch, limit)?,
+            "EmuWiz UPS applier",
+        ),
         StandalonePatchFormat::Ppf => (apply_ppf3(patch_input, &patch)?, "EmuWiz PPF3 applier"),
         StandalonePatchFormat::XdeltaVcdiff => (
             apply_xdelta3(
@@ -693,7 +746,7 @@ pub fn prepare_standalone_patch_output(
             ));
         }
     };
-    if output.len() as u64 > MAX_APPLY_BYTES {
+    if output.len() as u64 > limit {
         return Err(StandalonePatchError::TooLarge);
     }
     if inspection
@@ -746,7 +799,15 @@ fn map_patch_recovery_error(error: PatchOutputRecoveryError) -> StandalonePatchE
 }
 
 pub(crate) fn apply_ips(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
-    if base.len() as u64 > MAX_APPLY_BYTES || patch.len() > MAX_PATCH_BYTES {
+    apply_ips_within(base, patch, MAX_APPLY_BYTES)
+}
+
+fn apply_ips_within(
+    base: &[u8],
+    patch: &[u8],
+    limit: u64,
+) -> Result<Vec<u8>, StandalonePatchError> {
+    if base.len() as u64 > limit || patch.len() > MAX_PATCH_BYTES {
         return Err(StandalonePatchError::TooLarge);
     }
     // Validate before copying the ROM or applying writes, including calls
@@ -766,7 +827,7 @@ pub(crate) fn apply_ips(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, Standalone
                 let n = ((patch[p] as usize) << 16)
                     | ((patch[p + 1] as usize) << 8)
                     | patch[p + 2] as usize;
-                if n as u64 > MAX_APPLY_BYTES {
+                if n as u64 > limit {
                     return Err(StandalonePatchError::TooLarge);
                 };
                 out.resize(n, 0)
@@ -801,7 +862,7 @@ pub(crate) fn apply_ips(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, Standalone
                 ));
             }
             let end = at + n;
-            if end as u64 > MAX_APPLY_BYTES {
+            if end as u64 > limit {
                 return Err(StandalonePatchError::TooLarge);
             };
             if end > out.len() {
@@ -821,7 +882,7 @@ pub(crate) fn apply_ips(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, Standalone
                 ));
             }
             let end = at + size;
-            if end as u64 > MAX_APPLY_BYTES {
+            if end as u64 > limit {
                 return Err(StandalonePatchError::TooLarge);
             };
             if end > out.len() {
@@ -1097,6 +1158,14 @@ fn find_xdelta3() -> Option<PathBuf> {
 }
 
 pub(crate) fn apply_bps(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
+    apply_bps_within(base, patch, MAX_APPLY_BYTES)
+}
+
+fn apply_bps_within(
+    base: &[u8],
+    patch: &[u8],
+    limit: u64,
+) -> Result<Vec<u8>, StandalonePatchError> {
     if patch.len() < 16 {
         return Err(StandalonePatchError::Malformed("BPS truncated".into()));
     }
@@ -1108,7 +1177,7 @@ pub(crate) fn apply_bps(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, Standalone
     let Some(remaining) = end.checked_sub(p) else {
         return Err(StandalonePatchError::Malformed("BPS truncated".into()));
     };
-    if source != base.len() as u64 || target > MAX_APPLY_BYTES || meta > remaining as u64 {
+    if source != base.len() as u64 || target > limit || meta > remaining as u64 {
         return Err(StandalonePatchError::Malformed("BPS size mismatch".into()));
     }
     // The patch's own checksum is checked before a single action is
@@ -1231,6 +1300,14 @@ pub(crate) fn apply_bps(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, Standalone
 }
 
 fn apply_ups(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
+    apply_ups_within(base, patch, MAX_APPLY_BYTES)
+}
+
+fn apply_ups_within(
+    base: &[u8],
+    patch: &[u8],
+    limit: u64,
+) -> Result<Vec<u8>, StandalonePatchError> {
     if patch.len() < 16 {
         return Err(StandalonePatchError::Malformed("UPS truncated".into()));
     }
@@ -1238,7 +1315,7 @@ fn apply_ups(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError>
     let mut p = 4;
     let s = read_var(patch, &mut p).map_err(|e| StandalonePatchError::Malformed(e.into()))?;
     let t = read_var(patch, &mut p).map_err(|e| StandalonePatchError::Malformed(e.into()))?;
-    if s != base.len() as u64 || t > MAX_APPLY_BYTES {
+    if s != base.len() as u64 || t > limit {
         return Err(StandalonePatchError::Malformed("UPS size mismatch".into()));
     }
     if crc32(&patch[..end + 8]) != u32::from_le_bytes(patch[end + 8..].try_into().unwrap()) {
@@ -1841,6 +1918,33 @@ mod tests {
         body.extend(var(0));
         let patch = bps(base.len() as u64, base.len() as u64, &body);
         assert_eq!(apply_bps(&base, &patch).unwrap(), base);
+    }
+
+    /// A caller-chosen apply limit is enforced by the appliers themselves
+    /// and can never exceed the optical ceiling; the default stays 512 MiB.
+    #[test]
+    fn a_chosen_apply_limit_is_enforced_and_capped() {
+        let base = [7u8; 16];
+        let ips = b"PATCH\x00\x00\x04\x00\x01\x09EOF";
+        let mut patched = base;
+        patched[4] = 9;
+        assert_eq!(apply_ips_within(&base, ips, 16).unwrap(), patched);
+        assert_eq!(apply_ips(&base, ips).unwrap(), patched);
+        assert_eq!(
+            apply_ips_within(&base, ips, 15),
+            Err(StandalonePatchError::TooLarge)
+        );
+        let identity = bps(16, 16, &action(0, 16));
+        assert_eq!(apply_bps_within(&base, &identity, 16).unwrap(), base);
+        assert!(apply_bps_within(&base, &identity, 15).is_err());
+        assert_eq!(checked_apply_limit(MAX_OPTICAL_APPLY_BYTES), Ok(800 << 20));
+        for refused in [0, MAX_OPTICAL_APPLY_BYTES + 1, u64::MAX] {
+            assert_eq!(
+                checked_apply_limit(refused),
+                Err(StandalonePatchError::TooLarge)
+            );
+        }
+        assert_eq!(MAX_APPLY_BYTES, 512 << 20);
     }
 
     #[test]
