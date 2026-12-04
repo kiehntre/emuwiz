@@ -1,5 +1,10 @@
 //! Fresh Mesen preflight: re-discovers the profile and revalidates both exact
 //! files immediately before `Command::new`, without a shell or env changes.
+//!
+//! The version evidence the person recorded with the explicit check
+//! ([`super::mesen_version`]) is part of the request: the preflight requires
+//! it to name the bound executable, to be Mesen 2, and to hash to the bytes
+//! that are about to run. Re-discovery alone cannot supply it.
 use crate::launch::mesen_command::{
     MESEN_DO_NOT_SAVE_SETTINGS, MESEN_SUPPORTED_PLATFORM_IDS, direct_mesen_extension,
 };
@@ -23,6 +28,8 @@ pub struct MesenLaunchRequest {
     pub executable_identity: CapturedFileIdentity,
     pub config_identity: CapturedFileIdentity,
     pub expected_firmware_sha256: Option<String>,
+    /// The recorded explicit version check of `expected_executable`.
+    pub version_evidence: crate::launch::version_probe::VersionEvidence,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MesenLaunchPreflightErrorKind {
@@ -176,6 +183,20 @@ pub fn preflight_mesen_launch(
             "executable changed since authorization",
         ));
     }
+    if r.version_evidence.executable != b.executable
+        || !crate::launch::mesen_version::is_supported(&r.version_evidence)
+    {
+        return Err(err(
+            MesenLaunchPreflightErrorKind::UnsupportedExecutable,
+            "the recorded Mesen version check does not establish Mesen 2 for this executable",
+        ));
+    }
+    if !r.version_evidence.bytes_match(&b.executable) {
+        return Err(err(
+            MesenLaunchPreflightErrorKind::UnsupportedExecutable,
+            "the Mesen program changed since its version was checked; check its version again",
+        ));
+    }
     crate::launch::mesen_nes::validate_mesen_profile_binding(&p, roots, &b.executable)
         .map_err(|e| err(MesenLaunchPreflightErrorKind::ConfigurationChanged, e))?;
     if r.expected_platform_id == "NES" {
@@ -241,6 +262,26 @@ mod tests {
         x.set_mode(0o755);
         fs::set_permissions(p, x).unwrap()
     }
+    fn evidence(exe: &Path, version: &str) -> crate::launch::version_probe::VersionEvidence {
+        use crate::launch::version_probe::{
+            ExecutableStamp, VersionEvidence, VersionSource, hash_regular_file, hex,
+        };
+        VersionEvidence {
+            executable: exe.into(),
+            version: version.into(),
+            sha256: hash_regular_file(exe)
+                .map(|sha| hex(&sha))
+                .unwrap_or_default(),
+            stamp: ExecutableStamp::of_path(exe).unwrap_or(ExecutableStamp {
+                device: 0,
+                inode: 0,
+                size: 0,
+                modified_seconds: 0,
+                modified_nanos: 0,
+            }),
+            source: VersionSource::SelfReportedEmbeddedMetadata,
+        }
+    }
     #[test]
     fn missing_or_stale_executable_is_refused() {
         let d = tempdir().unwrap();
@@ -283,12 +324,52 @@ mod tests {
             executable_identity: meta(&exe),
             config_identity: meta(&cfg),
             expected_firmware_sha256: None,
+            version_evidence: evidence(&exe, "2.1.1"),
         };
         let id = CanonicalIdentityStatus::Resolved(crate::launch::planning::ResolvedIdentity {
             platform_id: "NES".into(),
             game_key: r.expected_game_key.clone(),
         });
         assert!(preflight_mesen_launch(&r, &roots, &id).is_ok());
+        // Version evidence that is not Mesen 2, names another file, or does
+        // not hash to the bytes about to run is refused at click time.
+        for bad in [
+            evidence(&exe, "1.9.0"),
+            evidence(&d.path().join("other/Mesen"), "2.1.1"),
+            crate::launch::version_probe::VersionEvidence {
+                sha256: "00".repeat(32),
+                ..evidence(&exe, "2.1.1")
+            },
+        ] {
+            let request = MesenLaunchRequest {
+                version_evidence: bad,
+                ..r.clone()
+            };
+            assert_eq!(
+                preflight_mesen_launch(&request, &roots, &id)
+                    .unwrap_err()
+                    .kind,
+                MesenLaunchPreflightErrorKind::UnsupportedExecutable
+            );
+        }
+        // Settings changed to a forwarding profile since authorization.
+        fs::write(&cfg, br#"{"Preferences":{"SingleInstance":true}}"#).unwrap();
+        assert_eq!(
+            preflight_mesen_launch(&r, &roots, &id).unwrap_err().kind,
+            MesenLaunchPreflightErrorKind::ConfigurationChanged
+        );
+        fs::write(&cfg, br#"{"Preferences":{"SingleInstance":false}}"#).unwrap();
+        let r = MesenLaunchRequest {
+            config_identity: meta(&cfg),
+            ..r
+        };
+        assert!(preflight_mesen_launch(&r, &roots, &id).is_ok());
+        // The program replaced after Play was offered.
+        fs::write(&exe, b"yy").unwrap();
+        assert_eq!(
+            preflight_mesen_launch(&r, &roots, &id).unwrap_err().kind,
+            MesenLaunchPreflightErrorKind::BindingDrift
+        );
         fs::remove_file(&exe).unwrap();
         assert_eq!(
             preflight_mesen_launch(&r, &roots, &id).unwrap_err().kind,
@@ -346,6 +427,7 @@ mod tests {
             executable_identity: meta(&root.join("Mesen")),
             config_identity: meta(&cfg),
             expected_firmware_sha256: None,
+            version_evidence: evidence(&root.join("Mesen"), "2.1.1"),
         };
         assert_eq!(
             preflight_mesen_launch(&request, &roots, &identity)

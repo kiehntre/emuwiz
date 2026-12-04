@@ -250,15 +250,6 @@ pub enum DiscoveredStandaloneProfile<'a> {
         executable: Option<&'a Path>,
         set: Option<&'a FbneoSetEvidence>,
     },
-    /// The user's native Atari800 setup, already resolved by
-    /// `crate::launch::atari800_setup::resolve_setup` (see its
-    /// `Atari800Resolution::standalone_input`). The projection borrows that
-    /// result unchanged: an unbound or changed OS ROM arrives here as
-    /// `FirmwareReadiness::Missing` and becomes a blocker, and bound ROMs are
-    /// only ever `PresentUnverified`.
-    Atari800 {
-        profile: &'a StandaloneProfileInput,
-    },
 }
 
 impl<'a> DiscoveredStandaloneProfile<'a> {
@@ -474,19 +465,6 @@ fn project_standalone_profiles(input: &LaunchPlanResults<'_>) -> Vec<StandaloneP
         .standalone_profiles
         .iter()
         .filter_map(|source| match source {
-            // ATR only: other Atari 8-bit formats are not a native candidate.
-            DiscoveredStandaloneProfile::Atari800 { profile }
-                if profile.adapter_id == "atari800"
-                    && matches!(input.identity, CanonicalIdentityStatus::Resolved(identity)
-                        if identity.platform_id == "Atari 8-bit")
-                    && input.content.resolved_path.as_deref().is_some_and(|path| {
-                        path.extension()
-                            .is_some_and(|extension| extension.eq_ignore_ascii_case("atr"))
-                    }) =>
-            {
-                Some((*profile).clone())
-            }
-            DiscoveredStandaloneProfile::Atari800 { .. } => None,
             DiscoveredStandaloneProfile::DuckStation { profile, bios }
                 if authorized(project_duckstation_launch_input(
                     input.verified_identity_facts,
@@ -2841,6 +2819,18 @@ mod tests {
     }
 
     // --- Atari800 (Atari 8-bit) ---
+    //
+    // Blue hands the resolved setup's `StandaloneProfileInput` straight to
+    // `build_launch_plan`; the ATR-only rule lives once, in `planning.rs`.
+
+    fn native_plan(
+        identity: &CanonicalIdentityStatus,
+        content: &LaunchContentRef,
+        profiles: &[StandaloneProfileInput],
+        retroarch: &RetroArchEnvironmentReport,
+    ) -> LaunchPlan {
+        build_launch_plan(identity, content, profiles, retroarch, &[])
+    }
 
     fn atari800_input(eligible: bool, firmware: FirmwareReadiness) -> StandaloneProfileInput {
         StandaloneProfileInput {
@@ -2865,14 +2855,7 @@ mod tests {
             (false, FirmwareReadiness::Unknown, LaunchReadiness::Blocked),
         ] {
             let input = atari800_input(eligible, firmware);
-            let profiles = [DiscoveredStandaloneProfile::Atari800 { profile: &input }];
-            let plan = plan(
-                &identity,
-                &[],
-                &atr_content(),
-                &profiles,
-                &empty_retroarch(),
-            );
+            let plan = native_plan(&identity, &atr_content(), &[input], &empty_retroarch());
             assert_eq!(plan.candidates.len(), 1);
             assert!(matches!(
                 plan.candidates[0].target,
@@ -2889,18 +2872,16 @@ mod tests {
     #[test]
     fn atari800_is_never_a_candidate_for_the_5200_or_an_unresolved_game() {
         let input = atari800_input(true, FirmwareReadiness::PresentUnverified);
-        let profiles = [DiscoveredStandaloneProfile::Atari800 { profile: &input }];
         for identity in [
             resolved("Atari5200", "a52sha"),
             resolved("Atari2600", "a26sha"),
             CanonicalIdentityStatus::Unknown,
             CanonicalIdentityStatus::Conflicting,
         ] {
-            let plan = plan(
+            let plan = native_plan(
                 &identity,
-                &[],
                 &atr_content(),
-                &profiles,
+                std::slice::from_ref(&input),
                 &empty_retroarch(),
             );
             assert!(
@@ -2966,18 +2947,16 @@ mod tests {
         native: Option<FirmwareReadiness>,
         retroarch: &RetroArchEnvironmentReport,
     ) -> LaunchPlan {
-        let input = native.map(|firmware| {
-            atari800_input(firmware == FirmwareReadiness::PresentUnverified, firmware)
-        });
-        let profiles: Vec<_> = input
-            .iter()
-            .map(|profile| DiscoveredStandaloneProfile::Atari800 { profile })
+        let input: Vec<_> = native
+            .map(|firmware| {
+                atari800_input(firmware == FirmwareReadiness::PresentUnverified, firmware)
+            })
+            .into_iter()
             .collect();
-        plan(
+        native_plan(
             &resolved("Atari 8-bit", "atrsha"),
-            &[],
             &atr_content(),
-            &profiles,
+            &input,
             retroarch,
         )
     }
@@ -3169,8 +3148,6 @@ mod tests {
 
     #[test]
     fn native_atari800_is_not_a_candidate_for_other_atari_8bit_formats() {
-        let input = atari800_input(true, FirmwareReadiness::PresentUnverified);
-        let profiles = [DiscoveredStandaloneProfile::Atari800 { profile: &input }];
         for name in [
             "/library/a.xex",
             "/library/a.xfd",
@@ -3179,16 +3156,8 @@ mod tests {
         ] {
             let mut content = atr_content();
             content.resolved_path = Some(PathBuf::from(name));
-            let plan = plan(
-                &resolved("Atari 8-bit", "sha"),
-                &[],
-                &content,
-                &profiles,
-                &empty_retroarch(),
-            );
-            assert!(!plan.candidates.iter().any(is_native_atari800), "{name}");
-            // The same holds for callers that hand the planner the profile
-            // directly, as Blue's own scan does, ready or not.
+            // Blue hands the planner the profile directly; ready or not, a
+            // non-ATR file never gets a native candidate.
             for eligible in [true, false] {
                 let direct = build_launch_plan(
                     &resolved("Atari 8-bit", "sha"),

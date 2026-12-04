@@ -1,0 +1,357 @@
+//! Selected NES/FDS launch through Core's native Mesen 2 preflight.
+//!
+//! Mesen is opt-in: Play uses it only as the chosen route or the sole ready
+//! one (see `gamer_play_action`). Everything is rechecked at click time:
+//! the profile is rediscovered, the recorded version check must still name
+//! the bound program and hash to its bytes, the settings contract and the
+//! FDS BIOS are read again, and Core's `preflight_mesen_launch` re-verifies
+//! the content and its identity immediately before spawning.
+//!
+//! Isolation, stated plainly: Mesen runs with the person's own Mesen profile
+//! (the one Mesen itself would pick), with `--doNotSaveSettings` and with
+//! overwriting the original ROM and automatic patches switched off. EmuWiz
+//! never writes that profile. Mesen itself can still write into it (it
+//! extracts its libraries there on start, and keeps save data and battery
+//! files there); that is not prevented or proven absent.
+use super::*;
+use archivefs_core::launch::mesen_version::{
+    apply_version_evidence, current_evidence, is_supported, read_embedded_mesen_version,
+    record_version_evidence, store_path_from_environment,
+};
+use archivefs_core::launch::process_spawn::{CapturedFileIdentity, WatchedProcess};
+use archivefs_core::launch::{MesenLaunchRequest, preflight_mesen_launch, spawn_mesen};
+use archivefs_core::patch_manager::{
+    MesenProfileDiscoveryRoots, discover_mesen_profiles, resolve_mesen_native_launch_binding,
+};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Mutex, OnceLock};
+
+/// Shown wherever Mesen Play is offered.
+pub(crate) const LIMITATION: &str = "Mesen 2 starts with your own Mesen profile, without saving settings, with original-ROM overwriting and automatic patches off. EmuWiz never writes that profile, but Mesen itself keeps its libraries and save data there. Its version is the one the program file states about itself, not proof it is genuine. EmuWiz cannot confirm the game runs.";
+
+#[derive(Clone)]
+pub(crate) struct Request {
+    plan: LaunchPlan,
+    candidate: LaunchCandidate,
+    content_identity: CapturedFileIdentity,
+}
+
+fn is_fds(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("fds"))
+}
+
+impl Request {
+    fn offer(plan: &LaunchPlan, candidate: &LaunchCandidate) -> Result<Self, String> {
+        if !matches!(
+            candidate.target,
+            LaunchTarget::Standalone {
+                adapter_id: "mesen",
+                ..
+            }
+        ) {
+            return Err("The selected candidate is not native Mesen.".into());
+        }
+        if candidate.readiness != LaunchReadiness::Ready
+            || !candidate.blockers.is_empty()
+            || !candidate.warnings.is_empty()
+            || candidate.content.requires_mount
+            || candidate.content.container != Some(LaunchContainerKind::PlainFile)
+        {
+            return Err("Only a ready, direct NES cartridge or FDS disk can launch in Mesen. Resolve the listed blockers first.".into());
+        }
+        if plan.platform_id.as_deref() != Some("NES") || plan.game_key.is_none() {
+            return Err("A resolved NES identity is required. Recheck this game.".into());
+        }
+        let path = candidate
+            .content
+            .resolved_path
+            .as_deref()
+            .ok_or("No direct NES file path is available.")?;
+        if !path.is_absolute()
+            || !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("nes") || e.eq_ignore_ascii_case("fds"))
+        {
+            return Err(
+                "Mesen launch accepts only a direct .nes or .fds file; archives are unsupported."
+                    .into(),
+            );
+        }
+        if is_fds(path) && candidate.firmware != FirmwareReadiness::Verified {
+            return Err("This FDS disk needs a verified Famicom Disk System BIOS in Mesen's Firmware folder.".into());
+        }
+        Ok(Self {
+            plan: plan.clone(),
+            candidate: candidate.clone(),
+            content_identity: capture(path)?,
+        })
+    }
+
+    pub(crate) fn key(&self) -> (PathBuf, String) {
+        (
+            self.candidate
+                .content
+                .resolved_path
+                .clone()
+                .unwrap_or_default(),
+            "mesen".into(),
+        )
+    }
+
+    pub(crate) fn execute(self) -> Result<WatchedProcess, String> {
+        let roots = MesenProfileDiscoveryRoots::from_environment()
+            .map_err(|error| format!("Mesen setup could not be located: {error}"))?;
+        let store = crate::emulator_setup::mesen::load_store()?;
+        self.execute_with(roots, &store)
+    }
+
+    fn execute_with(
+        self,
+        mut roots: MesenProfileDiscoveryRoots,
+        store: &[archivefs_core::launch::version_probe::VersionEvidence],
+    ) -> Result<WatchedProcess, String> {
+        let request = self.launch_request(&mut roots, store)?;
+        let identity =
+            CanonicalIdentityStatus::Resolved(archivefs_core::launch::ResolvedIdentity {
+                platform_id: "NES".into(),
+                game_key: request.expected_game_key.clone(),
+            });
+        let command = preflight_mesen_launch(&request, &roots, &identity).map_err(|error| {
+            format!(
+                "Mesen was not started: {}. Recheck this game and the Mesen setup.",
+                error.detail
+            )
+        })?;
+        spawn_mesen(&command).map_err(|error| format!("Mesen could not start: {error}"))
+    }
+
+    /// The exact request Core preflights, built from a fresh rediscovery
+    /// that is given the same recorded version checks as the readiness view.
+    fn launch_request(
+        &self,
+        roots: &mut MesenProfileDiscoveryRoots,
+        store: &[archivefs_core::launch::version_probe::VersionEvidence],
+    ) -> Result<MesenLaunchRequest, String> {
+        let LaunchTarget::Standalone { profile_id, .. } = &self.candidate.target else {
+            return Err("Mesen profile binding is no longer available.".into());
+        };
+        let path = self
+            .candidate
+            .content
+            .resolved_path
+            .as_ref()
+            .ok_or("NES file path is unavailable.")?;
+        apply_version_evidence(roots, store);
+        let profile = discover_mesen_profiles(roots)
+            .profiles
+            .into_iter()
+            .find(|profile| &profile.profile_id == profile_id)
+            .ok_or("The selected Mesen profile was not rediscovered. Recheck emulator setup.")?;
+        let binding =
+            resolve_mesen_native_launch_binding(&profile).map_err(|error| error.detail)?;
+        let evidence = current_evidence(store, &binding.executable)
+            .filter(|evidence| is_supported(evidence))
+            .ok_or("The Mesen program changed or its version was not checked. Check the Mesen version again.")?
+            .clone();
+        let firmware =
+            archivefs_core::launch::mesen_nes::inspect_mesen_nes_firmware(&profile, path);
+        Ok(MesenLaunchRequest {
+            selected_content_path: path.clone(),
+            expected_platform_id: "NES".into(),
+            expected_game_key: self
+                .plan
+                .game_key
+                .clone()
+                .ok_or("Game identity is unresolved.")?,
+            profile_id: profile_id.clone(),
+            expected_executable: binding.executable.clone(),
+            content_identity: self.content_identity,
+            executable_identity: capture(&binding.executable)?,
+            config_identity: capture(&profile.config_path)?,
+            expected_firmware_sha256: firmware.firmware_sha256,
+            version_evidence: evidence,
+        })
+    }
+}
+
+fn capture(path: &Path) -> Result<CapturedFileIdentity, String> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err("Mesen content, settings or program is not a regular non-symlink file.".into());
+    }
+    Ok(CapturedFileIdentity::capture(&metadata))
+}
+
+pub(super) fn offer_for(
+    plan: &LaunchPlan,
+    candidate: &LaunchCandidate,
+) -> Option<Result<Request, String>> {
+    matches!(
+        candidate.target,
+        LaunchTarget::Standalone {
+            adapter_id: "mesen",
+            ..
+        }
+    )
+    .then(|| Request::offer(plan, candidate))
+}
+
+/// The explicit "Check Mesen version" action: one at a time, on a worker.
+struct VersionCheck {
+    running: Option<Receiver<String>>,
+    message: Option<String>,
+}
+
+fn version_check() -> &'static Mutex<VersionCheck> {
+    static CHECK: OnceLock<Mutex<VersionCheck>> = OnceLock::new();
+    CHECK.get_or_init(|| {
+        Mutex::new(VersionCheck {
+            running: None,
+            message: None,
+        })
+    })
+}
+
+/// Finds the Mesen programs discovery would bind, reads each one's embedded
+/// version without running it, and records the result in EmuWiz's own
+/// store. Returns one line per program for the person.
+fn check_versions(roots: &MesenProfileDiscoveryRoots, store_path: &Path) -> Result<String, String> {
+    let mut executables: Vec<PathBuf> = discover_mesen_profiles(roots)
+        .profiles
+        .iter()
+        .flat_map(|profile| profile.executable_candidates.iter().map(|e| e.path.clone()))
+        .collect();
+    executables.sort();
+    executables.dedup();
+    if executables.is_empty() {
+        return Err(
+            "No Mesen program was found on PATH next to a Mesen profile. Nothing was checked."
+                .into(),
+        );
+    }
+    let mut lines = Vec::new();
+    for executable in executables {
+        match read_embedded_mesen_version(&executable) {
+            Ok(evidence) => {
+                let line = format!(
+                    "{}: Mesen {} ({}){}",
+                    executable.display(),
+                    evidence.version,
+                    evidence.source.label(),
+                    if is_supported(&evidence) {
+                        ""
+                    } else {
+                        "; only Mesen 2 can launch"
+                    }
+                );
+                record_version_evidence(store_path, evidence)?;
+                lines.push(line);
+            }
+            Err(error) => lines.push(format!("{}: {error}", executable.display())),
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+fn start_version_check(ui: &egui::Ui) {
+    let Ok(mut check) = version_check().lock() else {
+        return;
+    };
+    if check.running.is_some() {
+        return;
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    check.running = Some(receiver);
+    check.message = None;
+    let context = ui.ctx().clone();
+    std::thread::spawn(move || {
+        let result = MesenProfileDiscoveryRoots::from_environment()
+            .map_err(|error| error.to_string())
+            .and_then(|roots| check_versions(&roots, &store_path_from_environment()?));
+        let _ = sender.send(result.unwrap_or_else(|error| error));
+        context.request_repaint();
+    });
+}
+
+/// The "Check Mesen version" button and its last answer. Pressing it is the
+/// only way version evidence is created; drawing never reads the program.
+fn show_version_check(ui: &mut egui::Ui) {
+    let Ok(mut check) = version_check().lock() else {
+        return;
+    };
+    if let Some(receiver) = &check.running {
+        match receiver.try_recv() {
+            Ok(message) => {
+                check.message = Some(message);
+                check.running = None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                check.message = Some(
+                    "The Mesen version check stopped unexpectedly. Nothing was recorded.".into(),
+                );
+                check.running = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+    let running = check.running.is_some();
+    let message = check.message.clone();
+    drop(check);
+    if running {
+        ui.small("Reading the Mesen program file… (Mesen is not run)");
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(200));
+    } else if ui
+        .button("Check Mesen version")
+        .on_hover_text("Reads the version stored in the Mesen program file. Mesen is not started and nothing in its profile is changed.")
+        .clicked()
+    {
+        start_version_check(ui);
+    }
+    if let Some(message) = message {
+        ui.small(message);
+    }
+}
+
+pub(super) fn show_offer(
+    ui: &mut egui::Ui,
+    state: &mut StandaloneLaunchState,
+    offer: Result<Request, String>,
+) {
+    ui.add_space(6.0);
+    match offer {
+        Ok(request) => {
+            ui.small(LIMITATION);
+            show_version_check(ui);
+            super::show_standalone_launch_action(ui, state, StandaloneLaunchRequest::Mesen(request))
+        }
+        Err(reason) => {
+            ui.colored_label(ui.visuals().warn_fg_color, reason);
+            show_version_check(ui);
+        }
+    }
+}
+
+pub(super) fn show_running(ui: &mut egui::Ui, process: &WatchedProcess) {
+    ui.small(format!("Mesen running · PID {}", process.pid));
+    ui.small("Starting the process does not prove the game ran.");
+}
+
+pub(super) fn show_exited(ui: &mut egui::Ui, process: &mut WatchedProcess) {
+    if let Some(report) = process.poll() {
+        ui.label(super::exit_line("Mesen", report));
+    }
+}
+
+pub(super) fn exit_failure(
+    report: &archivefs_core::launch::process_spawn::ProcessExitReport,
+) -> Option<String> {
+    match &report.status {
+        Ok(status) if status.success() => None,
+        _ => Some(super::exit_line("Mesen", report)),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests;

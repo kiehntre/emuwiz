@@ -137,3 +137,60 @@ Focused existing-binary regressions were rerun with private HOME/XDG/TMP/PATH:
 not a new native build or runtime emulator certification. Fresh source,
 release metadata, binary hashes, logs and independent review are retained in
 `/home/davedap/emuwiz-audit-ledger/2026-10-18-mesen-native-contract/`.
+
+## Blue Play enabled for NES (issue #365, NATIVE-753, 2026-12-04)
+
+Native Mesen 2 NES/FDS launch is now wired as an opt-in Blue route
+(`launch_readiness_page/mesen.rs`, `StandaloneLaunchRequest::Mesen`). It never
+takes over a working route: like Atari800 it is in the planner's
+`OPT_IN_STANDALONE_ADAPTERS`, so Play uses it only when chosen or when it is
+the sole ready route.
+
+**Version evidence without running Mesen.** Running the official Linux x64
+2.1.1 executable with `--version` in a scratch profile with no display was
+measured: it extracted `MesenCore.so`, `libSkiaSharp.so`,
+`libHarfBuzzSharp.so`, `MesenNesDB.txt` and Satellaview data into the profile
+and then aborted with `XOpenDisplay failed`. A version probe is therefore not
+safe. `launch::mesen_version::read_embedded_mesen_version` instead reads the
+NativeAOT build's embedded assembly attributes (copyright naming Mesen's
+author, `2.1.1`, `2.1.1+<commit>`) through the same descriptor pin as the
+shared probe (`launch::version_probe`), in one hashing pass. Nothing is
+executed or written. The result is labelled self-reported, bound to the
+file's SHA-256 and metadata stamp, and kept in EmuWiz's own
+`mesen_version_evidence.json` (config folder), never in Mesen's profile. It
+is created only by the explicit "Check Mesen version" button; readiness uses
+an entry only while the stamp matches, and the click-time preflight requires
+the bytes to hash to the recorded SHA-256.
+
+**Typed settings contract.** The one-key allowlist is replaced by
+`mesen_nes::validate_mesen_settings`: a JSON object; `Preferences.SingleInstance`
+exactly `false`; known sections with the types Mesen deserializes (sections
+objects, `Version` text, `Preferences.Override*` booleans, `*Folder` text);
+any firmware-folder key refused, because Mesen 2 reads firmware only from
+`<profile>/Firmware` (`mesen_firmware_directory`), the folder the FDS BIOS
+check inspects. Unrelated keys are ignored. Residual risk: EmuWiz does not
+recreate Mesen's complete typed schema, so a hand-edited value of an unknown
+key with a wrong type could still make Mesen fall back to defaults.
+
+**Isolation, stated plainly.** Mesen runs with the person's own profile (the
+one Mesen itself selects), `--doNotSaveSettings`, original-ROM overwriting and
+automatic patches off. EmuWiz never writes that profile. Mesen itself still
+writes into it (dependency extraction on start, save data, a settings backup
+if its loader rejects the file). That is not prevented and not proven absent.
+FDS without a verified BIOS stays a visible blocker.
+
+**Real-binary status (2026-12-04): NOT accepted.** Official Mesen 2.1.1 on this
+host (Ubuntu 24.04) aborts with `std::bad_cast` as it loads its emulation core,
+in a scratch profile, with or without EmuWiz. The backtrace (gdb, scratch
+sandbox) is in a static initializer of `MesenCore.so`
+(`_GLOBAL__sub_I_Base6502Assembler.cpp` compiling a `std::regex`, failing in
+`use_facet<collate<char>>`) during `dlopen`. `MesenCore.so` links its own copy
+of libstdc++ and exports those symbols, while the process has already loaded
+the system `libstdc++.so.6` (through ICU; still loaded with
+`DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1`). The two libstdc++ copies interpose
+on each other's locale facets. Preloading `MesenCore.so` (`LD_PRELOAD`) stops
+the abort and the window stays open, but a loaded game was not observed, so
+EmuWiz does not apply that workaround. Mesen's settings contract accepts the
+complete wizard-written `settings.json` (with Single instance off); EmuWiz never
+writes a partial one. A short `TMPDIR` is needed (.NET's single-instance socket
+path is limited to 108 characters).

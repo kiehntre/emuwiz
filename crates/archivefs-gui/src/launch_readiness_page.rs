@@ -74,6 +74,7 @@ pub(crate) mod azahar;
 pub(crate) mod beebjit;
 pub(crate) mod hatari;
 pub(crate) mod launch_choice;
+pub(crate) mod mesen;
 pub(crate) mod openrct2;
 mod rmg;
 mod sameboy;
@@ -645,6 +646,7 @@ impl TypedLaunchRequest {
             }
             Self::Standalone(StandaloneLaunchRequest::Beebjit(_)) => vec![beebjit::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Snes9x(_)) => vec![snes9x::LIMITATION],
+            Self::Standalone(StandaloneLaunchRequest::Mesen(_)) => vec![mesen::LIMITATION],
             #[cfg(target_os = "linux")]
             Self::Standalone(StandaloneLaunchRequest::Atari800(_)) => vec![
                 atari800::LIMITATION,
@@ -1173,6 +1175,19 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
                     StandaloneLaunchRequest::Snes9x(request),
                 ));
             }
+            // Native Mesen 2 (NES/FDS): opt-in like Atari800. Play starts it
+            // only as the chosen route or the sole ready one, never in place
+            // of another working route. Click time rediscovers the profile,
+            // re-reads the recorded version check and hashes the program.
+            if matches!(
+                candidate.preference,
+                CandidatePreference::Remembered | CandidatePreference::SoleEligible
+            ) && let Some(Ok(request)) = mesen::offer_for(plan, candidate)
+            {
+                return Some(TypedLaunchRequest::Standalone(
+                    StandaloneLaunchRequest::Mesen(request),
+                ));
+            }
             if let Some(request) = azahar
                 .as_ref()
                 .and_then(|context| context.request(plan, candidate))
@@ -1505,6 +1520,7 @@ pub(crate) enum StandaloneProcess {
     Hatari(archivefs_core::launch::process_spawn::WatchedProcess),
     Beebjit(archivefs_core::launch::process_spawn::WatchedProcess),
     Snes9x(archivefs_core::launch::process_spawn::WatchedProcess),
+    Mesen(archivefs_core::launch::process_spawn::WatchedProcess),
     SameBoy(archivefs_core::launch::LaunchedSameBoyProcess),
     Rmg(archivefs_core::launch::process_spawn::WatchedProcess),
     AmiberryCd(archivefs_core::launch::LaunchedAmiberryCdProcess),
@@ -1799,6 +1815,7 @@ impl StandaloneLaunchState {
                     StandaloneProcess::Hatari(p) => p.poll().is_some(),
                     StandaloneProcess::Beebjit(p) => p.poll().is_some(),
                     StandaloneProcess::Snes9x(p) => p.poll().is_some(),
+                    StandaloneProcess::Mesen(p) => p.poll().is_some(),
                     StandaloneProcess::SameBoy(p) => p.poll().is_some(),
                     StandaloneProcess::Rmg(p) => p.poll().is_some(),
                     StandaloneProcess::AmiberryCd(p) => p.poll().is_some(),
@@ -1886,6 +1903,9 @@ impl StandaloneLaunchState {
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Snes9x(process)))) => {
                 process.exit_report().and_then(snes9x::exit_failure)
+            }
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Mesen(process)))) => {
+                process.exit_report().and_then(mesen::exit_failure)
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::SameBoy(process)))) => {
                 process.exit_report().and_then(sameboy::exit_failure)
@@ -2072,6 +2092,7 @@ pub(crate) enum StandaloneLaunchRequest {
     Hatari(hatari::Request),
     Beebjit(beebjit::Request),
     Snes9x(snes9x::Request),
+    Mesen(mesen::Request),
     SameBoy(sameboy::Request),
     Rmg(rmg::Request),
     AmiberryCd(amiberry_cd::Request),
@@ -2134,6 +2155,7 @@ impl StandaloneLaunchRequest {
             Self::Hatari(_) => "Hatari",
             Self::Beebjit(_) => "beebjit",
             Self::Snes9x(_) => "Snes9x",
+            Self::Mesen(_) => "Mesen",
             Self::SameBoy(_) => "SameBoy",
             Self::Rmg(_) => "RMG",
             Self::AmiberryCd(_) => "Amiberry CD",
@@ -2171,6 +2193,7 @@ impl StandaloneLaunchRequest {
             Self::Hatari(r) => r.key(),
             Self::Beebjit(r) => r.key(),
             Self::Snes9x(r) => r.key(),
+            Self::Mesen(r) => r.key(),
             Self::SameBoy(r) => r.key(),
             Self::Rmg(r) => r.key(),
             Self::AmiberryCd(r) => r.key(),
@@ -2220,6 +2243,7 @@ impl StandaloneLaunchRequest {
             Self::Hatari(r) => r.execute().map(StandaloneProcess::Hatari),
             Self::Beebjit(r) => r.execute().map(StandaloneProcess::Beebjit),
             Self::Snes9x(r) => r.execute().map(StandaloneProcess::Snes9x),
+            Self::Mesen(r) => r.execute().map(StandaloneProcess::Mesen),
             Self::SameBoy(r) => r.execute().map(StandaloneProcess::SameBoy),
             Self::Rmg(r) => r.execute().map(StandaloneProcess::Rmg),
             Self::AmiberryCd(r) => r.execute().map(StandaloneProcess::AmiberryCd),
@@ -6266,6 +6290,8 @@ fn show_candidate(
         let atari800_blocked = false;
         let snes9x_offer = snes9x::offer_for(plan, candidate);
         let snes9x_blocked = matches!(snes9x_offer, Some(Err(_)));
+        let mesen_offer = mesen::offer_for(plan, candidate);
+        let mesen_blocked = matches!(mesen_offer, Some(Err(_)));
         let sameboy_offer = sameboy::offer_for(plan, candidate);
         let sameboy_blocked = matches!(sameboy_offer, Some(Err(_)));
         let rmg_offer = rmg::offer_for(plan, candidate);
@@ -6277,6 +6303,7 @@ fn show_candidate(
             || stella_blocked
             || atari800_blocked
             || snes9x_blocked
+            || mesen_blocked
             || sameboy_blocked
             || rmg_blocked)
             .then_some(("Needs attention", widgets::StatusTone::Blocked));
@@ -6392,15 +6419,8 @@ fn show_candidate(
             detail_label(ui, "Content provenance", &candidate.content.provenance);
         });
 
-        if matches!(
-            candidate.target,
-            LaunchTarget::Standalone {
-                adapter_id: "mesen",
-                ..
-            }
-        ) {
-            ui.add_enabled(false, egui::Button::new("Launch Mesen"))
-                .on_hover_text(crate::emulator_setup::mesen::NATIVE_CONTRACT_BLOCKER);
+        if let Some(offer) = mesen_offer {
+            mesen::show_offer(ui, standalone_launch_state, offer);
         }
         match retroarch_request {
             Some(Ok(request)) => {
@@ -6682,6 +6702,13 @@ pub(crate) fn show_standalone_launch_action(
                     "Exited"
                 }
             }
+            Some(StandaloneLaunchStage::Exited(StandaloneProcess::Mesen(p))) => {
+                if p.exit_report().and_then(mesen::exit_failure).is_some() {
+                    "Failed"
+                } else {
+                    "Exited"
+                }
+            }
             Some(StandaloneLaunchStage::Exited(StandaloneProcess::SameBoy(p))) => {
                 if p.exit_report().and_then(sameboy::exit_failure).is_some() {
                     "Failed"
@@ -6770,6 +6797,9 @@ pub(crate) fn show_standalone_launch_action(
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Snes9x(p)))) => {
                 snes9x::show_running(ui, p);
             }
+            Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Mesen(p)))) => {
+                mesen::show_running(ui, p);
+            }
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::SameBoy(p)))) => {
                 sameboy::show_running(ui, p);
             }
@@ -6833,6 +6863,9 @@ pub(crate) fn show_standalone_launch_action(
                 }
                 if let StandaloneProcess::Snes9x(p) = process {
                     snes9x::show_exited(ui, p);
+                }
+                if let StandaloneProcess::Mesen(p) = process {
+                    mesen::show_exited(ui, p);
                 }
                 if let StandaloneProcess::SameBoy(p) = process {
                     sameboy::show_exited(ui, p);
@@ -6969,6 +7002,13 @@ pub(crate) fn show_standalone_launch_action(
         if adapter == "snes9x"
             && !state.is_active()
             && ui.button("Launch Snes9x again (recheck)").clicked()
+        {
+            state.start(request);
+            return;
+        }
+        if adapter == "mesen"
+            && !state.is_active()
+            && ui.button("Launch Mesen again (recheck)").clicked()
         {
             state.start(request);
             return;

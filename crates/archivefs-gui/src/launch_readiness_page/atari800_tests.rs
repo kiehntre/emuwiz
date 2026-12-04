@@ -21,6 +21,22 @@ fn atr_bytes() -> Vec<u8> {
     bytes
 }
 
+/// Stores a "Check version" result for `program` (bound to its bytes).
+fn record_version(paths: &Atari800Paths, program: &Path) {
+    use archivefs_core::launch::version_probe::{
+        ExecutableStamp, VersionEvidence, VersionSource, hash_regular_file, hex,
+    };
+    let mut setup = load_setup(&paths.setup_file).unwrap();
+    setup.version_check = Some(VersionEvidence {
+        executable: program.to_owned(),
+        version: "5.0.0".into(),
+        sha256: hex(&hash_regular_file(program).unwrap()),
+        stamp: ExecutableStamp::of_path(program).unwrap(),
+        source: VersionSource::SelfReportedOutput,
+    });
+    save_setup(&paths.setup_file, &setup).unwrap();
+}
+
 fn write_program(path: &Path, body: &str) {
     std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -76,6 +92,14 @@ impl Fixture {
         ] {
             apply_edit(&paths, edit).unwrap();
         }
+        // The stand-in is a script, which the real probe refuses to run, so
+        // the version check is recorded as the button would record it.
+        let (_, resolution) = resolve_from(&paths).unwrap();
+        assert_eq!(
+            resolution.blockers,
+            vec![archivefs_core::launch::atari800_setup::Atari800SetupBlocker::VersionNotChecked]
+        );
+        record_version(&paths, &root.join("atari800"));
         let (_, resolution) = resolve_from(&paths).unwrap();
         assert!(resolution.eligible(), "{:?}", resolution.blockers);
         // This thread's Atari800 environment is the scratch setup above.
@@ -601,4 +625,25 @@ fn tied_other_routes_never_let_native_atari800_win_play_by_default() {
     assert!(atari800_launchable(&plan, &plan.candidates[2]));
     plan.candidates[2].preference = CandidatePreference::Remembered;
     assert!(is_atari800_launch(&gamer_play_action(&blue_input(&plan))));
+}
+
+#[test]
+fn the_version_check_button_refuses_an_unpinnable_program_and_keeps_the_setup() {
+    let fixture = Fixture::new(0);
+    let program = fixture.root().join("atari800");
+    let before = load_setup(&fixture.paths.setup_file).unwrap();
+    // A script cannot be descriptor-pinned, so it is never run.
+    let error = apply_edit(&fixture.paths, Edit::CheckVersion(program.clone())).unwrap_err();
+    assert!(
+        error.contains("Atari800 version was not checked"),
+        "{error}"
+    );
+    assert_eq!(load_setup(&fixture.paths.setup_file).unwrap(), before);
+    // A program changed after its check is blocked until checked again.
+    write_program(&program, "exit 0 # another build");
+    let (_, resolution) = resolve_from(&fixture.paths).unwrap();
+    assert!(matches!(
+        resolution.blockers.as_slice(),
+        [archivefs_core::launch::atari800_setup::Atari800SetupBlocker::VersionChanged(_)]
+    ));
 }

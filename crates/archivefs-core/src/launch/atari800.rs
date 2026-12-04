@@ -224,8 +224,9 @@ pub fn discover_executables(explicit: &[PathBuf], path_env: Option<&OsStr>) -> E
     super::native_support::discover_executables(explicit, path_env, &[ADAPTER_ID])
 }
 
-/// Upstream's read-only version option is `-v`. Output may be supplied by an
-/// existing discovery worker; this planner does not execute a version probe.
+/// Upstream's read-only version option is `-v` (it prints the version and
+/// exits before reading any configuration). The planner never runs it; only
+/// the explicit check in `atari800_setup::check_atari800_version` does.
 pub fn parse_version(output: &str) -> Option<String> {
     if output.len() > 4096 {
         return None;
@@ -331,6 +332,12 @@ pub struct Atari800Plan {
 }
 
 impl Atari800Plan {
+    /// SHA-256 of the program bytes this plan bound (None above the hashing
+    /// limit, which the explicit version check refuses anyway).
+    pub fn executable_sha256(&self) -> Option<[u8; 32]> {
+        self.executable_binding.sha256
+    }
+
     pub fn preparation_state(&self) -> Atari800PreparationState {
         Atari800PreparationState::NeedsScratchPreparation
     }

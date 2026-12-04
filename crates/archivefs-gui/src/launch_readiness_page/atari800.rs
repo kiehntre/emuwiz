@@ -12,8 +12,8 @@ use archivefs_core::launch::atari800::{
 };
 use archivefs_core::launch::atari800_setup::{
     Atari800Paths, Atari800Resolution, Atari800RomBinding, Atari800RomState, Atari800Setup,
-    LaunchedAtari800, bind_rom, launch_selected_atr, load_setup, os_kind_for, required_rom_size,
-    resolve_setup, save_setup,
+    Atari800SetupBlocker, LaunchedAtari800, bind_rom, check_atari800_version, launch_selected_atr,
+    load_setup, os_kind_for, required_rom_size, resolve_setup, save_setup,
 };
 use archivefs_core::launch::process_spawn::CapturedFileIdentity;
 use archivefs_core::launch::safe_launch_sandbox::{CleanupOutcome, SandboxManager};
@@ -384,12 +384,28 @@ pub(super) enum Edit {
     BasicEnabled(bool),
     AcceptUnverified(bool),
     AcknowledgeDisposable(bool),
+    /// The explicit "Check version" button: runs the selected program once
+    /// with `-v` through Core's bounded probe and records the answer.
+    CheckVersion(PathBuf),
 }
 
 /// Applies `edit` to the stored setup. A ROM is bound only if it passes the
 /// role and size check; a failed edit leaves the stored setup unchanged.
 pub(super) fn apply_edit(paths: &Atari800Paths, edit: Edit) -> Result<String, String> {
     let mut setup = load_setup(&paths.setup_file)?;
+    if let Edit::CheckVersion(program) = &edit {
+        let check = check_atari800_version(program)?;
+        let message = format!(
+            "{} is Atari800 {}, {}.",
+            program.display(),
+            check.version,
+            check.source.label()
+        );
+        setup.version_check = Some(check);
+        save_setup(&paths.setup_file, &setup)?;
+        invalidate();
+        return Ok(message);
+    }
     let done = match edit {
         Edit::Executable(path) => {
             if let Some(path) = &path
@@ -438,6 +454,7 @@ pub(super) fn apply_edit(paths: &Atari800Paths, edit: Edit) -> Result<String, St
             setup.disposable_session_acknowledged = acknowledged;
             "Choice saved."
         }
+        Edit::CheckVersion(_) => unreachable!("handled above"),
     };
     save_setup(&paths.setup_file, &setup)?;
     invalidate();
@@ -625,6 +642,7 @@ pub(super) fn show_setup(ui: &mut egui::Ui, state: &mut StandaloneLaunchState, o
                 match &resolution.executable {
                     Some(path) => {
                         ui.small(format!("Using {}", path.display()));
+                        show_version_row(ui, &setup, &resolution, path, &mut edits);
                     }
                     None => {
                         ui.small("No single Atari800 program is selected.");
@@ -772,6 +790,43 @@ pub(super) fn show_setup(ui: &mut egui::Ui, state: &mut StandaloneLaunchState, o
                 }
             }
         });
+}
+
+/// The program's checked version, and the explicit button that checks it.
+/// Drawing reads nothing: the state comes from the background resolution.
+fn show_version_row(
+    ui: &mut egui::Ui,
+    setup: &Atari800Setup,
+    resolution: &Atari800Resolution,
+    program: &Path,
+    edits: &mut Vec<Edit>,
+) {
+    let version_blocker = resolution.blockers.iter().find(|blocker| {
+        matches!(
+            blocker,
+            Atari800SetupBlocker::VersionNotChecked
+                | Atari800SetupBlocker::VersionChanged(_)
+                | Atari800SetupBlocker::VersionUnsupported(_)
+        )
+    });
+    ui.horizontal_wrapped(|ui| {
+        match (version_blocker, &setup.version_check) {
+            (None, Some(check)) => {
+                ui.small(format!("Version {} ({})", check.version, check.source.label()));
+            }
+            (Some(blocker), _) => {
+                ui.colored_label(ui.visuals().warn_fg_color, blocker.to_string());
+            }
+            (None, None) => {}
+        }
+        if ui
+            .button("Check Atari800 version")
+            .on_hover_text("Runs this program once with -v: no settings, no display, no input, at most 2 seconds.")
+            .clicked()
+        {
+            edits.push(Edit::CheckVersion(program.to_owned()));
+        }
+    });
 }
 
 pub(super) fn show_offer(

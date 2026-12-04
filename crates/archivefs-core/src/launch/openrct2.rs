@@ -54,14 +54,10 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
 
 use crate::alternative_launch_provider_planner::{
     AlternativeLaunchAssetEvidence, AlternativeLaunchAssetKind, AlternativeLaunchGameIdentity,
@@ -83,10 +79,8 @@ const EXECUTABLE_NAME: &str = "openrct2";
 /// the 0.4 series. Older or unparsable versions are refused, not guessed.
 const MIN_SUPPORTED: (u64, u64) = (0, 4);
 const G1_RELATIVE: [&str; 2] = ["Data", "g1.dat"];
-const MAX_VERSION_BYTES: usize = 16 * 1024;
-const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
-/// Larger files (for example AppImages) are refused, not trusted by metadata.
-const MAX_EXECUTABLE_BYTES: u64 = 128 * 1024 * 1024;
+#[cfg(test)]
+use super::version_probe::{MAX_EXECUTABLE_BYTES, check_owner_and_mode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRct2Install {
@@ -99,133 +93,9 @@ pub struct OpenRct2Install {
     pub content_sha256: Option<[u8; 32]>,
 }
 
-/// One verified executable file object, held open. See the module docs.
-#[derive(Debug)]
-pub struct PinnedOpenRct2 {
-    file: fs::File,
-    path: PathBuf,
-    identity: CapturedFileIdentity,
-    sha256: [u8; 32],
-}
-
-impl PinnedOpenRct2 {
-    /// Open without following a final symlink, accept only a native ELF
-    /// regular executable, hash it through this descriptor and confirm the
-    /// descriptor did not change while hashing.
-    pub fn open(path: &Path) -> Result<Self, String> {
-        use sha2::{Digest, Sha256};
-        if !path.is_absolute() {
-            return Err("the executable path must be absolute".into());
-        }
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)
-            .map_err(|e| format!("the executable cannot be opened safely: {e}"))?;
-        // A descriptor below 3 would be replaced by the child's stdio set-up.
-        if file.as_raw_fd() < 3 {
-            // SAFETY: plain fcntl on a descriptor we own; the new one is owned
-            // by the File that replaces the old.
-            let moved = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-            if moved < 0 {
-                return Err("the executable descriptor could not be moved".into());
-            }
-            file = unsafe { fs::File::from_raw_fd(moved) };
-        }
-        let metadata = file.metadata().map_err(|e| e.to_string())?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-            return Err("the executable is not a regular executable file".into());
-        }
-        check_file_mode(&metadata)?;
-        if metadata.len() < 4 || metadata.len() > MAX_EXECUTABLE_BYTES {
-            return Err("the executable is empty or larger than the 128 MiB limit".into());
-        }
-        let identity = CapturedFileIdentity::capture(&metadata);
-        let mut hash = Sha256::new();
-        let mut buffer = vec![0u8; 64 * 1024];
-        let mut first = true;
-        let mut remaining = metadata.len();
-        while remaining > 0 {
-            let count = remaining.min(buffer.len() as u64) as usize;
-            file.read_exact(&mut buffer[..count])
-                .map_err(|e| format!("the executable could not be read: {e}"))?;
-            if first && buffer[..4] != *b"\x7fELF" {
-                return Err(
-                    "not a native ELF program (scripts and wrappers cannot be pinned and are refused)"
-                        .into(),
-                );
-            }
-            first = false;
-            hash.update(&buffer[..count]);
-            remaining -= count as u64;
-        }
-        let pinned = Self {
-            file,
-            path: path.to_path_buf(),
-            identity,
-            sha256: hash.finalize().into(),
-        };
-        pinned.confirm_unchanged()?;
-        Ok(pinned)
-    }
-
-    /// Re-read the identity, owner and mode from the descriptor itself.
-    ///
-    /// When only ctime moved (removing or renaming the pinned file's last
-    /// name, as a package update does, changes the pinned inode's ctime and
-    /// nothing else), the bytes are hashed again through this descriptor and
-    /// accepted only if the SHA-256 is still the checked one. The launch
-    /// executes this descriptor, so the hash is the binding; nothing else
-    /// about changed metadata is accepted.
-    fn confirm_unchanged(&self) -> Result<(), String> {
-        let modified = || Err("the executable was modified while it was being verified".into());
-        let now = self.file.metadata().map_err(|e| e.to_string())?;
-        check_file_mode(&now)?;
-        let identity = CapturedFileIdentity::capture(&now);
-        if identity == self.identity {
-            return Ok(());
-        }
-        let only_ctime = |identity: CapturedFileIdentity| {
-            CapturedFileIdentity {
-                changed: self.identity.changed,
-                ..identity
-            } == self.identity
-        };
-        if !only_ctime(identity) || self.hash_through_descriptor()? != self.sha256 {
-            return modified();
-        }
-        // Nothing, not even ctime, may move while the bytes were re-hashed.
-        let after = self.file.metadata().map_err(|e| e.to_string())?;
-        check_file_mode(&after)?;
-        if CapturedFileIdentity::capture(&after) != identity {
-            return modified();
-        }
-        Ok(())
-    }
-
-    /// SHA-256 of the pinned bytes, read with `pread` so the descriptor's
-    /// offset is left alone.
-    fn hash_through_descriptor(&self) -> Result<[u8; 32], String> {
-        use sha2::{Digest, Sha256};
-        use std::os::unix::fs::FileExt;
-        let mut hash = Sha256::new();
-        let mut buffer = vec![0u8; 64 * 1024];
-        let mut offset = 0u64;
-        while offset < self.identity.size {
-            let count = (self.identity.size - offset).min(buffer.len() as u64) as usize;
-            self.file
-                .read_exact_at(&mut buffer[..count], offset)
-                .map_err(|e| format!("the executable could not be read: {e}"))?;
-            hash.update(&buffer[..count]);
-            offset += count as u64;
-        }
-        Ok(hash.finalize().into())
-    }
-
-    fn proc_path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
-    }
-}
+/// One verified executable file object, held open. See the module docs and
+/// [`super::version_probe::PinnedExecutable`], which owns the pinning rules.
+pub type PinnedOpenRct2 = super::version_probe::PinnedExecutable;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rct2DataReport {
@@ -257,27 +127,6 @@ impl OpenRct2Install {
     }
 }
 
-/// Owner and mode rules for a pinned executable, read from its descriptor.
-fn check_file_mode(metadata: &fs::Metadata) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid has no preconditions.
-    let me = unsafe { libc::geteuid() };
-    check_owner_and_mode(metadata.uid(), metadata.mode(), me)
-}
-
-fn check_owner_and_mode(owner: u32, mode: u32, effective_user: u32) -> Result<(), String> {
-    if owner != 0 && owner != effective_user {
-        return Err("the executable is owned by another user".into());
-    }
-    if mode & 0o022 != 0 {
-        return Err("the executable is group- or world-writable".into());
-    }
-    if mode & 0o6000 != 0 {
-        return Err("the executable is setuid or setgid".into());
-    }
-    Ok(())
-}
-
 /// Directories searched for the executable: `PATH`, Debian's `/usr/games`
 /// and `~/.local/bin`. Nothing else is crawled.
 pub fn default_search_dirs() -> Vec<PathBuf> {
@@ -304,94 +153,18 @@ fn is_executable_file(path: &Path) -> Option<fs::Metadata> {
 
 /// `openrct2 --version` of the *pinned descriptor* (never a path).
 /// Executes the file: call only from [`check_openrct2`], after an explicit
-/// user action. The environment is cleared and stdin is closed.
+/// user action. The environment is cleared and stdin is closed (see
+/// [`super::version_probe`], which owns the bounded run).
 pub fn probe_openrct2_version(pinned: &PinnedOpenRct2) -> Option<String> {
-    let mut command = Command::new(pinned.proc_path());
-    command.arg0(&pinned.path).arg("--version");
+    let mut command = pinned.command();
+    command.arg("--version");
     run_version_command(command)
 }
 
-/// Runs `command` with a cleared environment in its own process group and
-/// returns the version it prints. At most [`MAX_VERSION_BYTES`] are kept per
-/// stream (read on helper threads, so a flood cannot grow memory), the whole
-/// check is limited to [`VERSION_TIMEOUT`], and on timeout the process group
-/// is killed. A grandchild that holds the pipe cannot block the caller: the
-/// readers are abandoned after a short grace period.
-fn run_version_command(mut command: Command) -> Option<String> {
-    command
-        .env_clear()
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().ok()?;
-    let group = child.id() as libc::pid_t;
-    let kill_group = |child: &mut std::process::Child| {
-        // SAFETY: the leader is not yet reaped, so `group` is still ours.
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-        let _ = child.wait();
-    };
-    /// Reads into a shared buffer chunk by chunk, so whatever arrived is
-    /// still usable if EOF never does (a descendant holding the pipe).
-    type Shared = std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>;
-    fn capped(mut stream: impl Read + Send + 'static) -> Shared {
-        let shared: Shared = Default::default();
-        let writer = shared.clone();
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 1024];
-            loop {
-                let room = (MAX_VERSION_BYTES - writer.lock().unwrap().0.len()).min(chunk.len());
-                if room == 0 {
-                    break;
-                }
-                match stream.read(&mut chunk[..room]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => writer.lock().unwrap().0.extend_from_slice(&chunk[..n]),
-                }
-            }
-            writer.lock().unwrap().1 = true;
-        });
-        shared
-    }
-    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
-        kill_group(&mut child);
-        return None;
-    };
-    let (out, err) = (capped(out), capped(err));
-    let started = Instant::now();
-    loop {
-        // Peek at the exit (WNOWAIT) so the leader stays an unreaped zombie
-        // and its process group id cannot be recycled before we kill the
-        // group, including any descendant still running.
-        // SAFETY: waitid with a zeroed siginfo_t and our own child's pid.
-        let exited = unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            libc::waitid(
-                libc::P_PID,
-                group as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            ) == 0
-                && info.si_pid() != 0
-        };
-        if exited {
-            break;
-        }
-        if started.elapsed() >= VERSION_TIMEOUT {
-            kill_group(&mut child);
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    // Drain what is already buffered, then end the whole group and reap.
-    let grace = Instant::now() + Duration::from_millis(300);
-    while Instant::now() < grace && !(out.lock().unwrap().1 && err.lock().unwrap().1) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    kill_group(&mut child);
-    let mut bytes = out.lock().unwrap().0.clone();
-    bytes.extend_from_slice(&err.lock().unwrap().0);
-    parse_version_output(&String::from_utf8_lossy(&bytes))
+/// The shared bounded run (see [`super::version_probe::run_version_command`])
+/// with OpenRCT2's version parser.
+fn run_version_command(command: Command) -> Option<String> {
+    super::version_probe::run_version_command(command, parse_version_output)
 }
 
 /// Passive discovery: candidate paths only, read-only metadata, nothing is
