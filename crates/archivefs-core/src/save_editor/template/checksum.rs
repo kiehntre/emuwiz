@@ -1081,7 +1081,10 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
     let mut out = Vec::new();
     let mut groups: Vec<Vec<usize>> = groups.into_values().filter(|g| g.len() >= 2).collect();
     groups.sort();
-    for mut members in groups {
+    // A group may hold more than one set of slots (a main and a backup set
+    // at another distance): what one rule leaves is tried again.
+    let mut queue = groups;
+    while let Some(mut members) = queue.pop() {
         members.sort_by_key(|&i| found[i].checksum.at);
         let ats: Vec<u64> = members.iter().map(|&i| found[i].checksum.at).collect();
         // The longest run at one distance.
@@ -1187,8 +1190,20 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
                 &matches,
             ) {
                 Some(found_marker) => {
+                    // Up to the last slot that holds the marker in some
+                    // copy: a slot no copy uses is no evidence of a slot.
+                    let bytes = marker_bytes(&found_marker).unwrap_or_default();
+                    let holds = |index: usize| {
+                        let at = found_marker.at as usize + (index - low) * stride as usize;
+                        copies
+                            .iter()
+                            .any(|copy| copy.get(at..at + bytes.len()) == Some(&bytes[..]))
+                    };
+                    last = (high + 1..=through)
+                        .filter(|&i| holds(i))
+                        .max()
+                        .unwrap_or(high);
                     marker = Some(found_marker);
-                    last = through;
                 }
                 None => notes.push(format!(
                     "Slot {} does not match this rule in every copy, and nothing in the save \
@@ -1227,6 +1242,10 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
             {
                 used[member] = true;
             }
+        }
+        let left: Vec<usize> = members.iter().copied().filter(|&m| !used[m]).collect();
+        if left.len() >= 2 && left.len() < members.len() {
+            queue.push(left);
         }
         out.push(FoundChecksum {
             checksum,

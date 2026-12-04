@@ -1025,10 +1025,11 @@ fn slotted(used: [Option<u8>; 3]) -> Vec<u8> {
 
 #[test]
 fn per_slot_checksums_are_found_as_one_rule_with_the_slots_marker() {
+    // Slot 3 is in use only in the last copy (made, then erased, say).
     let copies = [
         slotted([Some(1), Some(5), None]),
         slotted([Some(2), Some(5), None]),
-        slotted([Some(3), Some(6), None]),
+        slotted([Some(3), Some(6), Some(9)]),
     ];
     let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
     let findings = checksum::find(&views).unwrap();
@@ -1068,13 +1069,13 @@ fn per_slot_checksums_are_found_as_one_rule_with_the_slots_marker() {
         ..checksum.clone()
     }];
     template.check().unwrap();
-    let original = copies[2].clone();
+    let original = copies[1].clone();
     let mut document = SaveDocument::open_with_template(original.clone(), &template, true).unwrap();
     assert!(document.standing().can_edit, "{}", document.standing().text);
     assert_eq!(document.checksums().len(), 2, "slots in use only");
     document.set("level", &Value::Number(42)).unwrap();
     let edited = document.finished().unwrap().to_vec();
-    assert_eq!(edited, slotted([Some(42), Some(6), None]));
+    assert_eq!(edited, slotted([Some(42), Some(5), None]));
     let first_slot = SLOT_BASE..SLOT_BASE + SLOT_STRIDE;
     assert!(
         (0..edited.len())
@@ -1130,4 +1131,93 @@ fn a_repeated_checksum_with_an_unused_slot_round_trips_and_its_slots_are_checked
     let mut past_end = rule;
     past_end.repeat.as_mut().unwrap().count = 7;
     assert!(past_end.check(0x2000).is_err());
+}
+
+#[test]
+fn slots_no_copy_shows_in_use_are_not_counted() {
+    // The unused third slot holds leftover bytes in every copy: nothing
+    // shows it is a slot, so the rule covers the two slots in use.
+    let copies = [
+        slotted([Some(1), Some(5), None]),
+        slotted([Some(2), Some(6), None]),
+    ];
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let findings = checksum::find(&views).unwrap();
+    let repeat = findings
+        .found
+        .iter()
+        .find_map(|f| f.checksum.repeat.clone())
+        .unwrap_or_else(|| panic!("{findings:?}"));
+    assert_eq!(repeat.count, 2, "{repeat:?}");
+}
+
+/// Real copies of one save, made by the game in a scratch profile, checked
+/// against EmuWiz's verified built-in format for the same game: the found
+/// rule must match every copy, and an edit fixed up by it must be one the
+/// built-in format accepts, with every other slot unchanged. Not run by
+/// default: no game data is kept in the repository.
+#[test]
+#[ignore = "needs EMUWIZ_REAL_SAVE_COPIES: a folder of copies of one real multi-slot save"]
+fn real_multi_slot_save_copies_validate_against_the_built_in_format() {
+    let dir = std::env::var_os("EMUWIZ_REAL_SAVE_COPIES").expect("EMUWIZ_REAL_SAVE_COPIES");
+    let mut paths: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    let copies: Vec<Vec<u8>> = paths.iter().map(|path| fs::read(path).unwrap()).collect();
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    for copy in &views {
+        let built_in = SaveDocument::open(copy.to_vec()).expect("a save the built-in format reads");
+        assert!(built_in.checksums().iter().all(|sum| sum.ok()));
+    }
+    let findings = checksum::find(&views).unwrap();
+    for f in &findings.found {
+        eprintln!(
+            "found: {} | ambiguous {} weak {} uncertain {:?} | {}",
+            f.checksum.summary(),
+            f.ambiguous,
+            f.weak,
+            f.uncertain,
+            f.checksum.describe()
+        );
+    }
+    for limit in &findings.limits {
+        eprintln!("limit: {limit}");
+    }
+    let rule = findings
+        .found
+        .iter()
+        .filter(|f| !f.ambiguous && f.checksum.repeat.is_some())
+        .max_by_key(|f| f.checksum.repeat.as_ref().unwrap().count)
+        .expect("a repeated rule")
+        .checksum
+        .clone();
+    for copy in &views {
+        assert!(rule.in_use(copy).iter().all(|slot| slot.ok(copy)));
+    }
+    // An edit inside the first slot in use, fixed up by the found rule.
+    let original = copies.last().unwrap().clone();
+    let slot = rule.in_use(&original)[0].clone();
+    let at = (slot.start as usize + slot.end as usize) / 2;
+    let mut edited = original.clone();
+    edited[at] = edited[at].wrapping_add(1);
+    for slot in rule.in_use(&original) {
+        slot.put(&mut edited);
+    }
+    let built_in = SaveDocument::open(edited.clone()).expect("still the same game's save");
+    assert!(
+        built_in.checksums().iter().all(|sum| sum.ok()),
+        "the built-in format accepts the edit: {:?}",
+        built_in.checksums()
+    );
+    let changed: Vec<usize> = (0..edited.len())
+        .filter(|&i| edited[i] != original[i])
+        .collect();
+    let span = slot.start.min(slot.at) as usize..slot.end as usize;
+    assert!(
+        changed.iter().all(|i| span.contains(i)),
+        "only the edited slot: {changed:?}"
+    );
+    eprintln!("edit at {at} changed {changed:?}; built-in checksums all correct");
 }
