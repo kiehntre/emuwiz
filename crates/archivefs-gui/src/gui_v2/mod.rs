@@ -986,22 +986,34 @@ impl App {
             });
             return;
         }
-        let id = self.activity.queue(
+        let id = self.activity.queue_with(
             if scan {
                 scan_history::SCAN_JOB_TITLE
             } else {
                 "Loading your library"
             },
             Route::Section(Section::Games),
-            false,
+            if scan {
+                activity::CancelPolicy::AfterCurrentStep
+            } else {
+                activity::CancelPolicy::NotCancellable
+            },
         );
+        let cancel = self.job_cancel_flag(id);
         self.load_job = Some(id);
         self.scan_job = scan.then_some(id);
         if scan && let Some(workflows) = &mut self.native_workflows {
             // Close the one-frame window before the next per-frame sync.
             workflows.app.external_catalogue_writer_busy = true;
         }
-        if !self.send(id, Command::Load { scan }) {
+        if !self.send(
+            id,
+            Command::Load {
+                scan,
+                cancel,
+                resume: None,
+            },
+        ) {
             // load_job keeps its existing contract (the refused job stays
             // recorded, as the disconnected-backend tests rely on). Only the
             // scan state added for the writer gate is released, so a refused

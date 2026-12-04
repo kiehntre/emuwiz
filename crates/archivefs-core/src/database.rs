@@ -10857,6 +10857,30 @@ pub(crate) fn scan_and_persist_folders_with_skipped(
     skipped: &[PathBuf],
     mount_root: &Path,
 ) -> Result<ScanPersistSummary> {
+    crate::ScanControl::run_unwatched(|control| {
+        scan_and_persist_folders_controlled(
+            database,
+            folders,
+            triggered_by,
+            skipped,
+            mount_root,
+            control,
+        )
+    })
+}
+
+/// [`scan_and_persist_folders_with_skipped`] that reports each source as it
+/// starts and stops before the next source once `control` asks: the sources
+/// already scanned are saved, the ones not reached are left exactly as they
+/// were (not attempted, so nothing of theirs is marked missing).
+pub(crate) fn scan_and_persist_folders_controlled(
+    database: &mut Database,
+    folders: &[RegisteredSourceFolder],
+    triggered_by: &str,
+    skipped: &[PathBuf],
+    mount_root: &Path,
+    control: &mut crate::ScanControl<'_>,
+) -> Result<ScanPersistSummary> {
     // An Advanced Protection rename whose library step is unfinished is
     // finished first, or the scan is refused (it would otherwise mark the
     // game missing and add it again unverified).
@@ -10865,8 +10889,20 @@ pub(crate) fn scan_and_persist_folders_with_skipped(
     )
     .map_err(ArchiveFsError::Database)?;
     database.begin_catalogue_refresh()?;
-    let result =
-        scan_and_persist_folders_transaction(database, folders, triggered_by, skipped, mount_root);
+    let result = scan_and_persist_folders_transaction(
+        database,
+        folders,
+        triggered_by,
+        skipped,
+        mount_root,
+        control,
+    );
+    if result.is_ok() {
+        control.report(crate::job_progress::JobProgress::new(
+            "Saving the library",
+            "steps",
+        ));
+    }
     match result {
         Ok(summary) => {
             if let Err(error) = database.validate_scan_source_commit(summary.scan_run_id) {
@@ -10909,6 +10945,7 @@ fn scan_and_persist_folders_transaction(
     triggered_by: &str,
     skipped: &[PathBuf],
     mount_root: &Path,
+    control: &mut crate::ScanControl<'_>,
 ) -> Result<ScanPersistSummary> {
     database.mark_interrupted_scan_runs()?;
     let scan_run_id = database.start_scan_run(triggered_by, None)?;
@@ -10943,7 +10980,22 @@ fn scan_and_persist_folders_transaction(
     let mut arcade_ingestion = crate::ingestion::ArcadeIngestionDiagnostics::default();
     let mut whdload_catalogues = crate::ingestion::whdload_dat::ScanCatalogues::default();
 
-    for folder in folders {
+    let mut stopped = false;
+    for (index, folder) in folders.iter().enumerate() {
+        if control.stopped() {
+            // Between sources only: what is finished is kept.
+            stopped = true;
+            control.stopped_at = Some(crate::ScanStoppedAt::Sources(
+                folders[index..].iter().map(|f| f.path.clone()).collect(),
+            ));
+            break;
+        }
+        control.report(
+            crate::job_progress::JobProgress::new("Scanning game folders", "folders")
+                .with_total(folders.len() as u64)
+                .at(index as u64)
+                .with_message(folder.path.display().to_string()),
+        );
         let covered = coverage
             .iter_mut()
             .find(|c| c.source_id == folder.id)
@@ -11743,6 +11795,10 @@ fn scan_and_persist_folders_transaction(
         if covered.state == ScanCoverageState::NotAttempted && skipped.contains(&covered.root) {
             covered.state = ScanCoverageState::Skipped;
             covered.diagnostic = Some("source intentionally disabled in configuration".into());
+        } else if covered.state == ScanCoverageState::NotAttempted && stopped {
+            covered.diagnostic = Some(
+                "the scan was stopped before this source; its games are kept as they were".into(),
+            );
         } else if covered.state == ScanCoverageState::NotAttempted {
             covered.diagnostic = Some("source was not attempted by this run".into());
         } else if covered.state == ScanCoverageState::Partial && covered.diagnostic.is_none() {
