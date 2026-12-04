@@ -831,7 +831,15 @@ pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
 /// whole file through libretro's SAVE_RAM, which is what the observer
 /// watches. A row is listed only once a real RetroArch session with that
 /// core has passed acceptance: a save written, tracked, and returned.
-pub(super) const TRACKED: &[(&str, &[&str])] = &[("gambatte", &["Game Boy", "Game Boy Color"])];
+pub(super) const TRACKED: &[(&str, &[&str])] = &[
+    ("gambatte", &["Game Boy", "Game Boy Color"]),
+    // CANDIDATES for the acceptance build only; each row stays only if its
+    // real RetroArch run passes.
+    ("nestopia", &["NES"]),
+    ("snes9x", &["SNES"]),
+    ("mgba", &["Game Boy Advance"]),
+    ("genesis_plus_gx", &["MegaDrive"]),
+];
 
 /// Native RetroArch in the person's own profile, with a core and system
 /// listed in [`TRACKED`]: the only launches observed.
