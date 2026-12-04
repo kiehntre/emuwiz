@@ -498,6 +498,10 @@ check "EMUWIZ_CARGO_MAX_BUILDS=0 removes the limit" test "$rc/$(logged slot)" = 
 check "a nested cargo-iso inside a held slot does not wait" test "$rc/$(logged slot)" = "0/1"
 (cd "$tmp/wt-one" && "$iso" --rust-analyzer check >/dev/null 2>&1); rc=$?
 check "--rust-analyzer takes no slot" test "$rc/$(logged slot)" = "0/<unset>"
+(cd "$tmp/wt-one" && timeout 10 "$iso" fmt --check >/dev/null 2>&1); rc=$?
+check "cargo fmt takes no slot and does not wait behind builds" test "$rc/$(logged slot)" = "0/<unset>"
+(cd "$tmp/wt-one" && timeout 10 "$iso" +stable fmt >/dev/null 2>&1); rc=$?
+check "cargo +toolchain fmt takes no slot" test "$rc/$(logged slot)" = "0/<unset>"
 rm -f "$FAKE_CARGO_LOG"
 echo >"$tmp/release-1"
 wait "$h1"
