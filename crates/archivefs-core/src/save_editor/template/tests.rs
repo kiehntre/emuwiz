@@ -696,7 +696,8 @@ fn a_template_remembered_for_one_unidentified_save_stays_with_that_file_only() {
     store.remember(&mine, &keep(&context)).unwrap();
 
     // The save's size changed: no template fits, still listed with why.
-    fs::write(&mine, vec![1u8; 4000]).unwrap();
+    // (Not uniform bytes: a blank file is no save and is not listed.)
+    fs::write(&mine, &noise(3)[..4000]).unwrap();
     let found = listed(&store);
     let note = entry(&found, &mine).note.unwrap();
     assert!(note.contains("now 4000 bytes, not 8192"), "{note}");
