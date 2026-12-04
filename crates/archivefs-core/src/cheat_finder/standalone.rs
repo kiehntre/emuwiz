@@ -128,6 +128,23 @@ pub fn bring_copy(source: &Path, into: &Path, name: &str) -> Result<PathBuf, Str
     }
 }
 
+/// One save the session played on, and where the player's own is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    /// The copy in the session folder, as the game left it.
+    pub session_file: PathBuf,
+    /// The player's original. Never written by the session itself.
+    pub original: PathBuf,
+    /// For people, e.g. "Memory card 1".
+    pub label: String,
+}
+
+/// Puts one kept save back for the player. This is always an existing
+/// verified save mechanism (backup first, checked, with Undo), handed in
+/// by the caller: a session has no way of its own to write a player's
+/// save.
+pub type Keeper<'a> = &'a mut dyn FnMut(&Progress) -> Result<(), String>;
+
 /// The emulator-specific part of a session.
 pub trait StandaloneEmulator {
     type Backend: MemoryBackend;
@@ -150,6 +167,14 @@ pub trait StandaloneEmulator {
     /// succeeds or `deadline` passes. Must verify the running game before
     /// returning a backend. An `Err` means "not ready yet".
     fn connect(&mut self, scratch: &Path, deadline: Instant) -> Result<Self::Backend, String>;
+
+    /// The saves this session played on, each with the player's original
+    /// it was copied from: what "keep the progress made in this session"
+    /// would put back. Empty when the session has nothing to keep (a fresh
+    /// game with no home for its saves, or an emulator that cannot say).
+    fn progress(&mut self, _scratch: &Path) -> Vec<Progress> {
+        Vec::new()
+    }
 
     /// A polite quit through the emulator's own interface.
     fn ask_to_quit(&mut self, _backend: &mut Self::Backend) -> Result<(), String> {
@@ -410,23 +435,55 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
     }
 
     /// Polite quit, wait, stop this session's own child, discard scratch.
-    pub fn close(mut self) -> Closed {
+    /// The progress made in the session is discarded with it.
+    pub fn close(self) -> Closed {
+        self.close_with(None)
+    }
+
+    /// As [`close`](Self::close), but first hands every save the session
+    /// played on to `keeper`, after the emulator has stopped writing them
+    /// and before anything is discarded. If any save cannot be kept, the
+    /// session folder is **not** discarded: progress the player asked to
+    /// keep is never thrown away.
+    pub fn close_keeping(self, keeper: Keeper<'_>) -> Closed {
+        self.close_with(Some(keeper))
+    }
+
+    fn close_with(mut self, keeper: Option<Keeper<'_>>) -> Closed {
         let asked = self.emulator.ask_to_quit(&mut self.backend).is_ok();
         let quit_cleanly = asked && wait_for(&mut self.child.child, self.waits.quit);
+        let root = self.scratch.scratch();
         let Self {
+            mut emulator,
             backend,
             scratch,
             child,
             ..
         } = self;
         // The child is stopped (if it has not left) and its sockets closed
-        // before their folder goes.
+        // before its saves are read or their folder goes.
         drop(child);
         drop(backend);
+        let mut not_kept = Vec::new();
+        if let Some(keeper) = keeper {
+            for progress in emulator.progress(&root) {
+                if let Err(why) = keeper(&progress) {
+                    not_kept.push(format!("{}: {why}", progress.label));
+                }
+            }
+        }
+        let scratch = if not_kept.is_empty() {
+            scratch.discard()
+        } else {
+            Discard::Kept {
+                folder: scratch.folder().to_path_buf(),
+                reason: format!("progress could not be kept ({})", not_kept.join("; ")),
+            }
+        };
         Closed {
             quit_cleanly,
             forced: !quit_cleanly,
-            scratch: scratch.discard(),
+            scratch,
         }
     }
 }
