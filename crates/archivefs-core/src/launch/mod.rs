@@ -211,6 +211,7 @@ pub mod shadps4_profile;
 pub mod snes9x_command;
 pub mod snes9x_execution;
 pub mod snes9x_saves;
+pub mod standalone_save_export;
 pub mod stella_command;
 pub mod stella_execution;
 pub mod topology;
