@@ -249,7 +249,11 @@ fn an_emulator_that_never_becomes_ready_is_stopped() {
         tmp.path(),
         Path::new("/game.iso"),
         SaveChoice::Fresh,
-        &Environment::default(),
+        // The script runs `sleep`: it needs a search path to find it.
+        &Environment {
+            path: "/usr/bin:/bin".into(),
+            ..Environment::default()
+        },
         waits,
     )
     .err()
