@@ -234,6 +234,21 @@ fn extension_only_or_unverified_identity_is_refused() {
     ));
 }
 
+/// RetroArch's content-bound `unverified:` launch key resolves a platform for
+/// that route only; even "Verified"-labelled, it never authorises Caprice32.
+#[test]
+fn the_retroarch_launch_only_unverified_key_is_never_an_identity() {
+    let mut f = Fixture::new(Caprice32MediaFormat::Dsk);
+    f.media.identity = CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+        platform_id: PLATFORM_ID.into(),
+        game_key: "unverified:side-a:1111222233334444".into(),
+    });
+    assert!(matches!(
+        plan_caprice32(&f.profile, &f.media),
+        Err(Caprice32Error::IdentityNotVerified)
+    ));
+}
+
 #[test]
 fn source_drift_fails_before_spawn_and_cleans_up() {
     let f = Fixture::new(Caprice32MediaFormat::Dsk);
@@ -517,13 +532,14 @@ fn real_caprice32_reads_scratch_media_and_the_explicit_config_and_writes_nothing
         return;
     };
     let executable = home.join("Applications/emulators/caprice32/cap32");
-    if executable_binding(&executable).is_err()
-        || !executable
-            .parent()
-            .unwrap()
-            .join("rom/cpc6128.rom")
-            .is_file()
-    {
+    let binding = executable_binding(&executable);
+    let rom = executable.parent().unwrap().join("rom/cpc6128.rom");
+    if binding.is_err() || !rom.is_file() {
+        eprintln!(
+            "real Caprice32 test skipped: no installation under HOME ({:?}, rom present: {})",
+            binding.err().map(|e| e.to_string()),
+            rom.is_file()
+        );
         return;
     }
     let mut f = Fixture::new(Caprice32MediaFormat::Dsk);
@@ -570,7 +586,8 @@ fn real_caprice32_reads_scratch_media_and_the_explicit_config_and_writes_nothing
     }
     let _ = child.wait();
     if !running {
-        return; // no usable headless video on this host
+        eprintln!("real Caprice32 test skipped: no usable headless video on this host");
+        return;
     }
     // The emulator announced the SCRATCH config, not a user/system fallback.
     assert!(
@@ -588,6 +605,7 @@ fn real_caprice32_reads_scratch_media_and_the_explicit_config_and_writes_nothing
     }
     drop(prepared);
     assert!(!workspace.exists());
+    eprintln!("real Caprice32 test ran: scratch config announced, nothing written outside");
 }
 
 #[test]
@@ -636,4 +654,200 @@ fn a_missing_unreadable_or_replaced_scratch_config_refuses_before_spawn_and_neve
             "[system]\nmodel=3\n"
         );
     }
+}
+
+/// Standard CPCEMU image, one side, 3 tracks of 9 × 512-byte sectors with
+/// IDs `first..first+9`; the directory (`entries`) goes to the format's
+/// directory track: 0 for data format (0xC1), 2 for system format (0x41).
+fn amsdos_dsk(first: u8, entries: &[(u8, &[u8; 8], &[u8; 3], u8)]) -> Vec<u8> {
+    const TRACK: usize = 0x100 + 9 * 512;
+    let mut v = vec![0u8; 0x100 + 3 * TRACK];
+    v[..21].copy_from_slice(b"MV - CPCEMU Disk-File");
+    v[0x30] = 3;
+    v[0x31] = 1;
+    v[0x32..0x34].copy_from_slice(&(TRACK as u16).to_le_bytes());
+    for track in 0..3 {
+        let t = 0x100 + track * TRACK;
+        v[t..t + 12].copy_from_slice(b"Track-Info\r\n");
+        v[t + 0x10] = track as u8;
+        v[t + 0x14] = 2;
+        v[t + 0x15] = 9;
+        for sector in 0..9 {
+            let info = t + 0x18 + 8 * sector;
+            v[info] = track as u8;
+            v[info + 2] = first + sector as u8;
+            v[info + 3] = 2;
+        }
+        // Empty directory and data: 0xE5 filler, as a formatted disk has.
+        v[t + 0x100..t + TRACK].fill(0xE5);
+    }
+    let directory_track = if first == 0x41 { 2 } else { 0 };
+    let directory = 0x100 + directory_track * TRACK + 0x100;
+    for (index, (user, name, extension, extent)) in entries.iter().enumerate() {
+        let e = directory + 32 * index;
+        v[e] = *user;
+        v[e + 1..e + 9].copy_from_slice(*name);
+        v[e + 9..e + 12].copy_from_slice(*extension);
+        v[e + 12] = *extent;
+        v[e + 13..e + 32].fill(0);
+    }
+    v
+}
+
+#[test]
+fn one_program_on_the_disk_is_typed_as_a_user_would() {
+    // The 720 Degrees layout: blank, .BAS and .BIN under one name.
+    let image = amsdos_dsk(
+        0xC1,
+        &[
+            (0, b"720D    ", b"   ", 0),
+            (0, b"720D    ", b"BAS", 0),
+            (0, b"720D    ", b"BIN", 0),
+            (0, b"720D    ", b"BIN", 1),
+        ],
+    );
+    assert_eq!(
+        autostart_for_dsk(&image),
+        Some(Caprice32Autostart::Run("720D".into()))
+    );
+    assert_eq!(
+        Caprice32Autostart::Run("720D".into()).command(),
+        "run\"720D"
+    );
+    // Attribute bits (read-only, hidden) are not part of the name.
+    let hidden = amsdos_dsk(0xC1, &[(0, b"GAME    ", &[b'B', b'A' | 0x80, b'S'], 0)]);
+    assert_eq!(
+        autostart_for_dsk(&hidden),
+        Some(Caprice32Autostart::Run("GAME".into()))
+    );
+}
+
+#[test]
+fn several_programs_pick_only_a_single_basic_loader_otherwise_nothing() {
+    let one_basic = amsdos_dsk(
+        0xC1,
+        &[
+            (0, b"DISC    ", b"BAS", 0),
+            (0, b"CODE    ", b"BIN", 0),
+            (0, b"SCREEN  ", b"BIN", 0),
+            (0, b"README  ", b"TXT", 0),
+        ],
+    );
+    assert_eq!(
+        autostart_for_dsk(&one_basic),
+        Some(Caprice32Autostart::Run("DISC.BAS".into()))
+    );
+    let two_basic = amsdos_dsk(
+        0xC1,
+        &[(0, b"PART1   ", b"BAS", 0), (0, b"PART2   ", b"BAS", 0)],
+    );
+    assert_eq!(autostart_for_dsk(&two_basic), None);
+    let two_binaries = amsdos_dsk(
+        0xC1,
+        &[(0, b"PART1   ", b"BIN", 0), (0, b"PART2   ", b"BIN", 0)],
+    );
+    assert_eq!(autostart_for_dsk(&two_binaries), None);
+    // Files in other user areas, deleted entries and data files are not run.
+    let other_users = amsdos_dsk(
+        0xC1,
+        &[(1, b"HIDDEN  ", b"BAS", 0), (0, b"NOTES   ", b"TXT", 0)],
+    );
+    assert_eq!(autostart_for_dsk(&other_users), None);
+}
+
+#[test]
+fn a_system_format_disk_without_programs_boots_cpm_and_a_data_disk_does_not() {
+    assert_eq!(
+        autostart_for_dsk(&amsdos_dsk(0x41, &[])),
+        Some(Caprice32Autostart::Cpm)
+    );
+    assert_eq!(Caprice32Autostart::Cpm.command(), "|cpm");
+    // System format with a program: the program, from the track-2 directory.
+    assert_eq!(
+        autostart_for_dsk(&amsdos_dsk(0x41, &[(0, b"LOADER  ", b"BAS", 0)])),
+        Some(Caprice32Autostart::Run("LOADER".into()))
+    );
+    assert_eq!(autostart_for_dsk(&amsdos_dsk(0xC1, &[])), None);
+}
+
+#[test]
+fn unsafe_names_and_malformed_or_protected_images_give_no_autostart() {
+    // A quote or backslash could end the command or be read as a cap32 key.
+    for name in [b"A\"B     ", b"A\\B     ", b"a-lower ", b"        "] {
+        assert_eq!(
+            autostart_for_dsk(&amsdos_dsk(0xC1, &[(0, name, b"BAS", 0)])),
+            None,
+            "{name:?}"
+        );
+    }
+    let good = amsdos_dsk(0xC1, &[(0, b"GAME    ", b"BAS", 0)]);
+    // Truncated anywhere: never a panic, never a command.
+    for length in [0, 0x30, 0x100, 0x180, 0x300, good.len() - 1] {
+        assert_eq!(autostart_for_dsk(&good[..length]), None, "{length}");
+    }
+    // Duplicate directory sector IDs (copy protection): ambiguous.
+    let mut duplicate = good.clone();
+    duplicate[0x100 + 0x18 + 8 + 2] = 0xC1;
+    assert_eq!(autostart_for_dsk(&duplicate), None);
+    // An IBM-format or unknown first sector is not AMSDOS.
+    let mut ibm = good.clone();
+    for sector in 0..9 {
+        ibm[0x100 + 0x18 + 8 * sector + 2] = 1 + sector as u8;
+    }
+    assert_eq!(autostart_for_dsk(&ibm), None);
+    // Absurd geometry is refused before any offset arithmetic.
+    let mut geometry = good.clone();
+    geometry[0x31] = 3;
+    assert_eq!(autostart_for_dsk(&geometry), None);
+    let mut no_info = good;
+    no_info[0x100..0x10A].copy_from_slice(b"Track-Inf!");
+    assert_eq!(autostart_for_dsk(&no_info), None);
+}
+
+#[test]
+fn an_extended_image_is_read_from_its_track_size_table() {
+    let standard = amsdos_dsk(0xC1, &[(0, b"GAME    ", b"BIN", 0)]);
+    let mut extended = standard.clone();
+    extended[..0x22].copy_from_slice(b"EXTENDED CPC DSK File\r\nDisk-Info\r\n");
+    extended[0x32..0x34].fill(0);
+    let track = 0x100 + 9 * 512;
+    for index in 0..3 {
+        extended[0x34 + index] = (track / 256) as u8;
+        let t = 0x100 + index * track;
+        for sector in 0..9 {
+            let info = t + 0x18 + 8 * sector;
+            extended[info + 6..info + 8].copy_from_slice(&512u16.to_le_bytes());
+        }
+    }
+    assert_eq!(
+        autostart_for_dsk(&extended),
+        Some(Caprice32Autostart::Run("GAME".into()))
+    );
+}
+
+#[test]
+fn the_verified_disk_directory_becomes_the_autocmd_argument_before_the_media() {
+    let mut f = Fixture::new(Caprice32MediaFormat::Dsk);
+    let bytes = amsdos_dsk(0xC1, &[(0, b"720D    ", b"BAS", 0)]);
+    std::fs::write(&f.media.path, &bytes).unwrap();
+    f.media.verified_source_sha256 = Sha256::digest(&bytes).into();
+    let plan = f.plan();
+    assert_eq!(
+        plan.autostart(),
+        Some(&Caprice32Autostart::Run("720D".into()))
+    );
+    let prepared = plan.prepare(&f.manager, &f.profile, &f.media).unwrap();
+    let root = prepared.workspace_path();
+    assert_eq!(
+        prepared.command_preview().arguments,
+        vec![
+            OsString::from("--cfg_file"),
+            root.join("config/caprice32.cfg").into_os_string(),
+            OsString::from("--autocmd=run\"720D"),
+            root.join("media/primary-00.dsk").into_os_string(),
+        ]
+    );
+    // A tape never gets a guessed command.
+    let tape = Fixture::new(Caprice32MediaFormat::Cdt);
+    assert_eq!(tape.plan().autostart(), None);
 }

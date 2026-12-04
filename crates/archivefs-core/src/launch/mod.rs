@@ -87,6 +87,8 @@ pub mod b_em;
 pub mod beebjit;
 #[cfg(target_os = "linux")]
 pub mod caprice32;
+#[cfg(target_os = "linux")]
+pub mod caprice32_setup;
 pub mod cemu_command;
 pub mod cemu_execution;
 pub mod cemu_readiness;

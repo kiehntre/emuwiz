@@ -20,8 +20,11 @@
 //! platform identity. Media is copied into an EmuWiz-owned disposable workspace
 //! and Caprice32 receives only the scratch path plus the isolated config.
 
+mod autostart;
 #[cfg(test)]
 mod tests;
+
+pub use autostart::{Caprice32Autostart, autostart_for_dsk};
 
 use std::ffi::OsStr;
 use std::fs;
@@ -52,7 +55,8 @@ pub const CLASSIFICATION: super::native_support::NativeAdapterClassification =
 pub const PLATFORM_ID: &str = "Amstrad CPC";
 pub const DISPOSABLE_SESSION_WARNING: &str = "Temporary Caprice32 session: disk and tape changes are discarded; persistent-save sessions are not supported.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Caprice32Machine {
     Cpc464,
     Cpc664,
@@ -271,6 +275,13 @@ impl FirmwareBinding {
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.roms.iter().map(|(path, _, _)| path.as_path())
     }
+
+    /// Each bound ROM with the SHA-256 and size it had when captured.
+    pub fn roms(&self) -> impl Iterator<Item = (&Path, &[u8; 32], u64)> {
+        self.roms
+            .iter()
+            .map(|(path, digest, size)| (path.as_path(), digest, *size))
+    }
 }
 
 fn prefix(source: &SourceProvenance, count: usize) -> Result<Vec<u8>, Caprice32Error> {
@@ -286,7 +297,10 @@ fn prefix(source: &SourceProvenance, count: usize) -> Result<Vec<u8>, Caprice32E
 fn validate_media(media: &Caprice32Media, source: &SourceProvenance) -> Result<(), Caprice32Error> {
     if media.platform_evidence != LocalEvidenceStrength::Verified
         || !matches!(&media.identity, CanonicalIdentityStatus::Resolved(id)
-            if id.platform_id == PLATFORM_ID && !id.game_key.trim().is_empty())
+            if id.platform_id == PLATFORM_ID
+                && !id.game_key.trim().is_empty()
+                // RetroArch's launch-only content key is never an identity.
+                && !id.game_key.starts_with(super::unverified_media::UNVERIFIED_KEY_PREFIX))
         || media.verified_source_sha256 != source.sha256
     {
         return Err(Caprice32Error::IdentityNotVerified);
@@ -321,6 +335,7 @@ pub struct Caprice32Plan {
     sandbox: SandboxPlan,
     executable_binding: ExecutableBinding,
     firmware: FirmwareBinding,
+    autostart: Option<Caprice32Autostart>,
 }
 
 impl Caprice32Plan {
@@ -335,6 +350,11 @@ impl Caprice32Plan {
     }
     pub fn firmware(&self) -> &FirmwareBinding {
         &self.firmware
+    }
+    /// Command typed after reset, from the disk's own AMSDOS directory.
+    /// `None` (always for tapes): the session stops at the BASIC prompt.
+    pub fn autostart(&self) -> Option<&Caprice32Autostart> {
+        self.autostart.as_ref()
     }
     pub fn firmware_readiness(&self) -> FirmwareReadiness {
         self.firmware.readiness()
@@ -379,6 +399,9 @@ impl Caprice32Plan {
             .find(|m| m.role == MediaRole::PrimaryMedia)
             .ok_or(Caprice32Error::IsolatedProfileRequired)?;
         let mut arguments = sandbox.config_arguments();
+        if let Some(autostart) = &self.autostart {
+            arguments.push(format!("--autocmd={}", autostart.command()).into());
+        }
         arguments.push(primary.scratch_path.clone().into_os_string());
         Ok(PreparedProcessCommand {
             executable: self.profile.executable.clone(),
@@ -448,12 +471,25 @@ pub fn plan_caprice32(
     if !seed_is_exact(config, &seed)? {
         return Err(Caprice32Error::IsolatedProfileRequired);
     }
+    let autostart = match media.format {
+        Caprice32MediaFormat::Dsk => {
+            // validate_media bounded the size; the bytes read must be the
+            // verified ones, or the directory is not this game's.
+            let bytes = prefix(sources[0], sources[0].original_identity.size as usize + 1)?;
+            if <[u8; 32]>::from(Sha256::digest(&bytes)) != sources[0].sha256 {
+                return Err(Caprice32Error::IdentityNotVerified);
+            }
+            autostart_for_dsk(&bytes)
+        }
+        _ => None,
+    };
     let plan = Caprice32Plan {
         profile: profile.clone(),
         media: media.clone(),
         sandbox,
         executable_binding,
         firmware,
+        autostart,
     };
     plan.fresh(profile, media)?;
     Ok(plan)

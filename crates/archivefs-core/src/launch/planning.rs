@@ -459,6 +459,17 @@ fn build_standalone_candidates(
                         .is_some_and(|extension| extension.eq_ignore_ascii_case("atr"))
                 })
         })
+        // Native Caprice32 is given direct `.dsk`/`.cdt` images only. The
+        // suffix only scopes the route; identity is checked separately.
+        .filter(|profile| {
+            profile.adapter_id != "caprice32"
+                || content.resolved_path.as_deref().is_some_and(|path| {
+                    path.extension().is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("dsk")
+                            || extension.eq_ignore_ascii_case("cdt")
+                    })
+                })
+        })
         .map(|profile| {
             let mut blockers = Vec::new();
             let mut warnings = Vec::new();
@@ -771,9 +782,10 @@ fn build_retroarch_candidates(
 /// Standalone adapters added beside an already working route for the same
 /// platform. Becoming ready must never take over (or stall) the Play action
 /// of a game that another emulator already starts: see `apply_preference`.
-/// Native Mesen 2 joins Atari800 here: a NES game RetroArch already plays
-/// keeps that route, and Mesen is used only when chosen or the sole route.
-const OPT_IN_STANDALONE_ADAPTERS: &[&str] = &["atari800", "mesen"];
+/// Native Mesen 2 and Caprice32 join Atari800 here: a game RetroArch already
+/// plays keeps that route, and the native emulator is used only when chosen
+/// or the sole route.
+const OPT_IN_STANDALONE_ADAPTERS: &[&str] = &["atari800", "mesen", "caprice32"];
 
 /// Applies remembered-profile preference to standalone candidates, and
 /// surfaces [`LaunchWarningKind::MultipleEligibleProfiles`] when more than

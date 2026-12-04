@@ -281,6 +281,21 @@ impl ReadinessSources<'_> {
             identity_status = inputs.identity.clone();
         }
 
+        // An Amstrad CPC disk or tape with an exact TOSEC single-medium match
+        // is a catalogue-verified game. Without one, nothing changes here and
+        // RetroArch's cap32 route keeps its own labelled launch-only key.
+        if matches!(
+            identity_status,
+            archivefs_core::launch::CanonicalIdentityStatus::Unknown
+        ) && let Some(identity) = focused.and_then(|path| {
+            crate::emulator_setup::amstrad_cpc::launch_identity(
+                path,
+                focused_record.and_then(|r| r.mount_plan.archive.identity.platform.as_deref()),
+            )
+        }) {
+            identity_status = identity;
+        }
+
         // Otherwise the local Atari ST media route (labelled unverified, its
         // own snapshot and typed request). Preserve stronger/conflicting
         // identities; the snapshot itself refuses when the catalogue holds
@@ -1559,6 +1574,10 @@ impl ReadinessSources<'_> {
         #[cfg(target_os = "linux")]
         standalone_profiles
             .extend(crate::launch_readiness_page::atari800::standalone_profile_input());
+        // Native Caprice32: the same, from the user's own Caprice32 setup.
+        #[cfg(target_os = "linux")]
+        standalone_profiles
+            .extend(crate::launch_readiness_page::caprice32::standalone_profile_input());
         let snes9x_roots =
             archivefs_core::patch_manager::Snes9xProfileDiscoveryRoots::from_environment();
         standalone_profiles.extend(
