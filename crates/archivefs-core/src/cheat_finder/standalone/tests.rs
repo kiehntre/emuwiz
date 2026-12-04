@@ -119,6 +119,10 @@ fn waits() -> Waits {
 }
 
 fn start(tmp: &Path, emulator: Script) -> Result<StandaloneSession<Script>, String> {
+    // A session folder's parent must be the owner's alone; a temporary
+    // folder follows the umask.
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
     let environment = Environment {
         display: Some(":77".into()),
         xauthority: Some("relative/cookie".into()),
@@ -236,12 +240,20 @@ fn an_emulator_that_never_becomes_ready_is_stopped() {
     emulator.ready_file = "never";
     let mut waits = waits();
     waits.connect = Duration::from_millis(600);
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let why = StandaloneSession::start(
         emulator,
         tmp.path(),
         Path::new("/game.iso"),
         SaveChoice::Fresh,
-        &Environment::default(),
+        // The script runs `sleep`: it needs a search path to find it.
+        &Environment {
+            path: "/usr/bin:/bin".into(),
+            ..Environment::default()
+        },
         waits,
     )
     .err()

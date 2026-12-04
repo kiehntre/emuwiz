@@ -170,7 +170,7 @@ pub(crate) fn state(members: &[(&str, u16, &[u8], u32)]) -> Vec<u8> {
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(stored);
         central.extend(head(0x0201_4b50, &[20, 0]));
-        central.extend_from_slice(&[0; 12]); // comment, disk, attributes
+        central.extend_from_slice(&[0; 10]); // comment length, disk, attributes
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(name.as_bytes());
     }
