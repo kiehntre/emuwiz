@@ -941,11 +941,15 @@ pub(super) const ORGANISATION_UNDO_CONFIRM: &str = "Undo now";
 /// nothing. They keep their hand-off until that is recorded (open item
 /// 2026-12-04).
 fn undoes_here_as_plain_links(transaction: &RenameTransaction) -> bool {
-    transaction
-        .unknown
-        .get("playing_library_profile")
-        .and_then(serde_json::Value::as_str)
-        == Some("generic")
+    // "romm" is links only: RomM reads the folder itself. "es_de" is not
+    // listed: its game list may have been published since.
+    matches!(
+        transaction
+            .unknown
+            .get("playing_library_profile")
+            .and_then(serde_json::Value::as_str),
+        Some("generic" | "romm")
+    )
 }
 
 /// A finished PBP export has no reversal engine: the only journalled

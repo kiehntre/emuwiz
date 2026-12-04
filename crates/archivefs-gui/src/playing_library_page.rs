@@ -1189,6 +1189,12 @@ impl PlayingLibraryPageState {
             self.romm_error = Some(format!("could not create the RomM destination: {error}"));
             return;
         }
+        // Links only: RomM reads the folder itself and has no game list of
+        // EmuWiz's to reverse, so History may undo this as plain links.
+        transaction.unknown.insert(
+            "playing_library_profile".into(),
+            serde_json::Value::String("romm".into()),
+        );
         if let Err(error) = write_journal(&self.journal_dir, &transaction) {
             self.romm_error = Some(format!("could not journal the RomM transaction: {error}"));
             return;
@@ -1313,10 +1319,18 @@ impl PlayingLibraryPageState {
                 })
             });
         }
-        if self.destination == PlayingLibraryDestination::Generic {
+        // Which front end this export was for, sealed with its journal so
+        // History can tell later what undoing it involves. An ES-DE export
+        // may gain a published game list; a plain one never does.
+        let profile = match self.destination {
+            PlayingLibraryDestination::Generic => Some("generic"),
+            PlayingLibraryDestination::EsDe => Some("es_de"),
+            _ => None,
+        };
+        if let Some(profile) = profile {
             transaction.unknown.insert(
                 "playing_library_profile".into(),
-                serde_json::Value::String("generic".into()),
+                serde_json::Value::String(profile.into()),
             );
         }
         if let Some(refusal) = journal_dir_refusal(&self.journal_dir) {
