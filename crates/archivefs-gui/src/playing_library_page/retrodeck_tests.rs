@@ -134,10 +134,16 @@ fn retrodeck_campaign_genuine_preview_block_confirmation_completion_uptodate_and
     assert_eq!(std::fs::read(source).unwrap(), b"test");
 }
 
+// Owner 2026-12-04: a list ES-DE changed after publication no longer stops
+// Undo. EmuWiz removes only what it added and nobody changed, keeps every
+// link the list still points at, and says so. (Replaces the earlier
+// "changed XML keeps recovery available" test, whose refusal the owner's
+// rule supersedes; recovery rendering stays covered by the interrupted and
+// changed-output tests.)
 #[test]
-fn retrodeck_campaign_failure_is_honest_and_changed_xml_keeps_recovery_available() {
+fn retrodeck_campaign_list_rewritten_without_its_entry_is_undone_and_left_as_is() {
     use archivefs_core::launch::es_de_publish::operation::Phase;
-    let fixture = Fixture::new("retrodeck-campaign-recovery-state");
+    let fixture = Fixture::new("retrodeck-campaign-rewritten-list");
     let (mut state, source) = reviewed_profile_fixture(&fixture, true);
     apply_reviewed_profile(&mut state, true);
     assert_eq!(state.retrodeck_phase, Some(Phase::Completed));
@@ -148,26 +154,96 @@ fn retrodeck_campaign_failure_is_honest_and_changed_xml_keeps_recovery_available
         .es_de_publication
         .gamelist_path
         .clone();
-    std::fs::write(
-        &gamelist,
-        "<gameList><!-- independent external edit --></gameList>",
-    )
-    .unwrap();
+    let edited = "<gameList><!-- independent external edit --></gameList>";
+    std::fs::write(&gamelist, edited).unwrap();
     state.rollback_retrodeck();
-    assert_eq!(state.retrodeck_phase, Some(Phase::RecoveryRequired));
+    assert_eq!(state.retrodeck_phase, Some(Phase::Restored));
+    assert!(
+        state.retrodeck_error.is_none(),
+        "{:?}",
+        state.retrodeck_error
+    );
+    assert!(
+        state
+            .esde_undo_summary()
+            .unwrap()
+            .contains("only what EmuWiz added was taken out")
+    );
+    assert_eq!(std::fs::read_to_string(&gamelist).unwrap(), edited);
+    assert!(
+        state
+            .retrodeck_applied
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|entry| std::fs::symlink_metadata(&entry.destination_path).is_err())
+    );
     let ctx = egui::Context::default();
     let (output, _) = render(&ctx, &mut state, campaign_input());
     assert!(rendered_text_contains(
         &output,
-        "RetroDECK recovery required"
+        "RetroDECK library rolled back"
     ));
-    assert!(rendered_text_contains(&output, "Recover RetroDECK Library"));
     assert!(!rendered_text_contains(
         &output,
-        "links and game list committed"
+        "RetroDECK recovery required"
     ));
     assert_eq!(std::fs::read(source).unwrap(), b"test");
-    assert_eq!(state.retrodeck_operations.len(), 1);
+}
+
+#[test]
+fn retrodeck_campaign_entry_es_de_changed_is_kept_with_its_link() {
+    use archivefs_core::launch::es_de_publish::operation::Phase;
+    let fixture = Fixture::new("retrodeck-campaign-played-entry");
+    let (mut state, source) = reviewed_profile_fixture(&fixture, true);
+    apply_reviewed_profile(&mut state, true);
+    let gamelist = state
+        .retrodeck_projection
+        .as_ref()
+        .unwrap()
+        .es_de_publication
+        .gamelist_path
+        .clone();
+    let published = std::fs::read_to_string(&gamelist).unwrap();
+    let name_end = published.rfind("</name>").unwrap() + "</name>".len();
+    let mut played = published.clone();
+    played.insert_str(name_end, "<playcount>1</playcount>");
+    std::fs::write(&gamelist, &played).unwrap();
+    let id = state.retrodeck_selected_id.clone().unwrap();
+
+    // Through History's own entry point.
+    state.select_retrodeck_receipt(&id);
+    state.rollback_retrodeck();
+
+    assert_eq!(state.retrodeck_phase, Some(Phase::Completed));
+    assert!(
+        state.retrodeck_error.is_none(),
+        "{:?}",
+        state.retrodeck_error
+    );
+    let summary = state.esde_undo_summary().unwrap().to_string();
+    assert!(
+        summary.contains("kept because ES-DE still lists"),
+        "{summary}"
+    );
+    assert_eq!(std::fs::read_to_string(&gamelist).unwrap(), played);
+    assert!(
+        state
+            .retrodeck_applied
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|entry| entry.destination_path.is_symlink())
+    );
+    let ctx = egui::Context::default();
+    let (output, _) = render(&ctx, &mut state, campaign_input());
+    assert!(rendered_text_contains(
+        &output,
+        "RetroDECK library partly undone"
+    ));
+    assert_eq!(std::fs::read(source).unwrap(), b"test");
 }
 
 #[test]

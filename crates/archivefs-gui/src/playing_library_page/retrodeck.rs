@@ -84,14 +84,33 @@ impl PlayingLibraryPageState {
         self.rediscover_retrodeck_operations();
     }
 
+    /// History's Undo of one RetroDECK export: select its combined receipt,
+    /// exactly as choosing it on this page does. `rollback_retrodeck` then
+    /// runs the operation's own restore.
+    pub(crate) fn select_retrodeck_receipt(&mut self, id: &str) {
+        self.destination = PlayingLibraryDestination::RetroDeck;
+        self.retrodeck_selected_id = Some(id.to_string());
+        self.retrodeck_error = None;
+        self.esde_undo_summary = None;
+    }
+
     pub(crate) fn rollback_retrodeck(&mut self) {
+        self.esde_undo_summary = None;
         let Some(id) = self.retrodeck_selected_id.clone() else {
             self.retrodeck_error =
                 Some("Recovery needs review: select the original combined RetroDECK receipt; legacy link-only evidence cannot authorize metadata rollback.".into());
             return;
         };
         match operation::restore(&self.journal_dir, &id, &AtomicBool::new(false)) {
-            Ok(outcome) => self.accept_retrodeck_outcome(outcome),
+            Ok(outcome) => {
+                // Restored, or partly undone (Completed): its detail says
+                // what was removed and kept; it is a result, not an error.
+                let result = matches!(outcome.phase, Phase::Restored | Phase::Completed);
+                self.accept_retrodeck_outcome(outcome);
+                if result {
+                    self.esde_undo_summary = self.retrodeck_error.take();
+                }
+            }
             Err(error) => self.retrodeck_error = Some(format!("Recovery needs review: {error}")),
         }
         self.rediscover_retrodeck_operations();
@@ -141,6 +160,25 @@ pub(super) fn show_operations(
             );
         }
         match state.retrodeck_phase {
+            // A partial Undo: what was removed and what was kept, and why.
+            Some(Phase::Completed) if state.esde_undo_summary.is_some() => {
+                ui.colored_label(
+                    theme::success(ui),
+                    format!(
+                        "RetroDECK library partly undone. {} Undo is still available from this receipt.",
+                        state.esde_undo_summary.as_deref().unwrap_or_default()
+                    ),
+                );
+            }
+            Some(Phase::Restored) if state.esde_undo_summary.is_some() => {
+                ui.colored_label(
+                    theme::success(ui),
+                    format!(
+                        "RetroDECK library rolled back; generated links removed. {}",
+                        state.esde_undo_summary.as_deref().unwrap_or_default()
+                    ),
+                );
+            }
             Some(Phase::Completed) => {
                 ui.colored_label(theme::success(ui),"RetroDECK library created; links and game list committed. Undo is available from this receipt.");
             }

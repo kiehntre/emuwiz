@@ -174,6 +174,9 @@ pub(super) struct HistoryEntry {
     /// RetroArch playlist changes made for this entry (read-only), from the
     /// record kept beside the journals. `Err` when that record is unreadable.
     pub playlists: Option<Result<PlaylistRecord, String>>,
+    /// For a RetroDECK export: its combined operation's phase, read from its
+    /// own receipt (`None` when that receipt is missing or unreadable).
+    pub retrodeck_phase: Option<archivefs_core::launch::es_de_publish::operation::Phase>,
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
@@ -688,9 +691,18 @@ impl HistoryEntry {
             None
         };
         let undo = match coordinated {
-            Ok(false)=>undo_status_of(transaction,source),
-            Ok(true)=>UndoStatus::NeedsReview("Use Build Playing Library › RetroDECK History and Recovery for coordinated metadata and link rollback. Child Undo is blocked.".into()),
-            Err(error)=>UndoStatus::NeedsReview(format!("Receipt ownership cannot be checked: {error}. Preserve evidence; independent Undo is blocked.")),
+            Ok(false) => undo_status_of(transaction, source),
+            // A completed combined operation is undone here, as one.
+            Ok(true)
+                if combined_phase
+                    == Some(archivefs_core::launch::es_de_publish::operation::Phase::Completed) =>
+            {
+                UndoStatus::Available
+            }
+            Ok(true) => UndoStatus::NeedsReview(RETRODECK_NEEDS_RECOVERY.into()),
+            Err(error) => UndoStatus::NeedsReview(format!(
+                "Receipt ownership cannot be checked: {error}. Preserve evidence; independent Undo is blocked."
+            )),
         };
         Self {
             transaction_id: transaction.transaction_id.clone(),
@@ -733,6 +745,7 @@ impl HistoryEntry {
                 )
                 .transpose()
             }),
+            retrodeck_phase: combined_phase,
         }
     }
 
@@ -959,6 +972,16 @@ fn undoes_here_as_plain_links(transaction: &RenameTransaction) -> bool {
 const PBP_NO_UNDO: &str = "EmuWiz does not offer Undo for a PBP export. It only made a new playing copy and a receipt beside it; your original discs were kept and nothing else was changed, so there is nothing to put back. EmuWiz has no checked way to remove the finished copy for you. An export that was interrupted is handled under Review recovery records.";
 
 const MAME_UNDO_INTRO: &str = "Undo puts back what this arcade rebuild or repair changed. Your source archives are not touched. Each file is checked again first; anything that changed since is left alone and reported.";
+const RETRODECK_UNDO_INTRO: &str = "EmuWiz undoes this RetroDECK export as one operation: its links and the game-list entries it added. If ES-DE has changed the list since, only the entries EmuWiz added and nobody changed are removed; an entry changed since stays, with the links it needs, and the rest of the list is left as it is. Original games are never touched.";
+const RETRODECK_NEEDS_RECOVERY: &str = "This RetroDECK export did not finish cleanly, so Undo is not offered here: open Build Playing Library › RetroDECK History and Recovery to review it. Nothing has been changed.";
+/// A RetroDECK export is one combined operation (links and its game list),
+/// marked on its journal before anything is applied.
+fn is_retrodeck_export(transaction: &RenameTransaction) -> bool {
+    transaction
+        .unknown
+        .keys()
+        .any(|key| key.starts_with("retrodeck_"))
+}
 const GAME_LIST_UNREADABLE: &str = "ES-DE's game list cannot be checked safely right now, so Undo is not offered: undoing the links alone could leave ES-DE pointing at nothing.";
 const MAME_UNDO_NOT_NOW: &str = "Undo could not be opened: another arcade job is running, or nothing this rebuild made is left to reverse. Nothing was changed.";
 const ORGANISATION_UNDO_RECHECK: &str = "Each file is checked again before it is moved back; anything that changed since is left alone and reported.";
@@ -1210,9 +1233,12 @@ pub(super) fn check_undo_safety(entry: &HistoryEntry) -> UndoPreview {
         })
         .unwrap_or(Ok(known_owned));
     match ownership {
-        Ok(true) => blockers.push(Blocker::WorkflowOwned(
-            "Use RetroDECK History and Recovery for coordinated rollback.".into(),
-        )),
+        // A completed combined operation is undone here through its own
+        // restore, which repeats every check; anything else needs recovery.
+        Ok(true)
+            if entry.retrodeck_phase
+                == Some(archivefs_core::launch::es_de_publish::operation::Phase::Completed) => {}
+        Ok(true) => blockers.push(Blocker::WorkflowOwned(RETRODECK_NEEDS_RECOVERY.into())),
         Err(error) => blockers.push(Blocker::WorkflowOwned(format!(
             "Receipt ownership is unavailable; preserve evidence and review before Undo: {error}"
         ))),
@@ -1620,9 +1646,13 @@ impl super::App {
             // Only an export marked with its front end is undone here
             // (see `undoes_here_as_plain_links`).
             let library_index = self.playing_library_history.iter().position(|transaction| {
-                transaction.transaction_id == id && undoes_here_as_plain_links(transaction)
+                transaction.transaction_id == id
+                    && (undoes_here_as_plain_links(transaction) || is_retrodeck_export(transaction))
             });
-            if let Some(index) = library_index
+            let retrodeck = library_index
+                .and_then(|index| self.playing_library_history.get(index))
+                .is_some_and(is_retrodeck_export);
+            if let Some(index) = library_index.filter(|_| !retrodeck)
                 && view
                     .game_list_preview
                     .as_ref()
@@ -1648,7 +1678,9 @@ impl super::App {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .default_width(560.0)
                 .show(ui.ctx(), |ui| {
-                    ui.label(if library_index.is_some() {
+                    ui.label(if retrodeck {
+                        RETRODECK_UNDO_INTRO
+                    } else if library_index.is_some() {
                         "EmuWiz will re-verify each recorded link object before moving it to a hidden Undo tombstone. Replaced or changed links will be refused; original ROMs remain untouched."
                     } else {
                         "EmuWiz will re-verify the quarantined files and restore them to their original locations. If anything changed unexpectedly it will refuse and tell you why."
@@ -1697,9 +1729,16 @@ impl super::App {
                     } else if let Some(index) = library_index
                         && let Some(transaction) = self.playing_library_history.get(index).cloned()
                     {
-                        self.playing_library
-                            .load_generic_history_receipt(transaction);
-                        self.start_playing_library_job(super::PlayingLibraryJobKind::Rollback);
+                        if retrodeck {
+                            self.playing_library.select_retrodeck_receipt(&id);
+                            self.start_playing_library_job(
+                                super::PlayingLibraryJobKind::RollbackRetroDeck,
+                            );
+                        } else {
+                            self.playing_library
+                                .load_generic_history_receipt(transaction);
+                            self.start_playing_library_job(super::PlayingLibraryJobKind::Rollback);
+                        }
                         if let Some(job) = self.playing_library_job.as_ref() {
                             self.history_view.undo_attempts.insert(id.clone(), job.id);
                         }
@@ -2407,7 +2446,9 @@ fn show_preview(
                         || (entry.family == Family::Mame
                             && super::mame_reconstruction::undo_actionable(&entry.transaction))
                         || (entry.source == Source::PlayingLibrary
-                            && undoes_here_as_plain_links(&entry.transaction)) => {
+                            && (undoes_here_as_plain_links(&entry.transaction)
+                                || entry.retrodeck_phase
+                                    == Some(archivefs_core::launch::es_de_publish::operation::Phase::Completed))) => {
                     if crate::ui::components::action_button(
                         ui,
                         RichText::new("Undo").strong(),
