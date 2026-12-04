@@ -84,6 +84,14 @@ impl PlayingLibraryPageState {
         self.rediscover_retrodeck_operations();
     }
 
+    /// History's Undo of one RetroDECK export: select its combined receipt,
+    /// exactly as choosing it on this page does. `rollback_retrodeck` then
+    /// restores it through the same journalled operation.
+    pub(crate) fn select_retrodeck_receipt(&mut self, id: &str) {
+        self.retrodeck_selected_id = Some(id.to_owned());
+        self.retrodeck_error = None;
+    }
+
     pub(crate) fn rollback_retrodeck(&mut self) {
         let Some(id) = self.retrodeck_selected_id.clone() else {
             self.retrodeck_error =
