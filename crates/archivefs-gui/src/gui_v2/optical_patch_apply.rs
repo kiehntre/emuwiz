@@ -203,16 +203,62 @@ struct Workflow {
     pending: Option<(PathBuf, Action)>,
     pending_confirmed: bool,
     note: Option<String>,
+    /// Moves on every input change. A review that started under an older
+    /// value describes inputs the person has since changed.
+    generation: u64,
 }
 type Shared = Arc<Mutex<Workflow>>;
 
 impl Workflow {
-    /// The inputs changed: an earlier Preview authorises nothing.
+    /// The inputs changed: an earlier Preview authorises nothing, and neither
+    /// does one that is still being worked out.
     fn clear_review(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.reviewed = None;
         self.confirmed = false;
         self.applied = None;
         self.error = None;
+    }
+
+    /// Starts a review of the inputs as they are now, unless work is running.
+    fn begin_review(&mut self) -> Option<u64> {
+        if self.busy {
+            return None;
+        }
+        self.clear_review();
+        self.busy = true;
+        Some(self.generation)
+    }
+
+    /// A review worker finished. Its result is kept only if no input changed
+    /// since `begin_review` handed out `generation`; otherwise it is dropped,
+    /// so a Preview on screen always describes the inputs on screen.
+    fn finish_review(&mut self, generation: u64, result: Result<Reviewed, String>) {
+        self.busy = false;
+        if self.generation != generation {
+            return;
+        }
+        match result {
+            Ok(reviewed) => self.reviewed = Some(reviewed),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    /// An Apply worker finished. Either way the Preview is spent: its
+    /// destination now exists, or its staging is recorded or left unfinished.
+    /// Dropping it means a second click cannot build a second copy and
+    /// journal for the same destination; the person previews again.
+    fn finish_apply(&mut self, result: Result<Applied, String>, history: History) {
+        match result {
+            Ok(applied) => self.applied = Some(applied),
+            Err(error) => {
+                self.error = Some(error);
+                self.reviewed = None;
+            }
+        }
+        self.confirmed = false;
+        self.history = Some(history);
+        self.busy = false;
     }
 }
 
@@ -232,23 +278,13 @@ fn start_review(
     ctx: &egui::Context,
     work: impl FnOnce() -> Result<Reviewed, String> + Send + 'static,
 ) {
-    {
-        let mut state = shared.lock().unwrap();
-        if state.busy {
-            return;
-        }
-        state.clear_review();
-        state.busy = true;
-    }
+    let Some(generation) = shared.lock().unwrap().begin_review() else {
+        return;
+    };
     let (shared, ctx) = (shared.clone(), ctx.clone());
     crate::gui_v2::backend::spawn_worker(move || {
         let result = work();
-        let mut state = shared.lock().unwrap();
-        match result {
-            Ok(reviewed) => state.reviewed = Some(reviewed),
-            Err(error) => state.error = Some(error),
-        }
-        state.busy = false;
+        shared.lock().unwrap().finish_review(generation, result);
         ctx.request_repaint();
     });
 }
@@ -442,16 +478,7 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
         crate::gui_v2::backend::spawn_worker(move || {
             let result = apply(&reviewed);
             let found = records(&parent, &bound);
-            let mut state = shared.lock().unwrap();
-            match result {
-                Ok(applied) => state.applied = Some(applied),
-                Err(error) => state.error = Some(error),
-            }
-            // Either way this Preview is spent: its destination now exists
-            // or its staging is recorded.
-            state.confirmed = false;
-            state.history = Some(found);
-            state.busy = false;
+            shared.lock().unwrap().finish_apply(result, found);
             ctx.request_repaint();
         });
     } else if let Some((journal, action)) = act {

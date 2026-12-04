@@ -55,6 +55,13 @@ pub(super) fn review(
     .map_err(|error| format!("This replacement cannot be applied: {error}"))?;
     let lines = vec![
         format!(
+            "File positions counted from: {}",
+            match source.coordinates() {
+                ExtentCoordinates::DiscLba => "the start of the disc",
+                ExtentCoordinates::TrackRelativeLba => "the start of the data track",
+            }
+        ),
+        format!(
             "Replaces: {} on the disc ({} bytes, track {})",
             extent.path, extent.byte_length, extent.source_track
         ),
@@ -74,14 +81,46 @@ pub(super) fn review(
     })
 }
 
+const CONFIRM: &str = "I confirm this replacement file and the new GDI folder shown above";
+
 #[derive(Default)]
-struct Inputs {
-    coordinates: Option<ExtentCoordinates>,
-    source: Option<Arc<VerifiedGdiSource>>,
-    inspecting: bool,
-    error: Option<String>,
-    inside: String,
-    replacement: String,
+pub(super) struct Inputs {
+    pub(super) coordinates: Option<ExtentCoordinates>,
+    pub(super) source: Option<Arc<VerifiedGdiSource>>,
+    pub(super) inspecting: bool,
+    pub(super) error: Option<String>,
+    pub(super) inside: String,
+    pub(super) replacement: String,
+    /// Moves whenever the coordinates choice changes or a new read starts.
+    pub(super) generation: u64,
+}
+
+impl Inputs {
+    /// The coordinates choice changed or the disc is being read again: what
+    /// was read before, and any read still running, no longer applies.
+    pub(super) fn invalidate(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.source = None;
+        self.error = None;
+        self.generation
+    }
+
+    /// A disc read finished. It is kept only if nothing was invalidated since
+    /// it started, so the file list always matches the coordinates on screen.
+    pub(super) fn finish_inspect(
+        &mut self,
+        generation: u64,
+        result: Result<VerifiedGdiSource, String>,
+    ) {
+        if self.generation != generation {
+            return;
+        }
+        self.inspecting = false;
+        match result {
+            Ok(source) => self.source = Some(Arc::new(source)),
+            Err(error) => self.error = Some(error),
+        }
+    }
 }
 
 pub(in crate::gui_v2) fn applies(media: &Path) -> bool {
@@ -132,8 +171,10 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, descriptor: &Path) {
                 );
             });
             if inputs.coordinates != before {
-                inputs.source = None;
-                inputs.error = None;
+                // A read still running was for the other choice: its result
+                // is dropped, and the disc can be read again straight away.
+                inputs.invalidate();
+                inputs.inspecting = false;
                 shared.lock().unwrap().clear_review();
             }
             let busy = shared.lock().unwrap().busy || inputs.inspecting;
@@ -147,19 +188,13 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, descriptor: &Path) {
                 && let Some(coordinates) = inputs.coordinates
             {
                 inputs.inspecting = true;
-                inputs.source = None;
-                inputs.error = None;
+                let generation = inputs.invalidate();
                 shared.lock().unwrap().clear_review();
                 let (state, path, ctx) =
                     (inputs_shared.clone(), descriptor.to_owned(), ui.ctx().clone());
                 crate::gui_v2::backend::spawn_worker(move || {
                     let result = inspect(&path, coordinates);
-                    let mut inputs = state.lock().unwrap();
-                    match result {
-                        Ok(source) => inputs.source = Some(Arc::new(source)),
-                        Err(error) => inputs.error = Some(error),
-                    }
-                    inputs.inspecting = false;
+                    state.lock().unwrap().finish_inspect(generation, result);
                     ctx.request_repaint();
                 });
             }
@@ -174,7 +209,7 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, descriptor: &Path) {
             }
             let Some(source) = inputs.source.clone() else {
                 drop(inputs);
-                show_workflow(ui, &shared, "", parent, descriptor);
+                show_workflow(ui, &shared, CONFIRM, parent, descriptor);
                 return;
             };
             let mut changed = false;
@@ -226,7 +261,7 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, descriptor: &Path) {
             show_workflow(
                 ui,
                 &shared,
-                "I confirm this replacement file and the new GDI folder shown above",
+                CONFIRM,
                 parent,
                 descriptor,
             );

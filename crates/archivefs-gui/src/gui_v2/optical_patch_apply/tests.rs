@@ -470,3 +470,118 @@ fn workflow_panel_needs_a_preview_and_an_explicit_confirmation() {
     shared.lock().unwrap().clear_review();
     assert!(!render(&shared).contains("Create patched copy"));
 }
+
+fn render_workflow(shared: &Shared, parent: &Path, bound: &Path) -> String {
+    let context = egui::Context::default();
+    let output = context.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            show_workflow(ui, shared, "I confirm", parent, bound);
+        });
+    });
+    format!("{:?}", output.shapes)
+}
+
+#[test]
+fn a_preview_that_lands_after_an_input_change_is_dropped() {
+    let f = saturn();
+    let shared = Shared::default();
+    let library = f.temp.path().join("library");
+    // Preview is clicked with "disc 1" typed, and the worker starts hashing.
+    let started = shared.lock().unwrap().begin_review().unwrap();
+    assert!(
+        shared.lock().unwrap().begin_review().is_none(),
+        "one review at a time"
+    );
+    let reviewed = saturn::review(&f.cue, &f.patch, 1).unwrap();
+    // The person changes the disc number before the worker finishes.
+    shared.lock().unwrap().clear_review();
+    shared
+        .lock()
+        .unwrap()
+        .finish_review(started, Ok(reviewed.clone()));
+    {
+        let state = shared.lock().unwrap();
+        assert!(state.reviewed.is_none(), "the stale preview is not stored");
+        assert!(!state.busy && !state.confirmed && state.error.is_none());
+    }
+    let panel = render_workflow(&shared, &library, &f.folder);
+    assert!(!panel.contains("Create patched copy"));
+    assert!(!panel.contains("I confirm"), "nothing to confirm");
+    // A stale failure is dropped the same way.
+    let started = shared.lock().unwrap().begin_review().unwrap();
+    shared.lock().unwrap().clear_review();
+    shared
+        .lock()
+        .unwrap()
+        .finish_review(started, Err("for the old inputs".into()));
+    assert!(shared.lock().unwrap().error.is_none());
+
+    // A review of the inputs still on screen is kept, and says what the
+    // person declared.
+    let started = shared.lock().unwrap().begin_review().unwrap();
+    shared.lock().unwrap().finish_review(started, Ok(reviewed));
+    let panel = render_workflow(&shared, &library, &f.folder);
+    assert!(panel.contains("Patch declared for disc 1"));
+    assert!(panel.contains("Create patched copy"));
+    assert!(!shared.lock().unwrap().confirmed);
+    assert!(!library.join("Game (Japan).patched").exists());
+}
+
+#[test]
+fn a_failed_apply_spends_the_preview() {
+    let f = saturn();
+    let shared = Shared::default();
+    let library = f.temp.path().join("library");
+    let started = shared.lock().unwrap().begin_review().unwrap();
+    let reviewed = saturn::review(&f.cue, &f.patch, 1).unwrap();
+    shared.lock().unwrap().finish_review(started, Ok(reviewed));
+    shared.lock().unwrap().confirmed = true;
+    shared.lock().unwrap().busy = true;
+    shared.lock().unwrap().finish_apply(
+        Err("could not be published".into()),
+        records(&library, &f.folder),
+    );
+    {
+        let state = shared.lock().unwrap();
+        assert!(state.reviewed.is_none() && !state.confirmed && !state.busy);
+        assert_eq!(state.error.as_deref(), Some("could not be published"));
+    }
+    // No second click is possible without a new Preview.
+    let panel = render_workflow(&shared, &library, &f.folder);
+    assert!(!panel.contains("Create patched copy"));
+    assert!(panel.contains("could not be published"));
+}
+
+#[test]
+fn a_gdi_read_that_lands_after_the_coordinates_change_is_dropped() {
+    let f = gdi_set();
+    let mut inputs = gdi::Inputs {
+        coordinates: Some(ExtentCoordinates::DiscLba),
+        inspecting: true,
+        ..Default::default()
+    };
+    let started = inputs.invalidate();
+    let source = gdi::inspect(&f.descriptor, ExtentCoordinates::DiscLba).unwrap();
+    // The radio is switched while the disc is still being read.
+    inputs.coordinates = Some(ExtentCoordinates::TrackRelativeLba);
+    let newer = inputs.invalidate();
+    inputs.finish_inspect(started, Ok(source.clone()));
+    assert!(
+        inputs.source.is_none(),
+        "a read for the old choice is dropped"
+    );
+    inputs.finish_inspect(started, Err("old failure".into()));
+    assert!(inputs.error.is_none());
+    // A read for the current choice is kept.
+    inputs.inspecting = true;
+    inputs.finish_inspect(newer, Ok(source.clone()));
+    assert!(inputs.source.is_some() && !inputs.inspecting);
+    // The preview names the coordinates the files were read with.
+    let reviewed = gdi::review(&source, "1ST_READ.BIN", &f.replacement).unwrap();
+    assert!(
+        reviewed
+            .lines
+            .iter()
+            .any(|line| line == "File positions counted from: the start of the disc")
+    );
+}

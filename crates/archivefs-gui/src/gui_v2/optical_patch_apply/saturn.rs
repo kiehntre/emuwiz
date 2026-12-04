@@ -129,6 +129,9 @@ pub(super) fn review(cue: &Path, patch: &Path, declared_disc: u32) -> Result<Rev
     let copy_mib = plan.max_total_bytes() >> 20;
     let mut lines = vec![
         format!(
+            "Patch declared for disc {declared_disc}; this is disc {native} by its own header."
+        ),
+        format!(
             "Needs about {} MiB free beside the disc for the copy, and about {} MiB of memory while the track file is patched.",
             copy_mib.max(1),
             (component.size_bytes.saturating_mul(2) >> 20).max(1)

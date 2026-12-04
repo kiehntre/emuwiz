@@ -120,6 +120,10 @@ impl VerifiedGdiSource {
     pub fn ip_bin(&self) -> &IpBinInspection {
         &self.ip
     }
+    /// How file positions were counted when this source was inspected.
+    pub fn coordinates(&self) -> ExtentCoordinates {
+        self.coordinates
+    }
     fn revalidate(&self) -> io::Result<()> {
         for file in &self.files {
             if capture_identity(&file.path)? != file.identity {
