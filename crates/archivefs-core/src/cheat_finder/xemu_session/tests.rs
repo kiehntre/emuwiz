@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 
 use super::super::standalone::{SaveChoice, StandaloneEmulator};
 use super::super::xemu_backend::RETAIL_RAM;
-use super::{NO_FRESH_START, XemuEmulator, XemuFiles};
+use super::{
+    DISK_LABEL, DiskFormat, DiskTool, NO_FRESH_START, NO_KEEPING, XemuEmulator, XemuFiles,
+};
 
 struct World {
     home: tempfile::TempDir,
@@ -32,18 +34,78 @@ impl World {
     }
 
     fn emulator(&self) -> XemuEmulator {
-        XemuEmulator {
-            executable: "/usr/bin/xemu".into(),
-            files: XemuFiles {
+        XemuEmulator::new(
+            "/usr/bin/xemu".into(),
+            XemuFiles {
                 bootrom: self.theirs("mcpx.bin"),
                 flashrom: self.theirs("bios.bin"),
                 eeprom: self.theirs("eeprom.bin"),
                 hard_disk: self.theirs("xbox_hdd.qcow2"),
             },
-            ram: RETAIL_RAM,
-            expected_title_id: 0x4343_000C,
-        }
+            RETAIL_RAM,
+            0x4343_000C,
+        )
     }
+
+    /// With the pretend `qemu-img`.
+    fn with_tool(&self) -> XemuEmulator {
+        let mut emulator = self.emulator();
+        emulator.disk_tool = Some(Box::new(Pretend { broken: false }));
+        emulator
+    }
+}
+
+/// A pretend `qemu-img`. An overlay is a file "overlay of <base>\n" and
+/// whatever the game then adds; the disk it holds is the base's bytes and
+/// those additions.
+struct Pretend {
+    /// Its merged images do not hold what the overlay holds.
+    broken: bool,
+}
+
+fn disk_in(file: &Path) -> String {
+    let text = std::fs::read_to_string(file).unwrap();
+    match text.strip_prefix("overlay of ") {
+        Some(rest) => {
+            let (base, added) = rest.split_once('\n').unwrap();
+            format!("{}{added}", disk_in(Path::new(base)))
+        }
+        None => text,
+    }
+}
+
+impl DiskTool for Pretend {
+    fn overlay(&self, base: &Path, _: DiskFormat, overlay: &Path) -> Result<(), String> {
+        std::fs::write(overlay, format!("overlay of {}\n", base.display()))
+            .map_err(|e| e.to_string())
+    }
+
+    fn merge(&self, overlay: &Path, _: DiskFormat, merged: &Path) -> Result<(), String> {
+        let mut disk = disk_in(overlay);
+        if self.broken {
+            disk.push_str(" (damaged)");
+        }
+        std::fs::write(merged, disk).map_err(|e| e.to_string())
+    }
+
+    fn check(&self, _: &Path, _: DiskFormat) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn same(&self, one: &Path, other: &Path) -> Result<bool, String> {
+        Ok(disk_in(one) == disk_in(other))
+    }
+}
+
+/// As the game saving during the session.
+fn game_saves(scratch: &Path, what: &str) {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(scratch.join("xbox-hdd-session.qcow2"))
+        .unwrap()
+        .write_all(what.as_bytes())
+        .unwrap();
 }
 
 const GAME: &str = "/games/Robin Hood.iso";
@@ -92,6 +154,131 @@ fn the_players_hard_disk_is_played_from_but_only_ever_read() {
 }
 
 #[test]
+fn without_qemu_img_the_session_says_nothing_can_be_kept() {
+    let world = World::new();
+    let mut emulator = world.emulator();
+    emulator
+        .prepare(
+            world.scratch.path(),
+            Path::new(GAME),
+            SaveChoice::PlayersCopies,
+        )
+        .unwrap();
+    assert_eq!(emulator.notes(), [NO_KEEPING]);
+    assert!(emulator.progress(world.scratch.path()).is_empty());
+}
+
+#[test]
+fn with_qemu_img_the_session_plays_on_an_overlay_and_its_progress_can_be_kept() {
+    let world = World::new();
+    let scratch = world.scratch.path();
+    let mut emulator = world.with_tool();
+    let plan = emulator
+        .prepare(scratch, Path::new(GAME), SaveChoice::PlayersCopies)
+        .unwrap();
+    // The overlay is xemu's disk; no temporary-writes option is needed.
+    assert!(!plan.arguments.contains(&OsString::from("-snapshot")));
+    assert!(plan.environment.is_empty());
+    let overlay = scratch.join("xbox-hdd-session.qcow2");
+    let settings = std::fs::read_to_string(scratch.join("xemu.toml")).unwrap();
+    assert!(
+        settings.contains(&format!("hdd_path = '{}'", overlay.display())),
+        "{settings}"
+    );
+    assert!(emulator.notes().is_empty());
+    // Nothing saved: nothing to keep.
+    assert!(emulator.progress(scratch).is_empty());
+    game_saves(scratch, " + level 3");
+    let kept = emulator.progress(scratch);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].original, world.theirs("xbox_hdd.qcow2"));
+    assert_eq!(kept[0].label, DISK_LABEL);
+    assert_eq!(
+        std::fs::read_to_string(&kept[0].session_file).unwrap(),
+        "the player's saves + level 3"
+    );
+    // Offered, never put in place here.
+    assert_eq!(
+        std::fs::read_to_string(world.theirs("xbox_hdd.qcow2")).unwrap(),
+        "the player's saves"
+    );
+    assert!(emulator.notes().is_empty());
+}
+
+#[test]
+fn progress_is_not_offered_over_a_hard_disk_that_changed_meanwhile() {
+    let world = World::new();
+    let scratch = world.scratch.path();
+    let mut emulator = world.with_tool();
+    emulator
+        .prepare(scratch, Path::new(GAME), SaveChoice::PlayersCopies)
+        .unwrap();
+    game_saves(scratch, " + level 3");
+    // Another xemu saved onto the player's disk while the session ran.
+    std::fs::write(world.theirs("xbox_hdd.qcow2"), "the player's newer saves").unwrap();
+    assert!(emulator.progress(scratch).is_empty());
+    assert!(
+        emulator
+            .notes()
+            .iter()
+            .any(|note| note.contains("changed by something else")),
+        "{:?}",
+        emulator.notes()
+    );
+    assert_eq!(
+        std::fs::read_to_string(world.theirs("xbox_hdd.qcow2")).unwrap(),
+        "the player's newer saves"
+    );
+}
+
+#[test]
+fn a_merged_disk_that_does_not_match_the_session_is_not_offered() {
+    let world = World::new();
+    let scratch = world.scratch.path();
+    let mut emulator = world.emulator();
+    emulator.disk_tool = Some(Box::new(Pretend { broken: true }));
+    emulator
+        .prepare(scratch, Path::new(GAME), SaveChoice::PlayersCopies)
+        .unwrap();
+    game_saves(scratch, " + level 3");
+    assert!(emulator.progress(scratch).is_empty());
+    assert!(
+        emulator
+            .notes()
+            .iter()
+            .any(|note| note.contains("does not match")),
+        "{:?}",
+        emulator.notes()
+    );
+}
+
+#[test]
+fn a_fresh_game_runs_over_the_blank_disk_and_reads_nothing_of_the_players() {
+    let world = World::new();
+    let scratch = world.scratch.path();
+    let blank = world.theirs("blank.qcow2");
+    std::fs::write(&blank, "blank formatted disk").unwrap();
+    let mut emulator = world.with_tool();
+    emulator.blank_hard_disk = Some(blank.clone());
+    // The player's own disk is not even looked at.
+    emulator.files.hard_disk = world.theirs("not-read.qcow2");
+    emulator
+        .prepare(scratch, Path::new(GAME), SaveChoice::Fresh)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(scratch.join("xbox-hdd-session.qcow2")).unwrap(),
+        format!("overlay of {}\n", blank.display())
+    );
+    game_saves(scratch, " + a new game");
+    // A fresh game has no disk of the player's to replace.
+    assert!(emulator.progress(scratch).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&blank).unwrap(),
+        "blank formatted disk"
+    );
+}
+
+#[test]
 fn xemu_is_given_the_game_its_own_settings_and_a_monitor_inside_the_folder() {
     let world = World::new();
     let scratch = world.scratch.path();
@@ -115,7 +302,7 @@ fn xemu_is_given_the_game_its_own_settings_and_a_monitor_inside_the_folder() {
 }
 
 #[test]
-fn a_fresh_start_is_refused_in_plain_words_and_nothing_is_read() {
+fn without_the_blank_disk_a_fresh_start_is_refused_in_plain_words_and_nothing_is_read() {
     let world = World::new();
     let refused = world
         .emulator()
@@ -142,7 +329,7 @@ fn a_missing_hard_disk_or_a_name_the_settings_cannot_hold_refuses() {
     assert_eq!(std::fs::read_dir(world.scratch.path()).unwrap().count(), 0);
 
     let world = World::new();
-    let odd = world.theirs("it's.qcow2");
+    let odd = world.theirs("it's.bin");
     std::fs::write(&odd, "saves").unwrap();
     let mut emulator = world.emulator();
     emulator.files.hard_disk = odd;
