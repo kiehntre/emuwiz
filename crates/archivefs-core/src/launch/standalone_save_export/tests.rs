@@ -1,5 +1,41 @@
 use super::*;
 
+/// Proved closed, and still closed (`true`) or opened meanwhile (`false`).
+struct Closed(bool);
+struct Still(bool);
+impl HeldWindow for Still {
+    fn still_closed(&self) -> bool {
+        self.0
+    }
+}
+impl ReplaceGuard for Closed {
+    fn hold<'t>(&'t self, _: &'t Path) -> Result<Box<dyn HeldWindow + 't>, String> {
+        Ok(Box::new(Still(self.0)))
+    }
+}
+
+struct Running;
+impl ReplaceGuard for Running {
+    fn hold<'t>(&'t self, _: &'t Path) -> Result<Box<dyn HeldWindow + 't>, String> {
+        Err("Snes9x is running.".into())
+    }
+}
+
+/// The emulator saves during the backup, without the window noticing.
+struct SavesMeanwhile;
+struct Writes<'t>(&'t Path);
+impl HeldWindow for Writes<'_> {
+    fn still_closed(&self) -> bool {
+        fs::write(self.0, b"newer progress").unwrap();
+        true
+    }
+}
+impl ReplaceGuard for SavesMeanwhile {
+    fn hold<'t>(&'t self, target: &'t Path) -> Result<Box<dyn HeldWindow + 't>, String> {
+        Ok(Box::new(Writes(target)))
+    }
+}
+
 fn export<'a>(
     source: &'a Path,
     folder: &'a Path,
@@ -16,7 +52,7 @@ fn export<'a>(
         replace: false,
         backup_root: backups,
         emulator: "Test",
-        closed: &|_| Ok(()),
+        closed: &Closed(true),
     }
 }
 
@@ -69,7 +105,7 @@ fn the_chosen_folder_is_remembered_per_emulator() {
 }
 
 #[test]
-fn a_file_is_replaced_only_while_closed_and_unchanged_since_its_backup() {
+fn a_file_is_replaced_only_while_closure_is_held_and_unchanged_since_its_backup() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("save.srm");
     fs::write(&source, b"exported").unwrap();
@@ -79,39 +115,68 @@ fn a_file_is_replaced_only_while_closed_and_unchanged_since_its_backup() {
     let target = folder.join("Game.srm");
     fs::write(&target, b"standalone").unwrap();
     let name = OsStr::new("Game.srm");
-
-    let running = |_: &Path| Err("Snes9x is running.".to_string());
     let mut request = export(&source, &folder, name, &backups);
     request.replace = true;
-    request.closed = &running;
+
+    // Not proved closed: nothing is backed up or replaced.
+    request.closed = &Running;
     assert!(matches!(
         export_save_to(&request),
         Err(ExportStopped::Refused(_))
     ));
     assert_eq!(fs::read(&target).unwrap(), b"standalone");
 
-    // The emulator saves while the backup is made: the second check sees it.
-    let calls = std::cell::Cell::new(0);
-    let saves_meanwhile = |path: &Path| {
-        calls.set(calls.get() + 1);
-        if calls.get() == 2 {
-            fs::write(path, b"newer progress").unwrap();
-        }
-        Ok(())
+    // The held proof no longer holds right before the replacement.
+    request.closed = &Closed(false);
+    let Err(ExportStopped::Refused(why)) = export_save_to(&request) else {
+        panic!("refused")
     };
-    request.closed = &saves_meanwhile;
+    assert!(why.contains("opened the save"), "{why}");
+    assert_eq!(fs::read(&target).unwrap(), b"standalone");
+
+    // Saved meanwhile: the bytes no longer match the backup.
+    request.closed = &SavesMeanwhile;
     let Err(ExportStopped::Refused(why)) = export_save_to(&request) else {
         panic!("refused")
     };
     assert!(why.contains("changed while"), "{why}");
     assert_eq!(fs::read(&target).unwrap(), b"newer progress");
 
-    request.closed = &|_| Ok(());
+    request.closed = &Closed(true);
     assert!(matches!(
         export_save_to(&request),
         Ok(ExportDone::Replaced { .. })
     ));
     assert_eq!(fs::read(&target).unwrap(), b"exported");
+}
+
+#[test]
+fn a_file_that_has_the_old_temporary_name_is_never_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("save.srm");
+    fs::write(&source, b"exported").unwrap();
+    let folder = dir.path().join("out");
+    let backups = dir.path().join("backups");
+    fs::create_dir_all(&folder).unwrap();
+    // What an earlier version would have deleted before writing.
+    let theirs = folder.join(format!("Game.srm.emuwiz-export-{}", std::process::id()));
+    fs::write(&theirs, b"someone else's").unwrap();
+    let request = export(&source, &folder, OsStr::new("Game.srm"), &backups);
+    assert_eq!(
+        export_save_to(&request),
+        Ok(ExportDone::Written(folder.join("Game.srm")))
+    );
+    assert_eq!(fs::read(&theirs).unwrap(), b"someone else's");
+    let names: Vec<_> = fs::read_dir(&folder)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(
+        names.len(),
+        2,
+        "no temporary file of EmuWiz's is left: {names:?}"
+    );
 }
 
 #[test]
