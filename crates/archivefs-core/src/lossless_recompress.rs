@@ -798,6 +798,31 @@ fn discard_stage(stage: &Path) {
     let _ = fs::remove_dir(stage);
 }
 
+/// The step a conversion is on, reported before the step starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecompressPhase {
+    Compressing,
+    ProvingRoundTrip,
+    Publishing,
+    MovingOriginal,
+}
+
+impl RecompressPhase {
+    pub const COUNT: u64 = 4;
+    /// 1-based position, for a "step n of 4" display.
+    pub fn step(self) -> u64 {
+        self as u64 + 1
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compressing => "Compressing a copy",
+            Self::ProvingRoundTrip => "Restoring the copy to prove it is identical",
+            Self::Publishing => "Publishing the verified copy",
+            Self::MovingOriginal => "Moving the original to the recoverable folder",
+        }
+    }
+}
+
 /// Converts, proves the byte-exact round trip, then publishes. See the module
 /// documentation for the guarantees. `quarantine_root` is required only for
 /// [`RecompressSourceMode::QuarantineSource`]. Cancellation is honoured
@@ -807,6 +832,17 @@ pub fn execute_recompress(
     options: &RepairExecutionOptions,
     quarantine_root: Option<&Path>,
     cancel: &AtomicBool,
+) -> Result<(RecompressReceipt, RecompressTransaction), RecompressError> {
+    execute_recompress_with_progress(plan, options, quarantine_root, cancel, &mut |_| {})
+}
+
+/// [`execute_recompress`], naming each phase to `progress` as it starts.
+pub fn execute_recompress_with_progress(
+    plan: &RecompressPlan,
+    options: &RepairExecutionOptions,
+    quarantine_root: Option<&Path>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(RecompressPhase),
 ) -> Result<(RecompressReceipt, RecompressTransaction), RecompressError> {
     check_cancel(cancel)?;
     let quarantine_root = match (plan.source_mode, quarantine_root) {
@@ -849,7 +885,7 @@ pub fn execute_recompress(
         .tempdir_in(parent)
         .map_err(|error| RecompressError::Refused(format!("staging folder: {error}")))?
         .keep();
-    let result = convert_in_stage(plan, options, quarantine_root, cancel, &stage);
+    let result = convert_in_stage(plan, options, quarantine_root, cancel, &stage, progress);
     if !matches!(result, Ok(_) | Err(RecompressError::Transaction { .. })) {
         // Nothing reached the journal: the stage holds only this run's files.
         discard_stage(&stage);
@@ -863,6 +899,7 @@ fn convert_in_stage(
     quarantine_root: Option<&Path>,
     cancel: &AtomicBool,
     stage: &Path,
+    progress: &mut dyn FnMut(RecompressPhase),
 ) -> Result<(RecompressReceipt, RecompressTransaction), RecompressError> {
     let io = |error: std::io::Error| RecompressError::ToolFailed(error.to_string());
     fs::create_dir(stage.join(TOOL_HOME)).map_err(io)?;
@@ -870,6 +907,7 @@ fn convert_in_stage(
     let restored = stage.join(RESTORED);
     let timeout = tool_timeout(plan.source_size);
 
+    progress(RecompressPhase::Compressing);
     let compress = tool_args(plan.route, "compress", &plan.source, &staged);
     run(plan.tool.command(stage, &compress), timeout)
         .map_err(|detail| RecompressError::ToolFailed(format!("compress: {detail}")))?;
@@ -882,6 +920,7 @@ fn convert_in_stage(
         })?;
 
     // Byte-exact round trip, before anything is published or moved.
+    progress(RecompressPhase::ProvingRoundTrip);
     let restore = tool_args(plan.route, "decompress", &staged, &restored);
     run(plan.tool.command(stage, &restore), timeout)
         .map_err(|detail| RecompressError::VerificationFailed(format!("restore: {detail}")))?;
@@ -907,6 +946,7 @@ fn convert_in_stage(
         ));
     }
 
+    progress(RecompressPhase::Publishing);
     let failed = |detail: String| RecompressError::VerificationFailed(detail);
     let mut output_tx = transaction_for(
         &format!("recompress-output-{}", now_unix()),
@@ -986,6 +1026,7 @@ fn convert_in_stage(
     let (source_quarantine, source_cleanup) = match quarantine_root {
         None => (None, RecompressSourceCleanup::NotRequested),
         Some(root) => {
+            progress(RecompressPhase::MovingOriginal);
             match quarantine_source(plan, root, options, cancel, &mut output, &mut link) {
                 Ok((result, path)) => (Some(result), RecompressSourceCleanup::Quarantined(path)),
                 Err((detail, unresolved)) => {
@@ -1207,6 +1248,34 @@ pub fn rollback_recompress(
         }
     }
     Ok(result)
+}
+
+/// Undo for an output journal by id, for History and the command line: loads
+/// the pairing from the journals, restores and proves the original, then
+/// withdraws the output. Never falls back to a plain journal rollback.
+pub fn rollback_output_journal(
+    journal_dir: &Path,
+    output_id: &str,
+    cancel: &AtomicBool,
+) -> Result<crate::dat::rename_apply::RollbackOutcome, String> {
+    let mut conversion = load_recompress_transaction(journal_dir, output_id)?;
+    let result = rollback_recompress(&mut conversion, journal_dir, cancel)?;
+    Ok(crate::dat::rename_apply::RollbackOutcome {
+        result,
+        transaction: conversion.output.transaction,
+    })
+}
+
+/// Whether the sandbox launcher can start a network-less, read-only run on
+/// this computer (some containers forbid the namespaces it needs).
+pub fn sandbox_usable() -> bool {
+    Command::new(REVIEWED_BWRAP_PATH)
+        .args(["--ro-bind", "/", "/", "--unshare-net", "--unshare-pid"])
+        .arg("/bin/true")
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 /// One row of a "what could be saved" preview.

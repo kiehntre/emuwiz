@@ -104,8 +104,13 @@ fn round_trip_is_proven_then_published_and_undo_withdraws_only_the_output() {
     let fx = Fixture::new();
     let tool = fake_tool(fx.dir.path(), "");
     let plan = fx.plan(&tool, RecompressSourceMode::KeepSource);
+    let mut phases = Vec::new();
     let (receipt, mut transaction) =
-        execute_recompress(&plan, &fx.options(), None, &never()).unwrap();
+        execute_recompress_with_progress(&plan, &fx.options(), None, &never(), &mut |phase| {
+            phases.push(phase.step())
+        })
+        .unwrap();
+    assert_eq!(phases, [1, 2, 3]);
 
     assert_eq!(fs::read(&fx.source).unwrap(), fx.original);
     assert!(fx.destination.is_file());
@@ -470,14 +475,6 @@ fn the_sandbox_has_no_network_one_writable_folder_and_an_empty_environment() {
     assert_eq!(environment, ["HOME", "PATH"]);
 }
 
-/// Whether bubblewrap can create its namespaces here (not in every CI box).
-fn sandbox_usable() -> bool {
-    Command::new(REVIEWED_BWRAP_PATH)
-        .args(["--ro-bind", "/", "/", "--unshare-net", "/bin/true"])
-        .output()
-        .is_ok_and(|output| output.status.success())
-}
-
 #[test]
 fn inside_the_real_sandbox_the_tool_cannot_write_outside_the_stage() {
     if !sandbox_usable() {
@@ -601,4 +598,26 @@ fn real_rom_converto_round_trip_on_a_scratch_copy() {
     );
     assert_eq!(regular_sha256(&back).unwrap(), receipt.source_sha256);
     assert!(fs::symlink_metadata(&destination).is_err());
+}
+
+#[test]
+fn undo_by_journal_id_restores_a_quarantined_original_before_withdrawing_the_output() {
+    let fx = Fixture::new();
+    let tool = fake_tool(fx.dir.path(), "");
+    let journal = fx.dir.path().join("journal");
+    for mode in [
+        RecompressSourceMode::KeepSource,
+        RecompressSourceMode::QuarantineSource,
+    ] {
+        let plan = fx.plan(&tool, mode);
+        let quarantine = fx.dir.path().join("quarantine");
+        let (receipt, _) =
+            execute_recompress(&plan, &fx.options(), Some(&quarantine), &never()).unwrap();
+        let outcome = rollback_output_journal(&journal, &receipt.transaction_id, &never()).unwrap();
+        assert_eq!(outcome.result, RollbackResult::FullyRolledBack);
+        assert_eq!(fs::read(&fx.source).unwrap(), fx.original);
+        assert_eq!(fx.games(), ["Game.iso"], "{mode:?}");
+    }
+    // An ordinary journal id is refused, never rolled back as a plain move.
+    assert!(rollback_output_journal(&journal, "not-a-journal", &never()).is_err());
 }
