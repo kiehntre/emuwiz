@@ -234,6 +234,21 @@ fn extension_only_or_unverified_identity_is_refused() {
     ));
 }
 
+/// RetroArch's content-bound `unverified:` launch key resolves a platform for
+/// that route only; even "Verified"-labelled, it never authorises Caprice32.
+#[test]
+fn the_retroarch_launch_only_unverified_key_is_never_an_identity() {
+    let mut f = Fixture::new(Caprice32MediaFormat::Dsk);
+    f.media.identity = CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+        platform_id: PLATFORM_ID.into(),
+        game_key: "unverified:side-a:1111222233334444".into(),
+    });
+    assert!(matches!(
+        plan_caprice32(&f.profile, &f.media),
+        Err(Caprice32Error::IdentityNotVerified)
+    ));
+}
+
 #[test]
 fn source_drift_fails_before_spawn_and_cleans_up() {
     let f = Fixture::new(Caprice32MediaFormat::Dsk);
@@ -524,6 +539,7 @@ fn real_caprice32_reads_scratch_media_and_the_explicit_config_and_writes_nothing
             .join("rom/cpc6128.rom")
             .is_file()
     {
+        eprintln!("real Caprice32 test skipped: no installation under HOME");
         return;
     }
     let mut f = Fixture::new(Caprice32MediaFormat::Dsk);
@@ -570,7 +586,8 @@ fn real_caprice32_reads_scratch_media_and_the_explicit_config_and_writes_nothing
     }
     let _ = child.wait();
     if !running {
-        return; // no usable headless video on this host
+        eprintln!("real Caprice32 test skipped: no usable headless video on this host");
+        return;
     }
     // The emulator announced the SCRATCH config, not a user/system fallback.
     assert!(
@@ -588,6 +605,7 @@ fn real_caprice32_reads_scratch_media_and_the_explicit_config_and_writes_nothing
     }
     drop(prepared);
     assert!(!workspace.exists());
+    eprintln!("real Caprice32 test ran: scratch config announced, nothing written outside");
 }
 
 #[test]

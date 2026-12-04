@@ -72,6 +72,8 @@ pub(crate) use retroarch_stop::retroarch_test_request;
 pub(crate) mod atari800;
 pub(crate) mod azahar;
 pub(crate) mod beebjit;
+#[cfg(target_os = "linux")]
+pub(crate) mod caprice32;
 pub(crate) mod hatari;
 pub(crate) mod launch_choice;
 pub(crate) mod openrct2;
@@ -649,6 +651,12 @@ impl TypedLaunchRequest {
                 atari800::FIRMWARE_CAVEAT,
                 archivefs_core::launch::atari800::DISPOSABLE_SESSION_WARNING,
             ],
+            #[cfg(target_os = "linux")]
+            Self::Standalone(StandaloneLaunchRequest::Caprice32(_)) => vec![
+                caprice32::LIMITATION,
+                caprice32::FIRMWARE_CAVEAT,
+                archivefs_core::launch::caprice32::DISPOSABLE_SESSION_WARNING,
+            ],
             _ => Vec::new(),
         }
     }
@@ -672,6 +680,10 @@ impl TypedLaunchRequest {
             ) => "Ready, local launch identity",
             #[cfg(target_os = "linux")]
             Self::Standalone(StandaloneLaunchRequest::Atari800(_)) => {
+                "Ready, temporary session, firmware unverified"
+            }
+            #[cfg(target_os = "linux")]
+            Self::Standalone(StandaloneLaunchRequest::Caprice32(_)) => {
                 "Ready, temporary session, firmware unverified"
             }
             _ => "Ready, compatibility unverified",
@@ -1157,6 +1169,18 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
                     StandaloneLaunchRequest::Atari800(request),
                 ));
             }
+            // Native Caprice32: the same opt-in rule. RetroArch's cap32 route
+            // keeps Play; native starts only when chosen or the sole route.
+            #[cfg(target_os = "linux")]
+            if matches!(
+                candidate.preference,
+                CandidatePreference::Remembered | CandidatePreference::SoleEligible
+            ) && let Some(Ok(request)) = caprice32::offer_for(plan, candidate)
+            {
+                return Some(TypedLaunchRequest::Standalone(
+                    StandaloneLaunchRequest::Caprice32(request),
+                ));
+            }
             // Snes9x: the same click-time rediscovery, content and identity
             // recheck, Core preflight and spawn as the Gold panel's offer.
             if let Some(Ok(request)) = snes9x::offer_for(plan, candidate) {
@@ -1262,6 +1286,30 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
             GamerBlocker::for_emulator(
                 GamerBlockerKind::EmulatorSetupIncomplete,
                 "Atari800",
+                reason,
+            )
+        } else {
+            GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, reason)
+        });
+    }
+    // Native Caprice32 is the only way to play this game and cannot start:
+    // say exactly why (setup, or no catalogue-verified identity).
+    #[cfg(target_os = "linux")]
+    if requests.is_empty()
+        && let mut preferred_candidates = plan.candidates.iter().filter(preferred)
+        && let (Some(only), None) = (preferred_candidates.next(), preferred_candidates.next())
+        && let Some(Err(reason)) = caprice32::offer_for(plan, only)
+    {
+        if caprice32::is_checking(&reason) {
+            return GamerPlayAction::BlockedTyped(GamerBlocker::new(
+                GamerBlockerKind::CheckingGame,
+                reason,
+            ));
+        }
+        return GamerPlayAction::BlockedTyped(if only.readiness == LaunchReadiness::Blocked {
+            GamerBlocker::for_emulator(
+                GamerBlockerKind::EmulatorSetupIncomplete,
+                "Caprice32",
                 reason,
             )
         } else {
@@ -1493,6 +1541,10 @@ pub(crate) enum StandaloneProcess {
     /// Atari800 in its private scratch workspace; the sandbox owns cleanup.
     #[cfg(target_os = "linux")]
     Atari800(Box<archivefs_core::launch::atari800_setup::LaunchedAtari800>),
+    /// Native Caprice32 in its private scratch workspace; the sandbox owns
+    /// cleanup.
+    #[cfg(target_os = "linux")]
+    Caprice32(Box<archivefs_core::launch::caprice32_setup::LaunchedCaprice32>),
     Hatari(archivefs_core::launch::process_spawn::WatchedProcess),
     Beebjit(archivefs_core::launch::process_spawn::WatchedProcess),
     Snes9x(archivefs_core::launch::process_spawn::WatchedProcess),
@@ -1588,6 +1640,8 @@ pub(crate) struct StandaloneLaunchState {
     vice_trainers: vice::trainers::Chooser,
     #[cfg(target_os = "linux")]
     atari800: atari800::Panel,
+    #[cfg(target_os = "linux")]
+    caprice32: caprice32::Panel,
 }
 
 impl StandaloneLaunchState {
@@ -1787,6 +1841,8 @@ impl StandaloneLaunchState {
                     StandaloneProcess::Stella(p) => p.poll().is_some(),
                     #[cfg(target_os = "linux")]
                     StandaloneProcess::Atari800(p) => p.process.process.poll().is_some(),
+                    #[cfg(target_os = "linux")]
+                    StandaloneProcess::Caprice32(p) => p.process.process.poll().is_some(),
                     StandaloneProcess::Hatari(p) => p.poll().is_some(),
                     StandaloneProcess::Beebjit(p) => p.poll().is_some(),
                     StandaloneProcess::Snes9x(p) => p.poll().is_some(),
@@ -1874,6 +1930,10 @@ impl StandaloneLaunchState {
             #[cfg(target_os = "linux")]
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Atari800(launched)))) => {
                 atari800::exit_failure(launched)
+            }
+            #[cfg(target_os = "linux")]
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Caprice32(launched)))) => {
+                caprice32::exit_failure(launched)
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Snes9x(process)))) => {
                 process.exit_report().and_then(snes9x::exit_failure)
@@ -2060,6 +2120,8 @@ pub(crate) enum StandaloneLaunchRequest {
     Stella(stella::Request),
     #[cfg(target_os = "linux")]
     Atari800(atari800::Request),
+    #[cfg(target_os = "linux")]
+    Caprice32(caprice32::Request),
     Hatari(hatari::Request),
     Beebjit(beebjit::Request),
     Snes9x(snes9x::Request),
@@ -2122,6 +2184,8 @@ impl StandaloneLaunchRequest {
             Self::Stella(_) => "Stella",
             #[cfg(target_os = "linux")]
             Self::Atari800(_) => "Atari800",
+            #[cfg(target_os = "linux")]
+            Self::Caprice32(_) => "Caprice32",
             Self::Hatari(_) => "Hatari",
             Self::Beebjit(_) => "beebjit",
             Self::Snes9x(_) => "Snes9x",
@@ -2159,6 +2223,8 @@ impl StandaloneLaunchRequest {
             Self::Stella(r) => r.key(),
             #[cfg(target_os = "linux")]
             Self::Atari800(r) => r.key(),
+            #[cfg(target_os = "linux")]
+            Self::Caprice32(r) => r.key(),
             Self::Hatari(r) => r.key(),
             Self::Beebjit(r) => r.key(),
             Self::Snes9x(r) => r.key(),
@@ -2208,6 +2274,8 @@ impl StandaloneLaunchRequest {
             Self::Stella(r) => r.execute().map(StandaloneProcess::Stella),
             #[cfg(target_os = "linux")]
             Self::Atari800(r) => r.execute().map(StandaloneProcess::Atari800),
+            #[cfg(target_os = "linux")]
+            Self::Caprice32(r) => r.execute().map(StandaloneProcess::Caprice32),
             Self::Hatari(r) => r.execute().map(StandaloneProcess::Hatari),
             Self::Beebjit(r) => r.execute().map(StandaloneProcess::Beebjit),
             Self::Snes9x(r) => r.execute().map(StandaloneProcess::Snes9x),
@@ -6255,6 +6323,12 @@ fn show_candidate(
         let atari800_blocked = matches!(atari800_offer, Some(Err(_)));
         #[cfg(not(target_os = "linux"))]
         let atari800_blocked = false;
+        #[cfg(target_os = "linux")]
+        let caprice32_offer = caprice32::offer_for(plan, candidate);
+        #[cfg(target_os = "linux")]
+        let caprice32_blocked = matches!(caprice32_offer, Some(Err(_)));
+        #[cfg(not(target_os = "linux"))]
+        let caprice32_blocked = false;
         let snes9x_offer = snes9x::offer_for(plan, candidate);
         let snes9x_blocked = matches!(snes9x_offer, Some(Err(_)));
         let sameboy_offer = sameboy::offer_for(plan, candidate);
@@ -6267,6 +6341,7 @@ fn show_candidate(
             || desmume_blocked
             || stella_blocked
             || atari800_blocked
+            || caprice32_blocked
             || snes9x_blocked
             || sameboy_blocked
             || rmg_blocked)
@@ -6327,6 +6402,7 @@ fn show_candidate(
                             )
                             .is_some()
                                 || atari800_launchable(&chosen_plan, chosen)
+                                || caprice32_launchable(&chosen_plan, chosen)
                         })
                 });
             if let Some(choice) = launch_choice::show_controls(
@@ -6469,6 +6545,10 @@ fn show_candidate(
         if let Some(offer) = atari800_offer {
             atari800::show_offer(ui, standalone_launch_state, offer);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(offer) = caprice32_offer {
+            caprice32::show_offer(ui, standalone_launch_state, offer);
+        }
         if let Some(offer) = snes9x_offer {
             snes9x::show_offer(ui, standalone_launch_state, offer);
         }
@@ -6547,6 +6627,20 @@ fn show_candidate(
 /// never whether the game booted or played.
 fn melonds_exit_line(report: &archivefs_core::launch::process_spawn::ProcessExitReport) -> String {
     exit_line("melonDS", report)
+}
+
+/// Whether choosing native Caprice32 would produce a real launch request,
+/// for the emulator chooser's own "can this be chosen" gate.
+fn caprice32_launchable(plan: &LaunchPlan, candidate: &LaunchCandidate) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        matches!(caprice32::offer_for(plan, candidate), Some(Ok(_)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (plan, candidate);
+        false
+    }
 }
 
 /// Whether choosing native Atari800 would produce a real launch request, for
@@ -6647,6 +6741,14 @@ pub(crate) fn show_standalone_launch_action(
             #[cfg(target_os = "linux")]
             Some(StandaloneLaunchStage::Exited(StandaloneProcess::Atari800(launched))) => {
                 if atari800::exit_failure(launched).is_some() {
+                    "Failed"
+                } else {
+                    "Exited"
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Some(StandaloneLaunchStage::Exited(StandaloneProcess::Caprice32(launched))) => {
+                if caprice32::exit_failure(launched).is_some() {
                     "Failed"
                 } else {
                     "Exited"
@@ -6758,6 +6860,14 @@ pub(crate) fn show_standalone_launch_action(
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Atari800(launched)))) => {
                 atari800::show_running(ui, launched);
             }
+            #[cfg(target_os = "linux")]
+            Some((
+                _,
+                _,
+                StandaloneLaunchStage::Running(StandaloneProcess::Caprice32(launched)),
+            )) => {
+                caprice32::show_running(ui, launched);
+            }
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Snes9x(p)))) => {
                 snes9x::show_running(ui, p);
             }
@@ -6821,6 +6931,10 @@ pub(crate) fn show_standalone_launch_action(
                 #[cfg(target_os = "linux")]
                 if let StandaloneProcess::Atari800(launched) = process {
                     atari800::show_exited(ui, launched);
+                }
+                #[cfg(target_os = "linux")]
+                if let StandaloneProcess::Caprice32(launched) = process {
+                    caprice32::show_exited(ui, launched);
                 }
                 if let StandaloneProcess::Snes9x(p) = process {
                     snes9x::show_exited(ui, p);
@@ -6953,6 +7067,14 @@ pub(crate) fn show_standalone_launch_action(
         if adapter == atari800::ADAPTER_KEY
             && !state.is_active()
             && ui.button("Launch Atari800 again (recheck)").clicked()
+        {
+            state.start(request);
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if adapter == caprice32::ADAPTER_KEY
+            && !state.is_active()
+            && ui.button("Launch Caprice32 again (recheck)").clicked()
         {
             state.start(request);
             return;

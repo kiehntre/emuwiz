@@ -1524,6 +1524,10 @@ impl ReadinessSources<'_> {
         #[cfg(target_os = "linux")]
         standalone_profiles
             .extend(crate::launch_readiness_page::atari800::standalone_profile_input());
+        // Native Caprice32: the same, from the user's own Caprice32 setup.
+        #[cfg(target_os = "linux")]
+        standalone_profiles
+            .extend(crate::launch_readiness_page::caprice32::standalone_profile_input());
         let snes9x_roots =
             archivefs_core::patch_manager::Snes9xProfileDiscoveryRoots::from_environment();
         standalone_profiles.extend(

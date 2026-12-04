@@ -4267,4 +4267,162 @@ mod tests {
             assert_eq!(profiles[0].firmware, expected);
         }
     }
+
+    // --- Caprice32 (Amstrad CPC), native route beside RetroArch's cap32 ---
+
+    fn retroarch_with_cap32_core() -> RetroArchEnvironmentReport {
+        let mut report = retroarch_with_snes9x_core();
+        let core = &mut report.profiles[0].cores[0];
+        core.core_stem = "cap32".to_string();
+        if let CoreInfoFinding::Found {
+            system_name,
+            database,
+            core_name,
+            ..
+        } = &mut core.info
+        {
+            *system_name = Some("CPC/GX4000".to_string());
+            *database = Some("Amstrad - CPC|Amstrad - GX4000".to_string());
+            *core_name = Some("Caprice32".to_string());
+        }
+        report
+    }
+
+    fn caprice32_input(eligible: bool, firmware: FirmwareReadiness) -> StandaloneProfileInput {
+        StandaloneProfileInput {
+            adapter_id: "caprice32",
+            profile_id: "caprice32:0011223344556677".into(),
+            profile_path: Some("/opt/caprice32/cap32".into()),
+            eligible,
+            firmware,
+        }
+    }
+
+    fn cpc_content(name: &str) -> LaunchContentRef {
+        LaunchContentRef {
+            kind: None,
+            container: Some(LaunchContainerKind::PlainFile),
+            resolved_path: Some(PathBuf::from(format!("/library/cpc/{name}"))),
+            requires_mount: false,
+            provenance: "loose disk image".to_string(),
+        }
+    }
+
+    fn is_native_caprice32(candidate: &crate::launch::LaunchCandidate) -> bool {
+        matches!(
+            candidate.target,
+            LaunchTarget::Standalone {
+                adapter_id: "caprice32",
+                ..
+            }
+        )
+    }
+
+    fn cpc_plan(
+        name: &str,
+        native: Option<StandaloneProfileInput>,
+        retroarch: &RetroArchEnvironmentReport,
+    ) -> LaunchPlan {
+        let profiles: Vec<_> = native.into_iter().collect();
+        build_launch_plan(
+            &resolved("Amstrad CPC", "tosec-cpc-fixture"),
+            &cpc_content(name),
+            &profiles,
+            retroarch,
+            &[],
+        )
+    }
+
+    /// The working RetroArch cap32 route keeps one-click Play when native
+    /// Caprice32 also becomes ready: native is opt-in, never automatic.
+    #[test]
+    fn a_ready_cap32_route_keeps_play_when_native_caprice32_becomes_ready() {
+        let retroarch = retroarch_with_cap32_core();
+        let before = cpc_plan("Game.dsk", None, &retroarch);
+        let after = cpc_plan(
+            "Game.dsk",
+            Some(caprice32_input(true, FirmwareReadiness::PresentUnverified)),
+            &retroarch,
+        );
+        let automatic = |plan: &LaunchPlan| -> Vec<LaunchTarget> {
+            plan.candidates
+                .iter()
+                .filter(|candidate| candidate.preference == CandidatePreference::SoleEligible)
+                .map(|candidate| candidate.target.clone())
+                .collect()
+        };
+        assert_eq!(automatic(&before).len(), 1, "{:?}", before.candidates);
+        assert!(matches!(
+            &automatic(&before)[0],
+            LaunchTarget::RetroArchCore { core_stem, .. } if core_stem == "cap32"
+        ));
+        assert_eq!(
+            automatic(&after),
+            automatic(&before),
+            "Play must not change"
+        );
+        let native = after
+            .candidates
+            .iter()
+            .find(|candidate| is_native_caprice32(candidate))
+            .expect("native Caprice32 is offered beside cap32");
+        assert_eq!(native.preference, CandidatePreference::Undetermined);
+        assert_ne!(native.readiness, LaunchReadiness::Blocked);
+        assert!(after.candidates.iter().all(|candidate| {
+            candidate
+                .warnings
+                .iter()
+                .all(|warning| warning.kind != LaunchWarningKind::MultipleEligibleProfiles)
+        }));
+        assert!(crate::launch::launch_choice::is_choosable(&after, native));
+    }
+
+    #[test]
+    fn native_caprice32_alone_is_automatic_only_when_ready() {
+        let ready = cpc_plan(
+            "Game.cdt",
+            Some(caprice32_input(true, FirmwareReadiness::PresentUnverified)),
+            &empty_retroarch(),
+        );
+        assert_eq!(ready.candidates.len(), 1);
+        assert!(is_native_caprice32(&ready.candidates[0]));
+        assert_eq!(
+            ready.candidates[0].preference,
+            CandidatePreference::SoleEligible
+        );
+        // A missing ROM is a visible blocker, never an automatic route.
+        let missing = cpc_plan(
+            "Game.dsk",
+            Some(caprice32_input(false, FirmwareReadiness::Missing)),
+            &empty_retroarch(),
+        );
+        assert_eq!(missing.candidates.len(), 1);
+        assert_eq!(missing.candidates[0].readiness, LaunchReadiness::Blocked);
+        assert_eq!(
+            missing.candidates[0].preference,
+            CandidatePreference::Undetermined
+        );
+        assert!(!missing.candidates[0].blockers.is_empty());
+    }
+
+    #[test]
+    fn native_caprice32_is_not_a_candidate_for_other_cpc_formats_or_other_systems() {
+        for name in ["Game.ipf", "Game.sna", "Game.cpr", "Game.zip", "Game"] {
+            let plan = cpc_plan(
+                name,
+                Some(caprice32_input(true, FirmwareReadiness::PresentUnverified)),
+                &empty_retroarch(),
+            );
+            assert!(!plan.candidates.iter().any(is_native_caprice32), "{name}");
+        }
+        // A ZX Spectrum game (same CDT/TZX container family) never gets it.
+        let spectrum = build_launch_plan(
+            &resolved("ZX Spectrum", "tzx"),
+            &cpc_content("Game.cdt"),
+            &[caprice32_input(true, FirmwareReadiness::PresentUnverified)],
+            &empty_retroarch(),
+            &[],
+        );
+        assert!(!spectrum.candidates.iter().any(is_native_caprice32));
+    }
 }

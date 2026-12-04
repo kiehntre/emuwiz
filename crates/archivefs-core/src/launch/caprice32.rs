@@ -52,7 +52,8 @@ pub const CLASSIFICATION: super::native_support::NativeAdapterClassification =
 pub const PLATFORM_ID: &str = "Amstrad CPC";
 pub const DISPOSABLE_SESSION_WARNING: &str = "Temporary Caprice32 session: disk and tape changes are discarded; persistent-save sessions are not supported.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Caprice32Machine {
     Cpc464,
     Cpc664,
@@ -271,6 +272,13 @@ impl FirmwareBinding {
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.roms.iter().map(|(path, _, _)| path.as_path())
     }
+
+    /// Each bound ROM with the SHA-256 and size it had when captured.
+    pub fn roms(&self) -> impl Iterator<Item = (&Path, &[u8; 32], u64)> {
+        self.roms
+            .iter()
+            .map(|(path, digest, size)| (path.as_path(), digest, *size))
+    }
 }
 
 fn prefix(source: &SourceProvenance, count: usize) -> Result<Vec<u8>, Caprice32Error> {
@@ -286,7 +294,10 @@ fn prefix(source: &SourceProvenance, count: usize) -> Result<Vec<u8>, Caprice32E
 fn validate_media(media: &Caprice32Media, source: &SourceProvenance) -> Result<(), Caprice32Error> {
     if media.platform_evidence != LocalEvidenceStrength::Verified
         || !matches!(&media.identity, CanonicalIdentityStatus::Resolved(id)
-            if id.platform_id == PLATFORM_ID && !id.game_key.trim().is_empty())
+            if id.platform_id == PLATFORM_ID
+                && !id.game_key.trim().is_empty()
+                // RetroArch's launch-only content key is never an identity.
+                && !id.game_key.starts_with(super::unverified_media::UNVERIFIED_KEY_PREFIX))
         || media.verified_source_sha256 != source.sha256
     {
         return Err(Caprice32Error::IdentityNotVerified);

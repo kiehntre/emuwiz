@@ -243,6 +243,11 @@ impl EnvSnapshot {
             &mut hasher,
             &crate::launch_readiness_page::atari800::plan_signature(),
         );
+        #[cfg(target_os = "linux")]
+        hash_debug(
+            &mut hasher,
+            &crate::launch_readiness_page::caprice32::plan_signature(),
+        );
         hasher.finish()
     }
 
