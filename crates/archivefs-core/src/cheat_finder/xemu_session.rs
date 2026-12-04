@@ -18,6 +18,15 @@
 //!   goes to a temporary file that is gone when xemu closes. Nothing can
 //!   be kept, and the session says so.
 //!
+//! The installed xemu is often a Flatpak, whose own permissions give it the
+//! whole home folder and every device. A session then starts it with only
+//! what it needs (measured on app.xemu.xemu 0.8.136, 2026-12-04): `HOME` in
+//! the session folder, no host and no home, the session folder read-write,
+//! the game and the disk image read-only, no devices but the GPU. Before
+//! xemu itself starts, a shell in that same sandbox proves the profile in
+//! use is the session's, the real one is not there, and the disk image
+//! cannot be written; anything else refuses.
+//!
 //! A fresh game runs the same way over the xemu project's blank formatted
 //! image, when EmuWiz has it. The small firmware and settings files are
 //! copied in. No disk-image code of EmuWiz's own: only `qemu-img`.
@@ -245,9 +254,26 @@ struct SessionDisk {
     players: Option<(PathBuf, Seen)>,
 }
 
+/// xemu installed as a Flatpak.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flatpak {
+    /// The `flatpak` program.
+    pub program: PathBuf,
+    /// For example `app.xemu.xemu`.
+    pub app_id: String,
+    /// The installation the app is in (`~/.local/share/flatpak`), which
+    /// `flatpak` must be told once `HOME` is the session's.
+    pub user_dir: PathBuf,
+    /// The player's real home, which must not be there inside.
+    pub real_home: PathBuf,
+}
+
 /// xemu, for one game.
 pub struct XemuEmulator {
+    /// The xemu program. Not used when `flatpak` is set.
     pub executable: PathBuf,
+    /// Set when the installed xemu is a Flatpak.
+    pub flatpak: Option<Flatpak>,
     pub files: XemuFiles,
     /// `RETAIL_RAM` or `UPGRADED_RAM`.
     pub ram: u64,
@@ -268,6 +294,7 @@ impl XemuEmulator {
             files,
             ram,
             expected_title_id,
+            flatpak: None,
             disk_tool: None,
             blank_hard_disk: None,
             disk: None,
@@ -366,9 +393,23 @@ impl StandaloneEmulator for XemuEmulator {
         ];
         all.append(&mut arguments);
         all.extend(["-qmp".into(), socket]);
+        let Some(flatpak) = &self.flatpak else {
+            return Ok(LaunchPlan {
+                program: self.executable.clone(),
+                arguments: all,
+                environment,
+                sockets: vec![monitor],
+            });
+        };
+        let limits = flatpak.limits(scratch, &[content, &base])?;
+        flatpak.prove(scratch, &limits, &base)?;
+        let mut arguments = limits;
+        arguments.push(flatpak.app_id.clone().into());
+        arguments.append(&mut all);
+        environment.push(("FLATPAK_USER_DIR".into(), flatpak.user_dir.clone().into()));
         Ok(LaunchPlan {
-            program: self.executable.clone(),
-            arguments: all,
+            program: flatpak.program.clone(),
+            arguments,
             environment,
             sockets: vec![monitor],
         })
@@ -449,6 +490,92 @@ impl XemuEmulator {
             original: players.clone(),
             label: DISK_LABEL.into(),
         }))
+    }
+}
+
+/// Written by the proof into the profile the sandbox says is its own.
+const PROOF_MARKER: &str = "emuwiz-session-proof";
+
+impl Flatpak {
+    /// `flatpak run` with only what a session needs: nothing of the host
+    /// or the home, the session folder, and `read_only` files to read.
+    fn limits(&self, scratch: &Path, read_only: &[&Path]) -> Result<Vec<OsString>, String> {
+        let mut arguments: Vec<OsString> = vec![
+            "run".into(),
+            "--user".into(),
+            "--nofilesystem=host:reset".into(),
+            "--nofilesystem=home".into(),
+            "--nodevice=all".into(),
+            "--device=dri".into(),
+            "--unshare=network".into(),
+        ];
+        let mut grant = |path: &Path, suffix: &str| {
+            let text = path
+                .to_str()
+                .filter(|text| path.is_absolute() && !text.contains([':', ',', ';']))
+                .ok_or_else(|| format!("{} cannot be given to Flatpak by name", path.display()))?;
+            arguments.push(format!("--filesystem={text}{suffix}").into());
+            Ok::<(), String>(())
+        };
+        grant(scratch, "")?;
+        for path in read_only {
+            grant(path, ":ro")?;
+        }
+        Ok(arguments)
+    }
+
+    /// Runs a shell in the very sandbox xemu will get and refuses unless:
+    /// the profile it would use is inside the session folder (a marker
+    /// written there from inside is found there from outside), the real
+    /// home's copy of the profile is not there, there are no input
+    /// devices, and the disk image cannot be opened for writing.
+    fn prove(&self, scratch: &Path, limits: &[OsString], disk: &Path) -> Result<(), String> {
+        let home = scratch.join("home");
+        let real = self.real_home.join(".var/app").join(&self.app_id);
+        let script = "set -u; : > \"$XDG_CONFIG_HOME/$1\" || exit 11; [ -e \"$2\" ] && exit 12; \
+                      [ -e /dev/input ] && exit 13; ( : >> \"$3\" ) 2>/dev/null && exit 14; \
+                      printf 'profile %s\\n' \"$XDG_CONFIG_HOME\"";
+        let output = std::process::Command::new(&self.program)
+            .args(limits)
+            .arg("--command=sh")
+            .arg(&self.app_id)
+            .args(["-c", script, "sh", PROOF_MARKER])
+            .arg(&real)
+            .arg(disk)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("FLATPAK_USER_DIR", &self.user_dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("{}: {e}", self.program.display()))?;
+        let refused = |why: &str| {
+            Err(format!(
+                "xemu's sandbox could not be proved safe ({why}), so the game was not started"
+            ))
+        };
+        match output.status.code() {
+            Some(0) => {}
+            Some(11) => return refused("its profile folder cannot be written"),
+            Some(12) => return refused("your real xemu profile is reachable from inside"),
+            Some(13) => return refused("input devices are reachable from inside"),
+            Some(14) => return refused("your hard disk can be written from inside"),
+            _ => return refused(String::from_utf8_lossy(&output.stderr).trim()),
+        }
+        let said = String::from_utf8_lossy(&output.stdout);
+        let profile = said
+            .lines()
+            .find_map(|line| line.strip_prefix("profile "))
+            .map(PathBuf::from);
+        match profile {
+            Some(profile)
+                if profile.starts_with(&home)
+                    && std::fs::symlink_metadata(profile.join(PROOF_MARKER)).is_ok() =>
+            {
+                Ok(())
+            }
+            _ => refused("the profile it uses is not the session's"),
+        }
     }
 }
 

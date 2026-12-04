@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use super::super::standalone::{SaveChoice, StandaloneEmulator};
 use super::super::xemu_backend::{FRAME_NOTE, RETAIL_RAM};
 use super::{
-    DISK_LABEL, DiskFormat, DiskTool, NO_FRESH_START, NO_KEEPING, XemuEmulator, XemuFiles,
+    DISK_LABEL, DiskFormat, DiskTool, Flatpak, NO_FRESH_START, NO_KEEPING, XemuEmulator, XemuFiles,
 };
 
 struct World {
@@ -375,4 +375,81 @@ fn a_comma_in_the_folder_s_name_does_not_cut_the_monitor_option_short() {
         super::option_value(Path::new("/tmp/a,b/xemu-monitor.sock")).unwrap(),
         "/tmp/a,,b/xemu-monitor.sock"
     );
+}
+
+/// A pretend `flatpak`: a script that behaves as the real one's sandbox
+/// would for the proof, with `HOME` deciding where the profile is, and
+/// `fault` making one thing wrong.
+fn pretend_flatpak(world: &World, fault: &str) -> Flatpak {
+    use std::os::unix::fs::PermissionsExt as _;
+    let program = world.theirs("flatpak");
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *--command=sh*) ;; *) exit 0;; esac\n\
+         profile=\"$HOME/.var/app/app.xemu.xemu/config\"\n\
+         case '{fault}' in elsewhere) profile=/somewhere/else;; writable) exit 14;; real) exit 12;; esac\n\
+         mkdir -p \"$HOME/.var/app/app.xemu.xemu/config\" && : > \"$HOME/.var/app/app.xemu.xemu/config/emuwiz-session-proof\"\n\
+         echo \"profile $profile\"\n"
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Flatpak {
+        program,
+        app_id: "app.xemu.xemu".into(),
+        user_dir: world.theirs("flatpak-installation"),
+        real_home: world.home.path().to_path_buf(),
+    }
+}
+
+#[test]
+fn a_flatpak_xemu_is_given_only_the_session_folder_and_read_only_game_and_disk() {
+    let world = World::new();
+    let scratch = world.scratch.path();
+    let mut emulator = world.emulator();
+    emulator.flatpak = Some(pretend_flatpak(&world, "none"));
+    let plan = emulator
+        .prepare(scratch, Path::new(GAME), SaveChoice::PlayersCopies)
+        .unwrap();
+    assert_eq!(plan.program, world.theirs("flatpak"));
+    let disk = world.theirs("xbox_hdd.qcow2");
+    let start: Vec<OsString> = vec![
+        "run".into(),
+        "--user".into(),
+        "--nofilesystem=host:reset".into(),
+        "--nofilesystem=home".into(),
+        "--nodevice=all".into(),
+        "--device=dri".into(),
+        "--unshare=network".into(),
+        format!("--filesystem={}", scratch.display()).into(),
+        format!("--filesystem={GAME}:ro").into(),
+        format!("--filesystem={}:ro", disk.display()).into(),
+        "app.xemu.xemu".into(),
+        "-config_path".into(),
+    ];
+    assert_eq!(plan.arguments[..start.len()], start);
+    assert!(plan.environment.contains(&(
+        OsString::from("FLATPAK_USER_DIR"),
+        world.theirs("flatpak-installation").into()
+    )));
+}
+
+#[test]
+fn a_flatpak_sandbox_that_cannot_be_proved_safe_never_starts_the_game() {
+    for (fault, said) in [
+        ("elsewhere", "not the session's"),
+        ("writable", "hard disk can be written"),
+        ("real", "real xemu profile is reachable"),
+    ] {
+        let world = World::new();
+        let mut emulator = world.emulator();
+        emulator.flatpak = Some(pretend_flatpak(&world, fault));
+        let refused = emulator
+            .prepare(
+                world.scratch.path(),
+                Path::new(GAME),
+                SaveChoice::PlayersCopies,
+            )
+            .unwrap_err();
+        assert!(refused.contains(said), "{fault}: {refused}");
+        assert!(refused.contains("the game was not started"), "{refused}");
+    }
 }
