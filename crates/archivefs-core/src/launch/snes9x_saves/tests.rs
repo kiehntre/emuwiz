@@ -1496,6 +1496,73 @@ fn a_save_and_its_clock_are_one_restore_point_kept_or_removed_together() {
     );
 }
 
+/// Codex P1 on #754: a restore point whose other half cannot be listed is
+/// never thinned out.
+#[test]
+fn a_restore_point_with_an_unreadable_half_loses_nothing_to_retention() {
+    use crate::save_snapshots::destination;
+    use crate::save_snapshots::history::list_snapshots;
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    let one = destination::Settings {
+        save_choice_keep: Some(1),
+        ..destination::Settings::default()
+    };
+    destination::store(&f.roots.backup_settings, &one).unwrap();
+    let clock = inside.with_extension("rtc");
+    let pair = |inside: &Path| Pair {
+        name: inside.file_name().unwrap().to_os_string(),
+        outside: beside.with_extension(inside.extension().unwrap()),
+        inside: inside.to_path_buf(),
+        save_dir: inside.parent().unwrap().to_path_buf(),
+    };
+    let snapshots = f.roots.data_dir.join("snapshots");
+    // A save choice kept as a battery save and its clock, not yet pruned.
+    let keep = |n: usize| {
+        fs::write(&inside, format!("save {n}")).unwrap();
+        fs::write(&clock, format!("clock {n}")).unwrap();
+        let save = keep_a_copy(&pair(&inside), "snes:abc", &f.roots, &closed(&f), None).unwrap();
+        let kept_clock = keep_a_copy(
+            &pair(&clock),
+            "snes:abc",
+            &f.roots,
+            &closed(&f),
+            Some(&save),
+        )
+        .unwrap();
+        [save, kept_clock]
+    };
+    let older = keep(1);
+    // The older restore point's clock half can no longer be listed.
+    let manifest = older[1].storage_path.join("manifest.json");
+    let whole = fs::read(&manifest).unwrap();
+    fs::write(&manifest, b"{ not a manifest").unwrap();
+    let newer = keep(2);
+
+    let refused = try_prune_save_choices(&f.roots, &snapshots, &newer).unwrap_err();
+    assert!(
+        refused.contains(older[1].storage_path.to_str().unwrap()),
+        "the unreadable one is named: {refused}"
+    );
+    assert_eq!(prune_save_choices(&f.roots, &snapshots, &newer), 0);
+    for half in older.iter().chain(&newer) {
+        assert!(half.storage_path.exists(), "nothing was removed");
+    }
+    assert_eq!(
+        fs::read(&manifest).unwrap(),
+        b"{ not a manifest",
+        "nor repaired"
+    );
+
+    // Readable again, the same two restore points over a limit of one are
+    // thinned as usual: the older one goes, whole.
+    fs::write(&manifest, whole).unwrap();
+    assert_eq!(try_prune_save_choices(&f.roots, &snapshots, &newer), Ok(2));
+    assert!(older.iter().all(|half| !half.storage_path.exists()));
+    assert!(newer.iter().all(|half| half.storage_path.exists()));
+    assert!(list_snapshots(&snapshots).warnings.is_empty());
+}
+
 #[test]
 fn snes9x_on_its_own_reads_saves_and_states_where_its_own_settings_say() {
     let f = Fixture::new();

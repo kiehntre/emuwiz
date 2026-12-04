@@ -1198,30 +1198,56 @@ fn restore_point(snapshot_id: &str) -> &str {
 /// restore point of `made` (the current choice), and any restore point with a
 /// snapshot the person asked to keep, a damaged one, or one any restore
 /// receipt names (as what was restored or as what its Undo needs). Nothing
-/// is removed when the settings, a receipt or the whole listing cannot be
-/// read.
+/// is removed when the settings, a receipt or any part of the listing
+/// cannot be read: a snapshot whose manifest is unreadable is left out of the
+/// listing, so its asked-for marker, its receipts and the restore point it
+/// belongs to are unknown, and the readable half of that restore point must
+/// not be removed without it.
 fn prune_save_choices(
     roots: &Snes9xSaveRoots,
     root: &Path,
     made: &[crate::save_snapshots::SaveSnapshot],
 ) -> usize {
+    match try_prune_save_choices(roots, root, made) {
+        Ok(removed) => removed,
+        Err(why) => {
+            log::warn!("Older save-choice restore points were not cleared: {why}");
+            0
+        }
+    }
+}
+
+/// [`prune_save_choices`], saying why when the listing was incomplete and
+/// nothing was therefore removed.
+fn try_prune_save_choices(
+    roots: &Snes9xSaveRoots,
+    root: &Path,
+    made: &[crate::save_snapshots::SaveSnapshot],
+) -> Result<usize, String> {
     use crate::save_snapshots::SaveSnapshot;
     use crate::save_snapshots::history::{MAX_LISTED_SNAPSHOTS, list_snapshots};
     use std::collections::{BTreeMap, BTreeSet};
     let settings = crate::save_snapshots::destination::load(&roots.backup_settings);
     let Ok(Some(keep)) = settings.map(|settings| settings.save_choice_keep) else {
-        return 0;
+        return Ok(0);
     };
     let Some(in_receipts) = named_by_restore_receipts(&roots.data_dir.join("restore-receipts"))
     else {
-        return 0;
+        return Ok(0);
     };
     let Some(newest) = made.last() else {
-        return 0;
+        return Ok(0);
     };
-    let listing = list_snapshots(root).snapshots;
+    let listing = list_snapshots(root);
+    if let Some(unreadable) = listing.warnings.first() {
+        return Err(format!(
+            "{} kept save(s) could not be read ({unreadable}), so none was removed.",
+            listing.warnings.len()
+        ));
+    }
+    let listing = listing.snapshots;
     if listing.len() >= MAX_LISTED_SNAPSHOTS || newest.manifest.game_identity.is_none() {
-        return 0;
+        return Ok(0);
     }
     let this_choice: BTreeSet<String> = made
         .iter()
@@ -1267,7 +1293,9 @@ fn prune_save_choices(
         .skip(keep.saturating_sub(this_choice.len()))
         .flat_map(|(_, _, snapshots)| snapshots)
         .collect();
-    crate::save_snapshots::destination::remove_oldest(root, gone, 0, None)
+    Ok(crate::save_snapshots::destination::remove_oldest(
+        root, gone, 0, None,
+    ))
 }
 
 /// Every snapshot id a restore receipt in `receipts` names: the one restored
