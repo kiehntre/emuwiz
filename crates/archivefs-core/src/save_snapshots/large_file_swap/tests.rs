@@ -112,7 +112,7 @@ fn streamed_hash_of_a_sparse_file_over_64_mib_equals_the_known_hash() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("zeros.img");
     sparse(&path, b"");
-    assert!(OVER_64_MIB > crate::persistent_state_inventory::MAX_HASH_BYTES);
+    const { assert!(OVER_64_MIB > crate::persistent_state_inventory::MAX_HASH_BYTES) };
     let hash = hash_large_file(&path).unwrap();
     assert_eq!(hash.size_bytes, OVER_64_MIB);
     assert_eq!(hash.sha256, ZEROS_OVER_64_MIB);
