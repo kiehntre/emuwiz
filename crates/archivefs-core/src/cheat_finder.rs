@@ -14,6 +14,7 @@ pub mod lane;
 pub mod leftovers;
 pub mod native_export;
 pub mod native_undo;
+pub mod pine;
 pub mod play_cheats;
 pub mod play_protect;
 pub mod profiles;
