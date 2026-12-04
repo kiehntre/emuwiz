@@ -4143,7 +4143,9 @@ pub fn scan_source_folder_at(
         triggered_by,
         &configured_mount_root_at(config_path)?,
     )?;
-    refresh_configured_mame_arcade_identity(&mut database, &[target.to_path_buf()])?;
+    ScanControl::run_unwatched(|control| {
+        refresh_configured_mame_arcade_identity(&mut database, &[target.to_path_buf()], control)
+    })?;
     Ok(summary)
 }
 
@@ -4172,10 +4174,127 @@ pub fn configured_mount_root_at(config_path: &Path) -> Result<PathBuf> {
         .unwrap_or_default())
 }
 
+/// What the caller of a library scan can do while it runs: ask it to stop at
+/// the next safe point, and hear how far it has got (phases and counts that
+/// were measured, never estimated). Stopping keeps what is finished: sources
+/// already scanned are saved, sources not reached are left exactly as they
+/// were (never marked missing), and the arcade check keeps its previous
+/// results.
+pub struct ScanControl<'a> {
+    pub cancel: &'a std::sync::atomic::AtomicBool,
+    pub progress: &'a mut dyn FnMut(job_progress::JobProgress),
+    /// Set when the scan stopped early: where [`resume_scan_controlled`]
+    /// carries on from. Nothing is held open while it waits.
+    pub stopped_at: Option<ScanStoppedAt>,
+}
+
+/// Where a stopped scan can carry on from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanStoppedAt {
+    /// These enabled sources were not reached (their games are untouched);
+    /// the arcade check had not run either.
+    Sources(Vec<PathBuf>),
+    /// Every source was scanned and saved; the arcade check had not finished
+    /// (its previous results are kept).
+    ArcadeCheck,
+}
+
+impl<'a> ScanControl<'a> {
+    pub fn new(
+        cancel: &'a std::sync::atomic::AtomicBool,
+        progress: &'a mut dyn FnMut(job_progress::JobProgress),
+    ) -> Self {
+        Self {
+            cancel,
+            progress,
+            stopped_at: None,
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn report(&mut self, progress: job_progress::JobProgress) {
+        (self.progress)(progress)
+    }
+
+    /// Runs `work` with a control nobody stops or watches.
+    pub(crate) fn run_unwatched<T>(work: impl FnOnce(&mut ScanControl<'_>) -> T) -> T {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut ignore = |_: job_progress::JobProgress| {};
+        work(&mut ScanControl::new(&cancel, &mut ignore))
+    }
+}
+
+/// [`scan_all_enabled_sources_default`] that `control` can stop and watch.
+pub fn scan_all_enabled_sources_controlled(
+    control: &mut ScanControl<'_>,
+) -> Result<ScanPersistSummary> {
+    scan_all_enabled_sources_at_controlled(
+        &default_config_path()?,
+        &default_database_path()?,
+        "cli-scan-all-sources",
+        None,
+        control,
+    )
+}
+
+/// Carries on a scan that stopped at `from`: scans only the sources it had
+/// not reached and then runs the arcade check, or runs only the arcade check.
+/// Returns the scan summary when sources were scanned. A source no longer
+/// enabled is simply not scanned.
+pub fn resume_scan_controlled(
+    from: &ScanStoppedAt,
+    control: &mut ScanControl<'_>,
+) -> Result<Option<ScanPersistSummary>> {
+    let (config_path, database_path) = (default_config_path()?, default_database_path()?);
+    match from {
+        ScanStoppedAt::Sources(remaining) => scan_all_enabled_sources_at_controlled(
+            &config_path,
+            &database_path,
+            "cli-scan-all-sources",
+            Some(remaining),
+            control,
+        )
+        .map(Some),
+        ScanStoppedAt::ArcadeCheck => {
+            let paths: Vec<PathBuf> = load_source_folder_configs_from(&config_path)?
+                .into_iter()
+                .filter(|source| source.enabled)
+                .map(|source| source.path)
+                .collect();
+            let mut database = Database::open_or_create(&database_path)?;
+            refresh_configured_mame_arcade_identity(&mut database, &paths, control)?;
+            Ok(None)
+        }
+    }
+}
+
 pub fn scan_all_enabled_sources_at(
     config_path: &Path,
     database_path: &Path,
     triggered_by: &str,
+) -> Result<ScanPersistSummary> {
+    ScanControl::run_unwatched(|control| {
+        scan_all_enabled_sources_at_controlled(
+            config_path,
+            database_path,
+            triggered_by,
+            None,
+            control,
+        )
+    })
+}
+
+/// `only`: scan just these enabled sources (a resumed scan); the others are
+/// recorded as not attempted, so nothing of theirs is marked missing.
+pub fn scan_all_enabled_sources_at_controlled(
+    config_path: &Path,
+    database_path: &Path,
+    triggered_by: &str,
+    only: Option<&[PathBuf]>,
+    control: &mut ScanControl<'_>,
 ) -> Result<ScanPersistSummary> {
     let sources = load_source_folder_configs_from(config_path)?;
     let all_paths: Vec<PathBuf> = sources.iter().map(|source| source.path.clone()).collect();
@@ -4198,18 +4317,28 @@ pub fn scan_all_enabled_sources_at(
         .filter(|s| !s.enabled)
         .map(|s| s.path.clone())
         .collect();
-    let summary = database::scan_and_persist_folders_with_skipped(
+    let scanned: Vec<RegisteredSourceFolder> = enabled_folders
+        .iter()
+        .filter(|folder| only.is_none_or(|only| only.contains(&folder.path)))
+        .cloned()
+        .collect();
+    let summary = database::scan_and_persist_folders_controlled(
         &mut database,
-        &enabled_folders,
+        &scanned,
         triggered_by,
         &skipped,
         &configured_mount_root_at(config_path)?,
+        control,
     )?;
+    if control.stopped() {
+        control.stopped_at.get_or_insert(ScanStoppedAt::ArcadeCheck);
+        return Ok(summary);
+    }
     let paths = enabled_folders
         .iter()
         .map(|folder| folder.path.clone())
         .collect::<Vec<_>>();
-    refresh_configured_mame_arcade_identity(&mut database, &paths)?;
+    refresh_configured_mame_arcade_identity(&mut database, &paths, control)?;
     Ok(summary)
 }
 
@@ -4221,6 +4350,7 @@ pub fn scan_all_enabled_sources_at(
 fn refresh_configured_mame_arcade_identity(
     database: &mut Database,
     roots: &[PathBuf],
+    control: &mut ScanControl<'_>,
 ) -> Result<()> {
     let config_path = dat::sources::default_dat_sources_config_path()?;
     let config = dat::sources::load_dat_sources_config_from(config_path)?;
@@ -4236,6 +4366,10 @@ fn refresh_configured_mame_arcade_identity(
         .map_err(ArchiveFsError::Config)?;
     let audited_at = format!("{:?}", std::time::SystemTime::now());
     for root in roots {
+        if control.stopped() {
+            control.stopped_at = Some(ScanStoppedAt::ArcadeCheck);
+            return Ok(());
+        }
         let arcade_root = if root
             .file_name()
             .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("arcade"))
@@ -4247,16 +4381,53 @@ fn refresh_configured_mame_arcade_identity(
         if !arcade_root.is_dir() {
             continue;
         }
+        // Member hashes are reused only where a replaced file shows.
+        let mut reader = if identity_source::hashing::storage_is_weak(&arcade_root) {
+            dat::mame_arcade_join::PhysicalReader::default()
+        } else {
+            dat::mame_arcade_join::PhysicalReader::with_cache(
+                dat::arcade_member_hashes::MemberHashCache::open_beside(database.path()),
+            )
+        };
         let join_started = std::time::Instant::now();
-        let report =
-            dat::mame_arcade_join::join_extracted_arcade_root(&dat, &arcade_root, &audited_at)
-                .map_err(ArchiveFsError::Config)?;
+        let report = dat::mame_arcade_join::join_extracted_arcade_root_controlled(
+            &dat,
+            &arcade_root,
+            &audited_at,
+            &mut reader,
+            control,
+        );
+        // What was read is worth keeping even when the check stopped.
+        if let Some(cache) = reader.cache.as_mut() {
+            cache.save();
+        }
+        let Some(report) = report.map_err(ArchiveFsError::Config)? else {
+            control.stopped_at = Some(ScanStoppedAt::ArcadeCheck);
+            log::info!(
+                "MAME Arcade check stopped at {}; earlier results kept",
+                arcade_root.display()
+            );
+            return Ok(());
+        };
         log::info!(
-            "MAME Arcade join prepared {} logical sets from {} in {:?}",
+            "MAME Arcade join prepared {} logical sets from {} in {:?} ({} members reused, {} read)",
             report.evidence.len(),
             arcade_root.display(),
-            join_started.elapsed()
+            join_started.elapsed(),
+            reader.reused,
+            reader.read
         );
+        if arcade_join_unchanged(database, &report)? {
+            log::info!(
+                "MAME Arcade audit for {} unchanged; saved results kept",
+                arcade_root.display()
+            );
+            continue;
+        }
+        control.report(job_progress::JobProgress::new(
+            "Saving arcade results",
+            "steps",
+        ));
         let persist_started = std::time::Instant::now();
         let rows = database.persist_mame_arcade_join(&report)?;
         log::info!(
@@ -4266,6 +4437,33 @@ fn refresh_configured_mame_arcade_identity(
         );
     }
     Ok(())
+}
+
+/// Whether the saved join for this DAT already says exactly what `report`
+/// says, set for set (only the time it was checked differs). Then nothing is
+/// written.
+fn arcade_join_unchanged(
+    database: &Database,
+    report: &dat::mame_arcade_join::ArcadeJoinReport,
+) -> Result<bool> {
+    let mut saved = database.mame_arcade_join_for_dat(&report.dat_sha256)?;
+    let mut fresh: Vec<_> = report
+        .evidence
+        .iter()
+        .filter(|evidence| evidence.class != dat::mame_arcade_join::ArcadeJoinClass::NotFound)
+        .cloned()
+        .collect();
+    if saved.len() != fresh.len()
+        || !database.mame_arcade_join_exists_for_dat(&report.dat_sha256)?
+    {
+        return Ok(false);
+    }
+    for evidence in saved.iter_mut().chain(fresh.iter_mut()) {
+        evidence.audited_at.clear();
+    }
+    saved.sort_by(|a, b| a.logical_set_name.cmp(&b.logical_set_name));
+    fresh.sort_by(|a, b| a.logical_set_name.cmp(&b.logical_set_name));
+    Ok(saved == fresh)
 }
 
 /// Resolves a CLI-style `<id-or-path>` argument to a configured source

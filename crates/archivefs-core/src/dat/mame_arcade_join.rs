@@ -672,6 +672,79 @@ pub fn join_extracted_arcade_root(
     root: &Path,
     audited_at: &str,
 ) -> Result<ArcadeJoinReport, String> {
+    crate::ScanControl::run_unwatched(|control| {
+        join_extracted_arcade_root_controlled(
+            dat,
+            root,
+            audited_at,
+            &mut PhysicalReader::default(),
+            control,
+        )
+    })
+    .map(|report| report.expect("an unwatched join is never stopped"))
+}
+
+/// Reads the SHA-1 and CRC32 of set members, reusing the ones a
+/// [`MemberHashCache`](super::arcade_member_hashes::MemberHashCache) still
+/// holds for exactly the same file, and counts both.
+#[derive(Default)]
+pub struct PhysicalReader {
+    pub cache: Option<super::arcade_member_hashes::MemberHashCache>,
+    /// Members whose hashes were reused.
+    pub reused: usize,
+    /// Members read from disk.
+    pub read: usize,
+}
+
+impl PhysicalReader {
+    pub fn with_cache(cache: super::arcade_member_hashes::MemberHashCache) -> Self {
+        Self {
+            cache: Some(cache),
+            ..Default::default()
+        }
+    }
+
+    fn members(&mut self, paths: &[PathBuf]) -> Vec<PhysicalMemberEvidence> {
+        use super::arcade_member_hashes::FileFingerprint;
+        paths
+            .iter()
+            .filter_map(|path| {
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                let before = self
+                    .cache
+                    .as_ref()
+                    .and_then(|_| FileFingerprint::observe(path));
+                if let (Some(cache), Some(fingerprint)) = (&self.cache, before.as_ref())
+                    && let Some((sha1, crc32)) = cache.lookup(fingerprint)
+                {
+                    self.reused += 1;
+                    return Some(PhysicalMemberEvidence { name, sha1, crc32 });
+                }
+                let read = physical_member_evidence(std::slice::from_ref(path)).pop()?;
+                self.read += 1;
+                // Remembered only when the file did not change while it was read.
+                if let (Some(cache), Some(fingerprint)) = (self.cache.as_mut(), before)
+                    && fingerprint.still_current()
+                {
+                    cache.record(fingerprint, &read.sha1, &read.crc32);
+                }
+                Some(read)
+            })
+            .collect()
+    }
+}
+
+/// [`join_extracted_arcade_root`] reading members through `reader`, reporting
+/// each set to `control` and stopping between sets when it asks (then `None`:
+/// nothing of a partial join is returned, so earlier results stay as they
+/// were).
+pub fn join_extracted_arcade_root_controlled(
+    dat: &VerifiedMameDat,
+    root: &Path,
+    audited_at: &str,
+    reader: &mut PhysicalReader,
+    control: &mut crate::ScanControl<'_>,
+) -> Result<Option<ArcadeJoinReport>, String> {
     let discovered =
         discover_extracted_sets(root).map_err(|e| format!("discover Arcade sets: {e}"))?;
     let mut by_name = BTreeMap::new();
@@ -692,7 +765,18 @@ pub fn join_extracted_arcade_root(
     let graph = DependencyGraph::build(&dat.parsed.games);
     let expectations = crate::arcade_mame_compatibility::MameExpectationIndex::new(&dat.parsed);
     let mut evidence = Vec::with_capacity(discovered.sets.len());
-    for set in &discovered.sets {
+    let cancel = control.cancel;
+    let mut progress = crate::job_progress::ProgressReporter::new(&mut *control.progress);
+    progress.phase(
+        "Checking arcade sets",
+        "sets",
+        Some(discovered.sets.len() as u64),
+    );
+    for (index, set) in discovered.sets.iter().enumerate() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            progress.flush();
+            return Ok(None);
+        }
         evidence.push(join_one_indexed(
             dat,
             set,
@@ -703,8 +787,16 @@ pub fn join_extracted_arcade_root(
             &clone_parents,
             &dirs,
             audited_at,
+            reader,
         ));
+        progress.message(&format!(
+            "{} reused, {} read from disk",
+            reader.reused, reader.read
+        ));
+        progress.tick(index as u64 + 1);
     }
+    progress.flush();
+    drop(progress);
     let mut summary = ArcadeJoinSummary {
         logical_sets_inspected: evidence.len(),
         ..Default::default()
@@ -743,7 +835,7 @@ pub fn join_extracted_arcade_root(
         summary.dependency_edges += item.dependencies.len();
     }
     let layout_estimate = estimate_layout(&evidence);
-    Ok(ArcadeJoinReport {
+    Ok(Some(ArcadeJoinReport {
         dat_path: dat.path.clone(),
         dat_sha256: dat.sha256.clone(),
         dat_version: dat.version.clone(),
@@ -752,7 +844,7 @@ pub fn join_extracted_arcade_root(
         evidence,
         summary,
         layout_estimate,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -786,6 +878,7 @@ fn join_one(
         &clone_parents,
         dirs,
         audited_at,
+        &mut PhysicalReader::default(),
     )
 }
 
@@ -800,6 +893,7 @@ fn join_one_indexed(
     clone_parents: &BTreeSet<&str>,
     dirs: &BTreeMap<&str, &ArcadeSetDirectory>,
     audited_at: &str,
+    reader: &mut PhysicalReader,
 ) -> ArcadeJoinEvidence {
     let (game, class) = if ambiguous_names.contains(set.set_name.as_str()) {
         (None, ArcadeJoinClass::Ambiguous)
@@ -850,7 +944,7 @@ fn join_one_indexed(
         .iter()
         .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .collect::<BTreeSet<_>>();
-    let physical = physical_member_evidence(&set.members);
+    let physical = reader.members(&set.members);
     let expected = game
         .roms
         .iter()
@@ -1435,6 +1529,80 @@ mod tests {
         let stored = evidence_rows(&database, &root, "pacm");
         assert!(stored[0].as_ref().is_some_and(|row| !row.actionable));
         assert!(stored[1].as_ref().is_some_and(|row| row.actionable));
+    }
+
+    fn controlled_join(
+        dat: &VerifiedMameDat,
+        root: &Path,
+        reader: &mut PhysicalReader,
+        cancel: bool,
+        seen: &mut Vec<crate::job_progress::JobProgress>,
+    ) -> Option<ArcadeJoinReport> {
+        let cancel = std::sync::atomic::AtomicBool::new(cancel);
+        let mut sink = |progress| seen.push(progress);
+        join_extracted_arcade_root_controlled(
+            dat,
+            root,
+            "test",
+            reader,
+            &mut crate::ScanControl::new(&cancel, &mut sink),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn unchanged_members_are_reused_and_a_changed_one_is_read_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("arcade");
+        fs::create_dir(&root).unwrap();
+        let dat = family_fixture(&root);
+        let library = directory.path().join("library.sqlite3");
+        let open = || {
+            PhysicalReader::with_cache(
+                crate::dat::arcade_member_hashes::MemberHashCache::open_beside(&library),
+            )
+        };
+
+        let mut first = open();
+        let mut seen = Vec::new();
+        let before = controlled_join(&dat, &root, &mut first, false, &mut seen).unwrap();
+        first.cache.as_mut().unwrap().save();
+        assert_eq!((first.reused, first.read), (0, 6));
+        let last = seen.last().unwrap();
+        assert_eq!(
+            (last.phase.as_str(), last.completed, last.total),
+            ("Checking arcade sets", 3, Some(3))
+        );
+        assert_eq!(last.message.as_deref(), Some("0 reused, 6 read from disk"));
+
+        // A new run (new cache handle) reuses every unchanged member and
+        // reaches exactly the same evidence.
+        let mut second = open();
+        let again = controlled_join(&dat, &root, &mut second, false, &mut Vec::new()).unwrap();
+        assert_eq!((second.reused, second.read), (6, 0));
+        assert_eq!(again.evidence, before.evidence);
+
+        // A same-size rewrite is noticed (change time) and read again.
+        let changed = root.join("pacm").join("pacm-a.bin");
+        let size = fs::metadata(&changed).unwrap().len() as usize;
+        fs::write(&changed, vec![b'x'; size]).unwrap();
+        let mut third = open();
+        let after = controlled_join(&dat, &root, &mut third, false, &mut Vec::new()).unwrap();
+        assert_eq!((third.reused, third.read), (5, 1));
+        let fresh = join_extracted_arcade_root(&dat, &root, "test").unwrap();
+        assert_eq!(after.evidence, fresh.evidence);
+        assert_ne!(after.evidence, before.evidence);
+    }
+
+    #[test]
+    fn a_stopped_join_returns_nothing_and_reads_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("arcade");
+        fs::create_dir(&root).unwrap();
+        let dat = family_fixture(&root);
+        let mut reader = PhysicalReader::default();
+        assert!(controlled_join(&dat, &root, &mut reader, true, &mut Vec::new()).is_none());
+        assert_eq!((reader.reused, reader.read), (0, 0));
     }
 
     fn set(root: &Path, name: &str, members: &[&str]) -> ArcadeSetDirectory {

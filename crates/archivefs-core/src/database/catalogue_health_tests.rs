@@ -46,6 +46,88 @@ fn targeted_platform_scan_preserves_unattempted_sources() {
 }
 
 #[test]
+fn a_scan_stopped_after_the_first_source_keeps_it_and_leaves_the_rest_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let roots: Vec<_> = ["arcade", "snes", "ps2"]
+        .into_iter()
+        .map(|n| temp.path().join(n))
+        .collect();
+    let mut db = Database::open_or_create(temp.path().join("library.sqlite3")).unwrap();
+    for root in &roots {
+        fs::create_dir_all(root).unwrap();
+        fs::write(root.join("game.zip"), b"game").unwrap();
+    }
+    scan_and_persist(&mut db, &config(roots.clone(), temp.path()), "initial").unwrap();
+    let before = db.load_archives().unwrap();
+    fs::write(roots[0].join("new.zip"), b"new game").unwrap();
+    for root in &roots[1..] {
+        fs::remove_file(root.join("game.zip")).unwrap();
+    }
+    let folders = db.register_source_folders(&roots).unwrap();
+
+    // Stop is pressed while the first source is being scanned.
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut seen = Vec::new();
+    let mut sink = |progress: crate::job_progress::JobProgress| {
+        if progress.phase == "Scanning game folders" {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        seen.push(progress);
+    };
+    let mut control = crate::ScanControl::new(&cancel, &mut sink);
+    let scan = scan_and_persist_folders_controlled(
+        &mut db,
+        &folders,
+        "stopped",
+        &[],
+        Path::new(""),
+        &mut control,
+    )
+    .unwrap();
+    // Where Resume carries on: exactly the two sources not reached.
+    assert_eq!(
+        control.stopped_at,
+        Some(crate::ScanStoppedAt::Sources(roots[1..].to_vec()))
+    );
+    drop(control);
+
+    let scanning: Vec<_> = seen
+        .iter()
+        .filter(|p| p.phase == "Scanning game folders")
+        .map(|p| (p.completed, p.total))
+        .collect();
+    assert_eq!(scanning, [(0, Some(3))]);
+    assert_eq!(seen.last().unwrap().phase, "Saving the library");
+    let coverage = db.scan_coverage(scan.scan_run_id).unwrap();
+    let states: Vec<_> = coverage.iter().map(|c| c.state).collect();
+    assert_eq!(
+        states
+            .iter()
+            .filter(|s| **s == ScanCoverageState::NotAttempted)
+            .count(),
+        2
+    );
+    assert!(
+        coverage
+            .iter()
+            .any(|c| c.root == roots[0] && c.state == ScanCoverageState::Complete)
+    );
+    // The finished source was saved; the others were never marked missing.
+    let after = db.load_archives().unwrap();
+    assert!(
+        after
+            .iter()
+            .any(|a| a.relative_path == Path::new("new.zip"))
+    );
+    for archive in before
+        .iter()
+        .filter(|a| !a.absolute_path.starts_with(&roots[0]))
+    {
+        assert!(after.contains(archive), "{archive:?}");
+    }
+}
+
+#[test]
 fn missing_authority_reservation_serializes_source_removal_until_commit() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("games");
