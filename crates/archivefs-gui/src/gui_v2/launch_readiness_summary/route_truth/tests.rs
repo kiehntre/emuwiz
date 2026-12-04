@@ -89,7 +89,8 @@ fn an_unwired_adapter_is_not_ready_even_though_the_plan_is() {
     let dir = tempfile::tempdir().unwrap();
     let rom = dir.path().join("game.nes");
     std::fs::write(&rom, b"x").unwrap();
-    for adapter in ["fuse"] {
+    {
+        let adapter = "fuse";
         let input = input(
             "k",
             vec![candidate(adapter, &rom, LaunchContainerKind::PlainFile)],

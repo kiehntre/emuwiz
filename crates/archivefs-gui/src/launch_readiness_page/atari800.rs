@@ -28,7 +28,9 @@ pub(crate) const LIMITATION: &str = "Local launch identity (this disk file's own
 pub(crate) const FIRMWARE_CAVEAT: &str =
     "Your Atari system ROMs have the right role and size, but EmuWiz cannot verify their contents.";
 
-mod resolver;
+// Shared with the Caprice32 setup: the type is generic and holds no state of
+// its own, so each page owns its own instance.
+pub(super) mod resolver;
 #[cfg(not(test))]
 use resolver::AsyncResolver;
 use resolver::Snapshot;

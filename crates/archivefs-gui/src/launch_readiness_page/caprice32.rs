@@ -38,10 +38,9 @@ pub(crate) const FIRMWARE_CAVEAT: &str = "The CPC system ROMs in Caprice32's rom
 /// Why this route never replaces RetroArch's cap32 route.
 pub(crate) const RETROARCH_NOTE: &str = "RetroArch's Caprice32 core stays the usual way to play CPC games and keeps their saves; choose native Caprice32 here only when you want it.";
 
-// The bounded background check is shared with the Atari800 setup: the same
-// file, compiled again here, so neither module owns the other's state.
-#[path = "atari800/resolver.rs"]
-mod resolver;
+// The bounded background check is shared with the Atari800 setup: one generic
+// type, and each page owns its own instance, so neither sees the other's state.
+use super::atari800::resolver;
 #[cfg(not(test))]
 use resolver::AsyncResolver;
 use resolver::Snapshot;

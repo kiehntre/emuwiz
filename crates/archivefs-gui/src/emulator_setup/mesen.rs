@@ -137,6 +137,7 @@ pub(crate) fn contract_blocker(
     }
     None
 }
+#[cfg(test)]
 fn gather(
     selection: &Selection,
     roots: MesenProfileDiscoveryRoots,
