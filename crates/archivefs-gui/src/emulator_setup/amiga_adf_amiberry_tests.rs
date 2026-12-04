@@ -84,19 +84,67 @@ fn amiberry_alone_offers_play_with_its_caveats_and_a_click_revalidates() {
 }
 
 #[test]
-fn with_fs_uae_also_ready_the_person_chooses_how_to_play() {
+fn with_fs_uae_also_ready_fs_uae_keeps_play_and_amiberry_stays_a_choice() {
     let mut lab = lab("amiga_model = A500", true);
     with_amiberry(&mut lab, true, true);
-    let (inputs, action) = play(&lab);
+    let (inputs, plan, action) = plan_and_play(&lab, &[]);
     assert_eq!(inputs.requests.len(), 1);
     assert_eq!(inputs.amiberry.len(), 1);
-    let GamerPlayAction::BlockedTyped(blocker) = action else {
-        panic!("two ready emulators must not pick one by default");
+    // An upgrade never blocks what worked: FS-UAE keeps one-click Play.
+    let GamerPlayAction::Launch(request) = action else {
+        panic!("FS-UAE must keep Play when Amiberry is also ready");
     };
-    assert_eq!(
-        blocker.kind,
-        crate::launch_readiness_page::GamerBlockerKind::MultipleChoices
+    assert!(matches!(
+        *request,
+        TypedLaunchRequest::Standalone(StandaloneLaunchRequest::FsUaeAdf(_))
+    ));
+    // Amiberry is still listed, ready, and can be chosen explicitly.
+    let amiberry = plan
+        .candidates
+        .iter()
+        .find(|candidate| {
+            matches!(
+                candidate.target,
+                archivefs_core::launch::LaunchTarget::Standalone {
+                    adapter_id: "amiberry",
+                    ..
+                }
+            )
+        })
+        .expect("Amiberry stays a candidate");
+    assert_ne!(
+        amiberry.readiness,
+        archivefs_core::launch::LaunchReadiness::Blocked
     );
+    assert_eq!(
+        amiberry.preference,
+        archivefs_core::launch::CandidatePreference::Undetermined
+    );
+    let mut chosen = plan.clone();
+    chosen.game_key = Some(identity().game_key);
+    assert!(archivefs_core::launch::launch_choice::is_choosable(
+        &chosen, amiberry
+    ));
+}
+
+#[test]
+fn a_remembered_amiberry_choice_is_honoured_beside_fs_uae() {
+    let mut lab = lab("amiga_model = A500", true);
+    with_amiberry(&mut lab, true, true);
+    let (inputs, _) = play(&lab);
+    let (_, profile_id, _) = inputs.amiberry[0].clone();
+    let remembered = [archivefs_core::launch::RememberedPreference {
+        adapter_id: "amiberry".into(),
+        profile_id,
+    }];
+    let (_, _, action) = plan_and_play(&lab, &remembered);
+    let GamerPlayAction::Launch(request) = action else {
+        panic!("the remembered Amiberry choice must start Amiberry");
+    };
+    assert!(matches!(
+        *request,
+        TypedLaunchRequest::Standalone(StandaloneLaunchRequest::AmiberryAdf(_))
+    ));
 }
 
 #[test]

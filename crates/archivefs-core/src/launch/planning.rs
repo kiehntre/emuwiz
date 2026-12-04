@@ -787,6 +787,33 @@ fn build_retroarch_candidates(
 /// or the sole route.
 const OPT_IN_STANDALONE_ADAPTERS: &[&str] = &["atari800", "mesen", "caprice32"];
 
+/// Standalone adapters that are opt-in only for one content extension,
+/// because the adapter id is shared with routes that keep automatic Play.
+/// Native Amiberry for a verified single-disk ADF (#753) joined beside
+/// FS-UAE and RetroArch PUAE, which already played those disks: it must never
+/// take over or stall their Play. Amiberry's WHDLoad and CD32/CDTV routes
+/// (never `.adf` content) are unchanged.
+const OPT_IN_STANDALONE_ADAPTER_CONTENT: &[(&str, &str)] = &[("amiberry", "adf")];
+
+fn opt_in_standalone(candidate: &LaunchCandidate) -> bool {
+    let LaunchTarget::Standalone { adapter_id, .. } = &candidate.target else {
+        return false;
+    };
+    OPT_IN_STANDALONE_ADAPTERS.contains(adapter_id)
+        || OPT_IN_STANDALONE_ADAPTER_CONTENT
+            .iter()
+            .any(|(adapter, extension)| {
+                adapter == adapter_id
+                    && candidate
+                        .content
+                        .resolved_path
+                        .as_deref()
+                        .and_then(|path| path.extension())
+                        .and_then(|found| found.to_str())
+                        .is_some_and(|found| found.eq_ignore_ascii_case(extension))
+            })
+}
+
 /// Applies remembered-profile preference to standalone candidates, and
 /// surfaces [`LaunchWarningKind::MultipleEligibleProfiles`] when more than
 /// one is eligible and nothing is remembered.
@@ -831,13 +858,7 @@ fn apply_preference(candidates: &mut [LaunchCandidate], remembered: &[Remembered
     // that already has another ready route keeps it for Play; the native
     // route stays an explicit choice ("Use once" / a saved default), and it
     // becomes the automatic route only when there is no other route.
-    let opt_in = |candidate: &LaunchCandidate| {
-        matches!(
-            &candidate.target,
-            LaunchTarget::Standalone { adapter_id, .. }
-                if OPT_IN_STANDALONE_ADAPTERS.contains(adapter_id)
-        )
-    };
+    let opt_in = opt_in_standalone;
     // "Another route" is one that is ready, or one that only waits for the
     // person to pick between tied RetroArch cores. That tie is a question for
     // the person: a ready native route must not answer it by default.

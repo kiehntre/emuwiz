@@ -4394,4 +4394,99 @@ mod tests {
         );
         assert!(!spectrum.candidates.iter().any(is_native_caprice32));
     }
+
+    fn amiga_input(adapter_id: &'static str) -> StandaloneProfileInput {
+        StandaloneProfileInput {
+            adapter_id,
+            profile_id: format!("{adapter_id}:fixture"),
+            profile_path: Some(PathBuf::from(format!("/home/user/{adapter_id}"))),
+            eligible: true,
+            firmware: FirmwareReadiness::NotRequired,
+        }
+    }
+
+    fn amiga_plan(platform: &str, name: &str, adapters: &[&'static str]) -> LaunchPlan {
+        let profiles: Vec<_> = adapters.iter().copied().map(amiga_input).collect();
+        build_launch_plan(
+            &resolved(platform, "amiga-fixture"),
+            &cpc_content(name),
+            &profiles,
+            &empty_retroarch(),
+            &[],
+        )
+    }
+
+    fn preference_of(plan: &LaunchPlan, adapter: &str) -> CandidatePreference {
+        plan.candidates
+            .iter()
+            .find(|candidate| {
+                matches!(candidate.target, LaunchTarget::Standalone { adapter_id, .. } if adapter_id == adapter)
+            })
+            .map(|candidate| candidate.preference)
+            .expect("candidate planned")
+    }
+
+    /// Native Amiberry for a verified ADF (#753) is opt-in beside FS-UAE:
+    /// FS-UAE keeps the automatic Play it had, Amiberry stays a choice and is
+    /// automatic only alone. Scoped to `.adf`: the shared `amiberry` adapter
+    /// id keeps its WHDLoad and CD32 behaviour.
+    #[test]
+    fn native_amiberry_is_opt_in_only_for_adf_content() {
+        let both = amiga_plan("Amiga", "Game.adf", &["fsuae", "amiberry"]);
+        assert_eq!(
+            preference_of(&both, "fsuae"),
+            CandidatePreference::SoleEligible
+        );
+        assert_eq!(
+            preference_of(&both, "amiberry"),
+            CandidatePreference::Undetermined
+        );
+        assert!(both.candidates.iter().all(|candidate| {
+            candidate
+                .warnings
+                .iter()
+                .all(|warning| warning.kind != LaunchWarningKind::MultipleEligibleProfiles)
+        }));
+        let alone = amiga_plan("Amiga", "Game.ADF", &["amiberry"]);
+        assert_eq!(
+            preference_of(&alone, "amiberry"),
+            CandidatePreference::SoleEligible
+        );
+        let remembered = build_launch_plan(
+            &resolved("Amiga", "amiga-fixture"),
+            &cpc_content("Game.adf"),
+            &[amiga_input("fsuae"), amiga_input("amiberry")],
+            &empty_retroarch(),
+            &[RememberedPreference {
+                adapter_id: "amiberry".into(),
+                profile_id: "amiberry:fixture".into(),
+            }],
+        );
+        assert_eq!(
+            preference_of(&remembered, "amiberry"),
+            CandidatePreference::Remembered
+        );
+        // Not ADF content (a WHDLoad archive): unchanged, the two routes
+        // still tie for the person to choose, as before #753.
+        let whdload = amiga_plan("Amiga", "Game.lha", &["fsuae", "amiberry"]);
+        assert_eq!(
+            preference_of(&whdload, "amiberry"),
+            CandidatePreference::Undetermined
+        );
+        assert_eq!(
+            preference_of(&whdload, "fsuae"),
+            CandidatePreference::Undetermined
+        );
+        let whdload_alone = amiga_plan("Amiga", "Game.lha", &["amiberry"]);
+        assert_eq!(
+            preference_of(&whdload_alone, "amiberry"),
+            CandidatePreference::SoleEligible
+        );
+        // CD32 media through Amiberry: still automatic.
+        let cd32 = amiga_plan("AmigaCD32", "Game.cue", &["amiberry"]);
+        assert_eq!(
+            preference_of(&cd32, "amiberry"),
+            CandidatePreference::SoleEligible
+        );
+    }
 }
