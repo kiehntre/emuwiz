@@ -24,6 +24,7 @@ pub mod retroarch_stdin;
 pub mod running_guard;
 pub mod scratch_cleanup;
 pub mod script;
+pub mod standalone;
 pub mod state_op;
 pub mod workshop;
 pub mod write;
