@@ -87,6 +87,7 @@ mod mod_discovery;
 mod mods;
 mod mounts_page;
 mod multi_selection;
+mod museum_card;
 mod native_workflows;
 mod needs_attention_page;
 mod netplay_preview;
