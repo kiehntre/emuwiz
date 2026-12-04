@@ -17,6 +17,8 @@ pub(super) const HEADING: &str = "System choices you made";
 pub(super) const NONE_YET: &str = "You have not chosen a system for any game yourself. When you do, the choice is listed here with its Undo.";
 pub(super) const UNDO_NOW: &str = "Undo now";
 pub(super) const SUPERSEDED: &str = "Undo is not offered: a later choice or change replaced this one. Undo the newest choice for this game instead.";
+pub(super) const REMOVED: &str =
+    "This choice was removed (undone or cleared), so there is nothing left to reverse.";
 const NOT_LOADED: &str = "Undo is not offered right now: this game is not in the loaded game list. Scan your game folders, then try again.";
 const UNKNOWN_PREVIOUS: &str = "Undo is not offered: the earlier system is not one EmuWiz knows by that name any more. Open the game and choose its system there.";
 const SHOWN: usize = 50;
@@ -165,8 +167,13 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App) {
     let mut open_preview = None;
     let mut close_preview = false;
     let mut undo = None;
-    for choice in &state.rows {
+    for (index, choice) in state.rows.iter().enumerate() {
         let key = (choice.archive_id, choice.assigned_at.clone());
+        // Newest first: a newer choice for the same game replaced this one;
+        // with none, the choice was simply removed.
+        let replaced = state.rows[..index]
+            .iter()
+            .any(|newer| newer.archive_id == choice.archive_id);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.strong(format!(
@@ -180,7 +187,11 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App) {
             let reversal = match reversal_of(choice) {
                 Ok(reversal) => reversal,
                 Err(reason) => {
-                    ui.label(reason);
+                    ui.label(if reason == SUPERSEDED && !replaced {
+                        REMOVED
+                    } else {
+                        reason
+                    });
                     return;
                 }
             };
@@ -311,6 +322,7 @@ mod tests {
         app.go(Route::Section(Section::History));
         let output = tests::frame(&context, &mut app, [1290.0, 3000.0]);
         for wanted in [HEADING, "Example Game.gbc", "Preview undo", SUPERSEDED] {
+            // The older row has a newer choice above it for the same game.
             assert!(
                 tests::page_reachability::visible_text(&output, wanted),
                 "{wanted}"
