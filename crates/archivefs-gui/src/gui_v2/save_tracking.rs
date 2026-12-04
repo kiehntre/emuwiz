@@ -85,7 +85,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, game: Option<&Game>) {
     for offer in &offers {
         ui.push_id(("track-save", &offer.session, &offer.save), |ui| {
             ui.strong(format!(
-                "Save made before tracking: {}",
+                "Save EmuWiz is not tracking: {}",
                 offer.save.display()
             ));
             ui.label(OFFER);

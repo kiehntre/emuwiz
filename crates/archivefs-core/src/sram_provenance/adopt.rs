@@ -71,7 +71,7 @@ impl AdoptionRecord {
                 id: self.id.clone(),
                 confirmed_at: self.confirmed_at,
             }),
-            continues_adopted: false,
+            continues_adopted: None,
         }
     }
 }
@@ -126,15 +126,21 @@ pub(super) fn publish_candidate(
     )
 }
 
+/// The id of every confirmation in force.
+pub(super) fn standing(store: &store::Store) -> Result<BTreeSet<String>, String> {
+    Ok(live(store)?.into_iter().map(|a| a.id).collect())
+}
+
 /// Every confirmation that has not been withdrawn. Any unreadable record of
 /// either kind refuses them all.
 pub(super) fn live(store: &store::Store) -> Result<Vec<AdoptionRecord>, String> {
-    let withdrawn: BTreeSet<String> = store
-        .sealed::<Withdrawal>(WITHDRAWN)?
-        .into_iter()
-        .filter(|(w, _)| w.version == 1)
-        .map(|(w, _)| w.adoption)
-        .collect();
+    let mut withdrawn = BTreeSet::new();
+    for (withdrawal, _) in store.sealed::<Withdrawal>(WITHDRAWN)? {
+        if withdrawal.version != 1 {
+            return Err("Unsupported confirmation version".into());
+        }
+        withdrawn.insert(withdrawal.adoption);
+    }
     let mut found = Vec::new();
     for (record, _) in store.sealed::<AdoptionRecord>(ADOPTION)? {
         if record.version != 1 {
@@ -410,11 +416,10 @@ pub fn adopt_existing_save(session: &str, save: &Path) -> Result<AdoptedSave, St
             },
         )?;
         let root = crate::save_snapshots::default_snapshot_root().map_err(|e| e.to_string())?;
-        let protection = pre_cheat::protect(
+        let protection = pre_cheat::protect_before_tracking(
             StateEmulator::RetroArch,
             &location,
             &format!("LooseRomSha256:{game_sha256}"),
-            None,
             &root,
             &guard,
             &crate::save_snapshots::history::default_closure_observer(),

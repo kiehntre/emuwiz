@@ -99,7 +99,7 @@ impl World {
             explanation: "witness".into(),
             made_with_cheats: false,
             adopted: None,
-            continues_adopted: false,
+            continues_adopted: None,
         });
         Self {
             dir,

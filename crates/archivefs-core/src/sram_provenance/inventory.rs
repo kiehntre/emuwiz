@@ -141,6 +141,26 @@ pub(super) fn project_adopted(
     for adoption in adopted {
         let valid =
             context_current(&adoption.context, scope).and_then(|()| current(&adoption.artifact));
+        // As for an observed origin: an inventory record that says this
+        // file is another verified game's is a conflict, never answered by
+        // a confirmation.
+        let conflict = result
+            .records
+            .iter()
+            .filter(|r| r.path == adoption.artifact.path && r.emulator == StateEmulator::RetroArch)
+            .flat_map(|r| r.game_identity.iter())
+            .any(|e| {
+                e.kind == crate::game_identity::IdentityKind::LooseRomSha256
+                    && e.status == crate::game_identity::IdentityStatus::Verified
+                    && e.value
+                        .as_ref()
+                        .is_some_and(|v| v != &adoption.context.cartridge.sha256)
+            });
+        let valid = if conflict {
+            Err("Conflicting cartridge identity metadata".to_string())
+        } else {
+            valid
+        };
         for record in result.records.iter_mut().filter(|r| {
             r.path == adoption.artifact.path
                 && r.emulator == StateEmulator::RetroArch
@@ -191,8 +211,11 @@ pub(super) fn project(
                 current(&origin.artifact)
             })();
             if let Err(e) = valid {
+                // A withdrawn confirmation's own explanation is kept.
+                if origin.explanation != CONFIRMATION_WITHDRAWN {
+                    origin.explanation = e;
+                }
                 origin.state = OriginState::NeedsReview;
-                origin.explanation = e;
             }
             by_path
                 .entry(origin.artifact.path.clone())

@@ -191,6 +191,10 @@ struct Prepared {
     claimed: BTreeSet<PathBuf>,
     /// Those a record names for a game other than this one.
     other_games: BTreeSet<PathBuf>,
+    /// Saves with a record under exactly this session's context.
+    same_context: BTreeSet<PathBuf>,
+    /// Saves with a record that differs from this session's context.
+    recorded_differently: BTreeSet<PathBuf>,
     _scratch: tempfile::TempDir,
     library: PathBuf,
     /// Set for an attested Play with cheats run.
@@ -292,15 +296,29 @@ impl Prepared {
         let before = baseline(&ctx.scope.saves)?;
         let mut eligible = BTreeMap::new();
         let mut claims: BTreeMap<PathBuf, Context> = BTreeMap::new();
+        // Saves with a record under exactly this context, whatever their
+        // bytes are now; and saves whose record differs from this context
+        // in any detail, the exact settings file included.
+        let mut same_context = BTreeSet::new();
+        let mut recorded_differently = BTreeSet::new();
         for receipt in store.receipts()? {
             for origin in receipt.origins {
+                if origin.context == ctx {
+                    same_context.insert(origin.artifact.path.clone());
+                }
+                if !strictly_same(&origin.context, &ctx) {
+                    recorded_differently.insert(origin.artifact.path.clone());
+                }
                 if let Some(previous) =
                     claims.insert(origin.artifact.path.clone(), origin.context.clone())
                     && previous.cartridge.sha256 != origin.context.cartridge.sha256
                 {
                     return Err("Conflicting historical artifact ownership".into());
                 }
-                if origin.context == ctx && current(&origin.artifact).is_ok() {
+                if origin.context == ctx
+                    && origin.state == OriginState::Associated
+                    && current(&origin.artifact).is_ok()
+                {
                     eligible.insert(origin.artifact.path.clone(), origin);
                 }
             }
@@ -389,6 +407,8 @@ impl Prepared {
                 .map(|(path, _)| path.clone())
                 .collect(),
             claimed: claims.into_keys().collect(),
+            same_context,
+            recorded_differently,
             eligible,
             _scratch: scratch,
             library,
@@ -450,7 +470,8 @@ impl Prepared {
             }
             let t = transcript?;
             if !t.complete() {
-                let lapsed = tracking_lapsed(&t, &self.claimed, &self.other_games);
+                let lapsed =
+                    tracking_lapsed(&t, &self.claimed, &self.other_games, &self.same_context);
                 if lapsed || made_before_tracking(&t, &self.claimed) {
                     // What each such save is now, sealed for the person to
                     // confirm later (see `adopt`): what the game wrote, as
@@ -486,7 +507,42 @@ impl Prepared {
                     continue;
                 }
                 current(&artifact)?;
-                origins.push(SramOrigin{state:OriginState::Associated,session:self.session.clone(),context:self.ctx.clone(),explanation:if self.cheats.is_some(){"Blue observed this verified cartridge's SRAM being written to this file during Play with cheats, after the save was backed up. These exact bytes are linked to that session and were made with cheats. Restore and save-state compatibility require separate checks."}else{"Blue observed this verified cartridge's SRAM being written to this file. These exact bytes are linked to that session. Restore and save-state compatibility require separate checks."}.into(),made_with_cheats:self.cheats.is_some(),adopted:None,continues_adopted:self.eligible.get(&artifact.path).is_some_and(|e|e.adopted.is_some()||e.continues_adopted),artifact});
+                // What was read at the start may rest on a confirmation; it
+                // counts only if that confirmation still stands now.
+                let continues = self
+                    .eligible
+                    .get(&artifact.path)
+                    .and_then(|e| e.confirmation())
+                    .map(str::to_owned);
+                if let Some(id) = &continues
+                    && !adopt::standing(&self.store)?.contains(id)
+                {
+                    return Err(
+                        "The confirmation this save rested on was taken back during the session"
+                            .into(),
+                    );
+                }
+                let explanation = match (self.cheats.is_some(), continues.is_some()) {
+                    (true, _) => {
+                        "Blue observed this verified cartridge's SRAM being written to this file during Play with cheats, after the save was backed up. These exact bytes are linked to that session and were made with cheats. Restore and save-state compatibility require separate checks."
+                    }
+                    (false, true) => {
+                        "Blue observed this verified cartridge's SRAM being written to this file, continuing a save you confirmed as this game's. What was observed starts at your confirmation, not before it. Restore and save-state compatibility require separate checks."
+                    }
+                    (false, false) => {
+                        "Blue observed this verified cartridge's SRAM being written to this file. These exact bytes are linked to that session. Restore and save-state compatibility require separate checks."
+                    }
+                };
+                origins.push(SramOrigin {
+                    state: OriginState::Associated,
+                    session: self.session.clone(),
+                    context: self.ctx.clone(),
+                    explanation: explanation.into(),
+                    made_with_cheats: self.cheats.is_some(),
+                    adopted: None,
+                    continues_adopted: continues,
+                    artifact,
+                });
             }
             if origins.is_empty() {
                 return Err(
@@ -509,9 +565,20 @@ impl Prepared {
             origins,
             reason,
         };
+        // A save recorded before under a context that differs in any
+        // detail is recorded again as the later kind (see `store::LATER`).
+        let kind = if receipt
+            .origins
+            .iter()
+            .any(|o| self.recorded_differently.contains(&o.artifact.path))
+        {
+            store::LATER
+        } else {
+            "json"
+        };
         if self
             .store
-            .publish(&format!("{}.json", self.session), &receipt)
+            .publish(&format!("{}.{kind}", self.session), &receipt)
             .is_ok()
         {
             let _ = fs::remove_file(self.store.root.join(format!("{}.pending", self.session)));
@@ -789,11 +856,16 @@ pub(super) fn tracking_lapsed(
     t: &protocol::Transcript,
     claimed: &BTreeSet<PathBuf>,
     other_games: &BTreeSet<PathBuf>,
+    same_context: &BTreeSet<PathBuf>,
 ) -> bool {
     !t.unrecorded().is_empty()
         && t.complete_but_unrecorded()
         && t.unrecorded().iter().any(|p| claimed.contains(p))
         && t.unrecorded().iter().all(|p| !other_games.contains(p))
+        // A save recorded under these very settings, core and RetroArch
+        // whose bytes are no longer the recorded ones was changed by
+        // something else: that stays a failure, not a lapse.
+        && t.unrecorded().iter().all(|p| !same_context.contains(p))
 }
 
 /// Why a finished session recorded no origin. For Play with cheats it says

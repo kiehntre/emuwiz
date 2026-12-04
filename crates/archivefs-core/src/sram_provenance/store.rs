@@ -10,6 +10,12 @@ use std::{
 };
 const LIMIT: usize = 4096;
 const SETTINGS: &str = "settings";
+/// A session receipt that records a save again under a settings file that
+/// changed since the save's earlier record (possible since S4). It is a
+/// kind an EmuWiz from before S4 does not read: that version would take two
+/// records of one save with different settings files for a conflict and
+/// stop tracking every game.
+pub(super) const LATER: &str = "receipt";
 /// What one exact settings file (path and SHA-256) says about saves
 /// (`settings_check::effective`), sealed when EmuWiz saw that file.
 #[derive(Serialize, Deserialize)]
@@ -140,6 +146,7 @@ impl Store {
     /// (seconds since the epoch).
     pub fn receipts_dated(&self) -> Result<Vec<(Receipt, i64)>, String> {
         let mut receipts: Vec<(Receipt, i64)> = self.sealed("json")?;
+        receipts.extend(self.sealed::<Receipt>(LATER)?);
         if receipts.iter().any(|(r, _)| r.version != 1) {
             return Err("Unsupported association version".into());
         }
@@ -147,11 +154,28 @@ impl Store {
         // were compared by what they say about saves gets that value when
         // its exact settings file (same path, same SHA-256) was later seen
         // and sealed. The receipt itself is never rewritten.
-        let known = self.known_settings()?;
-        for (receipt, _) in &mut receipts {
-            known.fill(&mut receipt.context.scope);
-            for origin in &mut receipt.origins {
-                known.fill(&mut origin.context.scope);
+        // Unreadable or too many settings records upgrade nothing: those
+        // receipts keep the exact-file comparison.
+        if let Ok(known) = self.known_settings() {
+            for (receipt, _) in &mut receipts {
+                known.fill(&mut receipt.context.scope);
+                for origin in &mut receipt.origins {
+                    known.fill(&mut origin.context.scope);
+                }
+            }
+        }
+        // An observed save that continues a confirmation stands only while
+        // that confirmation does. If the confirmations cannot be read, none
+        // is taken to stand.
+        let standing = adopt::standing(self).unwrap_or_default();
+        for origin in receipts.iter_mut().flat_map(|(r, _)| &mut r.origins) {
+            if origin
+                .continues_adopted
+                .as_ref()
+                .is_some_and(|id| !standing.contains(id))
+            {
+                origin.state = OriginState::NeedsReview;
+                origin.explanation = CONFIRMATION_WITHDRAWN.into();
             }
         }
         Ok(receipts)
@@ -172,7 +196,26 @@ impl Store {
         if self.root.join(&name).exists() {
             return Ok(());
         }
-        self.publish_sealed(
+        // Only a receipt recorded without the value, with exactly this
+        // settings file, needs it; otherwise nothing is kept.
+        let lacks = |s: &Scope| {
+            s.effective_settings.is_none()
+                && s.configuration.path == configuration.path
+                && s.configuration.sha256 == configuration.sha256
+        };
+        let mut recorded = self.sealed::<Receipt>("json")?;
+        recorded.extend(self.sealed::<Receipt>(LATER)?);
+        if !recorded.iter().any(|(r, _)| {
+            lacks(&r.context.scope) || r.origins.iter().any(|o| lacks(&o.context.scope))
+        }) {
+            return Ok(());
+        }
+        // The Saves page and a launch may both get here; either one's
+        // record is the same record.
+        if self.root.join(&name).exists() {
+            return Ok(());
+        }
+        let published = self.publish_sealed(
             &name,
             &SettingsSeen {
                 version: 1,
@@ -180,7 +223,11 @@ impl Store {
                 sha256: configuration.sha256.clone(),
                 effective: effective.clone(),
             },
-        )
+        );
+        if published.is_err() && self.root.join(&name).exists() {
+            return Ok(());
+        }
+        published
     }
     pub fn known_settings(&self) -> Result<KnownSettings, String> {
         let mut known = BTreeMap::new();

@@ -155,7 +155,7 @@ pub(super) fn snapshot_target(
         game.archive.identity_report.as_ref().ok_or(
             "This game has no verified identity yet, so EmuWiz cannot tie a snapshot to it.",
         )?;
-    let identity = record
+    let (identity, owner_unproven) = record
         .game_identity
         .iter()
         .filter(|identity| identity.status == IdentityStatus::Verified)
@@ -169,7 +169,18 @@ pub(super) fn snapshot_target(
                         && game_identity.kind == identity.kind
                         && game_identity.value.as_deref() == Some(value)
                 })
-                .then(|| format!("{:?}:{value}", identity.kind))
+                .then(|| {
+                    (
+                        format!("{:?}:{value}", identity.kind),
+                        // A state tied to the game by its file name and the
+                        // time it was written during EmuWiz's run of the
+                        // game: restoring it asks the person to confirm it
+                        // is this game's (review C3, owner 2026-12-04).
+                        identity.provenance.method.starts_with(
+                            archivefs_core::save_library::state_origin::RECORDED_BY_RUN,
+                        ),
+                    )
+                })
         })
         .ok_or(
             "This save does not share a verified identity with this game, so EmuWiz will not snapshot it here.",
@@ -179,7 +190,7 @@ pub(super) fn snapshot_target(
         emulator: record.emulator,
         game_identity: identity,
         platform: game.platform.clone(),
-        owner_unproven: false,
+        owner_unproven,
     })
 }
 

@@ -1238,7 +1238,10 @@ fn record_card(
             PersistentStateType::Unknown => "EmuWiz could not safely classify this state.",
         });
         if let Some(origin)=record.sram_origin.as_ref(){
+            let confirmed = origin.adopted.is_some();
             let label=match origin.state{
+                _ if confirmed=>"You confirmed · not observed by EmuWiz",
+                archivefs_core::sram_provenance::OriginState::Associated if origin.continues_adopted.is_some()=>"Associated · observed SRAM write, continuing a save you confirmed",
                 archivefs_core::sram_provenance::OriginState::Associated=>"Associated · observed SRAM write",
                 archivefs_core::sram_provenance::OriginState::NeedsReview=>"Needs review · origin evidence changed",
             };
@@ -1247,7 +1250,7 @@ fn record_card(
                 ui.colored_label(theme::warning(ui), label).on_hover_text(hover);
             }
             ui.label(&origin.explanation);
-            ui.small(format!("Verified cartridge SHA-256: {}",origin.context.cartridge.sha256));
+            ui.small(format!("{}: {}",if confirmed{"Game you confirmed it for, SHA-256"}else{"Verified cartridge SHA-256"},origin.context.cartridge.sha256));
         } else if !record.game_identity.is_empty() {
             ui.add_space(theme::SPACE_XS);
             ui.label(egui::RichText::new("Game identity").strong());
@@ -1295,8 +1298,9 @@ fn record_card(
             ui.label(format!("Size: {} bytes", record.size_bytes));
             ui.label(&record.provenance);
             if let Some(origin)=&record.sram_origin{
-                ui.label(format!("Observed installation: {}",origin.context.executable.path.display()));
-                ui.label(format!("Observed core: {} · SHA-256 {}",origin.context.core.path.display(),origin.context.core.sha256));
+                let seen=if origin.adopted.is_some(){"When you confirmed"}else{"Observed"};
+                ui.label(format!("{seen}, installation: {}",origin.context.executable.path.display()));
+                ui.label(format!("{seen}, core: {} · SHA-256 {}",origin.context.core.path.display(),origin.context.core.sha256));
                 ui.label(format!("Settings scope: {} · session {}",origin.context.scope.configuration.path.display(),origin.session));
             }
             for warning in &record.warnings { ui.label(warning); }
@@ -1520,7 +1524,7 @@ mod tests {
             explanation: "witness".into(),
             made_with_cheats: false,
             adopted: None,
-            continues_adopted: false,
+            continues_adopted: None,
         });
         assert!(record_belongs_to_game(&record, &game));
         game.dat_exact_hashes = None;

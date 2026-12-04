@@ -146,8 +146,9 @@ static void restore_errno(int *saved){errno=*saved;}
 // S6: a core that asks for the game by path gets no bytes from RetroArch.
 // The file it is about to open is read here instead, with raw system calls
 // so that this read is not itself observed. NULL when it cannot be read
-// whole within bounds.
-static void *game_bytes(const char *path,size_t *size) {
+// whole within bounds. On success the file stays open in *held, so that
+// after the core has loaded it the path can be shown to still name it.
+static void *game_bytes(const char *path,size_t *size,int *held) {
     int fd=(int)syscall(SYS_openat,AT_FDCWD,path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     if(fd<0)return NULL;
     struct stat s;void *b=NULL;size_t got=0;
@@ -162,23 +163,32 @@ static void *game_bytes(const char *path,size_t *size) {
         char extra;struct stat after;
         if(got!=(size_t)s.st_size||syscall(SYS_read,fd,&extra,1)!=0||fstat(fd,&after)||after.st_size!=s.st_size){free(b);b=NULL;}
     }
-    syscall(SYS_close,fd);
-    if(b)*size=got;
+    if(b){*size=got;*held=fd;}else syscall(SYS_close,fd);
     return b;
+}
+// Whether `path` still names the very file that was read, unchanged.
+static bool same_file(int fd,const char *path) {
+    struct stat a,b;
+    return !fstat(fd,&a)&&!lstat(path,&b)&&a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&a.st_size==b.st_size&&
+        a.st_mtim.tv_sec==b.st_mtim.tv_sec&&a.st_mtim.tv_nsec==b.st_mtim.tv_nsec&&
+        a.st_ctim.tv_sec==b.st_ctim.tv_sec&&a.st_ctim.tv_nsec==b.st_ctim.tv_nsec;
 }
 static bool observed_load(const struct game *g) {
     ERRNO_GUARD;
     if(channel<0){errno=saved_errno;bool result=load_game(g);saved_errno=errno;return result;}
     if(atomic_load(&relevant_io))atomic_fetch_or(&invalid,4);
     pthread_mutex_lock(&mutex);inside=1;active=false;ram=NULL;ram_size=0;
-    const void *bytes=g?g->data:NULL;size_t size=g?g->size:0;void *own=NULL;
-    if(g&&!bytes&&g->path){own=game_bytes(g->path,&size);bytes=own;}
+    const void *bytes=g?g->data:NULL;size_t size=g?g->size:0;void *own=NULL;int held=-1;
+    if(g&&!bytes&&g->path){own=game_bytes(g->path,&size,&held);bytes=own;}
     bool supported=bytes&&size&&size<=MAX_ROM;
     // The other side hashes what it was sent before it answers.
     if(!supported || !frame(3,bytes,size) || !ack_within(1000+(int64_t)(size>>13)))atomic_fetch_or(&invalid,4);
     free(own);
     inside=0;pthread_mutex_unlock(&mutex);
     errno=saved_errno;bool result=load_game(g);saved_errno=errno;
+    // The core opened the path itself: what it read is what was sent only
+    // if the path still names that same, unchanged file.
+    if(held>=0){if(!same_file(held,g->path))atomic_fetch_or(&invalid,4);syscall(SYS_close,held);}
     pthread_mutex_lock(&mutex);inside=1;uint32_t yes=result;active=result;
     frame(6,&yes,4);inside=0;pthread_mutex_unlock(&mutex);return result;
 }

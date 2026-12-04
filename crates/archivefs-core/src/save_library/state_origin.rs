@@ -635,6 +635,12 @@ pub fn retroarch_state_folder(
 /// verified loose-ROM key becomes the state's identity. A state with no such
 /// record keeps no identity (a file name is never evidence), and any state
 /// that already carries identity is left alone.
+/// How the provenance of a game key attached by [`attach_recorded_games`]
+/// begins. Such a key rests on the state's file name and the time it was
+/// written, so whoever restores the state is asked to confirm it is this
+/// game's (owner 2026-12-04: a file-name match is an unverified candidate).
+pub const RECORDED_BY_RUN: &str = "state-origin record: ";
+
 pub fn attach_recorded_games(
     root: &Path,
     inventory: &mut crate::persistent_state_inventory::PersistentStateInventory,
@@ -670,7 +676,9 @@ pub fn attach_recorded_games(
                 archive_path: record.path.clone(),
                 member_path: None,
                 member_index: None,
-                method: "state-origin record: EmuWiz saw this state written while it ran the game with this verified key; not the state's own bytes".into(),
+                method: format!(
+                    "{RECORDED_BY_RUN}a state with this game's file name was written in the state folder while EmuWiz ran the game with this verified key. EmuWiz did not see which program wrote it; this is not the state's own bytes"
+                ),
             },
             diagnostic: String::new(),
         });

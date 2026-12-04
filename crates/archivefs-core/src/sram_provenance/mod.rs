@@ -306,10 +306,29 @@ pub struct SramOrigin {
     /// never stored in a session's receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted: Option<Adoption>,
-    /// An observed write that continues a save the person confirmed: what
-    /// was observed starts at the confirmation, not before it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub continues_adopted: bool,
+    /// An observed write that continues a save the person confirmed, with
+    /// that confirmation's id: what was observed starts at the confirmation,
+    /// not before it, and stands only while the confirmation does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues_adopted: Option<String>,
+}
+impl SramOrigin {
+    /// The confirmation this origin is, or rests on.
+    pub(crate) fn confirmation(&self) -> Option<&str> {
+        self.adopted
+            .as_ref()
+            .map(|a| a.id.as_str())
+            .or(self.continues_adopted.as_deref())
+    }
+}
+/// Shown for an observed save whose line goes back to a confirmation the
+/// person has since taken back.
+pub const CONFIRMATION_WITHDRAWN: &str = "This save continues one you confirmed as this game's, and you have since taken that confirmation back. It is not tracked. Confirm it again on the Saves page if it is this game's.";
+/// Whether two contexts are the same in every recorded detail, including
+/// the exact settings file. `==` also accepts a settings file that changed
+/// only in what does not concern saves (S4).
+fn strictly_same(a: &Context, b: &Context) -> bool {
+    a == b && a.scope.configuration == b.scope.configuration
 }
 /// The person's own confirmation that an existing save belongs to a game.
 /// Its earlier history was not observed.

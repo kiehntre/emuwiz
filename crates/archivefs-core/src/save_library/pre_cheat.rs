@@ -459,6 +459,56 @@ pub fn protect(
     guard: &Guard,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Protection, String> {
+    protect_as(
+        PREFIX,
+        emulator,
+        location,
+        game_identity,
+        platform,
+        root,
+        guard,
+        observer,
+    )
+}
+
+/// How the id of a backup taken before a save is confirmed as a game's
+/// begins (`sram_provenance::adopt`). It is not a before-cheats backup and
+/// is never listed or reused as one.
+pub const BEFORE_TRACKING_PREFIX: &str = "before-tracking-";
+
+/// [`protect`], for the backup taken before a save is confirmed as a game's:
+/// the same checks and the same verified copy, under its own kind of id.
+pub fn protect_before_tracking(
+    emulator: StateEmulator,
+    location: &SaveLocation,
+    game_identity: &str,
+    root: &Path,
+    guard: &Guard,
+    observer: &dyn QuiescenceProvider,
+) -> Result<Protection, String> {
+    protect_as(
+        BEFORE_TRACKING_PREFIX,
+        emulator,
+        location,
+        game_identity,
+        None,
+        root,
+        guard,
+        observer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn protect_as(
+    prefix: &str,
+    emulator: StateEmulator,
+    location: &SaveLocation,
+    game_identity: &str,
+    platform: Option<String>,
+    root: &Path,
+    guard: &Guard,
+    observer: &dyn QuiescenceProvider,
+) -> Result<Protection, String> {
     // Decided from the mount table before the save itself is touched.
     let place = guard.place(&location.path);
     if place.absent && !place.through_link && place.storage != Storage::Remote {
@@ -466,7 +516,7 @@ pub fn protect(
     }
     guard.require_whole(&location.path)?;
     guard.require_local_destination(root)?;
-    if let Some(newest) = newest_entry(root, location, game_identity)
+    if let Some(newest) = newest_entry_of(prefix, root, location, game_identity)
         && newest.freshness == SnapshotFreshness::MatchesCurrentSave
     {
         // Only the copy is skipped: the emulator must be proved closed now,
@@ -499,7 +549,7 @@ pub fn protect(
             platform: platform.clone(),
             storage_root: root.to_path_buf(),
             available_space_bytes,
-            snapshot_id: Some(format!("{PREFIX}{now}-{n}")),
+            snapshot_id: Some(format!("{prefix}{now}-{n}")),
             now_unix_seconds: Some(now),
             // Decided by the observer, under a kernel lease where possible.
             emulator_use: EmulatorUseStatus::Unknown,
@@ -533,13 +583,22 @@ fn newest_entry(
     location: &SaveLocation,
     game_identity: &str,
 ) -> Option<SnapshotHistoryEntry> {
+    newest_entry_of(PREFIX, root, location, game_identity)
+}
+
+fn newest_entry_of(
+    prefix: &str,
+    root: &Path,
+    location: &SaveLocation,
+    game_identity: &str,
+) -> Option<SnapshotHistoryEntry> {
     let listing = list_snapshots(root);
     history_for_location(&listing, location, game_identity)
         .into_iter()
         // Verified, and made for this same emulator and profile: one the Saves
         // page would offer to restore. An older profile's snapshot of the
         // same file is never reused or offered.
-        .find(|entry| is_pre_cheat(&entry.snapshot) && entry.compatible())
+        .find(|entry| entry.snapshot.manifest.snapshot_id.starts_with(prefix) && entry.compatible())
 }
 
 /// The preview a restore of `entry` needs, observed now. A save state needs

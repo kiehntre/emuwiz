@@ -269,7 +269,7 @@ fn two_native_witnesses_survive_sealed_refresh_and_one_stale_artifact_is_refused
                 explanation: "isolated native witness".into(),
                 made_with_cheats: false,
                 adopted: None,
-                continues_adopted: false,
+                continues_adopted: None,
             }],
             reason: None,
         });
@@ -345,7 +345,7 @@ fn association_persists_and_changed_or_conflicting_evidence_needs_review() {
         explanation: "witness".into(),
         made_with_cheats: false,
         adopted: None,
-        continues_adopted: false,
+        continues_adopted: None,
     };
     let receipt = Receipt {
         version: 1,
@@ -1631,7 +1631,7 @@ fn an_existing_save_is_confirmed_only_as_sealed_backed_up_first_and_can_be_taken
     assert_eq!(origin.state, OriginState::NeedsReview);
     assert_eq!(origin.adopted.as_ref().unwrap().confirmed_at, 7);
     assert_eq!(origin.explanation, adopt::ADOPTED_EXPLANATION);
-    assert!(!origin.continues_adopted && !origin.made_with_cheats);
+    assert!(origin.continues_adopted.is_none() && !origin.made_with_cheats);
     assert!(record.warnings.is_empty(), "{:?}", record.warnings);
     assert!(record.game_identity.is_empty());
     // An observed session may read it now, exactly as sealed.
@@ -1691,7 +1691,7 @@ fn a_lapsed_save_of_the_same_game_can_be_confirmed_again_but_never_another_games
             explanation: "witness".into(),
             made_with_cheats: false,
             adopted: None,
-            continues_adopted: false,
+            continues_adopted: None,
         }],
         reason: None,
     };
@@ -1796,7 +1796,7 @@ fn an_existing_record_is_upgraded_when_its_exact_settings_file_was_seen() {
             explanation: "witness".into(),
             made_with_cheats: false,
             adopted: None,
-            continues_adopted: false,
+            continues_adopted: None,
         }],
         reason: None,
     };
@@ -1860,9 +1860,106 @@ fn an_existing_record_is_upgraded_when_its_exact_settings_file_was_seen() {
             .effective_settings
             .is_none()
     );
-    // A forged settings record refuses everything, like a forged receipt.
+    // A settings record that cannot be read upgrades nothing, and takes no
+    // receipt away (review C6): those keep the exact-file comparison.
     fs::write(store_path.join("forged.settings"), b"{}").unwrap();
-    assert!(store.receipts().is_err());
+    let unfilled = store.receipts().unwrap();
+    assert_eq!(unfilled.len(), 2);
+    assert!(
+        unfilled
+            .iter()
+            .all(|r| r.context.scope.effective_settings.is_none())
+    );
+}
+
+/// Review C6: a settings record is kept only for a receipt that needs it,
+/// so they cannot pile up with every later settings change.
+#[test]
+fn a_settings_record_is_kept_only_for_a_receipt_recorded_without_the_value() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let mut ctx = context(t.path());
+    ctx.scope.effective_settings = Some("says-a".into());
+    let store_path = t.path().join("origins");
+    let store = store::Store::open(&store_path, true).unwrap();
+    let count = || {
+        fs::read_dir(&store_path)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    == Some("settings")
+            })
+            .count()
+    };
+    // No receipt at all, then one that already has the value: nothing kept.
+    store.remember_settings(&ctx.scope).unwrap();
+    assert_eq!(count(), 0);
+    let receipt = Receipt {
+        version: 1,
+        session: "new".into(),
+        context: ctx.clone(),
+        origins: Vec::new(),
+        reason: None,
+    };
+    store.publish("new.json", &receipt).unwrap();
+    store.remember_settings(&ctx.scope).unwrap();
+    assert_eq!(count(), 0);
+}
+
+/// Review B1 and C1: a receipt of the later kind is read like any other,
+/// and an observed save that continues a confirmation stands only while
+/// that confirmation does.
+#[test]
+fn a_later_receipt_is_read_and_a_save_continuing_a_withdrawn_confirmation_is_not_tracked() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let ctx = context(t.path());
+    let save = ctx.scope.saves.join("game.srm");
+    fs::write(&save, b"continued").unwrap();
+    let store_path = t.path().join("origins");
+    let store = store::Store::open(&store_path, true).unwrap();
+    let receipt = Receipt {
+        version: 1,
+        session: "later".into(),
+        context: ctx.clone(),
+        origins: vec![SramOrigin {
+            state: OriginState::Associated,
+            session: "later".into(),
+            context: ctx.clone(),
+            artifact: object(&save).unwrap().0,
+            explanation: "witness".into(),
+            made_with_cheats: false,
+            adopted: None,
+            continues_adopted: Some("no-such-confirmation".into()),
+        }],
+        reason: None,
+    };
+    store
+        .publish(&format!("later.{}", store::LATER), &receipt)
+        .unwrap();
+    // An EmuWiz from before S4 lists only `*.json`: it never sees this one.
+    assert!(!store_path.join("later.json").exists());
+    let read = store.receipts().unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].origins[0].state, OriginState::NeedsReview);
+    assert_eq!(read[0].origins[0].explanation, CONFIRMATION_WITHDRAWN);
+    let mut inventory = crate::persistent_state_inventory::inventory_persistent_state(&[
+        crate::persistent_state_inventory::PersistentStateRoot::configured(
+            crate::persistent_state_inventory::StateEmulator::RetroArch,
+            ctx.scope.saves.clone(),
+            Some(crate::persistent_state_inventory::PersistentStateType::NativeSave),
+        ),
+    ]);
+    inventory::project(&mut inventory, read, Some(&ctx.scope));
+    let shown = inventory.records[0].sram_origin.as_ref().unwrap();
+    assert_eq!(shown.state, OriginState::NeedsReview);
+    assert_eq!(shown.explanation, CONFIRMATION_WITHDRAWN);
 }
 
 /// S6: a game kept as the one ROM inside a ZIP is recorded by the ROM's own

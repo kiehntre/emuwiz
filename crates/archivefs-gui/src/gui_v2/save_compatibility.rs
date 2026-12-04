@@ -847,7 +847,7 @@ mod tests {
             explanation: "isolated refreshed witness".into(),
             made_with_cheats: false,
             adopted: None,
-            continues_adopted: false,
+            continues_adopted: None,
             context: Context {
                 cartridge,
                 container: None,
@@ -1128,7 +1128,7 @@ mod tests {
             explanation: "trusted-observation projection fixture only".into(),
             made_with_cheats: false,
             adopted: None,
-            continues_adopted: false,
+            continues_adopted: None,
             context: Context {
                 cartridge,
                 container: None,
