@@ -1563,10 +1563,11 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             let mut input_args: Vec<String> = args.collect();
             let json = extract_flag(&mut input_args, "--json");
             let forget = extract_flag(&mut input_args, "--forget-confirmed");
+            let duplicates = extract_flag(&mut input_args, "--with-proven-duplicates");
             let token = extract_named_string_flag(&mut input_args, "--plan")?;
             let undo = extract_named_string_flag(&mut input_args, "--undo")?;
             if !input_args.is_empty() {
-                return Err("library-forget-missing accepts only --json, --forget-confirmed --plan <token>, or --undo <receipt>".into());
+                return Err("library-forget-missing accepts only --json, --with-proven-duplicates, --forget-confirmed --plan <token>, or --undo <receipt>".into());
             }
             let database_path = default_database_path()?;
             if let Some(receipt) = undo {
@@ -1580,12 +1581,13 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                     .into_iter()
                     .map(|s| s.path)
                     .collect();
-                let output = run_library_forget_missing(
+                let output = run_library_forget_missing_with(
                     &database_path,
                     &roots,
                     forget,
                     token.as_deref(),
                     json,
+                    duplicates,
                 )?;
                 print!("{output}");
             }
@@ -5135,6 +5137,36 @@ fn run_library_forget_missing(
     token: Option<&str>,
     json: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    run_library_forget_missing_with(database_path, roots, forget, token, json, false)
+}
+
+/// Proof that flagged rows are old locations of files other rows list now,
+/// from the read-only `collection reconcile` engine (metadata only; no file
+/// contents are read).
+fn proven_duplicate_proofs(
+    database_path: &Path,
+) -> Result<
+    std::collections::BTreeMap<i64, archivefs_core::catalogue_health::DuplicateProof>,
+    Box<dyn std::error::Error>,
+> {
+    let request = archivefs_core::collection_intelligence::ReconcileRequest::new(database_path);
+    let report = archivefs_core::collection_intelligence::reconcile(
+        &request,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    Ok(archivefs_core::catalogue_health::proven_duplicates(&report))
+}
+
+fn run_library_forget_missing_with(
+    database_path: &Path,
+    roots: &[PathBuf],
+    forget: bool,
+    token: Option<&str>,
+    json: bool,
+    duplicates: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
     if !database_path.exists() {
         return Err(format!(
             "No library database found at {}. Run: emuwiz-cli library-scan",
@@ -5145,14 +5177,39 @@ fn run_library_forget_missing(
     if forget {
         let token = token.ok_or("--forget-confirmed requires --plan <token> from a preview")?;
         let mut database = Database::open_or_create(database_path)?;
-        let plan = database.preview_forget_confirmed_missing(roots)?;
+        let plan = if duplicates {
+            database.preview_forget_missing_with_proven_duplicates(
+                roots,
+                proven_duplicate_proofs(database_path)?,
+            )?
+        } else {
+            database.preview_forget_confirmed_missing(roots)?
+        };
         if plan.token() != token {
             return Err(format!("{FORGET_PLAN_STALE}: the library changed since the preview; preview again; nothing was removed").into());
         }
+        // A whole verified copy of the library first, as well as the receipt.
+        let backup = if plan.removable().next().is_some() {
+            Some(archivefs_core::create_verified_library_backup(
+                database_path,
+                "before-forget-missing",
+            )?)
+        } else {
+            None
+        };
         let result = database.apply_forget_confirmed_missing(&plan)?;
+        let backup_line = backup
+            .map(|b| {
+                format!(
+                    "Verified backup: {} (sha256 {})\n",
+                    b.backup_path.display(),
+                    b.sha256
+                )
+            })
+            .unwrap_or_default();
         return Ok(match &result.receipt_path {
             Some(receipt) => format!(
-                "EmuWiz Library Forget Missing\nForgotten: {} catalogue entr{}.\nNo archive files were deleted.\nUndo receipt: {}\n",
+                "EmuWiz Library Forget Missing\nForgotten: {} catalogue entr{}.\nNo archive files were deleted.\n{backup_line}Undo receipt: {}\n",
                 result.forgotten,
                 if result.forgotten == 1 { "y" } else { "ies" },
                 receipt.display()
@@ -5164,7 +5221,14 @@ fn run_library_forget_missing(
         return Err("--plan only applies together with --forget-confirmed".into());
     }
     let database = Database::open_catalogue_health_read_only(database_path)?;
-    let plan = database.preview_forget_confirmed_missing(roots)?;
+    let plan = if duplicates {
+        database.preview_forget_missing_with_proven_duplicates(
+            roots,
+            proven_duplicate_proofs(database_path)?,
+        )?
+    } else {
+        database.preview_forget_confirmed_missing(roots)?
+    };
     if json {
         return Ok(serde_json::to_string_pretty(&serde_json::json!({
             "counts": plan.counts,
@@ -5174,8 +5238,9 @@ fn run_library_forget_missing(
     }
     let c = &plan.counts;
     let mut out = format!(
-        "EmuWiz Library Missing Entries (preview, nothing changed)\n{} confirmed missing (eligible)\n{} possibly moved\n{} source unavailable\n{} scan incomplete\n{} review required\n",
+        "EmuWiz Library Missing Entries (preview, nothing changed)\n{} confirmed missing (eligible)\n{} proven duplicates (eligible)\n{} possibly moved\n{} source unavailable\n{} scan incomplete\n{} review required\n",
         c.confirmed_missing,
+        c.proven_duplicate,
         c.possibly_moved,
         c.source_unavailable,
         c.scan_incomplete,
@@ -5193,10 +5258,17 @@ fn run_library_forget_missing(
             e.reason
         ));
     }
-    if c.confirmed_missing > 0 {
+    if c.proven_duplicate > 0 {
         out.push_str(&format!(
-            "To forget the {} confirmed entries (files are never deleted):\n  emuwiz-cli library-forget-missing --forget-confirmed --plan {}\n",
-            c.confirmed_missing,
+            "  plus {} proven duplicates (old locations of files listed again; see --json)\n",
+            c.proven_duplicate
+        ));
+    }
+    let removable = c.confirmed_missing + c.proven_duplicate;
+    if removable > 0 {
+        out.push_str(&format!(
+            "To forget the {removable} eligible entries (files are never deleted):\n  emuwiz-cli library-forget-missing{} --forget-confirmed --plan {}\n",
+            if duplicates { " --with-proven-duplicates" } else { "" },
             plan.token()
         ));
     }

@@ -329,7 +329,7 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
     ),
     brief(
         "library-forget-missing",
-        "Preview (default) or forget confirmed-missing catalogue entries (never deletes files).",
+        "Preview (default) or forget confirmed-missing entries; --with-proven-duplicates also old locations proven the same file (never deletes files).",
     ),
     brief(
         "platform-alias-list",
