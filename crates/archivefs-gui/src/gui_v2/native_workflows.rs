@@ -141,6 +141,13 @@ pub(super) struct NativeWorkflows {
     saved_source_history: SavedSourceHistory,
     /// The last "can a launch request be built" answer, for the game shown.
     route_truth: std::cell::RefCell<launch_readiness_summary::route_truth::RouteCache>,
+    /// Whether the shown game's storage is delivering its file right now.
+    source_check: std::cell::RefCell<launch_readiness_summary::source_availability::SourceCheck>,
+    /// The last answer to Play was that its storage check is still running.
+    waiting_for_source: bool,
+    /// The last Play was refused because its storage is not delivering the
+    /// file: the card says so, and the Launch page is not opened for it.
+    source_refused: bool,
     /// The launch input the pages are drawing. Never read by Play or any
     /// other action; see [`launch_input_memo`].
     launch_input_memo: launch_input_memo::LaunchInputMemo,
@@ -667,6 +674,9 @@ impl NativeWorkflows {
             card_play_refused: None,
             saved_source_history: SavedSourceHistory::default(),
             route_truth: Default::default(),
+            source_check: Default::default(),
+            waiting_for_source: false,
+            source_refused: false,
             launch_input_memo: Default::default(),
             context: context.clone(),
             environment_heavy: Default::default(),
@@ -1551,6 +1561,7 @@ impl NativeWorkflows {
             &launch_readiness_summary::host_flatpak_graphics(),
         );
         launch_readiness_summary::note_known_unplayable(&mut summary, path);
+        self.note_source_availability(&mut summary, path, Some(context));
         if catalogue_verified {
             launch_readiness_summary::note_catalogue_verified(&mut summary);
         }
@@ -1590,18 +1601,27 @@ impl NativeWorkflows {
             self.pending_on_card = false;
             self.play_asked = Some((game_id, std::time::Instant::now()));
             self.play_check_failed = None;
+            self.source_refused = false;
             match self.try_play(game_id) {
                 PlayOutcome::Started => {
                     self.pending_play = None;
                     return None;
                 }
-                // Only the BIOS check or the save question is unfinished:
-                // wait where it was pressed.
+                // Only the storage check, the BIOS check or the save question
+                // is unfinished: wait where it was pressed.
                 PlayOutcome::Waiting
-                    if self.play_waits_for_bios() || self.play_waits_for_save() =>
+                    if self.play_waits_for_source()
+                        || self.play_waits_for_bios()
+                        || self.play_waits_for_save() =>
                 {
                     self.pending_on_card = true;
                     context.request_repaint_after(PLAY_WAIT_REPAINT);
+                    return None;
+                }
+                // The storage is not delivering the file: the card it was
+                // pressed on says so and offers the retry.
+                PlayOutcome::Blocked if std::mem::take(&mut self.source_refused) => {
+                    self.pending_play = None;
                     return None;
                 }
                 PlayOutcome::Waiting | PlayOutcome::Blocked => {}
@@ -1659,6 +1679,11 @@ impl NativeWorkflows {
             _ => std::time::Instant::now(),
         };
         self.play_asked = Some((game_id, asked));
+        // Before anything of the game is read: a file its storage lists but
+        // no longer delivers would hang every later step.
+        if let Some(outcome) = self.source_gate(asked) {
+            return outcome;
+        }
         let (input, firmware) = self.play_input(asked);
         self.waiting_for_bios = false;
         match firmware {
@@ -1755,7 +1780,9 @@ impl NativeWorkflows {
         if !self.pending_on_card || self.play_pending() != Some(game_id) {
             return;
         }
-        if self.continue_pending_play(context, game_id) == Some(PlayOutcome::Blocked) {
+        if self.continue_pending_play(context, game_id) == Some(PlayOutcome::Blocked)
+            && !std::mem::take(&mut self.source_refused)
+        {
             self.card_play_refused = Some((game_id, context.cumulative_pass_nr()));
         }
         if self.pending_play.is_none() {
@@ -1866,7 +1893,51 @@ impl NativeWorkflows {
             &launch_readiness_summary::host_flatpak_graphics(),
         );
         launch_readiness_summary::note_known_unplayable(&mut summary, path);
+        self.note_source_availability(&mut summary, path, repaint);
         Some(summary)
+    }
+
+    /// Play is offered only once the game's storage has answered that it is
+    /// delivering the file (asked off this thread, with a deadline).
+    fn note_source_availability(
+        &self,
+        summary: &mut launch_readiness_summary::GameReadinessSummary,
+        path: &Path,
+        repaint: Option<&egui::Context>,
+    ) {
+        use launch_readiness_summary::source_availability::{Answer, apply, apply_pending};
+        match self.source_check.borrow_mut().poll(path, repaint) {
+            Answer::Known(result) => apply(summary, &result),
+            Answer::Pending => apply_pending(summary),
+        }
+    }
+
+    /// The storage answer a Play pressed at `asked` may start on.
+    fn source_gate(&mut self, asked: std::time::Instant) -> Option<PlayOutcome> {
+        use launch_readiness_summary::source_availability::Answer;
+        self.waiting_for_source = false;
+        let path = self.selected.clone()?;
+        let answer = self
+            .source_check
+            .borrow_mut()
+            .fresh_for_play(&path, asked, &self.context);
+        match answer {
+            Answer::Pending => {
+                self.waiting_for_source = true;
+                Some(PlayOutcome::Waiting)
+            }
+            Answer::Known(result) if !result.availability.playable() => {
+                self.play_asked = None;
+                self.source_refused = true;
+                Some(PlayOutcome::Blocked)
+            }
+            Answer::Known(_) => None,
+        }
+    }
+
+    /// Only a running storage check keeps the pending Play waiting.
+    pub(super) fn play_waits_for_source(&self) -> bool {
+        self.pending_play.is_some() && self.waiting_for_source
     }
 
     /// Ready only when a launch request can be built (cached per game).
@@ -4630,6 +4701,8 @@ impl NativeWorkflows {
         crate::arcade_mame_probe::invalidate_path(&path);
         crate::emulator_setup::media_checks::retry(&path);
         self.launch_input_memo.forget();
+        // ... and asks the game's storage again.
+        self.source_check.borrow_mut().forget();
         // ... and has the BIOS answers the card shows verified again.
         self.app.emulator_readiness.pcsx2_bios_cache.verify_again();
         self.app
@@ -5156,6 +5229,9 @@ mod launch_recovery_tests;
 #[cfg(test)]
 #[path = "native_workflows/saved_sources_tests.rs"]
 mod saved_sources_tests;
+#[cfg(test)]
+#[path = "native_workflows/source_availability_tests.rs"]
+mod source_availability_tests;
 
 #[cfg(test)]
 mod tests {

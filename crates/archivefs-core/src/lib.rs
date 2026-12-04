@@ -350,6 +350,10 @@ pub mod setup_portability;
 /// Generic, read-only contract for auditing and planning source-root changes.
 pub mod source_root_migration;
 
+/// Bounded "can this game file's data be had right now" probe, in a child
+/// process that is stopped at its deadline.
+pub mod source_availability;
+
 /// Read-only conversion-tool capability inventory and per-item eligibility.
 pub mod storage_conversion;
 /// Read-only storage usage and future conversion-opportunity analysis.
