@@ -1648,6 +1648,9 @@ impl super::App {
             egui::Window::new("Confirm undo")
                 .collapsible(false)
                 .resizable(false)
+                // In the middle of the page, wide enough for a file name.
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(560.0)
                 .show(ui.ctx(), |ui| {
                     ui.label(crate::rom_organisation_page::undo_confirmation_heading(
                         &transaction,
