@@ -353,6 +353,9 @@ pub mod setup_portability;
 /// Generic, read-only contract for auditing and planning source-root changes.
 pub mod source_root_migration;
 
+/// Read-only view of Ratarmount collections mounted by something other than
+/// EmuWiz (systemd units, scripts): found in the mount table, never changed.
+pub mod external_collections;
 /// Bounded "can this game file's data be had right now" probe, in a child
 /// process that is stopped at its deadline.
 pub mod source_availability;
