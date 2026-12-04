@@ -713,7 +713,16 @@ fn organised_app(fixture: &Fixture, names: &[&str]) -> (App, RenameTransaction) 
         .collect();
     fs::create_dir_all(fixture.root.join("sorted")).unwrap();
     let (result, transaction) = real_apply(&fixture.root, &fixture.journal, entries);
-    assert!(result.is_ok() && transaction.state == TransactionState::Applied);
+    assert!(
+        result.is_ok() && transaction.state == TransactionState::Applied,
+        "{result:?} {:?} {:?}",
+        transaction.state,
+        transaction
+            .entries
+            .iter()
+            .map(|entry| (&entry.preflight_failures, &entry.failure_reason))
+            .collect::<Vec<_>>()
+    );
     let context = egui::Context::default();
     let mut app = fixture_app(&context);
     let mut worker = reviewed_page(fixture);
