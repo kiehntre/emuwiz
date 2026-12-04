@@ -33,6 +33,9 @@ struct Profile {
     input: launch::StandaloneProfileInput,
     /// Why this profile cannot launch; `None` when the contract holds.
     blocker: Option<String>,
+    /// The blocker is Mesen refusing the game file as it is stored (an
+    /// archive, UNIF, a header it does not recognise), not its setup.
+    media_refused: bool,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
@@ -50,6 +53,7 @@ impl Snapshot {
                     firmware: launch::FirmwareReadiness::Unknown,
                 },
                 blocker: Some(detail.into()),
+                media_refused: false,
             }],
         }
     }
@@ -68,18 +72,29 @@ impl Snapshot {
             else {
                 continue;
             };
-            if let Some(blocker) = self
+            if let Some(profile) = self
                 .profiles
                 .iter()
                 .find(|p| &p.input.profile_id == profile_id)
-                .and_then(|p| p.blocker.as_ref())
+                && let Some(blocker) = profile.blocker.as_ref()
             {
+                // Mesen refusing the file as stored is said as exactly that.
+                // The file itself was found: the generic "archive launches
+                // through RetroArch only" content refusal on this option
+                // would read as a missing file (#753 acceptance).
+                let kind = if profile.media_refused {
+                    candidate.blockers.retain(|other| {
+                        !(other.kind == launch::LaunchBlockerKind::ContentNotResolved
+                            && other.detail
+                                == crate::emulator_setup::readiness_input::ARCHIVE_NEEDS_RETROARCH)
+                    });
+                    launch::LaunchBlockerKind::MesenContentFormatUnsupported
+                } else {
+                    launch::LaunchBlockerKind::MesenBindingUnavailable
+                };
                 candidate.blockers.insert(
                     0,
-                    launch::LaunchBlocker::new(
-                        launch::LaunchBlockerKind::MesenBindingUnavailable,
-                        format!("{blocker} {NOTHING_CHANGED}"),
-                    ),
+                    launch::LaunchBlocker::new(kind, format!("{blocker} {NOTHING_CHANGED}")),
                 );
                 candidate.readiness = launch::LaunchReadiness::Blocked;
             }
@@ -185,6 +200,7 @@ fn gather_recording(
                     },
                 },
                 blocker,
+                media_refused: !media_ok,
             }
         })
         .collect();

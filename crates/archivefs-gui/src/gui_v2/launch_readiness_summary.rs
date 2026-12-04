@@ -802,6 +802,28 @@ fn project_plan(
         );
     }
 
+    // A file the emulator cannot open as it is stored: say that, in the
+    // emulator's own terms, not a generic "not ready" (#753 acceptance: the
+    // Mesen card read "Game file unavailable" for a file it found).
+    if let Some(refusal) = diagnosis::findings_for(candidate)
+        .into_iter()
+        .find(|finding| finding.cause == diagnosis::Cause::FormatUnsupported)
+    {
+        return with_details(
+            base(
+                ReadinessPresentationState::Blocked,
+                refusal.title,
+                refusal.why,
+                IdentitySummary::StrongLocal,
+                source_for(candidate),
+                firmware_for(candidate),
+                emulator_for(candidate),
+                Some(refusal.fix.unwrap_or(ReadinessAction::ReviewProblem)),
+            ),
+            details,
+        );
+    }
+
     if let Some(blocker) = candidate.blockers.first() {
         let needs_emulator = matches!(
             blocker.kind,

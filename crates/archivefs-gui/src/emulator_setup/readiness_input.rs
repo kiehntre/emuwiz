@@ -14,6 +14,11 @@ use super::profile_resolution::{
     select_for_launch,
 };
 
+/// The content refusal every standalone option gets for a game Play would
+/// serve from a temporary place (a zipped cartridge, a mounted archive).
+pub(crate) const ARCHIVE_NEEDS_RETROARCH: &str =
+    "a game inside an archive launches through RetroArch only";
+
 /// What the builder reads, borrowed. The app builds one from itself; nothing
 /// here is mutated and nothing is launched.
 pub(crate) struct ReadinessSources<'a> {
@@ -1904,7 +1909,7 @@ impl ReadinessSources<'_> {
                         .blockers
                         .push(archivefs_core::launch::LaunchBlocker::new(
                             archivefs_core::launch::LaunchBlockerKind::ContentNotResolved,
-                            "a game inside an archive launches through RetroArch only",
+                            ARCHIVE_NEEDS_RETROARCH,
                         ));
                 }
             }

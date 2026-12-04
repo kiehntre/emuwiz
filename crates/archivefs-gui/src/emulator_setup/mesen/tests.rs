@@ -346,3 +346,89 @@ fn an_upgraded_or_updated_mesen_is_read_automatically_and_a_failing_read_blocks_
         first_detail(&plan)
     );
 }
+
+/// #753 acceptance: for a game file Mesen cannot open as it is stored, the
+/// card and Game Details said "Game file unavailable ... drive may be
+/// disconnected" while the same page said the file was found. The generic
+/// archive refusal now gives way to Mesen's own reason.
+#[test]
+fn a_file_mesen_cannot_open_as_stored_says_so_and_never_claims_it_is_missing() {
+    use crate::gui_v2::launch_readiness_summary::{
+        Cause, ReadinessFreshness, ReadinessPresentationState, project,
+    };
+    let layout = layout(GOOD_SETTINGS);
+    // A UNIF dump: found and readable, but not something Mesen is handed.
+    let unf = layout.root.join("game.unf");
+    std::fs::write(&unf, b"UNIF\x07\0\0\0").unwrap();
+    let selection = Selection {
+        path: unf.clone(),
+        identity: CanonicalIdentityStatus::Resolved(archivefs_core::launch::ResolvedIdentity {
+            platform_id: "NES".into(),
+            game_key: "nes-test-key".into(),
+        }),
+    };
+    let snapshot = gather(&selection, layout.roots(), &layout.evidence("2.1.1"));
+    let inputs = snapshot.inputs().collect::<Vec<_>>();
+    let content = LaunchContentRef {
+        kind: Some(LaunchContentKind::Cartridge),
+        container: Some(LaunchContainerKind::PlainFile),
+        resolved_path: Some(unf.clone()),
+        requires_mount: false,
+        provenance: archivefs_core::launch::ZIPPED_CARTRIDGE_PROVENANCE.into(),
+    };
+    let mut plan = build_launch_plan(
+        &selection.identity,
+        &content,
+        &inputs,
+        &archivefs_core::emulator_environment::retroarch::RetroArchEnvironmentReport {
+            format_version: 1,
+            profiles: vec![],
+            diagnostics: vec![],
+        },
+        &[],
+    );
+    // What the readiness builder adds for every standalone option on content
+    // Play would serve from a temporary place.
+    for candidate in &mut plan.candidates {
+        candidate.readiness = LaunchReadiness::Blocked;
+        candidate.blockers.push(LaunchBlocker::new(
+            LaunchBlockerKind::ContentNotResolved,
+            crate::emulator_setup::readiness_input::ARCHIVE_NEEDS_RETROARCH,
+        ));
+    }
+    snapshot.apply(&mut plan);
+    let blockers = &plan.candidates[0].blockers;
+    assert_eq!(
+        blockers[0].kind,
+        LaunchBlockerKind::MesenContentFormatUnsupported
+    );
+    assert!(
+        blockers[0].detail.contains("UNIF"),
+        "{}",
+        blockers[0].detail
+    );
+    assert!(
+        blockers
+            .iter()
+            .all(|b| b.kind != LaunchBlockerKind::ContentNotResolved)
+    );
+    let summary = project(&play_input(plan), ReadinessFreshness::Current);
+    assert_ne!(
+        summary.status,
+        ReadinessPresentationState::SourceUnavailable
+    );
+    assert_eq!(
+        summary.headline,
+        "Mesen can't open this game file as it is stored"
+    );
+    assert!(summary.explanation.contains("found and is unchanged"));
+    assert!(!summary.explanation.contains("disconnected"));
+    assert!(
+        summary
+            .findings
+            .iter()
+            .all(|finding| finding.cause != Cause::GameFileUnavailable),
+        "{:?}",
+        summary.findings
+    );
+}

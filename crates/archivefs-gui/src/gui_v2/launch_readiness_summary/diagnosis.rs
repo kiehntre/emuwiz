@@ -231,6 +231,13 @@ const AMIGA_SETTINGS: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+const MESEN_NEEDS_DIRECT_FILE: Wording = Wording {
+    cause: Cause::FormatUnsupported,
+    title: "Mesen can't open this game file as it is stored",
+    why: "Mesen opens a .nes or .fds game file directly, and this one is stored in a form it cannot open: the technical details say exactly why (for example an archive, a UNIF file, or a file without the cartridge header Mesen reads). Your file was found and is unchanged; nothing is wrong with it. Choose RetroArch for this game: its NES core can start it.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
 /// `adapter` is the standalone emulator the candidate targets, when it has one:
 /// a shared blocker such as a missing firmware file reads differently for xemu,
 /// whose system files are chosen in xemu and not in BIOS Setup.
@@ -238,6 +245,7 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
     use LaunchBlockerKind::*;
     Some(match kind {
         XemuContentFormatUnsupported => XEMU_NEEDS_DISC_IMAGE,
+        MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
         RequiredFirmwareMissing if adapter == Some("xemu") => XEMU_SYSTEM_FILES,
         // The Amiga adapters report a missing Kickstart as missing firmware too.
         RequiredFirmwareMissing
