@@ -670,6 +670,13 @@ pub fn assess_amiga_game(
         (AmigaMediaKind::Adf, None) if !cd_machine => {
             (Warning, "Checking whether a DAT verifies this ADF…".into())
         }
+        // A ZIP of IPF disks starts in FS-UAE through its own launch card,
+        // where the person chooses FS-UAE and sees its checks.
+        (AmigaMediaKind::ZipArchive, _) if !cd_machine && blocked => (
+            Blocked,
+            "Play stays unavailable until the problems above are fixed.".into(),
+        ),
+        (AmigaMediaKind::ZipArchive, _) if !cd_machine => (Warning, ZIP_PLAY_NOTE.into()),
         _ if !launch_route_exists => (
             // Launch authority for Amiga comes only from a verified WHDLoad
             // Slave or a DAT-proven single-disk ADF.
@@ -794,6 +801,9 @@ fn media_check(machine: AmigaCdMachine, media: AmigaMediaKind) -> (AmigaCheckSta
         ),
     }
 }
+
+/// How a ZIP of IPF disks is played in FS-UAE.
+pub const ZIP_PLAY_NOTE: &str = "If this ZIP holds IPF disks, FS-UAE can start it: choose FS-UAE under Choose emulator. Its card shows its own checks, including the IPF plugin, which EmuWiz can install for you. Amiberry cannot start it.";
 
 fn kickstart_check(machine: AmigaCdMachine, profiles: &[&AmigaProfileFacts]) -> AmigaCheck {
     use AmigaCheckState::{Blocked, Ready, Warning};

@@ -77,6 +77,9 @@ enum Question {
     Cue,
     /// The file's size, date and kind; asked by path alone.
     Facts,
+    /// [`archivefs_core::confirmed_folders::still_applies`]: the folder
+    /// confirmed for this system is still on the same storage.
+    Confirmed,
 }
 
 impl Question {
@@ -86,7 +89,7 @@ impl Question {
     fn refreshes(self) -> bool {
         matches!(
             self,
-            Self::Mounted | Self::Cartridge | Self::Cue | Self::Facts
+            Self::Mounted | Self::Cartridge | Self::Cue | Self::Facts | Self::Confirmed
         )
     }
 }
@@ -217,6 +220,43 @@ pub(crate) fn mounted(path: &Path, platform: &str) -> Checked<Option<bool>> {
         return Checked::Known(None);
     }
     fits(path, platform, Question::Mounted)
+}
+
+/// Whether the folder confirmed for `platform` above `path` still counts: its
+/// rule names that system and the folder is on the storage it was confirmed
+/// on. Read again every few seconds, since another drive can be mounted at the
+/// folder without the file changing.
+pub(crate) fn confirmed(path: &Path, platform: &str) -> Checked<bool> {
+    about(
+        path,
+        platform,
+        Question::Confirmed,
+        false,
+        |answer| match answer {
+            Answer::Fits(fits) => Some(fits == Some(true)),
+            _ => None,
+        },
+    )
+}
+
+/// Where the confirmed folders are kept: beside the library the backend uses.
+fn confirmed_store() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(store) = TEST_STORE.with_borrow(Clone::clone) {
+        return Some(store);
+    }
+    archivefs_core::default_database_path()
+        .ok()
+        .map(|database| archivefs_core::confirmed_folders::store_path(&database))
+}
+
+#[cfg(test)]
+thread_local! {static TEST_STORE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };}
+
+/// Points [`confirmed`] at `store` on this thread, for a test.
+#[cfg(test)]
+pub(crate) fn use_confirmed_store(store: Option<PathBuf>) {
+    TEST_STORE.with_borrow_mut(|held| *held = store);
 }
 
 /// Whether this archive holds one cartridge `platform`'s staging would
@@ -397,6 +437,9 @@ fn read(path: &Path, platform: &str, question: Question) -> Answer {
             launch_content_ref_for_unmounted(ArchiveKind::DirectGameImage, path).map(Box::new),
         ),
         Question::Facts => Answer::Facts(Facts::read(path)),
+        Question::Confirmed => Answer::Fits(Some(confirmed_store().is_some_and(|store| {
+            archivefs_core::confirmed_folders::still_applies(&store, path, platform)
+        }))),
     }
 }
 

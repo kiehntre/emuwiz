@@ -185,6 +185,8 @@ pub(super) fn launch(
             expected_executable: Some(command.executable),
             additional_sources: prepared.sources,
             start_from_snapshot: true,
+            pre_cheat_snapshots: Vec::new(),
+            gb_bank1_after_check: Vec::new(),
         },
         probe,
         environment,

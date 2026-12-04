@@ -983,11 +983,15 @@ mod tests {
         }
         /// An Amstrad CPC disk, its saves kept with the copy, with `core`.
         fn launch_cpc(&self, digest: &str, core: &str) -> Result<(), String> {
+            self.launch_cpc_disk(digest, core, "Side A.dsk")
+        }
+        /// The same, started from the disk called `disk` in the copy.
+        fn launch_cpc_disk(&self, digest: &str, core: &str, disk: &str) -> Result<(), String> {
             let store = self.store(digest);
             let play = store.play()?;
             let settings = Settings::at(&self.dir.path().join("retroarch.cfg"), None)?;
             let core = format!("/cores/{core}_libretro.so");
-            let started = PathBuf::from(format!("/data/game-working/home/{COPY}/Side A.dsk"));
+            let started = PathBuf::from(format!("/data/game-working/home/{COPY}/{disk}"));
             let arguments = ["-L".into(), core.into(), started.clone().into_os_string()];
             let home = Path::new(CPC_HOME);
             prepare(&settings, &arguments, &started, home, true, &store, &play)
@@ -1374,6 +1378,32 @@ mod tests {
         std::os::unix::fs::symlink(player.dir.path().join("elsewhere.cfg"), &core).unwrap();
         let refused = player.launch_cpc("cpc", "cap32").unwrap_err();
         assert!(refused.contains("could not be read safely"), "{refused}");
+    }
+
+    /// Codex P2 on #711: a disk named longer than the cheat name rule allows
+    /// (201 bytes) still has its own RetroArch settings read, which RetroArch
+    /// loads whatever the length: one sending saves elsewhere refuses. One
+    /// too long to be looked at refuses too, never passed over.
+    #[test]
+    fn a_cpc_disk_with_a_long_name_has_its_own_settings_read_too() {
+        let stem = "S".repeat(201);
+        let disk = format!("{stem}.dsk");
+        let player = Player::new(CPC_NAMED);
+        player.launch_cpc_disk("cpc", "cap32", &disk).unwrap();
+        let own = player.dir.path().join(format!("config/cap32/{stem}.cfg"));
+        fs::write(&own, "savefiles_in_content_dir = \"true\"\n").unwrap();
+        let refused = player.launch_cpc_disk("cpc", "cap32", &disk).unwrap_err();
+        assert!(refused.contains("Content Directory"), "{refused}");
+        fs::write(&own, "savefile_directory = \"/elsewhere\"\n").unwrap();
+        let refused = player.launch_cpc_disk("cpc", "cap32", &disk).unwrap_err();
+        assert!(refused.contains("does not send them"), "{refused}");
+        fs::remove_file(&own).unwrap();
+        player.launch_cpc_disk("cpc", "cap32", &disk).unwrap();
+        // Past what the folder can name: cannot be looked at, so refused
+        // (by whichever check meets it first), never started unchecked.
+        let disk = format!("{}.dsk", "S".repeat(260));
+        let refused = player.launch_cpc_disk("cpc", "cap32", &disk).unwrap_err();
+        assert!(refused.contains("saves could not be kept"), "{refused}");
     }
 
     /// Codex P1 on #700: with saves sorted by the content's folder, or
