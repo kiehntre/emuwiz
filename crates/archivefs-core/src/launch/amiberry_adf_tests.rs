@@ -272,3 +272,159 @@ fn a_kickstart_step_is_reported_when_no_profile_can_run() {
         Err(AmiberryAdfRefusal::ProfileNotFound)
     );
 }
+
+/// Profiles saved by Amiberry 8.5.0 itself (`tests/fixtures/amiberry/`).
+const REAL_PROFILES: [(&str, &str); 2] = [
+    (
+        "A500",
+        include_str!("../../tests/fixtures/amiberry/A500.uae"),
+    ),
+    (
+        "A1200",
+        include_str!("../../tests/fixtures/amiberry/A1200.uae"),
+    ),
+];
+
+/// `saved` with `key=value` replacing that key's line, or appended.
+fn with_setting(saved: &str, key: &str, value: &str) -> String {
+    let prefix = format!("{key}=");
+    let mut found = false;
+    let mut text: String = saved
+        .lines()
+        .map(|line| {
+            if line.starts_with(&prefix) {
+                found = true;
+                format!("{key}={value}\n")
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect();
+    if !found {
+        text.push_str(&format!("{key}={value}\n"));
+    }
+    text
+}
+
+#[test]
+fn profiles_saved_by_amiberry_itself_are_accepted_and_only_safe_settings_are_carried() {
+    let lab = lab();
+    for (model, saved) in REAL_PROFILES {
+        // As saved, the profile has no Kickstart: every other line passes.
+        assert!(matches!(
+            lab.review(&lab.profile("saved.uae", saved)),
+            Err(AmiberryAdfRefusal::KickstartNotReady(
+                AmigaKickstartState::NotConfigured
+            ))
+        ));
+        let body = with_setting(saved, "kickstart_rom_file", &lab.rom.display().to_string());
+        let reviewed = lab
+            .review(&lab.profile(&format!("{model}.uae"), &body))
+            .unwrap_or_else(|refusal| panic!("{model}: {refusal:?}"));
+        assert_eq!(reviewed.request.machine_model, model);
+        let seed = reviewed.scratch_config();
+        assert!(seed.contains(&format!("chipset_compatible={model}\n")));
+        assert!(seed.ends_with("floppy0wp=true\n"));
+        for dropped in [
+            "/home/user",
+            "amiberry.rom_path",
+            "amiberry.soundcard",
+            "joyportname0",
+            "use_gui",
+            "bsdsocket_emu",
+            "whdload_",
+            "cart_file",
+            "floppy1=",
+            "gfx_api",
+        ] {
+            assert!(!seed.contains(dropped), "{model} carried {dropped}");
+        }
+        for line in seed.lines() {
+            let (key, value) = line.split_once('=').unwrap();
+            assert!(
+                key == "floppy0wp"
+                    || matches!(
+                        keys::classify(key),
+                        Some(
+                            KeyClass::Machine
+                                | KeyClass::Carry
+                                | KeyClass::Kickstart
+                                | KeyClass::RomBoard
+                        )
+                    ),
+                "{model} carried {key}"
+            );
+            assert!(key == "kickstart_rom_file" || plain_value(value), "{line}");
+        }
+        // The same profile naming this disk in floppy0 is accepted too.
+        let named = with_setting(&body, "floppy0", &lab.adf.display().to_string());
+        let reviewed = lab.review(&lab.profile("named.uae", &named)).unwrap();
+        assert!(reviewed.profile_names_disk);
+    }
+    let a1200 = with_setting(
+        REAL_PROFILES[1].1,
+        "kickstart_rom_file",
+        &lab.rom.display().to_string(),
+    );
+    let seed = lab
+        .review(&lab.profile("A1200.uae", &a1200))
+        .unwrap()
+        .scratch_config();
+    for carried in [
+        "chipset=aga\n",
+        "cpu_model=68020\n",
+        "chipmem_size=4\n",
+        "ide=a600/a1200\n",
+        "ide_mb_rom_file=:ENABLED\n",
+        "sound_output=exact\n",
+        "joyport0=mouse\n",
+    ] {
+        assert!(seed.contains(carried), "missing {carried}");
+    }
+}
+
+#[test]
+fn saved_profiles_that_attach_media_or_unchecked_values_are_still_refused() {
+    let lab = lab();
+    let other = lab.base.join("games/Other.adf");
+    fs::write(&other, b"other").unwrap();
+    let other = other.display().to_string();
+    for (_, saved) in REAL_PROFILES {
+        let body = with_setting(saved, "kickstart_rom_file", &lab.rom.display().to_string());
+        for (key, value) in [
+            ("floppy0", other.as_str()),
+            ("floppy1", other.as_str()),
+            ("cart_file", other.as_str()),
+            ("flash_file", other.as_str()),
+            ("rtc_file", other.as_str()),
+            ("whdload_filename", other.as_str()),
+            ("whdload_slave", "Game.slave"),
+            ("config_hardware_path", other.as_str()),
+            ("ide_mb_rom_file", other.as_str()),
+            ("ghostscript_parameters", "-sDEVICE=x"),
+        ] {
+            let refused = lab.review(&lab.profile("x.uae", &with_setting(&body, key, value)));
+            assert!(
+                matches!(refused, Err(AmiberryAdfRefusal::OtherMedia(_))),
+                "{key}: {refused:?}"
+            );
+        }
+        for (key, value) in [
+            ("hardfile2", "rw,DH0:x.hdf,32,1,2,512,0,,uae"),
+            ("cdimage0", other.as_str()),
+            ("filesystem2", "rw,DH1:Work:/home"),
+            ("statefile", other.as_str()),
+            ("lua", other.as_str()),
+            ("kickstart_ext_rom_file", other.as_str()),
+            ("cpu_model", other.as_str()),
+            ("gfx_width", "../720"),
+            ("joyport1", "~/device"),
+        ] {
+            let refused = lab.review(&lab.profile("x.uae", &with_setting(&body, key, value)));
+            assert!(
+                matches!(refused, Err(AmiberryAdfRefusal::Profile(_))),
+                "{key}: {refused:?}"
+            );
+        }
+    }
+}
