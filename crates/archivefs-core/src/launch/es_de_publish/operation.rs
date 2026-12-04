@@ -6,7 +6,7 @@ use crate::dat::rename_apply::{
     executor::{ApplyExecution, apply_retrodeck_transaction},
     journal::journal_path,
     model::{EntryState, RenameTransaction, RollbackResult, TransactionState},
-    rollback::rollback_retrodeck_links,
+    rollback::{rollback_retrodeck_links, rollback_retrodeck_links_keeping},
 };
 use crate::safe_read::TrustedRoots;
 use std::io::Write;
@@ -489,36 +489,56 @@ fn restore_inner(
     }
     checkpoint(dir, &receipt, Phase::MetadataRestoring, None)?;
     let metadata = &receipt.metadata;
-    let restore = (|| {
-        let _metadata_lock = PublicationLock::acquire(&metadata.gamelist_path)?;
-        if has_unresolved_es_de_gamelist_recovery(&metadata.gamelist_path) {
-            let current = read_recovery_record(
-                &es_de_gamelist_recovery_path(&metadata.gamelist_path),
-                &metadata.gamelist_path,
-            )?;
-            if current != *metadata {
-                return Err(conflict(
-                    &metadata.gamelist_path,
-                    "recovery evidence belongs to another publication",
-                ));
-            }
-            guarded_restore(
-                &metadata.gamelist_path,
-                &metadata.previous_content,
-                metadata.after_content.as_ref().unwrap(),
-                metadata.destination_evidence.as_ref().unwrap(),
-            )?;
-            clear_record(&metadata.gamelist_path, &current)?;
-        } else {
-            guarded_restore(
-                &metadata.gamelist_path,
-                &metadata.previous_content,
-                metadata.after_content.as_ref().unwrap(),
-                metadata.destination_evidence.as_ref().unwrap(),
-            )?;
+    // ES-DE's list exactly as published (or already back as it was): the
+    // whole list is put back, as before. Changed since, by ES-DE or by the
+    // person: only the entries EmuWiz added and nobody changed are taken
+    // out, and every link the list still points at stays (owner 2026-12-04).
+    let selective = match selective_metadata_undo(dir, &receipt, &transaction) {
+        Ok(selective) => selective,
+        Err(error) => {
+            let detail = Some(error.to_string());
+            checkpoint(dir, &receipt, Phase::RecoveryRequired, detail.clone())?;
+            return Ok(OperationOutcome {
+                transaction: bound_transaction(dir, &receipt)?,
+                phase: Phase::RecoveryRequired,
+                detail,
+            });
         }
-        Ok::<_, EsDePublicationError>(())
-    })();
+    };
+    let restore = if selective.is_some() {
+        Ok(())
+    } else {
+        (|| {
+            let _metadata_lock = PublicationLock::acquire(&metadata.gamelist_path)?;
+            if has_unresolved_es_de_gamelist_recovery(&metadata.gamelist_path) {
+                let current = read_recovery_record(
+                    &es_de_gamelist_recovery_path(&metadata.gamelist_path),
+                    &metadata.gamelist_path,
+                )?;
+                if current != *metadata {
+                    return Err(conflict(
+                        &metadata.gamelist_path,
+                        "recovery evidence belongs to another publication",
+                    ));
+                }
+                guarded_restore(
+                    &metadata.gamelist_path,
+                    &metadata.previous_content,
+                    metadata.after_content.as_ref().unwrap(),
+                    metadata.destination_evidence.as_ref().unwrap(),
+                )?;
+                clear_record(&metadata.gamelist_path, &current)?;
+            } else {
+                guarded_restore(
+                    &metadata.gamelist_path,
+                    &metadata.previous_content,
+                    metadata.after_content.as_ref().unwrap(),
+                    metadata.destination_evidence.as_ref().unwrap(),
+                )?;
+            }
+            Ok::<_, EsDePublicationError>(())
+        })()
+    };
     if let Err(error) = restore {
         let detail = Some(error.to_string());
         checkpoint(dir, &receipt, Phase::RecoveryRequired, detail.clone())?;
@@ -537,13 +557,37 @@ fn restore_inner(
         ]
     }));
     operation_hook("before_link_rollback", &metadata.gamelist_path);
-    let result = rollback_retrodeck_links(&mut transaction, dir, cancel, &trusted);
+    let keep = selective
+        .as_ref()
+        .map(|selective| selective.keep.clone())
+        .unwrap_or_default();
+    let result = if keep.is_empty() {
+        rollback_retrodeck_links(&mut transaction, dir, cancel, &trusted)
+    } else {
+        rollback_retrodeck_links_keeping(&mut transaction, dir, cancel, &trusted, &keep)
+    };
+    let partial = selective.as_ref().map(SelectiveUndo::describe);
     let (phase, detail) = match result {
         Ok(outcome)
             if matches!(outcome.result, RollbackResult::FullyRolledBack)
                 && outcome.transaction.state == TransactionState::RolledBack =>
         {
-            (Phase::Restored, failure_detail)
+            (
+                Phase::Restored,
+                match (failure_detail, partial) {
+                    (Some(failure), Some(partial)) => Some(format!("{failure}; {partial}")),
+                    (failure, partial) => failure.or(partial),
+                },
+            )
+        }
+        // Links ES-DE still lists were kept: the operation stays in place
+        // (Completed), so a later Undo can finish once they are free.
+        Ok(outcome)
+            if !keep.is_empty()
+                && matches!(outcome.result, RollbackResult::FullyRolledBack)
+                && outcome.transaction.state == TransactionState::Applied =>
+        {
+            (Phase::Completed, partial)
         }
         Ok(outcome) => (
             Phase::RecoveryRequired,
@@ -557,6 +601,127 @@ fn restore_inner(
         phase,
         detail,
     })
+}
+
+/// What a partial Undo of the game list did; see [`selective_metadata_undo`].
+struct SelectiveUndo {
+    removed: usize,
+    changed: usize,
+    keep: std::collections::BTreeSet<PathBuf>,
+}
+
+impl SelectiveUndo {
+    fn describe(&self) -> String {
+        let entries = |count: usize| {
+            if count == 1 {
+                "1 entry".to_string()
+            } else {
+                format!("{count} entries")
+            }
+        };
+        let mut text = format!(
+            "ES-DE's list had changed since, so only what EmuWiz added was taken out: {} removed with {} links",
+            entries(self.removed),
+            if self.removed == 1 { "its" } else { "their" },
+        );
+        if self.changed > 0 {
+            text.push_str(&format!(
+                "; {} changed since (by you or by ES-DE) kept",
+                entries(self.changed)
+            ));
+        }
+        if !self.keep.is_empty() {
+            let names: Vec<String> = self
+                .keep
+                .iter()
+                .take(8)
+                .map(|link| {
+                    link.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect();
+            text.push_str(&format!(
+                "; {} kept because ES-DE still lists {}: {}{}",
+                if self.keep.len() == 1 {
+                    "1 link".to_string()
+                } else {
+                    format!("{} links", self.keep.len())
+                },
+                if self.keep.len() == 1 { "it" } else { "them" },
+                names.join(", "),
+                if self.keep.len() > 8 {
+                    format!(" and {} more", self.keep.len() - 8)
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        text.push_str(". Nothing else in the list was touched.");
+        text
+    }
+}
+
+/// The game-list half of undoing a RetroDECK operation when ES-DE's list
+/// is no longer exactly as published. `Ok(None)`: it is as published, or
+/// already as it was before, or a publication of it was interrupted; the
+/// whole-list restore then decides as before. Otherwise the entries this
+/// operation added and nobody changed are removed through the shared
+/// removal (the list as it was is copied beside the link journal first),
+/// and the links the list still points at, with the tracks or discs their
+/// sheets name, are returned to be kept.
+fn selective_metadata_undo(
+    dir: &Path,
+    receipt: &Receipt,
+    transaction: &RenameTransaction,
+) -> Result<Option<SelectiveUndo>, EsDePublicationError> {
+    let metadata = &receipt.metadata;
+    let path = &metadata.gamelist_path;
+    let Some(after) = metadata.after_content.as_ref() else {
+        return Ok(None);
+    };
+    if has_unresolved_es_de_gamelist_recovery(path) {
+        return Ok(None);
+    }
+    let current = read_current(path)?;
+    if current == metadata.previous_content || current.as_deref() == Some(after.as_str()) {
+        return Ok(None);
+    }
+    metadata
+        .destination_evidence
+        .as_ref()
+        .ok_or_else(|| conflict(path, "missing destination evidence"))?
+        .verify_directories(path)?;
+    let added = super::removal::entries_added(metadata.previous_content.as_deref(), after, path)?;
+    let removal = plan_es_de_gamelist_removal(path, &added)?;
+    let (_, _, link_journal) =
+        paths(dir, &receipt.links.transaction_id).map_err(|error| conflict(path, error))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
+    apply_es_de_gamelist_removal(
+        &removal,
+        &link_journal.with_extension(format!("retrodeck-gamelist-before-undo-{stamp}")),
+    )?;
+    let references = removal.references_after(None)?;
+    let live: Vec<&Path> = transaction
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::Applied)
+        .map(|entry| entry.destination_path.as_path())
+        .collect();
+    let keep = with_companions(
+        live.iter()
+            .filter(|link| references.references(link))
+            .map(|link| link.to_path_buf())
+            .collect(),
+        &live,
+    );
+    Ok(Some(SelectiveUndo {
+        removed: removal.removed.len(),
+        changed: removal.changed_since.len(),
+        keep,
+    }))
 }
 
 #[cfg(any(test, feature = "test-support"))]

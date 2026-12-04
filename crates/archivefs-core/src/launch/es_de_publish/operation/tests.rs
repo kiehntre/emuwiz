@@ -461,8 +461,26 @@ fn retrodeck_direct_missing_or_corrupt_parent_never_allows_independent_child_und
     f.unchanged();
 }
 
+// Owner 2026-12-04: when ES-DE's list changed after publication, Undo no
+// longer refuses outright. It takes out only the entries EmuWiz added and
+// nobody changed, keeps every link the list still points at, and leaves the
+// rest of the list exactly as it is. (Replaces the earlier refusal test.)
+
+/// Inserts `extra` right after the `</name>` of the entry for `link`.
+fn edit_entry(list: &Path, link: &Path, extra: &str) -> String {
+    let text = fs::read_to_string(list).unwrap();
+    let at = text
+        .find(&*quick_xml::escape::escape(link.to_str().unwrap()))
+        .expect("EmuWiz's entry");
+    let name_end = at + text[at..].find("</name>").unwrap() + "</name>".len();
+    let mut edited = text.clone();
+    edited.insert_str(name_end, extra);
+    fs::write(list, &edited).unwrap();
+    edited
+}
+
 #[test]
-fn retrodeck_direct_changed_metadata_or_link_blocks_undo_preserves_evidence() {
+fn retrodeck_direct_undo_after_es_de_dropped_its_entry_removes_links_and_keeps_the_list() {
     let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
     let out = f.apply().unwrap();
     let metadata = &f.projection.es_de_publication.gamelist_path;
@@ -473,13 +491,89 @@ fn retrodeck_direct_changed_metadata_or_link_blocks_undo_preserves_evidence() {
         &AtomicBool::new(false),
     )
     .unwrap();
-    assert_eq!(result.phase, Phase::RecoveryRequired);
-    assert!(f.projection.games[0].launcher.destination_path.is_symlink());
+    assert_eq!(result.phase, Phase::Restored, "{:?}", result.detail);
+    f.no_links();
+    // Nothing of EmuWiz's was left in the list, so it is not written at all.
     assert_eq!(
         fs::read(metadata).unwrap(),
         b"<gameList><!-- external edit --></gameList>"
     );
-    assert_eq!(discover(&f.journal).0.len(), 1);
+    f.unchanged();
+}
+
+#[test]
+fn retrodeck_direct_undo_with_an_unrelated_edit_removes_only_its_entry() {
+    let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
+    let out = f.apply().unwrap();
+    let metadata = f.projection.es_de_publication.gamelist_path.clone();
+    let mine = "<game><path>./Mine.gba</path><name>Mine</name></game>\r\n";
+    let published = fs::read_to_string(&metadata).unwrap();
+    fs::write(
+        &metadata,
+        published.replace("</gameList>", &format!("{mine}</gameList>")),
+    )
+    .unwrap();
+    let result = restore(
+        &f.journal,
+        &out.transaction.transaction_id,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(result.phase, Phase::Restored, "{:?}", result.detail);
+    assert!(result.detail.unwrap().contains("1 entry removed"));
+    f.no_links();
+    // Exactly the list from before EmuWiz published, plus the person's entry.
+    assert_eq!(
+        fs::read_to_string(&metadata).unwrap(),
+        XML.replace("</gameList>", &format!("{mine}</gameList>"))
+    );
+    f.unchanged();
+}
+
+#[test]
+fn retrodeck_direct_undo_keeps_an_entry_es_de_changed_with_its_links() {
+    let f = Fixture::new(
+        "PSX",
+        "psx",
+        "Game.cue",
+        &[("Track 01 Ω.bin", "track")],
+        true,
+    );
+    let out = f.apply().unwrap();
+    let metadata = f.projection.es_de_publication.gamelist_path.clone();
+    let launcher = f.projection.games[0].launcher.destination_path.clone();
+    let played = edit_entry(&metadata, &launcher, "<playcount>2</playcount>");
+    let id = out.transaction.transaction_id.clone();
+
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+
+    assert_eq!(result.phase, Phase::Completed, "{:?}", result.detail);
+    let detail = result.detail.unwrap();
+    assert!(detail.contains("1 entry changed since"), "{detail}");
+    assert!(
+        detail.contains("kept because ES-DE still lists"),
+        "{detail}"
+    );
+    // The entry, its launcher and the track its sheet names all stay.
+    assert_eq!(fs::read_to_string(&metadata).unwrap(), played);
+    assert!(
+        f.projection
+            .playing_library_plan
+            .operations
+            .iter()
+            .all(|op| op.destination_path.is_symlink()),
+        "a kept game keeps every file it needs"
+    );
+
+    // Once the person removes the entry, Undo finishes.
+    let at = played.find("<game>").unwrap();
+    let end = played[at..].find("</game>").unwrap() + at + "</game>".len();
+    let without = format!("{}{}", &played[..at], &played[end..]);
+    fs::write(&metadata, &without).unwrap();
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.phase, Phase::Restored, "{:?}", result.detail);
+    f.no_links();
+    assert_eq!(fs::read_to_string(&metadata).unwrap(), without);
     f.unchanged();
 }
 

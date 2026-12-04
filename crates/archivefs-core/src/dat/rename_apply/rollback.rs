@@ -180,6 +180,27 @@ pub fn rollback_transaction_keeping(
     )
 }
 
+/// As [`rollback_retrodeck_links`], leaving the links in `keep` applied (a
+/// game ES-DE still lists after a partial Undo of the combined operation).
+pub(crate) fn rollback_retrodeck_links_keeping(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    trusted: &TrustedRoots,
+    keep: &std::collections::BTreeSet<std::path::PathBuf>,
+) -> Result<RollbackOutcome, String> {
+    crate::launch::es_de_publish::operation::validate_child(journal_dir, transaction)?;
+    rollback_transaction_inner(
+        transaction,
+        journal_dir,
+        cancel,
+        Some(trusted),
+        true,
+        None,
+        Some(keep),
+    )
+}
+
 pub(crate) fn rollback_retrodeck_links(
     transaction: &mut RenameTransaction,
     journal_dir: &Path,

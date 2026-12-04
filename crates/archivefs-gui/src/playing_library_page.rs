@@ -3526,11 +3526,14 @@ fn esde_gamelist_undo(
                 .map_err(|error| format!("{}: {error}", gamelist.display()))?,
         );
     }
-    review.keep = live
-        .iter()
-        .filter(|link| references.references(link))
-        .map(|link| link.to_path_buf())
-        .collect();
+    // A kept game keeps the tracks or discs its sheet names, too.
+    review.keep = publish::with_companions(
+        live.iter()
+            .filter(|link| references.references(link))
+            .map(|link| link.to_path_buf())
+            .collect(),
+        &live,
+    );
     if !review.recorded && review.keep.is_empty() {
         return Ok(None);
     }

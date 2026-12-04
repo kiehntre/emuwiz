@@ -469,6 +469,80 @@ fn references_in(
     Ok(references)
 }
 
+/// Sheets that name the other files of a game (tracks, discs).
+const SHEET_EXTENSIONS: [&str; 5] = ["cue", "gdi", "m3u", "ccd", "toc"];
+const SHEET_MAX_BYTES: u64 = 1024 * 1024;
+
+/// `keep` plus every link a kept game needs: any candidate in the same
+/// folder whose file name a kept cue/gdi/m3u/ccd/toc sheet mentions,
+/// followed through sheets that name sheets (m3u -> cue -> bin). A kept
+/// game is never left with its tracks or discs removed. Sheets are read
+/// (never written) through their links, at most 1 MiB each.
+pub fn with_companions(
+    keep: std::collections::BTreeSet<PathBuf>,
+    candidates: &[&Path],
+) -> std::collections::BTreeSet<PathBuf> {
+    use std::io::Read;
+    let mut keep = keep;
+    let mut pending: Vec<PathBuf> = keep.iter().cloned().collect();
+    while let Some(sheet) = pending.pop() {
+        let is_sheet = sheet
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                SHEET_EXTENSIONS
+                    .iter()
+                    .any(|known| extension.eq_ignore_ascii_case(known))
+            });
+        if !is_sheet {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if fs::File::open(&sheet)
+            .and_then(|file| file.take(SHEET_MAX_BYTES).read_to_end(&mut bytes))
+            .is_err()
+        {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes).to_lowercase();
+        for candidate in candidates {
+            if keep.contains(*candidate) || candidate.parent() != sheet.parent() {
+                continue;
+            }
+            let Some(name) = candidate.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if text.contains(&name.to_lowercase()) {
+                keep.insert(candidate.to_path_buf());
+                pending.push(candidate.to_path_buf());
+            }
+        }
+    }
+    keep
+}
+
+/// The entries a publication added: plain `<game>` entries in `after`
+/// whose path was not in `previous`.
+pub(super) fn entries_added(
+    previous: Option<&str>,
+    after: &str,
+    gamelist_path: &Path,
+) -> Result<Vec<EsDePublishedEntry>, EsDePublicationError> {
+    let before = match previous {
+        Some(text) => xml::inspect(text, gamelist_path)?.paths,
+        None => Default::default(),
+    };
+    xml::inspect(after, gamelist_path)?;
+    Ok(game_elements(after, gamelist_path)?
+        .into_iter()
+        .filter(|element| element.plain && !before.contains(&element.path))
+        .map(|element| EsDePublishedEntry {
+            path: element.path,
+            name: element.name,
+        })
+        .collect())
+}
+
 /// What the game list at `gamelist_path` points at now. A missing list
 /// points at nothing.
 pub fn es_de_gamelist_references(
@@ -698,6 +772,66 @@ mod tests {
         let after = removal.references_after(None).unwrap();
         assert!(!after.references(Path::new("/links/C.chd")));
         assert!(after.references(Path::new("/links/A & B.chd")));
+    }
+
+    #[test]
+    fn a_kept_sheet_keeps_the_tracks_and_discs_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let originals = dir.path().join("originals");
+        let links = dir.path().join("links");
+        fs::create_dir_all(&originals).unwrap();
+        fs::create_dir_all(&links).unwrap();
+        let files = [
+            ("Game.m3u", "Game (Disc 1).cue\nGame (Disc 2).cue\n"),
+            ("Game (Disc 1).cue", "FILE \"Game (Disc 1).bin\" BINARY\n"),
+            ("Game (Disc 2).cue", "FILE \"GAME (DISC 2).BIN\" BINARY\n"),
+            ("Game (Disc 1).bin", "x"),
+            ("Game (Disc 2).bin", "x"),
+            ("Other.cue", "FILE \"Other.bin\" BINARY\n"),
+            ("Other.bin", "x"),
+        ];
+        let mut all = Vec::new();
+        for (name, text) in files {
+            fs::write(originals.join(name), text).unwrap();
+            std::os::unix::fs::symlink(originals.join(name), links.join(name)).unwrap();
+            all.push(links.join(name));
+        }
+        let candidates: Vec<&Path> = all.iter().map(PathBuf::as_path).collect();
+        let kept = with_companions([links.join("Game.m3u")].into(), &candidates);
+        let names: Vec<_> = kept
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Game (Disc 1).bin",
+                "Game (Disc 1).cue",
+                "Game (Disc 2).bin",
+                "Game (Disc 2).cue",
+                "Game.m3u"
+            ]
+        );
+        // A plain game file names nothing.
+        let alone = with_companions([links.join("Other.bin")].into(), &candidates);
+        assert_eq!(alone.len(), 1);
+    }
+
+    #[test]
+    fn entries_added_are_the_plain_games_new_in_the_published_list() {
+        let path = Path::new("/es/gamelist.xml");
+        let after = published(&format!("{A}{C}"));
+        let added = entries_added(Some(BEFORE), &after, path).unwrap();
+        assert_eq!(
+            added,
+            [
+                entry("/links/A & B.chd", "A & B"),
+                entry("/links/C.chd", "C")
+            ]
+        );
+        // Without a list before, every plain entry is new; "Mine" has a play
+        // count, so it was never one of EmuWiz's.
+        assert_eq!(entries_added(None, &after, path).unwrap().len(), 2);
     }
 
     #[test]
