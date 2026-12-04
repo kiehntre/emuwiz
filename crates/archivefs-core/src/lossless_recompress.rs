@@ -418,6 +418,12 @@ fn run(command: Command, timeout: Duration) -> Result<Vec<u8>, String> {
     }
 }
 
+/// The longest the two tool runs of one conversion may take together before
+/// EmuWiz stops them (each run has its own deadline).
+pub fn worst_case_tool_time(source_size: u64) -> Duration {
+    tool_timeout(source_size).saturating_mul(2)
+}
+
 /// 15 minutes plus one second per 256 KiB of image. Overflow-free.
 fn tool_timeout(source_size: u64) -> Duration {
     Duration::from_secs(900u64.saturating_add(source_size / (256 * 1024)))
@@ -452,6 +458,16 @@ fn remote_backed(path: &Path) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Whether `path` lies inside a folder this module moves originals into. Such
+/// a file is recovery material, never a conversion candidate.
+fn in_recoverable_folder(path: &Path) -> bool {
+    path.parent().is_some_and(|parent| {
+        parent
+            .components()
+            .any(|component| component.as_os_str() == RECOMPRESS_QUARANTINE_SUBDIR)
+    })
 }
 
 /// An executable plan: the reviewed original, bound by its full identity.
@@ -496,6 +512,12 @@ pub fn plan_recompress(
     }
     if !source.parent().is_some_and(safe_parent) {
         return refuse("the source folder path contains a link or is not a folder".into());
+    }
+    if in_recoverable_folder(source) {
+        return refuse(
+            "this file is an original that EmuWiz moved to its recoverable folder; use Undo to bring it back"
+                .into(),
+        );
     }
     let extension = |path: &Path| {
         path.extension()
@@ -639,6 +661,9 @@ pub struct RecompressTransaction {
     pub output: RepairTransactionResult,
     pub source_quarantine: Option<RepairTransactionResult>,
     pub source_cleanup: RecompressSourceCleanup,
+    /// Set by Undo when the withdrawn output or its staging folder was left
+    /// on disk instead of being removed, with the reason.
+    pub undo_leftover: Option<String>,
     staged_path: PathBuf,
 }
 
@@ -912,6 +937,17 @@ fn convert_in_stage(
     run(plan.tool.command(stage, &compress), timeout)
         .map_err(|detail| RecompressError::ToolFailed(format!("compress: {detail}")))?;
     check_cancel(cancel)?;
+    // Durable before it is hashed: the identity that is verified, published
+    // and (in quarantine mode) allowed to stand in for the original must be
+    // of bytes that are on disk, not only in the page cache.
+    fs::File::open(&staged)
+        .and_then(|file| file.sync_all())
+        .and_then(|()| fs::File::open(stage)?.sync_all())
+        .map_err(|error| {
+            RecompressError::ToolFailed(format!(
+                "the tool's output is missing or could not be flushed to disk: {error}"
+            ))
+        })?;
     let staged_identity = capture_identity(&staged)
         .ok()
         .filter(|identity| identity.kind == ObjectKind::RegularFile && identity.size_bytes > 0)
@@ -1051,6 +1087,7 @@ fn convert_in_stage(
             output,
             source_quarantine,
             source_cleanup,
+            undo_leftover: None,
             staged_path: staged,
         },
     ))
@@ -1198,6 +1235,7 @@ pub fn load_recompress_transaction(
         output: snapshot(&output),
         source_quarantine,
         source_cleanup,
+        undo_leftover: None,
     })
 }
 
@@ -1211,17 +1249,25 @@ pub fn rollback_recompress(
 ) -> Result<RollbackResult, String> {
     let link = recovery_link(&transaction.output.transaction)?
         .ok_or("this conversion has no recovery proof; the verified output is kept")?;
-    if let Some(source) = transaction.source_quarantine.as_mut() {
+    if transaction.source_quarantine.is_none()
+        && let Some(id) = &link.source_quarantine_id
+    {
+        // A quarantine that failed and was put back is not kept in memory,
+        // but its journal exists and names what (if anything) is still moved.
+        let source = read_transaction(journal_dir, id)
+            .map_err(|error| format!("{error}; the verified output is kept"))?;
+        transaction.source_quarantine = Some(snapshot(&source));
+    }
+    if let Some(source) = transaction.source_quarantine.as_mut()
+        // A journal that never left `Planned` moved nothing.
+        && source.transaction.state != TransactionState::Planned
+    {
         let outcome = rollback_repair_transaction(&mut source.transaction, journal_dir, cancel);
         *source = snapshot(&source.transaction);
         match outcome? {
             RollbackResult::FullyRolledBack => {}
             incomplete => return Ok(incomplete),
         }
-    } else if link.source_quarantine_id.is_some() {
-        return Err(
-            "the original's journal was not loaded; the verified output is kept".to_string(),
-        );
     }
     let original_proven = capture_identity(&link.receipt.source)
         .is_ok_and(|identity| same_content(&link.original_identity, &identity));
@@ -1237,17 +1283,57 @@ pub fn rollback_recompress(
     let result = outcome?;
     if result == RollbackResult::FullyRolledBack {
         transaction.source_cleanup = RecompressSourceCleanup::NotRequested;
-        let staged = &transaction.staged_path;
-        let entry = transaction.output.transaction.entries.first();
-        if entry
-            .is_some_and(|entry| capture_identity(staged).ok().as_ref() == Some(&entry.identity))
-            && let Some(stage) = staged.parent()
-        {
-            // The withdrawn output is derived data; the original is proven.
-            discard_stage(stage);
-        }
+        let expected = transaction
+            .output
+            .transaction
+            .entries
+            .first()
+            .map(|entry| &entry.identity);
+        transaction.undo_leftover = remove_withdrawn_output(&transaction.staged_path, expected);
     }
     Ok(result)
+}
+
+/// After a full Undo the withdrawn RVZ is back in its staging folder. It is
+/// derived data and the original is proven, so it is removed, but only what
+/// was proven: the one file whose identity the journal recorded, in a folder
+/// carrying this module's staging prefix, and then the folder itself only if
+/// that left it empty. Anything else stays and is reported.
+fn remove_withdrawn_output(staged: &Path, expected: Option<&ObjectIdentity>) -> Option<String> {
+    let stage = staged.parent()?;
+    let ours = stage.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .starts_with(RECOMPRESS_STAGING_PREFIX)
+    }) && staged.file_name().is_some_and(|name| name == STAGED_OUTPUT);
+    if !ours {
+        return Some(format!(
+            "{} is not in an EmuWiz staging folder, so it was left in place",
+            staged.display()
+        ));
+    }
+    match capture_identity(staged) {
+        Ok(identity) if Some(&identity) == expected => {}
+        // Already gone (an earlier Undo removed it): nothing is left over.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        _ => {
+            return Some(format!(
+                "{} is not the file this conversion published, so it was left in place",
+                staged.display()
+            ));
+        }
+    }
+    if let Err(error) = fs::remove_file(staged) {
+        return Some(format!(
+            "{} could not be removed: {error}",
+            staged.display()
+        ));
+    }
+    fs::remove_dir(stage).err().map(|error| {
+        format!(
+            "the staging folder {} holds other files and was left in place ({error})",
+            stage.display()
+        )
+    })
 }
 
 /// Undo for an output journal by id, for History and the command line: loads
@@ -1309,6 +1395,12 @@ pub fn preview_recompress(paths: &[PathBuf]) -> RecompressPreview {
             .and_then(|extension| extension.to_str())
             .map(str::to_ascii_lowercase);
         if !matches!(extension.as_deref(), Some("iso" | "gcm")) {
+            continue;
+        }
+        if in_recoverable_folder(path) {
+            preview
+                .skipped
+                .push(skip("an original kept in EmuWiz's recoverable folder"));
             continue;
         }
         let metadata = match fs::symlink_metadata(path) {

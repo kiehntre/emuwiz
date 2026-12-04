@@ -621,3 +621,224 @@ fn undo_by_journal_id_restores_a_quarantined_original_before_withdrawing_the_out
     // An ordinary journal id is refused, never rolled back as a plain move.
     assert!(rollback_output_journal(&journal, "not-a-journal", &never()).is_err());
 }
+
+fn quarantined(fx: &Fixture, receipt: &RecompressReceipt) -> PathBuf {
+    fx.dir
+        .path()
+        .join("quarantine")
+        .join(RECOMPRESS_QUARANTINE_SUBDIR)
+        .join(&receipt.source_sha256[..16])
+        .join("Game.iso")
+}
+
+#[test]
+fn a_quarantine_that_cannot_start_keeps_both_files_and_undo_still_works() {
+    let fx = Fixture::new();
+    let tool = fake_tool(fx.dir.path(), "");
+    let plan = fx.plan(&tool, RecompressSourceMode::QuarantineSource);
+    // The quarantine "folder" is a file, so nothing can be created in it.
+    let blocked = fx.dir.path().join("quarantine");
+    fs::write(&blocked, b"not a folder").unwrap();
+    let (_, mut transaction) =
+        execute_recompress(&plan, &fx.options(), Some(&blocked), &never()).unwrap();
+    assert!(matches!(
+        transaction.source_cleanup,
+        RecompressSourceCleanup::QuarantineFailed {
+            source_restored: true,
+            ..
+        }
+    ));
+    assert_eq!(fx.games().len(), 3, "original, RVZ and the empty stage");
+    assert_eq!(fs::read(&fx.source).unwrap(), fx.original);
+    let journal = fx.dir.path().join("journal");
+    let result = rollback_recompress(&mut transaction, &journal, &never()).unwrap();
+    assert_eq!(result, RollbackResult::FullyRolledBack);
+    assert_eq!(transaction.undo_leftover, None);
+    assert_eq!(fx.games(), ["Game.iso"]);
+}
+
+#[test]
+fn a_quarantine_that_fails_after_it_was_journaled_is_put_back_and_undo_still_works() {
+    for reload in [false, true] {
+        let fx = Fixture::new();
+        let tool = fake_tool(fx.dir.path(), "");
+        let plan = fx.plan(&tool, RecompressSourceMode::QuarantineSource);
+        // Something already sits where the original would be moved to.
+        let occupied = fx
+            .dir
+            .path()
+            .join("quarantine")
+            .join(RECOMPRESS_QUARANTINE_SUBDIR)
+            .join(&plan.source_sha256[..16]);
+        fs::create_dir_all(&occupied).unwrap();
+        fs::write(occupied.join("Game.iso"), b"earlier").unwrap();
+        let quarantine = fx.dir.path().join("quarantine");
+        let (receipt, mut transaction) =
+            execute_recompress(&plan, &fx.options(), Some(&quarantine), &never()).unwrap();
+        assert!(
+            matches!(
+                transaction.source_cleanup,
+                RecompressSourceCleanup::QuarantineFailed {
+                    source_restored: true,
+                    ..
+                }
+            ),
+            "{:?}",
+            transaction.source_cleanup
+        );
+        assert_eq!(fs::read(&fx.source).unwrap(), fx.original);
+        assert_eq!(fs::read(occupied.join("Game.iso")).unwrap(), b"earlier");
+        assert!(fx.destination.is_file());
+
+        let journal = fx.dir.path().join("journal");
+        if reload {
+            transaction = load_recompress_transaction(&journal, &receipt.transaction_id).unwrap();
+        }
+        let result = rollback_recompress(&mut transaction, &journal, &never()).unwrap();
+        assert_eq!(result, RollbackResult::FullyRolledBack, "reload {reload}");
+        assert_eq!(fx.games(), ["Game.iso"]);
+        assert_eq!(fs::read(&fx.source).unwrap(), fx.original);
+        assert_eq!(fs::read(occupied.join("Game.iso")).unwrap(), b"earlier");
+    }
+}
+
+#[test]
+fn a_second_undo_changes_nothing() {
+    let fx = Fixture::new();
+    let tool = fake_tool(fx.dir.path(), "");
+    let plan = fx.plan(&tool, RecompressSourceMode::QuarantineSource);
+    let quarantine = fx.dir.path().join("quarantine");
+    let (receipt, _) =
+        execute_recompress(&plan, &fx.options(), Some(&quarantine), &never()).unwrap();
+    let journal = fx.dir.path().join("journal");
+    let first = rollback_output_journal(&journal, &receipt.transaction_id, &never()).unwrap();
+    assert_eq!(first.result, RollbackResult::FullyRolledBack);
+    // A new RVZ made later at the same place must survive a repeated Undo.
+    fs::write(&fx.destination, b"a later file").unwrap();
+    let mut again = load_recompress_transaction(&journal, &receipt.transaction_id).unwrap();
+    let second = rollback_recompress(&mut again, &journal, &never());
+    assert!(
+        matches!(second, Ok(RollbackResult::FullyRolledBack) | Err(_)),
+        "{second:?}"
+    );
+    assert_eq!(again.undo_leftover, None);
+    assert_eq!(fs::read(&fx.destination).unwrap(), b"a later file");
+    assert_eq!(fs::read(&fx.source).unwrap(), fx.original);
+}
+
+#[test]
+fn undo_with_the_originals_place_taken_keeps_the_rvz_and_the_quarantined_original() {
+    let fx = Fixture::new();
+    let tool = fake_tool(fx.dir.path(), "");
+    let plan = fx.plan(&tool, RecompressSourceMode::QuarantineSource);
+    let quarantine = fx.dir.path().join("quarantine");
+    let (receipt, _) =
+        execute_recompress(&plan, &fx.options(), Some(&quarantine), &never()).unwrap();
+    let rvz = fs::read(&fx.destination).unwrap();
+    fs::write(&fx.source, b"someone else's file").unwrap();
+    let journal = fx.dir.path().join("journal");
+    let outcome = rollback_output_journal(&journal, &receipt.transaction_id, &never());
+    assert!(
+        !matches!(
+            outcome.as_ref().map(|outcome| &outcome.result),
+            Ok(RollbackResult::FullyRolledBack)
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(fs::read(&fx.destination).unwrap(), rvz);
+    assert_eq!(fs::read(&fx.source).unwrap(), b"someone else's file");
+    assert_eq!(fs::read(quarantined(&fx, &receipt)).unwrap(), fx.original);
+}
+
+#[test]
+fn undo_after_the_original_was_already_moved_back_on_its_own_withdraws_the_rvz() {
+    let fx = Fixture::new();
+    let tool = fake_tool(fx.dir.path(), "");
+    let plan = fx.plan(&tool, RecompressSourceMode::QuarantineSource);
+    let quarantine = fx.dir.path().join("quarantine");
+    let (receipt, transaction) =
+        execute_recompress(&plan, &fx.options(), Some(&quarantine), &never()).unwrap();
+    let journal = fx.dir.path().join("journal");
+    // A plain Undo of only the second journal (the original's move).
+    let mut source = transaction.source_quarantine.unwrap().transaction;
+    let alone = rollback_repair_transaction(&mut source, &journal, &never()).unwrap();
+    assert_eq!(alone, RollbackResult::FullyRolledBack);
+    assert_eq!(fs::read(&fx.source).unwrap(), fx.original);
+    assert!(fx.destination.is_file(), "both exist: nothing was lost");
+
+    let outcome = rollback_output_journal(&journal, &receipt.transaction_id, &never()).unwrap();
+    assert_eq!(outcome.result, RollbackResult::FullyRolledBack);
+    assert_eq!(fx.games(), ["Game.iso"]);
+    assert_eq!(fs::read(&fx.source).unwrap(), fx.original);
+}
+
+#[test]
+fn undo_removes_only_the_proven_output_and_reports_anything_else_in_the_stage() {
+    let fx = Fixture::new();
+    let tool = fake_tool(fx.dir.path(), "");
+    let plan = fx.plan(&tool, RecompressSourceMode::KeepSource);
+    let (_, mut transaction) = execute_recompress(&plan, &fx.options(), None, &never()).unwrap();
+    let stage = transaction.staged_path.parent().unwrap().to_path_buf();
+    // Things that are not ours appear in the staging folder afterwards.
+    fs::write(stage.join("restored.iso"), b"not ours").unwrap();
+    fs::create_dir(stage.join("tool-home")).unwrap();
+    fs::write(stage.join("tool-home/keep"), b"not ours").unwrap();
+    let journal = fx.dir.path().join("journal");
+    let result = rollback_recompress(&mut transaction, &journal, &never()).unwrap();
+    assert_eq!(result, RollbackResult::FullyRolledBack);
+    assert!(!fx.destination.exists() && !stage.join(STAGED_OUTPUT).exists());
+    assert_eq!(fs::read(stage.join("restored.iso")).unwrap(), b"not ours");
+    assert_eq!(fs::read(stage.join("tool-home/keep")).unwrap(), b"not ours");
+    let note = transaction.undo_leftover.clone().unwrap();
+    assert!(note.contains("holds other files"), "{note}");
+
+    // A file that is not the published one is never removed.
+    let staged = fx.dir.path().join("games/.emuwiz-recompress-x/output.rvz");
+    fs::create_dir(staged.parent().unwrap()).unwrap();
+    fs::write(&staged, b"different").unwrap();
+    let expected = transaction.output.transaction.entries[0].identity.clone();
+    let note = remove_withdrawn_output(&staged, Some(&expected)).unwrap();
+    assert!(
+        note.contains("not the file this conversion published"),
+        "{note}"
+    );
+    assert_eq!(fs::read(&staged).unwrap(), b"different");
+    // Nor anything outside a folder with the staging prefix.
+    let elsewhere = fx.dir.path().join("games/output.rvz");
+    fs::write(&elsewhere, b"x").unwrap();
+    assert!(remove_withdrawn_output(&elsewhere, None).is_some());
+    assert!(elsewhere.exists());
+}
+
+#[test]
+fn originals_in_the_recoverable_folder_are_never_offered_or_converted() {
+    let fx = Fixture::new();
+    let tool = fake_tool(fx.dir.path(), "");
+    let kept = fx
+        .dir
+        .path()
+        .join("games")
+        .join(RECOMPRESS_QUARANTINE_SUBDIR)
+        .join("0123456789abcdef");
+    fs::create_dir_all(&kept).unwrap();
+    let original = kept.join("Game.iso");
+    fs::copy(&fx.source, &original).unwrap();
+    let preview = preview_recompress(&[original.clone(), fx.source.clone()]);
+    assert_eq!(preview.candidates.len(), 1);
+    assert_eq!(preview.candidates[0].path, fx.source);
+    assert_eq!(preview.skipped.len(), 1);
+    assert!(preview.skipped[0].1.contains("recoverable folder"));
+    let refused = plan_recompress(
+        &original,
+        &kept.join("Game.rvz"),
+        RecompressRoute::GameCubeIsoToRvz,
+        &tool,
+        RecompressSourceMode::KeepSource,
+        None,
+    );
+    assert!(
+        matches!(refused, Err(RecompressError::Refused(_))),
+        "{refused:?}"
+    );
+    assert!(worst_case_tool_time(0) >= Duration::from_secs(1800));
+}
