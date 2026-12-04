@@ -122,8 +122,16 @@ fn exactly_one_game_of_the_system_is_selected() {
         std::io::Write::write_all(&mut writer, bytes).unwrap();
     }
     writer.finish().unwrap();
-    let refused = mounted_member(&disc, "Saturn").unwrap_err();
-    assert!(refused.contains("too large to read smoothly"), "{refused}");
+    // Refused, unless the lazy-cache helper is named for this run.
+    if std::env::var_os(lazy_archive_helper::HELPER_ENV).is_none() {
+        let refused = mounted_member(&disc, "Saturn").unwrap_err();
+        assert!(refused.contains("too large to read smoothly"), "{refused}");
+    } else {
+        assert!(
+            mounted_member_route(&disc, "Saturn").unwrap().2,
+            "lazy route"
+        );
+    }
 }
 
 /// Needs no FUSE, so it also runs where the real-mount tests are skipped.
