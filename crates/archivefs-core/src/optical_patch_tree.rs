@@ -19,6 +19,33 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Room the filesystem keeps back beyond the copy itself.
+const FREE_SPACE_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Refuses before a copy of `bytes` into `directory` that the filesystem
+/// cannot hold. An unreadable free-space figure refuses too.
+pub(crate) fn require_free_space(directory: &Path, bytes: u64) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(directory.as_os_str().as_bytes()).map_err(refuse)?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a valid C string and statvfs fills its fixed-size output.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(refuse("free space beside the disc could not be read"));
+    }
+    // SAFETY: statvfs returned 0, so the structure is initialised.
+    let stats = unsafe { stats.assume_init() };
+    let free = stats.f_bavail.saturating_mul(stats.f_frsize);
+    let needed = bytes.saturating_add(FREE_SPACE_MARGIN_BYTES);
+    if free < needed {
+        return Err(refuse(format!(
+            "not enough free space for the patched copy: {} MiB needed, {} MiB free",
+            needed >> 20,
+            free >> 20
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Content {
     pub size: u64,
