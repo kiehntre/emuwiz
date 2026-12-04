@@ -1,0 +1,617 @@
+//! Every save here is synthetic: noise with a few values put in place.
+
+use super::discovery::{self, Clue, Sample, Shape};
+use super::store::TemplateStore;
+use super::*;
+use crate::save_continuity::discover::DiscoveryRoots;
+use crate::save_editor::{EditError, OpenError, SaveDocument, commit};
+use crate::save_snapshots::tree_restore::safety::{
+    DirectorySaveBinding, EmulatorQuiescence, QuiescenceProvider,
+};
+use std::fs;
+
+const SIZE: usize = 8192;
+const LIVES: usize = 0x123;
+const COINS: usize = 0x200;
+const FLAGS: usize = 0x300;
+
+/// Deterministic noise, so a value is never found only because the rest of
+/// the file is zero.
+fn noise(seed: u32) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    (0..SIZE)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        })
+        .collect()
+}
+
+/// A save holding `lives` (1 byte), `coins` (2 bytes, lowest first) and a
+/// flag in bit 3 of one byte.
+fn save(lives: u8, coins: u16, flag: bool) -> Vec<u8> {
+    let mut bytes = noise(7);
+    bytes[LIVES] = lives;
+    bytes[COINS..COINS + 2].copy_from_slice(&coins.to_le_bytes());
+    bytes[FLAGS] = (bytes[FLAGS] & !0b1000) | (u8::from(flag) << 3);
+    bytes
+}
+
+fn number_field(id: &str, at: usize, size: u8, max: u64) -> TemplateField {
+    TemplateField {
+        id: id.into(),
+        label: id.to_uppercase(),
+        group: String::new(),
+        at: at as u64,
+        size,
+        order: ByteOrder::Little,
+        encoding: Encoding::Binary,
+        bits: None,
+        kind: Kind::Number { min: 0, max },
+    }
+}
+
+fn quest() -> Template {
+    let mut template = Template::new("Quest values", SIZE as u64);
+    template.game = "Quest".into();
+    template.fields = vec![
+        number_field("lives", LIVES, 1, 99),
+        number_field("coins", COINS, 2, 9999),
+        TemplateField {
+            bits: Some(Bits { shift: 3, count: 1 }),
+            kind: Kind::Toggle,
+            ..number_field("flag", FLAGS, 1, 1)
+        },
+    ];
+    template
+}
+
+fn value(document: &SaveDocument, id: &str) -> Value {
+    document
+        .fields()
+        .into_iter()
+        .find(|field| field.id == id)
+        .unwrap()
+        .value
+}
+
+#[test]
+fn a_template_round_trips_as_json_and_refuses_anything_else() {
+    let template = quest();
+    let text = template.to_json();
+    assert_eq!(Template::from_json(&text).unwrap(), template);
+    // Data only: an unknown key, kind or newer version is refused, not ignored.
+    for (from, to) in [
+        ("\"name\"", "\"script\": \"rm -rf\", \"name\""),
+        ("\"toggle\"", "\"run\""),
+        ("\"version\": 1", "\"version\": 2"),
+        ("\"emuwiz-save-template\"", "\"other\""),
+    ] {
+        let changed = text.replacen(from, to, 1);
+        assert_ne!(changed, text);
+        assert!(Template::from_json(&changed).is_err(), "{to}");
+    }
+}
+
+#[test]
+fn a_template_that_could_misread_or_overwrite_bytes_is_refused() {
+    let refused = |change: &dyn Fn(&mut Template)| {
+        let mut template = quest();
+        change(&mut template);
+        template.check().unwrap_err().0
+    };
+    assert!(refused(&|t| t.fields[1].at = SIZE as u64 - 1).contains("past the end"));
+    assert!(refused(&|t| t.fields[1].at = LIVES as u64).contains("overlaps"));
+    assert!(refused(&|t| t.fields[0].kind = Kind::Number { min: 0, max: 256 }).contains("256"));
+    assert!(refused(&|t| t.fields[0].size = 5).contains("1 to 4"));
+    assert!(refused(&|t| t.fields[2].bits = Some(Bits { shift: 3, count: 2 })).contains("one bit"));
+    assert!(refused(&|t| t.fields[2].bits = Some(Bits { shift: 7, count: 2 })).contains("inside"));
+    assert!(refused(&|t| t.fields[1].id = "lives".into()).contains("both called"));
+    assert!(refused(&|t| t.fields.clear()).contains("no values"));
+    assert!(refused(&|t| t.recognise.size = 0).contains("bytes"));
+    assert!(refused(&|t| t.name = " ".into()).contains("empty"));
+    // Two one-bit values may share a byte; the same bit may not.
+    let mut shared = quest();
+    shared.fields.push(TemplateField {
+        bits: Some(Bits { shift: 4, count: 1 }),
+        kind: Kind::Toggle,
+        ..number_field("other", FLAGS, 1, 1)
+    });
+    shared.check().unwrap();
+    shared.fields[3].bits = Some(Bits { shift: 3, count: 1 });
+    assert!(shared.check().is_err());
+}
+
+#[test]
+fn only_a_change_to_what_is_read_or_written_needs_accepting_again() {
+    let template = quest();
+    let mut renamed = template.clone();
+    renamed.name = "Renamed".into();
+    renamed.fields[0].label = "Lives left".into();
+    renamed.fields.reverse();
+    assert_eq!(renamed.material_digest(), template.material_digest());
+    let mut moved = template.clone();
+    moved.fields[0].at += 1;
+    assert_ne!(moved.material_digest(), template.material_digest());
+    let mut widened = template.clone();
+    widened.fields[0].kind = Kind::Number { min: 0, max: 255 };
+    assert_ne!(widened.material_digest(), template.material_digest());
+}
+
+#[test]
+fn a_template_reads_values_and_an_accepted_one_changes_only_their_bytes() {
+    let original = save(3, 135, false);
+    let viewer = SaveDocument::open_with_template(original.clone(), &quest(), false).unwrap();
+    assert_eq!(value(&viewer, "lives"), Value::Number(3));
+    assert_eq!(value(&viewer, "coins"), Value::Number(135));
+    assert_eq!(value(&viewer, "flag"), Value::Toggle(false));
+    assert_eq!(viewer.info().game, "User-defined template");
+    assert!(!viewer.standing().can_edit && viewer.standing().text.contains("accept"));
+    let mut unaccepted = viewer.clone();
+    assert!(matches!(
+        unaccepted.set("lives", &Value::Number(9)),
+        Err(EditError::NotEditable(_))
+    ));
+
+    let mut document = SaveDocument::open_with_template(original.clone(), &quest(), true).unwrap();
+    assert!(document.standing().can_edit);
+    assert!(
+        !document.untried(),
+        "accepted once, not again for every edit"
+    );
+    document.set("lives", &Value::Number(42)).unwrap();
+    document.set("coins", &Value::Number(4321)).unwrap();
+    document.set("flag", &Value::Toggle(true)).unwrap();
+    assert!(matches!(
+        document.set("lives", &Value::Number(100)),
+        Err(EditError::OutOfRange { max: 99, .. })
+    ));
+    let edited = document.finished().unwrap().to_vec();
+    let changed: Vec<usize> = (0..SIZE).filter(|&i| edited[i] != original[i]).collect();
+    assert_eq!(changed, vec![LIVES, COINS, COINS + 1, FLAGS]);
+    assert_eq!(edited[LIVES], 42);
+    assert_eq!(u16::from_le_bytes([edited[COINS], edited[COINS + 1]]), 4321);
+    assert_eq!(
+        edited[FLAGS],
+        original[FLAGS] | 0b1000,
+        "the other bits stay"
+    );
+    let changes = document.changes();
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.label == "COINS" && c.after == "4321")
+    );
+    // Bytes the template does not name cannot be typed in.
+    assert!(matches!(
+        document.set_byte(0x10, 1),
+        Err(EditError::OutsideEditableArea)
+    ));
+}
+
+#[test]
+fn a_value_outside_its_range_or_not_decimal_is_shown_but_not_edited() {
+    let mut template = quest();
+    template.fields.push(TemplateField {
+        encoding: Encoding::Bcd,
+        order: ByteOrder::Big,
+        ..number_field("score", 0x400, 2, 9999)
+    });
+    let mut bytes = save(150, 1, false);
+    bytes[0x400..0x402].copy_from_slice(&[0x12, 0x34]);
+    let mut document = SaveDocument::open_with_template(bytes.clone(), &template, true).unwrap();
+    let field = |document: &SaveDocument, id: &str| {
+        document.fields().into_iter().find(|f| f.id == id).unwrap()
+    };
+    assert_eq!(field(&document, "lives").kind, FieldKind::ReadOnly);
+    assert_eq!(field(&document, "score").value, Value::Number(1234));
+    document.set("score", &Value::Number(9870)).unwrap();
+    assert_eq!(&document.working()[0x400..0x402], &[0x98, 0x70]);
+    bytes[0x400] = 0xAB;
+    let document = SaveDocument::open_with_template(bytes, &template, true).unwrap();
+    assert_eq!(field(&document, "score").kind, FieldKind::ReadOnly);
+}
+
+#[test]
+fn templates_never_take_part_in_recognition_or_replace_a_built_in_format() {
+    let bytes = save(3, 135, false);
+    assert_eq!(
+        SaveDocument::open(bytes.clone()).unwrap_err(),
+        OpenError::Unsupported,
+        "a template is used only when the person picks it"
+    );
+    // A save a built-in format knows keeps that format and its checks.
+    let red = crate::save_editor::tests::red();
+    let mut template = quest();
+    template.recognise.size = red.len() as u64;
+    assert!(matches!(
+        SaveDocument::open_with_template(red, &template, true),
+        Err(OpenError::BuiltIn(_))
+    ));
+    // Wrong size or missing required bytes.
+    let mut short = quest();
+    short.recognise.size = 4096;
+    assert!(matches!(
+        SaveDocument::open_with_template(bytes.clone(), &short, true),
+        Err(OpenError::Template(why)) if why.contains("4096")
+    ));
+    let mut marked = quest();
+    marked.recognise.markers = vec![Marker {
+        at: 0,
+        hex: "51554553".into(),
+    }];
+    assert!(SaveDocument::open_with_template(bytes.clone(), &marked, true).is_err());
+    let mut with_marker = bytes;
+    with_marker[..4].copy_from_slice(b"QUES");
+    SaveDocument::open_with_template(with_marker, &marked, true).unwrap();
+}
+
+#[test]
+fn discovery_finds_a_value_from_what_the_game_showed_and_narrows_with_more_copies() {
+    let samples: Vec<Sample> = [(5, 300), (4, 315), (4, 320)]
+        .iter()
+        .enumerate()
+        .map(|(i, &(lives, coins))| Sample {
+            name: format!("copy {i}"),
+            bytes: save(lives, coins, false),
+        })
+        .collect();
+    // Coins: seen as 300, then 315, then "went up".
+    let found = discovery::search(
+        &samples,
+        &[Clue::Is(300), Clue::Is(315), Clue::Increased],
+        &Shape::ALL,
+        50,
+    )
+    .unwrap();
+    assert_eq!(found.total, 1, "{found:?}");
+    let coins = &found.candidates[0];
+    assert_eq!(
+        (coins.at, coins.shape),
+        (COINS, Shape::new(2, ByteOrder::Little))
+    );
+    assert_eq!(coins.values, vec![300, 315, 320]);
+    assert_eq!(found.skipped.len(), 1, "300 does not fit in one byte");
+    // Lives without a single number: went down, then stayed.
+    let only_moves = discovery::search(
+        &samples,
+        &[Clue::Unknown, Clue::Decreased, Clue::Unchanged],
+        &[Shape::new(1, ByteOrder::Little)],
+        5000,
+    )
+    .unwrap();
+    // Nothing else in these copies went down and then stayed.
+    assert_eq!(
+        only_moves
+            .candidates
+            .iter()
+            .map(|c| c.at)
+            .collect::<Vec<_>>(),
+        vec![LIVES]
+    );
+    // One value seen narrows it to one place.
+    let seen = discovery::search(
+        &samples,
+        &[Clue::Is(5), Clue::Decreased, Clue::Is(4)],
+        &[Shape::new(1, ByteOrder::Little)],
+        50,
+    )
+    .unwrap();
+    assert_eq!(
+        seen.candidates.iter().map(|c| c.at).collect::<Vec<_>>(),
+        vec![LIVES]
+    );
+    // The candidate becomes a value of the template, which reads it back.
+    let mut template = Template::new("Found", SIZE as u64);
+    template.fields.push(coins.field("coins", "Coins"));
+    let document =
+        SaveDocument::open_with_template(samples[2].bytes.clone(), &template, false).unwrap();
+    assert_eq!(value(&document, "coins"), Value::Number(320));
+}
+
+#[test]
+fn discovery_refuses_what_it_cannot_compare_and_skips_shapes_too_small() {
+    let a = Sample {
+        name: "a".into(),
+        bytes: save(1, 300, false),
+    };
+    let mut b = a.clone();
+    b.bytes.truncate(100);
+    assert!(
+        discovery::search(
+            &[a.clone(), b],
+            &[Clue::Is(1), Clue::Changed],
+            &Shape::ALL,
+            9
+        )
+        .is_err()
+    );
+    assert!(discovery::search(&[a.clone()], &[Clue::Is(1)], &Shape::ALL, 9).is_err());
+    let c = Sample {
+        name: "c".into(),
+        bytes: save(1, 301, false),
+    };
+    assert!(
+        discovery::search(
+            &[a.clone(), c.clone()],
+            &[Clue::Changed, Clue::Changed],
+            &Shape::ALL,
+            9
+        )
+        .is_err(),
+        "the first copy has nothing to compare with"
+    );
+    let found =
+        discovery::search(&[a, c], &[Clue::Is(300), Clue::Is(301)], &Shape::ALL, 9).unwrap();
+    assert_eq!(found.skipped.len(), 1, "300 does not fit in one byte");
+    assert!(found.candidates.iter().any(|c| c.at == COINS));
+}
+
+#[test]
+fn discovery_offers_a_single_digit_counter_once_as_format_uncertain() {
+    // 5 then 4 reads the same as plain bytes and as digits: one result,
+    // marked "number format uncertain", not two.
+    let with = |lives: u8| {
+        let mut bytes = vec![0x5Au8; 512];
+        bytes[100] = lives;
+        Sample {
+            name: lives.to_string(),
+            bytes,
+        }
+    };
+    let samples = [with(5), with(4)];
+    let clues = [Clue::Is(5), Clue::Is(4)];
+    let small = |shapes: &[Shape]| {
+        shapes
+            .iter()
+            .copied()
+            .filter(|shape| shape.size == 1)
+            .collect::<Vec<_>>()
+    };
+    let found = discovery::search(&samples, &clues, &small(&Shape::every()), 50).unwrap();
+    assert_eq!(found.total, 1, "{found:?}");
+    let lives = &found.candidates[0];
+    assert_eq!(
+        (lives.at, lives.shape, lives.uncertain),
+        (100, Shape::new(1, ByteOrder::Little), true)
+    );
+    assert!(lives.describe().contains("Number format uncertain"));
+    // Until the format is chosen, 0 to 9 only: written the same either way.
+    let unsure = lives.field("lives", "Lives");
+    assert_eq!(unsure.kind, Kind::Number { min: 0, max: 9 });
+    let mut template = Template::new("Lives", 512);
+    template.fields.push(unsure);
+    template.check().unwrap();
+    let mut document =
+        SaveDocument::open_with_template(samples[1].bytes.clone(), &template, true).unwrap();
+    document.set("lives", &Value::Number(9)).unwrap();
+    assert!(matches!(
+        document.set("lives", &Value::Number(10)),
+        Err(EditError::OutOfRange { max: 9, .. })
+    ));
+    assert_eq!(document.finished().unwrap()[100], 9);
+    // Once chosen, the full range of that format, written its own way.
+    let digits = lives.with_format(true).field("lives", "Lives");
+    assert_eq!(
+        (digits.encoding, digits.kind.clone()),
+        (Encoding::Bcd, Kind::Number { min: 0, max: 99 })
+    );
+    let plain = lives.with_format(false).field("lives", "Lives");
+    assert_eq!(
+        (plain.encoding, plain.kind),
+        (Encoding::Binary, Kind::Number { min: 0, max: 255 })
+    );
+    // Searched for digits alone, it is still found.
+    let digits = discovery::search(&samples, &clues, &small(&Shape::DIGITS), 50).unwrap();
+    assert_eq!(digits.total, 1, "{digits:?}");
+    assert!(digits.candidates[0].shape.digits);
+    assert!(!digits.candidates[0].uncertain);
+}
+
+#[test]
+fn discovery_finds_a_score_kept_as_decimal_digits() {
+    const SCORE: usize = 0x400;
+    // 4 bytes of digits, highest first: 12345 is kept as 00 01 23 45.
+    let with = |score: u32| {
+        let mut bytes = save(3, 300, false);
+        let digits = u32::from_str_radix(&score.to_string(), 16).unwrap();
+        bytes[SCORE..SCORE + 4].copy_from_slice(&digits.to_be_bytes());
+        Sample {
+            name: score.to_string(),
+            bytes,
+        }
+    };
+    let samples = [with(12345), with(12350), with(12990)];
+    let found = discovery::search(
+        &samples,
+        &[Clue::Is(12345), Clue::IncreasedBy(5), Clue::Increased],
+        &Shape::every(),
+        50,
+    )
+    .unwrap();
+    assert_eq!(found.total, 1, "{found:?}");
+    let score = &found.candidates[0];
+    assert_eq!(
+        (score.at, score.shape),
+        (SCORE, Shape::digits(4, ByteOrder::Big))
+    );
+    assert_eq!(score.values, vec![12345, 12350, 12990]);
+    // The exact amount is checked on the numbers, not the stored digits.
+    let wrong = discovery::search(
+        &samples,
+        &[Clue::Is(12345), Clue::IncreasedBy(6), Clue::Increased],
+        &Shape::DIGITS,
+        50,
+    )
+    .unwrap();
+    assert_eq!(wrong.total, 0, "{wrong:?}");
+    // A half-byte above 9 is not a digit.
+    assert_eq!(Shape::digits(1, ByteOrder::Little).read(&[0x4A], 0), None);
+    assert_eq!(
+        Shape::digits(1, ByteOrder::Little).read(&[0x42], 0),
+        Some(42)
+    );
+    // The candidate becomes a decimal-digit value the template reads back.
+    let field = score.field("score", "Score");
+    assert_eq!(field.encoding, Encoding::Bcd);
+    let mut template = Template::new("Found", SIZE as u64);
+    template.fields.push(field);
+    template.check().unwrap();
+    let document =
+        SaveDocument::open_with_template(samples[2].bytes.clone(), &template, false).unwrap();
+    assert_eq!(value(&document, "score"), Value::Number(12990));
+}
+
+#[test]
+fn the_store_keeps_templates_and_acceptances_by_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TemplateStore::at(dir.path().join("save-templates"));
+    assert!(store.list().templates.is_empty());
+    let template = quest();
+    assert!(!store.accepted(&template));
+    let stored = store.save(&template, None).unwrap();
+    assert_eq!(stored.key, "quest-values");
+    let second = store.save(&template, None).unwrap();
+    assert_eq!(second.key, "quest-values-2", "never overwrites another");
+    let mut renamed = template.clone();
+    renamed.fields[0].label = "Lives left".into();
+    store.save(&renamed, Some(&stored.key)).unwrap();
+    store.accept(&template).unwrap();
+    assert!(store.accepted(&renamed), "a new label is not a new layout");
+    let mut moved = template.clone();
+    moved.fields[0].at += 1;
+    assert!(!store.accepted(&moved));
+    // A broken file is reported, not used; a link is not followed.
+    fs::write(store.dir().join("broken.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(&stored.path, store.dir().join("linked.json")).unwrap();
+    let listing = store.list();
+    assert_eq!(listing.templates.len(), 2);
+    assert_eq!(listing.problems.len(), 2, "{:?}", listing.problems);
+    assert_eq!(store.fitting(&save(1, 2, false)).len(), 2);
+    assert!(store.fitting(&[0; 10]).is_empty());
+    assert!(store.save(&template, Some("../escape")).is_err());
+}
+
+struct Closed;
+
+impl QuiescenceProvider for Closed {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        EmulatorQuiescence::Closed
+    }
+}
+
+#[test]
+fn a_saves_game_key_comes_from_its_existing_identity_never_its_name_alone() {
+    use crate::save_continuity::model::{AssociationStrength, SaveIdentity};
+    let mut identity = SaveIdentity::none("test");
+    assert_eq!(commit::game_key(&identity), None);
+    identity.strength = AssociationStrength::NameOnly;
+    assert_eq!(commit::game_key(&identity), None, "a name is only a hint");
+    identity.strength = AssociationStrength::ContentProven;
+    identity.product_code = Some("SLUS-20827".into());
+    assert_eq!(
+        commit::game_key(&identity).as_deref(),
+        Some("product code SLUS-20827")
+    );
+}
+
+#[test]
+fn a_template_edit_is_replaced_with_backup_and_undone_like_any_other() {
+    let home = tempfile::tempdir().unwrap();
+    let saves = home.path().join(".config/retroarch/saves");
+    fs::create_dir_all(&saves).unwrap();
+    fs::write(home.path().join(".config/retroarch/retroarch.cfg"), "").unwrap();
+    let path = saves.join("Quest.srm");
+    let original = save(3, 135, false);
+    fs::write(&path, &original).unwrap();
+    let data = home.path().join("emuwiz");
+    let dirs = commit::Dirs {
+        staging: data.join("staging"),
+        backups: data.join("backups"),
+        receipts: data.join("receipts"),
+    };
+    let roots = DiscoveryRoots::under_home(home.path());
+    assert!(
+        commit::find(&roots).saves.is_empty(),
+        "no built-in format knows it"
+    );
+    // RetroArch's history ties Quest.srm to one game file, and Other.srm (a
+    // different game, the same size) to another.
+    let other = saves.join("Other.srm");
+    fs::write(&other, &original).unwrap();
+    let item = |path: &str| {
+        format!(
+            r#"{{"path":"{path}","label":"","core_path":"/cores/x_libretro.so","core_name":"X","crc32":"","db_name":""}}"#
+        )
+    };
+    let history = home.path().join(".config/retroarch/content_history.lpl");
+    fs::write(
+        home.path().join(".config/retroarch/retroarch.cfg"),
+        format!("content_history_path = \"{}\"\n", history.display()),
+    )
+    .unwrap();
+    fs::write(
+        &history,
+        format!(
+            r#"{{"version":"1.5","items":[{},{}]}}"#,
+            item("/roms/quest/Quest.gb"),
+            item("/roms/other/Other.gb")
+        ),
+    )
+    .unwrap();
+    let store = TemplateStore::at(data.join("save-templates"));
+    let unlinked = store.save(&quest(), None).unwrap();
+    store.accept(&unlinked.template).unwrap();
+    // Fitting the size is not enough: listed, but no template is chosen.
+    let found = commit::find_with(&roots, &store.list().templates);
+    assert_eq!(found.saves.len(), 2);
+    for save in &found.saves {
+        assert_eq!(save.template, None, "{save:?}");
+        assert!(
+            save.game.starts_with("Not linked to a template"),
+            "{save:?}"
+        );
+    }
+    let quest_key = found.saves.iter().find(|s| s.path == path).unwrap();
+    assert_eq!(quest_key.game_key.as_deref(), Some("game file Quest.gb"));
+    // Linked to Quest's game file, it is offered for Quest only.
+    let mut linked = unlinked.template.clone();
+    linked.recognise.games.push("game file Quest.gb".into());
+    let stored = store.save(&linked, Some(&unlinked.key)).unwrap();
+    assert!(
+        store.accepted(&stored.template),
+        "linking a game changes no byte it reads or writes: not asked again"
+    );
+    let found = commit::find_with(&roots, &store.list().templates);
+    let offered = |p: &std::path::Path| found.saves.iter().find(|s| s.path == p).unwrap().clone();
+    assert_eq!(
+        offered(&path).template.as_deref(),
+        Some(stored.key.as_str())
+    );
+    assert_eq!(offered(&path).game, "Quest (user template)");
+    assert_eq!(
+        offered(&other).template,
+        None,
+        "another game of the same size"
+    );
+    fs::remove_file(&other).unwrap();
+    let found = commit::find_with(&roots, &store.list().templates);
+
+    let mut opened = commit::read_with_template(&path, &stored.template, true).unwrap();
+    opened.document.set("lives", &Value::Number(42)).unwrap();
+    let prepared = commit::prepare(&opened, &found, &dirs, &Closed).unwrap();
+    assert!(!prepared.needs_acceptance() && prepared.refusals().is_empty());
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        original,
+        "a preview writes nothing"
+    );
+    commit::apply(&prepared, &dirs, 1000, &Closed).unwrap();
+    let written = fs::read(&path).unwrap();
+    assert_eq!(written[LIVES], 42);
+    let receipt = commit::undoable(&path, &dirs).unwrap();
+    commit::undo(&receipt, &Closed).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
