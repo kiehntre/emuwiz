@@ -50,7 +50,10 @@ metadata priority <provider>[,<provider>...]     highest priority first
 metadata enable|disable <provider>
 metadata mode missing-only|refresh
 metadata key-file thegamesdb|steamgriddb <path>|--clear
-metadata scrape [--platform <id>] [--limit <n>] [--file <game>] [--fields-only] [--queue-artwork]
+metadata scrape [--platform <id>] [--limit <n>] [--offset <n>] [--again] [--file <game>]
+                [--fields-only] [--queue-artwork] [--search-by-file-name]
+    Without --file: the next <n> games (default 200) that have no stored
+    result yet; --again includes games already done; --offset skips games.
 metadata downloads [--limit <n>]                  continue waiting artwork downloads
 metadata show --file <game>
 metadata set --file <game> <field> <value>        a correction that survives every refresh
@@ -58,7 +61,55 @@ metadata unset --file <game> <field>
 metadata set-art --file <game> <kind> <picture>   the picture is read in place, never copied
 metadata unset-art --file <game> <kind>
 metadata confirm|dismiss --file <game> <provider> review a suggestion
-Options: --root <engine folder>, --database <library database>";
+Options: --root <engine folder>, --database <library database>
+
+What a scrape sends, and to whom:
+  hasheous             the game's MD5, SHA-1 and CRC only
+  libretro-thumbnails  the verified catalogue name and the system, as a picture address
+  thegamesdb           a game id from Hasheous, or the verified catalogue name without
+                       its tags plus the platform; your key
+  steamgriddb          a game id from Hasheous, or the verified catalogue name without
+                       its tags; your key
+  romm                 nothing: it reads the RomM library already imported on this machine
+A game that is not verified against a catalogue is looked up by its hashes only.
+Its file name is sent to libretro-thumbnails, thegamesdb and steamgriddb only with
+--search-by-file-name. File paths are never sent.";
+
+/// What each provider receives, for `status`.
+fn sent_to(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Hasheous => "sent: MD5, SHA-1 and CRC only",
+        Provider::LibretroThumbnails => "sent: verified catalogue name + system (picture address)",
+        Provider::TheGamesDb => {
+            "sent: game id from Hasheous, or verified name without tags + platform; your key"
+        }
+        Provider::SteamGridDb => {
+            "sent: game id from Hasheous, or verified name without tags; your key"
+        }
+        Provider::Romm => "sent: nothing",
+        Provider::ScreenScraper => "sent: nothing from the command line",
+        _ => "sent: nothing",
+    }
+}
+
+/// The next games to work on: up to `limit` of `games`, after skipping
+/// `offset` of them and, unless `again`, every game `done` says already has
+/// a stored result. Without this a limited run would pick the same first
+/// games every time.
+fn next_page<T>(
+    games: impl IntoIterator<Item = T>,
+    limit: usize,
+    offset: usize,
+    again: bool,
+    done: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    games
+        .into_iter()
+        .filter(|game| again || !done(game))
+        .skip(offset)
+        .take(limit)
+        .collect()
+}
 
 struct Context {
     root: PathBuf,
@@ -129,7 +180,13 @@ fn status(context: &Context, args: Vec<String>) -> CliResult {
                 "enabled"
             }
         );
+        println!("     {}", sent_to(*provider));
     }
+    println!(
+        "A game that is not verified against a catalogue is looked up by its hashes only; \
+         its file name is sent only with `metadata scrape --search-by-file-name`. \
+         File paths are never sent."
+    );
     let queue = DownloadQueue::new(&context.root).load()?;
     println!(
         "Artwork downloads: {} waiting, {} that cannot be downloaded",
@@ -354,11 +411,23 @@ fn scrape(context: &Context, mut args: Vec<String>) -> CliResult {
             .clamp(1, MAX_SCRAPE_LIMIT),
         None => DEFAULT_SCRAPE_LIMIT,
     };
+    let offset = match take_value(&mut args, "--offset")? {
+        Some(value) => value
+            .parse::<usize>()
+            .map_err(|_| "--offset takes a whole number")?,
+        None => 0,
+    };
+    let again = take_flag(&mut args, "--again");
     let file = take_value(&mut args, "--file")?.map(PathBuf::from);
     let fields_only = take_flag(&mut args, "--fields-only");
     let queue_artwork = take_flag(&mut args, "--queue-artwork");
+    let search_by_file_name = take_flag(&mut args, "--search-by-file-name");
     reject_extra(&args, "scrape")?;
 
+    // One scrape or download run at a time, in any EmuWiz process.
+    let _job = archivefs_core::metadata_engine::EngineLock::try_job(&context.root)?;
+    let policy = load_policy(&context.root)?;
+    let store = MetadataStore::new(&context.root);
     let mut items = Vec::new();
     if let Some(file) = &file {
         items.push(BulkItem {
@@ -371,30 +440,32 @@ fn scrape(context: &Context, mut args: Vec<String>) -> CliResult {
             .as_deref()
             .ok_or("metadata scrape needs the library database")?;
         let database = archivefs_core::Database::open_read_only(database_path)?;
-        for archive in database.load_archives()? {
-            if items.len() >= limit {
-                break;
-            }
-            if platform
+        let wanted = database.load_archives()?.into_iter().filter(|archive| {
+            platform
                 .as_deref()
-                .is_some_and(|wanted| archive.platform.as_deref() != Some(wanted))
-            {
-                continue;
-            }
+                .is_none_or(|wanted| archive.platform.as_deref() == Some(wanted))
+        });
+        // A refresh is meant to ask again, so it does not skip done games.
+        let again = again || policy.mode == ScrapeMode::Refresh;
+        for archive in next_page(wanted, limit, offset, again, |archive| {
+            matches!(store.find(None, &archive.absolute_path), Ok(Some(_)))
+        }) {
             items.push(BulkItem {
                 evidence: evidence_of(&database, &archive),
                 known: KnownFacts::default(),
             });
         }
     }
+    // A file name leaves this machine only when asked for.
+    for item in &mut items {
+        item.evidence.send_unverified_name = search_by_file_name;
+    }
     if items.is_empty() {
         println!("No games to scrape.");
         return Ok(());
     }
 
-    let policy = load_policy(&context.root)?;
     let key_files = load_provider_key_files(&context.root)?;
-    let store = MetadataStore::new(&context.root);
     let assets = AssetCache::new(&context.root);
     let transport = UreqEngineTransport::new();
     let hasheous_transport = HasheousUreq::default();
@@ -477,6 +548,7 @@ fn downloads(context: &Context, mut args: Vec<String>) -> CliResult {
         None => 500,
     };
     reject_extra(&args, "downloads")?;
+    let _job = archivefs_core::metadata_engine::EngineLock::try_job(&context.root)?;
     let assets = AssetCache::new(&context.root);
     let transport = UreqEngineTransport::new();
     let downloader = AssetDownloader::new(&assets, &transport);
@@ -803,6 +875,53 @@ mod tests {
             b"picture",
             "the user's file is untouched"
         );
+    }
+
+    #[test]
+    fn a_limited_run_moves_on_to_games_not_done_yet() {
+        let games = ["a", "b", "c", "d", "e"];
+        let done = |game: &&str| matches!(*game, "a" | "b" | "d");
+        assert_eq!(next_page(games, 2, 0, false, done), vec!["c", "e"]);
+        assert_eq!(next_page(games, 2, 0, true, done), vec!["a", "b"]);
+        assert_eq!(next_page(games, 2, 3, true, done), vec!["d", "e"]);
+        assert_eq!(next_page(games, 1, 1, false, done), vec!["e"]);
+        assert!(next_page(games, 5, 9, true, done).is_empty());
+    }
+
+    #[test]
+    fn a_scrape_does_not_send_a_file_name_unless_asked_and_says_what_is_sent() {
+        let root = tempfile::tempdir().unwrap();
+        let context = Context {
+            root: root.path().to_path_buf(),
+            database: None,
+        };
+        let evidence =
+            evidence_for_file(&context, Path::new("/games/My Private Dump.sfc")).unwrap();
+        assert_eq!(evidence.title_hint.as_deref(), Some("My Private Dump"));
+        assert!(!evidence.send_unverified_name);
+        assert_eq!(evidence.search_title(), None);
+        assert!(USAGE.contains("only with\n--search-by-file-name"));
+        for provider in SCRAPE_PROVIDERS {
+            assert!(sent_to(provider).starts_with("sent: "));
+        }
+        assert!(sent_to(Provider::Hasheous).contains("only"));
+    }
+
+    #[test]
+    fn a_second_scrape_or_download_run_is_refused_while_one_is_working() {
+        let root = tempfile::tempdir().unwrap();
+        let running = archivefs_core::metadata_engine::EngineLock::try_job(root.path()).unwrap();
+        let refused = run_in(root.path(), &["downloads"]).unwrap_err().to_string();
+        assert!(refused.contains("already working"), "{refused}");
+        assert!(run_in(root.path(), &["scrape", "--file", "/games/a.sfc"]).is_err());
+        // Corrections do not wait for a long run.
+        run_in(
+            root.path(),
+            &["set", "--file", "/games/a.sfc", "genre", "Mine"],
+        )
+        .unwrap();
+        drop(running);
+        run_in(root.path(), &["downloads"]).unwrap();
     }
 
     #[test]
