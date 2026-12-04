@@ -496,7 +496,7 @@ impl CpcCatalogueLab {
         &self,
         path: &Path,
         expected_game_key: &str,
-    ) -> Result<crate::dat::tosec_disk_identity::TosecDiskLaunchIdentity, String> {
+    ) -> std::result::Result<crate::dat::tosec_disk_identity::TosecDiskLaunchIdentity, String> {
         crate::launch::tosec_disk_launch::recheck_tosec_disk_identity_in(
             &self.lab.db,
             &self.lab.catalogues,

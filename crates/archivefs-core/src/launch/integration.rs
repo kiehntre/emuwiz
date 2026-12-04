@@ -4492,7 +4492,7 @@ mod tests {
         )
     }
 
-    fn preference_of(plan: &LaunchPlan, adapter: &str) -> CandidatePreference {
+    fn adapter_preference_of(plan: &LaunchPlan, adapter: &str) -> CandidatePreference {
         plan.candidates
             .iter()
             .find(|candidate| {
@@ -4510,11 +4510,11 @@ mod tests {
     fn native_amiberry_is_opt_in_only_for_adf_content() {
         let both = amiga_plan("Amiga", "Game.adf", &["fsuae", "amiberry"]);
         assert_eq!(
-            preference_of(&both, "fsuae"),
+            adapter_preference_of(&both, "fsuae"),
             CandidatePreference::SoleEligible
         );
         assert_eq!(
-            preference_of(&both, "amiberry"),
+            adapter_preference_of(&both, "amiberry"),
             CandidatePreference::Undetermined
         );
         assert!(both.candidates.iter().all(|candidate| {
@@ -4525,7 +4525,7 @@ mod tests {
         }));
         let alone = amiga_plan("Amiga", "Game.ADF", &["amiberry"]);
         assert_eq!(
-            preference_of(&alone, "amiberry"),
+            adapter_preference_of(&alone, "amiberry"),
             CandidatePreference::SoleEligible
         );
         let remembered = build_launch_plan(
@@ -4539,29 +4539,29 @@ mod tests {
             }],
         );
         assert_eq!(
-            preference_of(&remembered, "amiberry"),
+            adapter_preference_of(&remembered, "amiberry"),
             CandidatePreference::Remembered
         );
         // Not ADF content (a WHDLoad archive): unchanged, the two routes
         // still tie for the person to choose, as before #753.
         let whdload = amiga_plan("Amiga", "Game.lha", &["fsuae", "amiberry"]);
         assert_eq!(
-            preference_of(&whdload, "amiberry"),
+            adapter_preference_of(&whdload, "amiberry"),
             CandidatePreference::Undetermined
         );
         assert_eq!(
-            preference_of(&whdload, "fsuae"),
+            adapter_preference_of(&whdload, "fsuae"),
             CandidatePreference::Undetermined
         );
         let whdload_alone = amiga_plan("Amiga", "Game.lha", &["amiberry"]);
         assert_eq!(
-            preference_of(&whdload_alone, "amiberry"),
+            adapter_preference_of(&whdload_alone, "amiberry"),
             CandidatePreference::SoleEligible
         );
         // CD32 media through Amiberry: still automatic.
         let cd32 = amiga_plan("AmigaCD32", "Game.cue", &["amiberry"]);
         assert_eq!(
-            preference_of(&cd32, "amiberry"),
+            adapter_preference_of(&cd32, "amiberry"),
             CandidatePreference::SoleEligible
         );
     }

@@ -264,11 +264,11 @@ fn a_same_size_same_time_swapped_disk_is_refused_before_amiberry_starts() {
         .set_modified(modified)
         .unwrap();
     assert_eq!(fs::metadata(&original).unwrap().len(), bytes.len() as u64);
-    let request = offer(&lab, &emu).expect("the scan record still matches");
-    assert_eq!(
-        click(&lab, &emu, &request).err(),
-        Some(AmiberryAdfRefusal::ContentMismatch)
-    );
+    // An ordinary rewrite in place does not get past the saved evidence: the
+    // identity is refused, so no offer can be made. The digest check on the
+    // launched copy (`launched_copy_matches`, unit-tested) is the second
+    // line, for a swap the saved evidence cannot see.
+    assert!(lab.identity("amiga", "speedball.adf").is_err());
     assert!(!emu.log.exists(), "nothing may start");
     assert_eq!(fs::read(&original).unwrap(), bytes, "the disk is untouched");
 }

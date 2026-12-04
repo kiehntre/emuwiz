@@ -585,6 +585,9 @@ fn a_same_size_same_second_swap_passes_saved_evidence_but_is_refused_at_click_ti
     std::fs::remove_file(&marker).unwrap();
     let original = std::fs::read(&lab.disk).unwrap();
 
+    // What the saved evidence says while the file is still the catalogued one.
+    let saved = lab.recheck(&lab.disk, &lab.game_key).unwrap();
+
     // Another disk of the same size written in place (as `cp -p` does),
     // keeping the modification time.
     let modified = std::fs::metadata(&lab.disk).unwrap().modified().unwrap();
@@ -598,14 +601,21 @@ fn a_same_size_same_second_swap_passes_saved_evidence_but_is_refused_at_click_ti
         .unwrap()
         .set_modified(modified)
         .unwrap();
-    // The saved catalogue evidence cannot see the swap...
-    assert_eq!(
-        lab.recheck(&lab.disk, &lab.game_key).unwrap().game_key,
-        lab.game_key
+    // An ordinary rewrite does not get past the saved evidence, so the
+    // production path refuses the launch...
+    assert!(lab.recheck(&lab.disk, &lab.game_key).is_err());
+    assert!(
+        f.launch_keyed(&profile_id, &executable, &lab.game_key, identify)
+            .is_err()
     );
-    // ...but the launch compares the listed digest with the bytes.
+    assert!(!marker.exists(), "the emulator never ran");
+    // ...and where the saved evidence could not see a swap (its earlier
+    // answer taken as still current), the launch compares the listed digest
+    // with the bytes it reads.
+    let blind =
+        |_: &Path, _: &[u8; 32], _: u64| VerifiedCpcIdentity::from_tosec_match(saved.clone());
     let refused = f
-        .launch_keyed(&profile_id, &executable, &lab.game_key, identify)
+        .launch_keyed(&profile_id, &executable, &lab.game_key, blind)
         .err()
         .unwrap();
     assert!(
