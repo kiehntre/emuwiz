@@ -7749,8 +7749,11 @@ impl Database {
                 ) {
                     unsafe_probe = true;
                 }
+                // A link row not seen this run (its target unavailable or not
+                // checked) keeps its header platform: the link is not the game.
                 if current_source.as_deref() == Some("header_identity")
                     && probe != crate::emulator_environment::FsProbe::Missing
+                    && probe != crate::emulator_environment::FsProbe::Symlink
                     && !matches!(
                         probe,
                         crate::emulator_environment::FsProbe::IoError
@@ -11993,16 +11996,25 @@ fn persist_one_folder(
             .iter()
             .any(|root| archive.path.starts_with(root))
             || areas.is_dropped(&archive.path)
-            || !crate::catalogue_health::observe_owned(
-                owner_root,
-                owner_identity,
-                &archive.path,
-                matches!(
+            || !{
+                let directory = matches!(
                     archive.kind,
                     ArchiveKind::ArcadeSetDirectory | ArchiveKind::ScummVmDirectory
-                ),
-            )
-            .is_present()
+                );
+                crate::catalogue_health::observe_owned(
+                    owner_root,
+                    owner_identity,
+                    &archive.path,
+                    directory,
+                )
+                .is_present()
+                    || (!directory
+                        && crate::catalogue_health::owned_file_link(
+                            owner_root,
+                            owner_identity,
+                            &archive.path,
+                        ))
+            }
         {
             return Err(ArchiveFsError::Database(
                 "positive observation outside safe source ownership".into(),
@@ -12075,8 +12087,15 @@ fn persist_one_folder(
                 identity_platform,
                 IdentityPlatform::PlayStation2 | IdentityPlatform::Wii
             ) {
-                let report =
-                    inspect_catalogued_game_identity(&archive.path, effective_platform.as_deref());
+                // A game reached through a library link is read through it
+                // (read-only; see `TrustedRoots::with_library_links`).
+                let trusted =
+                    crate::safe_read::TrustedRoots::from_paths([&folder.path]).with_library_links();
+                let report = crate::game_identity::inspect_catalogued_game_identity_in_roots(
+                    &archive.path,
+                    effective_platform.as_deref(),
+                    &trusted,
+                );
                 database.persist_identity_report(outcome.archive_id, archive, Some(&report))?;
             } else {
                 // Never replay evidence after an effective platform change.

@@ -265,6 +265,7 @@ pub mod archive_mount_stage;
 pub mod floppy_set_stage;
 pub mod game_identity;
 pub mod ipf_info;
+pub mod scan_links;
 pub mod scummvm_detection;
 pub mod zip_cartridge_stage;
 pub mod zip_floppy_set;
@@ -4874,9 +4875,14 @@ impl Archive {
                 .flatten()
             })?,
         };
-        let metadata = fs::symlink_metadata(path)
-            .ok()
-            .filter(|metadata| metadata.is_file() && !metadata.file_type().is_symlink());
+        // A game file reached through a link is described by its target (the
+        // scanner has already followed the link through `scan_links`, which
+        // checks remote mounts first); the row's path stays the link.
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => fs::metadata(path).ok(),
+            other => other.ok(),
+        }
+        .filter(fs::Metadata::is_file);
         Some(Self {
             path: path.to_path_buf(),
             kind,
@@ -6311,6 +6317,9 @@ pub struct ArchiveScanner<'a> {
     /// present (see
     /// [`ArchiveScanner::with_listed_discs`]).
     listed_discs: HashMap<PathBuf, bool>,
+    /// Follows game-file links (see [`scan_links`]); shared by the whole scan
+    /// so each remote mount is checked at most once.
+    links: std::sync::Mutex<scan_links::LinkResolver>,
 }
 
 // v2 records that stable direct-media classifications are reusable under the
@@ -6552,6 +6561,12 @@ pub struct ArchiveScanDiscovery {
     /// are counted there, not against the source, so one unreadable mount
     /// cannot make the rest of the source partial.
     pub nested_areas: Vec<DiscoveredNestedArea>,
+    /// Links met in source folders that did not become rows, with why
+    /// (broken, looping, unavailable, a linked folder, or folded because the
+    /// game is already listed). Never counted as scan errors.
+    pub links: Vec<scan_links::LinkDiagnostic>,
+    /// Links that became rows, with their resolved targets.
+    pub linked_rows: Vec<scan_links::LinkedRow>,
 }
 
 /// One nested filesystem found inside a source during discovery.
@@ -6643,7 +6658,17 @@ impl<'a> ArchiveScanner<'a> {
             config,
             trusted_nested_areas: Vec::new(),
             listed_discs: HashMap::new(),
+            links: std::sync::Mutex::new(scan_links::LinkResolver::live(None)),
         }
+    }
+
+    /// The bounded availability check used before a link is followed into a
+    /// remote (FUSE or network) mount. Without one, such links are reported
+    /// as not checked and never followed.
+    pub fn with_remote_probe(self, probe: Box<scan_links::RemoteProbe>) -> Self {
+        *self.links.lock().unwrap_or_else(|e| e.into_inner()) =
+            scan_links::LinkResolver::live(Some(probe));
+        self
     }
 
     /// The disc sheets and ISOs already in the library, each with whether it
@@ -6698,6 +6723,12 @@ impl<'a> ArchiveScanner<'a> {
             })
             .collect();
         let mut discovery = ArchiveScanDiscovery::default();
+        {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            for source in &self.config.source_folders {
+                links.trust_mount_of(source);
+            }
+        }
         for (source_index, source) in self.config.source_folders.iter().enumerate() {
             debug!("scanning source folder {}", source.display());
             let source_id = fingerprints.get(source_index).map(|(id, _)| *id);
@@ -6720,6 +6751,7 @@ impl<'a> ArchiveScanner<'a> {
                 &excluded_roots,
             )?;
         }
+        self.fold_linked_rows(&mut discovery);
         discovery.skipped_files.sort_by(|left, right| {
             left.path
                 .cmp(&right.path)
@@ -6931,17 +6963,29 @@ impl<'a> ArchiveScanner<'a> {
                         continue;
                     }
                 };
+                let mut linked = None;
                 if file_type.is_symlink() {
-                    continue;
+                    match self.follow_link(&path, &mut discovery.links) {
+                        Some(row) => linked = Some(row),
+                        None => continue,
+                    }
                 }
+                let is_file = file_type.is_file() || linked.is_some();
                 let mut metadata_error = None;
                 let mut loose_verdict = None;
-                let candidate = if file_type.is_file() {
+                let candidate = if is_file {
                     self.archive_from_fingerprint_or_path(
                         &path,
                         source_root,
                         source_id,
-                        fingerprints,
+                        // A link can be pointed at another file of the same
+                        // size and time, which the stat envelope cannot show,
+                        // so a linked file is always inspected afresh.
+                        if linked.is_some() {
+                            &untrusted_fingerprints
+                        } else {
+                            fingerprints
+                        },
                         &mut discovery.timings,
                         &mut metadata_error,
                         &mut loose_verdict,
@@ -6993,10 +7037,23 @@ impl<'a> ArchiveScanner<'a> {
                     if let Some(index) = area {
                         discovery.nested_areas[index].archives += 1;
                     }
+                    if let Some((stored_target, target)) = linked.take() {
+                        let existing_row = source_id.is_some_and(|id| {
+                            path.strip_prefix(source_root).is_ok_and(|relative| {
+                                fingerprints.contains_key(&(id, relative.to_path_buf()))
+                            })
+                        });
+                        discovery.linked_rows.push(scan_links::LinkedRow {
+                            link: path.clone(),
+                            stored_target,
+                            target,
+                            existing_row,
+                        });
+                    }
                     discovery.archives.push(archive);
                     discovery.timings.candidate_discovery_ns +=
                         candidate_started.elapsed().as_nanos();
-                } else if file_type.is_file() {
+                } else if is_file {
                     discovery.timings.unsupported_files += 1;
                     let extension = path
                         .extension()
@@ -7179,6 +7236,70 @@ impl<'a> ArchiveScanner<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Follows a link met in a source folder. Returns its stored text and
+    /// resolved target when it leads to a regular file; otherwise records
+    /// why in `diagnostics` and returns `None`.
+    fn follow_link(
+        &self,
+        link: &Path,
+        diagnostics: &mut Vec<scan_links::LinkDiagnostic>,
+    ) -> Option<(PathBuf, PathBuf)> {
+        let stored_target = fs::read_link(link).unwrap_or_default();
+        let outcome = {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            match links.resolve(link) {
+                Ok(resolved) if resolved.metadata.is_file() => {
+                    return Some((stored_target, resolved.target));
+                }
+                Ok(resolved) if resolved.metadata.is_dir() => {
+                    scan_links::LinkOutcome::LinkedFolder {
+                        target: resolved.target,
+                    }
+                }
+                Ok(resolved) => scan_links::LinkOutcome::NotAFile {
+                    target: resolved.target,
+                },
+                Err(cause) => scan_links::LinkOutcome::Broken { cause },
+            }
+        };
+        debug!("link not followed: {} ({outcome:?})", link.display());
+        diagnostics.push(scan_links::LinkDiagnostic {
+            link: link.to_path_buf(),
+            stored_target,
+            outcome,
+        });
+        None
+    }
+
+    /// Drops linked rows whose game is already listed: links into a
+    /// configured source folder, and all but one link to the same target.
+    fn fold_linked_rows(&self, discovery: &mut ArchiveScanDiscovery) {
+        if discovery.linked_rows.is_empty() {
+            return;
+        }
+        let resolved_sources: Vec<PathBuf> = {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            self.config
+                .source_folders
+                .iter()
+                .filter_map(|source| links.resolve_path(source))
+                .collect()
+        };
+        let folded = scan_links::fold_linked_rows(&discovery.linked_rows, &resolved_sources);
+        if folded.is_empty() {
+            return;
+        }
+        let dropped: HashSet<&Path> = folded.iter().map(|d| d.link.as_path()).collect();
+        discovery
+            .archives
+            .retain(|archive| !dropped.contains(archive.path.as_path()));
+        discovery
+            .linked_rows
+            .retain(|row| !dropped.contains(row.link.as_path()));
+        discovery.links.extend(folded);
+        discovery.links.sort_by(|a, b| a.link.cmp(&b.link));
+    }
+
     fn archive_from_fingerprint_or_path(
         &self,
         path: &Path,

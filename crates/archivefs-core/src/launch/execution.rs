@@ -831,10 +831,20 @@ fn inspect_and_capture_content_identity(
         )
     })?;
     if metadata.file_type().is_symlink() {
-        return Err(preflight_error(
-            LaunchPreflightErrorKind::ContentIsSymlink,
-            "content path is a symlink",
-        ));
+        // A library link: the game is read through it (never written), and
+        // the identity bound is the opened target's, so the re-check before
+        // spawn compares the game's bytes, not the link. The emulator is
+        // still given the link path, so saves are named after it.
+        if crate::archive_kind(path).is_some_and(|kind| kind.is_mount_input()) {
+            return Err(preflight_error(
+                LaunchPreflightErrorKind::ContentRequiresMount,
+                "content path is an outer archive/mount-input path, not direct content",
+            ));
+        }
+        let opened = linked_content_metadata(path).map_err(|detail| {
+            preflight_error(LaunchPreflightErrorKind::ContentIsSymlink, detail)
+        })?;
+        return Ok(LaunchContentIdentity::capture(&opened));
     }
     if !metadata.is_file() {
         return Err(preflight_error(
@@ -851,6 +861,24 @@ fn inspect_and_capture_content_identity(
     Ok(LaunchContentIdentity::capture(&metadata))
 }
 
+/// The roots a library link at `path` is read under: its own folder, which
+/// the library already owns (the row came from a scan of it). The target may
+/// be anywhere [`crate::scan_links::game_file_target`] allows.
+pub(crate) fn library_link_roots(path: &Path) -> crate::safe_read::TrustedRoots {
+    crate::safe_read::TrustedRoots::from_paths(path.parent()).with_library_links()
+}
+
+/// Opens a linked game file through [`crate::scan_links::game_file_target`]
+/// and returns the opened target's metadata (read from the handle).
+pub(crate) fn linked_content_metadata(path: &Path) -> Result<fs::Metadata, String> {
+    let target = crate::scan_links::game_file_target(path, &library_link_roots(path))
+        .map_err(|refusal| format!("linked game file cannot be used: {}", refusal.detail()))?;
+    target
+        .file
+        .metadata()
+        .map_err(|error| format!("linked game file cannot be used: {error}"))
+}
+
 fn fresh_identity_status(
     content_path: &Path,
     request: &RetroArchLaunchRequest,
@@ -863,8 +891,15 @@ fn fresh_identity_status(
     // catalogue boundary" its own doc comment requires, not a filename
     // guess - the platform hint here is the caller's already-approved
     // identity, never derived from this path's name or extension.
-    let report =
-        inspect_catalogued_game_identity(content_path, Some(&request.expected_platform_id));
+    let report = if fs::symlink_metadata(content_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        crate::game_identity::inspect_catalogued_game_identity_in_roots(
+            content_path,
+            Some(&request.expected_platform_id),
+            &library_link_roots(content_path),
+        )
+    } else {
+        inspect_catalogued_game_identity(content_path, Some(&request.expected_platform_id))
+    };
     let (identity_status, _facts) = canonical_identity_from_game_report(&report);
     match &identity_status {
         CanonicalIdentityStatus::Resolved(resolved) => {

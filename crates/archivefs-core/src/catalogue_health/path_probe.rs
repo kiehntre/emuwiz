@@ -302,6 +302,44 @@ impl BoundRoot {
             true,
         )
     }
+    /// Like [`Self::probe`], but a file row whose path is a link counts as
+    /// present when the link itself sits in this root with no linked folder
+    /// on the way and leads to a regular file; size and time are then the
+    /// target's. A link that does not lead to a file stays a `Symlink`
+    /// observation: never evidence that the game is gone. Remote targets are
+    /// looked at only through `links`, which refuses unchecked mounts.
+    pub(crate) fn probe_row(
+        &self,
+        path: &Path,
+        directory: bool,
+        links: &mut crate::scan_links::LinkResolver,
+    ) -> PathObservation {
+        let observed = self.probe(path, directory);
+        if directory || observed.probe != FsProbe::Symlink {
+            return observed;
+        }
+        let Some(parent) = path.parent() else {
+            return observed;
+        };
+        if parent != self.path && !self.probe(parent, true).is_present() {
+            return observed;
+        }
+        match links.resolve(path) {
+            Ok(resolved) if resolved.metadata.is_file() => {
+                use std::os::unix::fs::MetadataExt;
+                let m = &resolved.metadata;
+                let mut present = unsafe_observation();
+                present.probe = FsProbe::PresentFile;
+                present.size = Some(m.len());
+                present.modified = Some(m.mtime());
+                present.modified_ns = Some(m.mtime_nsec());
+                present.binding.push((m.dev(), m.ino()));
+                present
+            }
+            _ => observed,
+        }
+    }
+
     pub(crate) fn probe(&self, path: &Path, directory: bool) -> PathObservation {
         let first = observation(self.target(path, false), directory);
         let second = observation(self.target(path, false), directory);

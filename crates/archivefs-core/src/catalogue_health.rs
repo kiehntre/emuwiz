@@ -315,6 +315,25 @@ pub(crate) fn observe_owned(
     bound.probe(path, directory)
 }
 
+/// A library row reached through a file link: the link itself sits inside
+/// the owned root with no linked folder on the way (the same strict lookup as
+/// for a plain file), and it leads to a regular file. The target is described
+/// by the scanner, which followed the link through [`crate::scan_links`].
+pub(crate) fn owned_file_link(root: &Path, identity: Option<(u64, u64)>, path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if !path.starts_with(root) || path == root {
+        return false;
+    }
+    if parent != root && !observe_owned(root, identity, parent, true).is_present() {
+        return false;
+    }
+    observe_owned(root, identity, path, false).probe == FsProbe::Symlink
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
 impl PathObservation {
     /// The fail-closed observation: unknown, never evidence of absence.
     pub(crate) fn unsafe_observation() -> Self {
@@ -515,6 +534,10 @@ pub fn preview_catalogue_health(
             (s.source_id, (configured, available))
         })
         .collect();
+    let mut links = crate::scan_links::LinkResolver::live(None);
+    for source in &sources {
+        links.trust_mount_of(&source.root);
+    }
     let mut observations: Vec<_> = archives
         .iter()
         .map(|a| {
@@ -535,9 +558,10 @@ pub fn preview_catalogue_health(
             bound_roots
                 .get(&a.source_folder_id)
                 .map(|root| {
-                    root.probe(
+                    root.probe_row(
                         &a.absolute_path,
                         crate::archive_kind_is_directory_item(&a.archive_kind),
+                        &mut links,
                     )
                 })
                 .unwrap_or_else(path_probe::unsafe_observation)

@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension};
@@ -56,6 +56,13 @@ pub enum MissingClassification {
     /// An old location of a file another row now lists, proven the same file
     /// (see the module docs). Accepted by the forget operation.
     ProvenDuplicate,
+    /// A record of a source folder that has been removed from the library,
+    /// whose file is gone from its old path and from the same relative path in
+    /// every configured source, and which carries no identity, collection or
+    /// manual state. Accepted by the forget operation only when removed-source
+    /// records were asked for. Removal rests on those facts, never on a name or
+    /// size match.
+    RemovedSourceAbsent,
     PossiblyMoved,
     SourceUnavailable,
     ScanIncomplete,
@@ -165,6 +172,7 @@ pub struct ForgetMissingCounts {
     pub total: usize,
     pub confirmed_missing: usize,
     pub proven_duplicate: usize,
+    pub removed_source_absent: usize,
     pub possibly_moved: usize,
     pub source_unavailable: usize,
     pub scan_incomplete: usize,
@@ -186,6 +194,17 @@ pub struct ForgetMissingPlan {
     epoch: i64,
     configured_roots: Vec<PathBuf>,
     proofs: Option<BTreeMap<i64, DuplicateProof>>,
+    removed_sources: bool,
+}
+
+/// A removable entry's classification (see [`ForgetMissingPlan::removable`]).
+fn is_removable(classification: MissingClassification) -> bool {
+    matches!(
+        classification,
+        MissingClassification::ConfirmedMissing
+            | MissingClassification::ProvenDuplicate
+            | MissingClassification::RemovedSourceAbsent
+    )
 }
 
 impl ForgetMissingPlan {
@@ -195,14 +214,12 @@ impl ForgetMissingPlan {
             .filter(|e| e.classification == MissingClassification::ConfirmedMissing)
     }
 
-    /// Every row the forget removes: confirmed missing and proven duplicates.
+    /// Every row the forget removes: confirmed missing, proven duplicates and
+    /// (when asked for) absent records of removed sources.
     pub fn removable(&self) -> impl Iterator<Item = &ForgetMissingEntry> {
-        self.entries.iter().filter(|e| {
-            matches!(
-                e.classification,
-                MissingClassification::ConfirmedMissing | MissingClassification::ProvenDuplicate
-            )
-        })
+        self.entries
+            .iter()
+            .filter(|e| is_removable(e.classification))
     }
 
     /// Identifies exactly this reviewed selection (the removable rows, their
@@ -217,10 +234,15 @@ impl ForgetMissingPlan {
                 hash.update(by.archive_id.to_le_bytes());
                 hash.update(by.absolute_path.as_os_str().as_bytes());
             }
-            let ev = e.evidence.as_ref().expect("confirmed rows carry evidence");
             hash.update(e.archive_id.to_le_bytes());
             hash.update(e.source_folder_id.to_le_bytes());
             hash.update(e.absolute_path.as_os_str().as_bytes());
+            let Some(ev) = e.evidence.as_ref() else {
+                // A removed source's record has no scan evidence; its
+                // classification is part of the selection.
+                hash.update(b"removed-source");
+                continue;
+            };
             hash.update(ev.scan_run_id.to_le_bytes());
             hash.update(ev.source_generation.to_le_bytes());
             hash.update(ev.missing_recorded_at.as_bytes());
@@ -310,7 +332,20 @@ impl Database {
         &self,
         configured_roots: &[PathBuf],
     ) -> Result<ForgetMissingPlan> {
-        self.preview_forget_missing_inner(configured_roots, None)
+        self.preview_forget_missing_inner(configured_roots, None, false)
+    }
+
+    /// The consolidated library clean-up preview: confirmed missing records,
+    /// proven duplicates from `proofs` when given, and, when
+    /// `removed_sources` is set, absent records of removed source folders
+    /// (see [`MissingClassification::RemovedSourceAbsent`]). Read-only.
+    pub fn preview_forget_missing_for_cleanup(
+        &self,
+        configured_roots: &[PathBuf],
+        proofs: Option<BTreeMap<i64, DuplicateProof>>,
+        removed_sources: bool,
+    ) -> Result<ForgetMissingPlan> {
+        self.preview_forget_missing_inner(configured_roots, proofs, removed_sources)
     }
 
     /// [`Self::preview_forget_confirmed_missing`] that also selects proven
@@ -321,13 +356,14 @@ impl Database {
         configured_roots: &[PathBuf],
         proofs: BTreeMap<i64, DuplicateProof>,
     ) -> Result<ForgetMissingPlan> {
-        self.preview_forget_missing_inner(configured_roots, Some(proofs))
+        self.preview_forget_missing_inner(configured_roots, Some(proofs), false)
     }
 
     fn preview_forget_missing_inner(
         &self,
         configured_roots: &[PathBuf],
         proofs: Option<BTreeMap<i64, DuplicateProof>>,
+        removed_sources: bool,
     ) -> Result<ForgetMissingPlan> {
         let report = preview_catalogue_health(self, configured_roots)?;
         let epoch = report.epoch.ok_or_else(|| {
@@ -387,6 +423,10 @@ impl Database {
                 )
             })
             .map(|row| (row.archive.id, &row.archive))
+            .collect();
+        let present_by_path: HashMap<&Path, &crate::PersistedArchive> = present
+            .values()
+            .map(|archive| (archive.absolute_path.as_path(), *archive))
             .collect();
         let mut counts = ForgetMissingCounts::default();
         let mut entries = Vec::new();
@@ -461,6 +501,12 @@ impl Database {
                     ),
                     None,
                 ),
+                CatalogueHealth::OrphanedSource if removed_sources => {
+                    let (classification, reason, by) =
+                        self.classify_removed_source_row(a, configured_roots, &present_by_path)?;
+                    replaced_by = by;
+                    (classification, reason, None)
+                }
                 CatalogueHealth::OrphanedSource => (
                     MissingClassification::SourceUnavailable,
                     "the owning source is no longer configured".into(),
@@ -480,6 +526,7 @@ impl Database {
             match classification {
                 MissingClassification::ConfirmedMissing => counts.confirmed_missing += 1,
                 MissingClassification::ProvenDuplicate => counts.proven_duplicate += 1,
+                MissingClassification::RemovedSourceAbsent => counts.removed_source_absent += 1,
                 MissingClassification::PossiblyMoved => counts.possibly_moved += 1,
                 MissingClassification::SourceUnavailable => counts.source_unavailable += 1,
                 MissingClassification::ScanIncomplete => counts.scan_incomplete += 1,
@@ -489,10 +536,7 @@ impl Database {
                     continue;
                 }
             }
-            let confirmed = matches!(
-                classification,
-                MissingClassification::ConfirmedMissing | MissingClassification::ProvenDuplicate
-            );
+            let confirmed = is_removable(classification);
             let removes = if confirmed {
                 self.related_rows(a.id)?
             } else {
@@ -536,7 +580,128 @@ impl Database {
             epoch,
             configured_roots: configured_roots.to_vec(),
             proofs,
+            removed_sources,
         })
+    }
+
+    /// Classifies one record of a source that is no longer configured. Only a
+    /// source removed from the library (not one merely unavailable) qualifies;
+    /// the record must be absent at its old path and at the same relative path
+    /// in every configured source, and carry no kept state. A listed file at
+    /// the same relative path with the same size is reported as the likely
+    /// new location, for information only.
+    fn classify_removed_source_row(
+        &self,
+        a: &crate::PersistedArchive,
+        configured_roots: &[PathBuf],
+        present_by_path: &HashMap<&Path, &crate::PersistedArchive>,
+    ) -> Result<(MissingClassification, String, Option<ReplacedBy>)> {
+        use MissingClassification::{RemovedSourceAbsent, ReviewRequired, SourceUnavailable};
+        let removed: bool = self
+            .connection
+            .query_row(
+                "SELECT removed_from_config_at IS NOT NULL FROM source_folders WHERE id=?1",
+                [a.source_folder_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| db_error("read source removal", e))?
+            .unwrap_or(false);
+        if !removed {
+            return Ok((
+                SourceUnavailable,
+                "the owning source is no longer configured".into(),
+                None,
+            ));
+        }
+        match fs::symlink_metadata(&a.absolute_path) {
+            Ok(_) => {
+                return Ok((
+                    ReviewRequired,
+                    "the source was removed, but something is still at the old path; kept".into(),
+                    None,
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Ok((
+                    SourceUnavailable,
+                    format!("the old path could not be checked ({error}); kept"),
+                    None,
+                ));
+            }
+        }
+        let kept = self.kept_state(a.id)?;
+        if !kept.is_empty() {
+            return Ok((
+                ReviewRequired,
+                format!(
+                    "a record of a removed source that carries {}; kept for review",
+                    kept.join(", ")
+                ),
+                None,
+            ));
+        }
+        let mut likely = None;
+        for root in configured_roots {
+            let mapped = root.join(&a.relative_path);
+            match fs::symlink_metadata(&mapped) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Ok((
+                        SourceUnavailable,
+                        format!("{} could not be checked ({error}); kept", mapped.display()),
+                        None,
+                    ));
+                }
+                Ok(_) => match present_by_path.get(mapped.as_path()) {
+                    Some(by) if a.size_bytes.is_some() && by.size_bytes == a.size_bytes => {
+                        likely = Some(ReplacedBy {
+                            archive_id: by.id,
+                            absolute_path: by.absolute_path.clone(),
+                            proof: "likely new location: same relative path in a configured \
+                                    source, same size (information only, not proof)"
+                                .into(),
+                        });
+                        break;
+                    }
+                    Some(by) => {
+                        return Ok((
+                            ReviewRequired,
+                            format!(
+                                "{} is listed at the same relative path but differs in size; \
+                                 kept for review",
+                                by.absolute_path.display()
+                            ),
+                            None,
+                        ));
+                    }
+                    None => {
+                        return Ok((
+                            ReviewRequired,
+                            format!(
+                                "{} exists at the same relative path but is not listed as a \
+                                 game; kept for review",
+                                mapped.display()
+                            ),
+                            None,
+                        ));
+                    }
+                },
+            }
+        }
+        let reason = match &likely {
+            Some(by) => format!(
+                "the source was removed and the file is gone from its old path; it carries no \
+                 kept state; {} is listed now",
+                by.absolute_path.display()
+            ),
+            None => "the source was removed and the file is gone from its old path and from \
+                     the same relative path in every configured source; it carries no kept \
+                     state"
+                .into(),
+        };
+        Ok((RemovedSourceAbsent, reason, likely))
     }
 
     /// What `id` carries beyond automatic scan state, by plain name. A proven
@@ -596,8 +761,11 @@ impl Database {
                 receipt_path: None,
             });
         }
-        let fresh =
-            self.preview_forget_missing_inner(&plan.configured_roots, plan.proofs.clone())?;
+        let fresh = self.preview_forget_missing_inner(
+            &plan.configured_roots,
+            plan.proofs.clone(),
+            plan.removed_sources,
+        )?;
         if fresh.epoch != plan.epoch || fresh.token() != plan.token() {
             return Err(stale(
                 "the library changed since the preview; preview again",
@@ -658,6 +826,10 @@ impl Database {
         }
         let mut checked = HashSet::new();
         for e in selected {
+            if e.classification == MissingClassification::RemovedSourceAbsent {
+                recheck_removed_source_row(&tx, e, &plan.configured_roots)?;
+                continue;
+            }
             let ev = e.evidence.as_ref().expect("confirmed rows carry evidence");
             if checked.insert(e.source_folder_id) {
                 let binding = SourceRootBinding::inspect(&e.source_path)
@@ -750,6 +922,9 @@ impl Database {
         }
         // Last look before commit: sources must still be what the plan used.
         for e in selected {
+            if e.classification == MissingClassification::RemovedSourceAbsent {
+                continue;
+            }
             if BoundRoot::open(&e.source_path).map(|r| r.identity)
                 != source_root_identity(&e.source_path)
             {
@@ -817,7 +992,9 @@ impl Database {
             }
             let source = row[src_i].as_i64().unwrap_or(-1);
             if !exists(
-                "SELECT EXISTS(SELECT 1 FROM source_folders WHERE id=?1 AND removed_from_config_at IS NULL)",
+                // A record of a removed source is restored to that (still
+                // removed) source exactly as it was.
+                "SELECT EXISTS(SELECT 1 FROM source_folders WHERE id=?1)",
                 &[&source],
             )? {
                 return Err(ArchiveFsError::Database(format!(
@@ -903,6 +1080,68 @@ const CHILD_TABLES: [&str; 5] = [
     "platform_assignments",
     "archive_scan_observations",
 ];
+
+/// In-transaction re-check of a removed source's record: unchanged, its
+/// source still removed, still absent at the old path and at every mapped
+/// path (or the likely new location unchanged and present), no kept state.
+fn recheck_removed_source_row(
+    tx: &rusqlite::Transaction<'_>,
+    e: &ForgetMissingEntry,
+    configured_roots: &[PathBuf],
+) -> Result<()> {
+    let current: Option<(Vec<u8>, Vec<u8>, i64, bool)> = tx
+        .query_row(
+            "SELECT a.absolute_path_cached, CAST(a.relative_path AS BLOB), a.source_folder_id, \
+             s.removed_from_config_at IS NOT NULL \
+             FROM archives a JOIN source_folders s ON s.id=a.source_folder_id WHERE a.id=?1",
+            [e.archive_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| db_error("revalidate removed-source row", e))?;
+    let Some((path, relative, source, removed)) = current else {
+        return Err(stale("an entry no longer exists"));
+    };
+    if path != e.absolute_path.as_os_str().as_bytes() || source != e.source_folder_id || !removed {
+        return Err(stale("an entry changed since the preview"));
+    }
+    if fs::symlink_metadata(&e.absolute_path).is_ok() {
+        return Err(stale("a file reappeared since the preview"));
+    }
+    let relative = PathBuf::from(std::ffi::OsString::from_vec(relative));
+    for root in configured_roots {
+        let mapped = root.join(&relative);
+        let listed = e
+            .replaced_by
+            .as_ref()
+            .is_some_and(|by| by.absolute_path == mapped);
+        if fs::symlink_metadata(&mapped).is_ok() != listed {
+            return Err(stale("a file at a mapped path changed since the preview"));
+        }
+    }
+    if let Some(by) = &e.replaced_by {
+        let flag: Option<Option<String>> = tx
+            .query_row(
+                "SELECT last_verified_missing_at FROM archives WHERE id=?1 AND absolute_path_cached=?2",
+                rusqlite::params![by.archive_id, by.absolute_path.as_os_str().as_bytes()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| db_error("revalidate likely location", e))?;
+        if !matches!(flag, Some(None)) {
+            return Err(stale("the listed new location changed since the preview"));
+        }
+    }
+    for (what, sql) in KEPT_STATE {
+        let n: i64 = tx
+            .query_row(sql, [e.archive_id], |r| r.get(0))
+            .map_err(|e| db_error("revalidate kept state", e))?;
+        if n > 0 {
+            return Err(stale(&format!("an entry now carries {what}")));
+        }
+    }
+    Ok(())
+}
 
 fn classify_absent(
     flag: Option<&str>,
