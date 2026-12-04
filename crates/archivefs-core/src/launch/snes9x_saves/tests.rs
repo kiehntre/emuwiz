@@ -1461,3 +1461,28 @@ fn an_export_to_a_folder_asks_before_replacing_and_before_writing_beside_the_gam
         ));
     }
 }
+
+#[test]
+fn an_export_to_a_folder_keeps_the_clock_beside_the_battery_save() {
+    use crate::launch::standalone_save_export::ExportDone;
+    let f = Fixture::new();
+    let (_, inside) = seeded(&f);
+    fs::write(inside.with_extension("rtc"), b"clock").unwrap();
+    let chosen = f.root.join("chosen");
+    let folders = StandaloneFolders {
+        battery: chosen.join("sram"),
+        states: chosen.join("states"),
+    };
+    let done = export_saves_to(&f.rom, "snes:abc", &f.roots, &folders, false, false).unwrap();
+    assert_eq!(
+        done,
+        [
+            ExportDone::Written(chosen.join("sram/Game (USA).srm")),
+            ExportDone::Written(chosen.join("sram/Game (USA).rtc")),
+        ]
+    );
+    assert_eq!(
+        fs::read(chosen.join("sram/Game (USA).rtc")).unwrap(),
+        b"clock"
+    );
+}

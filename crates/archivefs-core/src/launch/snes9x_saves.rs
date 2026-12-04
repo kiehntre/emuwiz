@@ -1399,17 +1399,18 @@ pub fn export_saves_to(
 > {
     use super::standalone_save_export::{ExportStopped, SaveExport, export_save_to};
     let save_dir = save_folder(game_key, roots);
-    let files: Vec<(OsString, &Path)> =
-        std::iter::once(named(rom, "srm").map(|n| (n, &*folders.battery)))
-            .chain(
-                STATE_SLOTS
-                    .map(|slot| named(rom, &format!("{slot:03}")).map(|n| (n, &*folders.states))),
-            )
-            .flatten()
-            .filter(|(name, _)| {
-                fs::symlink_metadata(save_dir.join(name)).is_ok_and(|meta| meta.is_file())
-            })
-            .collect();
+    let files: Vec<(OsString, &Path)> = BATTERY_FILES
+        .iter()
+        .map(|extension| named(rom, extension).map(|n| (n, &*folders.battery)))
+        .chain(
+            STATE_SLOTS
+                .map(|slot| named(rom, &format!("{slot:03}")).map(|n| (n, &*folders.states))),
+        )
+        .flatten()
+        .filter(|(name, _)| {
+            fs::symlink_metadata(save_dir.join(name)).is_ok_and(|meta| meta.is_file())
+        })
+        .collect();
     if files.is_empty() {
         return Err(ExportStopped::Refused(
             "EmuWiz has no save for this game yet. Nothing was changed.".into(),
