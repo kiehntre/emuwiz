@@ -1,0 +1,291 @@
+use archivefs_memscan::{
+    BackendError, BackendReport, Capabilities, ContentIdentity, FrameCount, ReadReply, Region,
+};
+
+use super::*;
+
+/// A backend that is only ever held.
+struct Nothing(Capabilities);
+
+impl MemoryBackend for Nothing {
+    fn probe(&mut self) -> Result<BackendReport, BackendError> {
+        Err(BackendError::NotRunning)
+    }
+    fn regions(&self) -> &[Region] {
+        &[]
+    }
+    fn capabilities(&self) -> &Capabilities {
+        &self.0
+    }
+    fn identity(&mut self) -> Result<ContentIdentity, BackendError> {
+        Err(BackendError::NotRunning)
+    }
+    fn read(&mut self, _: u64, _: usize) -> Result<ReadReply, BackendError> {
+        Err(BackendError::NotRunning)
+    }
+    fn frame_count(&mut self) -> Result<Option<FrameCount>, BackendError> {
+        Ok(None)
+    }
+    fn is_paused(&mut self) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+    fn pause(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+    fn resume(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+    fn frame_advance(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+}
+
+/// An "emulator" that is a shell script: it writes `ready` in scratch and
+/// leaves when `quit` appears there.
+struct Script {
+    script: &'static str,
+    socket: Option<PathBuf>,
+    polite: bool,
+    ready_file: &'static str,
+}
+
+impl Script {
+    fn new(script: &'static str) -> Self {
+        Script {
+            script,
+            socket: None,
+            polite: false,
+            ready_file: "ready",
+        }
+    }
+}
+
+const WAITS_FOR_QUIT: &str =
+    "env > env.txt; echo $$ > pid; : > ready; while [ ! -e quit ]; do sleep 0.05; done";
+const NEVER_LEAVES: &str = "echo $$ > pid; : > ready; exec sleep 600";
+
+impl StandaloneEmulator for Script {
+    type Backend = Nothing;
+
+    fn prepare(
+        &mut self,
+        scratch: &Path,
+        _content: &Path,
+        _saves: SaveChoice,
+    ) -> Result<LaunchPlan, String> {
+        Ok(LaunchPlan {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), self.script.into()],
+            environment: vec![("EMULATOR_OWN".into(), "1".into())],
+            sockets: vec![
+                self.socket
+                    .clone()
+                    .unwrap_or_else(|| scratch.join("run/emulator.sock")),
+            ],
+        })
+    }
+
+    fn connect(&mut self, scratch: &Path, _deadline: Instant) -> Result<Nothing, String> {
+        if scratch.join(self.ready_file).exists() {
+            Ok(Nothing(Capabilities::untested()))
+        } else {
+            Err("no ready file yet".into())
+        }
+    }
+
+    fn ask_to_quit(&mut self, _backend: &mut Nothing) -> Result<(), String> {
+        if self.polite {
+            Ok(())
+        } else {
+            Err("this emulator has no quit command".into())
+        }
+    }
+}
+
+fn waits() -> Waits {
+    Waits {
+        connect: Duration::from_secs(5),
+        quit: Duration::from_secs(3),
+        term: Duration::from_secs(3),
+    }
+}
+
+fn start(tmp: &Path, emulator: Script) -> Result<StandaloneSession<Script>, String> {
+    let environment = Environment {
+        display: Some(":77".into()),
+        xauthority: Some("relative/cookie".into()),
+        path: "/usr/bin:/bin".into(),
+        ..Environment::default()
+    };
+    StandaloneSession::start(
+        emulator,
+        tmp,
+        Path::new("/game.iso"),
+        SaveChoice::Fresh,
+        &environment,
+        waits(),
+    )
+}
+
+fn alive(pid: i32) -> bool {
+    // A stopped child of ours has been reaped, so its pid is gone.
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn pid_of(session: &StandaloneSession<Script>) -> i32 {
+    std::fs::read_to_string(session.scratch_root().join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir).unwrap().next().is_none()
+}
+
+#[test]
+fn a_session_starts_in_scratch_with_nothing_inherited_and_closes_politely() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut emulator = Script::new(WAITS_FOR_QUIT);
+    emulator.polite = true;
+    let mut session = start(tmp.path(), emulator).unwrap();
+    let root = session.scratch_root();
+    assert!(root.starts_with(tmp.path()) && session.folder().starts_with(tmp.path()));
+    assert!(!session.child_exited());
+    let pid = pid_of(&session);
+
+    let env = std::fs::read_to_string(root.join("env.txt")).unwrap();
+    let mut names: Vec<&str> = env.lines().filter_map(|l| l.split('=').next()).collect();
+    names.retain(|n| !["PWD", "SHLVL", "_", "OLDPWD"].contains(n));
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "DISPLAY",
+            "EMULATOR_OWN",
+            "HOME",
+            "PATH",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME"
+        ],
+        "a relative XAUTHORITY is dropped; nothing of ours leaks in"
+    );
+    assert!(env.contains(&format!("HOME={}", root.join("home").display())));
+
+    // The polite quit: the script leaves when asked.
+    std::fs::write(root.join("quit"), b"").unwrap();
+    let closed = session.close();
+    assert!(closed.quit_cleanly && !closed.forced);
+    assert!(matches!(closed.scratch, Discard::Removed { .. }));
+    assert!(!alive(pid));
+    assert!(empty(tmp.path()));
+}
+
+#[test]
+fn an_emulator_that_will_not_quit_is_stopped_and_only_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = start(tmp.path(), Script::new(NEVER_LEAVES)).unwrap();
+    let pid = pid_of(&session);
+    assert!(alive(pid));
+    let closed = session.close();
+    assert!(closed.forced && !closed.quit_cleanly);
+    assert!(!alive(pid));
+    assert!(empty(tmp.path()));
+}
+
+#[test]
+fn a_session_let_go_of_without_closing_still_stops_its_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = start(tmp.path(), Script::new(NEVER_LEAVES)).unwrap();
+    let pid = pid_of(&session);
+    drop(session);
+    assert!(!alive(pid));
+}
+
+#[test]
+fn a_socket_outside_the_session_folder_starts_nothing() {
+    for socket in ["/tmp/emulator.sock", "relative.sock"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut emulator = Script::new(": > started; sleep 600");
+        emulator.socket = Some(socket.into());
+        let why = start(tmp.path(), emulator).err().unwrap();
+        assert!(why.contains("outside the session's own folder"), "{why}");
+        assert!(empty(tmp.path()), "nothing ran and nothing is left");
+    }
+    // Stepping out with `..` is outside too.
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(!inside(tmp.path(), &tmp.path().join("a/../../b.sock")));
+    assert!(!inside(tmp.path(), tmp.path()));
+    assert!(inside(tmp.path(), &tmp.path().join("run/a.sock")));
+}
+
+#[test]
+fn an_emulator_that_never_becomes_ready_is_stopped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut emulator = Script::new("echo $$ > ../pid-outside; exec sleep 600");
+    emulator.ready_file = "never";
+    let mut waits = waits();
+    waits.connect = Duration::from_millis(600);
+    let why = StandaloneSession::start(
+        emulator,
+        tmp.path(),
+        Path::new("/game.iso"),
+        SaveChoice::Fresh,
+        &Environment::default(),
+        waits,
+    )
+    .err()
+    .unwrap();
+    assert!(why.contains("did not become ready"), "{why}");
+    assert!(empty(tmp.path()));
+}
+
+#[test]
+fn an_emulator_that_closes_by_itself_is_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut emulator = Script::new("exit 3");
+    emulator.ready_file = "never";
+    let why = start(tmp.path(), emulator).err().unwrap();
+    assert!(why.contains("closed by itself"), "{why}");
+    assert!(empty(tmp.path()));
+}
+
+#[test]
+fn a_save_is_brought_in_as_a_copy_and_the_original_is_untouched() {
+    use std::os::unix::fs::MetadataExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let (theirs, ours) = (tmp.path().join("theirs"), tmp.path().join("ours"));
+    std::fs::create_dir_all(&theirs).unwrap();
+    std::fs::create_dir_all(&ours).unwrap();
+    let card = theirs.join("Mcd001.ps2");
+    std::fs::write(&card, b"the player's card").unwrap();
+    let before = std::fs::metadata(&card).unwrap();
+
+    let copy = bring_copy(&card, &ours, "Mcd001.ps2").unwrap();
+    assert_eq!(copy, ours.join("Mcd001.ps2"));
+    assert_eq!(std::fs::read(&copy).unwrap(), b"the player's card");
+    assert_eq!(std::fs::metadata(&copy).unwrap().mode() & 0o777, 0o600);
+    // The session plays on the copy; the original does not move.
+    std::fs::write(&copy, b"changed in the session").unwrap();
+    let after = std::fs::metadata(&card).unwrap();
+    assert_eq!(std::fs::read(&card).unwrap(), b"the player's card");
+    assert_eq!(
+        (after.mtime(), after.mtime_nsec(), after.ino()),
+        (before.mtime(), before.mtime_nsec(), before.ino())
+    );
+
+    // Never over an existing file, never through a link, never out of the folder.
+    assert!(bring_copy(&card, &ours, "Mcd001.ps2").is_err());
+    assert_eq!(std::fs::read(&copy).unwrap(), b"changed in the session");
+    let link = theirs.join("link.ps2");
+    std::os::unix::fs::symlink(&card, &link).unwrap();
+    assert!(bring_copy(&link, &ours, "link.ps2").is_err());
+    assert!(!ours.join("link.ps2").exists());
+    for name in ["../out.ps2", "a/b.ps2", "", ".hidden"] {
+        assert!(bring_copy(&card, &ours, name).is_err(), "{name:?}");
+    }
+    assert!(bring_copy(&theirs, &ours, "folder").is_err());
+    assert!(bring_copy(&theirs.join("missing"), &ours, "missing").is_err());
+}
