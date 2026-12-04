@@ -1862,6 +1862,11 @@ impl App {
                 // The RomM title, if EmuWiz changed it for this rename.
                 self.start_romm_title(romm_title::RommTitleAction::AfterUndo { transaction_id });
             }
+            if kind == CanonicalOrganisationJobKind::Rollback {
+                // The games are back at their earlier paths: read them again,
+                // wherever the Undo was started (this page or History).
+                self.game_rename.reload_pending = true;
+            }
             self.activity.finish(
                 job.id,
                 match kind {

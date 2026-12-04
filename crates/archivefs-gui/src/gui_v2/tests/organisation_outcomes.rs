@@ -1190,3 +1190,100 @@ fn a_bound_organisation_is_selected_by_its_history_row_after_a_restart_and_undon
     );
     assert!(!page_offers_undo(page));
 }
+
+/// Owner 2026-12-04: Undo works on History itself, with no hand-off to
+/// Quick Rename. History → Preview undo → Confirm → result on the row, by
+/// the Organisation page's own Undo job, and the library is read again.
+#[test]
+fn history_undoes_an_organisation_itself_and_marks_its_row() {
+    use super::super::history_view::ORGANISATION_UNDO_CONFIRM;
+    let fixture = disposable();
+    let (db_path, archive_id, source, destination, outcome, transaction) =
+        bound_organisation_apply(&fixture);
+    let id = transaction.transaction_id.clone();
+    {
+        let context = egui::Context::default();
+        let mut app = fixture_app(&context);
+        app.canonical_organisation = reviewed_page(&fixture);
+        let mut worker = reviewed_page(&fixture);
+        worker.record_apply_result_for_test(Ok(outcome), transaction.clone());
+        finish(&mut app, Kind::Apply, worker);
+    }
+    let mut app = restarted_app(&fixture);
+    let context = egui::Context::default();
+    let size = [1290.0, 850.0];
+
+    // The confirmation is drawn on History, naming what goes back.
+    app.go(Route::Section(Section::History));
+    super::frame(&context, &mut app, size);
+    app.history_view.confirm_undo = Some(id.clone());
+    let output = super::frame(&context, &mut app, size);
+    assert!(visible_text(&output, ORGANISATION_UNDO_CONFIRM));
+    assert!(visible_text(&output, "Nothing changes until you confirm"));
+    assert_eq!(app.router.current, Route::Section(Section::History));
+    assert!(destination.exists() && !source.exists());
+
+    // Confirming starts the page's own Undo job and stays on History.
+    app.history_view.confirm_undo = None;
+    app.undo_organisation_from_history(&id);
+    assert_eq!(app.history_view.notice, None);
+    let job = app.history_view.undo_attempts[&id];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while app.canonical_organisation_job.is_some() {
+        assert!(std::time::Instant::now() < deadline, "Undo did not finish");
+        super::frame(&context, &mut app, size);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.activity.jobs[&job].phase,
+        Phase::Complete,
+        "{}",
+        app.activity.jobs[&job].technical
+    );
+    assert_eq!(app.router.current, Route::Section(Section::History));
+    assert_eq!(history_state(&app, &id), TransactionState::RolledBack);
+    assert_eq!(fs::read(&source).unwrap(), b"fixture contents");
+    assert!(!destination.exists());
+    let db = archivefs_core::Database::open_or_create(&db_path).unwrap();
+    assert_eq!(
+        db.find_archive_id_by_absolute_path(&source).unwrap(),
+        Some(archive_id)
+    );
+
+    // A second Undo of the same row changes nothing and says why.
+    app.undo_organisation_from_history(&id);
+    assert!(app.canonical_organisation_job.is_none());
+    assert!(app.history_view.notice.is_some());
+    assert_eq!(fs::read(&source).unwrap(), b"fixture contents");
+}
+
+#[test]
+fn history_undo_waits_for_a_running_organisation_job() {
+    let fixture = disposable();
+    let (mut app, held, _) = applied_app(&fixture, &["a"]);
+    app.canonical_organisation_history
+        .push(marked(held.clone()));
+    let id = app
+        .activity
+        .queue("Organisation", Route::Section(Section::Build), false);
+    let generation = app.canonical_organisation_generation;
+    app.canonical_organisation_job = Some(super::super::CanonicalOrganisationJob {
+        id,
+        kind: Kind::Apply,
+        generation,
+        input_fingerprint: app.canonical_organisation.input_fingerprint(),
+    });
+    app.undo_organisation_from_history(&held.transaction_id);
+    assert!(
+        app.history_view
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("still running"))
+    );
+    assert!(
+        !app.history_view
+            .undo_attempts
+            .contains_key(&held.transaction_id)
+    );
+    assert!(fixture.root.join("a.new.bin").exists());
+}

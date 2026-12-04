@@ -933,6 +933,10 @@ pub(super) struct HistoryViewState {
     pub notice: Option<String>,
 }
 
+pub(super) const ORGANISATION_UNDO_CONFIRM: &str = "Undo now";
+const ORGANISATION_UNDO_RECHECK: &str = "Each file is checked again before it is moved back; anything that changed since is left alone and reported.";
+const ORGANISATION_UNDO_BUSY: &str = "Another organise or rename job is still running. Undo can start when it has finished; nothing was changed.";
+
 /// Why the row list is empty, so each cause gets its own words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EmptyCause {
@@ -1626,12 +1630,105 @@ impl super::App {
                 }
             }
         }
+        if let Some(id) = view.confirm_undo.clone()
+            && let Some(transaction) = self
+                .canonical_organisation_history
+                .iter()
+                .find(|transaction| {
+                    transaction.transaction_id == id
+                        && archivefs_core::dat::rom_organisation::is_organisation_transaction(
+                            transaction,
+                        )
+                })
+                .cloned()
+        {
+            let busy = self.canonical_organisation_job.is_some();
+            let mut confirmed = false;
+            let mut cancelled = false;
+            egui::Window::new("Confirm undo")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label(crate::rom_organisation_page::undo_confirmation_heading(
+                        &transaction,
+                    ));
+                    for line in
+                        crate::rom_organisation_page::undo_confirmation_lines(&transaction, 8)
+                    {
+                        ui.label(line);
+                    }
+                    ui.label(ORGANISATION_UNDO_RECHECK);
+                    if busy {
+                        ui.label(ORGANISATION_UNDO_BUSY);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(ORGANISATION_UNDO_CONFIRM))
+                            .clicked()
+                        {
+                            confirmed = true;
+                        }
+                        if ui.button("Keep it").clicked() {
+                            cancelled = true;
+                        }
+                    });
+                });
+            if confirmed || cancelled {
+                view.confirm_undo = None;
+            }
+            if confirmed {
+                self.history_view = view;
+                self.undo_organisation_from_history(&id);
+                return;
+            }
+        }
         self.history_view = view;
         if let Some(id) = select_organisation {
             self.select_organisation_transaction(&id);
         }
         if let Some(route) = go {
             self.go(route);
+        }
+    }
+
+    /// Undo confirmed on History itself. The Organisation page's own state
+    /// opens the transaction from its sealed journal (every refusal it has
+    /// applies here unchanged) and its Undo job does the work; History only
+    /// starts it and shows the outcome on the row.
+    pub(super) fn undo_organisation_from_history(&mut self, id: &str) {
+        if self.canonical_organisation_job.is_some() {
+            self.history_view.notice = Some(ORGANISATION_UNDO_BUSY.into());
+            return;
+        }
+        self.history_view.notice = None;
+        self.select_organisation_transaction(id);
+        let opened = self
+            .canonical_organisation
+            .applied()
+            .is_some_and(|held| held.transaction_id == id);
+        if !opened || self.canonical_organisation.error().is_some() {
+            self.history_view.notice = Some(
+                self.canonical_organisation
+                    .error()
+                    .or(self.canonical_organisation.result_message())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        "This change could not be opened for Undo. Nothing was changed.".into()
+                    }),
+            );
+            return;
+        }
+        self.start_canonical_organisation_job(super::CanonicalOrganisationJobKind::Rollback);
+        match self.canonical_organisation_job.as_ref() {
+            Some(job) => {
+                self.history_view
+                    .undo_attempts
+                    .insert(id.to_owned(), job.id);
+            }
+            None => {
+                self.history_view.notice =
+                    Some("Undo could not be started. Nothing was changed.".into());
+            }
         }
     }
 
@@ -1826,7 +1923,7 @@ fn show_row(
             // The receipt describes the original operation. A refused Undo can
             // leave it unchanged, so show the attempt separately using Activity's
             // actual outcome and reason rather than inferring success from it.
-            if entry.source == Source::DuplicateQuarantine
+            if (entry.source == Source::DuplicateQuarantine || entry.handoff.selects_organisation)
                 && let Some(job) = view
                     .undo_attempts
                     .get(&entry.transaction_id)
@@ -2175,6 +2272,8 @@ fn show_preview(
         }
         if entry.source == Source::PbpExport {
             ui.label("This read-only check covers recorded metadata and presence. Review the journal and retained recovery stage before any separate recovery action.");
+        } else if entry.handoff.selects_organisation {
+            ui.label("This preview checks recorded details only. Undo checks every file again before it moves anything back.");
         } else {
             ui.label("This preview checks recorded metadata, link targets or presence only. The owning workflow repeats its full verification before undo changes any files.");
         }
@@ -2183,8 +2282,9 @@ fn show_preview(
         }
         if preview.safe() && matches!(entry.undo, UndoStatus::Available) {
             match entry.source {
-                Source::DuplicateQuarantine | Source::PlayingLibrary
+                Source::DuplicateQuarantine | Source::PlayingLibrary | Source::CanonicalOrganisation
                     if entry.source == Source::DuplicateQuarantine
+                        || entry.handoff.selects_organisation
                         || entry.transaction.unknown.get("playing_library_profile").and_then(serde_json::Value::as_str) == Some("generic") => {
                     if crate::ui::components::action_button(
                         ui,
