@@ -809,6 +809,7 @@ pub mod emulator_environment;
 /// see [`archivefs_core::launch`]'s own doc comment for the exact
 /// boundary.
 pub mod launch;
+pub mod lossless_recompress;
 /// Recovered bounded, read-only Wii U structural content evidence.
 pub mod wiiu_content_readiness;
 /// Read-only verified WUD/WUX conversion planning.

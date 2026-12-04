@@ -40,6 +40,17 @@ pub(crate) fn rollback_journal_transaction(
     use archivefs_core::repair::optical_conversion::{
         is_chd_conversion_output, load_chd_conversion_transaction,
     };
+    if archivefs_core::lossless_recompress::is_lossless_recompress_output(transaction) {
+        // The original is restored and proven before the compressed copy is
+        // withdrawn; a plain journal rollback could leave neither in place.
+        let outcome = archivefs_core::lossless_recompress::rollback_output_journal(
+            journal_dir,
+            &transaction.transaction_id,
+            cancel,
+        )?;
+        *transaction = outcome.transaction.clone();
+        return Ok(outcome);
+    }
     if !is_chd_conversion_output(transaction) {
         return rollback_transaction(transaction, journal_dir, cancel);
     }
