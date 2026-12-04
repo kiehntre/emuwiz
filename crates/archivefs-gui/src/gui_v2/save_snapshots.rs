@@ -471,7 +471,7 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
         ui.weak("Kept just before Play with cheats. The save has changed since, so it is not listed as this game's save above.");
     } else {
         ui.label(egui::RichText::new("Earlier saves EmuWiz kept").strong());
-        ui.weak("Kept before Play with cheats or before a save of yours replaced EmuWiz's. Each can be put back, with Undo.");
+        ui.weak("Snapshots of this game's save, and saves kept before Play with cheats or before a save of yours replaced EmuWiz's. The save may have changed since, so it is not listed above. Each can be put back, with Undo.");
     }
     use archivefs_core::save_library::pre_cheat::BackupMatch;
     let busy = app.saves_states.snapshots.history_job.is_some()

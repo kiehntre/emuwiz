@@ -343,6 +343,17 @@ pub fn backups_for_catalogued_game(
                 .then_some((snapshot, BackupMatch::ByFileName))
         })
         .chain(kept_by_choice)
+        .chain(
+            // Ordinary snapshots of a RetroArch battery save, found by the
+            // game recorded when each was taken. A save rewritten since by
+            // something EmuWiz did not observe is no longer listed as this
+            // game's, and its history must not vanish with it. Verified
+            // key only: never by file name.
+            retroarch_ordinary_sram(root)
+                .into_iter()
+                .filter(verified)
+                .map(|snapshot| (snapshot, BackupMatch::Verified)),
+        )
         .collect();
     found.sort_by(|a, b| {
         b.0.manifest
@@ -368,6 +379,22 @@ fn snes9x_save_choice_sram(root: &Path) -> Vec<SaveSnapshot> {
                     .emulator
                     .as_deref()
                     .is_some_and(|e| e.eq_ignore_ascii_case(StateEmulator::Snes9x.as_str()))
+                && crate::save_snapshots::verify_snapshot(snapshot).is_ok()
+        })
+        .collect()
+}
+
+/// Every verified ordinary (not pre-cheat) snapshot of one RetroArch battery
+/// save file.
+fn retroarch_ordinary_sram(root: &Path) -> Vec<SaveSnapshot> {
+    list_snapshots(root)
+        .snapshots
+        .into_iter()
+        .filter(|snapshot| {
+            !is_pre_cheat(snapshot)
+                && snapshot.manifest.artifact_type == SaveArtifactType::Sram
+                && snapshot.manifest.emulator.as_deref() == Some(StateEmulator::RetroArch.as_str())
+                && snapshot.manifest.artifacts.len() == 1
                 && crate::save_snapshots::verify_snapshot(snapshot).is_ok()
         })
         .collect()

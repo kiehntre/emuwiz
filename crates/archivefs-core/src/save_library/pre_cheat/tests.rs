@@ -699,3 +699,51 @@ fn play_with_cheats_finds_a_save_in_retroarchs_own_folder_without_a_remembered_p
         "retroarch-main"
     );
 }
+
+/// S3 (AIO Collection 2): an ordinary snapshot stays listed by the game
+/// recorded when it was taken, after the live save was rewritten by
+/// something EmuWiz did not observe; only for that verified game, never by
+/// file name, and never once damaged.
+#[test]
+fn an_ordinary_snapshot_stays_listed_by_its_game_after_the_save_is_rewritten() {
+    let w = world();
+    let ordinary = create_snapshot(&SaveSnapshotRequest {
+        location: sram(&w),
+        game_identity: Some(GAME.into()),
+        platform: Some("Game Boy".into()),
+        storage_root: w.root.clone(),
+        available_space_bytes: None,
+        snapshot_id: Some("manual".into()),
+        now_unix_seconds: Some(1),
+        emulator_use: EmulatorUseStatus::NotDetected,
+    })
+    .unwrap();
+    fs::write(&w.save, b"rewritten by something unobserved").unwrap();
+    let game = |verified: Option<&str>, name: &str| CataloguedGame {
+        content: w.dir.path().join(name),
+        platform: Some("Game Boy".into()),
+        verified_sha256: verified.map(str::to_string),
+    };
+    let found = backups_for_catalogued_game(&w.root, &game(Some("ABC"), "game.gb"));
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].0.manifest.snapshot_id,
+        ordinary.manifest.snapshot_id
+    );
+    assert_eq!(found[0].1, BackupMatch::Verified);
+    assert_eq!(backup_location(&found[0].0), sram(&w));
+    // Another verified game, or a game with no verified key (whatever its
+    // file name): not offered.
+    assert!(backups_for_catalogued_game(&w.root, &game(Some("def"), "game.gb")).is_empty());
+    let stem = w.save.file_stem().unwrap().to_string_lossy().into_owned();
+    assert!(backups_for_catalogued_game(&w.root, &game(None, &format!("{stem}.gb"))).is_empty());
+    // Play with cheats still reuses only its own backups.
+    assert!(backups_for_game(&w.root, "ABC").is_empty());
+    // A damaged snapshot is not offered.
+    let kept = ordinary
+        .storage_path
+        .join("files")
+        .join(&ordinary.manifest.artifacts[0].relative_path);
+    fs::write(&kept, b"tampered").unwrap();
+    assert!(backups_for_catalogued_game(&w.root, &game(Some("ABC"), "game.gb")).is_empty());
+}
