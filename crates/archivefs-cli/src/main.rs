@@ -123,7 +123,10 @@ struct StderrLogger;
 
 impl log::Log for StderrLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        // The same rule as the GUI's logger: `--debug` must never print a
+        // request address, which can carry a provider key.
         metadata.level() <= log::max_level()
+            && !archivefs_core::log_record_may_quote_addresses(metadata)
     }
 
     fn log(&self, record: &log::Record<'_>) {
@@ -6572,6 +6575,19 @@ mod tests {
         GameMatch, HypotheticalDestination, InstallationCandidate, MatchConfidence,
         PatchMetadataRecord, SourceSnapshot, VerificationLevel,
     };
+
+    /// `--debug` must never print a request address: a provider key can be
+    /// part of it. The refusal does not depend on the level in force.
+    #[test]
+    fn the_network_library_never_logs_a_request_address() {
+        use log::Log;
+        let allowed = |level, target| {
+            LOGGER.enabled(&log::Metadata::builder().level(level).target(target).build())
+        };
+        assert!(!allowed(log::Level::Debug, "ureq::run"));
+        assert!(!allowed(log::Level::Trace, "ureq::util"));
+        assert!(!allowed(log::Level::Trace, "ureq_proto::client"));
+    }
 
     /// Before this fix, every one of `scan`, `mount`, `status`, and a dozen
     /// other commands surfaced only the bare OS error
