@@ -21,16 +21,17 @@ pub(super) mod selected_evidence;
 /// Heights for the Choose system window's two scrolling parts: the system
 /// list and, once a system is picked, the confirmation text. Together with
 /// the fixed rows they always fit the window, so the buttons stay on screen.
-/// Measured on Fox at 1000x700 (jobs 20261204T040157 and T042446): the
-/// window is centred between the top bar and the status bar and cannot be
-/// taller than about the screen less 170 px; its title and margins take
-/// about 56, and the fixed rows (question, advice, "Currently", search,
-/// "Showing", separator, heading, buttons) about 284. 530 covers all three
-/// with a margin; content past the window's limit is not drawn at all.
+/// Measured on Fox (jobs 20261204T040157, T042446, T045335): this window
+/// is never taller than about 530 px, whatever the screen height (top 85
+/// and bottom 615 at 700; top 160 and bottom 690 at 850), and content past
+/// that is not drawn at all. That fixed cap is why Confirm was clipped at
+/// 900 px in the field. Title, margins and the fixed rows take about 340,
+/// so the list and the scrolling text share at most 170 px: the split that
+/// kept both buttons on screen at 1000x700. Shorter screens get less.
 pub(super) fn choose_system_heights(screen_height: f32, selected: bool) -> (f32, f32) {
     const FIXED: f32 = 530.0;
     if selected {
-        let room = (screen_height - FIXED).max(120.0);
+        let room = (screen_height - FIXED).clamp(120.0, 170.0);
         let list = (room * 0.3).clamp(48.0, 120.0);
         (list, (room - list).clamp(72.0, 420.0))
     } else {
