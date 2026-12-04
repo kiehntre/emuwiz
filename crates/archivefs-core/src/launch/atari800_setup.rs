@@ -33,12 +33,17 @@ use super::planning::{CanonicalIdentityStatus, ResolvedIdentity, StandaloneProfi
 use super::process_spawn::{CapturedFileIdentity, open_regular_file_nonblocking};
 use super::readiness::FirmwareReadiness;
 use super::safe_launch_sandbox::{SandboxManager, SandboxedProcess};
+use super::version_probe::{PinnedExecutable, VersionEvidence, probe_pinned_version};
 
 /// Leaf under the EmuWiz config directory.
 pub const SETUP_FILE: &str = "atari800_setup.json";
 /// Leaf directory under the EmuWiz data directory holding the config seeds.
 pub const SEED_DIRECTORY: &str = "atari800";
-const SETUP_VERSION: u32 = 1;
+/// 2 added the explicit version check (`version_check`).
+const SETUP_VERSION: u32 = 2;
+/// Oldest Atari800 major version the launch contract (command line options
+/// and the isolated config seed) is written for.
+pub const MIN_ATARI800_MAJOR: u64 = 5;
 const MAX_SETUP_BYTES: u64 = 64 * 1024;
 /// Largest ATR envelope [`super::atari800`] accepts, header included.
 const MAX_ATR_BYTES: u64 = 184_320 + 16;
@@ -81,6 +86,11 @@ pub struct Atari800Setup {
     pub accept_present_unverified_roms: bool,
     #[serde(default)]
     pub disposable_session_acknowledged: bool,
+    /// The last explicit "Check version" result, bound to the exact program
+    /// bytes it came from (see [`check_atari800_version`]). Stale as soon as
+    /// the program file changes.
+    #[serde(default)]
+    pub version_check: Option<VersionEvidence>,
 }
 
 /// Where the setup and seeds live. Tests supply scratch paths.
@@ -345,6 +355,9 @@ pub enum Atari800SetupBlocker {
     BasicRomNotBound,
     BasicRomMissing(PathBuf),
     BasicRomChanged(PathBuf),
+    VersionNotChecked,
+    VersionChanged(PathBuf),
+    VersionUnsupported(String),
     UnverifiedFirmwareNotAccepted,
     DisposableSessionNotAcknowledged,
 }
@@ -401,6 +414,18 @@ impl std::fmt::Display for Atari800SetupBlocker {
                 f,
                 "The BASIC ROM at {} is no longer the file you selected. Select it again to accept the new file.",
                 path.display()
+            ),
+            Self::VersionNotChecked => f.write_str(
+                "Check the Atari800 version (the program is run once with -v, without your settings or display).",
+            ),
+            Self::VersionChanged(path) => write!(
+                f,
+                "{} changed since its version was checked. Check the version again.",
+                path.display()
+            ),
+            Self::VersionUnsupported(version) => write!(
+                f,
+                "This Atari800 reports version {version}; EmuWiz needs Atari800 {MIN_ATARI800_MAJOR} or newer."
             ),
             Self::UnverifiedFirmwareNotAccepted => f.write_str(
                 "The ROMs have the right role and size but EmuWiz cannot verify their contents. Confirm that you accept using them.",
@@ -517,6 +542,24 @@ pub fn resolve_setup(setup: &Atari800Setup, path_env: Option<&OsStr>) -> Atari80
             }
         },
     };
+    // The recorded version is evidence about one file: a different path or
+    // changed metadata makes it stale (one lstat; the bytes are compared
+    // again at launch).
+    if let Some(path) = &executable {
+        match &setup.version_check {
+            Some(check) if &check.executable == path && !check.stamp_matches(path) => {
+                blockers.push(Atari800SetupBlocker::VersionChanged(path.clone()));
+            }
+            Some(check) if &check.executable == path => {
+                if check.major().is_none_or(|major| major < MIN_ATARI800_MAJOR) {
+                    blockers.push(Atari800SetupBlocker::VersionUnsupported(
+                        check.version.clone(),
+                    ));
+                }
+            }
+            _ => blockers.push(Atari800SetupBlocker::VersionNotChecked),
+        }
+    }
     if setup.machine.is_none() {
         blockers.push(Atari800SetupBlocker::MachineNotChosen);
     }
@@ -662,6 +705,19 @@ pub fn verify_selected_atr(
     })
 }
 
+/// The explicit "Check version" action: pins the program file and runs it
+/// once with `-v` through the shared bounded probe (cleared environment, no
+/// stdin, own process group, output cap and timeout; see
+/// [`super::version_probe`]). Atari800 prints its version and exits before
+/// reading any configuration. Call only after the person pressed the button,
+/// and never on the drawing thread.
+pub fn check_atari800_version(executable: &Path) -> Result<VersionEvidence, String> {
+    let pinned = PinnedExecutable::open(executable)
+        .map_err(|error| format!("Atari800 version was not checked: {error}"))?;
+    probe_pinned_version(&pinned, &["-v"], super::atari800::parse_version)
+        .map_err(|error| format!("Atari800 version was not checked: {error}"))
+}
+
 /// The typed profile for a fully resolved setup. Fails with the first setup
 /// blocker; never fills in a missing choice.
 pub fn profile_from_setup(
@@ -743,6 +799,18 @@ pub fn launch_selected_atr(
     let media = verify_selected_atr(game, expected_game_key, offered)?;
     let profile = profile_from_setup(&setup, &resolution, &paths.seed_directory)?;
     let plan = plan_atari800(&profile, &media).map_err(Atari800LaunchRefusal::Core)?;
+    // The plan hashed the program it will run. It must be the very bytes
+    // whose version was checked, not merely a file with the same metadata.
+    let checked = setup
+        .version_check
+        .as_ref()
+        .map(|check| check.sha256.as_str());
+    if plan.executable_sha256().map(|sha| hex(&sha)).as_deref() != checked {
+        return Err(Atari800LaunchRefusal::Setup(
+            "the Atari800 program is not the file whose version was checked. Check the version again in the Atari800 setup."
+                .into(),
+        ));
+    }
     // The plan hashed each ROM it will copy. Those must be the very bytes the
     // user bound, not merely a file of the right size at the same path.
     let mut bound = vec![

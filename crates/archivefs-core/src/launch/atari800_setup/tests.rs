@@ -23,6 +23,17 @@ fn atr_bytes() -> Vec<u8> {
     bytes
 }
 
+fn recorded_version(executable: &Path, version: &str) -> VersionEvidence {
+    use crate::launch::version_probe::{ExecutableStamp, VersionSource, hash_regular_file};
+    VersionEvidence {
+        executable: executable.to_owned(),
+        version: version.into(),
+        sha256: hex(&hash_regular_file(executable).unwrap()),
+        stamp: ExecutableStamp::of_path(executable).unwrap(),
+        source: VersionSource::SelfReportedOutput,
+    }
+}
+
 fn write_script(path: &Path, body: &str) {
     std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -47,7 +58,7 @@ impl Fixture {
         std::fs::write(&game, atr_bytes()).unwrap();
         let key = hex(&Sha256::digest(atr_bytes()));
         let setup = Atari800Setup {
-            version: 1,
+            version: SETUP_VERSION,
             executable: Some(executable),
             machine: Some(Atari800Machine::Atari800Xl),
             video: Some(Atari800Video::Pal),
@@ -57,20 +68,28 @@ impl Fixture {
             basic_enabled: false,
             accept_present_unverified_roms: true,
             disposable_session_acknowledged: true,
+            version_check: None,
         };
         let paths = Atari800Paths {
             setup_file: root.join("config/atari800_setup.json"),
             seed_directory: root.join("data/atari800"),
         };
-        let fixture = Self {
+        let mut fixture = Self {
             temp,
             paths,
             setup,
             game,
             key,
         };
-        fixture.save();
+        fixture.record_version("5.0.0");
         fixture
+    }
+    /// Records an explicit version check of the selected program as the
+    /// panel's button would (the stand-in script is never probed), and saves.
+    fn record_version(&mut self, version: &str) {
+        let executable = self.setup.executable.clone().unwrap();
+        self.setup.version_check = Some(recorded_version(&executable, version));
+        self.save();
     }
     fn root(&self) -> PathBuf {
         self.temp.path().canonicalize().unwrap()
@@ -366,7 +385,8 @@ fn a_launch_runs_from_scratch_copies_and_cleans_up_without_writing_originals() {
     );
     let mut fixture = fixture;
     fixture.setup.executable = Some(root.join("bin/atari800"));
-    fixture.save();
+    // A new stand-in program: its version is checked again, as the panel requires.
+    fixture.record_version("5.0.0");
     let before = fixture.originals();
     let mut launched = fixture.launch().unwrap();
     assert!(
@@ -428,7 +448,7 @@ fn machine_video_and_basic_choices_reach_the_command() {
         fixture.setup.machine = Some(machine);
         fixture.setup.video = Some(video);
         fixture.setup.basic_enabled = basic;
-        fixture.save();
+        fixture.record_version("5.0.0");
         let mut launched = fixture.launch().unwrap();
         assert_eq!(
             (launched.machine, launched.video, launched.basic),
@@ -518,12 +538,13 @@ fn a_different_emulator_than_the_one_offered_is_refused() {
 
 #[test]
 fn an_unavailable_workspace_is_reported_and_nothing_is_started() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     let root = fixture.root();
     write_script(
         &root.join("bin/atari800"),
         &format!("touch '{}'", root.join("ran").display()),
     );
+    fixture.record_version("5.0.0");
     let profile = fixture.profile_id();
     let result = launch_selected_atr(
         &fixture.paths,
@@ -541,8 +562,9 @@ fn an_unavailable_workspace_is_reported_and_nothing_is_started() {
 #[test]
 fn a_failed_or_killed_emulator_keeps_its_workspace_briefly_and_says_so() {
     for body in ["exit 3", "kill -9 $$"] {
-        let fixture = Fixture::new();
+        let mut fixture = Fixture::new();
         write_script(&fixture.root().join("bin/atari800"), body);
+        fixture.record_version("5.0.0");
         let before = fixture.originals();
         let mut launched = fixture.launch().unwrap();
         assert_ne!(wait(&mut launched), Some(0));
@@ -585,7 +607,7 @@ fn real_atari800_starts_through_the_full_path_and_touches_only_its_workspace() {
         "SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy exec /usr/bin/atari800 \"$@\"",
     );
     fixture.setup.executable = Some(root.join("bin/atari800"));
-    fixture.save();
+    fixture.record_version("5.0.0");
     let user_config =
         std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".atari800.cfg"));
     let user_config_before = user_config.as_ref().map(|path| std::fs::read(path).ok());
@@ -690,7 +712,7 @@ fn a_very_long_emulator_path_still_launches() {
     std::fs::create_dir_all(&deep).unwrap();
     write_script(&deep.join("atari800"), "exit 0");
     fixture.setup.executable = Some(deep.join("atari800"));
-    fixture.save();
+    fixture.record_version("5.0.0");
     assert!(fixture.profile_id().len() <= 32);
     let mut launched = fixture.launch().unwrap();
     assert_eq!(wait(&mut launched), Some(0));
@@ -708,4 +730,96 @@ fn a_seed_folder_below_a_link_is_refused_before_anything_is_created() {
         !root.join("real-data/atari800").exists(),
         "nothing created through the link"
     );
+}
+
+#[test]
+fn an_unchecked_old_or_changed_program_version_blocks_the_setup() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root();
+    let program = root.join("bin/atari800");
+    assert!(resolve_setup(&fixture.setup, None).eligible());
+
+    fixture.setup.version_check = None;
+    assert_eq!(
+        resolve_setup(&fixture.setup, None).blockers,
+        vec![Atari800SetupBlocker::VersionNotChecked]
+    );
+    // A check of another program says nothing about this one.
+    fixture.setup.version_check = Some(recorded_version(&program, "5.0.0"));
+    fixture.setup.version_check.as_mut().unwrap().executable = root.join("other/atari800");
+    assert_eq!(
+        resolve_setup(&fixture.setup, None).blockers,
+        vec![Atari800SetupBlocker::VersionNotChecked]
+    );
+    for old in ["4.2.0", "garbage"] {
+        fixture.setup.version_check = Some(recorded_version(&program, old));
+        assert_eq!(
+            resolve_setup(&fixture.setup, None).blockers,
+            vec![Atari800SetupBlocker::VersionUnsupported(old.into())]
+        );
+    }
+    fixture.record_version("5.0.0");
+    // The program is replaced after the check: stale, and a launch refuses.
+    write_script(&program, "exit 0 # a different build");
+    assert_eq!(
+        resolve_setup(&fixture.setup, None).blockers,
+        vec![Atari800SetupBlocker::VersionChanged(program.clone())]
+    );
+    assert!(refusal(fixture.launch()).contains("changed since its version was checked"));
+    assert_eq!(fixture.workspaces(), 0);
+}
+
+#[test]
+fn same_metadata_but_different_program_bytes_are_refused_at_click_time() {
+    let mut fixture = Fixture::new();
+    let program = fixture.root().join("bin/atari800");
+    // Bind the check to bytes that are not the program's (as if the file was
+    // edited in place with its size and modification time restored).
+    let mut check = recorded_version(&program, "5.0.0");
+    check.sha256 = "00".repeat(32);
+    fixture.setup.version_check = Some(check);
+    fixture.save();
+    assert!(
+        resolve_setup(&fixture.setup, None).eligible(),
+        "metadata alone looks current"
+    );
+    assert!(refusal(fixture.launch()).contains("not the file whose version was checked"));
+    assert_eq!(fixture.workspaces(), 0);
+}
+
+#[test]
+fn the_explicit_check_runs_the_program_once_with_v_and_binds_its_answer() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    // A script cannot be pinned, so it is refused without being run.
+    let script = root.join("atari800");
+    write_script(&script, "echo 'Atari 800 Emulator, Version 5.0.0'");
+    assert!(check_atari800_version(&script).is_err());
+    // A native program that prints nothing gives no version.
+    let program = root.join("true");
+    let source = ["/usr/bin/true", "/bin/true"]
+        .iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+        .unwrap();
+    std::fs::copy(source, &program).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(check_atari800_version(&program).is_err());
+}
+
+/// The REAL emulator's `-v`, if one is installed and the run is opted in.
+#[test]
+fn real_atari800_reports_its_version_through_the_shared_probe() {
+    let real = Path::new("/usr/bin/atari800");
+    if std::env::var_os("EMUWIZ_TEST_REAL_ATARI800").is_none() || !real.is_file() {
+        return;
+    }
+    let check = check_atari800_version(real).unwrap();
+    assert!(
+        check
+            .major()
+            .is_some_and(|major| major >= MIN_ATARI800_MAJOR),
+        "{check:?}"
+    );
+    assert!(check.bytes_match(real));
 }
