@@ -2957,6 +2957,10 @@ impl eframe::App for App {
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {
             // Moved games have new paths: reload, and check again from fresh.
             reload_library = true;
+            // The move (or its Undo) wrote an Organisation record: History
+            // reads those only when asked, so ask now. Without this the
+            // record first appeared in History after EmuWiz was reopened.
+            self.send(0, Command::LoadRepairHistory);
             self.folder_check.ran = false;
             self.folder_check.findings.clear();
             self.folder_check.unknown.clear();
