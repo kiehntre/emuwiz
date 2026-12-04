@@ -949,7 +949,7 @@ fn is_retrodeck_export(transaction: &RenameTransaction) -> bool {
 /// A finished PBP export has no reversal engine: the only journalled
 /// recovery is for a publication that was interrupted. Said plainly instead
 /// of offering an Undo that would do nothing.
-const PBP_NO_UNDO: &str = "Undo is not offered for a PBP export. It only made a new playing copy and a receipt beside it; your original discs were kept and nothing else was changed, so there is nothing to put back. EmuWiz has no checked way to remove the finished copy for you. An export that was interrupted is handled under Review recovery records.";
+const PBP_NO_UNDO: &str = "EmuWiz does not offer Undo for a PBP export. It only made a new playing copy and a receipt beside it; your original discs were kept and nothing else was changed, so there is nothing to put back. EmuWiz has no checked way to remove the finished copy for you. An export that was interrupted is handled under Review recovery records.";
 
 const MAME_UNDO_INTRO: &str = "Undo puts back what this arcade rebuild or repair changed. Your source archives are not touched. Each file is checked again first; anything that changed since is left alone and reported.";
 const MAME_UNDO_NOT_NOW: &str = "Undo could not be opened: another arcade job is running, or nothing this rebuild made is left to reverse. Nothing was changed.";

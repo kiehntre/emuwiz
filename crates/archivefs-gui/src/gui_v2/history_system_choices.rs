@@ -267,9 +267,21 @@ mod tests {
         );
         assert_eq!(reversal_of(&choice(true, None)), Ok(Reversal::Clear));
         // It replaced another choice of the person's: choose that again.
+        // Recorded by its id or by its display name.
+        let known = archivefs_core::platform::canonical_ids()[0];
         assert_eq!(
-            reversal_of(&choice(true, Some(("nes", MANUAL_PLATFORM_SOURCE)))),
-            Ok(Reversal::ChooseAgain("nes"))
+            reversal_of(&choice(true, Some((known, MANUAL_PLATFORM_SOURCE)))),
+            Ok(Reversal::ChooseAgain(known))
+        );
+        assert_eq!(
+            reversal_of(&choice(
+                true,
+                Some((
+                    archivefs_core::platform::display_name_for(known),
+                    MANUAL_PLATFORM_SOURCE
+                ))
+            )),
+            Ok(Reversal::ChooseAgain(known))
         );
         // An earlier choice no system matches, or a superseded row: no Undo.
         assert_eq!(
