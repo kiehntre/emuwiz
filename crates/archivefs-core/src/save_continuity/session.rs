@@ -1205,6 +1205,11 @@ impl SessionJournal {
         self
     }
 
+    /// The name of a record's file in `sessions/`.
+    pub fn record_file_name(record: &SessionRecord) -> String {
+        Self::file_name(record)
+    }
+
     fn file_name(record: &SessionRecord) -> String {
         // Second, then an order number within this run of EmuWiz, then id:
         // file names sort in the order the sessions were requested, even

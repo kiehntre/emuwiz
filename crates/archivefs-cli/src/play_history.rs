@@ -25,7 +25,8 @@ pub const HELP: &str = "  play-history [list] [--limit N] [--json]
 /// Said wherever keeping or clearing is explained.
 const SAVE_SAFETY_KEPT: &str = "The last session of each emulator is always kept, not shown, \
      so save protection and crash detection work whether play history is on or off. \
-     The Save Continuity page (and `continuity sessions`) still lists those sessions.";
+     The Save Continuity page (and `continuity sessions`) lists them by emulator and outcome, \
+     without the game.";
 
 const DEFAULT_LIMIT: usize = 50;
 

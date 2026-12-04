@@ -38,7 +38,8 @@
 //!   read only; a damaged or partly written file is skipped, never fatal.
 
 use super::session::{
-    SESSION_FORMAT_VERSION, SessionRecord, SessionState, read_recorded_sessions_named,
+    SESSION_FORMAT_VERSION, SessionEnd, SessionJournal, SessionRecord, SessionState,
+    read_recorded_sessions_named,
 };
 use super::{ContinuityError, io};
 use crate::patch_manager::anchored_fs::{DirectoryHandle, DirectoryIdentity, EntryKind};
@@ -474,6 +475,55 @@ fn settle_staged(directory: &DirectoryHandle, staged: &str, original: &str) {
     }
 }
 
+/// Which recorded sessions a view beside play history (the Save Continuity
+/// page, `continuity sessions`) may show with their game. A session is
+/// shown with its game while play history shows it, while it is still open
+/// (a game running now), or while it needs attention (an abnormal or unseen
+/// end, a save gone missing: what recovery is about). Every other session
+/// is shown by its emulator and [`safety_outcome`] only. If what play
+/// history hides cannot be read, no game is shown but those exceptions.
+pub struct TitleVisibility {
+    /// Record names play history does not show; `None`: it shows nothing.
+    hidden: Option<HashSet<String>>,
+}
+
+impl TitleVisibility {
+    pub fn title_visible(&self, record: &SessionRecord) -> bool {
+        matches!(
+            record.state,
+            SessionState::Requested | SessionState::Started
+        ) || record.needs_attention()
+            || self
+                .hidden
+                .as_ref()
+                .is_some_and(|hidden| !hidden.contains(&SessionJournal::record_file_name(record)))
+    }
+}
+
+/// What a session means for save safety, in plain words, for a view that
+/// does not show its game. The same distinctions the save-continuity
+/// status draws ([`super::session::preceding_session`]): a clean close only
+/// when the saves were compared afterwards.
+pub fn safety_outcome(record: &SessionRecord) -> &'static str {
+    match (&record.state, &record.end) {
+        (SessionState::Requested | SessionState::Started, _) => "Session in progress",
+        (SessionState::Ended, Some(SessionEnd::Clean)) if record.saves_after.is_some() => {
+            "Last shutdown was clean"
+        }
+        (SessionState::Ended, Some(end)) if end.abnormal() => "Previous session ended unexpectedly",
+        _ => "Save status unknown",
+    }
+}
+
+/// Whether a snapshot taken for this session is still held: a recovery
+/// point for its saves.
+pub fn recovery_available(
+    record: &SessionRecord,
+    store: Option<&super::store::SnapshotStore>,
+) -> bool {
+    store.is_some_and(|store| record.snapshots.iter().any(|id| store.get(id).is_ok()))
+}
+
 pub struct PlayHistory {
     root: PathBuf,
     limits: PlayHistoryLimits,
@@ -632,6 +682,13 @@ impl PlayHistory {
         })
     }
 
+    /// Which sessions other views may show with their game.
+    pub fn title_visibility(&self) -> TitleVisibility {
+        TitleVisibility {
+            hidden: self.shown(),
+        }
+    }
+
     /// What is shown: nothing while off, otherwise every record not hidden.
     fn shown(&self) -> Option<HashSet<String>> {
         if self.is_enabled() {
@@ -741,6 +798,10 @@ impl PlayHistory {
         files
             .iter()
             .filter_map(|(name, _)| {
+                #[cfg(test)]
+                if tests::examine_fails_for(name) {
+                    return None;
+                }
                 read_entry(directory, OsStr::new(name))
                     .ok()
                     .map(|(examined, _)| (name.clone(), examined))

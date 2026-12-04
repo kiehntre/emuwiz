@@ -11,6 +11,16 @@ use std::cell::Cell;
 use std::fs;
 use std::path::Path;
 
+thread_local! {
+    /// Record names `examine` cannot read, on this test's thread only.
+    static EXAMINE_FAILS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The seam: `examine` treats `name` as unreadable just now.
+pub(super) fn examine_fails_for(name: &str) -> bool {
+    EXAMINE_FAILS.with(|names| names.borrow().iter().any(|failing| failing == name))
+}
+
 /// One emulator process, alive or not.
 struct Alive(Cell<bool>);
 
@@ -941,4 +951,93 @@ fn record_names_are_recognised_exactly() {
         Some("000000000001-000000002-0123456789abcdef.json")
     );
     assert_eq!(staged_original(".clearing-12-3-notes.json"), None);
+}
+
+#[test]
+fn a_newest_record_that_could_not_be_read_is_never_trimmed_in_favour_of_an_older_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = SessionJournal::open(dir.path(), DEVICE).unwrap();
+    // Three finished sessions of one emulator, oldest first.
+    let oldest = finished(&journal, dir.path(), 1);
+    let older = finished(&journal, dir.path(), 2);
+    let newest = finished(&journal, dir.path(), 3);
+    // Reading the newest fails while the store is examined, but would
+    // succeed on the re-read just before a removal.
+    EXAMINE_FAILS.with(|names| names.borrow_mut().push(file_name(&newest)));
+    let history = PlayHistory::at(dir.path()).with_limits(PlayHistoryLimits {
+        max_records: 0,
+        max_bytes: 0,
+    });
+    let removed = history.trim().unwrap();
+    EXAMINE_FAILS.with(|names| names.borrow_mut().clear());
+    // The newest stays (it may be what save safety decides from), and so
+    // does the newest that could be read; only an older one goes.
+    assert_eq!(removed, 1);
+    assert_eq!(
+        record_files(dir.path()),
+        vec![file_name(&older), file_name(&newest)]
+    );
+    assert!(!record_files(dir.path()).contains(&file_name(&oldest)));
+}
+
+#[test]
+fn hidden_sessions_show_their_safety_outcome_but_not_their_game() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = PlayHistory::at(dir.path());
+    let journal = SessionJournal::open(dir.path(), DEVICE).unwrap();
+    let v1 = [mark("save-1", "v1")];
+    let clean = played(
+        &journal,
+        launch_of("ProbeEmu", "native"),
+        &v1,
+        ExitObservation::Code(0),
+        Some(&v1),
+    );
+    let crashed = played(
+        &journal,
+        launch_of("PCSX2", "flatpak"),
+        &v1,
+        ExitObservation::Signal {
+            signal: 11,
+            core_dumped: false,
+        },
+        None,
+    );
+    let get = |record: &SessionRecord| journal.get(&record.session_id).unwrap();
+    // On: every game shows.
+    let titles = history.title_visibility();
+    assert!(titles.title_visible(&get(&clean)));
+    assert!(titles.title_visible(&get(&crashed)));
+    assert_eq!(safety_outcome(&get(&clean)), "Last shutdown was clean");
+    assert_eq!(
+        safety_outcome(&get(&crashed)),
+        "Previous session ended unexpectedly"
+    );
+
+    // Off: a kept finished session shows its outcome, not its game; a
+    // session that needs attention and one still running show theirs.
+    history.set_enabled(false).unwrap();
+    let open = running(&journal, launch_of("Dolphin", "native"), &v1);
+    let titles = history.title_visibility();
+    assert!(!titles.title_visible(&get(&clean)));
+    assert!(titles.title_visible(&get(&crashed)));
+    assert!(titles.title_visible(&get(&open)));
+    assert_eq!(safety_outcome(&get(&open)), "Session in progress");
+
+    // On again, then cleared: the same.
+    history.set_enabled(true).unwrap();
+    assert!(history.title_visibility().title_visible(&get(&clean)));
+    history.clear().unwrap();
+    let titles = history.title_visibility();
+    assert!(!titles.title_visible(&get(&clean)));
+    assert_eq!(safety_outcome(&get(&clean)), "Last shutdown was clean");
+    assert!(titles.title_visible(&get(&crashed)));
+    assert!(titles.title_visible(&get(&open)));
+
+    // A hidden list that cannot be read hides every game but those.
+    fs::remove_file(dir.path().join(HIDDEN_LIST)).unwrap();
+    fs::create_dir(dir.path().join(HIDDEN_LIST)).unwrap();
+    let titles = history.title_visibility();
+    assert!(!titles.title_visible(&get(&clean)));
+    assert!(titles.title_visible(&get(&open)));
 }
