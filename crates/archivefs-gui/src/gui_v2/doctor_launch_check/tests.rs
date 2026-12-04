@@ -19,6 +19,7 @@ fn summary(status: ReadinessPresentationState, findings: Vec<Cause>) -> GameRead
         freshness: ReadinessFreshness::Current,
         findings: findings.into_iter().map(finding).collect(),
         attempt: None,
+        cheat_notes: Vec::new(),
         other_emulator_choosable: false,
     }
 }
@@ -57,6 +58,7 @@ fn finding(cause: Cause) -> Finding {
         title,
         why,
         fix,
+        missing: None,
         technical: Vec::new(),
     }
 }

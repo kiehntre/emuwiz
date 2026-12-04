@@ -6,6 +6,7 @@ fn gb(name: &str, address: u32, value: u32) -> SavedCheat {
     SavedCheat {
         id: SavedCheat::new_id().unwrap(),
         name: name.into(),
+        description: String::new(),
         stage: Stage::BehaviourVerified,
         evidence: "seen here".into(),
         profile: GAME_BOY_PROFILE.into(),
@@ -19,6 +20,7 @@ fn gb(name: &str, address: u32, value: u32) -> SavedCheat {
         saved_at: 1,
         carried: None,
         also_verified: Vec::new(),
+        more: Vec::new(),
     }
 }
 

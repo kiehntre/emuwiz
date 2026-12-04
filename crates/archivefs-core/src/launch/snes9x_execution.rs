@@ -231,7 +231,7 @@ pub(crate) fn spawn_snes9x_with(
                 move |_| {
                     // Settings changed during the game go into the person's own file.
                     if let Err(error) = settings.apply() {
-                        log::warn!("Snes9x settings were not kept: {error}");
+                        crate::launch::snes9x_saves::report_settings_not_kept(error);
                     }
                 },
                 process_spawn::OutputCapture::StderrStart,

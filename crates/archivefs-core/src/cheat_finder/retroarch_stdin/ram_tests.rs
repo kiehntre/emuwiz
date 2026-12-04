@@ -108,6 +108,51 @@ fn mega_drive_words_are_put_in_the_machines_order() {
     assert_eq!(seen.lock().unwrap().overruns, 0);
 }
 
+fn nintendo_64() -> MockRam {
+    MockRam {
+        system: "nintendo_64",
+        regions: vec![
+            (
+                "SYSTEM RAM",
+                (0..0x80_0000u32).map(|i| (i % 251) as u8).collect(),
+            ),
+            ("SRAM", vec![0; 0x4_8800]),
+        ],
+        ..MockRam::default()
+    }
+}
+
+#[test]
+fn nintendo_64_words_are_reversed_into_the_machines_order() {
+    let (mut b, _h, seen) = connect("nintendo-64-parallel-n64", nintendo_64()).unwrap();
+    assert_eq!(b.segments(), &[(0, 0x80_0000)]);
+    // RetroArch's bytes are 0 1 2 3 4 5 6 7: the machine sees 3 2 1 0 7 6 5 4.
+    for (at, n, want) in [
+        (0u64, 8usize, vec![3u8, 2, 1, 0, 7, 6, 5, 4]),
+        (1, 1, vec![2]),
+        // Unaligned, across a word boundary.
+        (2, 4, vec![1, 0, 7, 6]),
+        (3, 2, vec![0, 7]),
+    ] {
+        assert_eq!(b.read(at, n).unwrap().bytes, want, "{at} {n}");
+    }
+    // Every machine byte is RetroArch's byte at wire(address).
+    let n64 = binding("nintendo-64-parallel-n64").unwrap();
+    let raw = |o: u32| (o % 251) as u8;
+    for a in [0u64, 5, 0x33_B21D, 0x33_B21E, 0x7F_FFFC, 0x7F_FFFF] {
+        let w = n64.wire(a).unwrap();
+        assert_eq!(b.read(a, 1).unwrap().bytes, vec![raw(w)], "{a:#x}");
+    }
+    // Clipped at the end of the work memory, never into save RAM.
+    assert_eq!(
+        b.read(0x7F_FFFE, 8).unwrap().bytes,
+        vec![raw(0x7F_FFFD), raw(0x7F_FFFC)]
+    );
+    assert!(b.read(0x80_0000, 1).is_err());
+    assert_eq!(seen.lock().unwrap().overruns, 0);
+    assert!(seen.lock().unwrap().writes.is_empty());
+}
+
 #[test]
 fn only_the_proved_part_is_searched() {
     let pce = MockRam {
@@ -414,6 +459,7 @@ impl Rig {
             byte_order: None,
             active: &self.active,
             pause_confirmed: true,
+            wram1: false,
         };
         let request = WriteRequest {
             session: "s".into(),
@@ -511,7 +557,9 @@ fn a_refusal_sends_nothing_and_keeps_the_lock() {
     assert!(matches!(r.set(0x7E_0010, 1), WriteOutcome::Written(_)));
     // Once a change arrived, the same value may be written again.
     assert!(matches!(r.set(0x7E_0010, 1), WriteOutcome::Written(_)));
-    // Wider values are never written.
+    // CALIBURN: 16-bit values are written now, as one aligned run; a value
+    // the map refuses (here: not aligned) still sends nothing and keeps the
+    // lock open.
     let core = Core(true);
     let inputs = GateInputs {
         session: "s",
@@ -521,10 +569,11 @@ fn a_refusal_sends_nothing_and_keeps_the_lock() {
         byte_order: Some(crate::cheat_finder::write::Order::Little),
         active: &[],
         pause_confirmed: true,
+        wram1: false,
     };
     let request = WriteRequest {
         session: "s".into(),
-        address: 0x7E_0010,
+        address: 0x7E_0011,
         value: Value::U16 {
             value: 1,
             order: crate::cheat_finder::write::Order::Little,
@@ -553,6 +602,7 @@ fn a_refusal_sends_nothing_and_keeps_the_lock() {
         Duration::from_secs(1),
     );
     assert!(matches!(out, WriteOutcome::Refused(_)), "{out:?}");
+    assert!(r.lock.is_open());
 }
 
 #[test]
@@ -687,4 +737,108 @@ fn the_verified_map_is_the_profiles_own() {
     r.nothing_was_written();
     let map: &RamMap = r.b.ram_map().unwrap();
     assert_eq!(map.binding().profile_id, "snes-snes9x");
+}
+
+impl Rig {
+    /// One freeze tick of the session's own loop ([`super::session::tick_held`])
+    /// through the real CORE_RAM write, in `order`.
+    fn tick(
+        &mut self,
+        held: &[super::session::Held],
+        order: Option<crate::cheat_finder::write::Order>,
+    ) -> (Vec<(super::session::Held, WriteOutcome)>, bool) {
+        let core = Core(self.core);
+        let profile = self.profile;
+        let system = binding(profile).unwrap().system;
+        let crc = self.crc;
+        let (b, lock, proved) = (&mut self.b, &mut self.lock, &mut self.proved);
+        super::session::tick_held(held, "s", order, |request, o, active| {
+            let inputs = GateInputs {
+                session: "s",
+                state: SessionState::Active,
+                profile_id: profile,
+                core: Some(&core),
+                byte_order: o,
+                active,
+                pause_confirmed: false,
+                wram1: false,
+            };
+            let identity = SessionIdentity {
+                session: "s".into(),
+                system: system.into(),
+                basename: "frogger".into(),
+                crc32: crc,
+            };
+            let (link, map, log) = b.ram_parts().unwrap();
+            let out = ram_write_once(
+                link,
+                lock,
+                &inputs,
+                request,
+                identity,
+                RamProof {
+                    map,
+                    log,
+                    proved: *proved,
+                },
+                Duration::from_secs(2),
+            );
+            *proved |= matches!(out, WriteOutcome::Written(_));
+            out
+        })
+    }
+}
+
+/// CALIBURN #667: a held 16-bit N64 value (big-endian machine) was refused
+/// on every tick, because the tick assumed a little-endian machine, and
+/// every hold was released. Found on Super Mario 64; this is its regression.
+#[test]
+fn a_held_16_bit_n64_value_is_put_back_in_the_machines_order() {
+    use crate::cheat_finder::write::Order;
+    let mut r = rig("nintendo-64-parallel-n64", nintendo_64());
+    // A fresh CORE_RAM session holds only after a checked change (the
+    // workshop's proving write).
+    assert!(matches!(r.set(0x100, 1), WriteOutcome::Written(_)));
+    let held = [super::session::Held {
+        address: 0x200,
+        value: Value::U16 {
+            value: 0x1234,
+            order: Order::Big,
+        },
+    }];
+    let machine = |r: &mut Rig| r.b.read(0x200, 2).unwrap().bytes;
+    for round in 0..3 {
+        // The game changes the value (RetroArch offsets of machine 0x200
+        // and 0x201 are 0x203 and 0x202: words are reversed).
+        {
+            let mut seen = r.seen.lock().unwrap();
+            seen.memory[0x203] = round;
+            seen.memory[0x202] = 0x77;
+        }
+        assert_ne!(machine(&mut r), [0x12, 0x34]);
+        let (out, clean) = r.tick(&held, Some(Order::Big));
+        assert!(clean, "round {round}: {out:?}");
+        assert!(
+            matches!(out[..], [(_, WriteOutcome::Written(_))]),
+            "{out:?}"
+        );
+        assert_eq!(machine(&mut r), [0x12, 0x34], "put back, high byte first");
+        assert!(r.lock.is_open());
+    }
+    // The defect: a tick in the wrong order is refused, nothing is written,
+    // and the loop reports it so the session releases every hold.
+    r.seen.lock().unwrap().memory[0x202] = 0x66;
+    let (out, clean) = r.tick(&held, Some(Order::Little));
+    assert!(!clean, "{out:?}");
+    assert!(
+        matches!(&out[..], [(_, WriteOutcome::Refused(why))] if why.0.contains("byte order")),
+        "{out:?}"
+    );
+    assert_eq!(machine(&mut r), [0x12, 0x66]);
+    // Released: no tick runs, and the game's next change stays.
+    r.seen.lock().unwrap().memory[0x202] = 0x55;
+    let (out, clean) = r.tick(&[], Some(Order::Big));
+    assert!(clean && out.is_empty());
+    assert_eq!(machine(&mut r), [0x12, 0x55]);
+    assert_eq!(r.seen.lock().unwrap().overruns, 0);
 }

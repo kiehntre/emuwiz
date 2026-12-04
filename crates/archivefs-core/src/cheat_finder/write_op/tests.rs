@@ -34,6 +34,7 @@ fn inputs<'a>(profile_id: &'a str, core: &'a SameCore) -> GateInputs<'a> {
         byte_order: Some(Order::Little),
         active: &[],
         pause_confirmed: true,
+        wram1: false,
     }
 }
 
@@ -566,4 +567,72 @@ fn a_game_boy_write_needs_the_bound_header_and_it_is_never_excused() {
             assert!(!sent_text(l, stdin).contains("WRITE"), "{case}");
         }
     }
+}
+
+#[test]
+fn game_boy_bank_1_is_refused_on_the_write_path_without_the_measured_map() {
+    // Review of #715 (condition 1): the refusal lives in write_once, the one
+    // path every non-RAM write and freeze tick takes, and sends nothing.
+    const GB: &str = "game-boy-gambatte";
+    const WHY: &str = "0xD000-0xDFFF is written only when";
+    let core = SameCore;
+    for (address, kind) in [
+        (0xD000, WriteKind::SetOnce),
+        (0xDFFF, WriteKind::FreezeTick),
+        (0xD348, WriteKind::Restore),
+    ] {
+        let req = WriteRequest {
+            session: SESSION.into(),
+            address,
+            value: Value::U8(0x99),
+            kind,
+        };
+        for wram1 in [false, true] {
+            let (mut l, stdin, _out) = link(&replies("03"));
+            let mut lock = WriteLock::Open;
+            let gate = GateInputs {
+                wram1,
+                ..inputs(GB, &core)
+            };
+            let out = write_once(
+                &mut l,
+                &mut lock,
+                &gate,
+                &req,
+                identity(),
+                canary(),
+                &fact(false),
+                Duration::from_secs(2),
+            );
+            let bank1 = matches!(&out, WriteOutcome::Refused(r) if r.0.starts_with(WHY));
+            assert_eq!(bank1, !wram1, "{address:#x} wram1={wram1}: {out:?}");
+            if !wram1 {
+                assert!(lock.is_open());
+                nothing_sent(l, stdin);
+            }
+        }
+    }
+    // Bank 0 is never refused for the map.
+    let (mut l, _stdin, _out) = link(&replies("03"));
+    let mut lock = WriteLock::Open;
+    let req = WriteRequest {
+        session: SESSION.into(),
+        address: 0xCFFF,
+        value: Value::U8(1),
+        kind: WriteKind::SetOnce,
+    };
+    let out = write_once(
+        &mut l,
+        &mut lock,
+        &inputs(GB, &core),
+        &req,
+        identity(),
+        canary(),
+        &fact(false),
+        Duration::from_secs(2),
+    );
+    assert!(
+        !matches!(&out, WriteOutcome::Refused(r) if r.0.starts_with(WHY)),
+        "{out:?}"
+    );
 }

@@ -36,6 +36,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use archivefs_core::ArchiveMetadata;
 use archivefs_core::identity_source::cache::IdentityCache;
 use archivefs_core::identity_source::model::HowLongToBeatDurations;
+use archivefs_core::identity_source::romm::verified_content::RommVerifiedContent;
 use eframe::egui;
 
 /// Projects the already-loaded local catalogue and cache-only provider values
@@ -239,11 +240,27 @@ pub(crate) enum GameMetadataResult {
 }
 
 /// Cache-only details resolved for the selected game. The text metadata and
-/// HLTB values come from the same exact-path RomM cache record.
+/// HLTB values come from the same RomM cache record.
 #[derive(Debug, Clone)]
 pub(crate) struct GameMetadataFound {
     pub(crate) metadata: ArchiveMetadata,
     pub(crate) howlongtobeat: Option<HowLongToBeatDurations>,
+    pub(crate) matched_by: RommRecordMatch,
+}
+
+/// How the RomM record was tied to the selected file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RommRecordMatch {
+    /// RomM's record names this exact file.
+    FilePath,
+    /// RomM keeps the game elsewhere; found by the content this game was
+    /// verified to have. `among` is how many RomM games it was chosen among
+    /// (1 when only one); `platform_mismatch` when RomM files it under
+    /// another platform, so only its artwork and description are shown.
+    VerifiedContent {
+        among: usize,
+        platform_mismatch: bool,
+    },
 }
 
 /// One answer, bound to the path that asked for it - a reply for a path
@@ -282,11 +299,15 @@ impl GameMetadataWorker {
         std::thread::spawn(move || {
             let mut cache: Option<IdentityCache> = None;
             let mut tried_open = false;
+            // Opened at the first file RomM has no path for, and again after
+            // a reload; `None` inside means it could not be opened.
+            let mut content: Option<Option<RommVerifiedContent>> = None;
             while let Ok(message) = request_rx.recv() {
                 match message {
                     WorkerMessage::Reload => {
                         tried_open = true;
                         cache = open_cache();
+                        content = None;
                         context.request_repaint();
                     }
                     WorkerMessage::Lookup(local_path) => {
@@ -295,7 +316,7 @@ impl GameMetadataWorker {
                             cache = open_cache();
                         }
                         let result = match &cache {
-                            Some(cache) => lookup(cache, &local_path),
+                            Some(cache) => lookup(cache, &mut content, &local_path),
                             None => GameMetadataResult::Unavailable,
                         };
                         let _ = reply_tx.send(GameMetadataReply { local_path, result });
@@ -318,14 +339,16 @@ impl GameMetadataWorker {
     /// reply - the caller re-derives "does the focused game have an
     /// answer yet" every frame, so without this guard the same `Lookup`
     /// would be sent again on every frame between selection and reply.
-    pub(crate) fn request(&mut self, local_path: &Path) {
+    /// Asks for one game's information. Returns whether a new request was
+    /// queued: not when the same path is already being looked up.
+    pub(crate) fn request(&mut self, local_path: &Path) -> bool {
         if !should_send_lookup(&self.in_flight, local_path) {
-            return;
+            return false;
         }
         self.in_flight = Some(local_path.to_path_buf());
-        let _ = self
-            .requests
-            .send(WorkerMessage::Lookup(local_path.to_path_buf()));
+        self.requests
+            .send(WorkerMessage::Lookup(local_path.to_path_buf()))
+            .is_ok()
     }
 
     /// "Update game information": re-opens the identity cache from disk.
@@ -360,18 +383,82 @@ fn should_send_lookup(in_flight: &Option<PathBuf>, path: &Path) -> bool {
     in_flight.as_deref() != Some(path)
 }
 
-fn lookup(cache: &IdentityCache, local_path: &Path) -> GameMetadataResult {
+/// Whether the focused game's information must be asked for: nothing
+/// answered for it yet, or the library was refreshed since the answer.
+pub(crate) fn needs_lookup(
+    answered: Option<&PathBuf>,
+    focused: Option<&PathBuf>,
+    library_refreshed: bool,
+) -> bool {
+    focused.is_some() && (answered != focused || library_refreshed)
+}
+
+/// Whether a library refresh has been answered for: only once a lookup was
+/// actually queued after it. A lookup already in flight may have read the
+/// library before the refresh, so its answer does not count.
+pub(crate) fn refresh_settled(library_refreshed: bool, request_queued: bool) -> bool {
+    library_refreshed && request_queued
+}
+
+/// RomM's record for this exact file first. Only when RomM has no record at
+/// this path, a verified game is looked up by its content. Duplicates in
+/// RomM are used only when they agree on the game and its platform
+/// ([`archivefs_core::identity_source::romm::hash_match::RommHashMatch::preferred`]).
+fn lookup(
+    cache: &IdentityCache,
+    content: &mut Option<Option<RommVerifiedContent>>,
+    local_path: &Path,
+) -> GameMetadataResult {
+    if let Some(record) = cache.record_for_path(local_path) {
+        return found(record, RommRecordMatch::FilePath);
+    }
+    let content = content.get_or_insert_with(|| open_verified_content(cache));
+    match content
+        .as_mut()
+        .and_then(|content| content.find(local_path).ok())
+        .and_then(|found| found.record_to_show())
+    {
+        Some(shown) => found(
+            shown.hit.record,
+            RommRecordMatch::VerifiedContent {
+                among: shown.among,
+                platform_mismatch: shown.platform_mismatch,
+            },
+        ),
+        None => GameMetadataResult::NotFound,
+    }
+}
+
+fn found(
+    record: &archivefs_core::identity_source::model::ExternalIdentityRecord,
+    matched_by: RommRecordMatch,
+) -> GameMetadataResult {
     use archivefs_core::identity_source::romm::enrichment::enrichment_metadata;
 
-    match cache.record_for_path(local_path) {
-        Some(record) if record.has_game_information() => {
-            GameMetadataResult::Found(Box::new(GameMetadataFound {
-                metadata: enrichment_metadata(record),
-                howlongtobeat: record.howlongtobeat.clone(),
-            }))
-        }
-        Some(_) | None => GameMetadataResult::NotFound,
+    if !record.has_game_information() {
+        return GameMetadataResult::NotFound;
     }
+    GameMetadataResult::Found(Box::new(GameMetadataFound {
+        metadata: enrichment_metadata(record),
+        howlongtobeat: record.howlongtobeat.clone(),
+        matched_by,
+    }))
+}
+
+/// The content fallback over the same cache, reading the library database
+/// read-only. `None` when the database cannot be opened: the fallback is then
+/// simply off.
+pub(crate) fn open_verified_content(cache: &IdentityCache) -> Option<RommVerifiedContent> {
+    let database_path = archivefs_core::default_database_path().ok()?;
+    if !database_path.is_file() {
+        return None;
+    }
+    RommVerifiedContent::open(
+        &database_path,
+        archivefs_core::dat::sources::default_dat_sources_config_path().ok(),
+        cache.records.iter().cloned(),
+    )
+    .ok()
 }
 
 /// Opens the RomM identity cache exactly the way `gamer_artwork`'s cover
@@ -477,5 +564,46 @@ mod tests {
             "once a reply arrives, a later request for the same path is a \
              fresh request, not a duplicate"
         );
+    }
+
+    // --- needs_lookup: answers belong to one library refresh ------------
+
+    #[test]
+    fn a_game_answered_in_this_library_is_not_asked_again() {
+        let game = PathBuf::from("/library/a.zip");
+        assert!(!needs_lookup(Some(&game), Some(&game), false));
+    }
+
+    #[test]
+    fn a_library_refresh_asks_again_for_the_same_game() {
+        // NotFound before verification must not outlive the refresh that
+        // follows the verification.
+        let game = PathBuf::from("/library/a.zip");
+        assert!(needs_lookup(Some(&game), Some(&game), true));
+    }
+
+    #[test]
+    fn another_focused_game_is_asked_for_and_no_focus_asks_nothing() {
+        let first = PathBuf::from("/library/a.zip");
+        let second = PathBuf::from("/library/b.zip");
+        assert!(needs_lookup(Some(&first), Some(&second), false));
+        assert!(needs_lookup(None, Some(&second), false));
+        assert!(!needs_lookup(Some(&first), None, true));
+    }
+
+    #[test]
+    fn a_refresh_stays_pending_while_the_same_lookup_is_in_flight() {
+        // The earlier lookup for this path is still running, so no new one
+        // was queued: its answer may predate the refresh.
+        assert!(!refresh_settled(true, false));
+        assert!(refresh_settled(true, true));
+        assert!(!refresh_settled(false, true));
+    }
+
+    #[test]
+    fn the_same_path_is_not_queued_twice_while_in_flight() {
+        let path = PathBuf::from("/library/a.zip");
+        assert!(!should_send_lookup(&Some(path.clone()), &path));
+        assert!(should_send_lookup(&None, &path));
     }
 }

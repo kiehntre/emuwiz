@@ -102,6 +102,11 @@ impl Store {
         Ok(())
     }
     pub fn receipts(&self) -> Result<Vec<Receipt>, String> {
+        Ok(self.receipts_dated()?.into_iter().map(|(r, _)| r).collect())
+    }
+    /// Each verified receipt with the time its sealed file was written
+    /// (seconds since the epoch).
+    pub fn receipts_dated(&self) -> Result<Vec<(Receipt, i64)>, String> {
         let mut receipts = Vec::new();
         let mut count = 0;
         for e in fs::read_dir(&self.root).map_err(|e| e.to_string())? {
@@ -133,7 +138,7 @@ impl Store {
             if r.version != 1 {
                 return Err("Unsupported association version".into());
             }
-            receipts.push(r);
+            receipts.push((r, obj.stamp.modified));
         }
         Ok(receipts)
     }

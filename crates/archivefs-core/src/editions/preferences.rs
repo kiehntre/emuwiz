@@ -5,6 +5,9 @@
 //! A file from a newer EmuWiz is read but never written; a file that cannot
 //! be read is never replaced.
 //!
+//! The same file also keeps how the user grouped one game across systems
+//! ([`super::systems`]) under its own key, `system_groups`.
+//!
 //! A choice applies only while it names exactly one edition whose content is
 //! unchanged and which still belongs to the same game. Otherwise the
 //! automatic choice is used and the saved choice is kept and reported. It is
@@ -52,6 +55,8 @@ pub struct PinProblem {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Saved {
     pub pins: Vec<Pin>,
+    /// Games grouped across systems, and what the user decided about them.
+    pub systems: super::systems::Decisions,
     /// Made by a newer EmuWiz: choices are read, changes are refused.
     pub read_only: bool,
 }
@@ -241,19 +246,61 @@ fn pins(document: &Document, path: &Path) -> Result<Vec<Pin>, String> {
         .collect()
 }
 
+const SYSTEMS_KEY: &str = "system_groups";
+
+fn systems(document: &Document, path: &Path) -> Result<super::systems::Decisions, String> {
+    let Some(value) = document.root.get(SYSTEMS_KEY) else {
+        return Ok(Default::default());
+    };
+    serde_json::from_value(value.clone())
+        .map_err(|_| format!("{} is not valid: unreadable game groups", path.display()))
+}
+
 pub fn load_at(path: &Path) -> Result<Saved, String> {
     let Some(document) = read(path)? else {
         return Ok(Saved::default());
     };
+    // A newer format may hold choices this build cannot read.
     let pins = match pins(&document, path) {
         Ok(pins) => pins,
-        // A newer format may hold choices this build cannot read.
         Err(_) if document.read_only => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    let systems = match systems(&document, path) {
+        Ok(systems) => systems,
+        Err(_) if document.read_only => Default::default(),
         Err(error) => return Err(error),
     };
     Ok(Saved {
         pins,
+        systems,
         read_only: document.read_only,
+    })
+}
+
+/// Changes how games are grouped across systems, under the same lock, with
+/// the same backup, as every other saved choice. `apply` gets the saved
+/// decisions (unknown fields kept) and the change's generation, for ids.
+pub fn change_systems_at(
+    path: &Path,
+    apply: impl FnOnce(&mut super::systems::Decisions, u64) -> Result<(), String>,
+) -> Result<Saved, String> {
+    change_root(path, |root, generation| {
+        let mut decisions: super::systems::Decisions = match root.get(SYSTEMS_KEY) {
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|_| "Your saved game groups cannot be read, so they are not changed.")?,
+            None => Default::default(),
+        };
+        let before = decisions.clone();
+        apply(&mut decisions, generation)?;
+        if decisions == before {
+            return Ok(());
+        }
+        root.insert(
+            SYSTEMS_KEY.into(),
+            serde_json::to_value(&decisions).map_err(|error| error.to_string())?,
+        );
+        Ok(())
     })
 }
 
@@ -292,6 +339,24 @@ fn change(
     path: &Path,
     apply: impl FnOnce(&mut Vec<Value>, u64) -> Result<(), String>,
 ) -> Result<Saved, String> {
+    change_root(path, |root, generation| {
+        let mut list = root
+            .get("pins")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        apply(&mut list, generation)?;
+        root.insert("pins".into(), Value::Array(list));
+        Ok(())
+    })
+}
+
+/// Applies `apply` to the saved file as it is now, under the lock, keeping
+/// the previous file as a backup. Writes nothing when nothing changed.
+fn change_root(
+    path: &Path,
+    apply: impl FnOnce(&mut Map<String, Value>, u64) -> Result<(), String>,
+) -> Result<Saved, String> {
     let text = |error: std::io::Error| format!("{}: {error}", path.display());
     let parent = path.parent().ok_or("no settings folder")?;
     std::fs::create_dir_all(parent).map_err(text)?;
@@ -326,6 +391,7 @@ fn change(
     let mut root = match &document {
         Some(document) => {
             pins(document, path)?;
+            systems(document, path)?;
             document.root.clone()
         }
         None => Map::new(),
@@ -336,14 +402,18 @@ fn change(
         .unwrap_or_default()
         .checked_add(1)
         .ok_or("too many changes")?;
-    let mut list = root
-        .get("pins")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let before = list.clone();
-    apply(&mut list, generation)?;
-    if list == before {
+    let before = root.clone();
+    apply(&mut root, generation)?;
+    // An empty list where there was none is no change either.
+    let empty = |key: &str, root: &Map<String, Value>| {
+        root.get(key)
+            .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+    };
+    let unchanged = root.iter().all(|(key, value)| {
+        before.get(key) == Some(value)
+            || (key == "pins" && empty(key, &before) && empty(key, &root))
+    }) && before.keys().all(|key| root.contains_key(key));
+    if unchanged {
         return load_at(path);
     }
     root.insert("format".into(), json!(FORMAT));
@@ -357,7 +427,6 @@ fn change(
         "written_at".into(),
         json!(crate::database::now_utc_string()),
     );
-    root.insert("pins".into(), Value::Array(list));
     let mut contents =
         serde_json::to_string_pretty(&Value::Object(root)).map_err(|error| error.to_string())?;
     contents.push('\n');

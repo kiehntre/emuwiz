@@ -29,8 +29,17 @@ use std::{
 
 /// Why a target may be restored here at all.
 pub(super) fn restorable(target: &SnapshotTarget) -> bool {
-    target.location.artifact_type == SaveArtifactType::Sram
+    target.location.artifact_type == SaveArtifactType::Sram || snes9x_state(target)
 }
+
+/// A Snes9x state slot: restorable, but its compatibility is Unknown.
+fn snes9x_state(target: &SnapshotTarget) -> bool {
+    target.location.artifact_type == SaveArtifactType::SaveState
+        && target.emulator == archivefs_core::persistent_state_inventory::StateEmulator::Snes9x
+}
+
+/// Said at the confirm before a save state is restored.
+pub(super) const STATE_COMPATIBILITY_UNKNOWN: &str = "Compatibility unknown: this is a Snes9x save state for this game and slot. EmuWiz cannot prove your Snes9x version loads it. If it does not, use Undo.";
 
 #[derive(Clone, Debug)]
 pub(super) struct Dirs {
@@ -80,6 +89,9 @@ pub(super) struct State {
     dirs_resolved: bool,
     pub(super) job: Option<u64>,
     pub(super) flow: Flow,
+    /// The person ticked "replace it anyway" for a restore whose current file
+    /// is not proved to be this game's save.
+    pub(super) owner_ack: bool,
     /// (save path, success, message) for the last action.
     pub(super) feedback: Option<(PathBuf, bool, String)>,
 }
@@ -416,6 +428,8 @@ pub(super) fn job_failed(app: &mut super::App, error: &str) {
 
 /// Start a Prepare job for the chosen snapshot.
 pub(super) fn begin_preview(app: &mut super::App, snapshot: SaveSnapshot, target: SnapshotTarget) {
+    // A tick given for another restore never carries over.
+    app.saves_states.single_file.owner_ack = false;
     app.start_single_file_restore(
         "Previewing a save restore",
         Job::Prepare {
@@ -470,10 +484,23 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                 } else {
                     ui.label("Restoring replaces this one file with the snapshot. Your current save is first copied to a verified backup, and Undo puts it back. No other save is touched.");
                 }
+                if snes9x_state(&preview.target) {
+                    ui.colored_label(crate::ui::theme::warning(ui), STATE_COMPATIBILITY_UNKNOWN);
+                }
                 if preview.current_newer && !preview.identical {
                     ui.colored_label(
                         crate::ui::theme::warning(ui),
                         "Your current save is newer than this snapshot: any progress made since the snapshot will be replaced (it stays in the backup).",
+                    );
+                }
+                if preview.target.owner_unproven {
+                    ui.colored_label(
+                        crate::ui::theme::warning(ui),
+                        "The current file at this path is not proved to be this game's save. Restoring replaces it; it is copied to a verified backup first, and Undo puts it back.",
+                    );
+                    ui.checkbox(
+                        &mut app.saves_states.single_file.owner_ack,
+                        "I understand: replace the current file with this backup",
                     );
                 }
                 for refusal in &preview.preflight.refusals {
@@ -485,13 +512,20 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                 ui.horizontal_wrapped(|ui| {
                     confirm = ui
                         .add_enabled(
-                            !busy && preview.preflight.ready() && !preview.identical,
+                            !busy
+                                && preview.preflight.ready()
+                                && !preview.identical
+                                && (!preview.target.owner_unproven
+                                    || app.saves_states.single_file.owner_ack),
                             egui::Button::new("Confirm restore"),
                         )
                         .clicked();
                     cancel = ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked();
                 });
             });
+            if cancel || confirm {
+                app.saves_states.single_file.owner_ack = false;
+            }
             if cancel {
                 app.saves_states.single_file.flow = Flow::Idle;
             } else if confirm && let Some(dirs) = app.saves_states.single_file.dirs() {

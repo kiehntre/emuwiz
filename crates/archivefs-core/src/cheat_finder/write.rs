@@ -57,7 +57,16 @@ pub const MAX_ACTIVE_ENTRIES: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Value {
     U8(u8),
-    U16 { value: u16, order: Order },
+    U16 {
+        value: u16,
+        order: Order,
+    },
+    /// CALIBURN: 32-bit values (published codes, e.g. DS Action Replay
+    /// `0XXXXXXX`), written as one aligned run on RetroArch work-RAM machines.
+    U32 {
+        value: u32,
+        order: Order,
+    },
 }
 
 /// Byte order of a multi-byte value: known, never `Unknown`.
@@ -83,6 +92,7 @@ impl Order {
 pub enum ValueType {
     U8,
     U16(Order),
+    U32(Order),
 }
 
 impl Value {
@@ -90,6 +100,7 @@ impl Value {
         match self {
             Self::U8(_) => 1,
             Self::U16 { .. } => 2,
+            Self::U32 { .. } => 4,
         }
     }
 
@@ -102,6 +113,14 @@ impl Value {
                 order: Order::Little,
             } => value.to_le_bytes().to_vec(),
             Self::U16 {
+                value,
+                order: Order::Big,
+            } => value.to_be_bytes().to_vec(),
+            Self::U32 {
+                value,
+                order: Order::Little,
+            } => value.to_le_bytes().to_vec(),
+            Self::U32 {
                 value,
                 order: Order::Big,
             } => value.to_be_bytes().to_vec(),
@@ -119,6 +138,13 @@ impl Value {
                 },
                 order,
             }),
+            (ValueType::U32(order), [a, b, c, d]) => Some(Self::U32 {
+                value: match order {
+                    Order::Little => u32::from_le_bytes([*a, *b, *c, *d]),
+                    Order::Big => u32::from_be_bytes([*a, *b, *c, *d]),
+                },
+                order,
+            }),
             _ => None,
         }
     }
@@ -129,20 +155,24 @@ impl Value {
 /// anything else are refused.
 pub fn parse_value(text: &str, ty: ValueType) -> Result<Value, String> {
     let t = text.trim();
-    if t.is_empty() || t.len() > 5 || !t.bytes().all(|b| b.is_ascii_digit()) {
+    if t.is_empty() || t.len() > 10 || !t.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!(
             "type a whole number from 0 to {}, digits only",
             max_of(ty)
         ));
     }
-    let n: u32 = t.parse().map_err(|_| "not a number".to_string())?;
-    if n > max_of(ty) {
+    let n: u64 = t.parse().map_err(|_| "not a number".to_string())?;
+    if n > u64::from(max_of(ty)) {
         return Err(format!("{n} is more than {}", max_of(ty)));
     }
     Ok(match ty {
         ValueType::U8 => Value::U8(n as u8),
         ValueType::U16(order) => Value::U16 {
             value: n as u16,
+            order,
+        },
+        ValueType::U32(order) => Value::U32 {
+            value: n as u32,
             order,
         },
     })
@@ -152,6 +182,7 @@ fn max_of(ty: ValueType) -> u32 {
     match ty {
         ValueType::U8 => u8::MAX.into(),
         ValueType::U16(_) => u16::MAX.into(),
+        ValueType::U32(_) => u32::MAX,
     }
 }
 
@@ -191,9 +222,13 @@ impl Span {
 /// Writable RAM for a profile (R4), an EmuWiz allowlist, not RetroArch's
 /// CONST flag. Empty: the profile cannot write. Phase 2 W1 enables the
 /// Spectrum 48K (Fuse) RAM. W7 (owner 2026-11-28) enables the Game Boy
-/// (gambatte) fixed WRAM bank 0, 0xC000-0xCFFF, only: 0xD000-0xDFFF, cartridge
-/// RAM, echo RAM and high RAM stay refused (measured W7: 0xA000 with no
-/// cartridge RAM, 0xE000, 0xFE00 and 0xFF80 are not readable at all).
+/// (gambatte) fixed WRAM bank 0, 0xC000-0xCFFF; CALIBURN (owner 2026-12-03)
+/// adds bank 1, 0xD000-0xDFFF, which is fixed on the original Game Boy: only
+/// original Game Boy games are bound (Color games are refused), gambatte is
+/// pinned to Game Boy hardware, and the session writes it only where the
+/// map is the measured one ([`game_boy_wram1_mapped`]). Cartridge RAM, echo
+/// RAM and high RAM stay refused (measured W7: 0xA000 with no cartridge RAM,
+/// 0xE000, 0xFE00 and 0xFF80 are not readable at all).
 ///
 /// A write must lie inside ONE region. Fuse 48K: measured in W1c (ledger
 /// W1C-MEASUREMENTS-20261127.md) as one memory descriptor per 16 KiB page
@@ -217,13 +252,16 @@ pub fn write_allowlist(profile_id: &str) -> &'static [Span] {
             end: 0x1_0000,
         },
     ];
-    const GAMBATTE_WRAM0: [Span; 1] = [Span {
-        start: 0xC000,
-        end: 0xD000,
-    }];
+    const GAMBATTE_WRAM: [Span; 2] = [
+        Span {
+            start: 0xC000,
+            end: 0xD000,
+        },
+        GAME_BOY_WRAM1,
+    ];
     match profile_id {
         "spectrum-48k-fuse" => &FUSE_48K,
-        "game-boy-gambatte" => &GAMBATTE_WRAM0,
+        "game-boy-gambatte" => &GAMBATTE_WRAM,
         #[cfg(test)]
         TEST_PROFILE => &FUSE_48K,
         // Stage A: the part of the work RAM that calibration proved.
@@ -253,10 +291,23 @@ pub fn profile_may_savestate(profile_id: &str) -> bool {
 
 /// The widest value a profile may write, in bytes. Game Boy: single bytes
 /// only (owner 2026-11-28; its byte order is not measured).
+pub const MEASURED_N64_WIDTH: u32 = 2;
+pub const MEASURED_NDS_WIDTH: u32 = 4;
+
 pub fn profile_max_width(profile_id: &str) -> u32 {
     match profile_id {
         "game-boy-gambatte" => 1,
-        // Stage A: one byte per command, so one byte per value.
+        // CALIBURN: a wider value is one aligned run per command, allowed
+        // only where it was shown through this gate on a real game (review
+        // 2026-12-02): the N64, 16-bit (Super Mario 64 coins, demo
+        // n64-published-code). Every other RetroArch work-RAM row changes
+        // one byte, as measured in Stage A.
+        "nintendo-64-parallel-n64" => MEASURED_N64_WIDTH,
+        // Owner-approved DS extension (2026-12-02): 16- and 32-bit Action
+        // Replay writes, shown through this gate in New Super Mario Bros.
+        // (demo nds-wide-code). melonDS only; the other DS cores stay at a
+        // byte until shown.
+        "nintendo-ds-melonds" => MEASURED_NDS_WIDTH,
         id if super::core_ram::binding(id).is_some() => 1,
         _ => 2,
     }
@@ -371,6 +422,30 @@ pub fn profile_content_header(profile_id: &str) -> Option<Span> {
         }),
         _ => None,
     }
+}
+
+/// Game Boy work RAM bank 1: fixed on the original Game Boy, switchable on
+/// the Game Boy Color.
+pub const GAME_BOY_WRAM1: Span = Span {
+    start: 0xD000,
+    end: 0xE000,
+};
+
+/// True when discovery found the Game Boy's work RAM as gambatte publishes
+/// it in Game Boy mode (measured, Gambatte v0.5.0): bank 0 at 0xC000 and
+/// bank 1 at 0xD000, each its own 4 KiB descriptor. Any other map is
+/// uncertain, and bank 1 is then not written.
+pub fn game_boy_wram1_mapped(segments: &[(u64, u64)]) -> bool {
+    segments.contains(&(0xC000, 0x1000)) && segments.contains(&(0xD000, 0x1000))
+}
+
+/// Why a write touching Game Boy work RAM bank 1 is refused in this session,
+/// if it is: only with the measured map ([`game_boy_wram1_mapped`]).
+pub fn game_boy_wram1_refusal(profile_id: &str, mapped: bool, span: &Span) -> Option<&'static str> {
+    (profile_id == "game-boy-gambatte" && !mapped && span.overlaps(&GAME_BOY_WRAM1)).then_some(
+        "0xD000-0xDFFF is written only when this game's memory map is the measured one, \
+         and it is not here, so nothing is changed",
+    )
 }
 
 /// W7: a Game Boy game for the original Game Boy only, with a whole header
@@ -712,9 +787,13 @@ impl WriteGate<'_> {
             return refuse("writing is not available for this machine and core yet");
         }
         if req.value.width() > profile_max_width(self.profile_id) {
-            return refuse("this machine changes single bytes only");
+            return refuse(if profile_max_width(self.profile_id) == 1 {
+                "this machine changes single bytes only"
+            } else {
+                "a value this wide cannot be changed on this machine"
+            });
         }
-        if let Value::U16 { order, .. } = req.value
+        if let Value::U16 { order, .. } | Value::U32 { order, .. } = req.value
             && self.byte_order != Some(order)
         {
             return refuse("this machine's byte order is not the one the value uses");

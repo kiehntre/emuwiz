@@ -66,8 +66,28 @@ impl Request {
         })
     }
 
+    /// The selected Snes9x program (from its profile id).
+    fn executable(&self) -> Option<PathBuf> {
+        let LaunchTarget::Standalone { profile_id, .. } = &self.candidate.target else {
+            return None;
+        };
+        profile_id.strip_prefix("snes9x:").map(PathBuf::from)
+    }
+
+    /// Whether EmuWiz keeps this game's saves for the selected Snes9x (not
+    /// the unix port, which uses its own `~/.snes9x`).
+    fn keeps_private_saves(&self) -> bool {
+        self.executable().is_some_and(|executable| {
+            archivefs_core::launch::snes9x_saves::keeps_private_saves(&executable)
+        })
+    }
+
     /// The cartridge and its verified key, for the save choice at Play.
+    /// `None` for a Snes9x whose saves EmuWiz does not keep.
     pub(crate) fn kept_save(&self) -> Option<(PathBuf, String)> {
+        if !self.keeps_private_saves() {
+            return None;
+        }
         Some((
             self.candidate.content.resolved_path.clone()?,
             self.plan.game_key.clone()?,
@@ -121,7 +141,8 @@ impl Request {
         let identity = fresh_identity(path, &request.expected_game_key, &request.content_identity)?;
         // A save beside the game that moved on since EmuWiz copied it is the
         // person's choice, never decided here.
-        if let Ok(saves) = Snes9xSaveRoots::from_environment()
+        if archivefs_core::launch::snes9x_saves::keeps_private_saves(&binding.executable)
+            && let Ok(saves) = Snes9xSaveRoots::from_environment()
             && !beside_game_items(path, &request.expected_game_key, &saves).is_empty()
         {
             return Err(OUTSIDE_SAVE_CHOICE.into());
@@ -288,16 +309,23 @@ fn show_saves(ui: &mut egui::Ui, request: &Request) {
             .data_mut(|data| data.insert_temp(egui::Id::new(("snes9x-save-note", rom)), result));
     };
     let facts = save_facts_now(ui.ctx(), rom, key);
-    if !facts.items.is_empty() {
+    if !facts.items.is_empty() && request.keeps_private_saves() {
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            "Saves beside the game file are waiting for a choice. EmuWiz will not choose for you.",
+            "Your own Snes9x saves for this game are waiting for a choice. EmuWiz will not choose for you.",
         );
         if let (Some(answer), _) = show_beside_items(ui, &facts.items) {
             let result = answer_beside(rom, key, &answer);
             forget_check(rom);
             note(ui, result);
         }
+    }
+    if let Some(linked) = request.executable().and_then(|executable| {
+        Snes9xSaveRoots::from_environment().ok().and_then(|roots| {
+            archivefs_core::launch::snes9x_saves::linked_settings_file(&executable, &roots)
+        })
+    }) {
+        ui.small(linked_settings_message(&linked));
     }
     if let Some(cheats) = &facts.notes.cheats {
         ui.small(format!(
@@ -329,10 +357,11 @@ fn show_saves(ui: &mut egui::Ui, request: &Request) {
 /// A person's answer about one save beside the game.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BesideAnswer {
-    /// Copy it in (replacing EmuWiz's, which is kept first).
-    Use(String),
+    /// Copy in the person's file at this path (replacing EmuWiz's, which is
+    /// kept first).
+    Use(PathBuf),
     /// Keep EmuWiz's, or leave it out: not asked again until it changes.
-    Keep(String),
+    Keep(PathBuf),
 }
 
 fn kind_label(item: &BesideItem) -> String {
@@ -360,7 +389,10 @@ pub(crate) fn show_beside_items(
         };
         let newest = |newer: bool| if newer { "  (newest)" } else { "" };
         ui.small(format!(
-            "Beside the game: changed {}{}",
+            "Yours, in {}: changed {}{}",
+            item.outside
+                .parent()
+                .map_or_else(String::new, |folder| folder.display().to_string()),
             when(item.outside_modified_unix),
             newest(outside_newer == Some(true))
         ));
@@ -380,24 +412,24 @@ pub(crate) fn show_beside_items(
             );
             (None, "OK, leave it out")
         } else if item.replaces {
-            (Some("Use the one beside the game"), "Keep EmuWiz's")
+            (Some("Use yours"), "Keep EmuWiz's")
         } else {
             (Some("Import a copy"), "Leave it out")
         };
         if matches!(item.kind, BesideKind::State(_)) && item.incompatible.is_none() {
-            ui.small("Made outside EmuWiz, so whether this Snes9x loads it is unknown. The file beside the game is never changed.");
+            ui.small("Made outside EmuWiz, so whether this Snes9x loads it is unknown. Your file is never changed.");
         }
         ui.horizontal_wrapped(|ui| {
             if let Some(text) = use_text {
                 let button = ui.button(text);
                 if button.clicked() {
-                    answer = Some(BesideAnswer::Use(item.name.clone()));
+                    answer = Some(BesideAnswer::Use(item.outside.clone()));
                 }
                 first.get_or_insert(button);
             }
             let button = ui.button(keep_text);
             if button.clicked() {
-                answer = Some(BesideAnswer::Keep(item.name.clone()));
+                answer = Some(BesideAnswer::Keep(item.outside.clone()));
             }
             first.get_or_insert(button);
         });
@@ -413,15 +445,47 @@ pub(crate) fn answer_beside(
 ) -> Result<String, String> {
     let roots = Snes9xSaveRoots::from_environment()?;
     match answer {
-        BesideAnswer::Use(name) => use_beside_item(rom, key, &roots, name).map(|kept| match kept {
-            Some(kept) => format!(
-                "{name} copied in. EmuWiz's earlier one was kept in {}.",
-                kept.display()
-            ),
-            None => format!("{name} copied in. The file beside the game was not changed."),
-        }),
-        BesideAnswer::Keep(name) => keep_emuwiz_item(rom, key, &roots, name)
-            .map(|()| format!("{name}: nothing copied. You are asked again only if it changes.")),
+        BesideAnswer::Use(outside) => {
+            let name = file_name(outside);
+            use_beside_item(rom, key, &roots, outside)
+                .map(|kept| used_message(&name, kept.as_deref()))
+        }
+        BesideAnswer::Keep(outside) => {
+            let name = file_name(outside);
+            keep_emuwiz_item(rom, key, &roots, outside).map(|()| {
+                format!("{name}: nothing copied. You are asked again only if it changes.")
+            })
+        }
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn linked_settings_message(linked: &Path) -> String {
+    format!(
+        "{} is a link, so EmuWiz will not change it. Settings changed while playing are kept in \
+         EmuWiz's snes9x-settings-backups folder instead.",
+        linked.display()
+    )
+}
+
+/// What "use yours" did. EmuWiz's replaced battery save or state is a
+/// snapshot the Saves page restores (with Undo); a state stays compatibility
+/// Unknown.
+fn used_message(name: &str, kept: Option<&Path>) -> String {
+    let battery = Path::new(name).extension().is_some_and(|e| e == "srm");
+    match kept {
+        Some(_) if battery => format!(
+            "{name} copied in. EmuWiz's earlier one was kept as a snapshot: restore it (with Undo) from this game's Saves page."
+        ),
+        Some(_) => format!(
+            "{name} copied in. EmuWiz's earlier state in that slot was kept as a snapshot: restore it (with Undo) from this game's Saves page. Whether your Snes9x loads a restored state is not proven."
+        ),
+        None => format!("{name} copied in. Your file was not changed."),
     }
 }
 
@@ -766,17 +830,44 @@ mod tests {
     #[test]
     fn play_knows_which_save_to_check_before_starting_snes9x() {
         let (_dir, _roots, plan, candidate) = fixture(0);
-        let request = Request::offer(&plan, &candidate).unwrap();
-        let typed = super::super::TypedLaunchRequest::Standalone(
-            super::super::StandaloneLaunchRequest::Snes9x(request),
-        );
+        // The fixture's program is the unix port (`snes9x`): it keeps its own
+        // saves in ~/.snes9x, so Play asks nothing about files beside the game.
+        let typed = |candidate: &LaunchCandidate| {
+            super::super::TypedLaunchRequest::Standalone(
+                super::super::StandaloneLaunchRequest::Snes9x(
+                    Request::offer(&plan, candidate).unwrap(),
+                ),
+            )
+        };
+        assert_eq!(typed(&candidate).kept_save(), None);
+        // snes9x-gtk keeps them in EmuWiz's folder, so Play checks first.
+        let mut gtk = candidate.clone();
+        gtk.target = LaunchTarget::Standalone {
+            adapter_id: "snes9x",
+            profile_id: "snes9x:/opt/snes9x/snes9x-gtk".into(),
+            profile_path: None,
+        };
         assert_eq!(
-            typed.kept_save(),
+            typed(&gtk).kept_save(),
             Some((
                 candidate.content.resolved_path.clone().unwrap(),
                 plan.game_key.clone().unwrap()
             ))
         );
+    }
+
+    /// A replaced battery save or state is restorable (with Undo) from the
+    /// Saves page; a state also says its compatibility is not proven.
+    #[test]
+    fn a_replaced_snes9x_save_or_state_points_to_its_undo() {
+        let copy = Path::new("/data/snapshots/save-choice-1-0");
+        assert!(used_message("Game.srm", Some(copy)).contains("(with Undo)"));
+        let state = used_message("Game.003", Some(copy));
+        assert!(
+            state.contains("(with Undo)") && state.contains("not proven"),
+            "{state}"
+        );
+        assert!(!used_message("Game.003", None).contains("Undo"));
     }
 
     #[test]

@@ -15,6 +15,25 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
+- A loose disk game's private copy is never rebuilt by itself: a disk put beside the game after its copy
+  was made is no longer taken in at launch (only the disk you start is). The game's Saves page lists such
+  disks with why each is thought to be the game's: "verified" only when a DAT matches it and the game's disk
+  to the same game (also when its name does not group, like `Trinity (Side C)`), otherwise "found beside the
+  game by its name", which is not added. Adding shows what is copied, backs the copy up first, copies each
+  disk as a new file and changes nothing already there; Undo takes back exactly what was added, and refuses
+  once the game has saved onto it.
+- Amstrad CPC disk games (`.dsk`) play from private copies in RetroArch's Caprice32 (cap32) core. What a
+  game saves to its disks is kept with its private copy, for that game alone, and backed up with it; the
+  original disks are never written to. Without this, Caprice32 keeps every game's disk changes by disk name
+  in one folder, where games whose disks are named alike would take each other's saves. A game is not
+  started with another core, or where RetroArch's settings could keep the copy's save folder for every
+  game; it says why.
+- Homebrew (Tools): browse the Homebrew Hub list and the built-in list by platform, kind and text, with
+  descriptions, developers, pictures and release details; download NES, Game Boy, Game Boy Color and
+  Game Boy Advance games, check them, add them to the library and play them.
+  - Downloads a small selection of games checked against their developer's own site, from the developer's
+    published releases. Every other game can be browsed and links to its official page.
+  - The network is used only when asked. A game taken out of the library is kept, not deleted.
 - A library scan now lists loose disc games of Sega Saturn, Sega CD and PC Engine CD (CUE sheets) and
   Dreamcast (GDI, and CUE that marks a GD-ROM's areas), not only PlayStation. A Dreamcast CUE is
   listed and can be checked but not played yet; when the same tracks are also a GDI, one of the
@@ -70,14 +89,50 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 - Save Manager (Saves): PS1 and PS2 memory-card saves and DuckStation/PCSX2 save states by game, with
   the library game each belongs to and how that is known, and verified backup and export. Originals
   are only read.
+- When a launch is refused, the Launch page says why above its buttons, including Try once: what is
+  missing, how to put it right when EmuWiz knows, and whether trying again is safe.
 - Zipped C64 and MSX cartridges, and X68000 and PC-8801 floppy disk games (zipped, loose, or PC-8801
   in a `.7z`), play through RetroArch from a private copy kept in EmuWiz's data folder, so their saves
   last and the archive or original floppy image is never written.
-  - Not covered, and still started from the original file, which the emulator may be able to write:
-    loose X68000 hard-disk images (`.hdf`) and loose C64 cartridges (`.crt`). A loose MSX cartridge
-    also plays in place, and its battery save is kept beside it.
-  - A loose floppy image renamed after it was played starts a new private copy. The earlier one, with
-    its saves, is kept but not found by itself.
+  - Loose C64 cartridges (`.crt`) and loose C128 disk images (`.d64`, `.g64`, `.d71`, `.d81`) are played
+    the same way. A loose C64 `.g64` disk is too, and both are handed to VICE itself as a private copy; those
+    were tested without a real game. Loose C64 `.d64`, `.d71` and `.d81` disks are now offered too, through
+    RetroArch and VICE itself; the folder they are in (`c64`, `Commodore 64`, …) says they are C64 disks,
+    since the same files are used by the C128 and other Commodore machines.
+    A loose X68000 hard-disk image (`.hdf`) is also played from a copy, though the Library does not list
+    those yet. The disks of one game (`Disk 1`,
+    `Side B`, `_s2`, and the like, in one folder) are all copied before it starts, and swapping uses those
+    copies; a disk whose name does not say so clearly is a game of its own, and a disk you pick yourself
+    in an emulator's own file window is not a copy. Tape images are played as they are: the emulators do
+    not write to them. A loose MSX cartridge also plays in place, and its battery save is kept beside it.
+  - A loose game EmuWiz renamed or moved, or whose rename was undone, keeps its private copy and saves.
+    After a rename made elsewhere it starts a new copy; the earlier one, with its saves, is kept but
+    not found by itself.
+  - A game's Saves page can back its private copy up, restore a backup and undo that, showing the
+    size first. All disks of a game go together: a restore that fails on one changes none, and a disk
+    added after the backup is left as it is. It refuses while the game is open, and the progress a
+    restore replaces is kept and backed up first.
+  - Progress is also backed up by itself when a game ends and it has changed. Settings has whether that
+    happens and how many automatic backups are kept (3, unless you choose otherwise; ones you make, and
+    those an Undo has to do with, are never removed). None is made when nothing has changed, or when
+    there is not enough free space, which the Saves page says. Backups are made and verified in EmuWiz's own data
+    folder only; copying them to another drive or a network folder is turned off for now, because one
+    that stopped answering could hold up other backups.
+  - "Add blank save disk" on the Saves page of a C128 or C64 disk game (`.d64`, `.g64`, `.d71`) adds an
+    empty formatted disk, named by you, to the game's private disks, for games that want one of their own.
+  - The Launch page of a loose C64 or C128 disk game asks once whether it is typed on or played with a
+    joystick (and, on a C128, which screen it uses), and remembers it for that game alone. Trinity (C128)
+    is known and set up by itself. RetroArch's own settings and any file you made there are not changed.
+  - Played with a joystick, which is how such a game starts until you choose otherwise, a controller's
+    left stick now moves the joystick as well as its D-pad, in eight equally wide directions, and a
+    stick resting slightly off-centre presses nothing. VICE otherwise used the stick as a mouse. This is
+    set for that game only, and left out where RetroArch's options put paddles or a mouse on the port,
+    or where RetroArch could keep it for every game. The joystick port (1 or 2) can be chosen per game.
+    Tested with RetroArch's settings and the keyboard; a real controller has not been tried yet.
+  - Change disks only when the game asks for one: while it is still saving, a change can spoil the save
+    and put the rest of it on the next private disk. EmuWiz cannot see when a game has finished writing,
+    and waiting a while does not prove it has. In Trinity, leave the save disk in until the game says
+    "Insert Side 2 of the STORY disk". The Launch and Saves pages say so.
   - PC-8801 disk writes are turned on for that copy alone, through one RetroArch options file made
     for it (`config/QUASI88/<copy>.opt`). RetroArch needs a complete file there, so it starts as a
     copy of your PC-8801 options and is independent afterwards: later changes to your general options

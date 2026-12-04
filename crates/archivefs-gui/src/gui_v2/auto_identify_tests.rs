@@ -1,0 +1,328 @@
+use super::*;
+use archivefs_core::dat::reaudit::ReauditReport;
+use std::sync::Mutex;
+
+fn ready() -> Frame {
+    Frame {
+        ready: true,
+        loading: false,
+        others_busy: false,
+    }
+}
+
+fn report(verified: usize, saved: usize, left: usize) -> AutoPassReport {
+    AutoPassReport {
+        recheck: Some(ReauditReport {
+            planned: verified,
+            verified,
+            saved,
+            ..Default::default()
+        }),
+        first_match: None,
+        left_for_later: left,
+        settled_before: 0,
+        retry_later: 0,
+        held: None,
+        backup_taken: None,
+    }
+}
+
+/// Runs `job` as a pass and waits for it to finish.
+fn run(
+    state: &mut State,
+    now: Instant,
+    job: impl FnOnce(
+        &AtomicBool,
+        &AtomicBool,
+        &dyn Fn(AutoPassProgress),
+    ) -> Result<AutoPassReport, String>
+    + Send
+    + 'static,
+) {
+    state.start_with(job);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.busy() {
+        assert!(Instant::now() < deadline, "the pass never finished");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+    }
+}
+
+#[test]
+fn nothing_starts_before_the_library_and_preferences_are_ready_or_before_the_delay() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    assert!(!state.tick(t0, Frame::default()));
+    assert!(
+        !state.tick(t0, ready()),
+        "starts only after the first delay"
+    );
+    assert!(!state.tick(t0 + FIRST_DELAY - Duration::from_millis(1), ready()));
+    assert!(state.tick(t0 + FIRST_DELAY, ready()));
+}
+
+#[test]
+fn switched_off_or_stopped_for_the_session_it_never_starts() {
+    let t0 = Instant::now();
+    let later = t0 + FIRST_DELAY * 10;
+    let mut off = State::default();
+    off.set_enabled(false, t0);
+    off.tick(t0, ready());
+    assert!(!off.tick(later, ready()));
+    assert!(off.status_line().starts_with("Off."));
+
+    let mut stopped = State::default();
+    stopped.tick(t0, ready());
+    stopped.stop_for_session();
+    assert!(!stopped.tick(later, ready()));
+    stopped.resume(later);
+    assert!(stopped.tick(later, ready()));
+}
+
+#[test]
+fn it_does_not_start_while_other_library_work_or_a_load_runs() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    let later = t0 + FIRST_DELAY;
+    let busy = Frame {
+        others_busy: true,
+        ..ready()
+    };
+    assert!(!state.tick(later, busy));
+    assert!(
+        state
+            .status_line()
+            .starts_with("Waiting for other library work")
+    );
+    let loading = Frame {
+        loading: true,
+        ..ready()
+    };
+    assert!(!state.tick(later, loading));
+    assert!(state.tick(later, ready()));
+}
+
+#[test]
+fn other_work_beginning_stops_the_running_pass_and_it_tries_again_later() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    let (go, wait) = mpsc::channel::<()>();
+    let seen_busy = Arc::new(Mutex::new(false));
+    let seen = seen_busy.clone();
+    state.start_with(move |cancel, others, _| {
+        wait.recv().unwrap();
+        *seen.lock().unwrap() = others.load(Ordering::Relaxed);
+        assert!(cancel.load(Ordering::Relaxed), "the pass was asked to stop");
+        Ok(AutoPassReport {
+            held: Some(AutoPassHeld::Busy),
+            ..report(1, 1, 5)
+        })
+    });
+    let now = t0 + FIRST_DELAY;
+    let busy = Frame {
+        others_busy: true,
+        ..ready()
+    };
+    assert!(!state.tick(now, busy));
+    go.send(()).unwrap();
+    while state.busy() {
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+    }
+    assert!(*seen_busy.lock().unwrap(), "the worker saw the other work");
+    // The set saved before the stop is kept and the library reloads.
+    assert!(state.take_saved());
+    assert_eq!(state.totals.verified, 1);
+    // Not again straight away, and not while the other work runs.
+    assert!(!state.tick(now + Duration::from_secs(1), ready()));
+    assert!(!state.tick(now + AFTER_OTHER_WORK, busy));
+    assert!(state.tick(now + AFTER_OTHER_WORK, ready()));
+}
+
+#[test]
+fn a_pass_that_leaves_games_for_later_is_followed_by_another_then_it_rests() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    run(&mut state, t0, |_, _, _| Ok(report(3, 3, 7)));
+    assert!(state.take_saved());
+    assert!(!state.tick(t0, ready()));
+    assert!(state.tick(t0 + NEXT_PASS, ready()));
+    run(&mut state, t0, |_, _, _| Ok(report(7, 7, 0)));
+    assert!(state.up_to_date);
+    assert_eq!(state.totals.verified, 10);
+    // Nothing more is due until something changes.
+    assert!(!state.tick(t0 + FIRST_DELAY * 100, ready()));
+}
+
+#[test]
+fn its_own_reload_is_not_a_reason_to_look_again_but_another_reload_is() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    run(&mut state, t0, |_, _, _| Ok(report(2, 2, 0)));
+    assert!(state.take_saved());
+    let loading = Frame {
+        loading: true,
+        ..ready()
+    };
+    // The reload it asked for.
+    state.tick(t0, loading);
+    state.tick(t0, ready());
+    assert!(!state.tick(t0 + FIRST_DELAY * 100, ready()));
+    // A scan or a catalogue change reloads the library.
+    let t1 = t0 + FIRST_DELAY * 100;
+    state.tick(t1, loading);
+    state.tick(t1, ready());
+    assert!(state.tick(t1 + FIRST_DELAY, ready()));
+}
+
+#[test]
+fn a_closed_writer_gate_or_a_failure_waits_longer_and_says_why() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    run(&mut state, t0, |_, _, _| {
+        Ok(AutoPassReport {
+            held: Some(AutoPassHeld::Gate("an older EmuWiz is running".into())),
+            ..Default::default()
+        })
+    });
+    assert!(!state.take_saved());
+    assert!(state.status_line().contains("an older EmuWiz is running"));
+    assert!(!state.tick(t0 + AFTER_OTHER_WORK, ready()));
+    assert!(state.tick(t0 + AFTER_REFUSAL, ready()));
+    run(&mut state, t0, |_, _, _| Err("no library yet".into()));
+    assert!(!state.take_saved());
+    assert!(state.status_line().contains("no library yet"));
+}
+
+#[test]
+fn progress_is_shown_while_a_pass_runs() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    let (go, wait) = mpsc::channel::<()>();
+    state.start_with(move |_, _, progress| {
+        progress(AutoPassProgress::Phase {
+            phase: AutoPhase::FirstMatch,
+            games: 40,
+        });
+        progress(AutoPassProgress::Run(ReauditProgress::SetSaved {
+            verified: 8,
+            no_match: 2,
+            ambiguous: 0,
+            not_checked: 0,
+        }));
+        wait.recv().unwrap();
+        Ok(report(0, 0, 0))
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.running.as_ref().is_none_or(|r| r.done < 10) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(t0);
+    }
+    assert!(
+        state
+            .status_line()
+            .starts_with("Identifying games not checked before: 10 of 40."),
+        "{}",
+        state.status_line()
+    );
+    go.send(()).unwrap();
+    while state.busy() {
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(t0);
+    }
+}
+
+#[test]
+fn switching_it_off_is_saved_and_read_back_and_the_default_is_not_written() {
+    use super::super::backend::Preferences;
+    let default = serde_json::to_value(Preferences::default()).unwrap();
+    assert!(default.get("auto_identify").is_none(), "{default}");
+    let off = Preferences {
+        auto_identify: false,
+        ..Default::default()
+    };
+    let saved = serde_json::to_string(&off).unwrap();
+    let read: Preferences = serde_json::from_str(&saved).unwrap();
+    assert!(!read.auto_identify);
+    // A file written before this setting existed reads as on.
+    let older: Preferences = serde_json::from_str("{}").unwrap();
+    assert!(older.auto_identify);
+}
+
+#[test]
+fn a_backup_that_cannot_be_made_waits_longer_and_says_nothing_was_saved() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    run(&mut state, t0, |_, _, _| {
+        Ok(AutoPassReport {
+            held: Some(AutoPassHeld::Backup("not enough free space".into())),
+            left_for_later: 0,
+            ..Default::default()
+        })
+    });
+    assert!(!state.take_saved());
+    let status = state.status_line();
+    assert!(status.contains("library backup is needed"), "{status}");
+    assert!(
+        status.contains("not enough free space") && status.contains("Nothing was read or saved")
+    );
+    assert!(!state.tick(t0 + AFTER_OTHER_WORK, ready()));
+    assert!(state.tick(t0 + AFTER_REFUSAL, ready()));
+}
+
+#[test]
+fn the_backup_taken_before_the_first_save_is_named_once_up_to_date() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    run(&mut state, t0, |_, _, _| {
+        Ok(AutoPassReport {
+            backup_taken: Some(archivefs_core::VerifiedLibraryBackup {
+                backup_path: "/x/library.db.before-auto-identify-1.backup".into(),
+                sha256: String::new(),
+                size_bytes: 1,
+                schema: 1,
+                created_unix: 1,
+            }),
+            ..report(2, 2, 0)
+        })
+    });
+    assert!(state.status_line().ends_with(
+        "A verified library backup was taken first: library.db.before-auto-identify-1.backup."
+    ));
+}
+
+/// The window wakes itself for a due or running pass whatever page shows,
+/// at a calm pace, and not at all once switched off or stopped.
+#[test]
+fn the_window_wakes_itself_for_pending_passes_on_any_page() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    assert_eq!(state.wake_after(t0), None, "nothing pending yet");
+    state.tick(t0, ready());
+    assert_eq!(state.wake_after(t0), Some(FIRST_DELAY));
+    // Due but held by other work: looked at again calmly, never every frame.
+    assert_eq!(state.wake_after(t0 + FIRST_DELAY * 2), Some(WHILE_RUNNING));
+    let (go, wait) = mpsc::channel::<()>();
+    state.start_with(move |_, _, _| {
+        wait.recv().unwrap();
+        Ok(report(1, 1, 0))
+    });
+    assert_eq!(state.wake_after(t0), Some(WHILE_RUNNING), "while running");
+    go.send(()).unwrap();
+    while state.busy() {
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(t0);
+    }
+    assert_eq!(state.wake_after(t0), None, "up to date");
+    state.set_enabled(false, t0);
+    state.resume(t0);
+    assert_eq!(state.wake_after(t0), None, "switched off");
+}

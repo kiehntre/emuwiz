@@ -71,6 +71,9 @@ pub struct FinderArgs {
     /// ([`kept_log`]); `Err`: why there is no such folder (reported, never
     /// silently skipped).
     pub kept_logs: Result<PathBuf, String>,
+    /// Start from the player's own save or state (copied; owner
+    /// 2026-12-02). `None`: a new game.
+    pub progress: Option<super::retroarch_stdin::session::FinderProgress>,
 }
 
 /// `$XDG_CACHE_HOME/emuwiz/cheat-finder` (absolute values only), else
@@ -774,10 +777,13 @@ impl Search {
             | Command::RestoreState
             | Command::Saved
             | Command::Apply(_)
+            | Command::Release(_)
+            | Command::ReleaseRestore { .. }
             | Command::Rename { .. }
             | Command::Delete(_)
             | Command::Export { .. }
             | Command::Import(_)
+            | Command::Code { .. }
             | Command::RetroArchCht(_)
             | Command::Pick { .. }
             | Command::AllowFreezes
@@ -1045,8 +1051,11 @@ impl Search {
             };
             let _ = writeln!(
                 lines,
-                "  {:#06x} ({}, {}){}: now {}{}{}",
-                c.address,
+                "  {} ({}, {}){}: now {}{}{}",
+                u32::try_from(c.address).map_or_else(
+                    |_| format!("{:#06x}", c.address),
+                    |a| super::published::label(self.profile.id, a)
+                ),
                 plural(spec.value_type.width() as u64, "byte", "bytes"),
                 area,
                 if known { "" } else { ", bank unknown" },
@@ -1058,6 +1067,10 @@ impl Search {
             );
             shown.push(json!({
                 "address": format!("{:#06x}", c.address),
+                "published": u32::try_from(c.address).ok().and_then(|a| {
+                    let p = super::published::for_profile(self.profile.id)?;
+                    Some(format!("{:08X}", p.published(a)?))
+                }),
                 "region": area,
                 "domain": domain_name(region.domain.value),
                 "bank_known": known,
@@ -1386,6 +1399,28 @@ fn with_kept_log(mut reply: Reply, kept: Option<&Result<PathBuf, String>>) -> Re
     reply
 }
 
+/// Where the session started, in plain words.
+pub fn started_from_line(from: &[super::retroarch_stdin::session::SeededFile]) -> String {
+    if from.is_empty() {
+        return "Started: a new game (no save or state was copied in).".into();
+    }
+    let files: Vec<String> = from
+        .iter()
+        .map(|f| {
+            format!(
+                "{} (SHA-256 {}…)",
+                f.source.display(),
+                f.sha256.chars().take(16).collect::<String>()
+            )
+        })
+        .collect();
+    format!(
+        "Started from your progress: a copy of {}. Your own files are only read; the copy \
+         is discarded with the session.",
+        files.join(" and ")
+    )
+}
+
 /// Why a run did not start, with what happened to its scratch folder.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StartFailure {
@@ -1410,6 +1445,18 @@ impl FinderRun {
         if let Some(r) = refusal(args.profile, args.mode) {
             return Err(fail(r.to_string()));
         }
+        // The player's progress is read only from local, whole storage
+        // (CHRONOS's guard): nothing remote is ever read for a copy.
+        if let Some(progress) = &args.progress {
+            let files: Vec<&PathBuf> = match progress {
+                super::retroarch_stdin::session::FinderProgress::Save(f) => f.iter().collect(),
+                super::retroarch_stdin::session::FinderProgress::State(f) => vec![f],
+            };
+            let guard = crate::save_library::storage::Guard::default();
+            for file in files {
+                guard.require_whole(file).map_err(fail)?;
+            }
+        }
         let core = resolve_core(args.profile, &args.core).map_err(fail)?;
         let core_options = core_options(args.profile).map_err(fail)?;
         let scratch = ScratchFolder::create(&args.scratch_parent)
@@ -1428,6 +1475,7 @@ impl FinderRun {
             term_wait: FinderLaunch::DEFAULT_TERM_WAIT,
             dbus_daemon: PathBuf::from(DBUS_DAEMON),
             core_options,
+            progress: args.progress.clone(),
         };
         let mut session = match FinderSession::start(launch) {
             Ok(s) => s,
@@ -1534,6 +1582,20 @@ impl FinderRun {
         if let Some(map) = started.json.as_object_mut() {
             map.insert("writing".into(), workshop.availability());
         }
+        // Evidence only, never part of a cheat's key (CALIBURN 2026-12-02).
+        let from = session.started_from();
+        started.text = format!("{}\n{}", started.text, started_from_line(from));
+        if let Some(map) = started.json.as_object_mut() {
+            map.insert(
+                "started_from".into(),
+                json!(
+                    from.iter()
+                        .map(|f| json!({"source": f.source.display().to_string(),
+                                    "sha256": f.sha256, "bytes": f.bytes}))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
         Ok(Self {
             session,
             scratch,
@@ -1584,8 +1646,10 @@ impl FinderRun {
     /// Unless RetroArch closed cleanly (exit code 0), its output is kept
     /// first ([`kept_log`]).
     pub fn close(mut self) -> Reply {
-        // R5 step 3: put changed values back before the normal close.
-        let restored = self.workshop.restore_all(&mut self.session);
+        // Release every hold before the normal close; nothing is written
+        // back (owner 2026-12-02): the session is disposable, and progress
+        // made after a cheat is never undone automatically.
+        let restored = self.workshop.release_at_close(&mut self.session);
         let stop = self.session.stop();
         let clean = stop.retroarch.notice() == CLOSED_NOTICE;
         let kept = (!clean).then(|| {
@@ -2236,6 +2300,7 @@ mod tests {
             blind: false,
             diagnostics: false,
             kept_logs: Err("not used by this test".into()),
+            progress: None,
         })
         .err()
         .unwrap();

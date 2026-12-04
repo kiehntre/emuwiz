@@ -274,6 +274,7 @@ fn failed_process_start_is_distinct_from_a_readiness_refusal() {
     );
     summary.attempt = Some(Attempt::CouldNotStart {
         cause: classify_start_failure("Spawn(Os { code: 2, kind: NotFound, message: \"x\" })"),
+        reason: String::new(),
         technical: "Spawn(Os { code: 2, kind: NotFound })".into(),
     });
     let text = text_of(&summary);
@@ -437,9 +438,89 @@ fn attempt_details(summary: &GameReadinessSummary) -> String {
 }
 
 #[test]
+fn a_failed_launch_says_in_words_what_the_launch_said() {
+    let says = |message, technical: &str| LaunchFailure::new(message, technical.into()).reason;
+    assert_eq!(
+        says(
+            Some("RetroArch failed to launch."),
+            "Spawn(Spawn(Custom { kind: Other, error: \"set \\\"Game Focus\\\" first\" }))"
+        ),
+        "RetroArch failed to launch. set \"Game Focus\" first"
+    );
+    assert_eq!(
+        says(
+            None,
+            "Preflight(E { kind: CoreMissing, detail: \"/c.so is gone\" })"
+        ),
+        "/c.so is gone"
+    );
+    assert_eq!(
+        says(
+            None,
+            "Os { code: 2, kind: NotFound, message: \"No such file\" }"
+        ),
+        "No such file"
+    );
+    // Already a sentence, and one with nothing to say.
+    assert_eq!(
+        says(None, "VICE (x64sc) was refused."),
+        "VICE (x64sc) was refused."
+    );
+    assert_eq!(says(None, "Spawn(Other)"), "");
+    // Words and a rendered error together: only the words are shown.
+    for (technical, shown) in [
+        (
+            "DuckStation could not be started: Spawn(Os { code: 2, kind: NotFound, message: \"No such file\" })",
+            "DuckStation could not be started: No such file",
+        ),
+        (
+            "MAME was not started: Preflight(Missing)",
+            "MAME was not started.",
+        ),
+        (
+            "melonDS was not started: ContentNotFound: the file is gone",
+            "melonDS was not started: the file is gone",
+        ),
+        (
+            "VICE was not started: no core (CoreMissing)",
+            "VICE was not started: no core",
+        ),
+        (
+            "Put it in /roms (USA). Then retry.",
+            "Put it in /roms (USA). Then retry.",
+        ),
+        ("Spawn(Custom { error: \"inner Raw(Bad)\" })", ""),
+        // Rendered twice.
+        (
+            "\"VICE was not started: \\\"x64sc\\\" is missing (CoreMissing)\"",
+            "VICE was not started: \"x64sc\" is missing",
+        ),
+        (
+            "\"Preflight(X { kind: CoreMissing, detail: \\\"no BIOS\\\" })\"",
+            "no BIOS",
+        ),
+        ("\"Preflight(Missing)\"", ""),
+        (
+            "cannot read /roms/Game(USA).crt",
+            "cannot read /roms/Game(USA).crt",
+        ),
+        ("missing: Game(USA).crt", "missing: Game(USA).crt"),
+        (
+            "It failed. Technical detail: Spawn(Os { code: 2 })",
+            "It failed.",
+        ),
+    ] {
+        assert_eq!(says(None, technical), shown);
+    }
+    // Nothing is added to what the launch said: no path, name or secret.
+    assert_eq!(says(Some("It failed."), "Spawn(Other)"), "It failed.");
+}
+
+#[test]
 fn an_unrecognised_start_error_gets_no_guessed_cause() {
     let attempt = Attempt::CouldNotStart {
         cause: classify_start_failure("something unexpected"),
+        reason: String::new(),
         technical: "something unexpected".into(),
     };
     assert_eq!(attempt.hint(), None);
@@ -685,4 +766,63 @@ fn blockers_of_one_cause_share_one_finding_and_the_exact_words_win_in_either_ord
         );
         assert_eq!(summary.findings[0].technical.len(), 2);
     }
+}
+
+/// Stage B demo defect (2026-12-02): a refused Play with cheats read as
+/// "The emulator could not be started" with Set up emulator, though nothing
+/// was wrong with the emulator. It now says EmuWiz stopped before starting
+/// and offers Play without cheats.
+#[test]
+fn a_refused_cheat_launch_offers_play_without_cheats() {
+    let technical = "RetroArch was not started: 0 of 1 cheats could be prepared";
+    let attempt = Attempt::CouldNotStart {
+        cause: classify_start_failure(technical),
+        reason: String::new(),
+        technical: technical.into(),
+    };
+    assert_eq!(attempt.title(), "Play with cheats did not start.");
+    assert!(attempt.why().contains("nothing ran"));
+    assert_eq!(attempt.fix(), ReadinessAction::PlayWithoutCheats);
+    assert_eq!(attempt.hint(), None);
+    assert_eq!(attempt.technical(), technical);
+    // An ordinary failed start is unchanged.
+    let other = Attempt::CouldNotStart {
+        cause: classify_start_failure("NotFound"),
+        reason: String::new(),
+        technical: "NotFound".into(),
+    };
+    assert_eq!(other.fix(), ReadinessAction::SetUpEmulator);
+}
+
+#[test]
+fn a_missing_retroarch_core_is_named_and_keeps_its_fix() {
+    use archivefs_core::emulator_environment::retroarch::{ProfileKind, ProfileRef, ProfileScope};
+    let mut candidate = blocked(
+        &[LaunchBlockerKind::CoreMissing],
+        Some("/g/game.bin"),
+        FirmwareReadiness::NotRequired,
+    );
+    candidate.target = LaunchTarget::RetroArchCore {
+        profile: ProfileRef {
+            profile_kind: ProfileKind::Native,
+            scope: ProfileScope::User,
+        },
+        core_stem: "swanstation_libretro".into(),
+        platform_id: "PSX",
+    };
+    let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
+    let finding = &summary.findings[0];
+    assert_eq!(finding.cause, Cause::EmulatorSetupIncomplete);
+    assert_eq!(
+        finding.missing.as_deref(),
+        Some("Missing RetroArch core: swanstation_libretro")
+    );
+    assert_eq!(summary.primary_action, Some(ReadinessAction::SetUpEmulator));
+    assert!(text_of(&summary).contains("Missing RetroArch core: swanstation_libretro"));
+    // Other causes never claim a core.
+    assert_eq!(
+        summary_for(&[LaunchBlockerKind::CoreMissing]).findings[0].missing,
+        None,
+        "a standalone emulator names no RetroArch core"
+    );
 }

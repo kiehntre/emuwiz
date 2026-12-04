@@ -400,3 +400,34 @@ mod verified_name_prefill {
         );
     }
 }
+
+/// Owner 2026-12-03 (B22): the Rename preview says what RomM is predicted
+/// to do with the game's entry, and nothing when RomM does not list it.
+#[test]
+fn the_rename_preview_predicts_what_rom_m_does() {
+    let library = std::path::Path::new("/lib");
+    let cache = crate::rom_organisation_page::external::romm_test_cache(
+        library,
+        &[(1, 10, "snes", "Game.sfc")],
+        1,
+    );
+    let note = super::romm_note(
+        &cache,
+        &library.join("snes/Game.sfc"),
+        &library.join("snes/Game (USA).sfc"),
+    )
+    .expect("RomM lists the game");
+    assert!(
+        note.starts_with("RomM (predicted) Game (USA).sfc: keeps its entry"),
+        "{note}"
+    );
+    assert!(note.contains("History confirms it"));
+    assert!(
+        super::romm_note(
+            &cache,
+            &library.join("snes/Other.sfc"),
+            &library.join("snes/Other (USA).sfc")
+        )
+        .is_none()
+    );
+}

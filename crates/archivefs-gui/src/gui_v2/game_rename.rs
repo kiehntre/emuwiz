@@ -283,6 +283,32 @@ impl State {
                 // the History entry to Undo, not only at confirm.
                 refuse_if_unfinished_rename(&preview, &self.journal_dir()?)?;
                 Ok(preview)
+            })
+            .map(|mut preview| {
+                // Which ES-DE artwork follows (read only; never the
+                // person's own ES-DE in tests).
+                let home = (!cfg!(test))
+                    .then(archivefs_core::dat::rom_organisation::playlist_follow::home_folder)
+                    .flatten();
+                if let Some(home) = home {
+                    preview.notes.extend(artwork_note(
+                        &home,
+                        &preview.source,
+                        &preview.destination,
+                    ));
+                    // What RomM is predicted to do (its imported records;
+                    // nothing is sent to RomM).
+                    if let Some(cache) =
+                        archivefs_core::dat::rom_organisation::playlist_follow::romm_cache()
+                    {
+                        preview.notes.extend(romm_note(
+                            &cache,
+                            &preview.source,
+                            &preview.destination,
+                        ));
+                    }
+                }
+                preview
             });
         self.preview = Some(result);
     }
@@ -311,6 +337,20 @@ impl State {
                 &saves,
             )
         });
+        // RetroArch playlists follow the renamed game. Never part of the
+        // rename: a playlist that cannot be updated is only reported.
+        let playlists = result.as_ref().ok().and_then(|outcome| {
+            use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+            let home = (!cfg!(test)).then(follow::home_folder).flatten();
+            let journal = self.journal_dir().ok()?;
+            follow::follow_in_home(
+                home.as_deref(),
+                &journal,
+                &[outcome.transaction.transaction_id.as_str()],
+                follow::FollowKind::Follow,
+                &follow::applied_moves(&outcome.transaction),
+            )
+        });
         let renamed = result.is_ok();
         self.romm_line = None;
         self.renamed =
@@ -333,8 +373,12 @@ impl State {
             "RomM picks up the new file at its next scan of this system; it keeps its current title (RomM is only read)."
         };
         self.outcome = Some(result.map(|_| {
+            let playlists = playlists
+                .as_deref()
+                .map(|line| format!(" {line}"))
+                .unwrap_or_default();
             format!(
-                "Renamed to {}{saves}. Undo is in History. {romm}",
+                "Renamed to {}{saves}. Undo is in History. {romm}{playlists}",
                 preview.new_file_name
             )
         }));
@@ -534,3 +578,70 @@ impl App {
 #[cfg(test)]
 #[path = "game_rename_tests.rs"]
 mod tests;
+
+/// The preview line for the ES-DE artwork that follows a rename of `source`
+/// to `destination` under `home`: how many files are renamed and how many
+/// keep the old name. `None` when the game has no ES-DE artwork.
+pub(super) fn artwork_note(
+    home: &std::path::Path,
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> Option<String> {
+    use archivefs_core::es_de_gamelist_relink as es_de;
+    use archivefs_core::es_de_media_follow as media;
+    let moves =
+        std::collections::BTreeMap::from([(source.to_path_buf(), destination.to_path_buf())]);
+    let plan = media::plan(
+        &media::media_root(home),
+        &es_de::es_de_root(home).join("gamelists"),
+        &es_de::rom_roots(home),
+        &moves,
+    );
+    artwork_preview_line(&plan)
+}
+
+/// The preview line saying what RomM is predicted to do with the game's
+/// entry, from EmuWiz's last import of RomM's records. `None` when RomM does
+/// not list the game. Always labelled as a prediction.
+pub(super) fn romm_note(
+    cache: &archivefs_core::identity_source::cache::IdentityCache,
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> Option<String> {
+    use archivefs_core::identity_source::romm::continuity;
+    let moves =
+        std::collections::BTreeMap::from([(source.to_path_buf(), destination.to_path_buf())]);
+    let prediction = continuity::predict(cache, &moves).into_iter().next()?;
+    Some(format!(
+        "{}. History confirms it after the next import of RomM's records; Undo is predicted the same way.",
+        continuity::prediction_line(&prediction)
+    ))
+}
+
+/// [`artwork_note`]'s wording for one plan.
+pub(super) fn artwork_preview_line(
+    plan: &archivefs_core::es_de_media_follow::MediaPlan,
+) -> Option<String> {
+    let follow = plan.renames.len();
+    let left = plan.refused.len();
+    if follow + left == 0 {
+        return None;
+    }
+    let mut line = format!(
+        "ES-DE artwork: {follow} file{} renamed with the game (not while ES-DE may be open), and back on Undo.",
+        if follow == 1 { "" } else { "s" }
+    );
+    if left > 0 {
+        line.push_str(&format!(
+            " {left} file{} keep{} the old name: {}.",
+            if left == 1 { "" } else { "s" },
+            if left == 1 { "s" } else { "" },
+            plan.refused
+                .iter()
+                .map(|(file, why)| format!("{} ({why})", file.display()))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    Some(line)
+}

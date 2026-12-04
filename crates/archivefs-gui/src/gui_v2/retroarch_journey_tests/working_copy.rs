@@ -19,9 +19,20 @@ const REAL_BIOS: &str = "EMUWIZ_REAL_BIOS";
 const REAL_KEEP: &str = "EMUWIZ_REAL_KEEP";
 /// `true` or `false`: RetroArch's `global_core_options` for a real PC-8801 play.
 const REAL_GLOBAL_OPTIONS: &str = "EMUWIZ_REAL_GLOBAL_OPTIONS";
+/// Set to back the kept copy up after the first real play, restore it after
+/// the second, and play a third time.
+const REAL_BACKUP: &str = "EMUWIZ_REAL_BACKUP";
 /// What to do in each play: `w<seconds>` waits, `s` takes a screenshot,
 /// `+key` holds and `-key` releases an X key, anything else is an X key
 /// pressed once (`k:` before a key of those names).
+/// A file of RetroArch settings for a real play; they win over the test's own.
+const REAL_SETTINGS: &str = "EMUWIZ_REAL_SETTINGS";
+/// A file of the core's options for a real play.
+const REAL_OPTIONS: &str = "EMUWIZ_REAL_OPTIONS";
+/// Ends a real play with Blue's Stop instead of RetroArch's own quit.
+const REAL_STOP: &str = "EMUWIZ_REAL_STOP";
+/// Name of a blank disk to add to the game before the first real play.
+const REAL_SAVE_DISK: &str = "EMUWIZ_REAL_SAVE_DISK";
 const REAL_KEYS: [&str; 2] = ["EMUWIZ_REAL_KEYS_1", "EMUWIZ_REAL_KEYS_2"];
 
 struct Case {
@@ -35,7 +46,7 @@ struct Case {
     started: &'static str,
 }
 
-const CASES: [Case; 4] = [
+const CASES: [Case; 5] = [
     Case {
         folder: "msx",
         system: "MSX",
@@ -85,6 +96,17 @@ const CASES: [Case; 4] = [
         members: &["Synthetic (User disk).d88", "Synthetic (Disk A).d88"],
         started: "Synthetic (Disk A).m3u",
     },
+    Case {
+        folder: "c128",
+        system: "Commodore 128",
+        core: "vice_x128",
+        core_name: "VICE x128",
+        info: "display_name = \"Commodore - C128 (VICE x128)\"\nsystemname = \"C128\"\n\
+               supported_extensions = \"d64|d71|g64|m3u\"\n\
+               database = \"Commodore - 128\"\n",
+        members: &[],
+        started: "",
+    },
 ];
 
 fn write_zip(path: &Path, case: &Case) {
@@ -128,12 +150,20 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 fn archive_path(case: &Case, root: &Path) -> PathBuf {
-    fs::read_dir(root.join("collection").join(case.folder))
+    originals(&root.join("collection").join(case.folder))[0]
+        .0
+        .clone()
+}
+
+/// The game's files and their contents, in the order of their names.
+fn originals(folder: &Path) -> Saved {
+    let mut found: Saved = fs::read_dir(folder)
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect();
+    found.sort();
+    found
 }
 
 fn kept_folder(root: &Path) -> PathBuf {
@@ -166,6 +196,8 @@ fn run(index: usize, real: Option<&Path>) {
     let folder = collection.join(case.folder);
     fs::create_dir_all(&folder).unwrap();
     match real {
+        // A folder holds the disks of one game.
+        Some(real) if real.is_dir() => copy_tree(real, &folder),
         Some(real) => {
             fs::copy(real, folder.join(real.file_name().unwrap())).unwrap();
         }
@@ -252,6 +284,26 @@ fn run(index: usize, real: Option<&Path>) {
         )
         .unwrap();
     }
+    if let Some(own) = real.and_then(|_| std::env::var_os(REAL_SETTINGS)) {
+        settings.insert_str(0, &fs::read_to_string(own).unwrap());
+        // RetroArch keeps a repeated line and sorts it when it saves.
+        let mut named = std::collections::BTreeSet::new();
+        settings = settings
+            .lines()
+            .filter(|line| named.insert(line.split('=').next().unwrap().trim().to_string()))
+            .map(|line| format!("{line}\n"))
+            .collect();
+    }
+    if let Some(own) = real.and_then(|_| std::env::var_os(REAL_OPTIONS)) {
+        let options = fake
+            .config
+            .parent()
+            .unwrap()
+            .join("config")
+            .join(case.core_name);
+        fs::create_dir_all(&options).unwrap();
+        fs::copy(own, options.join(format!("{}.opt", case.core_name))).unwrap();
+    }
     fs::write(&fake.config, settings).unwrap();
     if case.core == "quasi88" {
         // Off for the core, as on a careful person's machine: EmuWiz turns it
@@ -265,7 +317,7 @@ fn run(index: usize, real: Option<&Path>) {
     }
 
     let archive = archive_path(case, &root);
-    let before = fs::read(&archive).unwrap();
+    let before = originals(&folder);
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
         .args(["--exact", CHILD, "--nocapture", "--test-threads=1"])
@@ -282,6 +334,9 @@ fn run(index: usize, real: Option<&Path>) {
         child.env("DISPLAY", std::env::var_os("DISPLAY").unwrap());
         for name in [
             REAL_KEEP,
+            REAL_BACKUP,
+            REAL_SAVE_DISK,
+            REAL_STOP,
             REAL_KEYS[0],
             REAL_KEYS[1],
             "LIBGL_ALWAYS_SOFTWARE",
@@ -318,7 +373,10 @@ fn run(index: usize, real: Option<&Path>) {
             println!("{line}");
         }
     }
-    assert_eq!(fs::read(&archive).unwrap(), before, "the archive changed");
+    assert!(
+        originals(archive.parent().unwrap()) == before,
+        "the originals changed, or something was written beside them"
+    );
     if case.core == "quasi88" {
         let options = core_options(&fake.config, global);
         let shared = fs::read_to_string(&options).unwrap();
@@ -330,11 +388,6 @@ fn run(index: usize, real: Option<&Path>) {
             .count();
         assert_eq!(kept, 1, "writes are on for the kept copy alone");
     }
-    assert_eq!(
-        fs::read_dir(archive.parent().unwrap()).unwrap().count(),
-        1,
-        "nothing was written beside the archive"
-    );
 }
 
 #[test]
@@ -379,11 +432,25 @@ fn child_entry() {
     let archive = archive_path(case, &root);
     let recorded = root.join("retroarch/record/args.txt");
     let mut handed = Vec::new();
-    for play in 0..2 {
+    let backup = real && std::env::var_os(REAL_BACKUP).is_some();
+    let mut states = Vec::new();
+    if let Some(name) = std::env::var(REAL_SAVE_DISK).ok().filter(|_| real) {
+        use archivefs_core::save_snapshots::{history::default_closure_observer, kept_copies};
+        let folders = kept_copies::Folders::in_use().unwrap();
+        let observer = default_closure_observer();
+        let disk =
+            kept_copies::add_save_disk(&folders, &archive, case.system, &name, &observer).unwrap();
+        println!("added {}", disk.display());
+    }
+    for play in 0..if backup { 3 } else { 2 } {
         let mut blue = open(&fixture, &archive);
         start(&mut blue, case, &root);
         if real {
             play_for_real(&mut blue, &root, play);
+            if backup {
+                states.push(saved(&kept_folder(&root)));
+                back_up_or_restore(&archive, play, &states);
+            }
         } else {
             blue.wait_until(|_| recorded.exists(), 45);
             let args = fs::read_to_string(&recorded).unwrap();
@@ -457,10 +524,21 @@ fn start(blue: &mut Blue, case: &Case, root: &Path) {
 }
 
 fn play_for_real(blue: &mut Blue, root: &Path, play: usize) {
-    blue.wait_until(|b| b.shown("Stop RetroArch"), 45);
+    let until = Instant::now() + Duration::from_secs(45);
+    while !blue.shown("Stop RetroArch") {
+        blue.paint();
+        std::thread::sleep(Duration::from_millis(100));
+        if Instant::now() > until {
+            let said: std::collections::BTreeSet<_> = blue.seen.iter().collect();
+            panic!("RetroArch did not start; seen: {said:#?}");
+        }
+    }
     let keep = PathBuf::from(std::env::var_os(REAL_KEEP).expect("EMUWIZ_REAL_KEEP"));
     let mut shot = 0;
-    for step in std::env::var(REAL_KEYS[play]).unwrap().split_whitespace() {
+    for step in std::env::var(REAL_KEYS[play.min(1)])
+        .unwrap()
+        .split_whitespace()
+    {
         if step == "s" {
             shot += 1;
             let target = keep.join(format!("play{}-{shot}.png", play + 1));
@@ -491,21 +569,115 @@ fn play_for_real(blue: &mut Blue, root: &Path, play: usize) {
                     .args([*action, key])
                     .status()
                     .unwrap();
-                std::thread::sleep(Duration::from_millis(200));
+                // A key held longer is one the computer repeats.
+                let held = if *action == "keydown" { 70 } else { 250 };
+                std::thread::sleep(Duration::from_millis(held));
             }
         }
     }
-    command("QUIT");
-    std::thread::sleep(Duration::from_millis(500));
-    command("QUIT");
+    if std::env::var_os(REAL_STOP).is_some() {
+        let agree = blue.last.iter().find(|s| s.starts_with("I confirm"));
+        let agree = agree.expect("Stop asks first").clone();
+        blue.click(&agree);
+        blue.click("Stop RetroArch");
+    } else {
+        command("QUIT");
+        std::thread::sleep(Duration::from_millis(500));
+        command("QUIT");
+    }
     // A one-off try goes back to the question once the game has ended.
     blue.wait_until(|b| !b.shown("Stop RetroArch"), 45);
     let kept = kept_folder(root);
     println!("play {} kept files: {:?}", play + 1, files(&kept));
+    // RetroArch's own settings, and what was made for this game.
+    let settings = Command::new("/usr/bin/find")
+        .arg(root.join("retroarch/config"))
+        .args([
+            "-type", "f", "(", "-name", "*.cfg", "-o", "-name", "*.opt", ")",
+        ])
+        .args(["-exec", "/usr/bin/sha256sum", "{}", "+"])
+        .output()
+        .unwrap();
+    println!("{}", String::from_utf8_lossy(&settings.stdout));
     let sums = Command::new("/usr/bin/find")
         .arg(&kept)
         .args(["-type", "f", "-exec", "/usr/bin/sha256sum", "{}", "+"])
         .output()
         .unwrap();
     println!("{}", String::from_utf8_lossy(&sums.stdout));
+}
+
+type Saved = Vec<(PathBuf, Vec<u8>)>;
+
+/// Every kept game file and its contents.
+fn saved(kept: &Path) -> Saved {
+    let mut found = Vec::new();
+    let mut pending = vec![kept.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() && !name.starts_with('.') && name != "by-name" {
+                pending.push(entry.path());
+            } else if kind.is_file() && !name.starts_with('.') {
+                found.push((entry.path(), fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn back_up_or_restore(game: &Path, play: usize, states: &[Saved]) {
+    use archivefs_core::save_snapshots::{history::default_closure_observer, kept_copies};
+    let folders = kept_copies::Folders::in_use().unwrap();
+    let observer = default_closure_observer();
+    let copy = || {
+        let mut copies = kept_copies::for_game(&folders, game, &[], &observer);
+        assert_eq!(copies.len(), 1);
+        copies.remove(0)
+    };
+    match play {
+        0 => {
+            let made = kept_copies::back_up(&folders, &copy().folder, &observer).unwrap();
+            println!(
+                "backed up {} bytes",
+                made.snapshot.manifest.source_size_bytes
+            );
+        }
+        1 => {
+            assert_ne!(states[0], states[1], "the second play saved something");
+            let backup = copy().backups[0].snapshot.clone();
+            let preview = kept_copies::preview(&folders, &backup, &observer).unwrap();
+            assert!(preview.ready(), "{:?}", preview.refusals);
+            println!("restore replaces {:?}", preview.files_to_replace);
+            // A restore that cannot change one disk changes none.
+            let disks: Vec<PathBuf> = fs::read_dir(&copy().folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_dir())
+                .collect();
+            if disks.len() > 1 {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |bits| fs::Permissions::from_mode(bits);
+                fs::set_permissions(&disks[1], mode(0o500)).unwrap();
+                let failed = kept_copies::restore(&folders, &backup, &preview, &observer);
+                fs::set_permissions(&disks[1], mode(0o700)).unwrap();
+                println!("with one disk locked: {}", failed.unwrap_err());
+                assert_eq!(saved(&folders.copies), states[1], "no disk was changed");
+            }
+            let preview = kept_copies::preview(&folders, &backup, &observer).unwrap();
+            assert!(preview.ready(), "{:?}", preview.refusals);
+            let journal = kept_copies::restore(&folders, &backup, &preview, &observer).unwrap();
+            let restored = saved(&folders.copies);
+            assert_eq!(restored, states[0], "the first play's progress is back");
+            kept_copies::undo(&journal, &observer).unwrap();
+            assert_eq!(saved(&folders.copies), states[1], "Undo: the second play's");
+            let preview = kept_copies::preview(&folders, &backup, &observer).unwrap();
+            kept_copies::restore(&folders, &backup, &preview, &observer).unwrap();
+            println!("restored, undone and restored again");
+        }
+        _ => println!("played on from the restored copy"),
+    }
 }

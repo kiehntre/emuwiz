@@ -652,9 +652,10 @@ impl App {
         let mut leave: Option<i64> = None;
         let mut recheck: Option<i64> = None;
         let mut unknown_to_folder: Option<i64> = None;
-        egui::ScrollArea::vertical()
-            .id_salt("v2_folder_check_results")
-            .show(ui, |ui| {
+        // No inner ScrollArea: nested in the page's own scroll it only got the
+        // viewport left below the text above, and its last rows were
+        // unreachable. The page scroll reaches every section.
+        ui.vertical(|ui| {
                 for (detected, tiers) in grouped(&self.folder_check.findings) {
                     ui.heading(format!("Belong in {}", display_name_for(&detected)));
                     for (tier, items) in tiers {

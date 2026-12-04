@@ -5,7 +5,7 @@
 
 use eframe::egui::{self, RichText};
 
-use super::launch::{finder_args, game_head};
+use super::launch::{finder_args, game_head, start_choices};
 use super::{
     Action, Answer, Availability, CANDIDATES_AT, CHT_NOTE, FREEZE_NOTE, FinderPage,
     GAME_FOCUS_HINT, GameState, LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, NumberOrder,
@@ -14,6 +14,7 @@ use super::{
 use crate::gui_v2::App;
 use crate::gui_v2::pages::primary;
 use crate::gui_v2::routes::Route;
+use archivefs_core::cheat_finder::progress::{self, StartPick, StateTrust};
 use archivefs_core::cheat_finder::script::Seen;
 
 /// The app-wide "Cheat Finder is running" line (see [`App::finder_banner`]).
@@ -92,15 +93,30 @@ impl App {
         let kept = self.mods.finder_page().is_some_and(|p| p.game == game_id);
         if !kept {
             // Once per opening, read only.
-            let availability = match self.finder_launch(ui.ctx(), game_id) {
+            let launch = self.finder_launch(ui.ctx(), game_id);
+            let availability = match &launch {
                 Ok(paths) => {
                     Availability::for_game(&paths.core, &paths.content, &game_head(&paths.content))
                 }
-                Err(why) => Availability::CannotLaunch(why),
+                Err(why) => Availability::CannotLaunch(why.clone()),
+            };
+            // The player's progress to start from, listed once, read only.
+            let start = match (&launch, &availability) {
+                (Ok(paths), Availability::Search { profile, .. }) => {
+                    Some(start_choices(paths, profile))
+                }
+                _ => None,
             };
             if let Err(other) = self.mods.open_finder_page(game_id, || availability) {
                 self.finder_running_elsewhere(ui, other);
                 return;
+            }
+            if let (Some(start), Some(page)) = (start, self.mods.finder_page_mut()) {
+                page.pick = match (start.saves.is_empty(), start.states.is_empty()) {
+                    (false, _) => StartPick::Save(0),
+                    _ => StartPick::NewGame,
+                };
+                page.start = start;
             }
         }
         ui.heading(format!("Find a value: {title}"));
@@ -114,6 +130,14 @@ impl App {
     }
 
     fn finder_act(&mut self, ctx: &egui::Context, game_id: i64, action: Action) {
+        if let Action::ChooseStart(pick) = action {
+            if !self.mods.finder_running()
+                && let Some(page) = self.mods.finder_page_mut()
+            {
+                page.pick = pick;
+            }
+            return;
+        }
         if action == Action::StartAgain && !self.mods.finder_running() {
             // Check the launch again: the person may have fixed something.
             self.mods.forget_finder_page();
@@ -122,11 +146,16 @@ impl App {
         // Only a start needs the launch paths; read them fresh then.
         let paths = matches!(action, Action::Start | Action::PlayWithCheats)
             .then(|| self.finder_launch(ctx, game_id));
+        // Where the session starts: the person's pick, read from the page.
+        let progress = self
+            .mods
+            .finder_page()
+            .and_then(|page| progress::chosen(&page.start, &page.pick));
         let repaint = ctx.clone();
         self.mods.finder_act(
             action,
             move |profile, mode| match paths {
-                Some(Ok(paths)) => finder_args(&paths, profile, mode),
+                Some(Ok(paths)) => finder_args(&paths, profile, mode, progress),
                 Some(Err(why)) => Err(why),
                 None => Err("EmuWiz has not checked how this game launches.".into()),
             },
@@ -344,6 +373,7 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
                  changes only when you choose Set value, on machines that allow it (the \
                  line above says whether this one does).",
             );
+            start_from(ui, page, click);
             if !page.waiting && primary(ui, "Start the game") {
                 click(Action::Start);
             }
@@ -1058,4 +1088,53 @@ fn retroarch_file(
 fn export_folder() -> Option<std::path::PathBuf> {
     let root = archivefs_core::cheat_finder::cheat_store::CheatStore::default_root().ok()?;
     archivefs_core::cheat_finder::cheat_store::default_export_dir(&root).ok()
+}
+
+/// "Start from" (owner 2026-12-02): the player's save, a compatible state,
+/// or a new game. Each is a copy in the finder's own profile.
+fn start_from(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
+    let start = &page.start;
+    ui.strong("Start from");
+    let name = |p: &std::path::Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    for (i, save) in start.saves.iter().enumerate() {
+        let label = format!("Continue from my save: {}", name(&save.shown));
+        if ui.radio(page.pick == StartPick::Save(i), label).clicked() {
+            click(Action::ChooseStart(StartPick::Save(i)));
+        }
+    }
+    for (i, state) in start.states.iter().enumerate() {
+        let label = format!("Load a save state: {}", name(&state.shown));
+        if ui.radio(page.pick == StartPick::State(i), label).clicked() {
+            click(Action::ChooseStart(StartPick::State(i)));
+        }
+        if let Some(StateTrust::Unknown(why)) = &state.trust {
+            ui.indent(("state_warning", i), |ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, why);
+            });
+        }
+    }
+    if ui
+        .radio(page.pick == StartPick::NewGame, "Start a new game")
+        .clicked()
+    {
+        click(Action::ChooseStart(StartPick::NewGame));
+    }
+    if start.saves.is_empty() && start.states.is_empty() {
+        ui.small("No save or save state for this game was found in your RetroArch folders.");
+    }
+    if !start.not_offered.is_empty() {
+        ui.collapsing("Not offered", |ui| {
+            for why in &start.not_offered {
+                ui.small(why);
+            }
+        });
+    }
+    ui.small(
+        "Your save or state is copied into the finder's own temporary profile. Your files are \
+         only read, and the copy is discarded when the game closes.",
+    );
 }

@@ -1022,6 +1022,11 @@ pub use crate::launch::process_spawn::ProcessExitReport as LaunchExitReport;
 pub struct LaunchedRetroArchProcess {
     pub pid: u32,
     pub command_facts: LaunchCommandFacts,
+    /// Play with cheats only: whether this session is observed so its saves
+    /// are recorded as made with cheats, is not tracked because tracking
+    /// does not exist for this system yet, or failed (the last two are
+    /// shown; the game still runs). `None` for plain Play.
+    pub cheat_tracking: Option<crate::sram_provenance::CheatTracking>,
     watched: WatchedProcess,
     /// The launched file as it was when the launch started. `None` refuses Stop.
     launched_file: Option<process_spawn::ExecutableFile>,
@@ -1192,6 +1197,27 @@ pub(crate) fn spawn_retroarch_guarded(
     command: RetroArchCommand,
     final_sources: impl FnOnce() -> Result<(), String>,
 ) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
+    spawn_retroarch_inner(command, None, final_sources)
+}
+
+/// [`spawn_retroarch_guarded`] for a Play with cheats launch: its attestation
+/// lets the save observer witness the run (the attested settings are checked,
+/// not trusted), so its saves are recorded as this game's, made with cheats.
+/// Plain Play never calls this. Its caller is the Play with cheats runtime
+/// (EXCALIBUR #626), which lands after this PR.
+pub(crate) fn spawn_retroarch_attested(
+    command: RetroArchCommand,
+    attestation: &crate::sram_provenance::CheatRunAttestation,
+    final_sources: impl FnOnce() -> Result<(), String>,
+) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
+    spawn_retroarch_inner(command, Some(attestation), final_sources)
+}
+
+fn spawn_retroarch_inner(
+    command: RetroArchCommand,
+    attestation: Option<&crate::sram_provenance::CheatRunAttestation>,
+    final_sources: impl FnOnce() -> Result<(), String>,
+) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
     if command.selection.platform_id == "Saturn" {
         let selected = command.saturn_core_selection.as_ref().ok_or_else(|| {
             LaunchSpawnError::Spawn(std::io::Error::other(
@@ -1273,7 +1299,8 @@ pub(crate) fn spawn_retroarch_guarded(
     };
     let facts = command_facts(&command);
     let mut prepared = command.command_spec();
-    let observation = crate::sram_provenance::prepare(&command).map_err(LaunchSpawnError::Spawn)?;
+    let observation = crate::sram_provenance::prepare_attested(&command, attestation)
+        .map_err(LaunchSpawnError::Spawn)?;
     final_sources().map_err(|e| LaunchSpawnError::Spawn(std::io::Error::other(e)))?;
     // An Amiga hard-disk image is mounted read-write by the emulator, so it is
     // started from EmuWiz's private working copy, never the library file. Made
@@ -1327,13 +1354,14 @@ pub(crate) fn spawn_retroarch_guarded(
     // command is untouched, and the only difference from a quiet launch is
     // one argument. See the module for what was verified about it.
     let capture = super::retroarch_launch_diagnostics::prepare_launch(&mut prepared.arguments);
-    let watched = observation
+    let (watched, cheat_tracking) = observation
         .spawn(&prepared, capture)
         .map_err(LaunchSpawnError::Spawn)?;
     Ok(LaunchedRetroArchProcess {
         staged_cartridge: None,
         pid: watched.pid,
         command_facts: facts,
+        cheat_tracking,
         watched,
         launched_file,
     })

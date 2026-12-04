@@ -38,7 +38,8 @@ pub(super) const MAX_CANDIDATES: usize = 24;
 /// and removes entries one at a time, NES/Mesen first. What each still needs:
 /// Dreamcast (Flycast GDI): `flycast_profiles` in the snapshot plus a bounded,
 /// cancel-aware disc read (CHD/CDI have no path-only evidence at all); C64
-/// (VICE), Wii U (Cemu), Atari ST (Hatari), NES (Mesen), PS4 (shadPS4): their
+/// cartridges (VICE: only a `.crt` gets the selected-game VICE context, so
+/// C64 disks and tapes are checked like any other game), Wii U (Cemu), Atari ST (Hatari), NES (Mesen), PS4 (shadPS4): their
 /// own environment data in the snapshot. Dragon/CoCo cassette is NOT skipped:
 /// its check needs only the file path, so the worker runs it itself.
 const SELECTION_BOUND_PLATFORMS: [(&str, &str); 9] = [
@@ -53,23 +54,34 @@ const SELECTION_BOUND_PLATFORMS: [(&str, &str); 9] = [
     ("PS4", "shadPS4 snapshot"),
 ];
 
-pub(super) fn selection_bound_platform(platform: &str) -> bool {
+pub(super) fn selection_bound_platform(platform: &str, path: &Path) -> bool {
     let canonical = archivefs_core::canonical_platform_for_alias(platform).unwrap_or(platform);
+    if canonical == "Commodore 64" {
+        return vice_bound(path);
+    }
     SELECTION_BOUND_PLATFORMS.iter().any(|(bound, _)| {
         bound.eq_ignore_ascii_case(canonical) || bound.eq_ignore_ascii_case(platform)
     })
+}
+
+/// Only a C64 cartridge gets the VICE context, and only once selected.
+fn vice_bound(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("crt"))
 }
 
 /// The same skip rule, from the evidence report's typed platform (the typed
 /// ids, not their Debug text).
 pub(super) fn selection_bound_identity(
     platform: archivefs_core::game_identity::IdentityPlatform,
+    path: &Path,
 ) -> bool {
     use archivefs_core::game_identity::IdentityPlatform as P;
-    matches!(
-        platform,
-        P::Dreamcast | P::Commodore64 | P::WiiU | P::AtariST | P::Nes | P::PlayStation4
-    )
+    match platform {
+        P::Commodore64 => vice_bound(path),
+        P::Dreamcast | P::WiiU | P::AtariST | P::Nes | P::PlayStation4 => true,
+        _ => false,
+    }
 }
 
 /// How long the scan-result part of the environment signature is reused.
@@ -346,7 +358,9 @@ pub(super) enum Outcome {
 /// the snapshot, writes nothing, launches nothing.
 pub(super) fn check(env: &EnvSnapshot, job: &Job, cancel: &AtomicBool) -> Outcome {
     use super::launch_readiness_summary as summary;
-    if job.multidisc || selection_bound_platform(&job.catalogue_platform) {
+    if job.multidisc
+        || selection_bound_platform(&job.catalogue_platform, &job.archive.absolute_path)
+    {
         return Outcome::Skipped;
     }
     let (input, pending_checksum) = match build_input(env, job, cancel) {
@@ -364,7 +378,7 @@ pub(super) fn check(env: &EnvSnapshot, job: &Job, cancel: &AtomicBool) -> Outcom
     if plan
         .platform_id
         .as_deref()
-        .is_some_and(selection_bound_platform)
+        .is_some_and(|platform| selection_bound_platform(platform, &job.archive.absolute_path))
     {
         return Outcome::Skipped;
     }
@@ -420,7 +434,7 @@ pub(super) fn build_input(
     if cancel.load(Ordering::Relaxed) {
         return Err(Outcome::Unknown);
     }
-    if selection_bound_identity(report.game_identity_report.platform) {
+    if selection_bound_identity(report.game_identity_report.platform, &path) {
         return Err(Outcome::Skipped);
     }
     let mut state = env.to_state();
@@ -476,18 +490,21 @@ pub(super) fn build_input(
     let member_path = |_: &ArchiveRecord| None;
     let is_scummvm_folder = |p: &Path| scummvm && p == archive.absolute_path;
     let loose_ref = |p: &Path| {
+        use crate::emulator_setup::media_checks::Checked;
         let kind =
             archivefs_core::ArchiveKind::from_storage(&archive.archive_kind).filter(|kind| {
                 !kind.is_mount_input()
                     && *kind != archivefs_core::ArchiveKind::ScummVmDirectory
                     && archive.last_verified_missing_at.is_none()
-            })?;
-        if p != archive.absolute_path
-            || !crate::emulator_setup::catalogued_content_shape_ok(kind, p)
-        {
-            return None;
+            });
+        let Some(kind) = kind.filter(|_| p == archive.absolute_path) else {
+            return Checked::Known(None);
+        };
+        if !crate::emulator_setup::catalogued_content_shape_ok(kind, p) {
+            return Checked::Known(None);
         }
-        archivefs_core::launch::launch_content_ref_for_unmounted(kind, p)
+        // Read directly: this thread never draws.
+        crate::emulator_setup::media_checks::loose_content(kind, p)
     };
     let platform_hint = |p: &Path| {
         (p == archive.absolute_path)
@@ -1025,8 +1042,9 @@ mod tests {
 
     #[test]
     fn dragon_coco_is_assessed_in_the_background_not_skipped() {
-        assert!(!selection_bound_platform("Dragon / Tandy CoCo"));
-        assert!(!selection_bound_platform("Dragon"));
+        let path = Path::new("/fixture/game.cas");
+        assert!(!selection_bound_platform("Dragon / Tandy CoCo", path));
+        assert!(!selection_bound_platform("Dragon", path));
         let cancel = AtomicBool::new(false);
         let job = Job::for_game(&game(7, "Dragon / Tandy CoCo"));
         // Unreadable here, so no verdict: never skipped, never Ready.
@@ -1057,18 +1075,28 @@ mod tests {
     #[test]
     fn typed_identity_platforms_match_the_skip_rule() {
         use archivefs_core::game_identity::IdentityPlatform as P;
-        for platform in [
-            P::Dreamcast,
-            P::Commodore64,
-            P::WiiU,
-            P::AtariST,
-            P::Nes,
-            P::PlayStation4,
-        ] {
-            assert!(selection_bound_identity(platform), "{platform:?}");
+        let path = Path::new("/fixture/game.bin");
+        for platform in [P::Dreamcast, P::WiiU, P::AtariST, P::Nes, P::PlayStation4] {
+            assert!(selection_bound_identity(platform, path), "{platform:?}");
         }
-        assert!(!selection_bound_identity(P::Snes));
-        assert!(!selection_bound_identity(P::PlayStation));
+        assert!(!selection_bound_identity(P::Snes, path));
+        assert!(!selection_bound_identity(P::PlayStation, path));
+    }
+
+    /// Only a C64 cartridge needs the selected-game VICE context; C64 disks
+    /// and tapes (a confirmed folder's games) are checked in the background.
+    #[test]
+    fn c64_disks_and_tapes_are_checked_in_the_background_cartridges_wait() {
+        use archivefs_core::game_identity::IdentityPlatform as P;
+        let cartridge = Path::new("/games/C64/Game.CRT");
+        assert!(selection_bound_platform("Commodore 64", cartridge));
+        assert!(selection_bound_identity(P::Commodore64, cartridge));
+        for name in ["Game.d64", "Game.t64", "Game.tap", "Game.g64"] {
+            let path = PathBuf::from("/games/C64").join(name);
+            assert!(!selection_bound_platform("Commodore 64", &path), "{name}");
+            assert!(!selection_bound_platform("c64", &path), "{name}");
+            assert!(!selection_bound_identity(P::Commodore64, &path), "{name}");
+        }
     }
 
     #[test]
@@ -1090,18 +1118,11 @@ mod tests {
     #[test]
     fn every_selection_bound_platform_family_is_skipped_never_judged() {
         let cancel = AtomicBool::new(false);
-        // The four approved families, by their aliases and canonical names,
-        // plus the three same-kind snapshots (Atari ST, NES, PS4).
-        for platform in [
-            "Dreamcast",
-            "Commodore 64",
-            "C64",
-            "Wii U",
-            "WiiU",
-            "Atari ST",
-            "NES",
-            "PS4",
-        ] {
+        // The approved families, by their aliases and canonical names, plus
+        // the three same-kind snapshots (Atari ST, NES, PS4). The Commodore 64
+        // waits only for a cartridge: see
+        // c64_disks_and_tapes_are_checked_in_the_background_cartridges_wait.
+        for platform in ["Dreamcast", "Wii U", "WiiU", "Atari ST", "NES", "PS4"] {
             let job = Job::for_game(&game(1, platform));
             assert_eq!(
                 check(&env(), &job, &cancel),

@@ -69,6 +69,8 @@ fn write_journal(dir: &Path, file: &str, phase: Ps2RestorePhase) {
         file_count: 1,
         detail: None,
         history: vec![(phase, 1)],
+        created: false,
+        card_storage: None,
     };
     let body = serde_json::to_vec(&journal).unwrap();
     let mut bytes = format!(

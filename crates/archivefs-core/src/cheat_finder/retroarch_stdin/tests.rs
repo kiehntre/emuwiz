@@ -927,6 +927,40 @@ fn reply_lengths_are_checked_exactly() {
 }
 
 #[test]
+fn a_descriptor_running_over_others_is_cut_where_they_start() {
+    // Pokemon Red under Gambatte: 32 KiB of cart RAM published at 0xA000
+    // made one run 0x0000-0x11FFF, so work RAM addresses would have been
+    // read as cart RAM and the profile refused the game.
+    let (mut b, _h) = connect(MockRetroArch::game_boy_big_cart_ram(), None).unwrap();
+    assert_eq!(
+        b.segments(),
+        &[
+            (0x0000, 0x4000),
+            (0x4000, 0x4000),
+            (0x8000, 0x2000),
+            (0xA000, 0x2000),
+            (0xC000, 0x1000),
+            (0xD000, 0x1000),
+        ]
+    );
+    let runs: Vec<(u64, u64)> = b.regions().iter().map(|r| (r.start, r.len)).collect();
+    let gb = crate::cheat_finder::profiles::by_id("game-boy-gambatte").unwrap();
+    assert!(gb.map_matches(&runs), "{runs:x?}");
+    // 0xC000 reads work RAM, not the cart RAM bytes that followed 0xA000.
+    let wram = b.read(0xC000, 4).unwrap();
+    assert_eq!(
+        wram.bytes,
+        [0xC000u32, 0xC001, 0xC002, 0xC003].map(|a| (a % 249) as u8)
+    );
+    // A read stops at the cut: cart RAM's last byte only, never the
+    // descriptor's bytes behind it nor work RAM.
+    let last = b.read(0xBFFF, 2).unwrap();
+    assert_eq!(last.bytes, [((0xBFFFu32 + 7) % 249) as u8]);
+    let cart = b.read(0xA000, 0x4000).unwrap();
+    assert_eq!(cart.bytes.len(), 0x2000);
+}
+
+#[test]
 fn reads_outside_the_map_are_refused() {
     let (mut b, _h) = connect(MockRetroArch::spectrum(), None).unwrap();
     assert!(matches!(b.read(0x10000, 1), Err(BackendError::Refused(_))));
@@ -1026,6 +1060,14 @@ fn differential_with_counted_frames_is_verified() {
     )
     .unwrap();
     let idn = b.identity().unwrap();
+    // The mock's frame counter is two bytes: the low one wraps every 256
+    // frames and the high one then changes once. How many frames ran while
+    // connecting depends on load, so a wrap could fall in the second
+    // interval only and the high byte would rightly survive. Step (paused,
+    // one frame each) until the 6 frames below cannot reach a wrap.
+    while b.read(0x5C78, 1).unwrap().bytes[0] > 0xF0 {
+        b.frame_advance().unwrap();
+    }
     let take = |b: &mut RetroArchStdinBackend, steps: u32| {
         for _ in 0..steps {
             b.frame_advance().unwrap();
@@ -1061,6 +1103,55 @@ fn differential_with_counted_frames_is_verified() {
     // The frame counter changes in both intervals, so it is noise; nothing
     // else changed, so nothing survives.
     assert!(r.candidates.is_empty());
+}
+
+#[test]
+fn a_counter_wrap_in_the_second_interval_only_is_found() {
+    // What made differential_with_counted_frames_is_verified intermittent:
+    // when the low counter byte wraps between a2 and b, the high byte
+    // changes in that interval only and is (rightly) the one candidate.
+    let (mut b, _h) = connect(
+        MockRetroArch::spectrum(),
+        Some(FrameWitness::SPECTRUM_FRAMES),
+    )
+    .unwrap();
+    let idn = b.identity().unwrap();
+    // Low byte at 0xFB: +3 frames reaches 0xFE, the next +3 wraps.
+    while b.read(0x5C78, 1).unwrap().bytes[0] != 0xFB {
+        b.frame_advance().unwrap();
+    }
+    let take = |b: &mut RetroArchStdinBackend, steps: u32| {
+        for _ in 0..steps {
+            b.frame_advance().unwrap();
+        }
+        take_snapshot(
+            b,
+            &idn,
+            None,
+            &SnapshotOptions::default(),
+            &NoProgress,
+            &Cancellation::new(),
+        )
+        .unwrap()
+    };
+    let a1 = take(&mut b, 0);
+    let a2 = take(&mut b, 3);
+    let bb = take(&mut b, 3);
+    let r = differential(
+        AabSnapshots {
+            a1: &a1,
+            a2: &a2,
+            b: &bb,
+            stated: None,
+        },
+        &ScanSpec::new(ValueType::U8),
+        &Narrow::Changed,
+        &CandidateLimits::default(),
+        &Cancellation::new(),
+    )
+    .unwrap();
+    let at: Vec<u64> = r.candidates.iter().map(|c| c.address).collect();
+    assert_eq!(at, [0x5C79]);
 }
 
 // ---------------- child (local stop) ----------------
@@ -1987,55 +2078,89 @@ fn test_launch(root: &Path, scratch: &Path, seed: Option<PathBuf>) -> super::ses
         term_wait: Duration::from_secs(3),
         dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
         core_options: vec![],
+        progress: None,
     }
 }
 
-/// TEMPORARY (see `finder_refusal`): no session starts on a prepared copy, by
-/// any of its files or a link to one, and nothing is created; a game of the
-/// same kind elsewhere gets past this to the next check.
+/// A session for `content`, in a fresh empty scratch folder.
+fn start_in(
+    root: &Path,
+    content: &Path,
+) -> (
+    Result<super::session::FinderSession, super::session::FinderStartError>,
+    PathBuf,
+) {
+    let scratch = root.join("s");
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir(&scratch).unwrap();
+    let mut launch = test_launch(root, &scratch, None);
+    launch.content = content.to_path_buf();
+    (super::session::FinderSession::start(launch), scratch)
+}
+
+/// Owner 2026-12-03: Cheat Finder asks a safely prepared copy (here a CD32 disc
+/// prepared from a ZIP) exactly Play's checks, by its launch file or a link to
+/// it, and is no longer refused as a prepared copy.
 #[test]
-fn a_session_is_refused_for_a_prepared_copy_only() {
-    use super::session::{FinderSession, FinderStartError};
-    use crate::recovery::prepared_media::{FINDER_REFUSAL, FINDER_STORES};
+fn a_verified_prepared_copy_can_be_used_by_cheat_finder() {
+    use super::session::FinderStartError;
+    use crate::recovery::prepared_media::{FINDER_STORES, launch_refusal_in, source_refusal_in};
     let (_lab, store, cue) = crate::recovery::prepared_copy_for_tests();
+    assert_eq!(launch_refusal_in(std::slice::from_ref(&store), &cue), None);
+    assert_eq!(source_refusal_in(std::slice::from_ref(&store), &cue), None);
     FINDER_STORES.with(|stores| *stores.borrow_mut() = Some(vec![store]));
+    let root = tempfile::tempdir().unwrap();
+    let link = root.path().join("linked.cue");
+    std::os::unix::fs::symlink(&cue, &link).unwrap();
+    for content in [&cue, &link] {
+        let (started, scratch) = start_in(root.path(), content);
+        // Past the prepared-copy check. This copy is a disc (a .cue with its
+        // tracks), which the finder cannot run yet for its own reason: it
+        // copies one file into its scratch folder (multi-file games: Stage D).
+        match started {
+            Err(FinderStartError::Scratch(why)) => assert!(why.contains("multi-file"), "{why}"),
+            Err(other) => panic!("{}: {other}", content.display()),
+            Ok(_) => panic!("{} was started", content.display()),
+        }
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    }
+    FINDER_STORES.with(|stores| *stores.borrow_mut() = None);
+}
+
+/// What stays refused, before anything is created: a file of a prepared copy
+/// that is not its launch file (directly or through a link), and a prepared
+/// copy whose ZIP changed since it was prepared. The original ZIP is only read.
+#[test]
+fn an_unsafe_prepared_source_is_still_refused_and_nothing_is_created() {
+    use super::session::FinderStartError;
+    use crate::recovery::prepared_media::FINDER_STORES;
+    let (_lab, store, cue, zip) = crate::recovery::prepared_copy_with_source_for_tests();
+    FINDER_STORES.with(|stores| *stores.borrow_mut() = Some(vec![store]));
+    let root = tempfile::tempdir().unwrap();
     let track = std::fs::read_dir(cue.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| *path != cue)
         .unwrap();
-    let root = tempfile::tempdir().unwrap();
     let link = root.path().join("linked.bin");
     std::os::unix::fs::symlink(&track, &link).unwrap();
-    for content in [&cue, &track, &link] {
-        let scratch = root.path().join("s");
-        std::fs::create_dir(&scratch).unwrap();
-        let mut launch = test_launch(root.path(), &scratch, None);
-        launch.content = content.clone();
-        match FinderSession::start(launch) {
-            Err(FinderStartError::PreparedCopy(why)) => assert_eq!(why, FINDER_REFUSAL),
+    let refused = |content: &Path| {
+        let (started, scratch) = start_in(root.path(), content);
+        match started {
+            Err(FinderStartError::PreparedCopy(why)) => assert!(!why.is_empty()),
             Err(other) => panic!("{}: {other}", content.display()),
             Ok(_) => panic!("{} was started", content.display()),
         }
         assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
-        std::fs::remove_dir(&scratch).unwrap();
-    }
-    // Not a prepared copy: past this check, to the missing runtime folder.
-    let scratch = root.path().join("s");
-    std::fs::create_dir(&scratch).unwrap();
-    let launch = test_launch(root.path(), &scratch, None);
-    assert!(matches!(
-        FinderSession::start(launch),
-        Err(FinderStartError::Bus(_))
-    ));
-    // And Play itself is not asked this.
-    assert_eq!(
-        crate::recovery::prepared_media::launch_refusal_in(
-            &FINDER_STORES.with(|stores| stores.borrow().clone().unwrap()),
-            &cue,
-        ),
-        None
-    );
+    };
+    refused(&track);
+    refused(&link);
+    // The ZIP is replaced by another one (a different disc): the copy no
+    // longer stands for it, so neither Play nor Cheat Finder starts it.
+    let mut bytes = std::fs::read(&zip).unwrap();
+    bytes.extend_from_slice(b"another disc");
+    std::fs::write(&zip, bytes).unwrap();
+    refused(&cue);
     FINDER_STORES.with(|stores| *stores.borrow_mut() = None);
 }
 
@@ -2822,6 +2947,7 @@ fn live_launch() -> super::session::FinderLaunch {
                 FuseMachine::Spectrum48K
             },
         )],
+        progress: None,
     }
 }
 
@@ -3975,4 +4101,93 @@ fn the_load_reply_without_a_newline_carries_the_status_behind_it() {
     );
     assert_eq!(Request::SaveState.line(), "SAVE_STATE\n");
     assert_eq!(Request::LoadStateSlot(0).line(), "LOAD_STATE_SLOT 0\n");
+}
+
+/// Owner 2026-12-02: a session can start from the player's own progress.
+/// The save is copied, named as RetroArch looks for it for the session's
+/// copy of the game; a state becomes the auto-load state with auto-load on
+/// for this session only. The originals are only read; links, other files
+/// and two saves of one kind are refused before RetroArch could start.
+#[test]
+fn a_session_starts_from_a_copy_of_the_players_save_or_state() {
+    use super::session::FinderProgress;
+    let root = tempfile::tempdir().unwrap();
+    let mine = root.path().join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    std::fs::write(mine.join("frogger.srm"), b"battery save").unwrap();
+    std::fs::write(mine.join("frogger.rtc"), b"clock").unwrap();
+    std::fs::write(mine.join("frogger.state3"), b"state bytes").unwrap();
+    let before: Vec<Vec<u8>> = ["frogger.srm", "frogger.rtc", "frogger.state3"]
+        .iter()
+        .map(|n| std::fs::read(mine.join(n)).unwrap())
+        .collect();
+    let auto_load = |config: &Path| {
+        std::fs::read_to_string(config)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("savestate_auto_load ="))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+
+    let scratch = root.path().join("a");
+    std::fs::create_dir(&scratch).unwrap();
+    let mut launch = test_launch(root.path(), &scratch, None);
+    launch.progress = Some(FinderProgress::Save(vec![
+        mine.join("frogger.srm"),
+        mine.join("frogger.rtc"),
+    ]));
+    let (config, _, _) = super::session::prepare(&launch).unwrap();
+    assert_eq!(
+        std::fs::read(scratch.join("saves/frogger.srm")).unwrap(),
+        b"battery save"
+    );
+    assert_eq!(
+        std::fs::read(scratch.join("saves/frogger.rtc")).unwrap(),
+        b"clock"
+    );
+    assert_eq!(auto_load(&config), ["savestate_auto_load = \"false\""]);
+
+    let scratch = root.path().join("b");
+    std::fs::create_dir(&scratch).unwrap();
+    let mut launch = test_launch(root.path(), &scratch, None);
+    launch.progress = Some(FinderProgress::State(mine.join("frogger.state3")));
+    let (config, _, _) = super::session::prepare(&launch).unwrap();
+    assert_eq!(
+        std::fs::read(scratch.join("states/frogger.state.auto")).unwrap(),
+        b"state bytes"
+    );
+    assert_eq!(auto_load(&config), ["savestate_auto_load = \"true\""]);
+    assert_eq!(std::fs::read_dir(scratch.join("saves")).unwrap().count(), 0);
+
+    // Refusals: a link, a file that is not a save, two saves of one kind.
+    std::os::unix::fs::symlink(mine.join("frogger.srm"), mine.join("linked.srm")).unwrap();
+    for (i, progress) in [
+        FinderProgress::Save(vec![mine.join("linked.srm")]),
+        FinderProgress::Save(vec![mine.join("frogger.state3")]),
+        FinderProgress::Save(vec![mine.join("frogger.srm"), mine.join("frogger.srm")]),
+        FinderProgress::Save(vec![]),
+        FinderProgress::State(mine.join("missing.state")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let scratch = root.path().join(format!("r{i}"));
+        std::fs::create_dir(&scratch).unwrap();
+        let mut launch = test_launch(root.path(), &scratch, None);
+        launch.progress = Some(progress.clone());
+        assert!(
+            matches!(
+                super::session::prepare(&launch),
+                Err(super::session::FinderStartError::Scratch(_))
+            ),
+            "{progress:?}"
+        );
+    }
+    // The player's files are exactly as they were.
+    let after: Vec<Vec<u8>> = ["frogger.srm", "frogger.rtc", "frogger.state3"]
+        .iter()
+        .map(|n| std::fs::read(mine.join(n)).unwrap())
+        .collect();
+    assert_eq!(before, after);
 }

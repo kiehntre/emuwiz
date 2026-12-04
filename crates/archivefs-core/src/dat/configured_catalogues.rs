@@ -182,6 +182,36 @@ pub fn load_configured_catalogues_among(
     )
 }
 
+/// The files a load of these sources reads or would read: each wanted local
+/// source's DAT path and each wanted managed source's state file, whether or
+/// not they exist or loaded. A holder watches them so a source that was
+/// missing or unreadable is retried once it changes.
+pub fn configured_catalogue_inputs_among(
+    local_config: &Path,
+    wanted: &HashSet<String>,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    let config = load_dat_sources_config_from(local_config).unwrap_or_default();
+    let (local, _) = DatSourceRegistry::from_config(&config);
+    for entry in local.entries() {
+        if wanted.contains(&entry.id) {
+            paths.push(entry.path.clone());
+        }
+    }
+    let managed = load_managed_dat_sources_default().unwrap_or_default();
+    if let Ok(root) = managed_dat_root() {
+        for descriptor in managed.descriptors().unwrap_or_default() {
+            if wanted.contains(&managed_dat_audit_source_id(descriptor.source_id()))
+                && let Ok(state) =
+                    super::updates::managed_dat_state_path(&root, descriptor.source_id())
+            {
+                paths.push(state);
+            }
+        }
+    }
+    paths
+}
+
 /// Resolves the exact current source by its durable audit ID. Managed resolution
 /// revalidates its descriptor, policy and content-addressed snapshot.
 pub fn resolve_configured_catalogue(

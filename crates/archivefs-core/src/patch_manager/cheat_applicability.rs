@@ -188,10 +188,12 @@ pub enum CheatParseEvidence {
 
 impl CheatParseEvidence {
     pub fn from_cht_entry(entry: &ChtEntry) -> Self {
-        if entry
-            .code
-            .as_deref()
-            .is_none_or(|code| code.trim().is_empty())
+        // A complete RetroArch memory cheat has its change in its fields.
+        if !entry.is_memory_cheat()
+            && entry
+                .code
+                .as_deref()
+                .is_none_or(|code| code.trim().is_empty())
         {
             return Self::MissingCode;
         }
@@ -589,10 +591,11 @@ pub(super) fn assess_cheat_applicability_with_reconciliation(
     }
     if input.document.operations.is_empty()
         && input.native_cht.as_ref().is_none_or(|entry| {
-            entry
-                .code
-                .as_deref()
-                .is_none_or(|code| code.trim().is_empty())
+            !entry.is_memory_cheat()
+                && entry
+                    .code
+                    .as_deref()
+                    .is_none_or(|code| code.trim().is_empty())
         })
     {
         blockers.push(CheatApplicabilityIssue::MissingCode);

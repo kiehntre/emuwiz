@@ -324,8 +324,9 @@ impl App {
         // native Sources page must not start its own writer meanwhile. Set
         // here, on the one path every frame takes (eframe and tests alike).
         if let Some(workflows) = &mut self.native_workflows {
-            workflows.app.external_catalogue_writer_busy =
-                self.scan_job.is_some() || self.tools.database.upgrading();
+            workflows.app.external_catalogue_writer_busy = self.scan_job.is_some()
+                || self.tools.database.upgrading()
+                || self.tools.homebrew_browser.changing_library();
         }
         // Kept until no other load is in flight, so the reload is not lost.
         if self.load_job.is_none() && std::mem::take(&mut self.tools.database.library_changed) {
@@ -727,6 +728,7 @@ impl App {
                         Route::PlatformCheck(platform) => self.platform_check(ui, &platform),
                         Route::GameCheck(id) => self.game_dat_check(ui, id),
                         Route::LibraryFiles => self.library_files_page(ui),
+                        Route::FolderSystems => self.folder_systems_page(ui),
                         Route::Tool(tool) => self.tool_page(ui, tool),
                         Route::Section(Section::Duplicates) => self.duplicates(ui),
                         Route::Section(Section::Storage) => self.storage_page(ui),
@@ -876,7 +878,9 @@ impl App {
                 section: Section::Advanced,
                 ..
             } => GuidancePage::ArchiveInspector,
-            Route::PlatformCheck(_) | Route::GameCheck(_) => GuidancePage::CheckGames,
+            Route::PlatformCheck(_) | Route::GameCheck(_) | Route::FolderSystems => {
+                GuidancePage::CheckGames
+            }
             Route::LibraryFiles => GuidancePage::ProblemsRepair,
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
             Route::Section(Section::Firmware) => GuidancePage::BiosFirmware,
@@ -2089,9 +2093,24 @@ impl App {
 
     /// The existing platform-first Check My Games flow, opened on `platform`.
     fn platform_check(&mut self, ui: &mut egui::Ui, platform: &str) {
-        if ui.button("‹ Back to Check Games").clicked() {
+        // The link shares the Back button's row, which is as tall already.
+        let (back, folders) = ui
+            .horizontal(|ui| {
+                let back = ui.button("‹ Back to Check Games").clicked();
+                let folders = ui
+                    .link("Folder systems…")
+                    .on_hover_text("Confirm once that organised folders hold games for one system, so their games play without asking. Shows what it would do first; you can undo it.")
+                    .clicked();
+                (back, folders)
+            })
+            .inner;
+        if back {
             self.check_platform = Some(platform.to_string());
             self.go(Route::Section(Section::Check));
+        }
+        if folders {
+            self.open_folder_systems(None);
+            return;
         }
         let workflows = self
             .native_workflows
@@ -2160,6 +2179,7 @@ impl App {
         if self.check_platform.is_none() {
             // Saved results that stopped counting, and the way to check
             // those games again. Shows nothing when there are none.
+            self.show_auto_identify(ui);
             self.saved_recheck.show(ui);
             ui.label(theme::card_title("Choose a platform"));
             // Arcade readiness is read from the saved DAT registry, the same
@@ -2882,6 +2902,7 @@ impl App {
                                 self.detail_readiness_notes(ui, game, latest_verification.as_deref());
                                 self.show_arcade_input_details(ui, game);
                                 self.classic_trainers.show(ui, game);
+                                self.detail_cheats(ui, game);
                             });
                             super::game_detail_blue::information_card(ui, game, self.artwork.index.as_deref());
                             self.detail_pbp_export(ui, game);
@@ -2956,6 +2977,7 @@ impl App {
             self.detail_body(ui, game, &key);
             self.detail_pbp_export(ui, game);
             self.classic_trainers.show(ui, game);
+            self.detail_cheats(ui, game);
             ui.add_space(theme::SPACE_MD);
             ui.collapsing("Advanced details", |ui| {
                 self.detail_advanced(ui, &library, game, &key);
@@ -3134,6 +3156,28 @@ impl App {
     /// The recovery engine's card, for games it has a validated preparation
     /// for (decided by two string checks; nothing is read here). The diagnosis
     /// itself runs once on the Game recovery page's worker thread.
+    /// Stage B: the person's own cheats for this game, beside the other
+    /// game add-ons (after the facts, so Play and the facts come first).
+    fn detail_cheats(&mut self, ui: &mut egui::Ui, game: &Game) {
+        let id = game.archive.id;
+        match self.game_cheats.show(ui, &game.archive.absolute_path) {
+            Some(super::game_cheats::CardAction::FindCheat) => self.go(Route::Task {
+                section: Section::Mods,
+                game: id,
+            }),
+            Some(super::game_cheats::CardAction::PlayWithoutCheats) => {
+                let route = self
+                    .native_workflows
+                    .as_mut()
+                    .and_then(|w| w.play_without_cheats(ui.ctx(), id));
+                if let Some(route) = route {
+                    self.go(route);
+                }
+            }
+            None => {}
+        }
+    }
+
     fn detail_recovery(&mut self, ui: &mut egui::Ui, game: &Game) {
         let path = &game.archive.absolute_path;
         let platform = archivefs_core::canonical_platform_for_alias(&game.platform);
@@ -3725,20 +3769,34 @@ impl App {
             });
         });
         ui.add_space(12.0);
+        if let Some(route) = self
+            .native_workflows
+            .as_mut()
+            .and_then(|workflows| workflows.show_launch_refusal(ui, game_id))
+        {
+            self.go(route);
+        }
         self.nkit_guidance(ui, &game, true);
+        super::kept_copies::launch_offer(self, ui, &game);
+        super::computer_play::show(self, ui, &game);
         let workflows = self
             .native_workflows
             .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
         workflows.note_catalogue_row(&game.archive);
         workflows.note_verified_system(&game, game.dat_exact.is_some());
-        if let Some(route) = workflows.show_launch(
+        let route = workflows.show_launch(
             ui,
             game_id,
             &game.archive.absolute_path,
             game.archive.identity_report.as_ref(),
             &mut self.activity,
-        ) {
+        );
+        let folder_confirm = workflows.take_folder_confirm();
+        if let Some(route) = route {
             self.go(route);
+        }
+        if let Some(wanted) = folder_confirm {
+            self.open_folder_systems(Some(wanted));
         }
     }
 
@@ -4309,6 +4367,7 @@ impl App {
         });
         self.setup_portability.render(ui);
         self.amiga_hdf_storage.render(ui);
+        super::kept_copies::settings(self, ui);
         ui.label("Readable text and a permanent sidebar are on by default. The library view and current location are remembered separately from the legacy interface.");
         ui.separator();
         ui.label(theme::card_title("Beginner guidance"));

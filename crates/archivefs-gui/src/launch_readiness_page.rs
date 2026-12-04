@@ -53,6 +53,7 @@ pub(crate) mod desmume;
 pub(crate) mod dosbox;
 #[path = "launch_readiness_page/flycast.rs"]
 pub(crate) mod flycast;
+pub(crate) mod library_cheats;
 mod melonds_cheats;
 mod mgba;
 pub(crate) use mgba::CHECKING_BLOCKER as MGBA_CHECKING_BLOCKER;
@@ -129,6 +130,7 @@ use archivefs_core::ready_to_play::{
 };
 use eframe::egui;
 
+use crate::emulator_setup::media_checks;
 use crate::ui::{components as widgets, theme};
 
 /// Why launch identity is unknown, derived only from evidence already on
@@ -175,6 +177,9 @@ pub(crate) enum IdentityUnknownReason {
         recorded: &'static str,
         content: &'static str,
     },
+    /// The file could not be read to check it (why). Nothing is known about
+    /// it, so nothing is started; a recheck tries again.
+    FileNotChecked(&'static str),
 }
 
 impl IdentityUnknownReason {
@@ -201,7 +206,8 @@ impl IdentityUnknownReason {
             | Self::UnsupportedFormat(_)
             | Self::AmigaHardDisk
             | Self::AmigaIpf
-            | Self::NoLaunchRoute(_) => Some(self.banner_body()),
+            | Self::NoLaunchRoute(_)
+            | Self::FileNotChecked(_) => Some(self.banner_body()),
             _ => None,
         }
     }
@@ -237,6 +243,9 @@ impl IdentityUnknownReason {
             Self::MediaConflict { recorded, content } => format!(
                 "This game is recorded as {recorded}, but the file's own header says {content}. EmuWiz will not start it as {recorded}. Change the system on the identity screen."
             ),
+            Self::FileNotChecked(why) => format!(
+                "EmuWiz could not check this game's file: {why}. Press Retry readiness check to try again."
+            ),
         }
     }
 
@@ -253,6 +262,7 @@ impl IdentityUnknownReason {
             Self::SystemUnknown => "System not known",
             Self::NoLaunchRoute(_) => "No emulator installed for this system",
             Self::MediaConflict { .. } => "The file says it is for another system",
+            Self::FileNotChecked(_) => "Could not check this game's file",
         }
     }
 
@@ -304,6 +314,7 @@ impl IdentityUnknownReason {
                  this unchanged file. Neither sets the game's system or identifies the game; \
                  choose the system permanently on the identity screen for that.".into()
             }
+            Self::FileNotChecked(_) => self.blocker_text(),
             Self::NoLaunchRoute(system) => format!(
                 "The file's own header says this is a {system} game. No installed emulator \
                  starts {system} games, and the header rules out every other system, so nothing \
@@ -1354,6 +1365,13 @@ pub(crate) struct AmigaWHDLoadLaunchContext {
         String,
         archivefs_core::launch::FsUaeAdfLaunchRequest,
     )>,
+    /// FS-UAE requests for a zipped Amiga IPF disk set (the per-game
+    /// alternative to RetroArch PUAE), keyed like `requests`.
+    pub(crate) ipf_zip: Vec<(
+        String,
+        String,
+        archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipLaunchRequest,
+    )>,
 }
 
 enum AmigaWHDLoadProcess {
@@ -1440,8 +1458,13 @@ impl AmigaWHDLoadLaunchState {
             archivefs_core::patch_manager::AmigaEmulatorKind::FsUae => "fsuae",
         }
         .to_string();
+        let promise = media_checks::promise(&path);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
+            if let Err(changed) = still_as_checked(promise.as_ref()) {
+                let _ = sender.send(Err(changed));
+                return;
+            }
             let plan = match request.profile.emulator {
                 archivefs_core::patch_manager::AmigaEmulatorKind::Amiberry => {
                     build_amiberry_whdload_command_plan(&request)
@@ -1488,6 +1511,7 @@ pub(crate) enum StandaloneProcess {
     DuckStation(LaunchedDuckStationProcess),
     Ppsspp(LaunchedPpssppProcess),
     FsUae(archivefs_core::launch::process_spawn::WatchedProcess),
+    FsUaeIpfZip(archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipSession),
     MelonDs(archivefs_core::launch::process_spawn::WatchedProcess),
     /// melonDS started through the per-launch cheat runtime; the session owns
     /// the temporary cheat workspace and removes it after melonDS exits.
@@ -1532,6 +1556,14 @@ enum StandaloneLaunchStage {
     #[allow(dead_code)]
     Exited(StandaloneProcess),
     Failed(String),
+}
+
+/// On a launch's own worker: the file readiness knew is still that file.
+fn still_as_checked(promise: Option<&media_checks::Promise>) -> Result<(), String> {
+    match promise {
+        Some(promise) if !promise.kept() => Err(media_checks::CHANGED_SINCE_CHECKED.into()),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Default)]
@@ -1776,6 +1808,7 @@ impl StandaloneLaunchState {
                     StandaloneProcess::Xemu(p) => p.poll().is_some(),
                     StandaloneProcess::Xenia(p) => p.poll().is_some(),
                     StandaloneProcess::FsUae(p) => p.poll().is_some(),
+                    StandaloneProcess::FsUaeIpfZip(p) => p.poll().is_some(),
                     StandaloneProcess::Cemu(p) => p.poll().is_some(),
                     StandaloneProcess::Flycast(p) => p.poll().is_some(),
                     StandaloneProcess::XRoar(p) => p.poll().is_some(),
@@ -1864,6 +1897,7 @@ impl StandaloneLaunchState {
     fn start(&mut self, request: StandaloneLaunchRequest) {
         self.vice_trainers.cancel_approval();
         let (path, adapter) = request.key();
+        let promise = media_checks::promise(&path);
         if let Some(receiver) = scummvm_profile::start_with_profile(self, &request) {
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
             return;
@@ -1879,24 +1913,18 @@ impl StandaloneLaunchState {
             let (melonds, roots) = (melonds.clone(), roots.clone());
             let runtime_roots = self.cheat_roots.clone().unwrap_or_default();
             thread::spawn(move || {
-                let result = melonds_cheats::launch(&melonds, &roots, &choice, &runtime_roots);
+                let result = still_as_checked(promise.as_ref()).and_then(|()| {
+                    melonds_cheats::launch(&melonds, &roots, &choice, &runtime_roots)
+                });
                 let _ = sender.send(result);
             });
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
             return;
         }
-        let plain_error = matches!(request, StandaloneLaunchRequest::OpenRct2(_));
-        // Atari800 refusals are already complete sentences for the user.
-        #[cfg(target_os = "linux")]
-        let plain_error = plain_error || matches!(request, StandaloneLaunchRequest::Atari800(_));
         thread::spawn(move || {
-            // OpenRCT2 already returns a readable sentence; Debug-formatting
-            // it would wrap it in quotes and escape them.
-            let result = if plain_error {
-                request.execute()
-            } else {
-                request.execute().map_err(|error| format!("{error:?}"))
-            };
+            // Each already says what went wrong: Debug-formatting that would
+            // wrap it in quotes and escape them.
+            let result = still_as_checked(promise.as_ref()).and_then(|()| request.execute());
             let _ = sender.send(result);
         });
         self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
@@ -2070,6 +2098,9 @@ pub(crate) enum StandaloneLaunchRequest {
     /// One verified single-disk ADF; core re-derives its DAT identity and
     /// re-runs the FS-UAE preflight at click time.
     FsUaeAdf(Box<archivefs_core::launch::FsUaeAdfLaunchRequest>),
+    /// A zipped Amiga IPF disk set in FS-UAE; core re-derives the ZIP's
+    /// content key, re-checks the IPF plugin and re-runs the FS-UAE preflight.
+    FsUaeIpfZip(Box<archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipLaunchRequest>),
     OpenMsx(
         archivefs_core::launch::OpenMsxLaunchRequest,
         archivefs_core::patch_manager::OpenMsxProfileDiscoveryRoots,
@@ -2103,7 +2134,7 @@ impl StandaloneLaunchRequest {
             Self::Rpcs3(_, _) => "RPCS3",
             Self::Xemu(_, _) => "xemu",
             Self::Xenia(_, _) => "Xenia",
-            Self::FsUaeAdf(_) => "FS-UAE",
+            Self::FsUaeAdf(_) | Self::FsUaeIpfZip(_) => "FS-UAE",
             Self::Cemu(_) => "Cemu",
             Self::Flycast(_) => "Flycast",
             Self::XRoar(_) => "XRoar",
@@ -2141,6 +2172,7 @@ impl StandaloneLaunchRequest {
             Self::Xemu(r, _) => (r.selected_content_path.clone(), "xemu".into()),
             Self::Xenia(r, _) => (r.selected_content_path.clone(), "xenia".into()),
             Self::FsUaeAdf(r) => (r.fsuae.selected_content_path.clone(), "fsuae".into()),
+            Self::FsUaeIpfZip(r) => (r.fsuae.selected_content_path.clone(), "fsuae".into()),
             Self::Cemu(r) => r.key(),
             Self::Flycast(r) => r.key(),
             Self::XRoar(r) => r.key(),
@@ -2216,6 +2248,10 @@ impl StandaloneLaunchRequest {
             Self::FsUaeAdf(r) => archivefs_core::launch::preflight_and_launch_fsuae_adf(&r)
                 .map(StandaloneProcess::FsUae)
                 .map_err(|error| error.reason()),
+            Self::FsUaeIpfZip(r) => {
+                archivefs_core::launch::fsuae_ipf_zip::preflight_and_launch_fsuae_ipf_zip(&r)
+                    .map(StandaloneProcess::FsUaeIpfZip)
+            }
             Self::OpenMsx(r, roots) => {
                 let report = crate::selected_evidence_page::gather_selected_evidence_fast(
                     &r.selected_content_path,
@@ -2508,12 +2544,70 @@ pub(crate) enum RetroArchLaunchDisplay {
 /// [`Self::poll`] always advances whatever is tracked so a running process
 /// is reaped even after the user selects a different game; rendering only
 /// ever shows it when the currently displayed candidate's key matches.
+/// What a Play with cheats session says about tracking its saves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheatTrackingNote {
+    pub(crate) text: String,
+    /// Owner 2026-12-03: `true` only for tracking that applies and could not
+    /// be verified (a warning, "needs attention"); unsupported tracking is
+    /// neutral information.
+    pub(crate) attention: bool,
+}
+
+impl CheatTrackingNote {
+    pub(crate) fn show(&self, ui: &mut egui::Ui) {
+        if self.attention {
+            ui.colored_label(ui.visuals().warn_fg_color, &self.text);
+        } else {
+            ui.label(&self.text);
+        }
+    }
+}
+
+/// The words for a cheat session's tracking result: nothing when it is
+/// verified; otherwise why, and while it runs that the game is fine.
+pub(crate) fn cheat_tracking_warning(
+    tracking: &archivefs_core::sram_provenance::CheatTracking,
+    running: bool,
+) -> Option<CheatTrackingNote> {
+    use archivefs_core::sram_provenance::CheatTracking;
+    let (why, attention) = match tracking {
+        CheatTracking::Verified => return None,
+        CheatTracking::Unsupported(why) => (why, false),
+        // A save made before EmuWiz tracked it is information, like an
+        // unsupported emulator: nothing went wrong and nothing needs doing.
+        CheatTracking::Failed(why) if tracking.is_made_before_tracking() => (why, false),
+        CheatTracking::Failed(why) => (why, true),
+    };
+    Some(CheatTrackingNote {
+        text: if running && attention {
+            format!("{why} The game is running normally.")
+        } else {
+            why.clone()
+        },
+        attention,
+    })
+}
+
+/// What the worker said about turned-on cheats it left out.
+enum CheatsLeftOut {
+    Waiting(mpsc::Receiver<String>),
+    Known(String),
+}
+
 #[derive(Default)]
 pub(crate) struct RetroArchLaunchState {
     classic_pokes: classic_pokes::Chooser,
     tracked: Option<(RetroArchLaunchKey, RetroArchLaunchStage)>,
     /// The user's optional cheat file and choices for the game on screen.
     cheats: Option<retroarch_cheats::Choice>,
+    /// The egui pass in which the card `cheats` belongs to was last drawn.
+    /// A game shows one card per RetroArch core in the same pass, so another
+    /// card drops the choice only once its own card has gone (CHRONOS, zelda.gb).
+    cheats_owner_pass: u64,
+    /// Stage B: which turned-on library cheats the last Play with cheats left
+    /// out and why, for that launch only (Codex P2, #626: never silently).
+    cheats_left_out: Option<(RetroArchLaunchKey, CheatsLeftOut)>,
     cheats_message: Option<String>,
     /// The read-only lookup of cheat sets already on this computer.
     cheat_sets: retroarch_cheat_sets::Lookup,
@@ -2721,6 +2815,16 @@ impl RetroArchLaunchState {
                 .is_none_or(|(key, _)| *key != RetroArchLaunchKey::from_request(request))
     }
 
+    /// What went wrong in words, without the particulars.
+    pub(crate) fn failure_message(&self) -> Option<&'static str> {
+        match &self.tracked {
+            Some((_, RetroArchLaunchStage::Failed { error })) => {
+                Some(launch_error_message(error).0)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
             Some((_, RetroArchLaunchStage::Failed { error })) => Some(format!("{error:?}")),
@@ -2737,6 +2841,7 @@ impl RetroArchLaunchState {
         if self.is_active() {
             return;
         }
+        self.cheats_left_out = None;
         let key = RetroArchLaunchKey::from_request(&request);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
@@ -2755,6 +2860,39 @@ impl RetroArchLaunchState {
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
     }
 
+    /// Stage B: Play with the cheats turned on for this game in EmuWiz's
+    /// cheat library, through the canonical cheat launch (the person's own
+    /// RetroArch settings, saves backed up first). Every refusal happens in
+    /// the worker before RetroArch starts.
+    pub(crate) fn start_library_cheats(&mut self, request: RetroArchLaunchRequest) {
+        if self.is_active() {
+            return;
+        }
+        let key = RetroArchLaunchKey::from_request(&request);
+        let probe = self
+            .probe
+            .clone()
+            .unwrap_or_else(retroarch_cheats::production_probe);
+        let environment = self.environment.clone();
+        let (sender, receiver) = mpsc::channel();
+        let (note_sender, note_receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let environment =
+                environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
+            let result = library_cheats::launch(&request, probe.as_ref(), &environment).map(
+                |(launched, play)| {
+                    if let Some(note) = library_cheats::left_out_note(&play) {
+                        let _ = note_sender.send(note);
+                    }
+                    launched
+                },
+            );
+            let _ = sender.send(result);
+        });
+        self.cheats_left_out = Some((key.clone(), CheatsLeftOut::Waiting(note_receiver)));
+        self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
+    }
+
     /// Launches with the user's cheat choices (Advanced view only). Without a
     /// choice for this exact request it is an ordinary launch. Every refusal
     /// happens in the worker before RetroArch starts.
@@ -2762,6 +2900,7 @@ impl RetroArchLaunchState {
         if self.is_active() {
             return;
         }
+        self.cheats_left_out = None;
         let Some(choice) = self
             .cheats
             .clone()
@@ -2794,6 +2933,7 @@ impl RetroArchLaunchState {
         if self.is_active() {
             return;
         }
+        self.cheats_left_out = None;
         let key = RetroArchLaunchKey::from_request(&request);
         let probe = self
             .probe
@@ -2830,6 +2970,89 @@ impl RetroArchLaunchState {
                 retroarch_cheats::session_summary(session)
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// Owner 2026-12-03: when this game's Play with cheats session is not
+    /// witnessed by the save observer, why, so its saves are never silently
+    /// left unrecorded as made with cheats. `None` when it is witnessed, for
+    /// plain Play, and for another game's launch.
+    pub(crate) fn cheat_tracking_warning_for(
+        &self,
+        request: &RetroArchLaunchRequest,
+    ) -> Option<CheatTrackingNote> {
+        let (key, _) = self.tracked.as_ref()?;
+        if *key != RetroArchLaunchKey::from_request(request) {
+            return None;
+        }
+        self.tracked_cheat_tracking_warning()
+    }
+
+    /// [`Self::cheat_tracking_warning_for`] for whichever launch is tracked.
+    pub(crate) fn tracked_cheat_tracking_warning(&self) -> Option<CheatTrackingNote> {
+        let (_, stage) = self.tracked.as_ref()?;
+        let (session, running) = match stage {
+            RetroArchLaunchStage::RunningCheats { session, .. } => (session, true),
+            RetroArchLaunchStage::ExitedCheats { session, .. } => (session, false),
+            _ => return None,
+        };
+        cheat_tracking_warning(session.process()?.cheat_tracking.as_ref()?, running)
+    }
+
+    /// Stage B: which turned-on cheats this game's last Play with cheats
+    /// left out, and why. Shown while that launch is the one tracked.
+    pub(crate) fn cheats_left_out_for(
+        &mut self,
+        request: &RetroArchLaunchRequest,
+    ) -> Option<String> {
+        self.cheats_left_out_for_key(&RetroArchLaunchKey::from_request(request))
+    }
+
+    /// Owner 2026-12-03: Game Details shows its game's last Play with cheats
+    /// notes (cheats left out, tracking) where Play was pressed, not only on
+    /// the Launch page. Nothing for another game's launch.
+    pub(crate) fn cheat_notes_for_content(&mut self, content: &Path) -> Vec<CheatTrackingNote> {
+        let Some(key) = self
+            .tracked
+            .as_ref()
+            .map(|(key, _)| key)
+            .filter(|key| key.content_path == content)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let left_out = self
+            .cheats_left_out_for_key(&key)
+            .map(|text| CheatTrackingNote {
+                text,
+                attention: true,
+            });
+        left_out
+            .into_iter()
+            .chain(self.tracked_cheat_tracking_warning())
+            .collect()
+    }
+
+    fn cheats_left_out_for_key(&mut self, this_key: &RetroArchLaunchKey) -> Option<String> {
+        let this_key = this_key.clone();
+        let tracked = self.tracked.as_ref().map(|(key, _)| key);
+        let (key, left_out) = self.cheats_left_out.as_mut()?;
+        if *key != this_key || tracked != Some(&this_key) {
+            return None;
+        }
+        if let CheatsLeftOut::Waiting(receiver) = left_out {
+            match receiver.try_recv() {
+                Ok(note) => *left_out = CheatsLeftOut::Known(note),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    self.cheats_left_out = None;
+                    return None;
+                }
+            }
+        }
+        match left_out {
+            CheatsLeftOut::Known(note) => Some(note.clone()),
+            CheatsLeftOut::Waiting(_) => None,
         }
     }
 
@@ -3061,6 +3284,16 @@ impl DolphinLaunchState {
         )
     }
 
+    /// What went wrong in words, without the particulars.
+    pub(crate) fn failure_message(&self) -> Option<&'static str> {
+        match &self.tracked {
+            Some((_, DolphinLaunchStage::Failed { error })) => {
+                Some(dolphin_launch_error_message(error).0)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
             Some((_, DolphinLaunchStage::Failed { error })) => Some(format!("{error:?}")),
@@ -3210,6 +3443,21 @@ impl Pcsx2LaunchState {
                 Pcsx2LaunchStage::Starting { .. } | Pcsx2LaunchStage::Running { .. }
             ))
         )
+    }
+
+    /// What went wrong in words, without the particulars.
+    pub(crate) fn failure_message(&self) -> Option<&'static str> {
+        // What is told then is what the cheats said.
+        #[cfg(target_os = "linux")]
+        if self.cheats.failure_detail().is_some() {
+            return None;
+        }
+        match &self.tracked {
+            Some((_, Pcsx2LaunchStage::Failed { error })) => {
+                Some(pcsx2_launch_error_message(error).0)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
@@ -3720,6 +3968,9 @@ pub(crate) enum RetroArchRequestRefusal {
     /// The RetroArch program this launch was checked with has gone or
     /// changed since; a recheck is due.
     ProgramChanged(PathBuf),
+    /// RetroArch's settings were found but no program to start, as after it
+    /// was uninstalled. Preflight always refuses this launch.
+    ProgramMissing,
     NotRetroArch,
     NotReady,
     MultiDisc,
@@ -3734,7 +3985,10 @@ impl RetroArchRequestRefusal {
     pub(crate) fn installation_problem(&self) -> bool {
         matches!(
             self,
-            Self::Installation(_) | Self::ProgramChanged(_) | Self::FlatpakProfile
+            Self::Installation(_)
+                | Self::ProgramChanged(_)
+                | Self::ProgramMissing
+                | Self::FlatpakProfile
         )
     }
 
@@ -3745,6 +3999,7 @@ impl RetroArchRequestRefusal {
                 "The RetroArch program {} has changed or is no longer available since this game was checked. EmuWiz is checking RetroArch again; nothing was started.",
                 path.display()
             ),
+            Self::ProgramMissing => "EmuWiz found RetroArch's settings but no RetroArch program to start. Install RetroArch, then choose Check installations again in Emulator Setup.".into(),
             Self::NotRetroArch => "This game launches with another emulator, not RetroArch.".into(),
             Self::NotReady => "This game's launch check has not found a ready RetroArch launch.".into(),
             Self::MultiDisc => {
@@ -3836,6 +4091,7 @@ fn retroarch_launch_request_unexplained(
             .exact_appimage_executable(*profile),
         ProfileKind::Flatpak => return Err(R::FlatpakProfile),
     };
+    let no_verified_appimage = expected_appimage_executable.is_none();
     Ok(RetroArchLaunchRequest {
         selected_content_path: content_path.clone(),
         expected_platform_id: platform_id.clone(),
@@ -3908,8 +4164,11 @@ fn retroarch_launch_request_unexplained(
                         .map_err(|_| R::ProgramChanged(path))?,
                     )
                 }
-                // Retain the normal preflight's actionable missing/ambiguous
-                // refusal; it never chooses the first PATH executable.
+                // Nothing to start: Play is withheld, never offered as Ready
+                // for a press that preflight would refuse.
+                [] if no_verified_appimage => return Err(R::ProgramMissing),
+                // Retain the normal preflight's actionable ambiguous refusal;
+                // it never chooses the first PATH executable.
                 _ => None,
             }
         } else {
@@ -4079,7 +4338,10 @@ pub(crate) fn show_launch_readiness_panel(
         ),
         LaunchReadinessInput::EvidenceNotLoaded => {
             widgets::card(ui, |ui| {
-                ui.label("Load ROM Identity & Evidence first.");
+                ui.label(
+                    "EmuWiz is checking this game's file. Play stays off until it has finished.",
+                );
+                ui.label("If nothing is being checked: Load ROM Identity & Evidence first.");
             });
         }
         LaunchReadinessInput::RetroArchNotScanned => {
@@ -4979,6 +5241,26 @@ fn standalone_container_allowed(adapter_id: &str, container: Option<LaunchContai
 /// (`LaunchWarningKind::MameMachineFlagged`: "never a launch gate"), and real
 /// "not working" verdicts are blockers, not warnings. Any other warning, for
 /// any adapter, still withdraws Play.
+/// The zipped-IPF FS-UAE route starts a game by its content key (owner
+/// decision 2026-12-02: FS-UAE as a per-game alternative for these games),
+/// so the visible "game not identified" warning and an unverified Kickstart
+/// do not withdraw Play, exactly as for RetroArch. Every other warning and
+/// every blocker still does.
+pub(crate) fn fsuae_ipf_zip_status_allows_request(candidate: &LaunchCandidate) -> bool {
+    candidate.blockers.is_empty()
+        && matches!(
+            candidate.readiness,
+            LaunchReadiness::Ready | LaunchReadiness::ReadyWithWarnings
+        )
+        && candidate.warnings.iter().all(|warning| {
+            matches!(
+                warning.kind,
+                LaunchWarningKind::IdentityUnverified
+                    | LaunchWarningKind::FirmwarePresentUnverified
+            )
+        })
+}
+
 pub(crate) fn standalone_status_allows_request(candidate: &LaunchCandidate) -> bool {
     if !candidate.blockers.is_empty() {
         return false;
@@ -5571,6 +5853,22 @@ fn typed_launch_request(
             StandaloneLaunchRequest::FsUaeAdf(Box::new(request.clone())),
         ));
     }
+    if let Some(context) = amiga_whdload
+        && let LaunchTarget::Standalone {
+            adapter_id,
+            profile_id,
+            ..
+        } = &candidate.target
+        && let Some((_, _, request)) = context
+            .ipf_zip
+            .iter()
+            .find(|(adapter, profile, _)| adapter == adapter_id && profile == profile_id)
+        && fsuae_ipf_zip_status_allows_request(candidate)
+    {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::FsUaeIpfZip(Box::new(request.clone())),
+        ));
+    }
     standalone_launch_request(
         plan,
         candidate,
@@ -6148,6 +6446,23 @@ fn show_candidate(
         if let Some(context) = amiga_whdload {
             amiga_boot::show_configuration(ui, candidate, context);
         }
+        // FS-UAE for a zipped IPF set: install (or undo) its IPF plugin here.
+        if let Some(context) = amiga_whdload
+            && let LaunchTarget::Standalone {
+                adapter_id: "fsuae",
+                profile_id,
+                ..
+            } = &candidate.target
+            && let Some((_, _, request)) = context
+                .ipf_zip
+                .iter()
+                .find(|(_, profile, _)| profile == profile_id)
+        {
+            ui.add_space(6.0);
+            component_repair::show_fsuae_plugin_repair(ui, &request.plugins_dir);
+            component_repair::show_fsuae_states(ui, request);
+            component_repair::show_fsuae_disk_progress(ui, request);
+        }
         if let Some(context) = amiga_whdload
             && let Some(TypedLaunchRequest::AmigaWHDLoad(request)) = typed_launch_request(
                 plan,
@@ -6169,7 +6484,8 @@ fn show_candidate(
         }
         if let Some(context) = amiga_whdload
             && let Some(TypedLaunchRequest::Standalone(
-                request @ StandaloneLaunchRequest::FsUaeAdf(_),
+                request @ (StandaloneLaunchRequest::FsUaeAdf(_)
+                | StandaloneLaunchRequest::FsUaeIpfZip(_)),
             )) = typed_launch_request(
                 plan,
                 candidate,
@@ -6840,6 +7156,9 @@ fn show_launch_action(
     }
     let display = launch_state.display_for(&request);
     show_retroarch_launch_feedback(ui, &display);
+    if let Some(note) = launch_state.cheat_tracking_warning_for(&request) {
+        note.show(ui);
+    }
     for line in launch_state.cheat_lines(&request) {
         ui.small(line);
     }
@@ -7347,6 +7666,7 @@ pub(crate) fn show_dolphin_profile_guidance(ui: &mut egui::Ui, input: &LaunchRea
 mod amiga_retry_tests;
 
 pub(crate) mod amiga_boot;
+mod component_repair;
 
 #[cfg(test)]
 mod panel_intro_tests {
