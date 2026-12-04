@@ -181,11 +181,12 @@ pub(crate) fn tos_references(tos_path: Option<&Path>) -> Vec<HatariTosReference>
     references
 }
 
-/// Planner inputs for a DAT-verified disk.
+/// Planner inputs for a DAT-verified disk. The `AtariStTitle` fact is
+/// required to build them and is re-derived at click time; the planner
+/// itself needs only the identity and the profiles.
 #[derive(Clone, Debug)]
 pub(crate) struct HatariDatInputs {
     pub(crate) identity: CanonicalIdentityStatus,
-    pub(crate) facts: Vec<VerifiedIdentityFact>,
     pub(crate) profiles: Vec<StandaloneProfileInput>,
 }
 
@@ -239,7 +240,6 @@ pub(crate) fn inputs_for(
         .collect();
     Some(HatariDatInputs {
         identity: status,
-        facts,
         profiles,
     })
 }
