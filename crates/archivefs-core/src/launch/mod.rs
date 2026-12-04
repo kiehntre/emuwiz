@@ -71,6 +71,7 @@ pub mod amiberry_cd_profile;
 pub mod amiberry_command;
 pub mod amiberry_execution;
 pub mod amiga_caps_plugin;
+pub mod amiga_display;
 pub mod amiga_hdf_working_copy;
 pub mod amiga_whdload_command;
 pub mod amiga_whdload_execution;
@@ -262,6 +263,9 @@ pub use amiberry_execution::{
     AmiberryLaunchExecutionError, AmiberryLaunchExitReport, AmiberryLaunchPreflightError,
     AmiberryLaunchPreflightErrorKind, AmiberryLaunchSpawnError, LaunchedAmiberryProcess,
     preflight_amiberry_launch, preflight_and_launch_amiberry, spawn_amiberry,
+};
+pub use amiga_display::{
+    AmigaBorders, AmigaDisplaySettings, AmigaScaling, load_saved_amiga_display,
 };
 pub use amiga_whdload_command::{
     AmigaWHDLoadCommand, AmigaWHDLoadCommandPlan, SelectedWHDLoadSlave, VerifiedWHDLoadTarget,

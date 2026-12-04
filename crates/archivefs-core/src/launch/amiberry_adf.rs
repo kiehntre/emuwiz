@@ -38,6 +38,7 @@ use crate::launch::amiberry_command::{
     AmiberryKickstartEvidence, AmiberryLaunchRequest, AmiberryMediaFormat,
 };
 use crate::launch::amiberry_execution::preflight_amiberry_launch;
+use crate::launch::amiga_display::{AmigaDisplaySettings, load_saved_amiga_display};
 use crate::launch::fsuae_adf::adf_canonical_identity;
 use crate::launch::process_spawn::PreparedProcessCommand;
 use crate::launch::safe_launch_sandbox::{
@@ -139,95 +140,36 @@ pub struct ReviewedAmiberryAdfProfile {
     pub machine: AmigaMachineProfile,
     /// Whether the profile itself already named the selected disk.
     pub profile_names_disk: bool,
-    seed: String,
+    seed: BTreeMap<String, String>,
 }
 
 impl ReviewedAmiberryAdfProfile {
-    /// The scratch configuration text: the reviewed settings without any
-    /// media line, plus floppy write protection.
-    pub fn scratch_config(&self) -> &str {
-        &self.seed
+    /// The scratch configuration text: the reviewed settings the route
+    /// carries (see `amiberry_adf_keys.rs`), without any media line, plus
+    /// floppy write protection.
+    pub fn scratch_config(&self) -> String {
+        self.scratch_config_with(&AmigaDisplaySettings::default())
+    }
+
+    /// [`Self::scratch_config`] with the person's saved display choices
+    /// replacing the profile's own value for each choice that is set.
+    pub fn scratch_config_with(&self, display: &AmigaDisplaySettings) -> String {
+        let mut settings = self.seed.clone();
+        for (key, value) in display.amiberry_settings() {
+            settings.insert(key.into(), value.into());
+        }
+        let mut text = String::new();
+        for (key, value) in &settings {
+            text.push_str(&format!("{key}={value}\n"));
+        }
+        text.push_str("floppy0wp=true\n");
+        text
     }
 }
 
-fn setting_allowed(key: &str) -> bool {
-    matches!(
-        key,
-        "chipset_compatible"
-            | "cpu_model"
-            | "cpu_speed"
-            | "cpu_compatible"
-            | "cpu_24bit_addressing"
-            | "cycle_exact"
-            | "fpu_model"
-            | "chipset"
-            | "ntsc"
-            | "chipmem_size"
-            | "bogomem_size"
-            | "fastmem_size"
-            | "z3mem_size"
-            | "immediate_blits"
-            | "collision_level"
-            | "kickstart_rom_file"
-            | "use_gui"
-            | "config_description"
-            | "config_version"
-            | "nr_floppies"
-            | "floppy_speed"
-            | "floppy0"
-            | "floppy1"
-            | "floppy2"
-            | "floppy3"
-            | "floppy0type"
-            | "floppy1type"
-            | "floppy2type"
-            | "floppy3type"
-            | "floppy0wp"
-            | "floppy1wp"
-            | "floppy2wp"
-            | "floppy3wp"
-            | "show_leds"
-            | "sound_output"
-            | "sound_channels"
-            | "sound_frequency"
-            | "sound_stereo_separation"
-            | "sound_interpol"
-            | "sound_filter"
-            | "gfx_width"
-            | "gfx_height"
-            | "gfx_width_windowed"
-            | "gfx_height_windowed"
-            | "gfx_fullscreen_amiga"
-            | "gfx_lores"
-            | "gfx_resolution"
-            | "gfx_linemode"
-            | "gfx_correct_aspect"
-            | "gfx_center_horizontal"
-            | "gfx_center_vertical"
-            | "joyport0"
-            | "joyport1"
-            | "joyport0mode"
-            | "joyport1mode"
-            | "joyport0autofire"
-            | "joyport1autofire"
-    )
-}
-
-/// Media slots and per-drive write protection never reach the scratch
-/// configuration; the route supplies drive 0 and its protection itself.
-fn is_media_key(key: &str) -> bool {
-    matches!(
-        key,
-        "floppy0"
-            | "floppy1"
-            | "floppy2"
-            | "floppy3"
-            | "floppy0wp"
-            | "floppy1wp"
-            | "floppy2wp"
-            | "floppy3wp"
-    )
-}
+#[path = "amiberry_adf_keys.rs"]
+mod keys;
+use keys::{KeyClass, classify, plain_value, setting_allowed};
 
 fn is_adf(path: &Path) -> bool {
     path.extension()
@@ -264,6 +206,52 @@ fn kickstart(
     })
 }
 
+/// The settings that reach the scratch configuration, by key class. Refuses
+/// a value that would attach a file, and a carried value that is not a plain
+/// setting word.
+fn carried_settings(
+    settings: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, AmiberryAdfRefusal> {
+    let mut carried = BTreeMap::new();
+    for (key, value) in settings {
+        match classify(key) {
+            None => {
+                return Err(AmiberryAdfRefusal::Profile(format!(
+                    "Profile setting '{key}' is not one Amiberry saves for a floppy setup."
+                )));
+            }
+            Some(KeyClass::Media | KeyClass::Drop) => {}
+            Some(KeyClass::MustBeEmpty) if value.is_empty() => {}
+            Some(KeyClass::MustBeEmpty) => {
+                return Err(AmiberryAdfRefusal::OtherMedia(format!(
+                    "Your Amiberry profile sets {key}, which attaches another file. Clear it, or choose a simpler profile; EmuWiz does not change your profile."
+                )));
+            }
+            Some(KeyClass::RomBoard) if value.is_empty() => {}
+            Some(KeyClass::RomBoard) if value == ":ENABLED" => {
+                carried.insert(key.clone(), value.clone());
+            }
+            Some(KeyClass::RomBoard) => {
+                return Err(AmiberryAdfRefusal::OtherMedia(format!(
+                    "Your Amiberry profile loads a ROM file for {key}. Choose a profile without extra board ROMs; EmuWiz does not change your profile."
+                )));
+            }
+            Some(KeyClass::Kickstart) => {
+                carried.insert(key.clone(), value.clone());
+            }
+            Some(KeyClass::Machine | KeyClass::Carry) if plain_value(value) => {
+                carried.insert(key.clone(), value.clone());
+            }
+            Some(KeyClass::Machine | KeyClass::Carry) => {
+                return Err(AmiberryAdfRefusal::Profile(format!(
+                    "Profile setting '{key}' has a value EmuWiz cannot check ('{value}')."
+                )));
+            }
+        }
+    }
+    Ok(carried)
+}
+
 /// Reviews one existing profile for one verified ADF. Reads only; never
 /// writes the profile, the disk or the Kickstart.
 pub fn review_amiberry_adf_profile(
@@ -280,7 +268,7 @@ pub fn review_amiberry_adf_profile(
     let content = binding(selected).map_err(AmiberryAdfRefusal::Profile)?;
     let settings = settings_with(profile, setting_allowed, |key| {
         format!(
-            "Profile setting '{key}' is outside Blue's reviewed Amiberry floppy subset (hard disks, CDs, includes, save states and host folders are refused). Use a simpler profile; EmuWiz will not rewrite it."
+            "Profile setting '{key}' is outside Blue's reviewed Amiberry floppy subset (hard disks, CDs, includes, save states and scripts are refused). Use a simpler profile; EmuWiz will not rewrite it."
         )
     })
     .map_err(AmiberryAdfRefusal::Profile)?;
@@ -311,6 +299,7 @@ pub fn review_amiberry_adf_profile(
             "Your Amiberry profile already puts other media in {slot}. Choose a profile with no disks, or one whose floppy0 is this game; EmuWiz does not change media slots."
         )));
     }
+    let seed = carried_settings(&settings)?;
     let kickstart = kickstart(&settings)?;
     let request = AmiberryLaunchRequest {
         executable: exe.path,
@@ -337,11 +326,6 @@ pub fn review_amiberry_adf_profile(
     let (status, _) = adf_canonical_identity(identity);
     preflight_amiberry_launch(&request, &status, &machine, &kickstart, false)
         .map_err(|error| AmiberryAdfRefusal::Preflight(error.detail))?;
-    let mut seed = String::new();
-    for (key, value) in settings.iter().filter(|(key, _)| !is_media_key(key)) {
-        seed.push_str(&format!("{key}={value}\n"));
-    }
-    seed.push_str("floppy0wp=true\n");
     Ok(ReviewedAmiberryAdfProfile {
         request,
         machine,
@@ -536,6 +520,7 @@ pub fn launch_amiberry_adf_with(
     request: &AmiberryAdfLaunchRequest,
     database: &Database,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
+    display: &AmigaDisplaySettings,
     open_manager: impl FnOnce() -> Result<
         (
             SandboxManager,
@@ -551,7 +536,8 @@ pub fn launch_amiberry_adf_with(
         .prefix("emuwiz-amiberry-seed-")
         .tempdir()
         .map_err(|error| AmiberryAdfRefusal::Sandbox(error.to_string()))?;
-    let seed = write_seed(seed_directory.path(), reviewed.scratch_config())?;
+    let config = reviewed.scratch_config_with(display);
+    let seed = write_seed(seed_directory.path(), &config)?;
     let plan = plan_sandbox(
         SAFETY,
         &[MediaMember {
@@ -565,7 +551,7 @@ pub fn launch_amiberry_adf_with(
             scratch_relative: SCRATCH_CONFIG.into(),
         },
     )?;
-    let expected: [u8; 32] = Sha256::digest(reviewed.scratch_config().as_bytes()).into();
+    let expected: [u8; 32] = Sha256::digest(config.as_bytes()).into();
     if plan.sources().last().map(|source| source.sha256) != Some(expected) {
         return Err(AmiberryAdfRefusal::Changed);
     }
@@ -597,7 +583,8 @@ pub fn launch_amiberry_adf_with(
     Ok(LaunchedAmiberryAdf { process, workspace })
 }
 
-/// Opens the catalogue read-only and the default sandbox root, then runs
+/// Opens the catalogue read-only and the default sandbox root, reads the
+/// saved Amiga display choices (Blue's settings), then runs
 /// [`launch_amiberry_adf_with`].
 pub fn preflight_and_launch_amiberry_adf(
     request: &AmiberryAdfLaunchRequest,
@@ -610,6 +597,7 @@ pub fn preflight_and_launch_amiberry_adf(
         request,
         &database,
         &catalogues,
+        &load_saved_amiga_display(),
         SandboxManager::from_environment,
     )
 }
