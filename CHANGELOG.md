@@ -15,6 +15,10 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
+- Play history: EmuWiz's record of the games it started (when, on which emulator, how long, how it ended) is now
+  yours to control. It stays on this computer, is on by default, and Settings has a switch to stop recording and a
+  "Clear play history" button that asks first and says how many entries go. It is kept to the newest 1,000 entries.
+  `emuwiz-cli play-history` lists it, and `clear --yes`, `off` and `on` do the same from the command line.
 - A loose disk game's private copy is never rebuilt by itself: a disk put beside the game after its copy
   was made is no longer taken in at launch (only the disk you start is). The game's Saves page lists such
   disks with why each is thought to be the game's: "verified" only when a DAT matches it and the game's disk

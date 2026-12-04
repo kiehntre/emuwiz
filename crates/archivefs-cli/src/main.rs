@@ -102,6 +102,7 @@ mod mame_staging;
 mod media_set;
 mod memory_cards;
 mod platform_artwork;
+mod play_history;
 mod read_only_status;
 mod recovery;
 mod repair;
@@ -181,6 +182,8 @@ fn startup_registration(cli: &CliArgs) -> StartupRegistration {
 /// asked to do: deleting, clearing and switching change only its own
 /// `launch-diagnostics` folder, so starting it never opens the Undo seal
 /// store, the writer registry in the data directory or the library database.
+/// `play-history` likewise: clearing and switching change only its records
+/// and switch in EmuWiz's own save-continuity folder.
 /// `cheat-finder` likewise: it reads a running game's memory in its own
 /// scratch session (a copy of the game, settings and saves) and writes only
 /// that session folder, which it removes again; it never opens the library
@@ -212,6 +215,7 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
             | "inspect"
             | "diagnose-launch"
             | "launch-history"
+            | "play-history"
             | "saves"
             | "memory-cards"
             | "cheat-finder"
@@ -404,6 +408,7 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         "inspect" => inspect::run(args.collect())?,
         "diagnose-launch" => diagnose_launch::run(args.collect())?,
         "launch-history" => launch_history::run(args.collect())?,
+        "play-history" => play_history::run(args.collect())?,
         "discovery" => discovery::run(args)?,
         "saves" => saves::run(args.collect())?,
         "memory-cards" => memory_cards::run(args.collect())?,
@@ -6239,6 +6244,7 @@ fn print_help() {
     println!("{}", read_only_status::HELP);
     println!("{}", diagnose_launch::HELP);
     println!("{}", launch_history::HELP);
+    println!("{}", play_history::HELP);
     println!(
         "  recovery <capabilities|diagnose|prepare|list|verify|remove|clean>  Why a game cannot start, and verified preparation of a playable copy (new files only; the game file is only read). See `emuwiz-cli recovery help`."
     );
@@ -7669,6 +7675,9 @@ mod tests {
             &["launch-history", "clear"],
             &["launch-history", "off"],
             &["launch-history", "delete", "20270115T080000Z-0123abcd"],
+            &["play-history"],
+            &["play-history", "clear", "--yes"],
+            &["play-history", "off"],
         ] {
             assert!(invocation(read_only), "{read_only:?}");
         }

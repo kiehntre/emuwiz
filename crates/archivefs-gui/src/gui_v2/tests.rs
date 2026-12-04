@@ -181,6 +181,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
         recently_played: Default::default(),
+        play_history: Default::default(),
         canonical_organisation_generation: 0,
         canonical_organisation_history: Vec::new(),
         mods: super::mods::ModsPageState::default(),

@@ -1021,10 +1021,13 @@ fn consult_crash_source(
 }
 
 pub struct SessionJournal {
+    /// The save-continuity folder (holds the play-history switch).
+    root: PathBuf,
     dir: PathBuf,
     /// One empty file per session that is not over yet, named like its
     /// record: what routine bookkeeping looks at, instead of every record
-    /// ever written. The records themselves are never moved or removed.
+    /// ever written. Records are removed only by play history's clearing
+    /// and bound (`super::play_history`), never while open.
     open_dir: PathBuf,
     device_id: String,
     /// Where fatal terminations are looked up. Never knows, by default.
@@ -1187,6 +1190,7 @@ impl SessionJournal {
             .create(&open_dir)
             .map_err(|error| super::io("cannot create", &open_dir, error))?;
         Ok(Self {
+            root: root.to_path_buf(),
             dir,
             open_dir,
             device_id: device_id.to_string(),
@@ -1308,6 +1312,12 @@ impl SessionJournal {
         launch: SessionLaunch,
         saves_before: Vec<SaveMark>,
     ) -> Result<SessionRecord, ContinuityError> {
+        // Play history switched off: nothing new is recorded, by anyone.
+        if !super::play_history::recording_enabled(&self.root) {
+            return Err(ContinuityError::Refused(
+                super::play_history::RECORDING_OFF.to_string(),
+            ));
+        }
         let clock = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
@@ -1361,6 +1371,11 @@ impl SessionJournal {
             notes: Vec::new(),
         };
         self.write(&record)?;
+        // The history stays bounded: the oldest finished records past the
+        // limits go. A failure here is noted and never fails the launch.
+        if let Err(error) = super::play_history::PlayHistory::at(&self.root).trim() {
+            log::warn!("play history could not be trimmed: {error}");
+        }
         Ok(record)
     }
 

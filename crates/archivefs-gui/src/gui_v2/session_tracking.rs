@@ -23,6 +23,10 @@
 //!
 //! This only records. It never copies, restores or changes a save, and a
 //! failure here never affects a launch: the session is simply not recorded.
+//!
+//! The session journal is also EmuWiz's play history. While the person has
+//! switched play history off (`save_continuity::play_history`), nothing here
+//! records a launch and the gate holds nothing.
 
 use archivefs_core::launch::process_log::{self, StartedProcess};
 use archivefs_core::save_continuity::ContinuityError;
@@ -119,6 +123,10 @@ fn claim_read(token: u64) -> Option<GateResult> {
 fn gate(executable: &Path, arguments: &[String]) -> Option<u64> {
     use archivefs_core::save_continuity::discover::DiscoveryRoots;
     use archivefs_core::save_continuity::tracker::read_baseline;
+    if !recording_on() {
+        // Play history is off: no session will want the read.
+        return None;
+    }
     let launch = classify_started(executable, arguments);
     if !saves_known_for(&launch.emulator) {
         // Not an emulator whose saves are looked for: nothing to wait for.
@@ -209,8 +217,19 @@ fn keep_read(token: u64, read: GateResult) {
     }
 }
 
+/// Whether play history is on in the person's own save-continuity folder.
+/// One `lstat`; a folder that cannot be found counts as off.
+fn recording_on() -> bool {
+    archivefs_core::save_continuity::default_root()
+        .is_ok_and(|root| archivefs_core::save_continuity::play_history::recording_enabled(&root))
+}
+
 /// The interface thread's handle. Creating it sets the before-start gate.
-pub(super) struct SessionTracking;
+pub(super) struct SessionTracking {
+    /// The launch under way is being recorded (play history was on when
+    /// it began), so its end is passed on too.
+    recording: bool,
+}
 
 impl Default for SessionTracking {
     fn default() -> Self {
@@ -220,7 +239,7 @@ impl Default for SessionTracking {
         if !cfg!(test) {
             process_log::set_before_start(Arc::new(gate));
         }
-        Self
+        Self { recording: false }
     }
 }
 
@@ -231,6 +250,10 @@ impl SessionTracking {
     /// active): a launch can start its process before Blue first sees it
     /// as active.
     pub(super) fn launch_began(&mut self, after_sequence: u64, emulator: &str, game: SessionGame) {
+        self.recording = !cfg!(test) && recording_on();
+        if !self.recording {
+            return;
+        }
         self.send(Message::Began {
             after_sequence,
             game,
@@ -241,6 +264,9 @@ impl SessionTracking {
     /// Blue's launch activity is over (the process it started has ended, or
     /// none could be started).
     pub(super) fn launch_finished(&mut self, failure: Option<String>) {
+        if !std::mem::take(&mut self.recording) {
+            return;
+        }
         self.send(Message::Finished {
             failure,
             until_sequence: process_log::next_sequence(),
@@ -381,7 +407,17 @@ fn take(tracker: &LaunchTracker, sessions: &mut Vec<Open>, message: Message) {
             game,
             emulator,
         } => {
-            if let Ok(record) = tracker.begin_gated(game, &emulator) {
+            let begun = tracker.begin_gated(game, &emulator);
+            if let Err(error) = &begun
+                && *error
+                    != ContinuityError::Refused(
+                        archivefs_core::save_continuity::play_history::RECORDING_OFF.to_string(),
+                    )
+            {
+                // Noted, never shown as a launch problem: the game plays.
+                log::warn!("play history: this launch is not recorded: {error}");
+            }
+            if let Ok(record) = begun {
                 sessions.push(Open {
                     session_id: record.session_id,
                     after_sequence,
