@@ -297,14 +297,15 @@ pub fn refresh_missing_evidence(
         } else {
             read_embedded_mesen_version(&executable)
         };
-        let recorded = read.and_then(|evidence| {
-            if let Some(path) = store_path {
-                record_version_evidence(path, evidence.clone())?;
-            }
-            Ok(evidence)
-        });
-        match recorded {
+        match read {
             Ok(evidence) => {
+                // A record that cannot be written (a read-only config folder)
+                // does not undo the read: the evidence is used for this
+                // launch or view, and the remembered read below keeps the
+                // file from being hashed again on every refresh.
+                if let Some(path) = store_path {
+                    let _ = record_version_evidence(path, evidence.clone());
+                }
                 store.retain(|entry| entry.executable != executable);
                 store.insert(0, evidence);
             }
@@ -316,26 +317,30 @@ pub fn refresh_missing_evidence(
     failures
 }
 
+/// The read, at most once per program file state (path and identity stamp):
+/// both answers are remembered in memory, so a failed read and a read whose
+/// record could not be written never re-hash the file on each refresh.
 fn remembered_read(executable: &Path) -> Result<VersionEvidence, String> {
     use super::version_probe::ExecutableStamp;
     use std::sync::{LazyLock, Mutex};
-    type Failures = std::collections::HashMap<PathBuf, (ExecutableStamp, String)>;
-    static FAILED: LazyLock<Mutex<Failures>> = LazyLock::new(Default::default);
+    type Reads =
+        std::collections::HashMap<PathBuf, (ExecutableStamp, Result<VersionEvidence, String>)>;
+    static READ: LazyLock<Mutex<Reads>> = LazyLock::new(Default::default);
     let stamp = ExecutableStamp::of_path(executable);
-    if let (Some(stamp), Ok(failed)) = (&stamp, FAILED.lock())
-        && let Some((seen, reason)) = failed.get(executable)
+    if let (Some(stamp), Ok(read)) = (&stamp, READ.lock())
+        && let Some((seen, result)) = read.get(executable)
         && seen == stamp
     {
-        return Err(reason.clone());
+        return result.clone();
     }
     let result = read_embedded_mesen_version(executable);
-    if let Ok(mut failed) = FAILED.lock() {
-        match (&result, stamp) {
-            (Err(reason), Some(stamp)) => {
-                failed.insert(executable.to_owned(), (stamp, reason.clone()));
+    if let Ok(mut read) = READ.lock() {
+        match stamp {
+            Some(stamp) => {
+                read.insert(executable.to_owned(), (stamp, result.clone()));
             }
-            _ => {
-                failed.remove(executable);
+            None => {
+                read.remove(executable);
             }
         }
     }

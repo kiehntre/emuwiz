@@ -99,6 +99,43 @@ pub struct Atari800Setup {
     /// soon as the program file changes.
     #[serde(skip)]
     pub version_check: Option<VersionEvidence>,
+    /// The person's "use it anyway" for a configured program whose version
+    /// could not be checked or is not one EmuWiz was tested with. Bound to the
+    /// program's path, SHA-256 and file identity; stored in the same sidecar
+    /// as [`Self::version_check`], never in the setup file.
+    #[serde(skip)]
+    pub unchecked_use: Option<UncheckedProgramUse>,
+}
+
+/// "Use this Atari800 anyway": the program launches as it did before version
+/// checks existed. Asked once per program file; a changed file asks again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UncheckedProgramUse {
+    pub executable: PathBuf,
+    /// Lower-case hex SHA-256 of the program when the person agreed.
+    pub sha256: String,
+    pub stamp: super::version_probe::ExecutableStamp,
+    /// What the person was told.
+    pub reason: String,
+}
+
+impl UncheckedProgramUse {
+    /// Still the same file (one `lstat`; the bytes are compared at launch).
+    pub fn is_current_for(&self, path: &Path) -> bool {
+        self.executable == path
+            && super::version_probe::ExecutableStamp::of_path(path).as_ref() == Some(&self.stamp)
+    }
+}
+
+/// The version sidecar ([`VERSION_EVIDENCE_FILE`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VersionRecord {
+    #[serde(default)]
+    evidence: Option<VersionEvidence>,
+    #[serde(default)]
+    unchecked_use: Option<UncheckedProgramUse>,
 }
 
 /// Where the setup and seeds live. Tests supply scratch paths.
@@ -308,30 +345,114 @@ fn write_owned_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// makes the setup itself unreadable.
 pub fn load_setup_with_evidence(paths: &Atari800Paths) -> Result<Atari800Setup, String> {
     let mut setup = load_setup(&paths.setup_file)?;
-    setup.version_check = load_version_evidence(&paths.version_evidence_file());
+    let record = load_version_record(&paths.version_evidence_file());
+    setup.version_check = record.evidence;
+    setup.unchecked_use = record.unchecked_use;
     Ok(setup)
 }
 
-fn load_version_evidence(path: &Path) -> Option<VersionEvidence> {
-    let file = open_regular_file_nonblocking(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(MAX_SETUP_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_SETUP_BYTES {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
+fn load_version_record(path: &Path) -> VersionRecord {
+    let read = || -> Option<VersionRecord> {
+        let file = open_regular_file_nonblocking(path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_SETUP_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_SETUP_BYTES {
+            return None;
+        }
+        serde_json::from_slice(&bytes).ok()
+    };
+    read().unwrap_or_default()
 }
 
-/// Records `evidence` in the sidecar. The setup file is not touched.
+fn save_version_record(
+    paths: &Atari800Paths,
+    change: impl FnOnce(&mut VersionRecord),
+) -> Result<(), String> {
+    let mut record = load_version_record(&paths.version_evidence_file());
+    change(&mut record);
+    let bytes = serde_json::to_vec_pretty(&record).map_err(|error| error.to_string())?;
+    write_owned_file(&paths.version_evidence_file(), &bytes)
+        .map_err(|error| format!("Atari800 version check was not saved: {error}"))
+}
+
+/// Records `evidence` in the sidecar, keeping any "use it anyway". The setup
+/// file is not touched.
 pub fn save_version_evidence(
     paths: &Atari800Paths,
     evidence: &VersionEvidence,
 ) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(evidence).map_err(|error| error.to_string())?;
-    write_owned_file(&paths.version_evidence_file(), &bytes)
-        .map_err(|error| format!("Atari800 version check was not saved: {error}"))
+    save_version_record(paths, |record| record.evidence = Some(evidence.clone()))
+}
+
+/// The person's "use it anyway" for `program`, offered only when the version
+/// check of the program they already configured failed or reported a version
+/// EmuWiz was not tested with ([`Atari800SetupBlocker::acknowledgeable`]).
+/// Nothing is run: the program must only be what any launch already requires
+/// (a regular, non-symlinked executable file), and is bound by path, SHA-256
+/// and file identity. A different program file asks again.
+pub fn acknowledge_unchecked_program(
+    paths: &Atari800Paths,
+    path_env: Option<&OsStr>,
+    program: &Path,
+    reason: &str,
+) -> Result<(), String> {
+    acknowledge_unchecked_program_with(paths, path_env, program, reason, remembered_check)
+}
+
+fn acknowledge_unchecked_program_with(
+    paths: &Atari800Paths,
+    path_env: Option<&OsStr>,
+    program: &Path,
+    reason: &str,
+    check: impl FnOnce(&Path) -> Result<VersionEvidence, String>,
+) -> Result<(), String> {
+    use super::version_probe::{ExecutableStamp, hash_regular_file};
+    // Resolved exactly as readiness resolves it (a failed check is
+    // remembered per file, so nothing is rerun for an unchanged program).
+    let (setup, resolution) = resolve_setup_checking_version_with(paths, path_env, check)?;
+    let configured = resolution.executable.as_deref() == Some(program)
+        && match &setup.executable {
+            Some(selected) => selected == program,
+            None => resolution.configured,
+        };
+    if !configured {
+        return Err(
+            "Only the Atari800 program already chosen in this setup can be used without a version check."
+                .into(),
+        );
+    }
+    if !resolution
+        .blockers
+        .iter()
+        .any(Atari800SetupBlocker::acknowledgeable)
+    {
+        return Err("This Atari800 needs no confirmation.".into());
+    }
+    executable_identity(program).map_err(|_| {
+        format!(
+            "{} is not a regular, executable, non-symlinked program.",
+            program.display()
+        )
+    })?;
+    let stamp = ExecutableStamp::of_path(program)
+        .ok_or_else(|| format!("{} cannot be read.", program.display()))?;
+    let sha256 = hash_regular_file(program)
+        .map_err(|error| format!("{} cannot be read: {error}", program.display()))?;
+    if ExecutableStamp::of_path(program).as_ref() != Some(&stamp) {
+        return Err(format!(
+            "{} changed while EmuWiz recorded it. Try again.",
+            program.display()
+        ));
+    }
+    let agreed = UncheckedProgramUse {
+        executable: program.to_owned(),
+        sha256: hex(&sha256),
+        stamp,
+        reason: reason.to_owned(),
+    };
+    save_version_record(paths, |record| record.unchecked_use = Some(agreed))
 }
 
 pub fn save_setup(path: &Path, setup: &Atari800Setup) -> Result<(), String> {
@@ -471,13 +592,23 @@ impl std::fmt::Display for Atari800SetupBlocker {
                 "{} changed since its version was checked. Check the version again.",
                 path.display()
             ),
-            Self::VersionUnsupported(version) => write!(
-                f,
-                "This Atari800 reports version {version}; EmuWiz needs Atari800 {MIN_ATARI800_MAJOR} or newer."
-            ),
+            Self::VersionUnsupported(version) => match leading_number(version) {
+                Some(_) => write!(
+                    f,
+                    "This Atari800 reports version {version}, older than EmuWiz was tested with (Atari800 {MIN_ATARI800_MAJOR} or newer). Use it anyway?"
+                ),
+                None => write!(
+                    f,
+                    "This Atari800 reports a version EmuWiz does not recognise ({version}). Use it anyway?"
+                ),
+            },
             Self::VersionCheckFailed(reason) => write!(
                 f,
-                "{reason} Press Check Atari800 version to try again, or select the real atari800 program."
+                "EmuWiz could not check this Atari800's version: {}. Use it anyway?",
+                reason
+                    .strip_prefix(VERSION_NOT_CHECKED_PREFIX)
+                    .unwrap_or(reason)
+                    .trim_end_matches('.')
             ),
             Self::UnverifiedFirmwareNotAccepted => f.write_str(
                 "The ROMs have the right role and size but EmuWiz cannot verify their contents. Confirm that you accept using them.",
@@ -489,6 +620,23 @@ impl std::fmt::Display for Atari800SetupBlocker {
         }
     }
 }
+
+impl Atari800SetupBlocker {
+    /// A version problem the person may accept with "use it anyway"
+    /// ([`acknowledge_unchecked_program`]) instead of being stuck.
+    pub fn acknowledgeable(&self) -> bool {
+        matches!(
+            self,
+            Self::VersionCheckFailed(_) | Self::VersionUnsupported(_)
+        )
+    }
+}
+
+fn leading_number(version: &str) -> Option<u64> {
+    version.split('.').next()?.trim().parse().ok()
+}
+
+const VERSION_NOT_CHECKED_PREFIX: &str = "Atari800 version was not checked: ";
 
 /// The setup as it stands right now. Read-only: nothing is written or run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,7 +745,13 @@ pub fn resolve_setup(setup: &Atari800Setup, path_env: Option<&OsStr>) -> Atari80
     // The recorded version is evidence about one file: a different path or
     // changed metadata makes it stale (one lstat; the bytes are compared
     // again at launch).
-    if let Some(path) = &executable {
+    // A current "use it anyway" for this very file stands in for the check.
+    if let Some(path) = &executable
+        && !setup
+            .unchecked_use
+            .as_ref()
+            .is_some_and(|agreed| agreed.is_current_for(path))
+    {
         match &setup.version_check {
             Some(check) if &check.executable == path && !check.stamp_matches(path) => {
                 blockers.push(Atari800SetupBlocker::VersionChanged(path.clone()));
@@ -672,6 +826,7 @@ pub fn resolve_setup(setup: &Atari800Setup, path_env: Option<&OsStr>) -> Atari80
         // Version evidence is EmuWiz's own record, not a choice the person made.
         configured: Atari800Setup {
             version_check: None,
+            unchecked_use: None,
             ..setup.clone()
         } != Atari800Setup::default(),
     }
@@ -870,9 +1025,9 @@ fn resolve_setup_checking_version_with(
 /// thread.
 pub fn check_atari800_version(executable: &Path) -> Result<VersionEvidence, String> {
     let pinned = PinnedExecutable::open(executable)
-        .map_err(|error| format!("Atari800 version was not checked: {error}"))?;
+        .map_err(|error| format!("{VERSION_NOT_CHECKED_PREFIX}{error}"))?;
     probe_pinned_version(&pinned, &["-v"], super::atari800::parse_version)
-        .map_err(|error| format!("Atari800 version was not checked: {error}"))
+        .map_err(|error| format!("{VERSION_NOT_CHECKED_PREFIX}{error}"))
 }
 
 /// The typed profile for a fully resolved setup. Fails with the first setup
@@ -987,13 +1142,26 @@ fn launch_selected_atr_with(
     // whose version was checked, not merely a file with the same metadata.
     // Same metadata but other bytes (an in-place update) is checked once more
     // automatically; the new answer must then be for exactly these bytes.
-    let planned = plan.executable_sha256().map(|sha| hex(&sha));
+    // A "use it anyway" counts only for exactly these bytes too. A program
+    // over the hashing limit is not hashed by the plan; it is hashed here.
+    let planned = match plan.executable_sha256() {
+        Some(sha) => Some(hex(&sha)),
+        None => super::version_probe::hash_regular_file(&profile.executable)
+            .ok()
+            .map(|sha| hex(&sha)),
+    };
     let matches = |setup: &Atari800Setup| {
-        setup
-            .version_check
-            .as_ref()
-            .map(|check| check.sha256.as_str())
-            == planned.as_deref()
+        let checked = setup.version_check.as_ref().is_some_and(|check| {
+            Some(check.sha256.as_str()) == planned.as_deref()
+                && check
+                    .major()
+                    .is_some_and(|major| major >= MIN_ATARI800_MAJOR)
+        });
+        let agreed = setup.unchecked_use.as_ref().is_some_and(|agreed| {
+            agreed.executable == profile.executable
+                && Some(agreed.sha256.as_str()) == planned.as_deref()
+        });
+        checked || agreed
     };
     if !matches(&setup) {
         let evidence = check(&profile.executable).map_err(|reason| {
@@ -1001,6 +1169,7 @@ fn launch_selected_atr_with(
                 Atari800SetupBlocker::VersionCheckFailed(reason).to_string(),
             )
         })?;
+        save_version_evidence(paths, &evidence).map_err(Atari800LaunchRefusal::Setup)?;
         if evidence
             .major()
             .is_none_or(|major| major < MIN_ATARI800_MAJOR)
@@ -1009,7 +1178,6 @@ fn launch_selected_atr_with(
                 Atari800SetupBlocker::VersionUnsupported(evidence.version).to_string(),
             ));
         }
-        save_version_evidence(paths, &evidence).map_err(Atari800LaunchRefusal::Setup)?;
         setup.version_check = Some(evidence);
     }
     if !matches(&setup) {

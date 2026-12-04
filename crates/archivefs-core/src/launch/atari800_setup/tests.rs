@@ -69,6 +69,7 @@ impl Fixture {
             accept_present_unverified_roms: true,
             disposable_session_acknowledged: true,
             version_check: None,
+            unchecked_use: None,
         };
         let paths = Atari800Paths {
             setup_file: root.join("config/atari800_setup.json"),
@@ -795,8 +796,9 @@ fn an_unchecked_old_or_changed_program_version_blocks_the_setup() {
         vec![Atari800SetupBlocker::VersionChanged(program.clone())]
     );
     // At click time the stand-in is checked again automatically; a script
-    // cannot be pinned, so that check fails and nothing starts.
-    assert!(refusal(fixture.launch()).contains("Atari800 version was not checked"));
+    // cannot be pinned, so that check fails and nothing starts (the person
+    // is asked whether to use it anyway).
+    assert!(refusal(fixture.launch()).contains("could not check this Atari800's version"));
     assert_eq!(fixture.workspaces(), 0);
 }
 
@@ -815,7 +817,7 @@ fn same_metadata_but_different_program_bytes_are_refused_at_click_time() {
         "metadata alone looks current"
     );
     // The automatic recheck runs; the stand-in cannot be pinned, so it fails.
-    assert!(refusal(fixture.launch()).contains("Atari800 version was not checked"));
+    assert!(refusal(fixture.launch()).contains("could not check this Atari800's version"));
     assert_eq!(fixture.workspaces(), 0);
     // A checker that answers for other bytes than the planned ones is refused.
     let wrong = |path: &Path| {
@@ -1013,4 +1015,139 @@ fn only_the_program_the_person_configured_is_ever_checked_automatically() {
         automatic_version_check_target(&setup, &resolution),
         Some(root.join("bin/atari800"))
     );
+}
+
+/// Appends to the program, keeping its mode: a different file, same kind.
+fn change_program(program: &Path) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(program)
+        .unwrap();
+    file.write_all(b"\n# changed\n").unwrap();
+}
+
+/// The owner's rule: a configured program whose version cannot be checked
+/// (or is not one EmuWiz was tested with) is never a dead end. Play shows the
+/// reason and one "use it anyway"; that is asked once per program file.
+fn unchecked_program_can_be_used_after_one_confirmation(
+    prepare: impl Fn(&Path),
+    check: &dyn Fn(&Path) -> Result<VersionEvidence, String>,
+    shown: &str,
+) {
+    let fixture = upgraded_fixture();
+    let program = fixture.root().join("bin/atari800");
+    prepare(&program);
+    let setup_bytes = std::fs::read(&fixture.paths.setup_file).unwrap();
+    let resolve = |check: &dyn Fn(&Path) -> Result<VersionEvidence, String>| {
+        resolve_setup_checking_version_with(&fixture.paths, None, |p: &Path| check(p))
+            .unwrap()
+            .1
+    };
+    // Offered: the reason and the question, nothing else in the way.
+    let blockers = resolve(check).blockers;
+    assert!(
+        matches!(blockers.as_slice(), [only] if only.acknowledgeable()),
+        "{blockers:?}"
+    );
+    let message = blockers[0].to_string();
+    assert!(
+        message.contains(shown) && message.ends_with("Use it anyway?"),
+        "{message}"
+    );
+    assert!(refusal(fixture.launch_checked(|p: &Path| check(p))).contains("Use it anyway?"));
+    assert_eq!(fixture.workspaces(), 0);
+
+    acknowledge_unchecked_program_with(&fixture.paths, None, &program, &message, |p: &Path| {
+        check(p)
+    })
+    .unwrap();
+    // Play after agreeing, and no question (and no check) the second time.
+    let never = |_: &Path| -> Result<VersionEvidence, String> {
+        panic!("nothing is checked again for the agreed program file")
+    };
+    assert!(resolve(&never).eligible());
+    assert!(fixture.launch_checked(never).unwrap().workspace.exists());
+    assert!(fixture.launch_checked(never).unwrap().workspace.exists());
+    // The setup file was never touched and the installed reader still loads
+    // it; the agreement lives only in the sidecar.
+    assert_eq!(
+        std::fs::read(&fixture.paths.setup_file).unwrap(),
+        setup_bytes
+    );
+    assert!(format_one_reads(&fixture.paths.setup_file));
+    let sidecar = std::fs::read_to_string(fixture.paths.version_evidence_file()).unwrap();
+    assert!(sidecar.contains("unchecked_use"), "{sidecar}");
+
+    // A changed program asks again.
+    change_program(&program);
+    let blockers = resolve(check).blockers;
+    assert!(
+        matches!(blockers.as_slice(), [only] if only.acknowledgeable()),
+        "{blockers:?}"
+    );
+    assert!(refusal(fixture.launch_checked(|p: &Path| check(p))).contains("Use it anyway?"));
+}
+
+#[test]
+fn a_wrapper_script_is_never_run_to_check_and_can_be_used_after_confirming() {
+    // The real check: a script cannot be pinned, so it is refused unrun.
+    unchecked_program_can_be_used_after_one_confirmation(
+        |program| write_script(program, "exit 0 # a wrapper"),
+        &check_atari800_version,
+        "not a native ELF program",
+    );
+}
+
+#[test]
+fn a_group_writable_program_is_never_run_to_check_and_can_be_used_after_confirming() {
+    let native = ["/usr/bin/true", "/bin/true"]
+        .iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+        .unwrap();
+    unchecked_program_can_be_used_after_one_confirmation(
+        |program| {
+            std::fs::copy(native, program).unwrap();
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o775)).unwrap();
+        },
+        &check_atari800_version,
+        "group- or world-writable",
+    );
+}
+
+#[test]
+fn an_older_atari800_can_be_used_after_confirming_and_is_named_honestly() {
+    unchecked_program_can_be_used_after_one_confirmation(
+        |_| {},
+        &|p: &Path| -> Result<VersionEvidence, String> { Ok(recorded_version(p, "4.2.0")) },
+        "version 4.2.0, older than EmuWiz was tested with",
+    );
+}
+
+#[test]
+fn a_timed_out_check_can_be_used_after_confirming() {
+    unchecked_program_can_be_used_after_one_confirmation(
+        |_| {},
+        &|_: &Path| -> Result<VersionEvidence, String> {
+            Err("Atari800 version was not checked: it did not answer within 2 seconds".into())
+        },
+        "did not answer within 2 seconds",
+    );
+}
+
+#[test]
+fn only_a_failed_check_of_the_configured_program_can_be_confirmed() {
+    let fixture = upgraded_fixture();
+    let program = fixture.root().join("bin/atari800");
+    let pass = |p: &Path| -> Result<VersionEvidence, String> { Ok(recorded_version(p, "5.0.0")) };
+    // Nothing to confirm when the check passes.
+    assert!(acknowledge_unchecked_program_with(&fixture.paths, None, &program, "x", pass).is_err());
+    // Another program than the configured one is refused.
+    let other = fixture.root().join("bin/other");
+    write_script(&other, "exit 0");
+    let fail = |_: &Path| -> Result<VersionEvidence, String> {
+        Err("Atari800 version was not checked: no".to_owned())
+    };
+    assert!(acknowledge_unchecked_program_with(&fixture.paths, None, &other, "x", fail).is_err());
 }

@@ -174,3 +174,41 @@ fn real_mesen_executable_reports_its_embedded_version() {
         evidence.version, evidence.sha256
     );
 }
+
+#[test]
+fn a_read_whose_record_cannot_be_written_is_still_used_and_not_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let profile = root.join("config/Mesen2");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("settings.json"),
+        r#"{"Version":"2.1.1","Preferences":{"SingleInstance":false}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let exe = fixture(
+        &root.join("bin"),
+        &attributes("(C) 2014-2025 Sour", "2.1.1"),
+        4096,
+    );
+    let roots = MesenProfileDiscoveryRoots {
+        home: root.clone(),
+        xdg_config_home: root.join("config"),
+        explicit_configuration_roots: vec![profile],
+        explicit_executables: vec![exe.clone()],
+        known_version_outputs: std::collections::BTreeMap::new(),
+    };
+    // The record's place is a directory: writing it fails.
+    let store_path = root.join("store");
+    std::fs::create_dir(&store_path).unwrap();
+    let mut store = Vec::new();
+    let failures = refresh_missing_evidence(&roots, &mut store, Some(&store_path), true);
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(current_evidence(&store, &exe).unwrap().version, "2.1.1");
+    // The next refresh is answered too (from memory for the unchanged file).
+    let mut again = Vec::new();
+    let failures = refresh_missing_evidence(&roots, &mut again, Some(&store_path), true);
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(current_evidence(&again, &exe).unwrap().version, "2.1.1");
+}

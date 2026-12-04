@@ -250,6 +250,7 @@ fn atari800_readiness() -> Option<RemainingEmulatorReadiness> {
     if let (Ok(setup), Some(resolved)) = (&setup, &resolved)
         && (Atari800Setup {
             version_check: None,
+            unchecked_use: None,
             ..setup.clone()
         }) == Atari800Setup::default()
         && resolved.discovered.is_empty()
