@@ -1704,6 +1704,80 @@ mod esde {
         assert!(on_disk.contains("europe.bin") || on_disk.contains("Sonic (Europe)"));
     }
 
+    /// Publishes the one-election library into a game list that already
+    /// holds someone else's entry; returns the list path, its bytes from
+    /// before the publication, and the link EmuWiz made.
+    fn publish_beside_an_unrelated_entry(
+        fixture: &Fixture,
+        state: &mut PlayingLibraryPageState,
+    ) -> (PathBuf, String, PathBuf) {
+        let list = gamelist_path(&fixture.path("es-de-home"));
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        let before = "<?xml version=\"1.0\"?>\n<gameList>\n\t<game>\n\t\t<path>/library/Unrelated Game.chd</path>\n\t\t<name>Unrelated Game</name>\n\t\t<playcount>7</playcount>\n\t</game>\n</gameList>\n";
+        std::fs::write(&list, before).unwrap();
+        state.select_esde_platform(Some("PSX"));
+        state.preview_esde_publication();
+        let link = state.esde_publication().unwrap().added[0]
+            .destination_path
+            .clone();
+        state.request_esde_publish();
+        state.confirm_esde_publish();
+        assert!(
+            state.esde_publish_error().is_none(),
+            "{:?}",
+            state.esde_publish_error()
+        );
+        assert!(link.is_symlink());
+        assert_ne!(std::fs::read_to_string(&list).unwrap(), before);
+        (list, before.to_string(), link)
+    }
+
+    #[test]
+    fn undo_after_publishing_removes_the_entry_and_link_and_keeps_the_rest() {
+        let (fixture, mut state) = library_and_esde_home("esde-publish-then-undo");
+        let (list, before, link) = publish_beside_an_unrelated_entry(&fixture, &mut state);
+        let export = state.applied().unwrap().clone();
+        let preview = state.esde_undo_preview(&export).unwrap().expect("a record");
+        assert!(
+            preview.contains("1 entry EmuWiz added will be removed"),
+            "{preview}"
+        );
+
+        state.rollback_last();
+
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        // The list is byte-for-byte what it was before EmuWiz published.
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), before);
+        assert_eq!(state.applied().unwrap().state, TransactionState::RolledBack);
+    }
+
+    #[test]
+    fn undo_after_es_de_changed_the_entry_keeps_it_and_its_link() {
+        let (fixture, mut state) = library_and_esde_home("esde-publish-edit-undo");
+        let (list, _before, link) = publish_beside_an_unrelated_entry(&fixture, &mut state);
+        // ES-DE records a play of the game EmuWiz added.
+        let published = std::fs::read_to_string(&list).unwrap();
+        let name_end = published.rfind("</name>").unwrap() + "</name>".len();
+        let mut played = published.clone();
+        played.insert_str(name_end, "\n\t\t<playcount>1</playcount>");
+        std::fs::write(&list, &played).unwrap();
+
+        state.rollback_last();
+
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(link.is_symlink(), "ES-DE's entry still points at this link");
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), played);
+        assert!(
+            state
+                .esde_undo_summary()
+                .unwrap()
+                .contains("1 entry changed since"),
+            "{:?}",
+            state.esde_undo_summary()
+        );
+    }
+
     #[test]
     fn republishing_the_identical_plan_reports_unchanged() {
         let (_fixture, mut state) = library_and_esde_home("esde-idempotent");
