@@ -38,6 +38,7 @@ use crate::launch::amiberry_command::{
     AmiberryKickstartEvidence, AmiberryLaunchRequest, AmiberryMediaFormat,
 };
 use crate::launch::amiberry_execution::preflight_amiberry_launch;
+use crate::launch::amiga_display::{AmigaDisplaySettings, load_saved_amiga_display};
 use crate::launch::fsuae_adf::adf_canonical_identity;
 use crate::launch::process_spawn::PreparedProcessCommand;
 use crate::launch::safe_launch_sandbox::{
@@ -147,8 +148,18 @@ impl ReviewedAmiberryAdfProfile {
     /// carries (see `amiberry_adf_keys.rs`), without any media line, plus
     /// floppy write protection.
     pub fn scratch_config(&self) -> String {
+        self.scratch_config_with(&AmigaDisplaySettings::default())
+    }
+
+    /// [`Self::scratch_config`] with the person's saved display choices
+    /// replacing the profile's own value for each choice that is set.
+    pub fn scratch_config_with(&self, display: &AmigaDisplaySettings) -> String {
+        let mut settings = self.seed.clone();
+        for (key, value) in display.amiberry_settings() {
+            settings.insert(key.into(), value.into());
+        }
         let mut text = String::new();
-        for (key, value) in &self.seed {
+        for (key, value) in &settings {
             text.push_str(&format!("{key}={value}\n"));
         }
         text.push_str("floppy0wp=true\n");
@@ -509,6 +520,7 @@ pub fn launch_amiberry_adf_with(
     request: &AmiberryAdfLaunchRequest,
     database: &Database,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
+    display: &AmigaDisplaySettings,
     open_manager: impl FnOnce() -> Result<
         (
             SandboxManager,
@@ -524,7 +536,8 @@ pub fn launch_amiberry_adf_with(
         .prefix("emuwiz-amiberry-seed-")
         .tempdir()
         .map_err(|error| AmiberryAdfRefusal::Sandbox(error.to_string()))?;
-    let seed = write_seed(seed_directory.path(), &reviewed.scratch_config())?;
+    let config = reviewed.scratch_config_with(display);
+    let seed = write_seed(seed_directory.path(), &config)?;
     let plan = plan_sandbox(
         SAFETY,
         &[MediaMember {
@@ -538,7 +551,7 @@ pub fn launch_amiberry_adf_with(
             scratch_relative: SCRATCH_CONFIG.into(),
         },
     )?;
-    let expected: [u8; 32] = Sha256::digest(reviewed.scratch_config().as_bytes()).into();
+    let expected: [u8; 32] = Sha256::digest(config.as_bytes()).into();
     if plan.sources().last().map(|source| source.sha256) != Some(expected) {
         return Err(AmiberryAdfRefusal::Changed);
     }
@@ -570,7 +583,8 @@ pub fn launch_amiberry_adf_with(
     Ok(LaunchedAmiberryAdf { process, workspace })
 }
 
-/// Opens the catalogue read-only and the default sandbox root, then runs
+/// Opens the catalogue read-only and the default sandbox root, reads the
+/// saved Amiga display choices (Blue's settings), then runs
 /// [`launch_amiberry_adf_with`].
 pub fn preflight_and_launch_amiberry_adf(
     request: &AmiberryAdfLaunchRequest,
@@ -583,6 +597,7 @@ pub fn preflight_and_launch_amiberry_adf(
         request,
         &database,
         &catalogues,
+        &load_saved_amiga_display(),
         SandboxManager::from_environment,
     )
 }

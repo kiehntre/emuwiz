@@ -428,3 +428,45 @@ fn saved_profiles_that_attach_media_or_unchecked_values_are_still_refused() {
         }
     }
 }
+
+#[test]
+fn saved_display_choices_replace_the_profiles_own_display_settings() {
+    use crate::launch::amiga_display::{AmigaBorders, AmigaDisplaySettings, AmigaScaling};
+    let lab = lab();
+    let body = format!(
+        "{}gfx_fullscreen_amiga=false\namiberry.scaling_method=1\ngfx_overscanmode=extreme\n",
+        lab.plain()
+    );
+    let reviewed = lab.review(&lab.profile("A500.uae", &body)).unwrap();
+    // No choice saved: the profile's own display settings are kept.
+    let own = reviewed.scratch_config();
+    assert_eq!(
+        own,
+        reviewed.scratch_config_with(&AmigaDisplaySettings::default())
+    );
+    assert!(own.contains("gfx_fullscreen_amiga=false\n"));
+    assert!(own.contains("amiberry.scaling_method=1\n"));
+    let display = AmigaDisplaySettings {
+        aspect_correction: Some(true),
+        scaling: Some(AmigaScaling::Sharp),
+        borders: Some(AmigaBorders::Cropped),
+        fullscreen: Some(true),
+    };
+    let config = reviewed.scratch_config_with(&display);
+    for line in [
+        "amiberry.gfx_correct_aspect=1",
+        "amiberry.scaling_method=0",
+        "amiberry.gfx_auto_crop=true",
+        "gfx_fullscreen_amiga=fullwindow",
+        // Not part of the choice: the profile's value stays.
+        "gfx_overscanmode=extreme",
+        "chipset_compatible=A500",
+    ] {
+        assert_eq!(config.lines().filter(|l| *l == line).count(), 1, "{line}");
+    }
+    assert!(!config.contains("gfx_fullscreen_amiga=false"));
+    assert!(!config.contains("amiberry.scaling_method=1"));
+    assert!(config.ends_with("floppy0wp=true\n"));
+    // A display choice never brings media or a path in.
+    assert!(!config.contains(&lab.adf.display().to_string()));
+}

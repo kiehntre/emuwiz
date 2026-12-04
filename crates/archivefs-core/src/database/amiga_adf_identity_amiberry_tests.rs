@@ -9,6 +9,7 @@ use crate::launch::amiberry_adf::{
     AMIBERRY_DRIVE0_FLAG, AMIBERRY_NO_GUI_FLAG, AmiberryAdfLaunchRequest, AmiberryAdfRefusal,
     build_amiberry_adf_request, launch_amiberry_adf_with,
 };
+use crate::launch::amiga_display::{AmigaBorders, AmigaDisplaySettings, AmigaScaling};
 use crate::launch::safe_launch_sandbox::{SandboxManager, SandboxedProcess};
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
@@ -96,9 +97,28 @@ fn click(
     emu: &Amiberry,
     request: &AmiberryAdfLaunchRequest,
 ) -> std::result::Result<crate::launch::amiberry_adf::LaunchedAmiberryAdf, AmiberryAdfRefusal> {
-    launch_amiberry_adf_with(request, &lab.db, &lab.catalogues, || {
+    click_with(lab, emu, request, &AmigaDisplaySettings::default())
+}
+
+fn click_with(
+    lab: &Lab,
+    emu: &Amiberry,
+    request: &AmiberryAdfLaunchRequest,
+    display: &AmigaDisplaySettings,
+) -> std::result::Result<crate::launch::amiberry_adf::LaunchedAmiberryAdf, AmiberryAdfRefusal> {
+    launch_amiberry_adf_with(request, &lab.db, &lab.catalogues, display, || {
         SandboxManager::open(emu.sandbox.path())
     })
+}
+
+/// Every display choice set, as the Settings control can save them.
+fn every_display_choice() -> AmigaDisplaySettings {
+    AmigaDisplaySettings {
+        aspect_correction: Some(false),
+        scaling: Some(AmigaScaling::WholeMultiples),
+        borders: Some(AmigaBorders::TvStandard),
+        fullscreen: Some(false),
+    }
 }
 
 fn wait(process: &mut SandboxedProcess, limit: Duration) {
@@ -119,7 +139,7 @@ fn a_verified_adf_plays_a_private_copy_with_a_scratch_config_and_isolated_home()
     let request = offer(&lab, &emu).expect("offered");
     assert_eq!(request.reviewed.request.profile, emu.profile);
 
-    let mut launched = click(&lab, &emu, &request).expect("launched");
+    let mut launched = click_with(&lab, &emu, &request, &every_display_choice()).expect("launched");
     wait(&mut launched.process, Duration::from_secs(10));
     let workspace = launched.workspace.clone();
     let log = fs::read_to_string(&emu.log).unwrap();
@@ -138,6 +158,10 @@ fn a_verified_adf_plays_a_private_copy_with_a_scratch_config_and_isolated_home()
     assert_eq!(Path::new(home), workspace.as_path());
     let config = fs::read_to_string(emu.log.with_extension("log.config")).unwrap();
     assert!(config.contains("chipset_compatible=A500\n"));
+    for (key, value) in every_display_choice().amiberry_settings() {
+        let line = format!("{key}={value}");
+        assert!(config.lines().any(|l| l == line), "{line}");
+    }
     assert!(config.contains("floppy0wp=true\n"));
     assert!(!config.contains(original.to_str().unwrap()));
     // The stand-in wrote into its disk; the original and profile are untouched.
@@ -153,9 +177,13 @@ fn an_unverified_or_reidentified_adf_is_refused_at_click_time() {
     let mut stale = lab.catalogues.clone();
     stale.clear();
     assert!(matches!(
-        launch_amiberry_adf_with(&request, &lab.db, &stale, || SandboxManager::open(
-            emu.sandbox.path()
-        )),
+        launch_amiberry_adf_with(
+            &request,
+            &lab.db,
+            &stale,
+            &AmigaDisplaySettings::default(),
+            || SandboxManager::open(emu.sandbox.path())
+        ),
         Err(AmiberryAdfRefusal::Identity(R::CatalogueStale))
     ));
     let mut other = request.clone();
@@ -277,7 +305,7 @@ fn real_amiberry_runs_the_private_session_without_touching_originals() {
     let disk_before = fs::read(&original).unwrap();
     let profile_before = fs::read(&emu.profile).unwrap();
     let request = offer(&lab, &emu).unwrap();
-    let mut launched = click(&lab, &emu, &request).expect("launched");
+    let mut launched = click_with(&lab, &emu, &request, &every_display_choice()).expect("launched");
     wait(&mut launched.process, Duration::from_secs(20));
     let log = fs::read_to_string(&output).unwrap();
     let workspace = launched.workspace.display().to_string();

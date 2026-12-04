@@ -152,7 +152,13 @@ pub(super) fn classify(key: &str) -> Option<KeyClass> {
         | "joyport0autofire"
         | "joyport1autofire"
         | "kbd_lang"
-        | "amiberry.middle_mouse" => Carry,
+        | "amiberry.middle_mouse"
+        // Display choices EmuWiz itself can set (see `amiga_display.rs`).
+        | "amiberry.gfx_correct_aspect"
+        | "amiberry.scaling_method"
+        | "amiberry.gfx_auto_crop"
+        | "gfx_overscanmode"
+        | "gfx_filter_autoscale" => Carry,
         "config_description"
         | "config_version"
         | "config_hardware"
