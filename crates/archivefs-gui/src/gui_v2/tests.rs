@@ -757,6 +757,25 @@ pub(super) fn text(output: &egui::FullOutput) -> Vec<String> {
     texts
 }
 
+/// Every drawn text with its top edge, for failure messages.
+pub(super) fn all_text_tops(output: &egui::FullOutput) -> Vec<(String, i32)> {
+    fn gather(shape: &egui::Shape, output: &mut Vec<(String, i32)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let short: String = text.galley.text().chars().take(28).collect();
+                output.push((short, text.pos.y as i32));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| gather(shape, output)),
+            _ => {}
+        }
+    }
+    let mut tops = Vec::new();
+    for shape in &output.shapes {
+        gather(&shape.shape, &mut tops);
+    }
+    tops
+}
+
 pub(super) fn text_bounds(output: &egui::FullOutput, wanted: &str) -> Vec<egui::Rect> {
     fn gather(shape: &egui::Shape, wanted: &str, output: &mut Vec<egui::Rect>) {
         match shape {
@@ -9303,7 +9322,8 @@ fn the_system_chooser_keeps_confirm_on_screen_after_a_system_is_picked() {
                 bounds
                     .iter()
                     .any(|rect| rect.max.y <= height && rect.min.y >= 0.0),
-                "{label} is off-screen at {width}x{height} with a system picked: {bounds:?}"
+                "{label} is off-screen at {width}x{height} with a system picked: {bounds:?}; drawn: {:?}",
+                all_text_tops(&output)
             );
         }
     }
