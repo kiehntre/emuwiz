@@ -4,8 +4,10 @@
 
 use super::{App, library::Game};
 use crate::ui::theme;
+use archivefs_core::emulator_environment::retroarch::ProfileRef;
 use archivefs_core::launch::computer_play::{
-    CHANGING_DISKS, Choice, Controls, FileState, GameOptions, PORTS, Play, applies, has_80_columns,
+    CHANGING_DISKS, Choice, Controls, FileState, GameOptions, PORTS, Play, applies,
+    game_options_before_play, has_80_columns, has_joystick_ports, saves_kept_with_copy,
 };
 use archivefs_core::save_snapshots::kept_copies::{self, Folders};
 use eframe::egui;
@@ -20,11 +22,30 @@ pub(super) struct State {
     launches: u64,
     doing: Option<(PathBuf, Receiver<Result<Play, String>>)>,
     play: Option<Result<Play, String>>,
+    /// The RetroArch settings and core Play would use, when it was read.
+    core: Option<(ProfileRef, String)>,
+    /// When it was last read while a launch was being prepared.
+    read_in_launch: Option<std::time::Instant>,
+    /// To be read again, keeping what is shown until then.
+    again_quietly: bool,
 }
+
+/// How often what the game is played with is read again while a launch is
+/// being prepared, so the game's own options show once they are found.
+const WHILE_LAUNCHING: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Reads what the game is played with, after keeping `choice` if there is one.
 /// On a thread: the disk may be on a drive that is slow to answer.
-fn start(state: &mut State, context: &egui::Context, game: &Path, choice: Option<Choice>) {
+/// Before the game is first played, its own RetroArch options are looked
+/// for with the settings and core Play would use (`core`), where the launch
+/// planner has settled them.
+fn start(
+    state: &mut State,
+    context: &egui::Context,
+    game: &Path,
+    choice: Option<Choice>,
+    core: Option<(ProfileRef, String)>,
+) {
     let (sender, receiver) = channel();
     let (path, context) = (game.to_path_buf(), context.clone());
     let started = std::thread::Builder::new()
@@ -34,7 +55,13 @@ fn start(state: &mut State, context: &egui::Context, game: &Path, choice: Option
                 if let Some(choice) = choice {
                     kept_copies::choose_play(&folders, &path, choice)?;
                 }
-                kept_copies::play_of(&folders, &path)
+                let mut play = kept_copies::play_of(&folders, &path)?;
+                if play.game_options.is_none()
+                    && let Some((profile, core)) = &core
+                {
+                    play.game_options = game_options_before_play(&path, profile, core);
+                }
+                Ok(play)
             });
             drop(sender.send(play));
             context.request_repaint();
@@ -53,17 +80,49 @@ fn read_again_after_launches(state: &mut State, launches: u64) {
     }
 }
 
+/// Read again when the settings or core Play would use change, and every
+/// [`WHILE_LAUNCHING`] while a launch is prepared and none have been found:
+/// the warning then shows during it, not only at the next visit.
+fn read_again_while_launching(
+    state: &mut State,
+    core: &Option<(ProfileRef, String)>,
+    launching: bool,
+    now: std::time::Instant,
+) {
+    if state.core != *core {
+        state.core.clone_from(core);
+        state.shown = None;
+    }
+    let found = matches!(&state.play, Some(Ok(play)) if play.game_options.is_some());
+    if !launching || found {
+        state.read_in_launch = None;
+        return;
+    }
+    match state.read_in_launch {
+        Some(when) if now.duration_since(when) < WHILE_LAUNCHING => {}
+        _ => {
+            state.read_in_launch = Some(now);
+            state.again_quietly = true;
+        }
+    }
+}
+
 pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     let path = game.archive.absolute_path.clone();
     if cfg!(test) || !applies(&game.platform, &path) {
         return;
     }
-    let launches = app
-        .native_workflows
-        .as_ref()
-        .map_or(0, |workflows| workflows.launches_finished());
+    let workflows = app.native_workflows.as_ref();
+    let launches = workflows.map_or(0, |workflows| workflows.launches_finished());
+    let launching = workflows.is_some_and(|workflows| workflows.launch_active());
+    let core =
+        workflows.and_then(|workflows| workflows.selected_retroarch_core(game.archive.id, &path));
     let state = &mut *app.saves_states.play;
     read_again_after_launches(state, launches);
+    read_again_while_launching(state, &core, launching, std::time::Instant::now());
+    if launching {
+        ui.ctx().request_repaint_after(WHILE_LAUNCHING);
+    }
     if let Some((of, receiver)) = &state.doing {
         let done = match receiver.try_recv() {
             Ok(play) => Some(play),
@@ -75,10 +134,14 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
             state.doing = None;
         }
     }
-    if state.shown.as_ref() != Some(&path) && state.doing.is_none() {
-        state.shown = Some(path.clone());
-        state.play = None;
-        start(state, ui.ctx(), &path, None);
+    let other = state.shown.as_ref() != Some(&path);
+    if (other || state.again_quietly) && state.doing.is_none() {
+        state.again_quietly = false;
+        if other {
+            state.shown = Some(path.clone());
+            state.play = None;
+        }
+        start(state, ui.ctx(), &path, None, core.clone());
     }
     if state.shown.as_ref() != Some(&path) {
         return;
@@ -100,7 +163,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
             }
             Some(Ok(play)) => {
                 ui.add_enabled_ui(state.doing.is_none(), |ui| {
-                    choices(ui, play, has_80_columns(&game.platform))
+                    choices(ui, play, &game.platform)
                 })
                 .inner
             }
@@ -111,11 +174,18 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
         state.shown = None;
     }
     if let Some(choice) = chosen {
-        start(state, ui.ctx(), &path, Some(choice));
+        start(state, ui.ctx(), &path, Some(choice), core);
     }
 }
 
-fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
+/// Said for a game whose saves are kept with its private copy.
+const SAVES_WITH_COPY: &str = "What the game saves to its disks is kept with its private copy, \
+    for this game alone, and backed up with it. Your original disks are never written to. It is \
+    played with RetroArch's Caprice32 (cap32) core, which keeps saves this way.";
+
+fn choices(ui: &mut egui::Ui, play: &Play, platform: &str) -> Option<Choice> {
+    let screens = has_80_columns(platform);
+    let ports = has_joystick_ports(platform);
     let mut choice = play.choice;
     match &play.known {
         Some((name, _)) => {
@@ -137,13 +207,15 @@ fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
         ui.radio_value(&mut choice.controls, Some(Controls::Keyboard), "Keyboard");
         ui.radio_value(&mut choice.controls, Some(Controls::Joystick), "Joystick");
     });
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Joystick port:");
-        ui.radio_value(&mut choice.port, None, unset);
-        for port in PORTS {
-            ui.radio_value(&mut choice.port, Some(port), format!("Port {port}"));
-        }
-    });
+    if ports {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Joystick port:");
+            ui.radio_value(&mut choice.port, None, unset);
+            for port in PORTS {
+                ui.radio_value(&mut choice.port, Some(port), format!("Port {port}"));
+            }
+        });
+    }
     if screens {
         ui.horizontal_wrapped(|ui| {
             ui.label("Screen:");
@@ -158,11 +230,17 @@ fn choices(ui: &mut egui::Ui, play: &Play, screens: bool) -> Option<Choice> {
         Some(Controls::Keyboard) => "Every key goes to the game. RetroArch's Game Focus key (Scroll Lock unless you changed it) gives RetroArch its keys back, for its menu, changing disks or quitting. Closing the menu, or inserting a disk there, returns you to typing.",
         _ => "A controller is the joystick: its D-pad and its left stick both move it in eight directions, and a slight push or a stick resting off-centre does nothing. Keys RetroArch uses as a controller work too. Some other keys are RetroArch's own commands. Its Game Focus key (Scroll Lock unless you changed it) switches to typing while you play. If a port is set to paddles or a mouse in RetroArch's options, the stick is left to them.",
     });
-    ui.weak(match shown.port() {
-        Some(port) => format!("The controller is plugged into port {port} for this game."),
-        None => "The controller is plugged into the port set in RetroArch's options for VICE (port 2 unless changed), which most games use. If the joystick does nothing in a game, try Port 1.".into(),
-    });
-    if let Some(own) = &play.game_options {
+    if ports {
+        ui.weak(match shown.port() {
+            Some(port) => format!("The controller is plugged into port {port} for this game."),
+            None => "The controller is plugged into the port set in RetroArch's options for VICE (port 2 unless changed), which most games use. If the joystick does nothing in a game, try Port 1.".into(),
+        });
+    }
+    if saves_kept_with_copy(platform) {
+        ui.weak(SAVES_WITH_COPY);
+    }
+    // The note names VICE's port and screen: only where they are chosen.
+    if let Some(own) = play.game_options.as_ref().filter(|_| ports) {
         ui.colored_label(theme::warning(ui), game_options_note(own, screens));
     }
     ui.colored_label(theme::warning(ui), CHANGING_DISKS);
@@ -214,11 +292,11 @@ fn game_options_note(own: &GameOptions, screens: bool) -> String {
 mod tests {
     use super::*;
 
-    fn texts(play: &Play, screens: bool) -> String {
+    fn texts(play: &Play, platform: &str) -> String {
         let context = egui::Context::default();
         let output = context.run(egui::RawInput::default(), |context| {
             egui::CentralPanel::default().show(context, |ui| {
-                assert_eq!(choices(ui, play, screens), None, "nothing was clicked");
+                assert_eq!(choices(ui, play, platform), None, "nothing was clicked");
             });
         });
         fn add(shape: &egui::Shape, found: &mut String) {
@@ -233,6 +311,17 @@ mod tests {
             add(&shape.shape, &mut found);
         }
         found
+    }
+
+    #[test]
+    fn a_cpc_game_has_no_joystick_port_and_says_its_saves_stay_with_its_copy() {
+        let cpc = texts(&Play::default(), "Amstrad CPC");
+        assert!(cpc.contains("kept with its private copy"), "{cpc}");
+        assert!(cpc.contains("Caprice32"), "{cpc}");
+        assert!(!cpc.contains("Joystick port"), "{cpc}");
+        assert!(!cpc.contains("VICE"), "{cpc}");
+        let c64 = texts(&Play::default(), "Commodore 64");
+        assert!(c64.contains("Joystick port") && !c64.contains("kept with its private copy"));
     }
 
     #[test]
@@ -253,7 +342,7 @@ mod tests {
 
     #[test]
     fn a_games_own_retroarch_options_are_shown_as_coming_first() {
-        assert!(!texts(&Play::default(), true).contains("its own options in RetroArch"));
+        assert!(!texts(&Play::default(), "Commodore 128").contains("its own options in RetroArch"));
         let play = Play {
             game_options: Some(GameOptions {
                 path: PathBuf::from("/ra/config/VICE x128/Game.opt"),
@@ -262,7 +351,7 @@ mod tests {
             }),
             ..Play::default()
         };
-        let c128 = texts(&play, true);
+        let c128 = texts(&play, "Commodore 128");
         assert!(c128.contains("This game has its own options in RetroArch"));
         assert!(c128.contains("/ra/config/VICE x128/Game.opt"));
         assert!(c128.contains("joystick port and screen chosen here do not apply"));
@@ -276,7 +365,7 @@ mod tests {
                 }),
                 ..Play::default()
             },
-            false,
+            "Commodore 64",
         );
         assert!(c64.contains("joystick port chosen here does not apply"));
         assert!(c64.contains("VICE's own port (port 2 unless changed)."));
@@ -285,7 +374,7 @@ mod tests {
 
     #[test]
     fn an_unknown_game_is_asked_about_and_a_known_one_is_not() {
-        let unknown = texts(&Play::default(), false);
+        let unknown = texts(&Play::default(), "Commodore 64");
         assert!(unknown.contains("How do you play this game?"));
         assert!(!unknown.contains("Screen:"));
         assert!(unknown.contains("Change disks only when the game asks"));
@@ -305,7 +394,7 @@ mod tests {
             ],
             game_options: None,
         };
-        let known = texts(&known, true);
+        let known = texts(&known, "Commodore 128");
         assert!(known.contains("EmuWiz knows this game: Trinity (C128)"));
         assert!(known.contains("80 columns") && known.contains("Every key goes to the game"));
         assert!(known.contains("Change disks only when the game asks"));
@@ -315,12 +404,12 @@ mod tests {
             choice,
             ..Play::default()
         };
-        assert!(!texts(&chosen, false).contains("How do you play"));
+        assert!(!texts(&chosen, "Commodore 64").contains("How do you play"));
     }
 
     #[test]
     fn a_joystick_game_says_the_stick_and_d_pad_both_work_and_which_port() {
-        let unknown = texts(&Play::default(), false);
+        let unknown = texts(&Play::default(), "Commodore 64");
         assert!(unknown.contains("played with a joystick until you choose otherwise"));
         assert!(unknown.contains("D-pad and its left stick both move it"));
         assert!(unknown.contains("Joystick port:") && unknown.contains("Port 1"));
@@ -332,6 +421,67 @@ mod tests {
             },
             ..Play::default()
         };
-        assert!(texts(&port_1, false).contains("plugged into port 1 for this game"));
+        assert!(texts(&port_1, "Commodore 64").contains("plugged into port 1 for this game"));
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use archivefs_core::emulator_environment::retroarch::{ProfileKind, ProfileScope};
+    use std::time::{Duration, Instant};
+
+    fn found(state: &mut State, options: bool) {
+        state.play = Some(Ok(Play {
+            game_options: options.then(|| GameOptions {
+                path: "/config/VICE x64sc/Game.opt".into(),
+                columns_80: None,
+                port: Some(1),
+            }),
+            ..Play::default()
+        }));
+    }
+
+    /// Owner decision 2026-12-03 (B17): what the game is played with is read
+    /// with the core Play would use, again when that changes, and every few
+    /// seconds while a launch is prepared until its own options are found,
+    /// without clearing what is shown.
+    #[test]
+    fn the_games_own_options_are_looked_for_again_while_a_launch_is_prepared() {
+        let mut state = State::default();
+        let game = PathBuf::from("/games/Game.d64");
+        state.shown = Some(game.clone());
+        found(&mut state, false);
+        let core = Some((
+            ProfileRef {
+                profile_kind: ProfileKind::Native,
+                scope: ProfileScope::User,
+            },
+            "vice_x64sc".to_string(),
+        ));
+        let now = Instant::now();
+        // The planner settles on a core: read again with it.
+        read_again_while_launching(&mut state, &core, false, now);
+        assert_eq!(state.shown, None);
+        assert_eq!(state.core, core);
+        state.shown = Some(game.clone());
+        read_again_while_launching(&mut state, &core, false, now);
+        assert!(!state.again_quietly, "nothing changed, no launch");
+        // Launching: read again at once, then every few seconds, quietly.
+        read_again_while_launching(&mut state, &core, true, now);
+        assert!(state.again_quietly);
+        assert_eq!(state.shown.as_ref(), Some(&game), "what is shown stays");
+        assert!(state.play.is_some());
+        state.again_quietly = false;
+        read_again_while_launching(&mut state, &core, true, now + Duration::from_secs(1));
+        assert!(!state.again_quietly);
+        read_again_while_launching(&mut state, &core, true, now + WHILE_LAUNCHING);
+        assert!(state.again_quietly);
+        // Found: no more reading.
+        state.again_quietly = false;
+        found(&mut state, true);
+        read_again_while_launching(&mut state, &core, true, now + WHILE_LAUNCHING * 3);
+        assert!(!state.again_quietly);
+        assert_eq!(state.read_in_launch, None);
     }
 }

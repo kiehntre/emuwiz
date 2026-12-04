@@ -560,7 +560,6 @@ pub const RETROARCH_MANDATORY_KEYS: &[&str] = &[
     "savestate_directory",
     "cheat_database_path",
     "apply_cheats_after_load",
-    "auto_overrides_enable",
 ];
 
 /// Largest file hashed for a state expectation.
@@ -843,10 +842,8 @@ fn compose_retroarch(
     ) else {
         return Err(CheatLaunchBlockReason::FactsMissing);
     };
-    let content_basename = facts
-        .content_path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
+    // The name RetroArch itself looks for, or the derivative is never loaded.
+    let content_basename = crate::patch_manager::retroarch_cheat_basename(&facts.content_path)
         .ok_or(CheatLaunchBlockReason::ContentPathInvalid)?;
 
     let derivative_inputs: Vec<CheatDerivativeInput<'_>> = inputs
@@ -880,26 +877,21 @@ fn compose_retroarch(
         .unwrap_or_else(|| profile.join("system"));
 
     let path_text = |path: &Path| path.to_string_lossy().into_owned();
+    // Stage B (owner, 2026-12-02): Play with cheats is ordinary Play. Every
+    // other setting is the person's own, copied whole from their settings
+    // file: window and fullscreen, controllers and hotkeys, menu and quit
+    // combinations, per-game overrides and core options, remaps, shaders,
+    // video and audio, history. Only what a cheat launch needs is set here:
+    // the launch's own cheat folder, applied on load; saves exactly where the
+    // person's settings put them; and no rewrite of this copy on exit (it is
+    // discarded; the person's own file is never written).
     let config: Vec<(&str, String)> = vec![
         ("config_save_on_exit", "false".into()),
-        ("auto_overrides_enable", "false".into()),
         ("savefile_directory", path_text(save_dir)),
         ("savestate_directory", path_text(state_dir)),
         ("system_directory", path_text(&system_dir)),
         ("cheat_database_path", path_text(&cheats_dir)),
         ("apply_cheats_after_load", "true".into()),
-        (
-            "core_options_path",
-            path_text(&profile.join("core_options.opt")),
-        ),
-        ("rgui_config_directory", path_text(&profile.join("config"))),
-        (
-            "content_history_path",
-            path_text(&profile.join("content_history.lpl")),
-        ),
-        ("playlist_directory", path_text(&profile.join("playlists"))),
-        ("cache_directory", path_text(&profile.join("cache"))),
-        ("log_dir", path_text(&profile.join("logs"))),
     ];
     let mut contents = String::new();
     for (key, value) in &config {

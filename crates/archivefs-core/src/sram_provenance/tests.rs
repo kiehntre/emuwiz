@@ -102,6 +102,22 @@ fn observe_named(
     eligible: std::collections::BTreeMap<PathBuf, SramOrigin>,
     name: &str,
 ) -> protocol::Transcript {
+    let config = ctx.scope.configuration.clone();
+    observe_config(t, ctx, mode, eligible, name, &config, &config.stamp)
+}
+/// The host opens `opened`; the observer watches it, and the reader expects
+/// `expected` (the stamp proved at launch).
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn observe_config(
+    t: &Path,
+    ctx: Context,
+    mode: &str,
+    eligible: std::collections::BTreeMap<PathBuf, SramOrigin>,
+    name: &str,
+    opened: &Object,
+    expected: &Stamp,
+) -> protocol::Transcript {
+    let config_stamp = expected.clone();
     use std::{
         os::{
             fd::AsRawFd,
@@ -141,7 +157,14 @@ fn observe_named(
     let (reader_pid, reader_stop) = (pid.clone(), stop.clone());
     let read_ctx = ctx.clone();
     let reader = std::thread::spawn(move || {
-        protocol::read(parent, read_ctx, eligible, reader_pid, reader_stop)
+        protocol::read(
+            parent,
+            read_ctx,
+            &config_stamp,
+            eligible,
+            reader_pid,
+            reader_stop,
+        )
     });
     let mut command = Command::new(&ctx.executable.path);
     command
@@ -149,14 +172,14 @@ fn observe_named(
             ctx.core.path.as_os_str(),
             ctx.cartridge.path.as_os_str(),
             ctx.scope.saves.join(name).as_os_str(),
-            ctx.scope.configuration.path.as_os_str(),
+            opened.path.as_os_str(),
             std::ffi::OsStr::new(mode),
         ])
         .env("LD_PRELOAD", &lib)
         .env("EMUWIZ_SRAM_OBSERVER_FD", fd.to_string())
         .env("EMUWIZ_SRAM_COOKIE", cookie.to_string())
         .env("EMUWIZ_SRAM_CORE", &ctx.core.path)
-        .env("EMUWIZ_SRAM_CONFIG", &ctx.scope.configuration.path)
+        .env("EMUWIZ_SRAM_CONFIG", &opened.path)
         .env("EMUWIZ_SRAM_ROOT", &ctx.scope.saves);
     unsafe {
         command.pre_exec(move || {
@@ -356,6 +379,7 @@ fn association_persists_and_changed_or_conflicting_evidence_needs_review() {
     second_receipt.origins[0].artifact = second_artifact.clone();
     store.publish("second.json", &second_receipt).unwrap();
     protocol::check_probe_refusals(&ctx, &origin);
+    protocol::check_unrecorded_reads(&ctx, &origin);
     let mut probed = std::collections::BTreeMap::new();
     probed.insert(artifact.path.clone(), origin.clone());
     let probe = observe(t.path(), ctx.clone(), "probe", probed);
@@ -697,16 +721,31 @@ fn only_emuwiz_composed_cheat_settings_saving_to_the_real_folder_are_attested() 
     let real = "video_driver = \"gl\"\nsavefile_directory = \"/elsewhere\"\n";
     let saves = t.path().join("saves");
     let (scope, a) = cheat_launch(t.path(), real, &saves);
-    let attested =
-        |a: &CheatRunAttestation| capture::attested_config(&a.composed_config.clone(), &scope, a);
+    let held = |p: &Path| object(p).unwrap().0;
+    let attested = |a: &CheatRunAttestation| {
+        capture::attested_config(
+            &a.composed_config.clone(),
+            &held(&a.composed_config),
+            &scope,
+            a,
+        )
+    };
     attested(&a).unwrap();
     // Another file than the attested one.
     let other = a.launch_root.join("other.cfg");
     fs::copy(&a.composed_config, &other).unwrap();
-    assert!(capture::attested_config(&other, &scope, &a).is_err());
+    assert!(capture::attested_config(&other, &held(&other), &scope, &a).is_err());
     // Saves somewhere else than the real save folder.
     let (scope2, b) = cheat_launch(t.path(), real, &t.path().join("scratch-saves"));
-    assert!(capture::attested_config(&b.composed_config.clone(), &scope2, &b).is_err());
+    assert!(
+        capture::attested_config(
+            &b.composed_config.clone(),
+            &held(&b.composed_config),
+            &scope2,
+            &b
+        )
+        .is_err()
+    );
     // A copied setting that is not in the real settings.
     let mut text = fs::read_to_string(&a.composed_config).unwrap();
     text.insert_str(0, "input_driver = \"forged\"\n");
@@ -719,18 +758,42 @@ fn only_emuwiz_composed_cheat_settings_saving_to_the_real_folder_are_attested() 
     let mut text = fs::read_to_string(&c.composed_config).unwrap();
     text.push_str("#include \"/tmp/x.cfg\"\n");
     fs::write(&c.composed_config, &text).unwrap();
-    assert!(capture::attested_config(&c.composed_config.clone(), &scope, &c).is_err());
+    assert!(
+        capture::attested_config(
+            &c.composed_config.clone(),
+            &held(&c.composed_config),
+            &scope,
+            &c
+        )
+        .is_err()
+    );
     // Keeping saves beside the game.
     let (_, d) = cheat_launch(t.path(), real, &saves);
     let mut text = fs::read_to_string(&d.composed_config).unwrap();
     text.push_str("savefiles_in_content_dir = \"true\"\n");
     fs::write(&d.composed_config, &text).unwrap();
-    assert!(capture::attested_config(&d.composed_config.clone(), &scope, &d).is_err());
+    assert!(
+        capture::attested_config(
+            &d.composed_config.clone(),
+            &held(&d.composed_config),
+            &scope,
+            &d
+        )
+        .is_err()
+    );
     // A launch folder outside EmuWiz's launch roots.
     let mut e = a.clone();
     e.launch_root = t.path().to_path_buf();
     e.composed_config = t.path().join("retroarch.cfg");
-    assert!(capture::attested_config(&e.composed_config.clone(), &scope, &e).is_err());
+    assert!(
+        capture::attested_config(
+            &e.composed_config.clone(),
+            &held(&e.composed_config),
+            &scope,
+            &e
+        )
+        .is_err()
+    );
     for x in [a, b, c, d] {
         let _ = fs::remove_dir_all(x.launch_root);
     }
@@ -831,4 +894,532 @@ fn a_cheat_run_is_recorded_only_while_its_named_backups_verify() {
         .join(&kept.manifest.artifacts[0].relative_path);
     fs::write(&file, b"tampered").unwrap();
     assert!(capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-1-0"]), t.path()).is_err());
+}
+
+#[test]
+fn the_configured_save_folder_is_found_without_a_gambatte_core() {
+    // Codex on #626 (2026-12-03): on a RetroArch with no Gambatte core the
+    // save folder went unlisted, so pre-cheat protection refused every
+    // existing save as NOT_LISTED and Play with cheats could not start.
+    // Listing needs only the profile's explicit save folder; SRAM
+    // observation keeps its own exactly-one-Gambatte requirement.
+    use crate::emulator_environment::retroarch::{
+        DiscoveryEnvironment, ProfileKind, ProfileRef, ProfileScope,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    for dir in ["saves", "cores", "bin", ".config/retroarch"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(
+        root.join(".config/retroarch/retroarch.cfg"),
+        format!(
+            "savefile_directory = \"{}\"\nlibretro_directory = \"{}\"\n",
+            root.join("saves").display(),
+            root.join("cores").display()
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("cores/snes9x_libretro.so"), b"stub").unwrap();
+    let exe = root.join("bin/retroarch");
+    fs::write(&exe, b"\x7fELFstub").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let env = DiscoveryEnvironment {
+        home: Some(root.into()),
+        xdg_config_home: None,
+        path: Some(root.join("bin").into()),
+        explicit_executables: Vec::new(),
+        user_flatpak_root: root.join("flatpak-user"),
+        system_flatpak_root: root.join("flatpak-system"),
+        app_image_search_roots: vec![root.join("Applications")],
+        desktop_file_roots: vec![root.join("desktop")],
+    };
+    let profile = ProfileRef {
+        profile_kind: ProfileKind::Native,
+        scope: ProfileScope::User,
+    };
+    let saves = fs::canonicalize(root.join("saves")).unwrap();
+    assert_eq!(discover_save_root_in(&env, profile).unwrap(), saves);
+    assert!(
+        discover_scope_in(&env, profile)
+            .unwrap_err()
+            .contains("Gambatte")
+    );
+    // With exactly one Gambatte core, observation agrees on the same folder.
+    fs::write(root.join("cores/gambatte_libretro.so"), b"stub").unwrap();
+    assert_eq!(discover_scope_in(&env, profile).unwrap().saves, saves);
+    // No explicit save folder: nothing is guessed.
+    fs::write(
+        root.join(".config/retroarch/retroarch.cfg"),
+        format!(
+            "libretro_directory = \"{}\"\n",
+            root.join("cores").display()
+        ),
+    )
+    .unwrap();
+    assert!(discover_save_root_in(&env, profile).is_err());
+}
+
+#[test]
+fn a_cheat_session_that_is_not_observed_says_tracking_could_not_be_verified() {
+    // Plain Play reports nothing about cheats.
+    assert_eq!(capture::cheat_tracking(false, None, true), None);
+    assert_eq!(capture::cheat_tracking(false, None, false), None);
+    // Play with cheats: Verified only when observed; otherwise the refusal.
+    assert_eq!(
+        capture::cheat_tracking(true, None, true),
+        Some(CheatTracking::Verified)
+    );
+    let refused =
+        CheatTracking::Failed(format!("{CHEAT_TRACKING_UNVERIFIED}Launch config differs"));
+    let unsupported = CheatTracking::Unsupported(CHEAT_TRACKING_UNSUPPORTED.into());
+    for observed in [true, false] {
+        for refusal in [&refused, &unsupported] {
+            assert_eq!(
+                capture::cheat_tracking(true, Some(refusal), observed),
+                Some(refusal.clone())
+            );
+        }
+    }
+    let Some(CheatTracking::Failed(detached)) = capture::cheat_tracking(true, None, false) else {
+        panic!("an observer that did not attach is a failure");
+    };
+    assert!(
+        detached.starts_with(CHEAT_TRACKING_UNVERIFIED),
+        "{detached}"
+    );
+    assert!(CHEAT_TRACKING_UNVERIFIED.contains("could not be verified"));
+    assert!(CHEAT_TRACKING_UNVERIFIED.contains("not recorded as made with cheats"));
+}
+
+/// Owner 2026-12-03: a system without cheat-save tracking is neutral
+/// information; a supported one that cannot be verified is a failure. Neither
+/// ever claims a save was made with or without cheats.
+#[test]
+fn unsupported_cheat_tracking_is_information_and_supported_failure_is_a_warning() {
+    use crate::emulator_environment::retroarch::{ProfileKind, ProfileScope};
+    let applies = |kind, scope, core: &str, platform: &str| {
+        capture::observation_applies(kind, scope, core, platform)
+    };
+    assert!(applies(
+        ProfileKind::Native,
+        ProfileScope::User,
+        "gambatte",
+        "Game Boy"
+    ));
+    assert!(applies(
+        ProfileKind::Native,
+        ProfileScope::User,
+        "gambatte",
+        "Game Boy Color"
+    ));
+    // Phantasy Star on Master System, another Game Boy core, Flatpak, a
+    // system-wide profile: no tracking exists.
+    assert!(!applies(
+        ProfileKind::Native,
+        ProfileScope::User,
+        "genesis_plus_gx",
+        "MasterSystem"
+    ));
+    assert!(!applies(
+        ProfileKind::Native,
+        ProfileScope::User,
+        "sameboy",
+        "Game Boy"
+    ));
+    assert!(!applies(
+        ProfileKind::Flatpak,
+        ProfileScope::User,
+        "gambatte",
+        "Game Boy"
+    ));
+    assert!(!applies(
+        ProfileKind::Native,
+        ProfileScope::System,
+        "gambatte",
+        "Game Boy"
+    ));
+    assert_eq!(
+        not_observed(
+            false,
+            "Automatic SRAM observation is not supported for this launch"
+        ),
+        CheatTracking::Unsupported(CHEAT_TRACKING_UNSUPPORTED.into())
+    );
+    let CheatTracking::Failed(why) = not_observed(true, "Launch config differs") else {
+        panic!("supported but unverified is a failure");
+    };
+    assert_eq!(
+        why,
+        format!("{CHEAT_TRACKING_UNVERIFIED}Launch config differs")
+    );
+    assert!(!CHEAT_TRACKING_UNSUPPORTED.contains("could not"));
+    assert!(
+        CHEAT_TRACKING_UNSUPPORTED
+            .contains("not marked as made with cheats, nor as made without them")
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn a_cheat_session_that_fails_its_closing_check_stays_visible_and_unlabelled() {
+    use crate::persistent_state_inventory::*;
+    // The closing check (a named backup no longer verifies) keeps no origin
+    // and says why; the Saves page lists that receipt as a warning for as
+    // long as it exists, and no save is labelled made with cheats.
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let reason = capture::session_failure(
+        true,
+        "The backup pre-cheat-1-0 taken before cheats is missing or no longer verifies; no new provenance".into(),
+    );
+    assert!(reason.starts_with(CHEAT_TRACKING_UNVERIFIED), "{reason}");
+    assert_eq!(capture::session_failure(false, "plain".into()), "plain");
+    let receipt = Receipt {
+        version: 1,
+        session: "cheat-run".into(),
+        context: ctx.clone(),
+        origins: Vec::new(),
+        reason: Some(reason.clone()),
+    };
+    let mut inventory = inventory_persistent_state(&[PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        ctx.scope.saves.clone(),
+        Some(PersistentStateType::NativeSave),
+    )]);
+    inventory::project(&mut inventory, vec![receipt.clone()], Some(&ctx.scope));
+    assert!(
+        inventory
+            .warnings
+            .iter()
+            .any(|w| w.contains("cheat-run") && w.contains(CHEAT_TRACKING_UNVERIFIED)),
+        "{:?}",
+        inventory.warnings
+    );
+    assert!(
+        inventory
+            .records
+            .iter()
+            .all(|r| r.sram_origin.as_ref().is_none_or(|o| !o.made_with_cheats))
+    );
+    // Persistent: a later refresh from the same receipts says it again.
+    let mut later = inventory_persistent_state(&[]);
+    inventory::project(&mut later, vec![receipt], Some(&ctx.scope));
+    assert!(
+        later
+            .warnings
+            .iter()
+            .any(|w| w.contains(CHEAT_TRACKING_UNVERIFIED))
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn a_cheat_run_started_with_its_attested_settings_completes_its_observed_lifecycle() {
+    // Real-game regression (Gambatte demo on b7c2404d): Play with cheats
+    // starts RetroArch with its composed settings, but the observer watched
+    // only the real settings file, so every cheat session ended
+    // "Incomplete observed cartridge lifecycle" and nothing could ever be
+    // recorded as made with cheats. The observer now watches the settings
+    // file the launch proved, as it was when proved.
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let composed_path = t.path().join("launch/retroarch.cfg");
+    fs::create_dir_all(composed_path.parent().unwrap()).unwrap();
+    fs::write(&composed_path, b"test=true\ncheats=on\n").unwrap();
+    let composed = object(&composed_path).unwrap().0;
+    let transcript = observe_config(
+        t.path(),
+        ctx.clone(),
+        "normal",
+        Default::default(),
+        "cheat-run.srm",
+        &composed,
+        &composed.stamp,
+    );
+    assert!(transcript.complete(), "{:?}", transcript.reason);
+    assert_eq!(transcript.artifacts.len(), 1);
+    // Watching the composed file but expecting the real settings' stamp (or
+    // a composed file changed after it was proved) is refused, never
+    // completed.
+    let wrong = observe_config(
+        t.path(),
+        ctx.clone(),
+        "normal",
+        Default::default(),
+        "cheat-run-2.srm",
+        &composed,
+        &ctx.scope.configuration.stamp,
+    );
+    assert!(!wrong.complete());
+    assert!(
+        wrong
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("differs from selected scope")),
+        "{:?}",
+        wrong.reason
+    );
+    fs::write(&composed_path, b"test=true\ncheats=on\nchanged=1\n").unwrap();
+    let changed = observe_config(
+        t.path(),
+        ctx,
+        "normal",
+        Default::default(),
+        "cheat-run-3.srm",
+        &composed,
+        &composed.stamp,
+    );
+    assert!(!changed.complete());
+    assert!(
+        changed
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("differs from selected scope")),
+        "{:?}",
+        changed.reason
+    );
+}
+
+#[test]
+fn only_the_proved_composed_settings_are_watched_and_rechecked() {
+    // Review of #704 (cb4ad212): the launch's settings choice, the bytes
+    // proved, and the end-of-session recheck, tested where they are made.
+    let t = tempfile::tempdir().unwrap();
+    let saves = t.path().join("saves");
+    let (scope, a) = cheat_launch(t.path(), "video_driver = \"gl\"\n", &saves);
+    let args = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+    let composed = a.composed_config.to_str().unwrap().to_string();
+    let real = scope.configuration.path.to_str().unwrap().to_string();
+    let reason = |r: Result<Option<(Object, File)>, String>| r.err().unwrap_or_default();
+    // Plain Play: the real settings, nothing held besides them.
+    assert!(
+        capture::launch_settings(&args(&["core", "rom"]), &scope, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        capture::launch_settings(&args(&["--config", &real]), &scope, None)
+            .unwrap()
+            .is_none()
+    );
+    // Another settings file without a cheat attestation.
+    assert!(
+        reason(capture::launch_settings(
+            &args(&["--config", &composed]),
+            &scope,
+            None
+        ))
+        .contains("differs from discovered scope")
+    );
+    // The attested composed settings, held with exactly their bytes.
+    let (held, file) = capture::launch_settings(&args(&["--config", &composed]), &scope, Some(&a))
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.path, a.composed_config);
+    assert_eq!(held.sha256, object(&a.composed_config).unwrap().0.sha256);
+    // Two composed settings files, or extended configuration.
+    assert!(
+        reason(capture::launch_settings(
+            &args(&["--config", &composed, "--config", &composed]),
+            &scope,
+            Some(&a)
+        ))
+        .contains("More than one launch settings file")
+    );
+    for extended in [
+        "--appendconfig",
+        "--appendconfig=/tmp/x.cfg",
+        "--subsystem=x",
+    ] {
+        assert!(
+            reason(capture::launch_settings(
+                &args(&["--config", &composed, extended]),
+                &scope,
+                Some(&a)
+            ))
+            .contains("Extended launch configuration"),
+            "{extended}"
+        );
+    }
+    // Bytes other than the held ones are never proved.
+    let before = object(&a.composed_config).unwrap().0;
+    let mut text = fs::read_to_string(&a.composed_config).unwrap();
+    text.push_str("# later\n");
+    fs::write(&a.composed_config, &text).unwrap();
+    assert!(
+        capture::attested_config(&a.composed_config, &before, &scope, &a)
+            .unwrap_err()
+            .contains("changed while it was checked")
+    );
+    // End of session: unchanged bytes pass even once the launch folder is
+    // removed; bytes changed through the held file are refused.
+    let (held, file2) = capture::launch_settings(&args(&["--config", &composed]), &scope, Some(&a))
+        .unwrap()
+        .unwrap();
+    let launch = capture::read_held(&file2, &held).unwrap();
+    fs::remove_dir_all(&a.launch_root).unwrap();
+    capture::unchanged_since_launch(&file2, &held, &launch, None).unwrap();
+    drop(file);
+    let edited = t.path().join("edited.cfg");
+    fs::write(&edited, b"one\n").unwrap();
+    let (proved, f) = object(&edited).unwrap();
+    capture::unchanged_since_launch(&f, &proved, b"one\n", None).unwrap();
+    fs::write(&edited, b"two\n").unwrap();
+    assert!(
+        capture::unchanged_since_launch(&f, &proved, b"one\n", None)
+            .unwrap_err()
+            .contains("changed during the session")
+    );
+    fs::write(&edited, b"one\nmore\n").unwrap();
+    assert!(capture::unchanged_since_launch(&f, &proved, b"one\n", None).is_err());
+    // RetroArch's own save-on-exit rewrite of a proved file: sorted, marker
+    // dropped, paths under HOME as "~/", other settings changed. It passes
+    // through the held descriptor; a changed save folder does not.
+    let home = t.path().join("home");
+    let launch = format!(
+        "video_scale = \"3\"\n# --- generated by EmuWiz for this launch only ---\n\
+         config_save_on_exit = \"true\"\nsavefile_directory = \"{h}/ra/saves\"\n",
+        h = home.display()
+    );
+    fs::write(&edited, &launch).unwrap();
+    let (proved, f) = object(&edited).unwrap();
+    fs::write(
+        &edited,
+        "config_save_on_exit = \"true\"\nsavefile_directory = \"~/ra/saves\"\nvideo_scale = \"4\"\n",
+    )
+    .unwrap();
+    capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home)).unwrap();
+    fs::write(
+        &edited,
+        "config_save_on_exit = \"true\"\nsavefile_directory = \"~/elsewhere\"\n",
+    )
+    .unwrap();
+    assert!(
+        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+            .unwrap_err()
+            .contains("savefile_directory changed")
+    );
+    // Review (ed687aba): the end read is not cut at the proved length. A
+    // longer, equivalent rewrite passes; anything past the old length is
+    // still read, so a duplicate or changed critical setting there is
+    // refused, and a file past the size limit is refused.
+    let padding = "x_setting = \"0\"\n".repeat(400);
+    let grown =
+        format!("config_save_on_exit = \"true\"\n{padding}savefile_directory = \"~/ra/saves\"\n");
+    assert!(grown.len() > launch.len() * 10);
+    fs::write(&edited, &grown).unwrap();
+    capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home)).unwrap();
+    for late in [
+        "savefile_directory = \"~/ra/saves\"\n",
+        "savefile_directory = \"/elsewhere\"\n",
+    ] {
+        fs::write(&edited, format!("{grown}{late}")).unwrap();
+        assert!(
+            capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+                .unwrap_err()
+                .contains("savefile_directory is given more than once")
+        );
+    }
+    let changed_late =
+        format!("config_save_on_exit = \"true\"\n{padding}savefile_directory = \"~/elsewhere\"\n");
+    fs::write(&edited, changed_late).unwrap();
+    assert!(
+        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+            .unwrap_err()
+            .contains("savefile_directory changed")
+    );
+    let oversize = fs::File::create(&edited).unwrap();
+    oversize.set_len(MAX_FILE + 1).unwrap();
+    assert!(
+        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+            .unwrap_err()
+            .contains("size limit")
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn failed_cheat_sessions_name_their_game_core_and_time_newest_first() {
+    // Owner 2026-12-03: cheat-tracking warnings are scoped to the affected
+    // game and say which emulator and when. Only Play with cheats sessions
+    // whose tracking failed are listed; plain-Play refusals and successful
+    // sessions are not.
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let receipt = |session: &str, reason: Option<String>| Receipt {
+        version: 1,
+        session: session.into(),
+        context: ctx.clone(),
+        origins: Vec::new(),
+        reason,
+    };
+    let failed = |why: &str| Some(capture::session_failure(true, why.into()));
+    let listed = failures_from(vec![
+        (
+            receipt("older", failed("Incomplete observed cartridge lifecycle")),
+            100,
+        ),
+        (
+            receipt(
+                "plain",
+                Some(capture::session_failure(false, "plain refusal".into())),
+            ),
+            300,
+        ),
+        (receipt("fine", None), 400),
+        (
+            receipt(
+                "newer",
+                failed("Launch settings changed during the session"),
+            ),
+            200,
+        ),
+        (
+            receipt(
+                "before",
+                Some(capture::session_failure(
+                    true,
+                    SAVE_MADE_BEFORE_TRACKING.into(),
+                )),
+            ),
+            150,
+        ),
+        (
+            receipt(
+                "plain-before",
+                Some(capture::session_failure(
+                    false,
+                    SAVE_MADE_BEFORE_TRACKING.into(),
+                )),
+            ),
+            160,
+        ),
+    ]);
+    let sessions: Vec<_> = listed.iter().map(|f| f.session.as_str()).collect();
+    assert_eq!(sessions, ["newer", "before", "older"]);
+    // A save made before tracking is its own kind of note, not a failure;
+    // a plain Play session with the same cause is not listed.
+    assert_eq!(listed[1].kind, CheatTrackingNotice::MadeBeforeTracking);
+    assert_eq!(listed[1].reason, CHEAT_TRACKING_BEFORE_TRACKING);
+    assert!(!listed[1].reason.starts_with(CHEAT_TRACKING_UNVERIFIED));
+    assert_eq!(listed[0].kind, CheatTrackingNotice::Failed);
+    assert!(CheatTracking::Failed(CHEAT_TRACKING_BEFORE_TRACKING.into()).is_made_before_tracking());
+    assert!(
+        !CheatTracking::Failed(format!("{CHEAT_TRACKING_UNVERIFIED}x")).is_made_before_tracking()
+    );
+    assert!(
+        !CheatTracking::Unsupported(CHEAT_TRACKING_BEFORE_TRACKING.into())
+            .is_made_before_tracking()
+    );
+    let newest = &listed[0];
+    assert_eq!(newest.game_sha256, ctx.cartridge.sha256);
+    assert_eq!(newest.cartridge_path, ctx.cartridge.path);
+    assert_eq!(newest.core, ctx.core.path);
+    assert_eq!(newest.when, 200);
+    assert_eq!(newest.reason, "Launch settings changed during the session");
 }

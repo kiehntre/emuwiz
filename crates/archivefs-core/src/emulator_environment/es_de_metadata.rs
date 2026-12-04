@@ -278,7 +278,24 @@ pub fn configured_rom_directory(es_de_root: &Path) -> Option<PathBuf> {
 }
 
 fn parse_rom_directory_setting(text: &str) -> Option<PathBuf> {
-    let start = text.find("name=\"ROMDirectory\"")?;
+    parse_directory_setting(text, "ROMDirectory")
+}
+
+/// ES-DE's own `MediaDirectory` setting (where `downloaded_media` lives when
+/// the person moved it), read like [`configured_rom_directory`]. `None` when
+/// empty or missing: then it is `<ES-DE>/downloaded_media`.
+pub fn configured_media_directory(es_de_root: &Path) -> Option<PathBuf> {
+    let path = es_de_root.join("settings").join("es_settings.xml");
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_SETTINGS_BYTES {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    parse_directory_setting(&text, "MediaDirectory")
+}
+
+fn parse_directory_setting(text: &str, name: &str) -> Option<PathBuf> {
+    let start = text.find(&format!("name=\"{name}\""))?;
     let rest = &text[start..];
     let end = rest.find("/>").or_else(|| rest.find('>'))?;
     let element = &rest[..end];

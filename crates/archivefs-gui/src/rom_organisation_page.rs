@@ -11,7 +11,7 @@
 //! The page states loudly that planning changes nothing until the user
 //! approves, and never offers Apply for conflicts, blocked or unknown entries.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
@@ -979,6 +979,15 @@ impl RomOrganisationPageState {
                 &RommTitles::new(load_romm_cache().as_ref()),
                 &stop,
             );
+            let moves: BTreeMap<PathBuf, PathBuf> = plan
+                .suggested()
+                .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
+                .collect();
+            self.external_listing
+                .add_es_de_folder_alternatives(&moves, &home);
+            if let Some(cache) = load_romm_cache() {
+                self.external_listing.add_romm_predictions(&moves, &cache);
+            }
             if stop() {
                 return false;
             }
@@ -2760,9 +2769,10 @@ pub(crate) fn external_references_note(mode: OrganisationMode) -> Option<&'stati
         | OrganisationMode::OrganiseSymlinkOnly => Some(
             "RetroArch playlists that list the old file names are updated to the new ones \
              (not while RetroArch is open; a backup of each is kept), and back again on Undo. \
-             ES-DE gamelists follow the same way for games that stay in their system's ROM \
-             folder (not while ES-DE may be open); ES-DE covers and screenshots keep the old \
-             names. RomM is not told: it catches up at its next scan of the system.",
+             ES-DE gamelists follow the same way, and a game moved to another system takes \
+             its ES-DE entry with it (not while ES-DE may be open); so do its ES-DE covers, \
+             screenshots and videos (renamed, never overwritten). RomM is not told: it catches up at its \
+             next scan of the system.",
         ),
         OrganisationMode::BuildLinkedLibrary => None,
     }
@@ -6486,7 +6496,8 @@ mod tests {
             assert!(note.contains("playlists that list the old file names are updated"));
             assert!(note.contains("not while RetroArch is open"));
             assert!(note.contains("ES-DE gamelists follow the same way"));
-            assert!(note.contains("covers and screenshots keep the old"));
+            assert!(note.contains("moved to another system takes"));
+            assert!(note.contains("ES-DE covers, screenshots"));
         }
         // A linked library leaves the originals where they are.
         assert_eq!(
@@ -6564,7 +6575,7 @@ mod hint_gate;
 pub(crate) mod scope;
 
 #[path = "rom_organisation_page_external.rs"]
-mod external;
+pub(crate) mod external;
 
 #[cfg(test)]
 #[path = "rom_organisation_page_d2_tests.rs"]
