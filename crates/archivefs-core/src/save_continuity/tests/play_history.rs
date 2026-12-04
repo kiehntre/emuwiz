@@ -492,10 +492,11 @@ fn clearing_removes_finished_records_only() {
     let outside = tempfile::tempdir().unwrap();
     let history = PlayHistory::at(dir.path());
     let journal = SessionJournal::open(dir.path(), "device-a").unwrap();
-    let last = (0..3)
+    // Every record is made in order; the newest is the last one.
+    let mut made: Vec<SessionRecord> = (0..3)
         .map(|id| finished(&journal, dir.path(), id))
-        .last()
-        .unwrap();
+        .collect();
+    let last = made.pop().unwrap();
     let running = journal
         .request(game(9, "Running"), retroarch(), Vec::new())
         .unwrap();
