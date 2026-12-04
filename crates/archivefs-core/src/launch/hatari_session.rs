@@ -408,8 +408,8 @@ pub fn prepare_session_with(
 }
 
 /// Whether `bytes` hash to `expected` under the named DAT algorithm. An
-/// unknown algorithm never matches.
-fn dat_digest_matches(bytes: &[u8], algorithm: &str, expected: &str) -> bool {
+/// unknown algorithm never matches. Shared with the Caprice32 route.
+pub(crate) fn dat_digest_matches(bytes: &[u8], algorithm: &str, expected: &str) -> bool {
     fn hex(digest: &[u8]) -> String {
         digest.iter().map(|b| format!("{b:02x}")).collect()
     }

@@ -105,6 +105,10 @@ pub fn tosec_disk_canonical_identity(
 
 /// Click-time recheck: the identity must still verify, for the same
 /// platform, with exactly `expected_game_key`.
+///
+/// This answers from SAVED catalogue evidence (bound to the file's size and
+/// modification second), not from the bytes: a caller that launches bytes
+/// must still compare `matched_algorithm`/`matched_value` with them.
 pub fn recheck_tosec_disk_identity(
     database_path: &Path,
     dat_sources_config: &Path,
@@ -112,9 +116,23 @@ pub fn recheck_tosec_disk_identity(
     platform: TosecDiskPlatform,
     expected_game_key: &str,
 ) -> Result<TosecDiskLaunchIdentity, String> {
-    let identity =
-        tosec_disk_launch_decision_at(database_path, dat_sources_config, path, platform)?
-            .map_err(|refusal| refusal.reason())?;
+    let database = Database::open_read_only(database_path)
+        .map_err(|error| format!("The library catalogue could not be read: {error}"))?;
+    let catalogues =
+        crate::dat::configured_catalogues::load_configured_catalogues(dat_sources_config);
+    recheck_tosec_disk_identity_in(&database, &catalogues, path, platform, expected_game_key)
+}
+
+/// [`recheck_tosec_disk_identity`] with an already open catalogue database.
+pub fn recheck_tosec_disk_identity_in(
+    database: &Database,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    path: &Path,
+    platform: TosecDiskPlatform,
+    expected_game_key: &str,
+) -> Result<TosecDiskLaunchIdentity, String> {
+    let identity = tosec_disk_launch_decision(database, path, platform, catalogues)?
+        .map_err(|refusal| refusal.reason())?;
     if identity.game_key != expected_game_key {
         return Err("This file now verifies as a different catalogue entry than the one planned; recheck it.".into());
     }
