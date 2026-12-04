@@ -232,6 +232,8 @@ mod tests {
     use archivefs_core::save_continuity::session::{SessionGame, SessionJournal, SessionLaunch};
 
     fn draw(context: &egui::Context, state: &mut State) {
+        // Blue's text styles, as the app installs them at start.
+        theme::apply(context);
         let _ = context.run(egui::RawInput::default(), |context| {
             egui::CentralPanel::default().show(context, |ui| show(ui, state));
         });
