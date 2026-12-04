@@ -334,7 +334,14 @@ fn operational_keep(records: &[(String, Examined)]) -> HashSet<String> {
         if examined.content == Content::Open {
             keep.insert(name.clone());
         } else if let Some(scope) = &examined.scope {
-            newest.entry(scope).or_insert(name);
+            if scope.0 != SESSION_FORMAT_VERSION {
+                // Another build's finished session: that build may look up
+                // its last session by fields this build does not know, so
+                // none of its records are removed here.
+                keep.insert(name.clone());
+            } else {
+                newest.entry(scope).or_insert(name);
+            }
         }
     }
     keep.extend(newest.into_values().map(str::to_string));
@@ -587,7 +594,14 @@ impl PlayHistory {
         names: HashSet<String>,
         present: &HashSet<String>,
     ) -> Result<(), ContinuityError> {
-        let mut hidden = self.hidden().unwrap_or_default();
+        // A list that cannot be read is never replaced: the names in it
+        // would be lost and those entries shown again.
+        let Some(mut hidden) = self.hidden() else {
+            return Err(ContinuityError::Refused(
+                "the list of hidden play history entries cannot be read, so nothing was changed"
+                    .into(),
+            ));
+        };
         hidden.extend(names);
         hidden.retain(|name| present.contains(name));
         let path = self.root.join(HIDDEN_LIST);
@@ -846,6 +860,11 @@ impl PlayHistory {
         };
         self.settle_staged_in(&directory);
         let files = self.record_files(&directory);
+        // Switched off but the list of earlier records cannot be read:
+        // those must stay until cleared, so nothing is removed.
+        if !self.is_enabled() && read_names(&self.root.join(RECORDING_OFF_MARKER)).is_none() {
+            return Ok(0);
+        }
         let before_off = self.kept_from_before_off();
         let mut count = files.len();
         let mut bytes: u64 = files.iter().map(|(_, len)| *len).sum();
@@ -857,13 +876,18 @@ impl PlayHistory {
         if within(count, bytes) {
             return Ok(0);
         }
-        let keep = operational_keep(&self.examine(&directory, &files));
+        let examined = self.examine(&directory, &files);
+        let keep = operational_keep(&examined);
+        // Only a record read in this pass is removed: one that could not be
+        // read might be the newest of its emulator.
+        let read_now: HashSet<&str> = examined.iter().map(|(name, _)| name.as_str()).collect();
         let mut removed = 0;
         for (name, len) in files {
             if within(count, bytes) {
                 break;
             }
-            if keep.contains(&name)
+            if !read_now.contains(name.as_str())
+                || keep.contains(&name)
                 || before_off
                     .as_ref()
                     .is_some_and(|before| before.contains(&name))

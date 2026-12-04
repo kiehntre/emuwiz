@@ -705,6 +705,68 @@ fn a_record_in_a_state_this_build_does_not_know_is_kept_as_open() {
 }
 
 #[test]
+fn a_hidden_list_that_is_a_link_makes_clearing_refuse_and_stays_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = SessionJournal::open(dir.path(), DEVICE).unwrap();
+    finished(&journal, dir.path(), 1);
+    let elsewhere = dir.path().join("elsewhere.txt");
+    fs::write(&elsewhere, b"not a list\n").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir.path().join(HIDDEN_LIST)).unwrap();
+    let history = PlayHistory::at(dir.path());
+    assert!(history.clear().is_err());
+    assert_eq!(record_files(dir.path()).len(), 1);
+    assert!(
+        fs::symlink_metadata(dir.path().join(HIDDEN_LIST))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&elsewhere).unwrap(), b"not a list\n");
+}
+
+#[test]
+fn switched_off_with_an_unreadable_list_of_earlier_records_nothing_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = SessionJournal::open(dir.path(), DEVICE).unwrap();
+    finished(&journal, dir.path(), 1);
+    finished(&journal, dir.path(), 2);
+    let history = PlayHistory::at(dir.path());
+    history.set_enabled(false).unwrap();
+    // The switch's list of earlier records becomes unreadable (a link).
+    let marker = dir.path().join(RECORDING_OFF_MARKER);
+    fs::remove_file(&marker).unwrap();
+    let elsewhere = dir.path().join("elsewhere.txt");
+    fs::write(&elsewhere, b"").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &marker).unwrap();
+    assert!(!history.is_enabled());
+    finished(&journal, dir.path(), 3);
+    assert_eq!(history.trim().unwrap(), 0);
+    assert_eq!(record_files(dir.path()).len(), 3);
+}
+
+#[test]
+fn finished_sessions_of_another_builds_format_are_never_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let older = "000000000007-000000000-00000000000000e1.json";
+    let newer = "000000000008-000000000-00000000000000e2.json";
+    for name in [older, newer] {
+        fs::write(
+            sessions.join(name),
+            br#"{"format_version":2,"state":"ended","device_id":"device-a","launch":{"emulator":"RetroArch","profile":"native"}}"#,
+        )
+        .unwrap();
+    }
+    let nothing = PlayHistory::at(dir.path()).with_limits(PlayHistoryLimits {
+        max_records: 0,
+        max_bytes: 0,
+    });
+    assert_eq!(nothing.trim().unwrap(), 0);
+    assert!(sessions.join(older).exists() && sessions.join(newer).exists());
+}
+
+#[test]
 fn a_staged_copy_left_by_an_interrupted_clear_is_not_listed() {
     let dir = tempfile::tempdir().unwrap();
     let journal = SessionJournal::open(dir.path(), "device-a").unwrap();

@@ -143,7 +143,7 @@ fn entries(count: usize) -> String {
 }
 
 /// Said wherever switching and clearing are explained.
-const SAVE_SAFETY_KEPT: &str = "Save protection and crash detection keep working either way: the last session of each emulator is always kept, not shown.";
+const SAVE_SAFETY_KEPT: &str = "Save protection and crash detection keep working either way: the last session of each emulator is always kept, not shown here; the Save Continuity page still lists it.";
 
 fn cleared_words(outcome: &ClearOutcome) -> String {
     let mut words = format!("Removed {} of play history.", entries(outcome.removed));
