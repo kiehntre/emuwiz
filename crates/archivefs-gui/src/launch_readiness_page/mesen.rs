@@ -16,7 +16,7 @@
 use super::*;
 use archivefs_core::launch::mesen_version::{
     apply_version_evidence, current_evidence, is_supported, read_embedded_mesen_version,
-    record_version_evidence, store_path_from_environment,
+    record_version_evidence, refresh_missing_evidence, store_path_from_environment,
 };
 use archivefs_core::launch::process_spawn::{CapturedFileIdentity, WatchedProcess};
 use archivefs_core::launch::{MesenLaunchRequest, preflight_mesen_launch, spawn_mesen};
@@ -103,15 +103,25 @@ impl Request {
         let roots = MesenProfileDiscoveryRoots::from_environment()
             .map_err(|error| format!("Mesen setup could not be located: {error}"))?;
         let store = crate::emulator_setup::mesen::load_store()?;
-        self.execute_with(roots, &store)
+        self.execute_recording(roots, store, store_path_from_environment().ok().as_deref())
     }
 
+    #[cfg(test)]
     fn execute_with(
         self,
-        mut roots: MesenProfileDiscoveryRoots,
+        roots: MesenProfileDiscoveryRoots,
         store: &[archivefs_core::launch::version_probe::VersionEvidence],
     ) -> Result<WatchedProcess, String> {
-        let request = self.launch_request(&mut roots, store)?;
+        self.execute_recording(roots, store.to_vec(), None)
+    }
+
+    fn execute_recording(
+        self,
+        mut roots: MesenProfileDiscoveryRoots,
+        store: Vec<archivefs_core::launch::version_probe::VersionEvidence>,
+        store_path: Option<&Path>,
+    ) -> Result<WatchedProcess, String> {
+        let request = self.launch_request(&mut roots, store, store_path)?;
         let identity =
             CanonicalIdentityStatus::Resolved(archivefs_core::launch::ResolvedIdentity {
                 platform_id: "NES".into(),
@@ -131,7 +141,8 @@ impl Request {
     fn launch_request(
         &self,
         roots: &mut MesenProfileDiscoveryRoots,
-        store: &[archivefs_core::launch::version_probe::VersionEvidence],
+        mut store: Vec<archivefs_core::launch::version_probe::VersionEvidence>,
+        store_path: Option<&Path>,
     ) -> Result<MesenLaunchRequest, String> {
         let LaunchTarget::Standalone { profile_id, .. } = &self.candidate.target else {
             return Err("Mesen profile binding is no longer available.".into());
@@ -142,6 +153,10 @@ impl Request {
             .resolved_path
             .as_ref()
             .ok_or("NES file path is unavailable.")?;
+        // An upgraded or updated Mesen is read again here, automatically
+        // (never run); the answer must then hold for the file being launched.
+        let failures = refresh_missing_evidence(roots, &mut store, store_path, false);
+        let store = store.as_slice();
         apply_version_evidence(roots, store);
         let profile = discover_mesen_profiles(roots)
             .profiles
@@ -150,10 +165,25 @@ impl Request {
             .ok_or("The selected Mesen profile was not rediscovered. Recheck emulator setup.")?;
         let binding =
             resolve_mesen_native_launch_binding(&profile).map_err(|error| error.detail)?;
-        let evidence = current_evidence(store, &binding.executable)
-            .filter(|evidence| is_supported(evidence))
-            .ok_or("The Mesen program changed or its version was not checked. Check the Mesen version again.")?
-            .clone();
+        let evidence = match current_evidence(store, &binding.executable) {
+            Some(evidence) if is_supported(evidence) => evidence.clone(),
+            Some(evidence) => {
+                return Err(format!(
+                    "{} reports Mesen {}; native launch supports Mesen 2 only. Check the Mesen version again after updating it.",
+                    binding.executable.display(),
+                    evidence.version
+                ));
+            }
+            None => {
+                return Err(match failures.get(&binding.executable) {
+                    Some(reason) => format!(
+                        "The Mesen version could not be read from {} ({reason}). Check the Mesen version again.",
+                        binding.executable.display()
+                    ),
+                    None => "The Mesen program changed or its version was not checked. Check the Mesen version again.".into(),
+                });
+            }
+        };
         let firmware =
             archivefs_core::launch::mesen_nes::inspect_mesen_nes_firmware(&profile, path);
         Ok(MesenLaunchRequest {

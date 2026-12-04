@@ -264,5 +264,83 @@ pub fn apply_version_evidence(roots: &mut MesenProfileDiscoveryRoots, store: &[V
     }
 }
 
+/// Reads the version of every Mesen program discovery would bind that has no
+/// current evidence (never checked, or the file changed since: an upgrade or
+/// an updated Mesen), automatically and without running it. Each answer
+/// joins `store` and, when `store_path` is given, the EmuWiz-owned record.
+/// Returns the reason for each program that could not be read.
+///
+/// With `remember_failures`, a program file whose read already failed is not
+/// read again until it changes (readiness is refreshed every few seconds and
+/// the file may be large); the explicit button and the click-time check pass
+/// `false`.
+pub fn refresh_missing_evidence(
+    roots: &MesenProfileDiscoveryRoots,
+    store: &mut Vec<VersionEvidence>,
+    store_path: Option<&Path>,
+    remember_failures: bool,
+) -> std::collections::BTreeMap<PathBuf, String> {
+    let mut executables: Vec<PathBuf> = crate::patch_manager::discover_mesen_profiles(roots)
+        .profiles
+        .iter()
+        .flat_map(|profile| profile.executable_candidates.iter().map(|e| e.path.clone()))
+        .collect();
+    executables.sort();
+    executables.dedup();
+    let mut failures = std::collections::BTreeMap::new();
+    for executable in executables {
+        if current_evidence(store, &executable).is_some() {
+            continue;
+        }
+        let read = if remember_failures {
+            remembered_read(&executable)
+        } else {
+            read_embedded_mesen_version(&executable)
+        };
+        let recorded = read.and_then(|evidence| {
+            if let Some(path) = store_path {
+                record_version_evidence(path, evidence.clone())?;
+            }
+            Ok(evidence)
+        });
+        match recorded {
+            Ok(evidence) => {
+                store.retain(|entry| entry.executable != executable);
+                store.insert(0, evidence);
+            }
+            Err(reason) => {
+                failures.insert(executable, reason);
+            }
+        }
+    }
+    failures
+}
+
+fn remembered_read(executable: &Path) -> Result<VersionEvidence, String> {
+    use super::version_probe::ExecutableStamp;
+    use std::sync::{LazyLock, Mutex};
+    type Failures = std::collections::HashMap<PathBuf, (ExecutableStamp, String)>;
+    static FAILED: LazyLock<Mutex<Failures>> = LazyLock::new(Default::default);
+    let stamp = ExecutableStamp::of_path(executable);
+    if let (Some(stamp), Ok(failed)) = (&stamp, FAILED.lock())
+        && let Some((seen, reason)) = failed.get(executable)
+        && seen == stamp
+    {
+        return Err(reason.clone());
+    }
+    let result = read_embedded_mesen_version(executable);
+    if let Ok(mut failed) = FAILED.lock() {
+        match (&result, stamp) {
+            (Err(reason), Some(stamp)) => {
+                failed.insert(executable.to_owned(), (stamp, reason.clone()));
+            }
+            _ => {
+                failed.remove(executable);
+            }
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests;

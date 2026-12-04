@@ -26,15 +26,17 @@ fn record_version(paths: &Atari800Paths, program: &Path) {
     use archivefs_core::launch::version_probe::{
         ExecutableStamp, VersionEvidence, VersionSource, hash_regular_file, hex,
     };
-    let mut setup = load_setup(&paths.setup_file).unwrap();
-    setup.version_check = Some(VersionEvidence {
-        executable: program.to_owned(),
-        version: "5.0.0".into(),
-        sha256: hex(&hash_regular_file(program).unwrap()),
-        stamp: ExecutableStamp::of_path(program).unwrap(),
-        source: VersionSource::SelfReportedOutput,
-    });
-    save_setup(&paths.setup_file, &setup).unwrap();
+    archivefs_core::launch::atari800_setup::save_version_evidence(
+        paths,
+        &VersionEvidence {
+            executable: program.to_owned(),
+            version: "5.0.0".into(),
+            sha256: hex(&hash_regular_file(program).unwrap()),
+            stamp: ExecutableStamp::of_path(program).unwrap(),
+            source: VersionSource::SelfReportedOutput,
+        },
+    )
+    .unwrap();
 }
 
 fn write_program(path: &Path, body: &str) {
@@ -92,13 +94,15 @@ impl Fixture {
         ] {
             apply_edit(&paths, edit).unwrap();
         }
-        // The stand-in is a script, which the real probe refuses to run, so
-        // the version check is recorded as the button would record it.
+        // The configured program is checked automatically. The stand-in is a
+        // script, which the real probe refuses to run, so that check fails
+        // with its reason; the check is then recorded as the button would.
         let (_, resolution) = resolve_from(&paths).unwrap();
-        assert_eq!(
-            resolution.blockers,
-            vec![archivefs_core::launch::atari800_setup::Atari800SetupBlocker::VersionNotChecked]
-        );
+        assert!(matches!(
+            resolution.blockers.as_slice(),
+            [archivefs_core::launch::atari800_setup::Atari800SetupBlocker::VersionCheckFailed(reason)]
+                if reason.contains("Atari800 version was not checked")
+        ));
         record_version(&paths, &root.join("atari800"));
         let (_, resolution) = resolve_from(&paths).unwrap();
         assert!(resolution.eligible(), "{:?}", resolution.blockers);
@@ -639,11 +643,18 @@ fn the_version_check_button_refuses_an_unpinnable_program_and_keeps_the_setup() 
         "{error}"
     );
     assert_eq!(load_setup(&fixture.paths.setup_file).unwrap(), before);
-    // A program changed after its check is blocked until checked again.
+    // A program changed after its check is rechecked automatically; this
+    // one cannot be pinned, so it is blocked with that reason.
     write_program(&program, "exit 0 # another build");
     let (_, resolution) = resolve_from(&fixture.paths).unwrap();
     assert!(matches!(
         resolution.blockers.as_slice(),
-        [archivefs_core::launch::atari800_setup::Atari800SetupBlocker::VersionChanged(_)]
+        [archivefs_core::launch::atari800_setup::Atari800SetupBlocker::VersionCheckFailed(_)]
     ));
+    // The setup file stays in the format the installed EmuWiz reads.
+    let text = std::fs::read_to_string(&fixture.paths.setup_file).unwrap();
+    assert!(
+        text.contains("\"version\": 1") && !text.contains("version_check"),
+        "{text}"
+    );
 }
