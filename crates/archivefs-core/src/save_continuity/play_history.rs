@@ -212,13 +212,15 @@ enum Content {
 
 fn judge(bytes: &[u8]) -> Content {
     // Judged on the state field alone, so a record written by a newer
-    // EmuWiz with more fields is still recognised as open.
+    // EmuWiz with more fields is still recognised as open. Only the states
+    // this build knows to be final count as finished: a state added by a
+    // newer build is treated as still open and never removed.
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return Content::Unreadable;
     };
     match value.get("state").and_then(serde_json::Value::as_str) {
-        Some("requested" | "started") => Content::Open,
-        Some(_) => Content::Finished,
+        Some("ended" | "never_started" | "end_not_seen") => Content::Finished,
+        Some(_) => Content::Open,
         None => Content::Unreadable,
     }
 }
@@ -272,7 +274,13 @@ fn remove_record(directory: &DirectoryHandle, name: &str) -> std::io::Result<Rem
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Removal::Skipped),
         Err(error) => return Err(error),
     }
-    let (now, staged_identity) = read_entry(directory, os_staged)?;
+    let (now, staged_identity) = match read_entry(directory, os_staged) {
+        Ok(read) => read,
+        // Another clear or trim settled the staged copy first (removed it,
+        // or put an open record back): nothing is lost and nothing failed.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Removal::Skipped),
+        Err(error) => return Err(error),
+    };
     if staged_identity == identity || now != Content::Open {
         // The file examined, or a later version of a record that was
         // already finished (a finished session never reopens).
@@ -459,7 +467,12 @@ impl PlayHistory {
     /// Drops the journal's "not over" mark for a record that was removed.
     /// Only an empty regular file of the record's own name is removed.
     fn unlist(&self, name: &str) {
-        let listed = self.root.join(OPEN_LIST).join(name);
+        let folder = self.root.join(OPEN_LIST);
+        // Never through a linked folder.
+        if !std::fs::symlink_metadata(&folder).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+            return;
+        }
+        let listed = folder.join(name);
         if std::fs::symlink_metadata(&listed)
             .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() == 0)
         {

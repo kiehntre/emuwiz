@@ -2024,6 +2024,13 @@ fn read_records(dir: &Path, limit: usize) -> Vec<SessionRecord> {
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            // A dot name is never a record: play history's staged copies
+            // (".clearing-…") must not be read as sessions.
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| !name.starts_with('.'))
+            })
             .collect();
         names.sort();
         names

@@ -338,6 +338,35 @@ fn an_open_record_from_a_newer_build_is_kept() {
 }
 
 #[test]
+fn a_record_in_a_state_this_build_does_not_know_is_kept_as_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let newer = "000000000006-000000000-00000000000000dd.json";
+    fs::write(
+        sessions.join(newer),
+        br#"{"format_version":2,"state":"suspended"}"#,
+    )
+    .unwrap();
+    let history = PlayHistory::at(dir.path());
+    let outcome = history.clear().unwrap();
+    assert_eq!(outcome.kept_open, 1);
+    history.trim().unwrap();
+    assert!(sessions.join(newer).exists());
+}
+
+#[test]
+fn a_staged_copy_left_by_an_interrupted_clear_is_not_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = SessionJournal::open(dir.path(), "device-a").unwrap();
+    let done = finished(&journal, dir.path(), 3);
+    let sessions = dir.path().join("sessions");
+    let staged = format!("{STAGED_PREFIX}1-0-{}", file_name(&done));
+    fs::rename(sessions.join(file_name(&done)), sessions.join(&staged)).unwrap();
+    assert!(PlayHistory::at(dir.path()).recent(10).is_empty());
+}
+
+#[test]
 fn a_removal_interrupted_after_staging_is_settled_next_time() {
     let dir = tempfile::tempdir().unwrap();
     let journal = SessionJournal::open(dir.path(), "device-a").unwrap();
