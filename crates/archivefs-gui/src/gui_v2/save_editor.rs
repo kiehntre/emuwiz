@@ -14,7 +14,7 @@ use archivefs_core::save_editor::{
     self, Change, EditError, Field, FieldKind, Gap, SaveDocument, Value,
     commit::{self, Applied, Dirs, Found, Opened, Prepared},
     compare_fields, diff, release,
-    template::store::{Listing, Stored, TemplateStore},
+    template::store::{Listing, Remembered, SaveContext, Stored, TemplateStore},
 };
 use archivefs_core::save_snapshots::{SaveRestoreReceipt, history::default_closure_observer};
 use eframe::egui;
@@ -201,14 +201,9 @@ impl State {
             .and_then(|key| self.listing.templates.iter().find(|t| &t.key == key));
         let shown = self.opened.as_ref().map(|opened| &opened.path);
         let shown = shown.or(self.unopened.as_ref().map(|(path, _)| path));
-        // Remembered for exactly this file (opening refuses it, and asks
-        // again, when it no longer fits).
-        let remembered = self
-            .listing
-            .remembered
-            .get(path)
-            .and_then(|key| self.listing.templates.iter().find(|t| &t.key == key));
-        found.cloned().or_else(|| remembered.cloned()).or_else(|| {
+        // A remembered template comes through discovery, which checks it
+        // still matches what is known about the file.
+        found.cloned().or_else(|| {
             self.template
                 .clone()
                 .filter(|_| shown == Some(&path.to_path_buf()))
@@ -662,12 +657,20 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                 .filter(|stored| stored.template.fits(&bytes).is_ok())
                 .cloned()
                 .collect();
-            let game_key = state
-                .found
-                .saves
-                .iter()
-                .find(|save| save.path == path)
-                .and_then(|save| save.game_key.clone());
+            let listed = state.found.saves.iter().find(|save| save.path == path);
+            let game_key = listed.and_then(|save| save.game_key.clone());
+            let note = listed.and_then(|save| save.note.clone());
+            // What is known about the file, kept with a remembered template.
+            let context = listed.map_or_else(
+                || SaveContext {
+                    size: bytes.len() as u64,
+                    ..SaveContext::default()
+                },
+                |save| save.context.clone(),
+            );
+            if let Some(note) = &note {
+                ui.colored_label(theme::warning(ui), note);
+            }
             if fitting.is_empty() {
                 ui.label(
                     "None of your own templates fits this file. You can make one under “Create \
@@ -681,15 +684,16 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                     }
                     Some(Confirmed::Remember) => {
                         state.choosing = None;
+                        let remembered = Remembered {
+                            template: stored.key.clone(),
+                            context: context.clone(),
+                        };
                         match state
                             .store()
-                            .map(|store| store.remember(&path, &stored.key))
+                            .map(|store| store.remember(&path, &remembered))
                         {
                             Some(Ok(())) => {
-                                state
-                                    .listing
-                                    .remembered
-                                    .insert(path.clone(), stored.key.clone());
+                                state.listing.remembered.insert(path.clone(), remembered);
                                 state.open_with(&ctx, path.clone(), Some(stored));
                             }
                             Some(Err(error)) => {
@@ -828,8 +832,9 @@ fn confirm_template(
             )
             .on_hover_text(
                 "This file opens with this template from now on, whatever its contents \
-                     become. No other file is affected. You are asked again if the template \
-                     no longer fits it.",
+                     become, shown as remembered and not verified. No other file is affected. \
+                     You are asked again if what EmuWiz knows about the file (emulator, \
+                     system, game, size) changes, or the template no longer fits it.",
             )
             .clicked()
         {
@@ -1037,7 +1042,11 @@ fn template_choice(ui: &mut egui::Ui, state: &mut State, path: &Path, idle: bool
     let (mut change, mut forget) = (false, false);
     ui.horizontal_wrapped(|ui| {
         if remembered {
-            ui.label(egui::RichText::new("Remembered for this save.").small());
+            status_badge(
+                ui,
+                "Remembered for this save, not verified",
+                StatusTone::Warning,
+            );
         }
         change = action_button(ui, "Change template…", ActionStyle::Secondary, can_reopen)
             .on_hover_text("Opens the save again so you can choose another template.")
