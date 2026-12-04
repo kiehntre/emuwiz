@@ -414,6 +414,39 @@ fn free_space_is_checked_before_the_copy() {
     assert!(require_free_space(&temp.path().join("missing"), 0).is_err());
 }
 
+/// No hidden staging folder and no journal beside the destination.
+fn nothing_staged_beside(destination: &Path) -> bool {
+    fs::read_dir(destination.parent().unwrap())
+        .unwrap()
+        .all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".emuwiz-patch-tree-")
+        })
+}
+
+#[test]
+fn low_space_in_the_destination_folder_is_refused_before_any_write() {
+    let (_temp, initial, destination) = fixture();
+    let source = fs::read(initial.source.join("data.bin")).unwrap();
+    fs::write(&initial.patch, patch_bytes("ips", &source, 30000, 0x33)).unwrap();
+    let plan = review_saturn_patch(
+        &initial.patch,
+        &destination,
+        &binding(&initial.manifest, &initial.patch),
+    )
+    .unwrap();
+    let error = plan.prepare_needing(u64::MAX / 2).unwrap_err();
+    assert!(error.to_string().contains("not enough free space"));
+    assert!(nothing_staged_beside(&destination));
+    assert!(!destination.exists());
+    // The same plan still applies once there is room.
+    plan.prepare().unwrap();
+    assert!(!nothing_staged_beside(&destination));
+}
+
 /// A retail-sized data track: 520 MiB, above the old 512 MiB cap. The source
 /// is sparse, but the copy and the hashing are real (about 0.5 GiB written,
 /// 1.1 GiB of memory, minutes in a debug build), so it runs on request:

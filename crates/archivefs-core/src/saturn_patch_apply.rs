@@ -313,8 +313,13 @@ impl SaturnPatchPlan {
     }
     pub fn prepare(&self) -> io::Result<PreparedTreePatch> {
         // The whole set is copied before anything is patched.
-        let parent = self.source.parent().ok_or_else(|| refuse("no parent"))?;
-        require_free_space(parent, self.original.size()?)?;
+        self.prepare_needing(self.original.size()?)
+    }
+    /// Refuses, before staging exists, when the folder that will hold the
+    /// staged copy (the destination's parent) lacks `bytes` of free space.
+    fn prepare_needing(&self, bytes: u64) -> io::Result<PreparedTreePatch> {
+        let parent = self.tree.destination().parent();
+        require_free_space(parent.ok_or_else(|| refuse("no parent"))?, bytes)?;
         let patched = RefCell::new(None);
         tree::prepare(
             &self.tree,
