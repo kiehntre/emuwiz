@@ -77,6 +77,12 @@ pub fn inventory_with_sram_origins(roots: &[PersistentStateRoot]) -> PersistentS
     if root.join("coordination-uncertain").exists() {
         result.warnings.push("SRAM coordination needs review after an unobserved session. New association capture is disabled.".into());
     }
+    // S4 migration: seeing the settings file as it is now is enough to
+    // upgrade every record made with exactly this file; no game is played.
+    // EmuWiz's own record only; best effort.
+    if let (Ok(store), Ok(scope)) = (store::Store::open(&root, false), scope.as_ref()) {
+        let _ = store.remember_settings(scope);
+    }
     match store::Store::open(&root, false).and_then(|s| s.receipts()) {
         Ok(receipts) => {
             project(&mut result, receipts, scope.as_ref().ok());

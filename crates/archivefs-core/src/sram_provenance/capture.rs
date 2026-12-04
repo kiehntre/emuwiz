@@ -261,6 +261,9 @@ impl Prepared {
             scope,
         };
         let store = store::Store::open(&catalogue_root()?, true)?;
+        // Existing records made with this exact settings file can be
+        // compared by what it says about saves from now on (S4 migration).
+        store.remember_settings(&ctx.scope)?;
         let session = store::session_id()?;
         let lease = Lease::register(&store.root, &session)?;
         let before = baseline(&ctx.scope.saves)?;

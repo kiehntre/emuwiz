@@ -8,6 +8,32 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
 };
 const LIMIT: usize = 4096;
+const SETTINGS: &str = "settings";
+/// What one exact settings file (path and SHA-256) says about saves
+/// (`settings_check::effective`), sealed when EmuWiz saw that file.
+#[derive(Serialize, Deserialize)]
+struct SettingsSeen {
+    version: u32,
+    path: PathBuf,
+    sha256: String,
+    effective: String,
+}
+pub(super) struct KnownSettings(BTreeMap<(PathBuf, String), String>);
+impl KnownSettings {
+    /// Gives a scope recorded without the value the one sealed for its
+    /// exact settings file, if any. A scope that has one is left alone.
+    pub fn fill(&self, scope: &mut Scope) {
+        if scope.effective_settings.is_none() {
+            scope.effective_settings = self
+                .0
+                .get(&(
+                    scope.configuration.path.clone(),
+                    scope.configuration.sha256.clone(),
+                ))
+                .cloned();
+        }
+    }
+}
 #[derive(Serialize, Deserialize)]
 struct Sealed {
     payload: String,
@@ -112,11 +138,58 @@ impl Store {
     /// Each verified receipt with the time its sealed file was written
     /// (seconds since the epoch).
     pub fn receipts_dated(&self) -> Result<Vec<(Receipt, i64)>, String> {
-        let receipts: Vec<(Receipt, i64)> = self.sealed("json")?;
+        let mut receipts: Vec<(Receipt, i64)> = self.sealed("json")?;
         if receipts.iter().any(|(r, _)| r.version != 1) {
             return Err("Unsupported association version".into());
         }
+        // S4 migration (owner 2026-12-04): a record made before settings
+        // were compared by what they say about saves gets that value when
+        // its exact settings file (same path, same SHA-256) was later seen
+        // and sealed. The receipt itself is never rewritten.
+        let known = self.known_settings()?;
+        for (receipt, _) in &mut receipts {
+            known.fill(&mut receipt.context.scope);
+            for origin in &mut receipt.origins {
+                known.fill(&mut origin.context.scope);
+            }
+        }
         Ok(receipts)
+    }
+    /// Seals what the settings file of `scope`, exactly as it is now, says
+    /// about saves, once per file content. Nothing when it has no such
+    /// value or it is already sealed.
+    pub fn remember_settings(&self, scope: &Scope) -> Result<(), String> {
+        let Some(effective) = &scope.effective_settings else {
+            return Ok(());
+        };
+        let configuration = &scope.configuration;
+        let name = format!(
+            "{}.{SETTINGS}",
+            &sha(format!("{}\n{}", configuration.path.display(), configuration.sha256).as_bytes())
+                [..32]
+        );
+        if self.root.join(&name).exists() {
+            return Ok(());
+        }
+        self.publish_sealed(
+            &name,
+            &SettingsSeen {
+                version: 1,
+                path: configuration.path.clone(),
+                sha256: configuration.sha256.clone(),
+                effective: effective.clone(),
+            },
+        )
+    }
+    pub fn known_settings(&self) -> Result<KnownSettings, String> {
+        let mut known = BTreeMap::new();
+        for (seen, _) in self.sealed::<SettingsSeen>(SETTINGS)? {
+            if seen.version != 1 {
+                return Err("Unsupported settings record version".into());
+            }
+            known.insert((seen.path, seen.sha256), seen.effective);
+        }
+        Ok(KnownSettings(known))
     }
     /// Every sealed file with this extension, verified against the capture
     /// key, with the time it was written (seconds since the epoch). One

@@ -1748,3 +1748,97 @@ fn a_lapsed_save_of_the_same_game_can_be_confirmed_again_but_never_another_games
         .contains("another game")
     );
 }
+
+/// S4 migration (owner 2026-12-04): a record made before this change is
+/// upgraded once EmuWiz has seen its exact settings file, without the game
+/// being played and without rewriting the receipt; a record whose settings
+/// file was never seen stays exact-file only.
+#[test]
+fn an_existing_record_is_upgraded_when_its_exact_settings_file_was_seen() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let old = context(t.path());
+    assert!(old.scope.effective_settings.is_none());
+    let save = old.scope.saves.join("game.srm");
+    fs::write(&save, b"tracked before the upgrade").unwrap();
+    let receipt = Receipt {
+        version: 1,
+        session: "old".into(),
+        context: old.clone(),
+        origins: vec![SramOrigin {
+            state: OriginState::Associated,
+            session: "old".into(),
+            context: old.clone(),
+            artifact: object(&save).unwrap().0,
+            explanation: "witness".into(),
+            made_with_cheats: false,
+            adopted: None,
+            continues_adopted: false,
+        }],
+        reason: None,
+    };
+    let store_path = t.path().join("origins");
+    let store = store::Store::open(&store_path, true).unwrap();
+    store.publish("old.json", &receipt).unwrap();
+    let stored = fs::read(store_path.join("old.json")).unwrap();
+    // After the upgrade EmuWiz sees the same settings file (same bytes).
+    let seen = Scope {
+        effective_settings: Some("says-a".into()),
+        ..old.scope.clone()
+    };
+    // Before it is sealed, a later unrelated change would have lapsed it.
+    let later = |effective: &str| {
+        fs::write(t.path().join("retroarch.cfg"), b"test=true\nvideo=2\n").unwrap();
+        Scope {
+            configuration: object(&t.path().join("retroarch.cfg")).unwrap().0,
+            effective_settings: Some(effective.into()),
+            ..old.scope.clone()
+        }
+    };
+    let unrelated = later("says-a");
+    assert_ne!(store.receipts().unwrap()[0].context.scope, unrelated);
+    store.remember_settings(&seen).unwrap();
+    store.remember_settings(&seen).unwrap();
+    let upgraded = store.receipts().unwrap().remove(0);
+    assert_eq!(
+        upgraded.context.scope.effective_settings.as_deref(),
+        Some("says-a")
+    );
+    assert_eq!(
+        upgraded.origins[0]
+            .context
+            .scope
+            .effective_settings
+            .as_deref(),
+        Some("says-a")
+    );
+    // The record now survives the unrelated change, and still lapses on a
+    // relevant one.
+    assert_eq!(upgraded.context.scope, unrelated);
+    assert_eq!(upgraded.origins[0].context.scope, unrelated);
+    assert_ne!(upgraded.context.scope, later("says-b"));
+    // The receipt itself is untouched (history, and an older EmuWiz).
+    assert_eq!(fs::read(store_path.join("old.json")).unwrap(), stored);
+    // A record whose settings file content was never seen is not upgraded.
+    let mut unseen = receipt.clone();
+    unseen.session = "unseen".into();
+    unseen.context.scope.configuration.sha256 = "1".repeat(64);
+    unseen.origins.clear();
+    store.publish("unseen.json", &unseen).unwrap();
+    assert!(
+        store
+            .receipts()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.session == "unseen")
+            .unwrap()
+            .context
+            .scope
+            .effective_settings
+            .is_none()
+    );
+    // A forged settings record refuses everything, like a forged receipt.
+    fs::write(store_path.join("forged.settings"), b"{}").unwrap();
+    assert!(store.receipts().is_err());
+}
