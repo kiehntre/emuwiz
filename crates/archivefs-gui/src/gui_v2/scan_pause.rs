@@ -1,8 +1,9 @@
 //! Pause and Resume for a folder scan.
 //!
 //! Pause is the scan's own safe stop (the job's cancel flag): the engine
-//! stops at its next checkpoint, between folders or between arcade sets,
-//! with every finished folder saved. What Pause adds is remembering where
+//! stops at its next checkpoint (before the next file or folder, or between
+//! arcade sets) and saves every game it reached. A folder stopped part-way
+//! keeps the rest of its games exactly as they were. What Pause adds is remembering where
 //! the scan stopped, so Resume scans only what is left. Stop forgets it.
 //! The remembered place lasts for this session; a later full scan reads
 //! unchanged files quickly, so losing it on exit costs little.
@@ -71,6 +72,25 @@ impl ScanPause {
                     format!("{} game folders", left.len())
                 }
             ),
+            ScanStoppedAt::WithinSource {
+                source,
+                entries_checked,
+                later,
+            } => format!(
+                "Scan paused part-way through {} ({} checked so far){}. \
+                 Everything scanned so far is saved, and Resume does not read those files again.",
+                source.display(),
+                if *entries_checked == 1 {
+                    "1 item".to_string()
+                } else {
+                    format!("{entries_checked} items")
+                },
+                match later.len() {
+                    0 => String::new(),
+                    1 => "; 1 more game folder still to scan".to_string(),
+                    more => format!("; {more} more game folders still to scan"),
+                }
+            ),
             ScanStoppedAt::ArcadeCheck => "Scan paused: every game folder is scanned and saved. \
                  The arcade check is still to run."
                 .to_string(),
@@ -80,7 +100,7 @@ impl ScanPause {
 
 pub(super) const PAUSE: &str = "Pause scan";
 pub(super) const RESUME: &str = "Resume scan";
-pub(super) const PAUSING: &str = "Pausing after the current folder…";
+pub(super) const PAUSING: &str = "Pausing after the current file…";
 
 impl super::App {
     /// Asks the running scan to stop at its next checkpoint and remembers
@@ -140,6 +160,34 @@ impl super::App {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_scan_paused_inside_a_folder_names_it_and_what_is_left() {
+        let mut state = ScanPause::default();
+        state.scan_started();
+        state.request();
+        let part = ScanStoppedAt::WithinSource {
+            source: PathBuf::from("/games/a"),
+            entries_checked: 1240,
+            later: vec![PathBuf::from("/games/b")],
+        };
+        state.library_arrived(Some(&part));
+        assert_eq!(state.paused(), Some(&part));
+        let line = state.status_line().unwrap();
+        for wanted in [
+            "part-way through /games/a",
+            "1240 items checked so far",
+            "1 more game folder still to scan",
+            "does not read those files again",
+        ] {
+            assert!(line.contains(wanted), "{wanted:?} missing from {line:?}");
+        }
+        // Resume walks the part-scanned folder first, then the rest.
+        assert_eq!(
+            part.sources_left(),
+            [PathBuf::from("/games/a"), PathBuf::from("/games/b")]
+        );
+    }
 
     fn left() -> ScanStoppedAt {
         ScanStoppedAt::Sources(vec![PathBuf::from("/games/b"), PathBuf::from("/games/c")])
