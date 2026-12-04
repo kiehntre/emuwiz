@@ -617,7 +617,19 @@ pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
         }
     }
     let found = mark_ambiguous(copies, found);
-    let mut found = repeated(copies, found);
+    // Only rules that show at least two different stored values over data
+    // that is not filler are offered; the rest only help find repeats.
+    let mut found: Vec<FoundChecksum> = repeated(copies, found)
+        .into_iter()
+        .filter_map(|mut f| {
+            let shown = evidence(copies, &f.checksum);
+            if shown < 2 {
+                return None;
+            }
+            f.weak = f.checksum.width() == 1 && shown < 4;
+            Some(f)
+        })
+        .collect();
     found.sort_by_key(|f| {
         (
             f.ambiguous,
@@ -1008,6 +1020,31 @@ fn find_crc(
     out
 }
 
+/// How many different values the checksum holds, over every slot in use in
+/// every copy whose covered bytes are real data (not all one value: blank
+/// or filler bytes match many rules by construction, and a slot copied
+/// unchanged repeats its value). One value shows nothing.
+fn evidence(copies: &[&[u8]], checksum: &TemplateChecksum) -> usize {
+    let mut values = Vec::new();
+    for copy in copies {
+        for slot in checksum.in_use(copy) {
+            let gap = slot.gap.map(|g| g.start as usize..g.end as usize);
+            let mut data = (slot.start as usize..slot.end as usize)
+                .filter(|i| gap.as_ref().is_none_or(|g| !g.contains(i)))
+                .map(|i| copy[i]);
+            let Some(first) = data.next() else { continue };
+            if data.all(|b| b == first) {
+                continue;
+            }
+            let value = slot.stored(copy);
+            if !values.contains(&value) {
+                values.push(value);
+            }
+        }
+    }
+    values.len()
+}
+
 /// Keeps one of each set of candidates that differ only by bytes blank in
 /// every copy (they describe the same checksum), and marks places that more
 /// than one truly different rule fits.
@@ -1050,14 +1087,19 @@ fn mark_ambiguous(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundCheck
         }
         kept.push(f);
     }
+    // Only rules with evidence of their own make a place ambiguous.
     let mut by_place: HashMap<(u64, usize), usize> = HashMap::new();
-    for f in &kept {
+    for f in kept.iter().filter(|f| evidence(copies, &f.checksum) >= 2) {
         *by_place
             .entry((f.checksum.at, f.checksum.width()))
             .or_default() += 1;
     }
     for f in &mut kept {
-        if by_place[&(f.checksum.at, f.checksum.width())] > 1 {
+        if by_place
+            .get(&(f.checksum.at, f.checksum.width()))
+            .is_some_and(|n| *n > 1)
+            && evidence(copies, &f.checksum) >= 2
+        {
             f.ambiguous = true;
         }
     }
@@ -1069,22 +1111,35 @@ fn mark_ambiguous(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundCheck
 /// are covered only when a marker tells used slots from the rest.
 fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
     let size = copies[0].len() as u64;
-    // Same rule relative to its place.
-    type Key = (Algorithm, ByteOrder, Finish, i64, i64, Option<(i64, i64)>);
+    // Same algorithm and gap relative to its place; the range edges are
+    // compared as the spans they may lie in (an edge in blank bytes is not
+    // known exactly).
+    type Key = (Algorithm, ByteOrder, Finish, Option<(i64, i64)>);
     let key = |c: &TemplateChecksum| -> Key {
         let rel = |v: u64| v as i64 - c.at as i64;
         (
             c.algorithm,
             c.order,
             c.finish,
-            rel(c.start),
-            rel(c.end),
             c.gap.map(|g| (rel(g.start), rel(g.end))),
         )
     };
+    // (lowest start, highest start, lowest end, highest end), relative.
+    let edges = |f: &FoundChecksum| -> (i64, i64, i64, i64) {
+        let c = &f.checksum;
+        let rel = |v: u64| v as i64 - c.at as i64;
+        let (start, end) = (rel(c.start), rel(c.end));
+        match f.uncertain {
+            Some(span) if c.start == span.start => (start, rel(span.end), end, end),
+            Some(span) => (start, start, rel(span.start), end),
+            None => (start, start, end, end),
+        }
+    };
     let mut groups: HashMap<Key, Vec<usize>> = HashMap::new();
     for (index, f) in found.iter().enumerate() {
-        if !f.ambiguous && !f.weak && f.uncertain.is_none() {
+        // Weak ones too: one slot alone is seldom evidence enough, several
+        // slots agreeing are.
+        if !f.ambiguous {
             groups.entry(key(&f.checksum)).or_default().push(index);
         }
     }
@@ -1097,6 +1152,7 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
     let mut queue = groups;
     while let Some(mut members) = queue.pop() {
         members.sort_by_key(|&i| found[i].checksum.at);
+        members.dedup_by_key(|i| found[*i].checksum.at);
         let ats: Vec<u64> = members.iter().map(|&i| found[i].checksum.at).collect();
         // The longest run at one distance.
         let mut best: Option<(u64, u64, u32)> = None;
@@ -1112,16 +1168,55 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
                 }
             }
         }
-        let Some((first, stride, _)) = best else {
+        let Some((first, stride, run)) = best else {
             continue;
         };
-        let base = found[members[ats.iter().position(|&a| a == first).unwrap()]]
-            .checksum
-            .clone();
-        let span = base.end.max(base.at + base.width() as u64) - base.start.min(base.at);
-        if stride < span {
+        // The edges every slot of the run allows; the widest such range.
+        let in_run: Vec<usize> = (0..run)
+            .filter_map(|k| {
+                let at = first + u64::from(k) * stride;
+                members
+                    .iter()
+                    .copied()
+                    .find(|&m| found[m].checksum.at == at)
+            })
+            .collect();
+        let (mut s_lo, mut s_hi, mut e_lo, mut e_hi) = (i64::MIN, i64::MAX, i64::MIN, i64::MAX);
+        for &m in &in_run {
+            let (a, b, c, d) = edges(&found[m]);
+            s_lo = s_lo.max(a);
+            s_hi = s_hi.min(b);
+            e_lo = e_lo.max(c);
+            e_hi = e_hi.min(d);
+        }
+        if s_lo > s_hi || e_lo > e_hi {
             continue;
         }
+        let width = found[in_run[0]].checksum.width() as i64;
+        // Widest, but slots may not overlap.
+        let start_rel = s_lo;
+        let low = start_rel.min(0);
+        let end_rel = e_hi.min(low + stride as i64).max(e_lo);
+        if end_rel.max(width) - low > stride as i64 {
+            continue;
+        }
+        let mut base = found[in_run[0]].checksum.clone();
+        let at = base.at as i64;
+        base.start = (at + start_rel) as u64;
+        base.end = (at + end_rel) as u64;
+        let uncertain = if s_lo < s_hi {
+            Some(Span {
+                start: (at + s_lo) as u64,
+                end: (at + s_hi) as u64,
+            })
+        } else if e_lo < e_hi {
+            Some(Span {
+                start: (at + e_lo) as u64,
+                end: (at + e_hi) as u64,
+            })
+        } else {
+            None
+        };
         // Slots back to the first that fits the file, forward to the last.
         let fits = |offset: i64| {
             let low = base.start.min(base.at) as i64 + offset;
@@ -1233,6 +1328,7 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
             continue;
         }
         let mut checksum = shifted(low as i64);
+        let out_first = checksum.at;
         checksum.repeat = Some(Repeat {
             count,
             stride,
@@ -1262,7 +1358,14 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
             checksum,
             weak: false,
             ambiguous: false,
-            uncertain: None,
+            // Relative to the first slot covered.
+            uncertain: uncertain.map(|span| {
+                let by = (first as i64 - out_first as i64) as u64;
+                Span {
+                    start: span.start - by,
+                    end: span.end - by,
+                }
+            }),
             notes,
         });
     }
