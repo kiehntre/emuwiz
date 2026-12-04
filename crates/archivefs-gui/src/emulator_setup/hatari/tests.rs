@@ -133,7 +133,7 @@ fn hatari_missing_firmware_and_malformed_or_unproven_media_remain_explicit() {
         gather(unsupported, roots.clone())
             .error
             .unwrap()
-            .contains("ST and STX only")
+            .contains("ST, STX and MSA only")
     );
     let mut conflicting = selection;
     conflicting.platform = Some("Amiga".into());
@@ -297,4 +297,151 @@ fn hatari_controller_report_shows_joystick_modes_without_button_claims() {
     assert_eq!(disabled.state, ControllerState::NoActiveSettings);
 
     assert_eq!(report_for("").state, ControllerState::Unknown);
+}
+
+#[test]
+fn hatari_local_route_is_refused_once_the_catalogue_has_evidence() {
+    use crate::emulator_setup::hatari_dat::CatalogueVerdict;
+    let (_temp, selection, roots) = fixture();
+    // No catalogue evidence: the labelled-unverified local route works.
+    let allowed = gather_checked(
+        selection.clone(),
+        roots.clone(),
+        &CatalogueVerdict::FallbackAllowed,
+        &|_| Vec::new(),
+    );
+    assert!(allowed.error.is_none(), "{:?}", allowed.error);
+    assert!(allowed.launch_request().is_some());
+    // The catalogue says it is part of a set (or stale, foreign, conflicting):
+    // no local route, no request.
+    let blocked = gather_checked(
+        selection.clone(),
+        roots.clone(),
+        &CatalogueVerdict::Blocked("Disk 1 of a numbered set.".into()),
+        &|_| Vec::new(),
+    );
+    assert!(blocked.error.as_deref().unwrap().contains("not offered"));
+    assert!(blocked.profiles.is_empty() && blocked.launch_request().is_none());
+    // A catalogue-verified disk never takes the unverified local key.
+    let identity = archivefs_core::dat::tosec_disk_identity::TosecDiskLaunchIdentity {
+        platform: archivefs_core::dat::tosec_disk_identity::TosecDiskPlatform::AtariSt,
+        game_key: "tosec-st-sha1:00".into(),
+        source_id: "tosec-st".into(),
+        source_revision: "r".into(),
+        catalogue_sha256: "0".repeat(64),
+        entry_name: "Orbit".into(),
+        matched_algorithm: "SHA-1".into(),
+        matched_value: "00".into(),
+        standalone: archivefs_core::dat::amiga_adf_identity::StandaloneEvidence::TosecSingleMedium,
+    };
+    let verified = gather_checked(
+        selection,
+        roots,
+        &CatalogueVerdict::Verified(Box::new(identity)),
+        &|_| Vec::new(),
+    );
+    assert!(
+        verified
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("verified catalogue route")
+    );
+    assert!(verified.launch_request().is_none());
+}
+
+#[test]
+fn hatari_local_route_accepts_a_valid_msa_and_refuses_a_malformed_one() {
+    let (temp, mut selection, roots) = fixture();
+    let msa = temp.path().join("Orbit.msa");
+    let mut bytes = Vec::new();
+    for value in [0x0E0F_u16, 9, 1, 0, 79] {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    for record in 0..160_u32 {
+        bytes.extend_from_slice(&(9_u16 * 512).to_be_bytes());
+        bytes.extend((0..9 * 512).map(|i| (i + record) as u8));
+    }
+    fs::write(&msa, &bytes).unwrap();
+    selection.path = msa.clone();
+    let snapshot = gather(selection.clone(), roots.clone());
+    assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+    assert!(snapshot.launch_request().is_some());
+    bytes.push(0);
+    fs::write(&msa, &bytes).unwrap();
+    assert!(
+        gather(selection, roots)
+            .error
+            .unwrap()
+            .contains("did not validate")
+    );
+}
+
+#[test]
+fn hatari_tos_reference_from_a_firmware_dat_verifies_and_unknown_stays_unverified() {
+    let (temp, selection, roots) = fixture();
+    let tos = temp.path().join("config/hatari/tos104.img");
+    let bytes = fs::read(&tos).unwrap();
+    let hex = |digest: &[u8]| {
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    use sha1::Digest as _;
+    let dat = temp
+        .path()
+        .join("Atari ST - Firmware (TOSEC-v2025-01-15_CM).dat");
+    fs::write(
+        &dat,
+        format!(
+            r#"<?xml version="1.0"?><datafile><header><name>Atari ST - Firmware</name><description>Atari ST - Firmware (TOSEC-v2025-01-15)</description><category>TOSEC</category><version>2025-01-15</version></header><game name="TOS v1.04 (1989)(Atari)(UK)"><description>TOS v1.04 (1989)(Atari)(UK)</description><rom name="TOS v1.04 (1989)(Atari)(UK).img" size="{}" md5="{}" sha1="{}"/></game></datafile>"#,
+            bytes.len(),
+            hex(&md5::Md5::digest(&bytes)),
+            hex(&sha1::Sha1::digest(&bytes)),
+        ),
+    )
+    .unwrap();
+    let references = crate::emulator_setup::hatari_dat::tos_references_from(&tos, &[dat]);
+    assert_eq!(references.len(), 1, "exact firmware DAT match");
+    let verified = gather_checked(
+        selection.clone(),
+        roots.clone(),
+        &crate::emulator_setup::hatari_dat::CatalogueVerdict::FallbackAllowed,
+        &|_| references.clone(),
+    );
+    assert_eq!(
+        verified.profiles[0].inspection.health.tos.health,
+        patch_manager::HatariTosHealth::Verified
+    );
+    // Unknown TOS (no firmware DAT entry) stays PresentUnverified.
+    assert!(crate::emulator_setup::hatari_dat::tos_references_from(&tos, &[]).is_empty());
+    let unknown = gather(selection, roots);
+    assert_eq!(
+        unknown.profiles[0].inspection.health.tos.health,
+        patch_manager::HatariTosHealth::PresentUnverified
+    );
+}
+
+#[test]
+fn hatari_catalogue_verdict_fails_closed_on_an_unreadable_catalogue() {
+    use crate::emulator_setup::hatari_dat::{CatalogueVerdict, verdict_at};
+    let (temp, selection, _roots) = fixture();
+    let config = temp.path().join("dat-sources.toml");
+    // No library catalogue at all: nothing can be saved about the disk.
+    assert_eq!(
+        verdict_at(
+            &temp.path().join("absent.sqlite3"),
+            &config,
+            &selection.path
+        ),
+        CatalogueVerdict::FallbackAllowed
+    );
+    // A catalogue that exists but cannot be read never reads as "no evidence".
+    let broken = temp.path().join("library.sqlite3");
+    fs::write(&broken, b"not a database").unwrap();
+    assert!(matches!(
+        verdict_at(&broken, &config, &selection.path),
+        CatalogueVerdict::Blocked(_)
+    ));
 }

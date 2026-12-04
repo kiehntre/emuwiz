@@ -260,9 +260,31 @@ impl ReadinessSources<'_> {
             identity_status = inputs.identity.clone();
         }
 
-        // Read-only Atari ST setup/media projection has no typed launch request.
-        // Preserve stronger/conflicting identities and keep this separate from
-        // canonical game identity, verification and the executable Plan lane.
+        // An Atari ST disk with an exact TOSEC match proving a single-medium
+        // game takes the planner lane: the identity (AtariST + AtariStTitle)
+        // comes only from that catalogue match, and Hatari is a planner
+        // candidate whose Play request re-derives it at click time.
+        let hatari_dat = matches!(
+            identity_status,
+            archivefs_core::launch::CanonicalIdentityStatus::Unknown
+        )
+        .then(|| {
+            focused.and_then(|path| {
+                crate::emulator_setup::hatari_dat::launch_inputs(
+                    path,
+                    focused_record.and_then(|r| r.mount_plan.archive.identity.platform.as_deref()),
+                )
+            })
+        })
+        .flatten();
+        if let Some(inputs) = &hatari_dat {
+            identity_status = inputs.identity.clone();
+        }
+
+        // Otherwise the local Atari ST media route (labelled unverified, its
+        // own snapshot and typed request). Preserve stronger/conflicting
+        // identities; the snapshot itself refuses when the catalogue holds
+        // evidence about this disk that is not a verified game.
         if matches!(
             identity_status,
             archivefs_core::launch::CanonicalIdentityStatus::Unknown
@@ -270,7 +292,7 @@ impl ReadinessSources<'_> {
             && (path
                 .extension()
                 .and_then(|x| x.to_str())
-                .is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "st" | "stx"))
+                .is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "st" | "stx" | "msa"))
                 || selected_game_identity_report.is_some_and(|r| {
                     r.platform == archivefs_core::game_identity::IdentityPlatform::AtariST
                 }))
@@ -1125,6 +1147,7 @@ impl ReadinessSources<'_> {
                 .chain(flycast_standalone_profiles)
                 .chain(amiga_whdload_profiles)
                 .chain(amiga_adf_profiles)
+                .chain(hatari_dat.map(|inputs| inputs.profiles).unwrap_or_default())
                 .collect();
 
         if let Some(context) = &vice_context {

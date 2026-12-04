@@ -42,7 +42,7 @@ const WARNING_TOLERANT: [&str; 4] = ["azahar", "vita3k", "xroar", "shadps4"];
 
 /// Wording only: adapters with no request builder at all, as opposed to a
 /// builder that declined this game.
-const NO_BUILDER: [&str; 5] = ["mesen", "snes9x", "hatari", "fbneo", "fuse"];
+const NO_BUILDER: [&str; 4] = ["mesen", "snes9x", "fbneo", "fuse"];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RouteVerdict {
