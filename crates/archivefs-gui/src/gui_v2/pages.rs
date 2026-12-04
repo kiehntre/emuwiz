@@ -390,6 +390,8 @@ impl App {
                 {
                     job.request_cancel();
                 }
+                // Pause for a running scan; a paused scan's line and Resume.
+                self.show_scan_pause(ui);
                 let failed = self.activity.failed();
                 if failed > 0
                     && ui

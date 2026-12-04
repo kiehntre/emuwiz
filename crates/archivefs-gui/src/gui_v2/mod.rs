@@ -139,6 +139,7 @@ mod save_snapshots;
 mod save_state_guidance;
 mod saves_states;
 mod scan_history;
+mod scan_pause;
 #[cfg(test)]
 mod scummvm_journey_tests;
 mod session_tracking;
@@ -468,6 +469,8 @@ pub(super) struct App {
     review: identity_review_page::ReviewUi,
     game_dat_check: game_dat_check::State,
     saved_recheck: saved_recheck::State,
+    /// Pause and Resume for the folder scan.
+    scan_pause: scan_pause::ScanPause,
     auto_identify: auto_identify::State,
     folder_check: folder_check::State,
     hasheous_check: hasheous_check::State,
@@ -632,6 +635,7 @@ impl App {
             review: Default::default(),
             game_dat_check: Default::default(),
             saved_recheck: Default::default(),
+            scan_pause: Default::default(),
             auto_identify: Default::default(),
             folder_check: Default::default(),
             hasheous_check: Default::default(),
@@ -888,6 +892,8 @@ impl App {
     /// Applies a finished library load or scan: the catalogue, the
     /// routes that name games, and the one Activity outcome for the job.
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
+        self.scan_pause
+            .library_arrived(library.scan_stopped_at.as_ref());
         // One settle per job: a scan that skipped
         // unreadable folders is "Needs attention",
         // never a plain success (Night Watch S06-06).
@@ -950,6 +956,11 @@ impl App {
         self.index_job = None;
     }
     fn load(&mut self, scan: bool) {
+        self.load_from(scan, None);
+    }
+
+    /// `resume`: scan only what a paused scan left (see `scan_pause`).
+    fn load_from(&mut self, scan: bool, resume: Option<archivefs_core::ScanStoppedAt>) {
         if self.load_job.is_some() {
             return;
         }
@@ -1011,7 +1022,7 @@ impl App {
             Command::Load {
                 scan,
                 cancel,
-                resume: None,
+                resume,
             },
         ) {
             // load_job keeps its existing contract (the refused job stays
@@ -1022,6 +1033,8 @@ impl App {
             if let Some(workflows) = &mut self.native_workflows {
                 workflows.app.external_catalogue_writer_busy = false;
             }
+        } else if scan {
+            self.scan_pause.scan_started();
         }
     }
     /// Whether the embedded native app is writing the catalogue (a Sources
@@ -2599,6 +2612,7 @@ impl App {
                                 self.finish_folder_systems(Err(error.clone()));
                             }
                             if was_load_job {
+                                self.scan_pause.scan_failed();
                                 self.library_load_failed(&error);
                             }
                             if self

@@ -94,6 +94,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         game_dat_check: Default::default(),
         session_checks: (None, None),
         saved_recheck: Default::default(),
+        scan_pause: Default::default(),
         auto_identify: Default::default(),
         folder_check: Default::default(),
         hasheous_check: Default::default(),

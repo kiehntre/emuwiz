@@ -361,7 +361,7 @@ impl State {
             );
         }
         if self.stopped_for_session {
-            return "Stopped until EmuWiz is opened again. Finished results are kept.".into();
+            return "Paused. Finished results are kept; Resume carries on with the games that are left. It also starts again by itself the next time EmuWiz opens.".into();
         }
         if let Some(problem) = &self.problem {
             return format!("Waiting to try again: {problem}");
@@ -402,10 +402,10 @@ impl State {
             }
             if self.enabled {
                 if self.busy() && !self.stopped_for_session {
-                    if ui.small_button("Stop for now").clicked() {
+                    if ui.small_button("Pause").clicked() {
                         self.stop_for_session();
                     }
-                } else if self.stopped_for_session && ui.small_button("Start again").clicked() {
+                } else if self.stopped_for_session && ui.small_button("Resume").clicked() {
                     self.resume(now);
                 }
             }
