@@ -21,6 +21,7 @@ impl Fixture {
         let roots = Snes9xSaveRoots {
             data_dir: root.join("data"),
             user_config_home: Some(root.join("user-config")),
+            backup_settings: root.join("emuwiz-config/save-backups.json"),
             home: Some(root.join("home")),
         };
         Self {
@@ -1331,6 +1332,328 @@ fn an_unreadable_clock_of_emuwizs_refuses_the_import() {
     assert_eq!(fs::read(&inside).unwrap(), b"v1", "nothing written");
     assert!(fs::symlink_metadata(&inside_rtc).unwrap().is_symlink());
     assert_eq!(fs::read(&elsewhere).unwrap(), b"clock");
+}
+
+/// Keeps EmuWiz's current battery save as a save-choice snapshot.
+fn kept_save_choice(f: &Fixture, beside: &Path, inside: &Path) -> PathBuf {
+    let pair = Pair {
+        name: "Game (USA).srm".into(),
+        outside: beside.to_path_buf(),
+        inside: inside.to_path_buf(),
+        save_dir: inside.parent().unwrap().to_path_buf(),
+    };
+    let made = keep_a_copy(&pair, "snes:abc", &f.roots, &closed(f), None).unwrap();
+    prune_save_choices(
+        &f.roots,
+        &f.roots.data_dir.join("snapshots"),
+        std::slice::from_ref(&made),
+    );
+    made.storage_path
+}
+
+/// Overwrites the kept save inside a snapshot, so it no longer verifies.
+fn damage(snapshot: &Path, kept: &[u8]) {
+    let file = walk(snapshot)
+        .into_iter()
+        .find(|p| fs::read(p).unwrap() == kept)
+        .unwrap();
+    fs::write(file, b"damaged").unwrap();
+}
+
+#[test]
+fn a_kept_save_that_no_longer_verifies_is_not_offered() {
+    use crate::save_library::pre_cheat::{CataloguedGame, backups_for_catalogued_game};
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    let snapshot = kept_save_choice(&f, &beside, &inside);
+    let game = CataloguedGame {
+        content: f.rom.clone(),
+        platform: Some("SNES".into()),
+        verified_sha256: Some("snes:abc".into()),
+    };
+    let listed = || backups_for_catalogued_game(&f.roots.data_dir.join("snapshots"), &game);
+    assert_eq!(listed().len(), 1, "a whole one is offered");
+    damage(&snapshot, b"v1");
+    assert!(listed().is_empty(), "a damaged one is never offered");
+    assert!(snapshot.exists(), "nor removed");
+}
+
+#[test]
+fn only_the_newest_save_choice_backups_of_a_game_are_kept_as_the_person_chose() {
+    use crate::save_snapshots::destination::{self, DEFAULT_SAVE_CHOICE_KEEP};
+    use crate::save_snapshots::history::list_snapshots;
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    let whole = || {
+        list_snapshots(&f.roots.data_dir.join("snapshots"))
+            .snapshots
+            .into_iter()
+            .filter(|s| crate::save_snapshots::verify_snapshot(s).is_ok())
+            .count()
+    };
+    let damaged = kept_save_choice(&f, &beside, &inside);
+    damage(&damaged, b"v1");
+    // One a restore used: its receipt names it.
+    fs::write(&inside, b"restored one").unwrap();
+    let restored = kept_save_choice(&f, &beside, &inside);
+    let receipts = f.roots.data_dir.join("restore-receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    let id = restored.file_name().unwrap().to_str().unwrap();
+    fs::write(
+        receipts.join("t1.json"),
+        format!(r#"{{"snapshot_id": "{id}"}}"#),
+    )
+    .unwrap();
+    let mut newest = restored.clone();
+    for n in 0..DEFAULT_SAVE_CHOICE_KEEP + 2 {
+        fs::write(&inside, format!("v{n}")).unwrap();
+        newest = kept_save_choice(&f, &beside, &inside);
+    }
+    assert_eq!(
+        whole(),
+        DEFAULT_SAVE_CHOICE_KEEP + 1,
+        "the newest 10, and the one a restore used"
+    );
+    assert!(newest.exists(), "the one just made stays");
+    assert!(restored.exists(), "one a restore used stays");
+    assert!(damaged.exists(), "a damaged one is left alone");
+
+    // Unlimited: nothing more is removed.
+    let unlimited = destination::Settings {
+        save_choice_keep: None,
+        ..destination::Settings::default()
+    };
+    destination::store(&f.roots.backup_settings, &unlimited).unwrap();
+    for n in 0..3 {
+        fs::write(&inside, format!("more {n}")).unwrap();
+        kept_save_choice(&f, &beside, &inside);
+    }
+    assert_eq!(whole(), DEFAULT_SAVE_CHOICE_KEEP + 4);
+}
+
+#[test]
+fn a_save_and_its_clock_are_one_restore_point_kept_or_removed_together() {
+    use crate::save_snapshots::destination;
+    use crate::save_snapshots::history::list_snapshots;
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    let two = destination::Settings {
+        save_choice_keep: Some(2),
+        ..destination::Settings::default()
+    };
+    destination::store(&f.roots.backup_settings, &two).unwrap();
+    let clock = inside.with_extension("rtc");
+    let pair = |inside: &Path| Pair {
+        name: inside.file_name().unwrap().to_os_string(),
+        outside: beside.with_extension(inside.extension().unwrap()),
+        inside: inside.to_path_buf(),
+        save_dir: inside.parent().unwrap().to_path_buf(),
+    };
+    // One save choice: the battery save, then its clock, then one pruning.
+    let choice = |n: usize| {
+        fs::write(&inside, format!("save {n}")).unwrap();
+        fs::write(&clock, format!("clock {n}")).unwrap();
+        let save = keep_a_copy(&pair(&inside), "snes:abc", &f.roots, &closed(&f), None).unwrap();
+        let kept_clock = keep_a_copy(
+            &pair(&clock),
+            "snes:abc",
+            &f.roots,
+            &closed(&f),
+            Some(&save),
+        )
+        .unwrap();
+        let made = [save.clone(), kept_clock.clone()];
+        prune_save_choices(&f.roots, &f.roots.data_dir.join("snapshots"), &made);
+        (save.storage_path, kept_clock.storage_path)
+    };
+    let first = choice(1);
+    let second = choice(2);
+    let third = choice(3);
+    let left = list_snapshots(&f.roots.data_dir.join("snapshots")).snapshots;
+    assert_eq!(
+        left.len(),
+        4,
+        "two restore points, each a save and its clock"
+    );
+    assert!(!first.0.exists() && !first.1.exists(), "removed together");
+    for kept in [second, third] {
+        assert!(kept.0.exists() && kept.1.exists(), "kept together");
+    }
+
+    // Retention 1: the current choice is the one restore point, whole.
+    let one = destination::Settings {
+        save_choice_keep: Some(1),
+        ..destination::Settings::default()
+    };
+    destination::store(&f.roots.backup_settings, &one).unwrap();
+    let fourth = choice(4);
+    assert!(fourth.0.exists() && fourth.1.exists());
+    assert_eq!(
+        list_snapshots(&f.roots.data_dir.join("snapshots"))
+            .snapshots
+            .len(),
+        2
+    );
+}
+
+/// A fixture for retention: a limit of one restore point, and a way to keep
+/// a save choice (battery save and clock) for a game without pruning.
+fn keep_choice(f: &Fixture, game: &str, n: usize) -> [crate::save_snapshots::SaveSnapshot; 2] {
+    let beside = f.rom.with_extension("srm");
+    let saves = prepare_snes9x_saves(&f.exe("snes9x-gtk"), &f.rom, game, &f.roots)
+        .unwrap()
+        .unwrap();
+    let inside = saves.save_dir.join("Game (USA).srm");
+    let clock = inside.with_extension("rtc");
+    let pair = |inside: &Path| Pair {
+        name: inside.file_name().unwrap().to_os_string(),
+        outside: beside.with_extension(inside.extension().unwrap()),
+        inside: inside.to_path_buf(),
+        save_dir: inside.parent().unwrap().to_path_buf(),
+    };
+    fs::write(&inside, format!("save {game} {n}")).unwrap();
+    fs::write(&clock, format!("clock {game} {n}")).unwrap();
+    let save = keep_a_copy(&pair(&inside), game, &f.roots, &closed(f), None).unwrap();
+    let kept_clock = keep_a_copy(&pair(&clock), game, &f.roots, &closed(f), Some(&save)).unwrap();
+    [save, kept_clock]
+}
+
+fn keep_one_restore_point(f: &Fixture) {
+    use crate::save_snapshots::destination;
+    let one = destination::Settings {
+        save_choice_keep: Some(1),
+        ..destination::Settings::default()
+    };
+    destination::store(&f.roots.backup_settings, &one).unwrap();
+}
+
+/// Codex P1 on #754: a restore point whose other half cannot be listed is
+/// never thinned out. Owner 2026-12-04: only that game is paused.
+#[test]
+fn an_unreadable_kept_save_pauses_retention_for_its_own_game_only() {
+    use crate::save_snapshots::history::list_snapshots;
+    let f = Fixture::new();
+    keep_one_restore_point(&f);
+    let snapshots = f.roots.data_dir.join("snapshots");
+    let older = keep_choice(&f, "snes:abc", 1);
+    // The older restore point's clock half can no longer be listed.
+    let manifest = older[1].storage_path.join("manifest.json");
+    let whole = fs::read(&manifest).unwrap();
+    fs::write(&manifest, b"{ not a manifest").unwrap();
+    let newer = keep_choice(&f, "snes:abc", 2);
+    let other_older = keep_choice(&f, "snes:other", 1);
+    let other_newer = keep_choice(&f, "snes:other", 2);
+
+    let paused = try_prune_save_choices(&f.roots, &snapshots, &newer).unwrap_err();
+    assert_eq!(
+        paused.game.as_deref(),
+        older[0].storage_path.parent(),
+        "this game only"
+    );
+    let notice = paused.notice();
+    assert!(
+        notice.contains(older[1].storage_path.to_str().unwrap()),
+        "the unreadable one is named: {notice}"
+    );
+    assert!(notice.contains("Other games are cleared as usual"));
+    assert_eq!(prune_save_choices(&f.roots, &snapshots, &newer), 0);
+    for half in older.iter().chain(&newer) {
+        assert!(half.storage_path.exists(), "nothing was removed");
+    }
+    assert_eq!(
+        fs::read(&manifest).unwrap(),
+        b"{ not a manifest",
+        "nor repaired"
+    );
+
+    // Another game is thinned as usual meanwhile.
+    assert_eq!(
+        try_prune_save_choices(&f.roots, &snapshots, &other_newer),
+        Ok(2)
+    );
+    assert!(other_older.iter().all(|half| !half.storage_path.exists()));
+    assert!(other_newer.iter().all(|half| half.storage_path.exists()));
+    assert!(older.iter().all(|half| half.storage_path.exists()));
+
+    // Readable again, this game's older restore point goes, whole.
+    fs::write(&manifest, whole).unwrap();
+    assert_eq!(try_prune_save_choices(&f.roots, &snapshots, &newer), Ok(2));
+    assert!(older.iter().all(|half| !half.storage_path.exists()));
+    assert!(newer.iter().all(|half| half.storage_path.exists()));
+    assert!(list_snapshots(&snapshots).warnings.is_empty());
+}
+
+#[test]
+fn an_unreadable_part_no_game_can_be_given_pauses_retention_for_every_game() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    keep_one_restore_point(&f);
+    let snapshots = f.roots.data_dir.join("snapshots");
+    let older = keep_choice(&f, "snes:abc", 1);
+    let newer = keep_choice(&f, "snes:abc", 2);
+    // A whole game folder that cannot be read is still one game's: this game
+    // is not paused by it.
+    let other = keep_choice(&f, "snes:other", 1);
+    let other_dir = other[0].storage_path.parent().unwrap().to_path_buf();
+    fs::set_permissions(&other_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = fs::read_dir(&other_dir).is_err();
+    let pruned = try_prune_save_choices(&f.roots, &snapshots, &newer);
+    fs::set_permissions(&other_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    if unreadable {
+        assert_eq!(pruned, Ok(2), "the other game's folder is the other game's");
+        assert!(older.iter().all(|half| !half.storage_path.exists()));
+    }
+    assert!(other.iter().all(|half| half.storage_path.exists()));
+
+    // The kept saves are not directly under the folder being cleared, so no
+    // game folder can be told apart: nothing is removed anywhere.
+    let older = keep_choice(&f, "snes:abc", 3);
+    let newest = keep_choice(&f, "snes:abc", 4);
+    fs::write(older[1].storage_path.join("manifest.json"), b"{").unwrap();
+    let paused = try_prune_save_choices(&f.roots, &f.roots.data_dir, &newest).unwrap_err();
+    assert_eq!(paused.game, None);
+    assert!(paused.notice().contains("for every game"));
+    for half in older.iter().chain(&newest).chain(&newer) {
+        assert!(half.storage_path.exists(), "nothing was removed");
+    }
+}
+
+#[test]
+fn a_retention_pause_is_told_once_and_again_only_after_it_changes() {
+    let f = Fixture::new();
+    keep_one_restore_point(&f);
+    let snapshots = f.roots.data_dir.join("snapshots");
+    let older = keep_choice(&f, "snes:abc", 1);
+    let manifest = older[1].storage_path.join("manifest.json");
+    let whole = fs::read(&manifest).unwrap();
+    fs::write(&manifest, b"{ not a manifest").unwrap();
+    let newer = keep_choice(&f, "snes:abc", 2);
+    let told = |made: &[crate::save_snapshots::SaveSnapshot]| {
+        try_prune_save_choices(&f.roots, &snapshots, made)
+            .err()
+            .and_then(|paused| paused.new_notice(&f.roots))
+    };
+    let first = told(&newer).expect("told the first time");
+    assert!(first.contains("Nothing was deleted"), "{first}");
+    assert_eq!(told(&newer), None, "not told again for the same pause");
+    let newest = keep_choice(&f, "snes:abc", 3);
+    assert_eq!(told(&newest), None, "nor at the next save choice");
+
+    // The same pause through the launch path reaches Blue's queue never.
+    let me = older[1].storage_path.to_str().unwrap();
+    assert_eq!(prune_save_choices(&f.roots, &snapshots, &newest), 0);
+    assert!(!take_retention_notices().iter().any(|n| n.contains(me)));
+
+    // Cleared up and then broken again: that is a new pause, told once more,
+    // this time through the queue Blue reads.
+    fs::write(&manifest, &whole).unwrap();
+    assert_eq!(told(&newest), None);
+    assert!(!older[0].storage_path.exists(), "clearing resumed");
+    let again = keep_choice(&f, "snes:abc", 4);
+    fs::write(newest[1].storage_path.join("manifest.json"), b"{").unwrap();
+    assert_eq!(prune_save_choices(&f.roots, &snapshots, &again), 0);
+    let other = newest[1].storage_path.to_str().unwrap();
+    assert!(take_retention_notices().iter().any(|n| n.contains(other)));
 }
 
 #[test]

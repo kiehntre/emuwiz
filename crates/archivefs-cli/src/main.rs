@@ -111,6 +111,7 @@ mod retroarch_cheat_sources;
 mod rom_organise;
 mod romm_identity;
 mod saves;
+mod subcommand_help;
 #[cfg(target_os = "linux")]
 mod transform;
 
@@ -193,6 +194,11 @@ fn startup_registration(cli: &CliArgs) -> StartupRegistration {
 /// writes nothing. `transform` is read-only except `apply` and `recover`,
 /// which move files and write the library database.
 fn is_read_only_invocation(cli: &CliArgs) -> bool {
+    // Asking for help runs nothing (see `subcommand_help`), whatever the
+    // subcommand would otherwise do.
+    if subcommand_help::help_flag_present(&cli.args) {
+        return true;
+    }
     if cli.command == "transform" {
         return transform::is_read_only(&cli.args);
     }
@@ -231,7 +237,8 @@ fn main() -> ExitCode {
     // falls back to writing the data directory: without a private runtime
     // registry it runs unregistered, and a concurrent EmuWiz then pauses
     // organising, renaming and Undo (fails closed) until it ends.
-    let _sealed_writer = match startup_registration(&parse_cli_args(env::args().skip(1))) {
+    let cli = parse_cli_args(env::args().skip(1));
+    let _sealed_writer = match startup_registration(&cli) {
         StartupRegistration::Reader => writer_gate::register_reader_at_startup()
             .map_err(|error| {
                 REGISTRATION_NOTE.with(|note| *note.borrow_mut() = Some(error));
@@ -244,15 +251,46 @@ fn main() -> ExitCode {
             })
             .ok(),
     };
-    if env::args().nth(1).as_deref() == Some("--r2-operator") {
-        return archivefs_cli::r2_operator::dispatch(&env::args().skip(2).collect::<Vec<_>>());
-    }
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            // Never panics, as in StderrLogger::log.
+    help_or_dispatch(cli, &mut std::io::stdout(), |cli| {
+        if env::args().nth(1).as_deref() == Some(subcommand_help::R2_OPERATOR) {
+            return archivefs_cli::r2_operator::dispatch(&env::args().skip(2).collect::<Vec<_>>());
+        }
+        match run(cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                // Never panics, as in StderrLogger::log.
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "emuwiz-cli: {error}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+/// The one gate every command line passes before any subcommand can run:
+/// with `--help` or `-h` among a subcommand's arguments (before a literal
+/// `--`) only help is written to `out` and `dispatch` is never called.
+fn help_or_dispatch(
+    cli: CliArgs,
+    out: &mut dyn std::io::Write,
+    dispatch: impl FnOnce(CliArgs) -> ExitCode,
+) -> ExitCode {
+    use subcommand_help::HelpRequest;
+    match subcommand_help::requested(&cli.command, &cli.args) {
+        HelpRequest::None => dispatch(cli),
+        HelpRequest::Subcommand(index) => {
+            let entry = &subcommand_help::SUBCOMMANDS[index];
+            subcommand_help::write_text(out, &subcommand_help::text(entry));
+            ExitCode::SUCCESS
+        }
+        HelpRequest::UnknownCommand => {
             use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "emuwiz-cli: {error}");
+            let _ = writeln!(
+                std::io::stderr(),
+                "emuwiz-cli: unknown command '{}'; nothing was run. `emuwiz-cli help` lists \
+                 every command.",
+                cli.command
+            );
             ExitCode::FAILURE
         }
     }
@@ -350,8 +388,7 @@ fn explain_config_load_error(error: ArchiveFsError) -> Box<dyn std::error::Error
     error.into()
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = parse_cli_args(env::args().skip(1));
+fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     init_logging(cli.log_level);
     if let Some(reason) = REGISTRATION_NOTE.with(|note| note.borrow_mut().take()) {
         log::info!(
@@ -6196,6 +6233,8 @@ fn print_help() {
     println!("  -v, --verbose  Show operational logs");
     println!("  --debug        Show diagnostic logs");
     println!();
+    println!("`emuwiz-cli <command> --help` (or -h) prints that command's help and runs nothing.");
+    println!();
     println!("Commands:");
     println!("{}", read_only_status::HELP);
     println!("{}", diagnose_launch::HELP);
@@ -7720,6 +7759,84 @@ mod tests {
         assert_eq!(
             parse_cli_args(["-h"].into_iter().map(str::to_string)).command,
             "-h"
+        );
+    }
+
+    fn cli_for(args: &[&str]) -> CliArgs {
+        parse_cli_args(args.iter().map(|arg| (*arg).to_string()))
+    }
+
+    #[test]
+    fn help_flag_never_reaches_any_subcommand() {
+        // The dispatcher panics: the test passes only because the gate
+        // returns before it for every registered subcommand.
+        for entry in subcommand_help::SUBCOMMANDS {
+            for args in [
+                &["--help"][..],
+                &["-h"],
+                &["apply", "--confirm", "--yes", "--help"],
+                &["-h", "--", "name"],
+            ] {
+                for globals in [&[][..], &["--debug"], &["-v"]] {
+                    let line = [globals, &[entry.name], args].concat();
+                    let cli = cli_for(&line);
+                    assert_eq!(
+                        startup_registration(&cli),
+                        StartupRegistration::Reader,
+                        "{line:?}"
+                    );
+                    let mut out = Vec::new();
+                    let code = help_or_dispatch(cli, &mut out, |cli| {
+                        panic!("{} was dispatched for help", cli.command)
+                    });
+                    assert_eq!(code, ExitCode::SUCCESS, "{line:?}");
+                    let out = String::from_utf8(out).unwrap();
+                    assert!(out.contains(entry.name), "{line:?}: {out}");
+                    assert!(out.contains(entry.summary), "{line:?}: {out}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn help_flag_after_an_unknown_command_dispatches_nothing() {
+        let mut out = Vec::new();
+        let code = help_or_dispatch(cli_for(&["no-such-command", "--help"]), &mut out, |_| {
+            panic!("an unknown command was dispatched for help")
+        });
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn arguments_without_a_help_flag_or_after_double_dash_are_dispatched_unchanged() {
+        for line in [
+            &["mount-one", "--", "--help"][..],
+            &["continuity", "snapshot", "--", "-h"],
+            &["library-find", "help"],
+            &["scan"],
+            &["--debug", "status", "--json"],
+            &["--help"],
+            &["-h"],
+            &["help", "--help"],
+            &["--version", "--help"],
+        ] {
+            let cli = cli_for(line);
+            let expected = cli.clone();
+            let mut seen = None;
+            let mut out = Vec::new();
+            let code = help_or_dispatch(cli, &mut out, |cli| {
+                seen = Some(cli);
+                ExitCode::from(7)
+            });
+            assert_eq!(code, ExitCode::from(7), "{line:?}");
+            assert_eq!(seen, Some(expected), "{line:?}");
+            assert!(out.is_empty(), "{line:?}");
+        }
+        // A writer stays a writer when the help flag is only a file name.
+        assert_eq!(
+            startup_registration(&cli_for(&["mount-one", "--", "--help"])),
+            StartupRegistration::Writer
         );
     }
 
