@@ -367,7 +367,7 @@ impl StandaloneEmulator for XemuEmulator {
                 arguments.push("-snapshot".into());
                 environment.push(("TMPDIR".into(), scratch.into()));
                 self.notes.push(NO_KEEPING.into());
-                base
+                base.clone()
             }
         };
         let settings = format!(
