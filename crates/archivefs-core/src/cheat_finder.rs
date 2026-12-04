@@ -9,6 +9,7 @@ pub mod cheat_store;
 pub mod core_ram;
 pub mod disc_key;
 pub mod finder;
+pub mod gdb_remote;
 pub mod kept_log;
 pub mod lane;
 pub mod leftovers;
