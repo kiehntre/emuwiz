@@ -77,14 +77,13 @@ impl<S: Read + Write> XemuBackend<S> {
                 ram / (1024 * 1024)
             )));
         }
-        let measured = |value| Attr::new(value, Provenance::Measured);
         let region = Region {
             id: RegionId(0),
             start: 0,
             len: ram,
-            domain: measured(MemoryDomain::SystemRam),
-            bank: measured(BankIdentity::Fixed),
-            kind: measured(MemoryKind::Ram),
+            domain: Attr::new(MemoryDomain::SystemRam, Provenance::Measured),
+            bank: Attr::new(BankIdentity::Fixed, Provenance::Measured),
+            kind: Attr::new(MemoryKind::Ram, Provenance::Measured),
             byte_order: Attr::new(ByteOrder::Little, Provenance::Source),
             writable: Attr::new(Writability::Unknown, Provenance::NotReported),
             block_size: Some(MAX_READ as u64),
