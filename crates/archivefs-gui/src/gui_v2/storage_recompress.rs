@@ -193,7 +193,7 @@ pub(super) fn result_lines(done: &Done) -> Vec<String> {
     let receipt = &done.receipt;
     let smaller = bytes(receipt.saved_bytes.max(0) as u64);
     let mut lines = vec![format!(
-        "Verified: the RVZ restores to the identical original ({} → {}).",
+        "Verified: the RVZ restores to the identical original (original {}, RVZ {}).",
         bytes(receipt.source_bytes),
         bytes(receipt.output_bytes)
     )];
