@@ -4,6 +4,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use std::{
+    collections::BTreeMap,
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
 };

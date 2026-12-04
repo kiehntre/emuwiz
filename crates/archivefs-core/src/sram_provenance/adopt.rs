@@ -27,6 +27,7 @@
 //! confirmed save is simply untracked there, as before.
 
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 const CANDIDATE: &str = "candidate";
 const ADOPTION: &str = "adoption";
@@ -161,7 +162,7 @@ impl Claims {
             games: BTreeMap::new(),
             tracked: BTreeSet::new(),
         };
-        let mut note = |claims: &mut Self, context: &Context, artifact: &Object| {
+        let note = |claims: &mut Self, context: &Context, artifact: &Object| {
             claims
                 .games
                 .entry(artifact.path.clone())
