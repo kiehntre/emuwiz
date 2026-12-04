@@ -446,6 +446,30 @@ mod tests {
         assert!(!shown.contains("VICE"));
     }
 
+    /// Amstrad CPC and Atari ST POKE files beside a game are read and shown
+    /// in Blue as candidates, with the honest "preview only" emulator line.
+    #[test]
+    fn cpc_and_atari_st_poke_files_are_listed_as_preview_only_candidates() {
+        for (platform, text, emulator) in [
+            ("Amstrad CPC", "POKE &4000,0\nPOKE &4001,&C9\n", "Caprice32"),
+            ("Atari ST", "POKE $1A2B4,9\n", "Hatari"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("game.pok"), text).unwrap();
+            let report = report_for(dir.path(), platform).unwrap().unwrap();
+            let context = egui::Context::default();
+            let shown = texts(&context, |ui| render(ui, &Ok(Some(report)))).join(" ");
+            assert!(shown.contains("Unverified candidates"), "{shown}");
+            assert!(
+                shown.contains(&format!("Local {platform} POKEs")),
+                "{shown}"
+            );
+            assert!(shown.contains(emulator), "{shown}");
+            assert!(shown.contains("preview only"), "{shown}");
+            assert!(!shown.contains("exact projection possible"), "{shown}");
+        }
+    }
+
     #[test]
     fn cache_key_changes_with_game_file_and_verification() {
         let dir = tempfile::tempdir().unwrap();

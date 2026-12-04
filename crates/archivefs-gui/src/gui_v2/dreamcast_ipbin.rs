@@ -135,6 +135,7 @@ pub(super) fn show(ui: &mut egui::Ui, game: &Game) {
         }
         show_apply_refusal(ui);
     }
+    super::optical_patch_apply::show_gdi(ui, &game.archive.absolute_path);
     if inspect {
         start(
             shared.clone(),

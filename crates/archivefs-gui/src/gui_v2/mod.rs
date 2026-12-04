@@ -109,6 +109,7 @@ mod saved_recheck;
 mod suggest;
 pub(crate) use pad_shell::mark_secret;
 mod amiga_hdf_storage;
+mod optical_patch_apply;
 mod pages;
 mod patch_composition;
 mod patch_package_preview;
