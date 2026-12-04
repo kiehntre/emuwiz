@@ -1881,6 +1881,56 @@ mod first_matching {
         assert_eq!(f.saved_rows(), before);
     }
 
+    /// Field 2026-12-04: 30,957 games were "waiting: file unavailable", but
+    /// most were rows the Library does not list at all (old copies a present
+    /// game replaces, and the absent rows of a source removed in August).
+    /// Those are counted apart, never planned and never waiting; a configured
+    /// source's absent file still waits.
+    #[test]
+    fn rows_the_library_does_not_list_are_neither_planned_nor_waiting() {
+        let f = library();
+        f.sized();
+        let conn = rusqlite::Connection::open(&f.db).unwrap();
+        // An old location of game 1 that the last scan found gone.
+        let old = f.root.join("old").join("g0000.tap");
+        conn.execute("INSERT INTO archives(id,source_folder_id,relative_path,absolute_path_cached,file_name_cached,archive_kind,display_name,normalized_name,size_bytes,first_seen_at,last_seen_at,last_verified_missing_at,created_at,updated_at) VALUES(10,1,CAST('old/g0000.tap' AS BLOB),?1,CAST('g0000.tap' AS BLOB),'direct_game_image','g0000','g0000',(SELECT size_bytes FROM archives WHERE id=1),'then','then','now','then','now')", [old.as_os_str().as_bytes()]).unwrap();
+        // A source removed from the configuration, its file gone.
+        let removed = f.dir.path().join("old-source");
+        conn.execute("INSERT INTO source_folders(id,path,first_seen_at,last_seen_in_config_at,removed_from_config_at) VALUES(2,?1,'then','then','now')", [removed.as_os_str().as_bytes()]).unwrap();
+        let lost = removed.join("lost.tap");
+        conn.execute("INSERT INTO archives(id,source_folder_id,relative_path,absolute_path_cached,file_name_cached,archive_kind,display_name,normalized_name,size_bytes,first_seen_at,last_seen_at,created_at,updated_at) VALUES(11,2,CAST('lost.tap' AS BLOB),?1,CAST('lost.tap' AS BLOB),'direct_game_image','lost','lost',5,'then','then','then','now')", [lost.as_os_str().as_bytes()]).unwrap();
+        for id in [10, 11] {
+            conn.execute("INSERT INTO platform_assignments(archive_id,platform,source,is_current,assigned_at) VALUES(?1,'ZX Spectrum','manual',1,'now')", [id]).unwrap();
+        }
+
+        let plan = f.first_plan();
+        assert_eq!(plan.old_locations, 2);
+        let planned: Vec<i64> = plan
+            .plan
+            .groups
+            .iter()
+            .flat_map(|g| g.items.iter().map(|i| i.archive_id))
+            .collect();
+        assert!(
+            !planned.contains(&10) && !planned.contains(&11),
+            "{planned:?}"
+        );
+        let waits: Vec<(Option<&str>, &FirstMatchWait, usize)> = plan
+            .waiting
+            .iter()
+            .map(|w| (w.platform.as_deref(), &w.wait, w.games))
+            .collect();
+        assert_eq!(
+            waits,
+            vec![
+                (None, &FirstMatchWait::SystemUnknown, 1),
+                (Some("NES"), &FirstMatchWait::NoCatalogue, 1),
+                // gone.tap: its source is configured, so a scan decides.
+                (Some("ZX Spectrum"), &FirstMatchWait::FileUnavailable, 1),
+            ]
+        );
+    }
+
     /// ORACLE I1: `--platform` plans one system alone. Every other system,
     /// and games with no known system, are neither planned nor counted, and
     /// no filter is exactly the unfiltered plan.

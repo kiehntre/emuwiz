@@ -144,9 +144,11 @@ impl GameCheats {
         self.note = None;
         match restore(backup) {
             Ok(msg) => {
+                // `load` starts from a clean card, so any error it leaves is
+                // from reading the card just now and must stay visible beside
+                // the restore result (Codex, #723).
                 self.invalidate();
                 self.load(content);
-                self.error = None;
                 self.note = Some(msg);
             }
             Err(e) => self.error = Some(e),
@@ -156,6 +158,11 @@ impl GameCheats {
     #[cfg(test)]
     pub(super) fn restore_for_test(&mut self, content: &Path, backup: &Path) {
         self.restore_into_card(content, backup);
+    }
+
+    #[cfg(test)]
+    pub(super) fn messages_for_test(&self) -> (Option<&str>, Option<&str>) {
+        (self.error.as_deref(), self.note.as_deref())
     }
 
     #[cfg(test)]

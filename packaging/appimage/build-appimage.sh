@@ -12,6 +12,7 @@ TOOLING_MANIFEST="$SCRIPT_DIR/tooling.lock"
 TOOLING_CACHE="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/emuwiz/appimage-tools"
 PRINT_TOOLING=0
 VERIFY_TOOLING=0
+PREBUILT_BIN_DIR=""
 
 die() {
     printf 'appimage build: error: %s\n' "$*" >&2
@@ -31,6 +32,10 @@ Options:
   --target-dir DIR      Cargo target directory for an isolated build.
   --appimagetool PATH   Pinned/approved host appimagetool executable.
   --runtime-file PATH   Pinned AppImage type-2 runtime file.
+  --prebuilt-bin-dir DIR
+                        Package DIR/emuwiz and DIR/emuwiz-cli (e.g. the bin/
+                        of a verified release bundle) instead of building
+                        them; no Cargo build is run.
   --print-tooling       Print pinned provenance and exit without building.
   --verify-tooling      Verify explicitly supplied tools and exit.
   -h, --help            Show this help.
@@ -38,7 +43,8 @@ Options:
 Requirements: bash, cargo, git, install, sha256sum, appimagetool, and an
 approved type-2 runtime file. Both packaging inputs are explicit host build
 dependencies: this repository does not download or vendor executable tools or
-a moving AppImage runtime.
+a moving AppImage runtime. CI fetches both with fetch-tooling.sh, which
+downloads only the assets pinned in tooling.lock and verifies their SHA-256.
 EOF
 }
 
@@ -62,6 +68,11 @@ while (($#)); do
         --runtime-file)
             (($# >= 2)) || die "--runtime-file requires a path"
             RUNTIME_FILE=$2
+            shift 2
+            ;;
+        --prebuilt-bin-dir)
+            (($# >= 2)) || die "--prebuilt-bin-dir requires a directory"
+            PREBUILT_BIN_DIR=$2
             shift 2
             ;;
         --print-tooling)
@@ -181,7 +192,14 @@ trap cleanup EXIT INT TERM
 APPDIR="$TEMP_ROOT/AppDir"
 
 BUILD_ARGS=(build --release --locked -p archivefs-gui --bin emuwiz)
-if [[ -n "$TARGET_DIR" ]]; then
+if [[ -n "$PREBUILT_BIN_DIR" ]]; then
+    [[ -z "$TARGET_DIR" ]] || die "--prebuilt-bin-dir and --target-dir are mutually exclusive"
+    BUILD_ROOT="$(realpath -e -- "$PREBUILT_BIN_DIR")" || die "prebuilt binary directory does not exist"
+    for binary in emuwiz emuwiz-cli; do
+        [[ -f "$BUILD_ROOT/$binary" && ! -L "$BUILD_ROOT/$binary" && -x "$BUILD_ROOT/$binary" ]] ||
+            die "prebuilt $binary must be an executable regular non-symlink file in $BUILD_ROOT"
+    done
+elif [[ -n "$TARGET_DIR" ]]; then
     if [[ "$TARGET_DIR" != /* ]]; then
         TARGET_DIR="$PWD/$TARGET_DIR"
     fi
@@ -189,7 +207,9 @@ if [[ -n "$TARGET_DIR" ]]; then
     TARGET_DIR="$(realpath -e -- "$TARGET_DIR")"
 fi
 
-if [[ -n "$TARGET_DIR" ]]; then
+if [[ -n "$PREBUILT_BIN_DIR" ]]; then
+    printf 'Using prebuilt binaries from %s\n' "$BUILD_ROOT"
+elif [[ -n "$TARGET_DIR" ]]; then
     (cd "$REPO_ROOT" && CARGO_TARGET_DIR="$TARGET_DIR" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
         cargo "${BUILD_ARGS[@]}")
     BUILD_ROOT="$TARGET_DIR/release"
@@ -201,7 +221,9 @@ fi
 
 # The CLI is intentionally a support companion, not a desktop entry. Build
 # just that canonical target; never package archivefs compatibility aliases.
-if [[ -n "$TARGET_DIR" ]]; then
+if [[ -n "$PREBUILT_BIN_DIR" ]]; then
+    :
+elif [[ -n "$TARGET_DIR" ]]; then
     (cd "$REPO_ROOT" && CARGO_TARGET_DIR="$TARGET_DIR" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
         cargo build --release --locked -p archivefs-cli --bin emuwiz-cli)
 else
@@ -235,7 +257,9 @@ install -m 0644 "$REPO_ROOT/assets/linux/io.github.kiehntre.emuwiz.metainfo.xml"
 ARCH=x86_64 VERSION="$VERSION" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" \
     --runtime-file "$RUNTIME_FILE" "$APPDIR" "$ARTIFACT"
 [[ -f "$ARTIFACT" && -x "$ARTIFACT" ]] || die "appimagetool did not create an executable AppImage"
-sha256sum -- "$ARTIFACT" >"$CHECKSUM"
+# Basename form, so the published .sha256 checks with `sha256sum -c` from
+# the download directory (the same form as the release tarball sidecar).
+(cd "$OUTPUT_DIR" && sha256sum -- "$(basename -- "$ARTIFACT")") >"$CHECKSUM"
 "$SCRIPT_DIR/verify-appimage.sh" --checksum "$CHECKSUM" "$ARTIFACT"
 
 printf 'AppImage: %s\nChecksum: %s\n' "$ARTIFACT" "$CHECKSUM"

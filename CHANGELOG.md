@@ -26,6 +26,20 @@ Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 - A library made by a newer EmuWiz can be opened read-only by this and later versions when the newer version
   records that older ones can still read it (its "minimum reader"); it is never migrated, downgraded or written, and
   every change is refused with a plain message. Versions installed before this one cannot do this and still refuse.
+- Saturn disc patches can be applied from a game's Disc & ROM evidence: choose an IPS, BPS, UPS or PPF3 patch
+  for the data track of a complete CUE set, say which disc number it was made for, check the Preview and
+  confirm. EmuWiz copies the whole disc folder to a new `<folder>.patched` folder beside it and patches only
+  the copy; the original disc is never changed. A disc that shares its folder with other games, a track file
+  over 800 MiB, a set over 4 GiB or too little free space is refused with the reason. IPS and PPF patches
+  carry no checksum of their source, and the Preview says so. SSP packages are not supported.
+- A file inside a Dreamcast GDI can be replaced with a file of exactly the same length (Dreamcast panel),
+  again as a new folder beside the original with Preview and confirmation. DCP packages are still not applied.
+- Both list "Patched copies of this disc" with Undo, which moves a copy back out of the library and keeps it;
+  a copy that was changed afterwards is never moved.
+- POKE files (`.pok`) beside Amstrad CPC and Atari ST games are now read and listed under Classic trainers as
+  unverified, preview-only candidates. They were reported as invalid before. Nothing is applied for them.
+- Cheats card: after restoring a cheat backup, a problem reading the game's cheats is no longer hidden behind
+  the "Restored" message.
 - A loose disk game's private copy is never rebuilt by itself: a disk put beside the game after its copy
   was made is no longer taken in at launch (only the disk you start is). The game's Saves page lists such
   disks with why each is thought to be the game's: "verified" only when a DAT matches it and the game's disk

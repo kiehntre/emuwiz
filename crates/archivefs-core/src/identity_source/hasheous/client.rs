@@ -29,6 +29,11 @@ pub const LOOKUP_BY_HASH_PATH: &str = "/api/v1/Lookup/ByHash";
 
 pub const HASHEOUS_DEFAULT_BASE_URL: &str = "https://hasheous.org";
 
+/// The request header that carries an application's Hasheous client API key
+/// (Hasheous wiki, "Applications and API"). Lookups work without it; with it
+/// the requests are attributed to the application.
+pub const CLIENT_API_KEY_HEADER: &str = "X-Client-API-Key";
+
 /// Defensive client-side grouping size (section 16). The live schema does
 /// **not** document a "50 lookups per request, 50 results back" batching
 /// contract the way this milestone's prior research assumed - see
@@ -190,6 +195,20 @@ pub trait HasheousTransport {
     ) -> Result<HasheousWireResponse, HasheousRequestError> {
         self.post_json(url, body).map(Into::into)
     }
+
+    /// Sends the request with an application key in
+    /// [`CLIENT_API_KEY_HEADER`]. A transport that cannot set headers sends
+    /// it without; the production transport overrides this. The key is
+    /// never part of an error, a log line or a response.
+    fn post_json_with_client_key(
+        &self,
+        url: &str,
+        body: &[u8],
+        client_api_key: Option<&str>,
+    ) -> Result<HasheousWireResponse, HasheousRequestError> {
+        let _ = client_api_key;
+        self.post_json_with_metadata(url, body)
+    }
 }
 
 /// Existing transport response shape, retained for caller compatibility.
@@ -298,11 +317,23 @@ impl HasheousTransport for UreqTransport {
         url: &str,
         body: &[u8],
     ) -> Result<HasheousWireResponse, HasheousRequestError> {
-        let request = self
+        self.post_json_with_client_key(url, body, None)
+    }
+
+    fn post_json_with_client_key(
+        &self,
+        url: &str,
+        body: &[u8],
+        client_api_key: Option<&str>,
+    ) -> Result<HasheousWireResponse, HasheousRequestError> {
+        let mut request = self
             .agent
             .post(url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json");
+        if let Some(key) = client_api_key {
+            request = request.header(CLIENT_API_KEY_HEADER, key);
+        }
         let response = match request.send(body) {
             Ok(response) => response,
             Err(ureq::Error::Timeout(_)) => return Err(HasheousRequestError::Timeout),
@@ -356,11 +387,23 @@ fn classify_transport_error(error: &ureq::Error) -> String {
 pub struct HasheousClient<'a, T: HasheousTransport> {
     config: &'a HasheousConfig,
     transport: &'a T,
+    client_api_key: Option<&'a str>,
 }
 
 impl<'a, T: HasheousTransport> HasheousClient<'a, T> {
     pub fn new(config: &'a HasheousConfig, transport: &'a T) -> Self {
-        Self { config, transport }
+        Self {
+            config,
+            transport,
+            client_api_key: None,
+        }
+    }
+
+    /// Sends an application key with every request (optional: lookups
+    /// work without one).
+    pub fn with_client_api_key(mut self, client_api_key: Option<&'a str>) -> Self {
+        self.client_api_key = client_api_key;
+        self
     }
 
     /// Builds the exact request URL, always with `returnAllSources=true`
@@ -399,7 +442,12 @@ impl<'a, T: HasheousTransport> HasheousClient<'a, T> {
             }
         })?;
         let url = self.request_url();
-        let response = self.transport.post_json_with_metadata(&url, &body)?;
+        let response = match self.client_api_key {
+            Some(key) => self
+                .transport
+                .post_json_with_client_key(&url, &body, Some(key))?,
+            None => self.transport.post_json_with_metadata(&url, &body)?,
+        };
         if cancelled(cancel) {
             return Err(HasheousRequestError::Cancelled);
         }

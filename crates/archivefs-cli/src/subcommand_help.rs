@@ -169,6 +169,10 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
         "Manual MAME evidence refresh and staging inventory/cleanup.",
     ),
     brief(
+        "metadata",
+        "metadata <status|priority|scrape|downloads|show|set|confirm|dismiss|...>: game details and artwork from your chosen providers.",
+    ),
+    brief(
         "repair",
         "repair <plan|apply>: whole-library repair planning.",
     ),

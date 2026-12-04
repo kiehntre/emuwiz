@@ -228,7 +228,7 @@ pub struct WiiUConversionRequest {
     pub tools: WiiUConversionToolInventory,
 }
 
-fn safe_parent(path: &Path) -> bool {
+pub(crate) fn safe_parent(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
@@ -248,7 +248,7 @@ fn safe_parent(path: &Path) -> bool {
     }
     true
 }
-fn safe_destination(path: &Path) -> bool {
+pub(crate) fn safe_destination(path: &Path) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
         .is_some_and(crate::dat::rename_apply::preflight::is_safe_basename)
