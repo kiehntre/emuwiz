@@ -8,7 +8,9 @@
 //!   Replace, and then it is backed up first (CHRONOS's verified backup);
 //! * nothing is written beside a game unless the person allowed it for this
 //!   export; nothing is written into EmuWiz's own save folders;
-//! * the copy is written whole and read back before it counts.
+//! * the copy is written whole and read back before it counts;
+//! * a file is replaced only while the emulator is proved closed, and only
+//!   if it still holds exactly what was backed up.
 //!
 //! The folder the person last chose is remembered per emulator.
 
@@ -21,7 +23,7 @@ use std::path::{Path, PathBuf};
 const MAX_SAVE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// One export.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SaveExport<'a> {
     /// EmuWiz's save; only read.
     pub source: &'a Path,
@@ -39,6 +41,8 @@ pub struct SaveExport<'a> {
     pub backup_root: &'a Path,
     /// For the backup record, e.g. "Snes9x".
     pub emulator: &'a str,
+    /// Proves the emulator is closed for a file about to be replaced.
+    pub closed: &'a dyn Fn(&Path) -> Result<(), String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,8 +111,36 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, ExportStopped> {
     Ok(bytes)
 }
 
+/// Moves `from` to `to` only if `to` is free (`RENAME_NOREPLACE`, which
+/// FAT32 and exFAT support too). A filesystem that cannot promise that is
+/// refused rather than risking an overwrite.
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |path: &Path| {
+        std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    };
+    let (from, to) = (c(from)?, c(to)?);
+    // SAFETY: both are valid NUL-terminated paths; RENAME_NOREPLACE makes
+    // the kernel refuse an existing destination.
+    let done = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Writes `bytes` to a new file beside `target`, reads it back, then renames
-/// it into place (`replace`) or links it in only if `target` is still free.
+/// it into place (`replace`) or only if `target` is still free.
 fn place(target: &Path, bytes: &[u8], replace: bool) -> Result<(), ExportStopped> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut temporary = target.as_os_str().to_os_string();
@@ -136,11 +168,18 @@ fn place(target: &Path, bytes: &[u8], replace: bool) -> Result<(), ExportStopped
             if replace {
                 fs::rename(&temporary, target)
             } else {
-                // A hard link fails if the name was taken meanwhile.
-                fs::hard_link(&temporary, target)
+                // Fails if the name was taken meanwhile.
+                rename_no_replace(&temporary, target)
             }
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::AlreadyExists => ExportStopped::Exists(target.to_path_buf()),
+            .map_err(|error| match error.raw_os_error() {
+                _ if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    ExportStopped::Exists(target.to_path_buf())
+                }
+                Some(libc::EINVAL | libc::ENOSYS) => refused(format!(
+                    "The folder holding {} cannot add a file without the risk of \
+                     overwriting one, so nothing was written. Choose another folder.",
+                    target.display()
+                )),
                 _ => refused(format!("Could not write {}: {error}", target.display())),
             })
         });
@@ -187,7 +226,25 @@ pub fn export_save_to(export: &SaveExport<'_>) -> Result<ExportDone, ExportStopp
         ))),
         Ok(_) if !export.replace => Err(ExportStopped::Exists(target)),
         Ok(_) => {
+            let not_closed = |why: String| {
+                refused(format!(
+                    "{why} {} was not replaced. Nothing was changed.",
+                    target.display()
+                ))
+            };
+            (export.closed)(&target).map_err(not_closed)?;
+            let before = read_bounded(&target)?;
             let backup = keep_a_copy(&target, export)?;
+            // Right before it is replaced: still closed, still what was kept.
+            (export.closed)(&target).map_err(not_closed)?;
+            if read_bounded(&target)? != before {
+                return Err(refused(format!(
+                    "{} changed while it was being backed up, so it was not replaced. \
+                     The earlier version is kept at {}.",
+                    target.display(),
+                    backup.display()
+                )));
+            }
             place(&target, &bytes, true)?;
             Ok(ExportDone::Replaced {
                 path: target,

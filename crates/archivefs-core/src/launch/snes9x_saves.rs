@@ -1397,6 +1397,41 @@ pub fn export_saves_to(
     Vec<super::standalone_save_export::ExportDone>,
     super::standalone_save_export::ExportStopped,
 > {
+    export_saves_to_with(
+        rom,
+        game_key,
+        roots,
+        folders,
+        allow_game_folder,
+        replace,
+        &default_closure_observer(),
+    )
+}
+
+/// [`export_saves_to`], with Snes9x proved closed by `observer` before a file
+/// is replaced.
+pub(crate) fn export_saves_to_with(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    folders: &StandaloneFolders,
+    allow_game_folder: bool,
+    replace: bool,
+    observer: &dyn QuiescenceProvider,
+) -> Result<
+    Vec<super::standalone_save_export::ExportDone>,
+    super::standalone_save_export::ExportStopped,
+> {
+    let closed = |target: &Path| -> Result<(), String> {
+        match crate::save_snapshots::history::restore_quiescence(
+            crate::persistent_state_inventory::StateEmulator::Snes9x,
+            target,
+            observer,
+        ) {
+            crate::save_snapshots::SaveQuiescenceRequirement::ConfirmedClosed => Ok(()),
+            _ => Err("Snes9x is running, or EmuWiz could not confirm it is closed.".into()),
+        }
+    };
     use super::standalone_save_export::{ExportStopped, SaveExport, export_save_to};
     let save_dir = save_folder(game_key, roots);
     let files: Vec<(OsString, &Path)> = BATTERY_FILES
@@ -1457,6 +1492,7 @@ pub fn export_saves_to(
             replace,
             backup_root: &backups,
             emulator: "Snes9x",
+            closed: &closed,
         })?);
     }
     Ok(done)

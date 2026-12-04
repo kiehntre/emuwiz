@@ -1392,7 +1392,15 @@ fn an_export_to_a_folder_asks_before_replacing_and_before_writing_beside_the_gam
         states: chosen.join("states"),
     };
     let export = |folders: &StandaloneFolders, allow: bool, replace: bool| {
-        export_saves_to(&f.rom, "snes:abc", &f.roots, folders, allow, replace)
+        export_saves_to_with(
+            &f.rom,
+            "snes:abc",
+            &f.roots,
+            folders,
+            allow,
+            replace,
+            &closed(&f),
+        )
     };
     let done = export(&one, false, false).unwrap();
     assert_eq!(
@@ -1473,7 +1481,16 @@ fn an_export_to_a_folder_keeps_the_clock_beside_the_battery_save() {
         battery: chosen.join("sram"),
         states: chosen.join("states"),
     };
-    let done = export_saves_to(&f.rom, "snes:abc", &f.roots, &folders, false, false).unwrap();
+    let done = export_saves_to_with(
+        &f.rom,
+        "snes:abc",
+        &f.roots,
+        &folders,
+        false,
+        false,
+        &closed(&f),
+    )
+    .unwrap();
     assert_eq!(
         done,
         [
