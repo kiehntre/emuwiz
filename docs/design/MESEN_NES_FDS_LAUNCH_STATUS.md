@@ -179,18 +179,24 @@ writes into it (dependency extraction on start, save data, a settings backup
 if its loader rejects the file). That is not prevented and not proven absent.
 FDS without a verified BIOS stays a visible blocker.
 
-**Real-binary status (2026-12-04): NOT accepted.** Official Mesen 2.1.1 on this
-host (Ubuntu 24.04) aborts with `std::bad_cast` as it loads its emulation core,
-in a scratch profile, with or without EmuWiz. The backtrace (gdb, scratch
-sandbox) is in a static initializer of `MesenCore.so`
+**Real-binary status (2026-12-04): boots with EmuWiz's launch environment.**
+Official Mesen 2.1.1 on this host (Ubuntu 24.04) aborts with `std::bad_cast`
+as it loads its emulation core, in a scratch profile, with or without EmuWiz,
+in the window and in the headless `--testrunner` alike. The backtrace (gdb,
+scratch sandbox) is in a static initializer of `MesenCore.so`
 (`_GLOBAL__sub_I_Base6502Assembler.cpp` compiling a `std::regex`, failing in
 `use_facet<collate<char>>`) during `dlopen`. `MesenCore.so` links its own copy
-of libstdc++ and exports those symbols, while the process has already loaded
-the system `libstdc++.so.6` (through ICU; still loaded with
-`DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1`). The two libstdc++ copies interpose
-on each other's locale facets. Preloading `MesenCore.so` (`LD_PRELOAD`) stops
-the abort and the window stays open, but a loaded game was not observed, so
-EmuWiz does not apply that workaround. Mesen's settings contract accepts the
-complete wizard-written `settings.json` (with Single instance off); EmuWiz never
-writes a partial one. A short `TMPDIR` is needed (.NET's single-instance socket
-path is limited to 108 characters).
+of libstdc++ and exports those symbols; the system `libstdc++.so.6` is loaded
+earlier only by ICU (`LD_DEBUG=files`: needed by `libicuuc.so.74`; Skia and
+HarfBuzz do not need it), also with `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1`.
+With the root-owned system `libstdc++.so.6` preloaded (`LD_PRELOAD`, no
+profile file involved) the same build runs: the headless test runner emulated
+300 frames of a No-Intro-verified NES cartridge and exited with the script's
+code 42, and the windowed build showed the game's title screen under a
+private Xvfb. `mesen_execution::mesen_launch_environment` therefore sets that
+preload (only a root-owned, not group/world-writable system file; an existing
+`LD_PRELOAD` is kept after it) and a short `TMPDIR` (.NET's single-instance
+socket path is limited to 108 bytes) on the Mesen child only. Mesen's settings
+contract accepts the complete wizard-written `settings.json` (with Single
+instance off); EmuWiz never writes a partial one. Evidence:
+`~/emuwiz-audit-ledger/2026-12-04-native753/acceptance/evidence/mesen-c-*`.

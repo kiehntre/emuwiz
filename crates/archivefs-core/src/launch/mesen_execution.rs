@@ -1,5 +1,6 @@
 //! Fresh Mesen preflight: re-discovers the profile and revalidates both exact
-//! files immediately before `Command::new`, without a shell or env changes.
+//! files immediately before `Command::new`, without a shell. The child gets
+//! only the environment additions in [`mesen_launch_environment`].
 //!
 //! The version evidence the person recorded with the explicit check
 //! ([`super::mesen_version`]) is part of the request: the preflight requires
@@ -247,8 +248,86 @@ pub fn preflight_mesen_launch(
         working_directory: None,
     })
 }
+/// Starts the preflighted command with [`mesen_launch_environment`] set on
+/// the child only.
 pub fn spawn_mesen(command: &PreparedProcessCommand) -> std::io::Result<WatchedProcess> {
-    process_spawn::spawn_watched_process(command)
+    let environment = mesen_launch_environment(
+        std::env::var_os("TMPDIR").as_deref(),
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("LD_PRELOAD").as_deref(),
+        system_libstdcxx(SYSTEM_LIBSTDCXX_CANDIDATES).as_deref(),
+    );
+    process_spawn::spawn_watched_process_with_environment(command, &environment)
+}
+
+/// Where distributions keep the system C++ runtime, most common first.
+pub const SYSTEM_LIBSTDCXX_CANDIDATES: &[&str] = &[
+    "/usr/lib/x86_64-linux-gnu/libstdc++.so.6",
+    "/lib/x86_64-linux-gnu/libstdc++.so.6",
+    "/usr/lib64/libstdc++.so.6",
+    "/usr/lib/libstdc++.so.6",
+];
+
+/// Longest temporary-folder path Mesen is given. .NET puts its
+/// single-instance socket under `TMPDIR`, and a Unix socket path is limited to
+/// 108 bytes; the socket's own name needs the rest.
+pub const MESEN_MAX_TMPDIR_BYTES: usize = 48;
+
+/// The system C++ runtime, if one of `candidates` is a root-owned regular
+/// file that only root can change (symlinks are resolved first: distributions
+/// link `libstdc++.so.6` to the versioned file). Never a user-writable file.
+pub fn system_libstdcxx(candidates: &[&str]) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    candidates.iter().find_map(|candidate| {
+        let real = fs::canonicalize(candidate).ok()?;
+        let metadata = fs::symlink_metadata(&real).ok()?;
+        (metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0).then_some(real)
+    })
+}
+
+/// The environment EmuWiz adds for Mesen (child process only).
+///
+/// * `LD_PRELOAD` puts the system C++ runtime first. The official Linux
+///   build's `MesenCore.so` carries its own copy of libstdc++ and exports it;
+///   when the system copy is loaded first by something else (ICU, through
+///   .NET), the two copies' locale facets mix and Mesen aborts with
+///   `std::bad_cast` in a static initializer as soon as the core is loaded
+///   (measured with Mesen 2.1.1 on Ubuntu 24.04; see
+///   `docs/design/MESEN_NES_FDS_LAUNCH_STATUS.md`). With the system copy
+///   preloaded the same build emulates normally. Only a root-owned system
+///   library is ever preloaded, never a file from the profile. An existing
+///   `LD_PRELOAD` is kept after it.
+/// * `TMPDIR` is kept when it is short, otherwise replaced by the user's
+///   runtime folder or `/tmp`, so the .NET single-instance socket path fits.
+pub fn mesen_launch_environment(
+    tmpdir: Option<&std::ffi::OsStr>,
+    runtime_dir: Option<&std::ffi::OsStr>,
+    ld_preload: Option<&std::ffi::OsStr>,
+    libstdcxx: Option<&Path>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut environment = Vec::new();
+    if let Some(library) = libstdcxx {
+        let mut value = library.as_os_str().to_owned();
+        if let Some(existing) = ld_preload.filter(|existing| !existing.is_empty()) {
+            value.push(":");
+            value.push(existing);
+        }
+        environment.push(("LD_PRELOAD".into(), value));
+    }
+    let fits = |dir: &std::ffi::OsStr| {
+        !dir.is_empty()
+            && dir.len() <= MESEN_MAX_TMPDIR_BYTES
+            && Path::new(dir).is_absolute()
+            && fs::metadata(dir).is_ok_and(|metadata| metadata.is_dir())
+    };
+    if !tmpdir.is_some_and(fits) {
+        let short = runtime_dir
+            .filter(|dir| fits(dir))
+            .map(std::ffi::OsStr::to_owned)
+            .unwrap_or_else(|| "/tmp".into());
+        environment.push(("TMPDIR".into(), short));
+    }
+    environment
 }
 #[cfg(test)]
 mod tests {
@@ -282,6 +361,73 @@ mod tests {
             source: VersionSource::SelfReportedEmbeddedMetadata,
         }
     }
+    #[test]
+    fn the_launch_environment_preloads_only_a_root_owned_system_runtime_and_shortens_tmpdir() {
+        use std::ffi::OsStr;
+        let dir = tempdir().unwrap();
+        // A user-owned file is never preloaded, even if it is the only one.
+        let own = dir.path().join("libstdc++.so.6");
+        fs::write(&own, b"x").unwrap();
+        assert_eq!(system_libstdcxx(&[own.to_str().unwrap()]), None);
+        assert_eq!(system_libstdcxx(&["/nonexistent/libstdc++.so.6"]), None);
+        let lib = Path::new("/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.33");
+        let env = |tmp: Option<&str>, run: Option<&str>, pre: Option<&str>| {
+            mesen_launch_environment(
+                tmp.map(OsStr::new),
+                run.map(OsStr::new),
+                pre.map(OsStr::new),
+                Some(lib),
+            )
+        };
+        let value = |e: &[(std::ffi::OsString, std::ffi::OsString)], k: &str| {
+            e.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        // Short existing TMPDIR is kept (not overridden).
+        let e = env(Some("/tmp"), None, None);
+        assert_eq!(value(&e, "TMPDIR"), None);
+        assert_eq!(value(&e, "LD_PRELOAD").as_deref(), lib.to_str());
+        // An existing preload is kept after the system runtime.
+        let e = env(Some("/tmp"), None, Some("/usr/lib/libfoo.so"));
+        assert_eq!(
+            value(&e, "LD_PRELOAD").unwrap(),
+            format!("{}:/usr/lib/libfoo.so", lib.display())
+        );
+        // A long TMPDIR is replaced by the runtime folder if short, else /tmp.
+        let long = dir.path().join("a".repeat(80));
+        fs::create_dir(&long).unwrap();
+        let long = long.to_str().unwrap();
+        assert_eq!(
+            value(&env(Some(long), Some("/tmp"), None), "TMPDIR").as_deref(),
+            Some("/tmp")
+        );
+        assert_eq!(
+            value(&env(Some(long), Some(long), None), "TMPDIR").as_deref(),
+            Some("/tmp")
+        );
+        assert_eq!(
+            value(&env(None, None, None), "TMPDIR").as_deref(),
+            Some("/tmp")
+        );
+        // Without a system runtime nothing is preloaded.
+        let e = mesen_launch_environment(Some(OsStr::new("/tmp")), None, None, None);
+        assert!(e.is_empty());
+    }
+
+    #[test]
+    fn this_host_has_a_root_owned_system_runtime_to_preload() {
+        // Skipped where none of the usual locations exists.
+        if SYSTEM_LIBSTDCXX_CANDIDATES
+            .iter()
+            .all(|c| !Path::new(c).exists())
+        {
+            return;
+        }
+        let found = system_libstdcxx(SYSTEM_LIBSTDCXX_CANDIDATES).unwrap();
+        assert!(found.is_absolute() && found.to_string_lossy().contains("libstdc++"));
+    }
+
     #[test]
     fn missing_or_stale_executable_is_refused() {
         let d = tempdir().unwrap();
