@@ -538,3 +538,101 @@ pub fn launch_pcsx2_cheats(
 pub(crate) fn workspace_may_be_active(workspace: &Path) -> bool {
     flatpak::workspace_may_be_active(workspace)
 }
+
+/// The player's own PCSX2 files a Cheat Finder session copies in: read
+/// from their settings with the same reader and folder rules as a cheat
+/// launch. Nothing here is opened for writing, and nothing is copied yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayersPcsx2 {
+    /// The BIOS image their settings name.
+    pub bios: PathBuf,
+    /// The enabled file memory cards, by slot (1 or 2). A folder memory
+    /// card is not listed: a session has no copy route for one yet.
+    pub cards: Vec<(u8, PathBuf)>,
+    pub states: PathBuf,
+    /// Their controller and keyboard bindings (`[InputSources]`, `[Pad1]`,
+    /// `[Pad2]`), as settings text, so a session plays with their controls.
+    /// No other section is carried.
+    pub input: String,
+    /// Every folder named above, for a session's "must not be writable"
+    /// proof.
+    pub folders: Vec<PathBuf>,
+}
+
+/// Reads `config_dir`'s PCSX2 settings (`inis/PCSX2.ini`, or the older
+/// `PCSX2.ini`) for [`PlayersPcsx2`]. Only these keys are read: the BIOS,
+/// memory-card and save-state folders, the BIOS file name, and the two
+/// slots' enable flags and file names.
+pub fn players_pcsx2(config_dir: &Path) -> Result<PlayersPcsx2, String> {
+    let modern = config_dir.join("inis/PCSX2.ini");
+    let path = match std::fs::symlink_metadata(&modern) {
+        Ok(_) => modern,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => config_dir.join("PCSX2.ini"),
+        Err(e) => return Err(e.to_string()),
+    };
+    let bytes = config::read_source(&path, PCSX2_MAX_CONFIG_BYTES)?;
+    let ini = config::Ini::parse(
+        std::str::from_utf8(&bytes).map_err(|_| "PCSX2 settings are not UTF-8")?,
+    )?;
+    ini.validate_memory_cards()?;
+    let one_name = |value: Option<&str>, what: &str| {
+        let value = value.map(str::trim).filter(|v| !v.is_empty());
+        match value {
+            Some(v)
+                if Path::new(v).components().count() == 1
+                    && !v.starts_with('.')
+                    && !v.contains(['/', '\\'])
+                    && !v.chars().any(char::is_control) =>
+            {
+                Ok(v.to_owned())
+            }
+            Some(_) => Err(format!("PCSX2's {what} is not a plain file name")),
+            None => Err(format!("PCSX2's settings name no {what}")),
+        }
+    };
+    let bios_dir = config::folder(ini.get("Folders", "Bios"), config_dir, "bios")?;
+    let cards_dir = config::folder(ini.get("Folders", "MemoryCards"), config_dir, "memcards")?;
+    let states = config::folder(ini.get("Folders", "Savestates"), config_dir, "sstates")?;
+    let bios = bios_dir.join(one_name(ini.get("Filenames", "BIOS"), "BIOS file")?);
+    let mut cards = Vec::new();
+    for slot in 1..=2u8 {
+        let enabled = ini
+            .get("MemoryCards", &format!("Slot{slot}_Enable"))
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        if !enabled {
+            continue;
+        }
+        let name = one_name(
+            ini.get("MemoryCards", &format!("Slot{slot}_Filename")),
+            "memory-card file",
+        )?;
+        let file = cards_dir.join(name);
+        // A card PCSX2 has not made yet, or a folder card, is left out.
+        if std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+            cards.push((slot, file));
+        }
+    }
+    let mut input = String::new();
+    for name in ["InputSources", "Pad1", "Pad2"] {
+        let Some(lines) = ini.section(name) else {
+            continue;
+        };
+        input.push_str(&format!("[{name}]\n"));
+        for line in lines {
+            let line = line.trim();
+            // Only plain `Key = value` lines: nothing that could open
+            // another section.
+            if line.contains('=') && !line.starts_with('[') && !line.chars().any(char::is_control) {
+                input.push_str(line);
+                input.push('\n');
+            }
+        }
+    }
+    Ok(PlayersPcsx2 {
+        bios,
+        cards,
+        input,
+        folders: vec![bios_dir, cards_dir, states.clone()],
+        states,
+    })
+}

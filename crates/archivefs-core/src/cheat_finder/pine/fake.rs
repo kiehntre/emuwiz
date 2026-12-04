@@ -23,6 +23,8 @@ pub(crate) struct Fake {
     /// (`None`: the request is taken and no file appears).
     pub(crate) state: Option<(PathBuf, Vec<u8>)>,
     pub(crate) serial: &'static str,
+    /// Writes are taken and answered but change nothing.
+    pub(crate) deaf: bool,
 }
 
 impl Fake {
@@ -38,6 +40,7 @@ impl Fake {
             lie: 0,
             state: None,
             serial: "SCUS-97472",
+            deaf: false,
         }
     }
 
@@ -69,7 +72,9 @@ impl Fake {
                 }
                 WRITE8 => {
                     let a = address(at);
-                    self.ram[a] = body[at + 5];
+                    if !self.deaf {
+                        self.ram[a] = body[at + 5];
+                    }
                     at += 6;
                 }
                 STATUS => {

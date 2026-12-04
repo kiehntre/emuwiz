@@ -143,7 +143,7 @@ impl<S: Read + Write> PineBackend<S> {
     }
 
     /// The game PCSX2 runs must still be the one this session bound.
-    fn same_game(&mut self) -> Result<(), BackendError> {
+    pub(crate) fn same_game(&mut self) -> Result<(), BackendError> {
         let now = self.pine.game()?;
         if now.serial != self.game.serial || now.crc != self.game.crc {
             self.capture = None;
@@ -179,6 +179,23 @@ impl<S: Read + Write> PineBackend<S> {
         self.same_game()?;
         self.capture = Some(memory);
         Ok(())
+    }
+
+    /// The running game's memory now, never the held capture (what a
+    /// change is checked against). At most [`MAX_LIVE_READ`] bytes.
+    pub fn read_live(&mut self, addr: u64, max_len: usize) -> Result<ReadReply, BackendError> {
+        if addr >= u64::from(EE_RAM) || max_len == 0 {
+            return Err(BackendError::Refused(
+                "this address is outside the PlayStation 2's main memory".into(),
+            ));
+        }
+        let len = (max_len as u64)
+            .min(u64::from(EE_RAM) - addr)
+            .min(MAX_LIVE_READ as u64);
+        Ok(ReadReply {
+            echoed_addr: addr,
+            bytes: self.pine.read(addr as u32, len as u32)?,
+        })
     }
 
     #[cfg(test)]

@@ -315,6 +315,12 @@ const N64_RANGE: &[(u64, u64)] = &[(0, 0x80_0000)];
 const N64_AREAS: &[Area] = &[work_ram(0, 0x80_0000)];
 const NDS_RANGE: &[(u64, u64)] = &[(0, 0x40_0000)];
 const NDS_AREAS: &[Area] = &[work_ram(0, 0x40_0000)];
+const PS2_RANGE: &[(u64, u64)] = &[(0, 0x200_0000)];
+const PS2_AREAS: &[Area] = &[work_ram(0, 0x200_0000)];
+/// The profile of a standalone PCSX2 session ([`super::pine`]). It has no
+/// core file: it is never chosen by a RetroArch core, only by starting a
+/// PCSX2 session.
+pub const PCSX2_PROFILE_ID: &str = "playstation-2-pcsx2";
 
 /// Every profile, in the owner's scope order.
 pub const PROFILES: &[Profile] = &[
@@ -711,6 +717,21 @@ pub const PROFILES: &[Profile] = &[
         NDS_AREAS,
         ByteOrder::Little,
     ),
+    Profile {
+        notes: &[
+            "Main memory (32 MiB) of the running game, through standalone PCSX2's own memory interface (PCSX2 v2.8.2).",
+            "PCSX2 cannot be paused from outside: a search takes a memory capture while the game keeps running.",
+            "8-, 16- and 32-bit values can be changed and held; each change is read back in the same exchange.",
+        ],
+        ..ram_profile(
+            PCSX2_PROFILE_ID,
+            "PlayStation 2 (PCSX2)",
+            "",
+            PS2_RANGE,
+            PS2_AREAS,
+            ByteOrder::Little,
+        )
+    },
 ];
 
 /// The profile with this id.
@@ -1022,6 +1043,7 @@ mod tests {
                 ("nintendo-ds-melonds", "partly usable"),
                 ("nintendo-ds-noods", "partly usable"),
                 ("nintendo-ds-desmume2015", "partly usable"),
+                ("playstation-2-pcsx2", "partly usable"),
             ]
         );
     }

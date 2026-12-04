@@ -12,15 +12,22 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use archivefs_core::cheat_finder::disc_key;
+use archivefs_core::cheat_finder::finder::StartFailure;
 use archivefs_core::cheat_finder::finder::{
     FinderArgs, FinderRun, Mode, Reply, default_scratch_parent, scratch_parent,
 };
+use archivefs_core::cheat_finder::lane::LaneSession;
 use archivefs_core::cheat_finder::leftovers::{list_leftovers, remove_leftover};
+use archivefs_core::cheat_finder::pine::session::{self as pcsx2_session, Card, Expected, Pcsx2};
 use archivefs_core::cheat_finder::profiles::{self, Basis, Measured, Profile};
 use archivefs_core::cheat_finder::retroarch_stdin::FinderEnvironment;
 use archivefs_core::cheat_finder::retroarch_stdin::session::FinderProgress;
 use archivefs_core::cheat_finder::scratch_cleanup::Discard;
 use archivefs_core::cheat_finder::script::{Command, parse_line, parse_script};
+use archivefs_core::cheat_finder::standalone::run::{StandaloneArgs, StandaloneRun};
+use archivefs_core::cheat_finder::standalone::{Environment, SaveChoice, Waits};
+use archivefs_core::launch::cheat_runtime_pcsx2::{TESTED_DEPLOYMENT, players_pcsx2};
 
 const USAGE: &str = "\
 emuwiz-cli cheat-finder <command>
@@ -49,6 +56,14 @@ Options for probe and find:
                          and core, loaded as the game starts; only read
   --scratch-parent <dir> where the session folder goes (default: the EmuWiz cache)
   --blind                diagnostic: use no frame counter, so steps are unverified
+
+PlayStation 2 (--profile playstation-2-pcsx2) runs your own standalone PCSX2
+(Flatpak) on a session folder of its own, with copies of your memory cards
+and this game's save states; your own files are only read:
+  --fresh                start a fresh game instead (none of your saves are read)
+  --pcsx2-config <dir>   your PCSX2 settings folder (default ~/.config/PCSX2)
+  --firmware <file>      the BIOS image to copy in (default: the one your settings name)
+  --test-display         hide every device from PCSX2 and render in software
 
 The game file is only read: the finder runs a copy. It never freezes values,
 or loads or saves states. On a Spectrum 48K (Fuse), an original Game Boy
@@ -84,7 +99,20 @@ pub(crate) enum Parsed {
         scratch_parent: Option<PathBuf>,
         blind: bool,
         progress: Option<FinderProgress>,
+        standalone: Standalone,
     },
+}
+
+/// Options of a standalone-emulator session (PCSX2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Standalone {
+    /// Start a fresh game: none of the player's saves are read.
+    fresh: bool,
+    /// The player's PCSX2 settings folder (default `~/.config/PCSX2`).
+    pcsx2_config: Option<PathBuf>,
+    /// Hide every device from the emulator and render in software, for a
+    /// session on a test display.
+    test_display: bool,
 }
 
 /// Parses without touching anything. Any `--help`, `-h` or `help` anywhere
@@ -99,6 +127,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
     }
     let mut json = false;
     let mut blind = false;
+    let mut standalone = Standalone::default();
     let mut profile = None;
     let mut content = None;
     let mut script = None;
@@ -122,6 +151,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
         match arg.as_str() {
             "--json" => json = true,
             "--blind" => blind = true,
+            "--fresh" => standalone.fresh = true,
+            "--test-display" => standalone.test_display = true,
+            "--pcsx2-config" => standalone.pcsx2_config = Some(absolute(&value("--pcsx2-config")?)),
             "--profile" => {
                 let id = value("--profile")?;
                 profile = Some(profiles::by_id(&id).ok_or_else(|| {
@@ -199,6 +231,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
         scratch_parent,
         blind,
         progress,
+        standalone,
     })
 }
 
@@ -354,6 +387,7 @@ pub fn run(args: Vec<String>) -> Outcome {
         parent,
         blind,
         progress,
+        standalone,
     ) = match parsed {
         Parsed::Help => {
             println!("{USAGE}");
@@ -381,6 +415,7 @@ pub fn run(args: Vec<String>) -> Outcome {
             scratch_parent,
             blind,
             progress,
+            standalone,
         } => (
             mode,
             profile,
@@ -394,6 +429,7 @@ pub fn run(args: Vec<String>) -> Outcome {
             scratch_parent,
             blind,
             progress,
+            standalone,
         ),
     };
     // A bad script is refused before anything starts.
@@ -408,6 +444,26 @@ pub fn run(args: Vec<String>) -> Outcome {
         }
         None => None,
     };
+    if profile.id == profiles::PCSX2_PROFILE_ID {
+        if progress.is_some() || seed_config.is_some() || retroarch.is_some() || core.is_some() {
+            return Err("these options are for RetroArch sessions, not PCSX2".into());
+        }
+        let parent = scratch_parent(parent, default_scratch_parent)?;
+        catch_stop_signals();
+        let run = pcsx2_run(profile, content, firmware, parent, blind, &standalone);
+        return match run {
+            Ok(run) => drive(run, mode, commands, json),
+            Err(f) => {
+                if let Some(closing) = &f.closing {
+                    print(closing, json);
+                }
+                Err(f.reason.into())
+            }
+        };
+    }
+    if standalone != Standalone::default() {
+        return Err("--fresh, --pcsx2-config and --test-display are for PCSX2 sessions".into());
+    }
     let retroarch = retroarch.unwrap_or_else(|| PathBuf::from("/usr/games/retroarch"));
     let core = core.unwrap_or_else(|| {
         PathBuf::from(format!(
@@ -420,7 +476,7 @@ pub fn run(args: Vec<String>) -> Outcome {
     let parent = scratch_parent(parent, default_scratch_parent)?;
     let environment = FinderEnvironment::from_process();
     catch_stop_signals();
-    let mut run = match FinderRun::start(FinderArgs {
+    let run = match FinderRun::start(FinderArgs {
         profile,
         mode,
         retroarch,
@@ -448,7 +504,18 @@ pub fn run(args: Vec<String>) -> Outcome {
             return Err(f.reason.into());
         }
     };
-    print(&run.started, json);
+    drive(run, mode, commands, json)
+}
+
+/// Runs a started session to its end: the script's commands or typed
+/// ones, then the close. The same for every kind of session.
+fn drive<S: LaneSession>(
+    mut run: S,
+    mode: Mode,
+    commands: Option<Vec<(usize, Command)>>,
+    json: bool,
+) -> Outcome {
+    print(&run.started(), json);
     if mode == Mode::Find && stop_requested().is_none() {
         match commands {
             Some(commands) => {
@@ -483,6 +550,132 @@ pub fn run(args: Vec<String>) -> Outcome {
     }
     print(&run.close(), json);
     Ok(())
+}
+
+/// `--test-display`: keyboard controls only, software rendering, no sound.
+const TEST_DISPLAY_SETTINGS: &str = "\
+[EmuCore/GS]
+Renderer = 13
+VsyncEnable = 0
+[SPU2/Output]
+OutputModule = nullout
+Backend = Null
+[InputSources]
+Keyboard = true
+Mouse = false
+SDL = false
+[Pad1]
+Type = DualShock2
+Up = Keyboard/Up
+Down = Keyboard/Down
+Left = Keyboard/Left
+Right = Keyboard/Right
+Cross = Keyboard/X
+Circle = Keyboard/C
+Square = Keyboard/Z
+Triangle = Keyboard/S
+Start = Keyboard/Return
+Select = Keyboard/Backspace
+L1 = Keyboard/Q
+R1 = Keyboard/E
+L2 = Keyboard/1
+R2 = Keyboard/3
+LUp = Keyboard/I
+LDown = Keyboard/K
+LLeft = Keyboard/J
+LRight = Keyboard/L
+[Pad2]
+Type = None
+";
+
+/// Starts a Cheat Finder session on the player's own standalone PCSX2.
+fn pcsx2_run(
+    profile: &'static Profile,
+    content: PathBuf,
+    firmware: Vec<PathBuf>,
+    parent: PathBuf,
+    blind: bool,
+    options: &Standalone,
+) -> Result<StandaloneRun<Pcsx2>, StartFailure> {
+    let fail = |reason: String| StartFailure {
+        reason,
+        closing: None,
+        diagnostics: None,
+        kept_log: None,
+    };
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+        .ok_or_else(|| fail("HOME is not set".into()))?;
+    let config = options
+        .pcsx2_config
+        .clone()
+        .unwrap_or_else(|| home.join(".config/PCSX2"));
+    let players = players_pcsx2(&config).map_err(|e| fail(format!("your PCSX2 settings: {e}")))?;
+    let bios = match firmware.as_slice() {
+        [] => players.bios.clone(),
+        [one] => one.clone(),
+        _ => {
+            return Err(fail(
+                "give one --firmware file (the BIOS image) for PCSX2".into(),
+            ));
+        }
+    };
+    // The game's verified disc identity: PCSX2 must name the same game
+    // before anything is searched or changed.
+    let key = disc_key::identify(&content, "ps2").map_err(fail)?;
+    let expected = Expected::from_disc_key(&key.canonical)
+        .ok_or_else(|| fail("this game has no PlayStation 2 serial and executable CRC".into()))?;
+    let mut emulator = Pcsx2::new(
+        PathBuf::from("/usr/bin/flatpak"),
+        home.join(".local/share/flatpak"),
+        TESTED_DEPLOYMENT.into(),
+        bios,
+        expected,
+    );
+    emulator.cards = players
+        .cards
+        .iter()
+        .map(|(slot, file)| Card {
+            slot: *slot,
+            file: file.clone(),
+        })
+        .collect();
+    emulator.states = Some(players.states.clone());
+    emulator.protect = players.folders.clone();
+    emulator.protect.push(config);
+    emulator
+        .protect
+        .push(home.join(".var/app").join(pcsx2_session::APP_ID));
+    emulator.settings_extra = if options.test_display {
+        TEST_DISPLAY_SETTINGS.into()
+    } else {
+        players.input.clone()
+    };
+    if options.test_display {
+        emulator.hide_devices = true;
+        emulator
+            .extra_options
+            .push("--env=LIBGL_ALWAYS_SOFTWARE=1".into());
+    }
+    StandaloneRun::start(
+        emulator,
+        StandaloneArgs {
+            profile,
+            scratch_parent: parent,
+            content,
+            saves: if options.fresh {
+                SaveChoice::Fresh
+            } else {
+                SaveChoice::PlayersCopies
+            },
+            environment: Environment::from_process(),
+            waits: Waits::default(),
+            kept_logs: archivefs_core::cheat_finder::kept_log::default_kept_logs_dir(),
+            store_root: StandaloneRun::<Pcsx2>::default_store(),
+            blind,
+        },
+    )
 }
 
 /// The scratch parent: a given one exactly as given (never resolved through
@@ -668,7 +861,7 @@ fn typed_lines() -> mpsc::Receiver<Option<String>> {
 
 const STOP_POLL: Duration = Duration::from_millis(100);
 
-fn interactive(run: &mut FinderRun, json: bool) {
+fn interactive<S: LaneSession>(run: &mut S, json: bool) {
     let lines = typed_lines();
     let mut ty = None;
     loop {

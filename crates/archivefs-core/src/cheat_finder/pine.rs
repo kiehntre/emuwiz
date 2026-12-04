@@ -26,6 +26,9 @@ pub mod backend;
 pub mod capture;
 #[cfg(test)]
 pub(crate) mod fake;
+pub mod pnach;
+pub mod session;
+pub mod work;
 
 /// PlayStation 2 main memory: 32 MiB at address 0.
 pub const EE_RAM: u32 = 0x200_0000;
@@ -265,6 +268,37 @@ impl<S: Read + Write> Pine<S> {
         }
         let back = self.call(&body, bytes.len())?;
         Ok(back == bytes)
+    }
+
+    /// As [`write`](Self::write), and also returns the bytes that were
+    /// there just before, read in the same message: `(before, arrived)`.
+    pub fn write_with_before(
+        &mut self,
+        address: u32,
+        bytes: &[u8],
+    ) -> Result<(Vec<u8>, bool), BackendError> {
+        if bytes.is_empty() || bytes.len() > 8 {
+            return Err(BackendError::Refused("a value is 1 to 8 bytes".into()));
+        }
+        inside(address, bytes.len() as u32)?;
+        let n = bytes.len() as u32;
+        let mut body = Vec::with_capacity(bytes.len() * 16);
+        let reads = |body: &mut Vec<u8>| {
+            for i in 0..n {
+                body.push(0x00); // read 8 bits
+                body.extend_from_slice(&(address + i).to_le_bytes());
+            }
+        };
+        reads(&mut body);
+        for (i, byte) in bytes.iter().enumerate() {
+            body.push(WRITE8);
+            body.extend_from_slice(&(address + i as u32).to_le_bytes());
+            body.push(*byte);
+        }
+        reads(&mut body);
+        let answer = self.call(&body, bytes.len() * 2)?;
+        let (before, back) = answer.split_at(bytes.len());
+        Ok((before.to_vec(), back == bytes))
     }
 
     /// Asks PCSX2 to save a state into `slot` of its own save-state folder.
