@@ -340,7 +340,7 @@ impl Template {
             checksum::Algorithm,
             ByteOrder,
             checksum::Finish,
-            Option<&'a checksum::Repeat>,
+            Option<checksum::Repeat>,
         );
         let mut fields: Vec<_> = self
             .fields
@@ -365,7 +365,7 @@ impl Template {
                         c.algorithm,
                         c.order,
                         c.finish,
-                        c.repeat.as_ref(),
+                        c.repeat.clone(),
                     )
                 })
                 .collect(),
