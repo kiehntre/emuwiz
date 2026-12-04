@@ -12,7 +12,8 @@ fn path_key() -> GameKey {
 /// A SHA-1 whose record lands in a different shard folder from the path
 /// record, so the two can be told apart on disk.
 fn sha1() -> String {
-    let path_shard = &path_key().as_str()[5..7];
+    let path_key = path_key();
+    let path_shard = &path_key.as_str()[5..7];
     let digit = if path_shard.starts_with('a') {
         "b"
     } else {
