@@ -22,6 +22,8 @@ use std::io::{ErrorKind, Read, Write};
 
 use archivefs_memscan::BackendError;
 
+pub mod capture;
+
 /// PlayStation 2 main memory: 32 MiB at address 0.
 pub const EE_RAM: u32 = 0x200_0000;
 /// PCSX2's own limits on one message and one reply.

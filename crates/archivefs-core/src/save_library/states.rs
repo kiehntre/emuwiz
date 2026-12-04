@@ -97,7 +97,7 @@ fn slot_from(text: &str) -> Slot {
 }
 
 /// Opens a plain file without following a link, and bounds its size.
-pub(super) fn open_plain(path: &Path, limit: u64) -> Result<(fs::File, u64), String> {
+pub(crate) fn open_plain(path: &Path, limit: u64) -> Result<(fs::File, u64), String> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
