@@ -1198,11 +1198,14 @@ fn restore_point(snapshot_id: &str) -> &str {
 /// restore point of `made` (the current choice), and any restore point with a
 /// snapshot the person asked to keep, a damaged one, or one any restore
 /// receipt names (as what was restored or as what its Undo needs). Nothing
-/// is removed when the settings, a receipt or any part of the listing
-/// cannot be read: a snapshot whose manifest is unreadable is left out of the
-/// listing, so its asked-for marker, its receipts and the restore point it
-/// belongs to are unknown, and the readable half of that restore point must
-/// not be removed without it.
+/// is removed when the settings or a receipt cannot be read, or while a kept
+/// save of this game cannot be listed: a snapshot whose manifest is
+/// unreadable is left out of the listing, so its asked-for marker, its
+/// receipts and the restore point it belongs to are unknown, and the readable
+/// half of that restore point must not be removed without it. An unreadable
+/// kept save in another game's folder pauses nothing here; one that cannot be
+/// tied to a game folder pauses every game. Whoever is paused is told once
+/// ([`take_retention_notices`]); nothing unreadable is deleted or repaired.
 fn prune_save_choices(
     roots: &Snes9xSaveRoots,
     root: &Path,
@@ -1210,20 +1213,131 @@ fn prune_save_choices(
 ) -> usize {
     match try_prune_save_choices(roots, root, made) {
         Ok(removed) => removed,
-        Err(why) => {
-            log::warn!("Older save-choice restore points were not cleared: {why}");
+        Err(paused) => {
+            log::warn!("{}", paused.notice());
+            if let Some(notice) = paused.new_notice(roots) {
+                if let Ok(mut notices) = RETENTION_PAUSED.lock() {
+                    notices.push(notice);
+                }
+            }
             0
         }
     }
 }
 
-/// [`prune_save_choices`], saying why when the listing was incomplete and
-/// nothing was therefore removed.
+/// Why older save-choice restore points were not cleared.
+#[derive(Debug, PartialEq, Eq)]
+struct RetentionPaused {
+    /// The game's folder of kept saves; `None` when every game is paused.
+    game: Option<PathBuf>,
+    /// What the listing said about each part it could not read.
+    unreadable: Vec<String>,
+}
+
+/// Where EmuWiz remembers which pauses it has already told the person about.
+const RETENTION_PAUSED_DIR: &str = "save-choice-retention-paused";
+const WHOLE_LIBRARY_PAUSE: &str = "every-game.all";
+
+impl RetentionPaused {
+    fn notice(&self) -> String {
+        let shown = self
+            .unreadable
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("; ");
+        let more = match self.unreadable.len().saturating_sub(3) {
+            0 => String::new(),
+            more => format!("; and {more} more"),
+        };
+        let (whose, others) = match &self.game {
+            Some(game) => (
+                format!(
+                    "for the game whose kept saves are in {}, because a kept save there could \
+                     not be read",
+                    game.display()
+                ),
+                " Other games are cleared as usual.",
+            ),
+            None => (
+                "for every game, because part of the kept saves could not be read and EmuWiz \
+                 cannot tell which game it belongs to"
+                    .to_owned(),
+                "",
+            ),
+        };
+        format!(
+            "EmuWiz has stopped clearing older Snes9x restore points {whose}: {shown}{more}. \
+             Nothing was deleted, and what could not be read was left exactly as it is.{others} \
+             Clearing starts again by itself once it can be read or is no longer there."
+        )
+    }
+
+    fn record(&self, roots: &Snes9xSaveRoots) -> PathBuf {
+        let name = match self.game.as_deref().and_then(Path::file_name) {
+            Some(game) => format!("{}.game", game.to_string_lossy()),
+            None => WHOLE_LIBRARY_PAUSE.to_owned(),
+        };
+        roots.data_dir.join(RETENTION_PAUSED_DIR).join(name)
+    }
+
+    /// The notice, unless the person was already told about exactly this
+    /// pause. If that cannot be remembered, they are told again.
+    fn new_notice(&self, roots: &Snes9xSaveRoots) -> Option<String> {
+        let notice = self.notice();
+        let record = self.record(roots);
+        if fs::read(&record).is_ok_and(|told| told == notice.as_bytes()) {
+            return None;
+        }
+        if let Some(folder) = record.parent() {
+            let _ = fs::create_dir_all(folder);
+        }
+        if let Err(error) = write_private(&record, notice.as_bytes()) {
+            log::warn!("A paused-clearing notice may be shown again: {error}");
+        }
+        Some(notice)
+    }
+}
+
+/// Clearing worked for `game`: a later pause is told afresh.
+fn retention_resumed(roots: &Snes9xSaveRoots, game: &Path) {
+    for resumed in [
+        RetentionPaused {
+            game: Some(game.to_path_buf()),
+            unreadable: Vec::new(),
+        },
+        RetentionPaused {
+            game: None,
+            unreadable: Vec::new(),
+        },
+    ] {
+        let record = resumed.record(roots);
+        if fs::symlink_metadata(&record).is_ok_and(|meta| meta.is_file()) {
+            let _ = fs::remove_file(record);
+        }
+    }
+}
+
+/// Pauses in clearing older restore points that the person has not been told
+/// about yet. Blue collects these and shows each in Activity.
+static RETENTION_PAUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes every paused-clearing notice recorded since the last call.
+pub fn take_retention_notices() -> Vec<String> {
+    RETENTION_PAUSED
+        .lock()
+        .map(|mut notices| std::mem::take(&mut *notices))
+        .unwrap_or_default()
+}
+
+/// [`prune_save_choices`], saying why when nothing was removed because the
+/// listing was incomplete.
 fn try_prune_save_choices(
     roots: &Snes9xSaveRoots,
     root: &Path,
     made: &[crate::save_snapshots::SaveSnapshot],
-) -> Result<usize, String> {
+) -> Result<usize, RetentionPaused> {
     use crate::save_snapshots::SaveSnapshot;
     use crate::save_snapshots::history::{MAX_LISTED_SNAPSHOTS, list_snapshots};
     use std::collections::{BTreeMap, BTreeSet};
@@ -1239,11 +1353,41 @@ fn try_prune_save_choices(
         return Ok(0);
     };
     let listing = list_snapshots(root);
-    if let Some(unreadable) = listing.warnings.first() {
-        return Err(format!(
-            "{} kept save(s) could not be read ({unreadable}), so none was removed.",
-            listing.warnings.len()
-        ));
+    // Every kept save of a game is made in one folder directly under `root`,
+    // named from the game's identity; this choice's own copies say which.
+    let game_dir = newest
+        .storage_path
+        .parent()
+        .filter(|game| game.parent() == Some(root))
+        .filter(|game| made.iter().all(|s| s.storage_path.parent() == Some(game)));
+    let all_placed = listing.unreadable.len() == listing.warnings.len()
+        && listing.unreadable.iter().all(|path| {
+            path.strip_prefix(root)
+                .is_ok_and(|rest| rest.iter().count() >= 1)
+        });
+    if !listing.warnings.is_empty() {
+        let Some(game_dir) = game_dir.filter(|_| all_placed) else {
+            return Err(RetentionPaused {
+                game: None,
+                unreadable: listing.warnings,
+            });
+        };
+        let here: Vec<String> = listing
+            .unreadable
+            .iter()
+            .zip(&listing.warnings)
+            .filter(|(path, _)| path.starts_with(game_dir))
+            .map(|(_, warning)| warning.clone())
+            .collect();
+        if !here.is_empty() {
+            return Err(RetentionPaused {
+                game: Some(game_dir.to_path_buf()),
+                unreadable: here,
+            });
+        }
+    }
+    if let Some(game_dir) = game_dir {
+        retention_resumed(roots, game_dir);
     }
     let listing = listing.snapshots;
     if listing.len() >= MAX_LISTED_SNAPSHOTS || newest.manifest.game_identity.is_none() {

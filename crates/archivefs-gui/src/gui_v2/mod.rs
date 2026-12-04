@@ -2231,6 +2231,10 @@ impl App {
             &mut self.activity,
             archivefs_core::launch::snes9x_saves::take_settings_notices(),
         );
+        snes9x_retention_notices(
+            &mut self.activity,
+            archivefs_core::launch::snes9x_saves::take_retention_notices(),
+        );
         self.pbp_export.poll();
         if self.pbp_export.take_history_refresh() {
             self.send(0, Command::LoadRepairHistory);
@@ -3000,6 +3004,27 @@ fn snes9x_settings_notices(activity: &mut Activity, notices: Vec<String>) {
     }
 }
 
+/// Owner 2026-12-04: a pause in clearing older Snes9x restore points is
+/// shown in Activity, once per pause, never only in a log.
+fn snes9x_retention_notices(activity: &mut Activity, notices: Vec<String>) {
+    for reason in notices {
+        let id = activity.queue(
+            "Older Snes9x restore points not cleared",
+            Route::Section(Section::Launch),
+            false,
+        );
+        activity.start(id);
+        activity.finish(
+            id,
+            "A kept save could not be read, so EmuWiz stopped clearing older restore points \
+             rather than risk removing one you need. Nothing was deleted or changed; see the \
+             details."
+                .into(),
+            Some(reason),
+        );
+    }
+}
+
 #[cfg(test)]
 mod snes9x_settings_notice_tests {
     use super::*;
@@ -3017,6 +3042,21 @@ mod snes9x_settings_notice_tests {
         assert_eq!(activity.failed(), 1);
         let job = activity.jobs.values().next().unwrap();
         assert_eq!(job.title, "Snes9x settings not saved");
+        assert_eq!(job.phase.label(), "Needs attention");
+        assert_eq!(job.technical, reason);
+    }
+
+    #[test]
+    fn paused_snes9x_restore_point_clearing_needs_attention_in_activity() {
+        let mut activity = Activity::default();
+        snes9x_retention_notices(&mut activity, Vec::new());
+        assert!(activity.jobs.is_empty());
+        let reason = "EmuWiz has stopped clearing older Snes9x restore points for the game \
+                      whose kept saves are in /data/snapshots/g: /data/snapshots/g/s: bad.";
+        snes9x_retention_notices(&mut activity, vec![reason.into()]);
+        assert_eq!(activity.failed(), 1);
+        let job = activity.jobs.values().next().unwrap();
+        assert_eq!(job.title, "Older Snes9x restore points not cleared");
         assert_eq!(job.phase.label(), "Needs attention");
         assert_eq!(job.technical, reason);
     }
