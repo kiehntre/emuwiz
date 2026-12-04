@@ -1341,7 +1341,13 @@ fn kept_save_choice(f: &Fixture, beside: &Path, inside: &Path) -> PathBuf {
         inside: inside.to_path_buf(),
         save_dir: inside.parent().unwrap().to_path_buf(),
     };
-    keep_a_copy(&pair, "snes:abc", &f.roots, &closed(f)).unwrap()
+    let made = keep_a_copy(&pair, "snes:abc", &f.roots, &closed(f)).unwrap();
+    prune_save_choices(
+        &f.roots,
+        &f.roots.data_dir.join("snapshots"),
+        std::slice::from_ref(&made),
+    );
+    made.storage_path
 }
 
 /// Overwrites the kept save inside a snapshot, so it no longer verifies.
@@ -1422,4 +1428,32 @@ fn only_the_newest_save_choice_backups_of_a_game_are_kept_as_the_person_chose() 
         kept_save_choice(&f, &beside, &inside);
     }
     assert_eq!(whole(), DEFAULT_SAVE_CHOICE_KEEP + 4);
+}
+
+#[test]
+fn a_save_and_its_clock_kept_by_one_choice_are_never_pruned_by_each_other() {
+    use crate::save_snapshots::destination;
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    let only_one = destination::Settings {
+        save_choice_keep: Some(1),
+        ..destination::Settings::default()
+    };
+    destination::store(&f.roots.backup_settings, &only_one).unwrap();
+    let earlier = kept_save_choice(&f, &beside, &inside);
+    let clock = inside.with_extension("rtc");
+    fs::write(&clock, b"clock").unwrap();
+    let pair = |inside: &Path| Pair {
+        name: inside.file_name().unwrap().to_os_string(),
+        outside: beside.with_extension(inside.extension().unwrap()),
+        inside: inside.to_path_buf(),
+        save_dir: inside.parent().unwrap().to_path_buf(),
+    };
+    let save = keep_a_copy(&pair(&inside), "snes:abc", &f.roots, &closed(&f)).unwrap();
+    let kept_clock = keep_a_copy(&pair(&clock), "snes:abc", &f.roots, &closed(&f)).unwrap();
+    let made = [save.clone(), kept_clock.clone()];
+    prune_save_choices(&f.roots, &f.roots.data_dir.join("snapshots"), &made);
+    assert!(save.storage_path.exists(), "the save of this choice stays");
+    assert!(kept_clock.storage_path.exists(), "and its clock");
+    assert!(earlier.exists(), "one earlier one is always kept as well");
 }

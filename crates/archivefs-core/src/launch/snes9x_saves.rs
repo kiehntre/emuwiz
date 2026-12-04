@@ -1057,13 +1057,16 @@ fn use_beside_item_with(
     };
     // Everything EmuWiz is about to replace is kept first; nothing is written
     // unless every copy was made and verified.
-    let kept = match save_before {
-        Some(_) => Some(keep_a_copy(&pair, game_key, roots, observer)?),
-        None => None,
-    };
-    if let (Some((clock, _)), Some(_)) = (&clock, &clock_before) {
-        keep_a_copy(clock, game_key, roots, observer)?;
+    let mut made = Vec::new();
+    if save_before.is_some() {
+        made.push(keep_a_copy(&pair, game_key, roots, observer)?);
     }
+    let kept = made.first().map(|snapshot| snapshot.storage_path.clone());
+    if let (Some((clock, _)), Some(_)) = (&clock, &clock_before) {
+        made.push(keep_a_copy(clock, game_key, roots, observer)?);
+    }
+    // Only once every copy of this choice is made: none of them is pruned.
+    prune_save_choices(roots, &roots.data_dir.join("snapshots"), &made);
     publish(
         &pair.inside,
         save_before.as_deref(),
@@ -1169,12 +1172,14 @@ pub const SAVE_CHOICE_SNAPSHOT_PREFIX: &str = "save-choice-";
 /// unlimited keeps them all). Never removed: `made` itself, one the person
 /// asked to keep, a damaged one (it takes no whole one's place), and one any
 /// restore receipt names, as what was restored or as what its Undo needs.
+/// Every snapshot in `made` (all those of the current save choice: a battery
+/// save and its clock are kept together) stays and counts towards the number.
 /// Nothing is removed when the settings, a receipt or the whole listing
 /// cannot be read.
 fn prune_save_choices(
     roots: &Snes9xSaveRoots,
     root: &Path,
-    made: &crate::save_snapshots::SaveSnapshot,
+    made: &[crate::save_snapshots::SaveSnapshot],
 ) -> usize {
     use crate::save_snapshots::history::{MAX_LISTED_SNAPSHOTS, list_snapshots};
     let settings = crate::save_snapshots::destination::load(&roots.backup_settings);
@@ -1186,24 +1191,34 @@ fn prune_save_choices(
         return 0;
     };
     let listing = list_snapshots(root).snapshots;
-    if listing.len() >= MAX_LISTED_SNAPSHOTS || made.manifest.game_identity.is_none() {
+    let Some(newest) = made.last() else {
+        return 0;
+    };
+    if listing.len() >= MAX_LISTED_SNAPSHOTS || newest.manifest.game_identity.is_none() {
         return 0;
     }
+    let this_choice: std::collections::BTreeSet<&str> = made
+        .iter()
+        .map(|snapshot| snapshot.manifest.snapshot_id.as_str())
+        .collect();
     let ours = |s: &crate::save_snapshots::SaveSnapshot| {
         s.manifest
             .snapshot_id
             .starts_with(SAVE_CHOICE_SNAPSHOT_PREFIX)
-            && s.manifest.emulator == made.manifest.emulator
-            && s.manifest.game_identity == made.manifest.game_identity
+            && s.manifest.emulator == newest.manifest.emulator
+            && s.manifest.game_identity == newest.manifest.game_identity
+            && !this_choice.contains(s.manifest.snapshot_id.as_str())
             && !in_receipts.contains(&s.manifest.snapshot_id)
             && crate::save_snapshots::verify_snapshot(s).is_ok()
     };
     let own = listing.into_iter().filter(ours).collect();
+    // The ones of this choice are not in `own` but count; at least one
+    // earlier one is always kept as well.
     crate::save_snapshots::destination::remove_oldest(
         root,
         own,
-        keep,
-        Some(made.manifest.snapshot_id.as_str()),
+        keep.saturating_sub(this_choice.len()),
+        None,
     )
 }
 
@@ -1233,13 +1248,13 @@ fn named_by_restore_receipts(receipts: &Path) -> Option<std::collections::BTreeS
 /// Keeps EmuWiz's copy before it is replaced: a CHRONOS save snapshot, listed
 /// on the game's Saves page where it can be restored (with Undo). It must be
 /// made and verify, and Snes9x must be proved closed; otherwise nothing is
-/// replaced. Returns the snapshot's folder.
+/// replaced. Returns the snapshot; pruning is the caller's, once per choice.
 fn keep_a_copy(
     pair: &Pair,
     game_key: &str,
     roots: &Snes9xSaveRoots,
     observer: &dyn QuiescenceProvider,
-) -> Result<PathBuf, String> {
+) -> Result<crate::save_snapshots::SaveSnapshot, String> {
     use crate::save_snapshots::{
         EmulatorUseStatus, SaveArtifactType, SaveSnapshotError, SaveSnapshotRequest,
     };
@@ -1285,8 +1300,7 @@ fn keep_a_copy(
                 crate::save_snapshots::verify_snapshot(&snapshot).map_err(|error| {
                     refused(format!("the new snapshot did not verify: {error}"))
                 })?;
-                prune_save_choices(roots, &storage_root, &snapshot);
-                return Ok(snapshot.storage_path);
+                return Ok(snapshot);
             }
             Err(SaveSnapshotError::InvalidPath { detail, .. })
                 if detail == "snapshot id already exists" => {}
