@@ -452,3 +452,57 @@ fn a_cpc_disk_matching_its_own_catalogue_is_verified_for_cpc_only() {
         Err(R::UnsupportedFormat)
     );
 }
+
+/// A real catalogue lab with one verified Amstrad CPC disk, for click-time
+/// tests elsewhere (the Caprice32 route): scanned, audited and persisted
+/// exactly like the tests above, then rechecked through the real path.
+pub(crate) struct CpcCatalogueLab {
+    lab: Lab,
+    pub(crate) disk: PathBuf,
+    pub(crate) game_key: String,
+}
+
+impl CpcCatalogueLab {
+    /// `tag` (8 bytes keeps every image the same size) varies the bytes.
+    pub(crate) fn new(tag: &str) -> Self {
+        let name = "Some Game (1986)(Ocean)";
+        let lab = lab(
+            &[Catalogue {
+                source: "tosec-cpc",
+                header: "Amstrad CPC - Games - [DSK]",
+                entries: vec![(name, format!("{name}.dsk"), cpc_dsk(tag))],
+            }],
+            &[("amstradcpc", "game.dsk", cpc_dsk(tag))],
+        );
+        let game_key = lab
+            .identity("amstradcpc", "game.dsk", P::AmstradCpc)
+            .expect("verified")
+            .game_key;
+        let disk = lab.path("amstradcpc", "game.dsk");
+        Self {
+            lab,
+            disk,
+            game_key,
+        }
+    }
+
+    /// Another structurally valid disk of exactly the same size.
+    pub(crate) fn image(tag: &str) -> Vec<u8> {
+        cpc_dsk(tag)
+    }
+
+    /// The production click-time recheck against this lab's database.
+    pub(crate) fn recheck(
+        &self,
+        path: &Path,
+        expected_game_key: &str,
+    ) -> Result<crate::dat::tosec_disk_identity::TosecDiskLaunchIdentity, String> {
+        crate::launch::tosec_disk_launch::recheck_tosec_disk_identity_in(
+            &self.lab.db,
+            &self.lab.catalogues,
+            path,
+            P::AmstradCpc,
+            expected_game_key,
+        )
+    }
+}

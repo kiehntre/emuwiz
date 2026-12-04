@@ -45,6 +45,7 @@ use super::safe_launch_sandbox::{
     CleanupReport, SafeLaunchSandboxError, SandboxManager, SandboxedProcess,
 };
 use super::unverified_media::UNVERIFIED_KEY_PREFIX;
+use crate::dat::tosec_disk_identity::{TosecDiskLaunchIdentity, TosecDiskPlatform};
 
 /// Leaf under the EmuWiz config directory.
 pub const SETUP_FILE: &str = "caprice32_setup.json";
@@ -602,22 +603,69 @@ impl std::error::Error for Caprice32LaunchRefusal {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCpcIdentity {
     game_key: String,
-    sha256: [u8; 32],
+    matched_algorithm: String,
+    matched_value: String,
 }
 
 impl VerifiedCpcIdentity {
-    /// `game_key` is the canonical key of the matched catalogue entry and
-    /// `sha256` the whole-file SHA-256 the catalogue matched.
-    pub fn from_catalogue_match(game_key: String, sha256: [u8; 32]) -> Result<Self, String> {
-        if game_key.trim().is_empty() || game_key.starts_with(UNVERIFIED_KEY_PREFIX) {
+    /// `game_key` is the canonical key of the matched catalogue entry;
+    /// `matched_algorithm`/`matched_value` the whole-file digest the
+    /// catalogue entry lists (e.g. `sha1`, hex). [`verify_selected_cpc`]
+    /// hashes the bytes it read with that algorithm and requires this value,
+    /// so an answer from saved evidence alone never vouches for other bytes.
+    pub fn from_catalogue_match(
+        game_key: String,
+        matched_algorithm: String,
+        matched_value: String,
+    ) -> Result<Self, String> {
+        if game_key.trim().is_empty()
+            || game_key.starts_with(UNVERIFIED_KEY_PREFIX)
+            || matched_algorithm.trim().is_empty()
+            || matched_value.trim().is_empty()
+        {
             return Err("this is not a catalogue-verified Amstrad CPC identity".into());
         }
-        Ok(Self { game_key, sha256 })
+        Ok(Self {
+            game_key,
+            matched_algorithm,
+            matched_value,
+        })
+    }
+
+    /// From the TOSEC click-time recheck; only an Amstrad CPC match.
+    pub fn from_tosec_match(matched: TosecDiskLaunchIdentity) -> Result<Self, String> {
+        if matched.platform != TosecDiskPlatform::AmstradCpc {
+            return Err("the catalogue entry is not an Amstrad CPC game".into());
+        }
+        Self::from_catalogue_match(
+            matched.game_key,
+            matched.matched_algorithm,
+            matched.matched_value,
+        )
     }
 
     pub fn game_key(&self) -> &str {
         &self.game_key
     }
+}
+
+/// The click-time catalogue identity of `path` from the catalogue database
+/// and DAT configuration given (this process's own in production). The
+/// digest it carries is compared with the launched bytes by
+/// [`verify_selected_cpc`].
+pub fn catalogue_identity_at(
+    database_path: &Path,
+    dat_sources_config: &Path,
+    path: &Path,
+    expected_game_key: &str,
+) -> Result<VerifiedCpcIdentity, String> {
+    VerifiedCpcIdentity::from_tosec_match(super::tosec_disk_launch::recheck_tosec_disk_identity(
+        database_path,
+        dat_sources_config,
+        path,
+        TosecDiskPlatform::AmstradCpc,
+        expected_game_key,
+    )?)
 }
 
 /// Whether `game_key` could name a catalogue-verified identity at all. A
@@ -642,7 +690,9 @@ pub fn media_format_for(path: &Path) -> Option<Caprice32MediaFormat> {
 /// offered for, and that the container header matches the suffix.
 ///
 /// `identify` receives the path, the freshly computed whole-file SHA-256 and
-/// the size. It must answer from the catalogue for those bytes.
+/// the size, and answers from the catalogue. Its answer is never trusted for
+/// the bytes: the digest the catalogue entry lists is recomputed here from
+/// exactly the bytes read, which are the bytes the private copy is bound to.
 pub fn verify_selected_cpc(
     path: &Path,
     expected_game_key: &str,
@@ -684,9 +734,18 @@ pub fn verify_selected_cpc(
             "the game file changed while it was being checked. Recheck this game.".into(),
         ));
     }
-    if verified.sha256 != digest {
+    // The catalogue's own whole-file digest, against the bytes read above
+    // (whose SHA-256 binds the private copy). Saved evidence is checked by
+    // size and modification second only, so a same-size swap within that
+    // second must be caught here.
+    if !super::hatari_session::dat_digest_matches(
+        &bytes,
+        &verified.matched_algorithm,
+        &verified.matched_value,
+    ) {
         return Err(game(
-            "the catalogue match is for different bytes than this file. Recheck this game.".into(),
+            "this file's bytes are not the ones its catalogue-verified entry lists (it was changed or replaced). Recheck this game."
+                .into(),
         ));
     }
     if verified.game_key != expected_game_key {

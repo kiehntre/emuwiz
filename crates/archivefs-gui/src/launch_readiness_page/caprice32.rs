@@ -118,50 +118,42 @@ thread_local! {
     static TEST_PATHS: std::cell::RefCell<Option<Caprice32Paths>> =
         const { std::cell::RefCell::new(None) };
     /// The test stand-in for the catalogue: one entry, a game key and the
-    /// whole-file SHA-256 it matches. Unset means an empty catalogue.
+    /// whole-file SHA-256 it lists. Unset means an empty catalogue.
     static TEST_CATALOGUE: std::cell::RefCell<Option<(String, [u8; 32])>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// The catalogue-verified Amstrad CPC identity for exactly these bytes.
-///
-/// This is the single place the catalogue identity is consulted, on the
-/// launch worker at click time: the TOSEC whole-file match must still hold,
-/// for Amstrad CPC, with exactly the key Play was offered for.
-fn verified_identity(
-    expected_game_key: &str,
-    path: &Path,
-    sha256: &[u8; 32],
-    size: u64,
-) -> Result<VerifiedCpcIdentity, String> {
+/// The click-time catalogue answer for `path`: the TOSEC whole-file match
+/// must still hold, for Amstrad CPC, with exactly the key Play was offered
+/// for. Core then recomputes the digest that entry lists from the bytes it
+/// read (and copies), so this answer alone never vouches for the bytes.
+fn verified_identity(expected_game_key: &str, path: &Path) -> Result<VerifiedCpcIdentity, String> {
     #[cfg(not(test))]
     {
-        let _ = size;
         let (database, config) = archivefs_core::launch::default_tosec_identity_paths()
             .ok_or("the library catalogue location is unknown")?;
-        let matched = archivefs_core::launch::recheck_tosec_disk_identity(
+        archivefs_core::launch::caprice32_setup::catalogue_identity_at(
             &database,
             &config,
             path,
-            TosecDiskPlatform::AmstradCpc,
             expected_game_key,
-        )?;
-        if matched.platform != TosecDiskPlatform::AmstradCpc {
-            return Err("the catalogue entry is not an Amstrad CPC game".into());
-        }
-        // The catalogue verdict is bound to the bytes the launch hashed;
-        // Core re-checks afterwards that the file did not change between
-        // the two reads.
-        VerifiedCpcIdentity::from_catalogue_match(matched.game_key, *sha256)
+        )
     }
+    // GUI tests replace only the database read: the stand-in answers like a
+    // catalogue entry (key plus listed digest), and Core's own comparison
+    // with the bytes accepts or refuses it. The database read itself and the
+    // same comparison are covered together in Core
+    // (`a_same_size_same_second_swap_passes_saved_evidence_but_is_refused_at_click_time`).
     #[cfg(test)]
     {
-        let _ = (expected_game_key, path, size);
+        let _ = (expected_game_key, path);
         match TEST_CATALOGUE.with(|entry| entry.borrow().clone()) {
-            Some((key, matched)) if matched == *sha256 => {
-                VerifiedCpcIdentity::from_catalogue_match(key, matched)
-            }
-            _ => Err("no catalogue match".into()),
+            Some((key, listed)) => VerifiedCpcIdentity::from_catalogue_match(
+                key,
+                "sha256".into(),
+                listed.iter().map(|b| format!("{b:02x}")).collect(),
+            ),
+            None => Err("no catalogue match".into()),
         }
     }
 }
@@ -357,7 +349,7 @@ impl Request {
             &self.path,
             &self.game_key,
             &CapturedFileIdentity::capture(&metadata),
-            |path, sha256, size| verified_identity(&self.game_key, path, sha256, size),
+            |path, _, _| verified_identity(&self.game_key, path),
             open_manager,
         )
         .map(Box::new)

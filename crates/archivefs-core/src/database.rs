@@ -117,7 +117,7 @@ mod preservation_fingerprint;
 mod tosec_disk_identity;
 #[cfg(test)]
 #[path = "database/tosec_disk_identity_tests.rs"]
-mod tosec_disk_identity_tests;
+pub(crate) mod tosec_disk_identity_tests;
 pub use preservation_fingerprint::PreservationFreshness;
 mod disc_order;
 pub use dat_current::{

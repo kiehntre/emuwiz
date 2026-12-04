@@ -101,6 +101,16 @@ impl Fixture {
         executable: &CapturedFileIdentity,
         identify: impl FnOnce(&Path, &[u8; 32], u64) -> Result<VerifiedCpcIdentity, String>,
     ) -> Result<LaunchedCaprice32, Caprice32LaunchRefusal> {
+        self.launch_keyed(profile_id, executable, KEY, identify)
+    }
+
+    fn launch_keyed(
+        &self,
+        profile_id: &str,
+        executable: &CapturedFileIdentity,
+        key: &str,
+        identify: impl FnOnce(&Path, &[u8; 32], u64) -> Result<VerifiedCpcIdentity, String>,
+    ) -> Result<LaunchedCaprice32, Caprice32LaunchRefusal> {
         let base = self.root().join("run");
         std::fs::create_dir_all(&base).unwrap();
         launch_selected_cpc(
@@ -109,7 +119,7 @@ impl Fixture {
             profile_id,
             executable,
             &self.game,
-            KEY,
+            key,
             &self.offered(),
             identify,
             || SandboxManager::open(&base),
@@ -124,7 +134,13 @@ impl Fixture {
 /// Test-only stand-in for the catalogue: it "matches" exactly the bytes it
 /// is given. Production identity comes only from a whole-file DAT match.
 fn catalogue(_: &Path, sha256: &[u8; 32], _: u64) -> Result<VerifiedCpcIdentity, String> {
-    VerifiedCpcIdentity::from_catalogue_match(KEY.into(), *sha256)
+    matched(KEY, sha256)
+}
+
+/// A catalogue answer naming `key` and listing the whole-file SHA-256 `sha`.
+fn matched(key: &str, sha: &[u8; 32]) -> Result<VerifiedCpcIdentity, String> {
+    let hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
+    VerifiedCpcIdentity::from_catalogue_match(key.into(), "SHA-256".into(), hex)
 }
 
 fn wait(launched: &mut LaunchedCaprice32) -> Option<i32> {
@@ -373,19 +389,21 @@ fn without_a_catalogue_identity_nothing_starts() {
     );
     // A catalogue match for other bytes, or for another game, is refused.
     let other_bytes = f
-        .launch_with(|_, _, _| VerifiedCpcIdentity::from_catalogue_match(KEY.into(), [7; 32]))
+        .launch_with(|_, _, _| matched(KEY, &[7; 32]))
         .err()
         .unwrap();
     assert!(matches!(other_bytes, Caprice32LaunchRefusal::Game(_)));
     let other_game = f
-        .launch_with(|_, sha, _| {
-            VerifiedCpcIdentity::from_catalogue_match("tosec-cpc:other".into(), *sha)
-        })
+        .launch_with(|_, sha, _| matched("tosec-cpc:other", sha))
         .err()
         .unwrap();
     assert!(matches!(other_game, Caprice32LaunchRefusal::Game(_)));
     // RetroArch's launch-only key can never become an identity.
-    assert!(VerifiedCpcIdentity::from_catalogue_match("unverified:x:1".into(), [0; 32]).is_err());
+    assert!(matched("unverified:x:1", &[0; 32]).is_err());
+    // A catalogue answer with no digest to compare is no identity at all.
+    assert!(
+        VerifiedCpcIdentity::from_catalogue_match(KEY.into(), "sha1".into(), " ".into()).is_err()
+    );
     assert!(!is_identity_key("unverified:side-a:1111222233334444"));
     let offered = f.offered();
     assert!(matches!(
@@ -526,7 +544,7 @@ fn a_game_replaced_during_the_catalogue_check_is_refused() {
             let replacement = game.with_extension("new");
             std::fs::write(&replacement, dsk_bytes()).unwrap();
             std::fs::rename(&replacement, &game).unwrap();
-            VerifiedCpcIdentity::from_catalogue_match(KEY.into(), *sha)
+            matched(KEY, sha)
         })
         .err()
         .unwrap();
@@ -535,4 +553,66 @@ fn a_game_replaced_during_the_catalogue_check_is_refused() {
         "{refused}"
     );
     assert!(!marker.exists(), "nothing ran");
+}
+
+/// Review B1: the click-time catalogue answer comes from saved evidence
+/// (size and modification second), so a same-size disk swapped in within
+/// that second still "verifies". The launch must compare the catalogue's
+/// listed digest with the bytes it reads and refuses them; the unchanged
+/// file launches. Real scan, audit and database recheck; no stand-in.
+#[test]
+fn a_same_size_same_second_swap_passes_saved_evidence_but_is_refused_at_click_time() {
+    use crate::database::tosec_disk_identity_tests::CpcCatalogueLab;
+    let lab = CpcCatalogueLab::new("SOMEGAME");
+    let marker_dir = tempfile::tempdir().unwrap();
+    let marker = marker_dir.path().join("ran");
+    let mut f = Fixture::complete(&format!("touch '{}'\nexit 0", marker.display()));
+    f.game = lab.disk.clone();
+    let resolution = f.resolution();
+    let profile_id = resolution.profile_id().unwrap_or_default();
+    let executable = resolution.executable_identity.unwrap();
+    let identify = |path: &Path, _: &[u8; 32], _: u64| {
+        VerifiedCpcIdentity::from_tosec_match(lab.recheck(path, &lab.game_key)?)
+    };
+
+    // The unchanged, catalogued file launches.
+    let mut launched = f
+        .launch_keyed(&profile_id, &executable, &lab.game_key, identify)
+        .unwrap();
+    assert_eq!(wait(&mut launched), Some(0));
+    assert!(marker.exists());
+    wait_cleanup(&launched);
+    std::fs::remove_file(&marker).unwrap();
+    let original = std::fs::read(&lab.disk).unwrap();
+
+    // Another disk of the same size written in place (as `cp -p` does),
+    // keeping the modification time.
+    let modified = std::fs::metadata(&lab.disk).unwrap().modified().unwrap();
+    let other = CpcCatalogueLab::image("OTHERGAM");
+    assert_eq!(other.len(), original.len());
+    assert_ne!(other, original);
+    std::fs::write(&lab.disk, &other).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&lab.disk)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    // The saved catalogue evidence cannot see the swap...
+    assert_eq!(
+        lab.recheck(&lab.disk, &lab.game_key).unwrap().game_key,
+        lab.game_key
+    );
+    // ...but the launch compares the listed digest with the bytes.
+    let refused = f
+        .launch_keyed(&profile_id, &executable, &lab.game_key, identify)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&refused, Caprice32LaunchRefusal::Game(text) if text.contains("catalogue-verified entry lists")),
+        "{refused}"
+    );
+    assert!(!marker.exists(), "the emulator never ran");
+    // Nothing was written to the swapped file.
+    assert_eq!(std::fs::read(&lab.disk).unwrap(), other);
 }
