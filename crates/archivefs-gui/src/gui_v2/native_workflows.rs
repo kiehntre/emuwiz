@@ -6350,7 +6350,8 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::Play
         | ReadinessAction::PlayWithoutCheats
         | ReadinessAction::ChooseEmulator
-        | ReadinessAction::TryAnyway => Some(Route::Task {
+        | ReadinessAction::TryAnyway
+        | ReadinessAction::SetUpEmulatorOnLaunchPage => Some(Route::Task {
             section: Section::Launch,
             game: game_id,
         }),

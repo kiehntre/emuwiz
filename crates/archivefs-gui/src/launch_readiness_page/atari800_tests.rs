@@ -690,3 +690,51 @@ fn a_program_that_cannot_be_checked_is_usable_after_one_confirmation() {
     let (_, resolution) = resolve_from(&fixture.paths).unwrap();
     assert!(resolution.blockers.iter().any(|b| b.acknowledgeable()));
 }
+
+/// The Atari800 card in Emulator Setup saves the same program setting as the
+/// Launch page, so an Atari800 off PATH becomes a candidate whose setup panel
+/// (machine, ROMs, version check) is then reachable.
+#[test]
+fn a_program_off_path_chosen_in_emulator_setup_makes_atari800_a_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+    let program = root.join("elsewhere/atari800");
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let paths = Atari800Paths {
+        setup_file: root.join("config/atari800_setup.json"),
+        seed_directory: root.join("data/atari800"),
+    };
+    TEST_PATHS.with(|slot| *slot.borrow_mut() = Some(paths.clone()));
+    assert!(standalone_profile_input().is_none());
+    assert!(select_program(PathBuf::from("atari800")).is_err());
+    assert!(standalone_profile_input().is_none());
+    select_program(program.clone()).unwrap();
+    assert_eq!(selected_program(), Some(program.clone()));
+    let input = standalone_profile_input().expect("now a candidate");
+    assert_eq!(input.profile_path, Some(program));
+    assert!(!input.eligible);
+    TEST_PATHS.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// #753 acceptance: after "Use this Atari800 anyway" the row said "Used
+/// without a version check", though the check had run and refused. It now
+/// says why the version was not confirmed.
+#[test]
+fn a_program_used_anyway_says_why_its_version_was_not_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("atari800");
+    std::fs::write(&program, "#!/bin/sh\n").unwrap();
+    let agreed = archivefs_core::launch::atari800_setup::UncheckedProgramUse {
+        executable: program.clone(),
+        sha256: "00".repeat(32),
+        stamp: archivefs_core::launch::version_probe::ExecutableStamp::of_path(&program).unwrap(),
+        reason: "Atari800 version check failed: the executable is owned by another user.".into(),
+    };
+    let note = unchecked_use_note(&agreed);
+    assert!(note.contains("owned by another user"), "{note}");
+    assert!(note.contains("Used anyway, as you chose"), "{note}");
+    assert!(!note.contains("without a version check"), "{note}");
+    assert!(!note.contains(".)"), "{note}");
+}

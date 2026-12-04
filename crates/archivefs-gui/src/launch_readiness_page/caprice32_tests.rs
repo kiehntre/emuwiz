@@ -606,3 +606,42 @@ fn an_unchecked_setup_is_blocked_with_a_truthful_reason_and_cannot_launch() {
         Request::offer(&forged, &forged.candidates[0], || ready_context(&fixture)).unwrap();
     assert!(fixture.run(request).is_err());
 }
+
+/// #753 acceptance: a Caprice32 that is not on PATH could not be chosen from
+/// Blue, because no candidate (and so no setup panel) existed until a program
+/// was found. Emulator Setup's program choice saves the same setting.
+#[test]
+fn a_program_off_path_chosen_in_emulator_setup_makes_caprice32_a_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+    let program = root.join("elsewhere/cap32");
+    write_program(&program, "exit 0");
+    let paths = Caprice32Paths {
+        setup_file: root.join("config/caprice32_setup.json"),
+        seed_directory: root.join("data/caprice32"),
+    };
+    TEST_PATHS.with(|slot| *slot.borrow_mut() = Some(paths.clone()));
+    // Tests have no PATH: nothing is found, so nothing is offered.
+    assert!(standalone_profile_input().is_none());
+    assert_eq!(selected_program(), None);
+    // A relative or linked path is refused and nothing is saved.
+    assert!(select_program(PathBuf::from("cap32")).is_err());
+    let link = root.join("cap32-link");
+    std::os::unix::fs::symlink(&program, &link).unwrap();
+    assert!(select_program(link).is_err());
+    assert!(standalone_profile_input().is_none());
+    // The real program file is saved as the setup's own program.
+    select_program(program.clone()).unwrap();
+    assert_eq!(
+        load_setup(&paths.setup_file).unwrap().executable,
+        Some(program.clone())
+    );
+    assert_eq!(selected_program(), Some(program.clone()));
+    let input = standalone_profile_input().expect("now a candidate, so the panel is reachable");
+    assert_eq!(input.adapter_id, ADAPTER_KEY);
+    assert_eq!(input.profile_path, Some(program));
+    // Model, ROMs and consent are still the Launch page's to complete.
+    assert!(!input.eligible);
+    TEST_PATHS.with(|slot| *slot.borrow_mut() = None);
+}

@@ -811,6 +811,36 @@ pub(super) fn show_setup(ui: &mut egui::Ui, state: &mut StandaloneLaunchState, o
         });
 }
 
+/// Emulator Setup's "Choose Atari800 program…": the same program setting and
+/// checks as the Launch page's "Use this program" (the version check follows
+/// there, as for any other selection).
+pub(crate) fn select_program(path: PathBuf) -> Result<String, String> {
+    let paths = environment_paths()?;
+    apply_edit(&paths, Edit::Executable(Some(path)))
+}
+
+/// The program the last background check resolved, if any. Reads nothing.
+pub(crate) fn selected_program() -> Option<PathBuf> {
+    match current() {
+        Snapshot::Current(Ok((_, resolution))) => resolution.executable,
+        _ => None,
+    }
+}
+
+/// What the version row says once the person chose "Use this Atari800
+/// anyway": the check did run, so say why it did not confirm the version
+/// rather than that none was made.
+fn unchecked_use_note(
+    agreed: &archivefs_core::launch::atari800_setup::UncheckedProgramUse,
+) -> String {
+    let reason = agreed.reason.trim().trim_end_matches('.');
+    if reason.is_empty() {
+        "The version could not be confirmed. Used anyway, as you chose.".into()
+    } else {
+        format!("The version could not be confirmed ({reason}). Used anyway, as you chose.")
+    }
+}
+
 /// The program's checked version, and the explicit button that checks it.
 /// Drawing reads nothing: the state comes from the background resolution.
 fn show_version_row(
@@ -832,7 +862,9 @@ fn show_version_row(
     ui.horizontal_wrapped(|ui| {
         match (version_blocker, &setup.version_check) {
             (None, _) if setup.unchecked_use.is_some() => {
-                ui.small("Used without a version check, as you chose.");
+                if let Some(agreed) = &setup.unchecked_use {
+                    ui.small(unchecked_use_note(agreed));
+                }
             }
             (None, Some(check)) => {
                 ui.small(format!("Version {} ({})", check.version, check.source.label()));

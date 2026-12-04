@@ -467,6 +467,22 @@ pub(super) fn apply_edit(
     Ok(done.into())
 }
 
+/// Emulator Setup's "Choose Caprice32 program…": the same program setting
+/// and checks as the Launch page's "Use this program", so a Caprice32 that is
+/// not on `PATH` can be chosen before any game offers it.
+pub(crate) fn select_program(path: PathBuf) -> Result<String, String> {
+    let paths = environment_paths()?;
+    apply_edit(&paths, path_env().as_deref(), Edit::Executable(Some(path)))
+}
+
+/// The program the last background check resolved, if any. Reads nothing.
+pub(crate) fn selected_program() -> Option<PathBuf> {
+    match current() {
+        Snapshot::Current(Ok((_, resolution))) => resolution.executable,
+        _ => None,
+    }
+}
+
 /// Applies one change on a worker thread: accepting the ROMs reads them,
 /// which may sit on a sleeping drive. One change at a time.
 fn start_edit(panel: &mut Panel, ui: &egui::Ui, edit: Edit) {

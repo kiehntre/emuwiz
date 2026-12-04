@@ -35,6 +35,7 @@ pub(crate) mod hatari;
 pub(crate) mod hatari_dat;
 pub(crate) mod media_checks;
 pub(crate) mod mesen;
+pub(crate) mod native_program;
 pub(crate) mod prepared_media;
 pub(crate) mod profile_resolution;
 pub(crate) mod readiness_input;
