@@ -366,7 +366,7 @@ impl<'a> Scraper<'a> {
                         Some(ProviderStep::Unavailable { detail })
                     }
                 };
-                self.store.save(&record)?;
+                self.store.save_merged(&mut record)?;
                 if let Some(step) = step {
                     if matches!(step, ProviderStep::Suggested { .. }) {
                         report.suggestions += 1;
@@ -431,8 +431,29 @@ impl<'a> Scraper<'a> {
         now_unix_seconds: u64,
     ) -> Option<ProviderStep> {
         let mut first_suggestion: Option<(ProviderCandidate, String)> = None;
+        // Two different provider records that both match by title (for
+        // example two releases both called "Tetris") prove nothing about
+        // which one this game is: neither is accepted.
+        let title_matches: std::collections::BTreeSet<Option<&str>> = candidates
+            .iter()
+            .filter(|candidate| candidate.basis == Some(MatchBasis::TitlePlatform))
+            .filter(|candidate| {
+                decide(
+                    evidence,
+                    &CandidateIdentity {
+                        title: candidate.title.as_deref(),
+                        platform: candidate.platform.as_deref(),
+                        basis: MatchBasis::TitlePlatform,
+                    },
+                ) == MatchDecision::Accepted
+            })
+            .map(|candidate| candidate.provider_game_id.as_deref())
+            .collect();
+        let several_title_matches = title_matches.len() > 1;
+        drop(title_matches);
         for candidate in candidates {
             let basis = candidate.basis.unwrap_or(MatchBasis::TitleOnly);
+            let ambiguous_title = several_title_matches && basis == MatchBasis::TitlePlatform;
             let decision = decide(
                 evidence,
                 &CandidateIdentity {
@@ -442,23 +463,36 @@ impl<'a> Scraper<'a> {
                 },
             );
             match decision {
+                MatchDecision::Accepted if ambiguous_title => {
+                    if first_suggestion.is_none() {
+                        first_suggestion = Some((
+                            candidate,
+                            "more than one of the provider's records has this title".to_string(),
+                        ));
+                    }
+                }
                 MatchDecision::Accepted => {
+                    let provider_ids = candidate.provider_ids.clone();
+                    record.put_provider_record(
+                        provider,
+                        to_record(candidate, basis, RecordState::Accepted, now_unix_seconds),
+                    );
+                    // What the user confirmed or dismissed stays as it was.
+                    let used = record
+                        .providers
+                        .get(&provider)
+                        .is_some_and(|kept| kept.state.is_used());
+                    if !used {
+                        return Some(ProviderStep::AlreadyAsked);
+                    }
                     if matches!(
                         basis,
                         MatchBasis::Hash | MatchBasis::Serial | MatchBasis::ProviderIdFromHash
                     ) {
-                        for (other, id) in &candidate.provider_ids {
-                            record
-                                .provider_ids
-                                .entry(*other)
-                                .or_insert_with(|| id.clone());
+                        for (other, id) in provider_ids {
+                            record.provider_ids.entry(other).or_insert(id);
                         }
                     }
-                    let stored = record.put_provider_record(
-                        provider,
-                        to_record(candidate, basis, RecordState::Accepted, now_unix_seconds),
-                    );
-                    debug_assert!(stored, "an accepted record always replaces");
                     return None;
                 }
                 MatchDecision::Suggestion { reason } => {

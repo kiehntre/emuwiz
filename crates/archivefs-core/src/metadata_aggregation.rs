@@ -351,8 +351,10 @@ pub fn resolve(input: AggregationInput) -> ResolvedMetadata {
 /// [`resolve`] with a configured provider order. Source classes still decide
 /// first (a correction beats a verified catalogue fact, which beats local
 /// evidence, which beats any provider); `priority` only orders providers
-/// inside one class. A provider missing from `priority` ranks after every
-/// listed one, in the order its candidates were supplied.
+/// inside one class. A provider missing from `priority` (the local
+/// catalogue, ES-DE, anything the caller did not make configurable) stays
+/// ahead of every listed one, in the order its candidates were supplied: a
+/// configured order never demotes a source it does not name.
 pub fn resolve_with_priority(input: AggregationInput, priority: &[Provider]) -> ResolvedMetadata {
     resolve_ordered(input, Some(priority))
 }
@@ -363,7 +365,7 @@ fn resolve_ordered(mut input: AggregationInput, priority: Option<&[Provider]>) -
             priority
                 .iter()
                 .position(|listed| *listed == provider)
-                .unwrap_or(priority.len())
+                .map_or(0, |index| index + 1)
         };
         // Stable sorts: equal positions keep the order they were supplied in.
         input
@@ -590,6 +592,26 @@ mod tests {
         assert_eq!(
             ordered.fields[&MetadataField::Title].value,
             "Catalogue Title"
+        );
+        // A source the order does not name keeps its place ahead of the
+        // listed ones, in the order it was supplied.
+        let mut with_local = input();
+        with_local.metadata.insert(
+            1,
+            meta(
+                Provider::EsDe,
+                SourceClass::ProviderCache,
+                MetadataField::Genre,
+                "es-de genre",
+            ),
+        );
+        let ordered_with_local = resolve_with_priority(
+            with_local,
+            &[Provider::TheGamesDb, Provider::SteamGridDb, Provider::Romm],
+        );
+        assert_eq!(
+            ordered_with_local.fields[&MetadataField::Genre].value,
+            "es-de genre"
         );
         // The losing value is kept as a conflict, not thrown away.
         assert!(

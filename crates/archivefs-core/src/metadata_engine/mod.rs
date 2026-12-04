@@ -54,6 +54,61 @@ pub fn default_engine_root() -> Result<PathBuf, String> {
         .join(ENGINE_DIRECTORY_NAME))
 }
 
+/// An advisory lock on a file in the engine folder, released when dropped.
+/// It coordinates EmuWiz processes with each other; it is not a security
+/// boundary.
+#[derive(Debug)]
+pub struct EngineLock {
+    _file: std::fs::File,
+}
+
+/// File name of the lock one long job (a scrape or a download run) holds.
+pub const JOB_LOCK_FILE_NAME: &str = "job.lock";
+
+impl EngineLock {
+    fn open(path: &std::path::Path) -> Result<std::fs::File, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        options
+            .open(path)
+            .map_err(|error| format!("could not open {}: {error}", path.display()))
+    }
+
+    /// The lock a scrape or a download run holds for as long as it runs, so
+    /// two of them never work on the same queue and records at once. An
+    /// error when another one is running; it never waits.
+    pub fn try_job(engine_root: &std::path::Path) -> Result<Self, String> {
+        let file = Self::open(&engine_root.join(JOB_LOCK_FILE_NAME))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(
+                "another metadata scrape or download run is already working; wait for it to finish"
+                    .to_string(),
+            ),
+            Err(std::fs::TryLockError::Error(error)) => Err(format!(
+                "could not lock the metadata engine folder: {error}"
+            )),
+        }
+    }
+
+    /// A short lock around one read-change-write. Waits for its turn.
+    pub(crate) fn wait(path: &std::path::Path) -> Result<Self, String> {
+        let file = Self::open(path)?;
+        file.lock()
+            .map_err(|error| format!("could not lock {}: {error}", path.display()))?;
+        Ok(Self { _file: file })
+    }
+}
+
 /// Seconds since the Unix epoch.
 pub fn now_unix() -> u64 {
     std::time::SystemTime::now()

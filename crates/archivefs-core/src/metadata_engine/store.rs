@@ -120,28 +120,63 @@ impl GameRecord {
     }
 
     /// Stores a provider's new answer without weakening what is there:
-    /// - a confirmed record is only replaced by an accepted one;
-    /// - a dismissed suggestion for the same provider game stays dismissed;
-    /// - a used record is never replaced by a mere suggestion.
+    /// - what the user reviewed (confirmed or dismissed) keeps its state
+    ///   against every new answer. When the new answer is for the same
+    ///   provider game its details are refreshed; an answer for a different
+    ///   game changes nothing;
+    /// - an accepted record is never replaced by a mere suggestion.
     ///
-    /// Returns whether the new answer was stored.
+    /// Returns whether the new answer was stored with its own state.
     pub fn put_provider_record(&mut self, provider: Provider, record: ProviderRecord) -> bool {
-        if let Some(current) = self.providers.get(&provider) {
+        if let Some(current) = self.providers.get_mut(&provider) {
             let incoming_is_suggestion = matches!(record.state, RecordState::Suggested { .. });
-            let keep_current = match &current.state {
-                RecordState::Confirmed { .. } | RecordState::Accepted => incoming_is_suggestion,
-                RecordState::Dismissed { .. } => {
-                    incoming_is_suggestion && current.provider_game_id == record.provider_game_id
+            match &current.state {
+                RecordState::Confirmed { .. } | RecordState::Dismissed { .. } => {
+                    if current.provider_game_id.is_some()
+                        && current.provider_game_id == record.provider_game_id
+                    {
+                        current.title = record.title;
+                        current.fetched_at_unix_seconds = record.fetched_at_unix_seconds;
+                        current.fields = record.fields;
+                        current.assets = record.assets;
+                    }
+                    return false;
                 }
-                RecordState::Suggested { .. } => false,
-            };
-            if keep_current {
-                return false;
+                RecordState::Accepted if incoming_is_suggestion => return false,
+                RecordState::Accepted | RecordState::Suggested { .. } => {}
             }
         }
         self.not_found.remove(&provider);
         self.providers.insert(provider, record);
         true
+    }
+
+    /// Takes over what the user decided in `newer` (the record as it is on
+    /// disk now): corrections and chosen pictures as they are, and each
+    /// confirmed or dismissed provider result. See
+    /// [`MetadataStore::save_merged`].
+    pub fn keep_user_state_of(&mut self, newer: GameRecord) {
+        self.manual_fields = newer.manual_fields;
+        self.manual_assets = newer.manual_assets;
+        for (provider, reviewed) in newer.providers {
+            if !matches!(
+                reviewed.state,
+                RecordState::Confirmed { .. } | RecordState::Dismissed { .. }
+            ) {
+                continue;
+            }
+            match self.providers.get_mut(&provider) {
+                Some(mine)
+                    if mine.provider_game_id.is_some()
+                        && mine.provider_game_id == reviewed.provider_game_id =>
+                {
+                    mine.state = reviewed.state;
+                }
+                _ => {
+                    self.providers.insert(provider, reviewed);
+                }
+            }
+        }
     }
 
     /// Records "not found", unless a used or reviewed record exists: a
@@ -263,6 +298,21 @@ impl MetadataStore {
         super::write_json(&self.record_path(&record.key), record)
     }
 
+    fn lock(&self) -> Result<super::EngineLock, String> {
+        super::EngineLock::wait(&self.root.join("records.lock"))
+    }
+
+    /// Saves a record that was held in memory while something slow ran (a
+    /// provider lookup). What the user did meanwhile, here or in another
+    /// EmuWiz process, is read back first and kept: corrections, chosen
+    /// pictures, and every confirmed or dismissed result.
+    pub fn save_merged(&self, record: &mut GameRecord) -> Result<(), String> {
+        let _lock = self.lock()?;
+        let on_disk = self.load(&record.key)?;
+        record.keep_user_state_of(on_disk);
+        self.save(record)
+    }
+
     fn alias_path(&self, path: &Path) -> PathBuf {
         self.record_path(&GameKey::from_path(path))
             .with_extension("alias")
@@ -341,6 +391,7 @@ impl MetadataStore {
         key: &GameKey,
         change: impl FnOnce(&mut GameRecord) -> Result<T, String>,
     ) -> Result<T, String> {
+        let _lock = self.lock()?;
         let mut record = self.load(key)?;
         let result = change(&mut record)?;
         self.save(&record)?;
@@ -398,11 +449,19 @@ pub fn suggestions(record: &GameRecord, verified: Option<&VerifiedName>) -> Vec<
 }
 
 /// The candidates this record contributes to the shared resolver: the user's
-/// corrections as overrides, and every used provider record as provider
-/// data. Suggestions and dismissed records contribute nothing. Artwork is
-/// only offered when the file is in the cache (or, for a correction, still
+/// corrections as overrides, and every used record of an enabled provider
+/// as provider data, in the user's provider order. Suggestions, dismissed
+/// records and disabled providers contribute nothing. A provider never
+/// contributes a title, platform or region ([`IDENTITY_FIELDS`]): those
+/// come from the catalogue, the library or the user. Artwork is only
+/// offered when the file is in the cache (or, for a correction, still
 /// exists).
-pub fn add_candidates(record: &GameRecord, assets: &AssetCache, input: &mut AggregationInput) {
+pub fn add_candidates(
+    record: &GameRecord,
+    assets: &AssetCache,
+    policy: &ProviderPolicy,
+    input: &mut AggregationInput,
+) {
     for (field, manual) in &record.manual_fields {
         input.metadata.push(MetadataCandidate {
             field: *field,
@@ -432,10 +491,14 @@ pub fn add_candidates(record: &GameRecord, assets: &AssetCache, input: &mut Aggr
             });
         }
     }
-    for (provider, provider_record) in &record.providers {
-        if !provider_record.state.is_used() {
+    for provider in &policy.enabled_order() {
+        let Some(provider_record) = record
+            .providers
+            .get(provider)
+            .filter(|provider_record| provider_record.state.is_used())
+        else {
             continue;
-        }
+        };
         let detail = format!(
             "matched by {}{}",
             provider_record.basis.label(),
@@ -453,7 +516,7 @@ pub fn add_candidates(record: &GameRecord, assets: &AssetCache, input: &mut Aggr
             cache_path,
         };
         for (field, value) in &provider_record.fields {
-            if !value.trim().is_empty() {
+            if !value.trim().is_empty() && !IDENTITY_FIELDS.contains(field) {
                 input.metadata.push(MetadataCandidate {
                     field: *field,
                     value: value.clone(),
@@ -489,7 +552,7 @@ pub fn resolve_game(
     mut base: AggregationInput,
     policy: &ProviderPolicy,
 ) -> ResolvedMetadata {
-    add_candidates(record, assets, &mut base);
+    add_candidates(record, assets, policy, &mut base);
     resolve_with_priority(base, &policy.enabled_order())
 }
 
@@ -662,13 +725,154 @@ mod tests {
                 .detail
                 .contains("matched by file hash · record 42")
         );
-        // The losing provider title is kept as a conflict, not dropped.
+        // A provider never supplies the title, with or without a verified
+        // name: it is neither used nor offered as a competing value.
         assert!(
-            resolved
+            !resolved
                 .conflicts
                 .iter()
                 .any(|conflict| conflict.value == "Wrong Provider Title")
         );
+        let unverified = resolve_game(
+            &record,
+            &assets,
+            AggregationInput::default(),
+            &ProviderPolicy::default(),
+        );
+        assert!(!unverified.fields.contains_key(&MetadataField::Title));
+        assert_eq!(unverified.fields[&MetadataField::Genre].value, "Platform");
+    }
+
+    #[test]
+    fn what_the_user_reviewed_survives_every_later_answer() {
+        let accepted = |id: &str, genre: &str| {
+            let mut record =
+                provider_record(RecordState::Accepted, id, &[(MetadataField::Genre, genre)]);
+            record.assets = vec![AssetReference {
+                kind: AssetKind::CoverFront,
+                url: format!("https://cdn.thegamesdb.net/images/original/{id}.jpg"),
+            }];
+            record
+        };
+        // Dismissed: the same answer again, accepted by id, stays dismissed.
+        let mut record = GameRecord::new(key());
+        assert!(record.put_provider_record(Provider::TheGamesDb, accepted("1", "old")));
+        record.dismiss(Provider::TheGamesDb, 5).unwrap();
+        assert!(!record.put_provider_record(Provider::TheGamesDb, accepted("1", "new")));
+        let kept = &record.providers[&Provider::TheGamesDb];
+        assert_eq!(kept.state, RecordState::Dismissed { at_unix_seconds: 5 });
+        assert!(!kept.state.is_used());
+        // A different game does not get past the dismissal either.
+        assert!(!record.put_provider_record(Provider::TheGamesDb, accepted("2", "other")));
+        assert_eq!(
+            record.providers[&Provider::TheGamesDb]
+                .provider_game_id
+                .as_deref(),
+            Some("1")
+        );
+
+        // Confirmed game A: an accepted answer for game B changes nothing;
+        // a fresh answer for A updates its details and keeps the state.
+        let mut record = GameRecord::new(key());
+        let mut game_a = accepted("A", "a genre");
+        game_a.state = RecordState::Suggested {
+            reason: "title only".to_string(),
+        };
+        record.put_provider_record(Provider::TheGamesDb, game_a.clone());
+        record.confirm(Provider::TheGamesDb, 7).unwrap();
+        assert!(!record.put_provider_record(Provider::TheGamesDb, accepted("B", "b genre")));
+        let kept = &record.providers[&Provider::TheGamesDb];
+        assert_eq!(kept.provider_game_id.as_deref(), Some("A"));
+        assert_eq!(kept.fields[&MetadataField::Genre], "a genre");
+        assert_eq!(kept.assets, game_a.assets);
+        assert_eq!(kept.state, RecordState::Confirmed { at_unix_seconds: 7 });
+        assert!(!record.put_provider_record(Provider::TheGamesDb, accepted("A", "newer genre")));
+        let kept = &record.providers[&Provider::TheGamesDb];
+        assert_eq!(kept.fields[&MetadataField::Genre], "newer genre");
+        assert_eq!(kept.state, RecordState::Confirmed { at_unix_seconds: 7 });
+    }
+
+    #[test]
+    fn a_save_after_a_slow_lookup_keeps_what_the_user_did_meanwhile() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(root.path());
+        let suggestion = |id: &str| {
+            provider_record(
+                RecordState::Suggested {
+                    reason: "title only".to_string(),
+                },
+                id,
+                &[(MetadataField::Genre, "Guess")],
+            )
+        };
+        let mut seed = GameRecord::new(key());
+        seed.put_provider_record(Provider::SteamGridDb, suggestion("7"));
+        seed.put_provider_record(
+            Provider::Romm,
+            provider_record(RecordState::Accepted, "3", &[]),
+        );
+        seed.set_manual_field(MetadataField::Publisher, "Old correction", 1);
+        store.save(&seed).unwrap();
+
+        // A scrape loads the record and is busy with a provider...
+        let mut in_memory = store.load(&key()).unwrap();
+        // ...while the user, in another process, corrects and reviews.
+        store
+            .update(&key(), |record| {
+                record.set_manual_field(MetadataField::Developer, "My Dev", 2);
+                record.clear_manual_field(MetadataField::Publisher);
+                record.confirm(Provider::SteamGridDb, 2)?;
+                record.dismiss(Provider::Romm, 2)
+            })
+            .unwrap();
+        // The scrape comes back with a different guess and a new answer.
+        in_memory.put_provider_record(Provider::SteamGridDb, suggestion("8"));
+        in_memory.put_provider_record(
+            Provider::TheGamesDb,
+            provider_record(RecordState::Accepted, "42", &[]),
+        );
+        store.save_merged(&mut in_memory).unwrap();
+
+        let saved = store.load(&key()).unwrap();
+        assert_eq!(saved, in_memory);
+        assert_eq!(
+            saved.manual_fields[&MetadataField::Developer].value,
+            "My Dev"
+        );
+        assert!(!saved.manual_fields.contains_key(&MetadataField::Publisher));
+        let confirmed = &saved.providers[&Provider::SteamGridDb];
+        assert_eq!(confirmed.provider_game_id.as_deref(), Some("7"));
+        assert_eq!(
+            confirmed.state,
+            RecordState::Confirmed { at_unix_seconds: 2 }
+        );
+        assert_eq!(
+            saved.providers[&Provider::Romm].state,
+            RecordState::Dismissed { at_unix_seconds: 2 }
+        );
+        assert!(saved.providers.contains_key(&Provider::TheGamesDb));
+    }
+
+    #[test]
+    fn a_disabled_provider_contributes_nothing_from_its_stored_record() {
+        let root = tempfile::tempdir().unwrap();
+        let assets = AssetCache::new(root.path());
+        let mut record = GameRecord::new(key());
+        record.put_provider_record(
+            Provider::TheGamesDb,
+            provider_record(
+                RecordState::Accepted,
+                "1",
+                &[(MetadataField::Genre, "Platform")],
+            ),
+        );
+        let mut policy = ProviderPolicy::default();
+        let enabled = resolve_game(&record, &assets, AggregationInput::default(), &policy);
+        assert_eq!(enabled.fields[&MetadataField::Genre].value, "Platform");
+        policy.disabled.insert(Provider::TheGamesDb);
+        let disabled = resolve_game(&record, &assets, AggregationInput::default(), &policy);
+        assert!(disabled.fields.is_empty());
+        assert!(disabled.provider_status.is_empty());
     }
 
     #[test]
@@ -753,11 +957,12 @@ mod tests {
         assert!(resolve(&record).fields.is_empty());
         assert!(!record.put_provider_record(Provider::SteamGridDb, suggested()));
         assert!(suggestions(&record, None).is_empty());
-        // A different provider game is a new suggestion.
+        // Nothing a provider says later gets past a dismissal; only the
+        // user can change it (by confirming).
         let mut other = suggested();
         other.provider_game_id = Some("8".to_string());
-        assert!(record.put_provider_record(Provider::SteamGridDb, other));
-        assert_eq!(suggestions(&record, None).len(), 1);
+        assert!(!record.put_provider_record(Provider::SteamGridDb, other));
+        assert!(suggestions(&record, None).is_empty());
         assert!(record.confirm(Provider::TheGamesDb, 1).is_err());
     }
 

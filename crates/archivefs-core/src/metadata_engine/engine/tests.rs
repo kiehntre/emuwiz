@@ -864,3 +864,308 @@ fn a_provider_without_a_client_or_configuration_is_reported_and_skipped() {
     assert_eq!(report.missing_fields, vec![MetadataField::Genre]);
     assert!(fixture.store.load(&evidence.key).unwrap().is_empty());
 }
+
+/// Blocker B1, case 1: the user dismisses a result that was accepted by
+/// hash; a refresh gets the same accepted answer again.
+#[test]
+fn a_refresh_never_brings_back_a_result_the_user_dismissed() {
+    let mut fixture = Fixture::new(&["thegamesdb"]);
+    let provider = Fake::new(Provider::TheGamesDb, GENRE, &[], |_| {
+        ScrapeOutcome::Found(vec![ProviderCandidate {
+            provider_ids: BTreeMap::from([(Provider::SteamGridDb, "99".to_string())]),
+            ..candidate(
+                MatchBasis::ProviderIdFromHash,
+                "Super Mario World",
+                &[(MetadataField::Genre, "Platform")],
+            )
+        }])
+    });
+    let evidence = game("/games/smw.sfc");
+    let request = fields_only(GENRE);
+    let known = KnownFacts::default();
+    fixture
+        .scraper(vec![&provider])
+        .scrape_game(&evidence, &known, &request, 100, None)
+        .unwrap();
+    assert_eq!(
+        fixture.resolved(&evidence).fields[&MetadataField::Genre].value,
+        "Platform"
+    );
+    fixture
+        .store
+        .update(&evidence.key, |record| {
+            record.provider_ids.clear();
+            record.dismiss(Provider::TheGamesDb, 150)
+        })
+        .unwrap();
+    assert!(fixture.resolved(&evidence).fields.is_empty());
+
+    fixture.policy.mode = ScrapeMode::Refresh;
+    let report = fixture
+        .scraper(vec![&provider])
+        .scrape_game(&evidence, &known, &request, 200, None)
+        .unwrap();
+    assert_eq!(provider.calls(), 2, "the refresh did ask again");
+    assert_eq!(
+        report.steps[0],
+        (Provider::TheGamesDb, ProviderStep::AlreadyAsked)
+    );
+    let record = fixture.store.load(&evidence.key).unwrap();
+    assert_eq!(
+        record.providers[&Provider::TheGamesDb].state,
+        RecordState::Dismissed {
+            at_unix_seconds: 150
+        }
+    );
+    assert!(
+        fixture.resolved(&evidence).fields.is_empty(),
+        "dismissed data is not used"
+    );
+    assert!(
+        record.provider_ids.is_empty(),
+        "a dismissed record's ids are not trusted"
+    );
+    assert_eq!(report.missing_fields, vec![MetadataField::Genre]);
+}
+
+/// Blocker B1, case 2: the user confirms game A; a later id mapping makes
+/// the provider answer with game B.
+#[test]
+fn a_confirmed_game_and_its_artwork_survive_a_later_answer_for_another_game() {
+    let server = TestServer::start(|_| Response::ok(test_png(64)));
+    let mut fixture = Fixture::new(&["steamgriddb"]);
+    let origin = server.origin.clone();
+    let provider = Fake::new(Provider::SteamGridDb, &[], COVER, {
+        let mut round = 0;
+        move |_| {
+            round += 1;
+            let (id, basis, picture) = if round == 1 {
+                ("A", MatchBasis::TitleOnly, "/a.png")
+            } else {
+                ("B", MatchBasis::ProviderIdFromHash, "/b.png")
+            };
+            ScrapeOutcome::Found(vec![ProviderCandidate {
+                provider_game_id: Some(id.to_string()),
+                assets: vec![AssetReference {
+                    kind: AssetKind::CoverFront,
+                    url: format!("{origin}{picture}"),
+                }],
+                ..candidate(basis, "Super Mario World", &[])
+            }])
+        }
+    });
+    let evidence = game("/games/smw.sfc");
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER.to_vec(),
+    };
+    let known = KnownFacts::default();
+    let transport = UreqEngineTransport::new();
+    let downloader =
+        AssetDownloader::new(&fixture.assets, &transport).with_test_origin(&server.origin);
+    let report = fixture
+        .scraper(vec![&provider])
+        .with_downloads(Some(&downloader), None)
+        .scrape_game(&evidence, &known, &request, 100, None)
+        .unwrap();
+    assert_eq!(report.suggestions, 1);
+    fixture
+        .store
+        .update(&evidence.key, |record| {
+            record.confirm(Provider::SteamGridDb, 150)
+        })
+        .unwrap();
+    // The confirmed picture is downloaded on the next run.
+    let report = fixture
+        .scraper(vec![&provider])
+        .with_downloads(Some(&downloader), None)
+        .scrape_game(&evidence, &known, &request, 160, None)
+        .unwrap();
+    assert_eq!(report.downloaded, 1);
+    let cover = fixture.resolved(&evidence).artwork[&AssetKind::CoverFront]
+        .path
+        .clone();
+    let confirmed =
+        fixture.store.load(&evidence.key).unwrap().providers[&Provider::SteamGridDb].clone();
+    assert_eq!(confirmed.provider_game_id.as_deref(), Some("A"));
+
+    fixture.policy.mode = ScrapeMode::Refresh;
+    // Ask for something still missing so the refresh has a reason to ask.
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: vec![AssetKind::CoverFront, AssetKind::Logo],
+    };
+    let logo_too = Fake::new(Provider::SteamGridDb, &[], COVER_LOGO, {
+        let origin = server.origin.clone();
+        move |_| {
+            ScrapeOutcome::Found(vec![ProviderCandidate {
+                provider_game_id: Some("B".to_string()),
+                assets: vec![AssetReference {
+                    kind: AssetKind::CoverFront,
+                    url: format!("{origin}/b.png"),
+                }],
+                ..candidate(MatchBasis::ProviderIdFromHash, "Another Game", &[])
+            }])
+        }
+    });
+    fixture
+        .scraper(vec![&logo_too])
+        .with_downloads(Some(&downloader), None)
+        .scrape_game(&evidence, &known, &request, 200, None)
+        .unwrap();
+    assert_eq!(logo_too.calls(), 1, "the refresh did ask");
+    let after =
+        fixture.store.load(&evidence.key).unwrap().providers[&Provider::SteamGridDb].clone();
+    assert_eq!(after, confirmed, "game A is kept exactly as confirmed");
+    assert_eq!(
+        fixture.resolved(&evidence).artwork[&AssetKind::CoverFront].path,
+        cover
+    );
+    assert!(cover.is_file());
+    assert!(!server.paths().contains(&"/b.png".to_string()));
+}
+
+const COVER_LOGO: &[AssetKind] = &[AssetKind::CoverFront, AssetKind::Logo];
+
+/// S2: a correction or a review made while a provider is being asked (here
+/// from inside the lookup, as another process would) is not overwritten
+/// when the scrape saves.
+#[test]
+fn a_correction_made_during_a_lookup_is_not_lost_when_the_scrape_saves() {
+    let fixture = Fixture::new(&["thegamesdb", "romm"]);
+    let evidence = game("/games/smw.sfc");
+    // An earlier suggestion from RomM that the user reviews mid-scrape.
+    fixture
+        .store
+        .update(&evidence.key, |record| {
+            record.put_provider_record(
+                Provider::Romm,
+                ProviderRecord {
+                    provider_game_id: Some("5".to_string()),
+                    title: Some("Super Mario World".to_string()),
+                    fetched_at_unix_seconds: 1,
+                    basis: MatchBasis::TitleOnly,
+                    state: RecordState::Suggested {
+                        reason: "title only".to_string(),
+                    },
+                    fields: BTreeMap::from([(MetadataField::Description, "romm text".to_string())]),
+                    assets: Vec::new(),
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    let other_process = MetadataStore::new(fixture.root.path());
+    let key = evidence.key.clone();
+    let slow = Fake::new(Provider::TheGamesDb, GENRE, &[], move |_| {
+        other_process
+            .update(&key, |record| {
+                record.set_manual_field(MetadataField::Developer, "My Dev", 150);
+                record.confirm(Provider::Romm, 150)
+            })
+            .unwrap();
+        ScrapeOutcome::Found(vec![candidate(
+            MatchBasis::Hash,
+            "Super Mario World",
+            &[(MetadataField::Genre, "Platform")],
+        )])
+    });
+    fixture
+        .scraper(vec![&slow])
+        .scrape_game(
+            &evidence,
+            &KnownFacts::default(),
+            &fields_only(GENRE),
+            100,
+            None,
+        )
+        .unwrap();
+    let record = fixture.store.load(&evidence.key).unwrap();
+    assert_eq!(
+        record.manual_fields[&MetadataField::Developer].value,
+        "My Dev"
+    );
+    assert_eq!(
+        record.providers[&Provider::Romm].state,
+        RecordState::Confirmed {
+            at_unix_seconds: 150
+        }
+    );
+    assert_eq!(
+        record.providers[&Provider::TheGamesDb].fields[&MetadataField::Genre],
+        "Platform"
+    );
+    // One job at a time: a second long run is refused while one holds the lock.
+    let job = crate::metadata_engine::EngineLock::try_job(fixture.root.path()).unwrap();
+    assert!(crate::metadata_engine::EngineLock::try_job(fixture.root.path()).is_err());
+    drop(job);
+    crate::metadata_engine::EngineLock::try_job(fixture.root.path()).unwrap();
+}
+
+/// S3: two different provider records that both match the verified name by
+/// title ("Tetris (USA)" and "Tetris (USA) (Tengen)" are both "Tetris").
+#[test]
+fn two_records_with_the_same_title_are_suggestions_not_an_acceptance() {
+    let fixture = Fixture::new(&["thegamesdb"]);
+    let tetris = |id: &str, genre: &'static str| ProviderCandidate {
+        provider_game_id: Some(id.to_string()),
+        ..candidate(
+            MatchBasis::TitlePlatform,
+            "Tetris",
+            &[(MetadataField::Genre, genre)],
+        )
+    };
+    let both = Fake::new(Provider::TheGamesDb, GENRE, &[], move |_| {
+        ScrapeOutcome::Found(vec![tetris("100", "Nintendo's"), tetris("200", "Tengen's")])
+    });
+    let mut evidence = game("/games/tetris.nes");
+    evidence.verified = Some(VerifiedName {
+        name: "Tetris (USA) (Tengen)".to_string(),
+        source: "No-Intro".to_string(),
+    });
+    let report = fixture
+        .scraper(vec![&both])
+        .scrape_game(
+            &evidence,
+            &KnownFacts::default(),
+            &fields_only(GENRE),
+            100,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        &report.steps[0],
+        (Provider::TheGamesDb, ProviderStep::Suggested { reason }) if reason.contains("more than one")
+    ));
+    assert!(fixture.resolved(&evidence).fields.is_empty());
+    let record = fixture.store.load(&evidence.key).unwrap();
+    assert!(!record.providers[&Provider::TheGamesDb].state.is_used());
+    assert_eq!(suggestions(&record, evidence.verified.as_ref()).len(), 1);
+
+    // One such record alone is still accepted.
+    let fixture = Fixture::new(&["thegamesdb"]);
+    let one = Fake::new(Provider::TheGamesDb, GENRE, &[], move |_| {
+        ScrapeOutcome::Found(vec![ProviderCandidate {
+            provider_game_id: Some("200".to_string()),
+            ..candidate(
+                MatchBasis::TitlePlatform,
+                "Tetris",
+                &[(MetadataField::Genre, "Tengen's")],
+            )
+        }])
+    });
+    fixture
+        .scraper(vec![&one])
+        .scrape_game(
+            &evidence,
+            &KnownFacts::default(),
+            &fields_only(GENRE),
+            100,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.resolved(&evidence).fields[&MetadataField::Genre].value,
+        "Tengen's"
+    );
+}

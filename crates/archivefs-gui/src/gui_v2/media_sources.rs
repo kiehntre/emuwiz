@@ -630,21 +630,6 @@ impl MediaIndex {
                 || engine_input.is_some();
             let mut metadata = base_metadata(game);
             let mut artwork_candidates = Vec::<(ArtworkCandidate, Source)>::new();
-            let mut engine_status = Vec::new();
-            // The configured provider order applies to a game the engine
-            // has results for; every other game resolves as before.
-            let engine_priority = engine_input
-                .as_ref()
-                .and(engine.as_ref())
-                .map(|engine| engine.priority());
-            if let Some(input) = engine_input {
-                metadata.extend(input.metadata);
-                artwork_candidates.extend(input.artwork.into_iter().map(|candidate| {
-                    let picture = engine::EngineOverlay::picture(&candidate);
-                    (candidate, Source::Local(picture))
-                }));
-                engine_status = input.provider_status;
-            }
             let add_metadata = |metadata: &mut Vec<MetadataCandidate>,
                                 field,
                                 value: Option<String>,
@@ -961,7 +946,19 @@ impl MediaIndex {
                 matched_record.is_some(),
                 game.screenscraper.is_some(),
             );
-            status.extend(engine_status);
+            // Engine results go last: every source that was here before
+            // keeps the precedence it had, and the engine fills what is
+            // still missing. Only the user's own corrections outrank them.
+            let engine_priority = engine_input
+                .as_ref()
+                .and(engine.as_ref())
+                .and_then(|engine| engine.priority());
+            engine::append(
+                engine_input,
+                &mut metadata,
+                &mut artwork_candidates,
+                &mut status,
+            );
             let input = AggregationInput {
                 metadata,
                 artwork: artwork_candidates
@@ -970,10 +967,7 @@ impl MediaIndex {
                     .collect(),
                 provider_status: status,
             };
-            let resolved = match engine_priority {
-                Some(priority) => metadata_aggregation::resolve_with_priority(input, priority),
-                None => metadata_aggregation::resolve(input),
-            };
+            let resolved = engine::resolve(input, engine_priority);
             if let Some(candidate) = resolved.artwork.get(&AssetKind::CoverFront) {
                 if let Some((_, source)) = artwork_candidates
                     .iter()
