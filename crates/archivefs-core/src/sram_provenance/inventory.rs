@@ -16,7 +16,7 @@ pub fn discovered_native_save_root() -> Option<PersistentStateRoot> {
 }
 
 pub(super) fn native_user_scope() -> Result<Scope, String> {
-    discover_scope(native_user_profile())
+    discover_scope(native_user_profile(), None)
 }
 
 fn native_user_profile() -> ProfileRef {

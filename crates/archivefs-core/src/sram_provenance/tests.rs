@@ -60,6 +60,7 @@ fn context(t: &Path) -> Context {
             },
             profile: "Native/User".into(),
             effective_settings: None,
+            also_installed: Vec::new(),
         },
     }
 }
@@ -695,6 +696,7 @@ fn cheat_launch(t: &Path, real: &str, generated_saves: &Path) -> (Scope, CheatRu
         },
         profile: "Native/User".into(),
         effective_settings: None,
+        also_installed: Vec::new(),
     };
     let approved = crate::launch::retroarch_resource_projection::approved_retroarch_launch_root();
     fs::create_dir_all(&approved).unwrap();
@@ -948,13 +950,26 @@ fn the_configured_save_folder_is_found_without_a_gambatte_core() {
     let saves = fs::canonicalize(root.join("saves")).unwrap();
     assert_eq!(discover_save_root_in(&env, profile).unwrap(), saves);
     assert!(
-        discover_scope_in(&env, profile)
+        discover_scope_in(&env, profile, Some("gambatte"))
             .unwrap_err()
-            .contains("Gambatte")
+            .contains("core is unavailable")
     );
-    // With exactly one Gambatte core, observation agrees on the same folder.
+    // The Saves page's own scope needs no core, and names none.
+    let page = discover_scope_in(&env, profile, None).unwrap();
+    assert!(page.selected_core.as_os_str().is_empty() && page.also_installed.is_empty());
+    // With exactly one Gambatte core, observation agrees on the same folder,
+    // and the Saves page's scope is the same scope as that launch's (S6).
     fs::write(root.join("cores/gambatte_libretro.so"), b"stub").unwrap();
-    assert_eq!(discover_scope_in(&env, profile).unwrap().saves, saves);
+    let launch = discover_scope_in(&env, profile, Some("gambatte")).unwrap();
+    assert_eq!(launch.saves, saves);
+    let page = discover_scope_in(&env, profile, None).unwrap();
+    assert_eq!(page.also_installed, [launch.selected_core.clone()]);
+    assert_eq!(page, launch);
+    // A core that is not tracked is never part of the page's scope.
+    fs::write(root.join("cores/untracked_libretro.so"), b"stub").unwrap();
+    let other = discover_scope_in(&env, profile, Some("untracked")).unwrap();
+    assert_ne!(discover_scope_in(&env, profile, None).unwrap(), other);
+    assert_ne!(launch, other);
     // No explicit save folder: nothing is guessed.
     fs::write(
         root.join(".config/retroarch/retroarch.cfg"),

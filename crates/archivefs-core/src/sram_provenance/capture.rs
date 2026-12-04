@@ -209,6 +209,9 @@ struct Prepared {
     /// The HOME the launched RetroArch inherits, against which RetroArch
     /// writes `~/` paths when it saves its settings on exit.
     launch_home: Option<PathBuf>,
+    /// The launch's own kind of core, which the scope is found for again
+    /// at the end.
+    core_stem: String,
 }
 impl Prepared {
     fn new(
@@ -224,7 +227,10 @@ impl Prepared {
                 "Existing dynamic-loader overrides prevent trusted SRAM observation".into(),
             );
         }
-        let scope = discover_scope(command.selection.profile)?;
+        let scope = discover_scope(
+            command.selection.profile,
+            Some(&command.selection.core_stem),
+        )?;
         let launch_config = launch_settings(&command.arguments, &scope, cheats)?;
         let report = crate::game_identity::inspect_catalogued_game_identity(
             &command.selection.content_path,
@@ -355,6 +361,7 @@ impl Prepared {
             launch_file,
             launch_bytes,
             launch_home,
+            core_stem: command.selection.core_stem.clone(),
             store,
             session,
             lease,
@@ -409,10 +416,13 @@ impl Prepared {
                 &self.launch_bytes,
                 self.launch_home.as_deref(),
             )?;
-            if discover_scope(crate::emulator_environment::retroarch::ProfileRef {
-                profile_kind: ProfileKind::Native,
-                scope: crate::emulator_environment::retroarch::ProfileScope::User,
-            })? != self.ctx.scope
+            if discover_scope(
+                crate::emulator_environment::retroarch::ProfileRef {
+                    profile_kind: ProfileKind::Native,
+                    scope: crate::emulator_environment::retroarch::ProfileScope::User,
+                },
+                Some(&self.core_stem),
+            )? != self.ctx.scope
             {
                 return Err("Selected save configuration scope changed".into());
             }
@@ -816,8 +826,15 @@ pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
         )
 }
 
-/// Native RetroArch in the person's own profile, the Gambatte core, and an
-/// original Game Boy or Game Boy Color game: the only launches observed.
+/// The RetroArch cores whose battery save EmuWiz tracks, each with the
+/// systems it is tracked for (S6, owner 2026-12-04). All of them save one
+/// whole file through libretro's SAVE_RAM, which is what the observer
+/// watches. A row is listed only once a real RetroArch session with that
+/// core has passed acceptance: a save written, tracked, and returned.
+pub(super) const TRACKED: &[(&str, &[&str])] = &[("gambatte", &["Game Boy", "Game Boy Color"])];
+
+/// Native RetroArch in the person's own profile, with a core and system
+/// listed in [`TRACKED`]: the only launches observed.
 #[must_use]
 pub(super) fn observation_applies(
     kind: ProfileKind,
@@ -827,8 +844,9 @@ pub(super) fn observation_applies(
 ) -> bool {
     kind == ProfileKind::Native
         && scope == crate::emulator_environment::retroarch::ProfileScope::User
-        && core_stem == "gambatte"
-        && matches!(platform_id, "Game Boy" | "Game Boy Color")
+        && TRACKED
+            .iter()
+            .any(|(core, platforms)| *core == core_stem && platforms.contains(&platform_id))
 }
 
 /// A Play with cheats launch's tracking outcome when it cannot be observed:

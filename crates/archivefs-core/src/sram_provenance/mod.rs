@@ -236,6 +236,11 @@ pub struct Scope {
     /// certainty. Absent in records made before S4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_settings: Option<String>,
+    /// Only on the scope the Saves page compares records against, which has
+    /// no core of its own: every tracked core installed exactly once in the
+    /// profile (S6). Never recorded.
+    #[serde(skip)]
+    pub also_installed: Vec<PathBuf>,
 }
 /// S4 (owner 2026-12-04): two scopes are the same when everything but the
 /// settings file is equal and the settings file is the same file saying the
@@ -243,10 +248,16 @@ pub struct Scope {
 /// make another scope. Where either side has no effective value (an older
 /// record, or a file that cannot be read with certainty), only the exact
 /// same file counts.
+///
+/// S6: a record names the one core it was made with. The Saves page's own
+/// scope names every tracked core that is installed, and is the same scope
+/// as a record whose core is one of them.
 impl PartialEq for Scope {
     fn eq(&self, other: &Self) -> bool {
         self.selected_executable == other.selected_executable
-            && self.selected_core == other.selected_core
+            && (self.selected_core == other.selected_core
+                || self.also_installed.contains(&other.selected_core)
+                || other.also_installed.contains(&self.selected_core))
             && self.saves == other.saves
             && self.saves_identity == other.saves_identity
             && self.profile == other.profile
@@ -522,16 +533,24 @@ fn explicit_saves(
         .ok_or_else(|| "Explicit RetroArch save directory is unavailable".into())
 }
 /// Everything SRAM observation is bound to: the save folder, the settings
-/// file, exactly one native executable and exactly one Gambatte core.
+/// file, exactly one native executable and, for a launch, exactly one core
+/// of the launch's own kind (`core`). Without `core` (the Saves page) it has
+/// no core of its own and names every tracked core installed exactly once.
 fn discover_scope(
     profile: crate::emulator_environment::retroarch::ProfileRef,
+    core: Option<&str>,
 ) -> Result<Scope, String> {
     use crate::emulator_environment::retroarch::DiscoveryEnvironment;
-    discover_scope_in(&DiscoveryEnvironment::from_process_environment(), profile)
+    discover_scope_in(
+        &DiscoveryEnvironment::from_process_environment(),
+        profile,
+        core,
+    )
 }
 fn discover_scope_in(
     env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
     profile: crate::emulator_environment::retroarch::ProfileRef,
+    core: Option<&str>,
 ) -> Result<Scope, String> {
     let p = selected_profile(env, profile)?;
     let configuration = &p.config_file.path;
@@ -544,17 +563,32 @@ fn discover_scope_in(
     let [exe] = p.evidence.executables.as_slice() else {
         return Err("Selected native executable is unavailable or ambiguous".into());
     };
-    let cores: Vec<_> = p
-        .cores
-        .iter()
-        .filter(|c| c.core_stem == "gambatte")
-        .collect();
-    let [core] = cores.as_slice() else {
-        return Err("Selected Gambatte core is unavailable or ambiguous".into());
+    // Exactly one installed core of a kind, with a path that can be named.
+    let only = |stem: &str| -> Option<PathBuf> {
+        let mut found = p.cores.iter().filter(|c| c.core_stem == stem);
+        match (found.next(), found.next()) {
+            (Some(core), None) if !core.full_path.lossy => {
+                Some(core.full_path.display.clone().into())
+            }
+            _ => None,
+        }
     };
-    if exe.lossy || core.full_path.lossy {
+    if exe.lossy {
         return Err("Lossy selected installation path refused".into());
     }
+    let (selected_core, also_installed) = match core {
+        Some(stem) => (
+            only(stem).ok_or("Selected RetroArch core is unavailable or ambiguous")?,
+            Vec::new(),
+        ),
+        None => (
+            PathBuf::new(),
+            capture::TRACKED
+                .iter()
+                .filter_map(|(stem, _)| only(stem))
+                .collect(),
+        ),
+    };
     let (configuration_object, configuration_file) = object(Path::new(&configuration.display))?;
     // RetroArch reads `~/` against the HOME it is started with: this one.
     let home = std::env::var_os("HOME")
@@ -566,7 +600,8 @@ fn discover_scope_in(
         .and_then(|bytes| settings_check::effective(&bytes, home.as_deref()));
     let scope = Scope {
         selected_executable: exe.display.clone().into(),
-        selected_core: core.full_path.display.clone().into(),
+        selected_core,
+        also_installed,
         configuration: configuration_object.clone(),
         effective_settings,
         saves: save_path,

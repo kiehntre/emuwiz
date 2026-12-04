@@ -1512,6 +1512,7 @@ mod tests {
                     },
                     profile: "Native/User".into(),
                     effective_settings: None,
+                    also_installed: Vec::new(),
                 },
             },
             artifact: object,
