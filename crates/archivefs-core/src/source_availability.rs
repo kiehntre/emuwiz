@@ -650,4 +650,77 @@ mod tests {
             Availability::Available
         );
     }
+
+    /// Against a real FUSE mount whose reads stall, fail or deliver nothing,
+    /// as an aged-out remote item's do: `scripts/qa/unavailable_source_fixture.py`,
+    /// started by hand (CI has no FUSE). Run with
+    /// `EMUWIZ_UNAVAILABLE_FIXTURE=<mountpoint>:<control folder>` and
+    /// `--ignored`; it switches the fixture's modes and leaves it delivering.
+    #[test]
+    #[ignore = "needs a mounted scripts/qa/unavailable_source_fixture.py"]
+    fn a_real_fuse_mount_that_stops_delivering_is_caught_and_its_reader_reaped() {
+        let fixture = std::env::var("EMUWIZ_UNAVAILABLE_FIXTURE")
+            .expect("EMUWIZ_UNAVAILABLE_FIXTURE=<mountpoint>:<control folder>");
+        let (mountpoint, control) = fixture.split_once(':').unwrap();
+        let (mountpoint, control) = (Path::new(mountpoint), Path::new(control));
+        let file = fs::read_dir(mountpoint)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_file())
+            .expect("a file in the fixture");
+        let size = fs::metadata(&file).unwrap().len();
+        assert!(size > PROBE_READ_BYTES as u64, "use a file over 4 KiB");
+        let set = |mode: &str| fs::write(control.join("mode"), mode).unwrap();
+        let reads = || fs::read_to_string(control.join("reads.log")).unwrap_or_default();
+        let mut prober = real();
+        prober.deadline = Duration::from_millis(800);
+
+        // Not taken for this computer's own disks: the probe is asked.
+        set("deliver");
+        let before = reads().lines().count();
+        let delivering = prober.probe(&file);
+        assert_ne!(delivering.storage, Storage::Local, "{delivering:?}");
+        assert_eq!(delivering.availability, Availability::Available);
+        assert_eq!(delivering.bytes_read, PROBE_READ_BYTES as u64);
+        // What the storage was asked for: the first 4 KiB, nothing more.
+        let asked: u64 = reads()
+            .lines()
+            .skip(before)
+            .map(|line| line.split(' ').nth(2).unwrap().parse::<u64>().unwrap())
+            .sum();
+        assert!(asked <= PROBE_READ_BYTES as u64, "asked for {asked} bytes");
+
+        set("eio");
+        let failing = prober.probe(&file);
+        assert_eq!(failing.availability, Availability::Unavailable);
+        assert_eq!(failing.detail, "The file is listed, but reading it failed.");
+
+        set("empty");
+        let empty = prober.probe(&file);
+        assert_eq!(empty.availability, Availability::AgedOut, "{empty:?}");
+
+        // The read is taken by the FUSE server and never answered: the
+        // kernel keeps even a killed reader until the server answers.
+        set("stall");
+        let started = Instant::now();
+        let stalled = prober.probe(&file);
+        let took = started.elapsed();
+        assert_eq!(stalled.availability, Availability::AgedOut, "{stalled:?}");
+        assert!(!stalled.availability.playable());
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(!stalled.reader_ended, "{stalled:?}");
+        assert_eq!(prober.stuck(), 1);
+        // Once the storage answers, the set-aside reader is reaped.
+        set("deliver");
+        let until = Instant::now() + Duration::from_secs(10);
+        while prober.stuck() > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(prober.stuck(), 0, "the stopped reader was never reaped");
+        assert_eq!(
+            prober.probe(&file).availability,
+            Availability::Available,
+            "a retry after the storage recovers is playable"
+        );
+    }
 }
