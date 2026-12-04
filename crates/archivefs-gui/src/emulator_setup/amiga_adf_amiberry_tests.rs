@@ -300,7 +300,7 @@ fn try_anyway_on_an_unidentified_adf_offers_amiberry_play_with_the_warning() {
         amiberry.warnings
     );
     let GamerPlayAction::Launch(request) = action else {
-        panic!("expected Play through Amiberry, got {action:?}");
+        panic!("expected Play through Amiberry");
     };
     let TypedLaunchRequest::Standalone(StandaloneLaunchRequest::AmiberryAdf(request)) = *request
     else {
