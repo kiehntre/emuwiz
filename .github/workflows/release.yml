@@ -26,6 +26,8 @@ jobs:
     # ubuntu-latest is 26.04 and produces binaries needing GLIBC_2.43.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
 
     steps:
       # Resolves the release tag before checkout, so checkout can pin to
@@ -169,3 +171,74 @@ jobs:
             --clobber \
             "${{ steps.artifact.outputs.archive }}" \
             "${{ steps.artifact.outputs.checksum }}"
+
+  # Packages the exact release binaries the `release` job just published
+  # (reproducibility- and glibc-checked) into EmuWiz-x86_64.AppImage and
+  # attaches it to the same GitHub Release. Runs only with this workflow's
+  # triggers (v* tag push, manual dispatch), so pull-request CI is unchanged.
+  # The packaging inputs are the appimagetool and type-2 runtime pinned in
+  # packaging/appimage/tooling.lock; fetch-tooling.sh downloads exactly those
+  # assets and refuses any SHA-256 mismatch. A failure here leaves the tarball
+  # release in place. Tags created before this job existed lack the
+  # --prebuilt-bin-dir builder option and cannot produce an AppImage.
+  appimage:
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # upload the AppImage to the existing GitHub Release
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: refs/tags/${{ needs.release.outputs.tag }}
+          persist-credentials: false
+
+      # Only `cargo metadata` runs (the builder reads the workspace version);
+      # nothing is compiled. Same toolchain as the release job.
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-12-04
+        with:
+          toolchain: "1.97.1"
+
+      - name: Download and verify the published release bundle
+        id: bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          source scripts/release-common.sh
+          BUNDLE="$(release_bundle_name "$(release_workspace_version "$PWD")" "$(release_target_name)")"
+          DIR="$RUNNER_TEMP/release-bundle"
+          mkdir -p "$DIR"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$DIR" \
+            --pattern "$BUNDLE.tar.xz" --pattern "$BUNDLE.tar.xz.sha256"
+          (cd "$DIR" && sha256sum --check --strict "$BUNDLE.tar.xz.sha256")
+          tar -xJf "$DIR/$BUNDLE.tar.xz" -C "$DIR" "$BUNDLE/bin/emuwiz" "$BUNDLE/bin/emuwiz-cli"
+          echo "bin_dir=$DIR/$BUNDLE/bin" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch pinned AppImage tooling (SHA-256 verified)
+        run: packaging/appimage/fetch-tooling.sh --dest "$RUNNER_TEMP/appimage-tools"
+
+      - name: Build and verify the AppImage
+        env:
+          BIN_DIR: ${{ steps.bundle.outputs.bin_dir }}
+        run: |
+          set -euo pipefail
+          packaging/appimage/build-appimage.sh \
+            --prebuilt-bin-dir "$BIN_DIR" \
+            --appimagetool "$RUNNER_TEMP/appimage-tools/appimagetool-x86_64.AppImage" \
+            --runtime-file "$RUNNER_TEMP/appimage-tools/runtime-x86_64" \
+            --output-dir "$RUNNER_TEMP/appimage-out"
+
+      - name: Upload the AppImage to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            "$RUNNER_TEMP/appimage-out/EmuWiz-x86_64.AppImage" \
+            "$RUNNER_TEMP/appimage-out/EmuWiz-x86_64.AppImage.sha256"
