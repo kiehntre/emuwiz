@@ -1331,3 +1331,63 @@ fn an_unreadable_clock_of_emuwizs_refuses_the_import() {
     assert!(fs::symlink_metadata(&inside_rtc).unwrap().is_symlink());
     assert_eq!(fs::read(&elsewhere).unwrap(), b"clock");
 }
+
+/// Keeps EmuWiz's current battery save as a save-choice snapshot.
+fn kept_save_choice(f: &Fixture, beside: &Path, inside: &Path) -> PathBuf {
+    let pair = Pair {
+        name: "Game (USA).srm".into(),
+        outside: beside.to_path_buf(),
+        inside: inside.to_path_buf(),
+        save_dir: inside.parent().unwrap().to_path_buf(),
+    };
+    keep_a_copy(&pair, "snes:abc", &f.roots, &closed(f)).unwrap()
+}
+
+/// Overwrites the kept save inside a snapshot, so it no longer verifies.
+fn damage(snapshot: &Path, kept: &[u8]) {
+    let file = walk(snapshot)
+        .into_iter()
+        .find(|p| fs::read(p).unwrap() == kept)
+        .unwrap();
+    fs::write(file, b"damaged").unwrap();
+}
+
+#[test]
+fn a_kept_save_that_no_longer_verifies_is_not_offered() {
+    use crate::save_library::pre_cheat::{CataloguedGame, backups_for_catalogued_game};
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    let snapshot = kept_save_choice(&f, &beside, &inside);
+    let game = CataloguedGame {
+        content: f.rom.clone(),
+        platform: Some("SNES".into()),
+        verified_sha256: Some("snes:abc".into()),
+    };
+    let listed = || backups_for_catalogued_game(&f.roots.data_dir.join("snapshots"), &game);
+    assert_eq!(listed().len(), 1, "a whole one is offered");
+    damage(&snapshot, b"v1");
+    assert!(listed().is_empty(), "a damaged one is never offered");
+    assert!(snapshot.exists(), "nor removed");
+}
+
+#[test]
+fn only_the_newest_save_choice_snapshots_of_a_save_are_kept() {
+    use crate::save_snapshots::history::list_snapshots;
+    let f = Fixture::new();
+    let (beside, inside) = seeded(&f);
+    let damaged = kept_save_choice(&f, &beside, &inside);
+    damage(&damaged, b"v1");
+    let mut newest = damaged.clone();
+    for n in 0..SAVE_CHOICE_SNAPSHOTS_KEPT + 2 {
+        fs::write(&inside, format!("v{n}")).unwrap();
+        newest = kept_save_choice(&f, &beside, &inside);
+    }
+    let whole: Vec<_> = list_snapshots(&f.roots.data_dir.join("snapshots"))
+        .snapshots
+        .into_iter()
+        .filter(|s| crate::save_snapshots::verify_snapshot(s).is_ok())
+        .collect();
+    assert_eq!(whole.len(), SAVE_CHOICE_SNAPSHOTS_KEPT);
+    assert!(newest.exists(), "the one just made stays");
+    assert!(damaged.exists(), "a damaged one is left alone");
+}

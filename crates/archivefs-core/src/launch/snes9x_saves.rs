@@ -1161,6 +1161,38 @@ fn protected(rom: &Path, roots: &Snes9xSaveRoots) -> Vec<PathBuf> {
 /// Snapshot ids of saves kept by a save choice.
 pub const SAVE_CHOICE_SNAPSHOT_PREFIX: &str = "save-choice-";
 
+/// How many verified save-choice snapshots of one save file are kept.
+pub const SAVE_CHOICE_SNAPSHOTS_KEPT: usize = 10;
+
+/// Removes the oldest verified save-choice snapshots of `made`'s save beyond
+/// [`SAVE_CHOICE_SNAPSHOTS_KEPT`], never `made` itself. A damaged one takes
+/// no whole one's place and is left alone; one the person asked to keep stays;
+/// nothing is removed when the listing was cut short.
+fn prune_save_choices(root: &Path, made: &crate::save_snapshots::SaveSnapshot) -> usize {
+    use crate::save_snapshots::history::{MAX_LISTED_SNAPSHOTS, list_snapshots};
+    let listing = list_snapshots(root).snapshots;
+    if listing.len() >= MAX_LISTED_SNAPSHOTS {
+        return 0;
+    }
+    let ours = |s: &crate::save_snapshots::SaveSnapshot| {
+        s.manifest
+            .snapshot_id
+            .starts_with(SAVE_CHOICE_SNAPSHOT_PREFIX)
+            && s.manifest.emulator == made.manifest.emulator
+            && s.manifest.game_identity == made.manifest.game_identity
+            && s.manifest.original_save_path == made.manifest.original_save_path
+            && s.manifest.artifact_type == made.manifest.artifact_type
+            && crate::save_snapshots::verify_snapshot(s).is_ok()
+    };
+    let own = listing.into_iter().filter(ours).collect();
+    crate::save_snapshots::destination::remove_oldest(
+        root,
+        own,
+        SAVE_CHOICE_SNAPSHOTS_KEPT,
+        Some(made.manifest.snapshot_id.as_str()),
+    )
+}
+
 /// Keeps EmuWiz's copy before it is replaced: a CHRONOS save snapshot, listed
 /// on the game's Saves page where it can be restored (with Undo). It must be
 /// made and verify, and Snes9x must be proved closed; otherwise nothing is
@@ -1215,6 +1247,7 @@ fn keep_a_copy(
                 crate::save_snapshots::verify_snapshot(&snapshot).map_err(|error| {
                     refused(format!("the new snapshot did not verify: {error}"))
                 })?;
+                prune_save_choices(&storage_root, &snapshot);
                 return Ok(snapshot.storage_path);
             }
             Err(SaveSnapshotError::InvalidPath { detail, .. })

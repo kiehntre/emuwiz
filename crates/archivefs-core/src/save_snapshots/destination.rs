@@ -200,10 +200,14 @@ pub fn automatic_id() -> String {
 }
 
 pub fn is_automatic(snapshot: &SaveSnapshot) -> bool {
-    snapshot.manifest.snapshot_id.starts_with(AUTOMATIC)
-        // Only a mark that is known not to be there.
-        && std::fs::symlink_metadata(snapshot.storage_path.join(ASKED_FOR))
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    snapshot.manifest.snapshot_id.starts_with(AUTOMATIC) && not_asked_for(snapshot)
+}
+
+/// Whether `snapshot` is known not to carry the person's "keep this" mark.
+fn not_asked_for(snapshot: &SaveSnapshot) -> bool {
+    // Only a mark that is known not to be there.
+    std::fs::symlink_metadata(snapshot.storage_path.join(ASKED_FOR))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// From now on `snapshot` counts as one the person made, and stays.
@@ -227,8 +231,22 @@ pub fn prune(
     keep: usize,
     newest: Option<&str>,
 ) -> usize {
+    snapshots.retain(is_automatic);
+    remove_oldest(root, snapshots, keep, newest)
+}
+
+/// As [`prune`], for snapshots of one save that EmuWiz made by itself under
+/// another name (Snes9x's save choices): the caller decides which those are.
+/// Snapshots the person asked to keep are still never removed, nor the newest
+/// one, nor anything that is not exactly where such a snapshot is kept.
+pub fn remove_oldest(
+    root: &Path,
+    mut snapshots: Vec<SaveSnapshot>,
+    keep: usize,
+    newest: Option<&str>,
+) -> usize {
     snapshots.retain(|s| {
-        is_automatic(s)
+        not_asked_for(s)
             && s.storage_path.parent().and_then(Path::parent) == Some(root)
             && s.storage_path.file_name().and_then(|n| n.to_str())
                 == Some(s.manifest.snapshot_id.as_str())
