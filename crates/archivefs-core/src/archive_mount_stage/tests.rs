@@ -46,6 +46,7 @@ fn stage(archive: &Path, platform: &str, base: &Path) -> Result<StagedCartridge,
         platform,
         |_| true,
         &RatarmountBackend::new("ratarmount"),
+        None,
         base,
     )
 }
@@ -138,7 +139,7 @@ fn the_mount_is_asked_for_read_only_without_an_index_and_unmounted_plainly() {
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     let backend = RatarmountBackend::new(fake.to_str().unwrap());
     assert!(matches!(
-        stage_with(&archive, "MegaDrive", |_| true, &backend, base.path()),
+        stage_with(&archive, "MegaDrive", |_| true, &backend, None, base.path()),
         Err(StageZipError::Refused(_))
     ));
     let args = fs::read_to_string(dir.path().join("fake-ratarmount.args")).unwrap();
@@ -416,6 +417,7 @@ fn a_refused_or_unmountable_archive_leaves_nothing_behind() {
             "MegaDrive",
             |_| accept,
             &RatarmountBackend::new(program),
+            None,
             base.path(),
         )
         .unwrap_err()
@@ -427,5 +429,116 @@ fn a_refused_or_unmountable_archive_leaves_nothing_behind() {
     ));
     // A tool that claims success without mounting is not believed.
     assert!(matches!(run(true, "true"), StageZipError::Refused(_)));
+    assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
+}
+
+/// A pseudo-random disc track one byte over the Ratarmount limit, so no
+/// compression shortens it, zipped as a whole disc with its sheet.
+fn write_large_disc_zip(path: &Path, method: zip::CompressionMethod) -> Vec<u8> {
+    let cue: &[u8] = b"FILE \"d.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+    let sectors = MAX_ZIPPED_TRACK_BYTES as usize / 2352 + 1;
+    let mut state = 7u32;
+    let bin: Vec<u8> = (0..sectors * 2352)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let mut writer = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    let options = zip::write::SimpleFileOptions::default().compression_method(method);
+    for (name, bytes) in [("d.cue", cue), ("d.bin", &bin)] {
+        writer.start_file(name, options).unwrap();
+        std::io::Write::write_all(&mut writer, bytes).unwrap();
+    }
+    writer.finish().unwrap();
+    bin
+}
+
+#[test]
+fn a_track_too_large_for_ratarmount_plays_directly_only_with_the_lazy_cache_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = dir.path().join("d.zip");
+    write_large_disc_zip(&zip, zip::CompressionMethod::Deflated);
+    let disc = inspect_disc_zip(
+        &zip,
+        &TrustedRoots::none(),
+        &DiscSetLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(needs_lazy_cache(&disc));
+    assert!(!disc_plays_directly_with(&disc, Backends::default()));
+    let lazy = Backends {
+        stored_window: false,
+        lazy_cache: true,
+    };
+    assert!(disc_plays_directly_with(&disc, lazy));
+    // Without the helper the route is refused exactly as before.
+    if std::env::var_os(lazy_archive_helper::HELPER_ENV).is_none() {
+        let refused = mounted_member(&zip, "Saturn").unwrap_err();
+        assert!(refused.contains("too large to read smoothly"), "{refused}");
+    }
+}
+
+/// The real helper (FUSE): run with `EMUWIZ_LAZY_ARCHIVE_HELPER=<fuse-archive>`;
+/// skipped, with a message, without it.
+#[test]
+fn real_lazy_cache_mount_serves_a_large_track_and_is_released() {
+    let Some(helper) = std::env::var_os(lazy_archive_helper::HELPER_ENV).map(PathBuf::from) else {
+        eprintln!("skipped: EMUWIZ_LAZY_ARCHIVE_HELPER not set");
+        return;
+    };
+    let library = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let zip = library.path().join("Disc (USA).zip");
+    let bin = write_large_disc_zip(&zip, zip::CompressionMethod::Deflated);
+    let before = fs::read(&zip).unwrap();
+    // A Ratarmount that cannot run: only the lazy-cache helper can mount it.
+    let staged = stage_with(
+        &zip,
+        "Saturn",
+        |_| true,
+        &RatarmountBackend::new("/nonexistent/ratarmount"),
+        Some(&LazyArchiveBackend::new(helper)),
+        base.path(),
+    )
+    .unwrap();
+    assert!(staged.is_mounted());
+    let root = staged.path().parent().unwrap().to_path_buf();
+    let table = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let line = table
+        .lines()
+        .find(|line| line.split(' ').nth(4) == root.to_str())
+        .expect("the private folder is mounted");
+    assert!(line.contains(" - fuse.fuse-archive "), "{line}");
+    assert!(
+        line.split(' ')
+            .nth(5)
+            .unwrap()
+            .split(',')
+            .any(|o| o == "ro")
+    );
+    // Read backwards through the track: the decoded bytes are kept.
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut track = fs::File::open(root.join("d.bin")).unwrap();
+    let mut tail = vec![0u8; 4096];
+    track.seek(SeekFrom::End(-4096)).unwrap();
+    track.read_exact(&mut tail).unwrap();
+    assert_eq!(tail, bin[bin.len() - 4096..]);
+    let mut all = Vec::new();
+    track.seek(SeekFrom::Start(0)).unwrap();
+    track.read_to_end(&mut all).unwrap();
+    assert!(all == bin, "the track reads back exactly");
+    drop(track);
+    drop(staged);
+    assert!(!root.exists(), "unmounted and removed");
+    assert!(
+        !fs::read_to_string("/proc/self/mountinfo")
+            .unwrap()
+            .contains(root.to_str().unwrap())
+    );
+    assert_eq!(fs::read(&zip).unwrap(), before, "the archive is unchanged");
     assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
 }

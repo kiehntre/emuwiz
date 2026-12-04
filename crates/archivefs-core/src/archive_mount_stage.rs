@@ -18,12 +18,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::archive_play_route::Backends;
 use crate::dat::archive::limits::ArchiveLimits;
 use crate::dat::archive::sevenz::SevenZArchiveSource;
 use crate::game_identity::{
     MAX_LOOSE_ROM_BYTES, StableFileMetadata, open_read_only_regular, supported_loose_rom_format,
 };
 use crate::launch::unverified_media::{ZX_PLATFORM, platform_lists_extension};
+use crate::lazy_archive_helper::{self, LazyArchiveBackend};
 use crate::recovery::{DiscSetLimits, inspect_disc_zip};
 use crate::safe_read::TrustedRoots;
 use crate::zip_cartridge_select::is_loose_cartridge_platform;
@@ -99,17 +101,42 @@ pub fn is_staged_request(path: &Path, platform_id: &str) -> bool {
         || is_archive_mount_request(path, platform_id)
 }
 
-/// Whether every track of a zipped disc is small enough for direct Play.
+/// Whether every track of a zipped disc is small enough for direct Play:
+/// through Ratarmount, or, with the optional lazy-cache helper installed,
+/// within its budget.
 pub(crate) fn disc_plays_directly(disc: &crate::recovery::DiscSetInspection) -> bool {
+    disc_plays_directly_with(disc, lazy_archive_helper::detected_backends())
+}
+
+fn disc_plays_directly_with(disc: &crate::recovery::DiscSetInspection, backends: Backends) -> bool {
+    !needs_lazy_cache(disc) || {
+        let sizes: Vec<u64> = disc
+            .members
+            .iter()
+            .map(|member| member.size_bytes)
+            .collect();
+        lazy_archive_helper::plays_from_lazy_cache(&sizes, backends)
+    }
+}
+
+/// Whether a track is too large for the Ratarmount route, which re-reads a
+/// ZIP member from its start on every backward seek.
+fn needs_lazy_cache(disc: &crate::recovery::DiscSetInspection) -> bool {
     disc.members
         .iter()
-        .all(|member| member.size_bytes <= MAX_ZIPPED_TRACK_BYTES)
+        .any(|member| member.size_bytes > MAX_ZIPPED_TRACK_BYTES)
 }
 
 /// The one game file inside `path` that would be launched, with its size, or
 /// why there is none. Reads only the archive's own directory (and a disc
 /// ZIP's cue sheet), never game data.
 pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), String> {
+    mounted_member_route(path, platform_id).map(|(member, size, _)| (member, size))
+}
+
+/// [`mounted_member`], and whether only the lazy-cache helper can serve it.
+fn mounted_member_route(path: &Path, platform_id: &str) -> Result<(PathBuf, u64, bool), String> {
+    let mut lazy = false;
     let (name, size) = if path
         .extension()
         .is_some_and(|value| value.eq_ignore_ascii_case("zip"))
@@ -124,6 +151,7 @@ pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), 
         if !disc_plays_directly(&disc) {
             return Err("one of its disc tracks is too large to read smoothly from a ZIP".into());
         }
+        lazy = needs_lazy_cache(&disc);
         (disc.cue_name().to_string(), disc.members[0].size_bytes)
     } else {
         let parent = path
@@ -159,7 +187,7 @@ pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), 
     if !plain || name.is_empty() {
         return Err("its game file has an unsafe name".into());
     }
-    Ok((member, size))
+    Ok((member, size, lazy))
 }
 
 /// Whether Play could mount `path` for `platform_id`: `None` when the route
@@ -171,7 +199,7 @@ pub fn mounted_member_fits(path: &Path, platform_id: &str) -> Option<bool> {
     if !is_archive_mount_request(path, platform_id) {
         return None;
     }
-    if !ratarmount_installed() {
+    if !ratarmount_installed() && lazy_archive_helper::find_helper().is_none() {
         return Some(false);
     }
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
@@ -352,10 +380,18 @@ impl Drop for PrivateMount {
     }
 }
 
-/// Unmounts `root` and removes its empty folder; whether it is gone.
+/// Unmounts `root` and removes its empty folder; whether it is gone. An
+/// emulator that has just quit can hold the mount for a moment, so a refused
+/// plain unmount is tried again briefly (never lazily, never by force).
 fn release(root: &Path) -> bool {
-    let mounted = crate::current_mount_paths().map_or(true, |paths| paths.contains(root));
-    if mounted && RatarmountBackend::new("ratarmount").unmount(root).is_err() {
+    for pause in [0, 200, 600] {
+        std::thread::sleep(Duration::from_millis(pause));
+        let mounted = crate::current_mount_paths().map_or(true, |paths| paths.contains(root));
+        if !mounted || RatarmountBackend::new("ratarmount").unmount(root).is_ok() {
+            break;
+        }
+    }
+    if crate::current_mount_paths().map_or(true, |paths| paths.contains(root)) {
         return false;
     }
     // Only ever an empty folder: a still-mounted one refuses.
@@ -407,6 +443,28 @@ fn sweep_unused_mounts(base: &Path) {
     }
 }
 
+/// Which helper mounts an archive for Play. Both mount read-only on a private
+/// folder and are unmounted the same way; the lazy-cache helper only serves
+/// what Ratarmount cannot serve smoothly, or when Ratarmount is missing.
+#[derive(Clone, Copy)]
+enum Mounter<'a> {
+    Ratarmount(&'a RatarmountBackend),
+    Lazy(&'a LazyArchiveBackend),
+}
+
+impl Mounter<'_> {
+    fn mount_for_play(self, archive: &Path, mount_path: &Path) -> crate::Result<()> {
+        match self {
+            Self::Ratarmount(backend) => backend.mount_for_play(archive, mount_path),
+            Self::Lazy(backend) => backend.mount_for_play(archive, mount_path),
+        }
+    }
+
+    fn verify_mounted(self, mount_path: &Path) -> crate::Result<()> {
+        RatarmountBackend::new("ratarmount").verify_mounted(mount_path)
+    }
+}
+
 /// Mounts `archive` for one launch. `accept` is run first on the opened
 /// archive (its content-bound key); the archive must be the same unchanged
 /// file once mounted. The caller's preflight then re-checks the game file
@@ -416,11 +474,13 @@ pub fn stage_archive_mount_for_launch(
     platform_id: &str,
     accept: impl FnOnce(&mut std::fs::File) -> bool,
 ) -> Result<StagedCartridge, StageZipError> {
+    let lazy = lazy_archive_helper::find_helper().map(LazyArchiveBackend::new);
     stage_with(
         archive,
         platform_id,
         accept,
         &RatarmountBackend::new(ratarmount_program()),
+        lazy.as_ref(),
         &mount_base(),
     )
 }
@@ -434,7 +494,7 @@ pub(crate) fn mount_briefly(
     mount_with(
         archive,
         before,
-        &RatarmountBackend::new(ratarmount_program()),
+        Mounter::Ratarmount(&RatarmountBackend::new(ratarmount_program())),
         &mount_base(),
     )
 }
@@ -442,7 +502,7 @@ pub(crate) fn mount_briefly(
 fn mount_with(
     archive: &Path,
     before: &StableFileMetadata,
-    backend: &RatarmountBackend,
+    backend: Mounter<'_>,
     base: &Path,
 ) -> Result<PrivateMount, String> {
     sweep_unused_mounts(base);
@@ -474,6 +534,7 @@ fn stage_with(
     platform_id: &str,
     accept: impl FnOnce(&mut std::fs::File) -> bool,
     backend: &RatarmountBackend,
+    lazy: Option<&LazyArchiveBackend>,
     base: &Path,
 ) -> Result<StagedCartridge, StageZipError> {
     if !is_archive_mount_request(archive, platform_id) {
@@ -485,8 +546,17 @@ fn stage_with(
     if !accept(&mut file) {
         return Err(StageZipError::NotAccepted);
     }
-    let (member, size) = mounted_member(archive, platform_id).map_err(refuse)?;
-    let mount = mount_with(archive, &before, backend, base).map_err(refuse)?;
+    let (member, size, needs_lazy) = mounted_member_route(archive, platform_id).map_err(refuse)?;
+    let mounter = match lazy {
+        Some(lazy) if needs_lazy || !ratarmount_installed() => Mounter::Lazy(lazy),
+        _ if needs_lazy => {
+            return Err(refuse(
+                "one of its disc tracks needs the lazy-cache archive helper".into(),
+            ));
+        }
+        _ => Mounter::Ratarmount(backend),
+    };
+    let mount = mount_with(archive, &before, mounter, base).map_err(refuse)?;
     // The game is a plain file inside the mount (no link can lead out of it).
     let path = mount.root.join(&member);
     let inside = path.canonicalize().is_ok_and(|real| real == path)

@@ -268,6 +268,8 @@ pub mod archive_play_route;
 pub mod floppy_set_stage;
 pub mod game_identity;
 pub mod ipf_info;
+/// The optional lazy-cache archive helper (fuse-archive), never bundled.
+pub mod lazy_archive_helper;
 pub mod scummvm_detection;
 pub mod zip_cartridge_stage;
 pub mod zip_floppy_set;

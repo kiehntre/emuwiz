@@ -1674,6 +1674,14 @@ fn outside_view(ui: &mut egui::Ui, state: &mut MountsState) {
         state.refresh_outside(ui.ctx());
     }
     ui.add(egui::Label::new(RichText::new(OUTSIDE_NOTE).color(theme::SECONDARY_TEXT)).wrap());
+    ui.add(
+        egui::Label::new(
+            RichText::new(lazy_helper_note())
+                .size(theme::METADATA_SIZE)
+                .color(theme::SECONDARY_TEXT),
+        )
+        .wrap(),
+    );
     ui.add_space(theme::SPACE_SM);
     let looking = state.outside_loading.is_some();
     ui.horizontal_wrapped(|ui| {
@@ -1709,6 +1717,19 @@ fn outside_view(ui: &mut egui::Ui, state: &mut MountsState) {
                     .color(theme::SECONDARY_TEXT),
             );
         });
+    }
+}
+
+/// Whether Play can use the optional lazy-cache archive helper, or how to
+/// get it. Looks at `PATH` and the helper's file only (remembered briefly).
+fn lazy_helper_note() -> String {
+    use archivefs_core::lazy_archive_helper::{HOW_TO_GET, find_helper};
+    match find_helper() {
+        Some(helper) => format!(
+            "Large compressed disc tracks play straight from their archive through fuse-archive ({}), which keeps what it has read until the game ends.",
+            helper.display()
+        ),
+        None => HOW_TO_GET.to_string(),
     }
 }
 
