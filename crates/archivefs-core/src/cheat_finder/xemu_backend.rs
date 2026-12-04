@@ -34,7 +34,8 @@ pub const MAX_READ: usize = 8 * 1024 * 1024;
 pub const FRAME_NOTE: &str = "xemu does not report frames and cannot step one frame at a time, \
                               so searches compare the game between one pause and the next";
 
-const PAGE: usize = 4096;
+/// One page: an XBE header and its certificate are read as one.
+pub const PAGE: usize = 4096;
 /// Where the kernel loads a game's XBE, as its header states.
 const XBE_BASE: u32 = 0x0001_0000;
 const XBE_MAGIC: &[u8; 4] = b"XBEH";
@@ -59,6 +60,8 @@ pub struct XemuBackend<S: Read + Write> {
     regions: Vec<Region>,
     capabilities: Capabilities,
     reads: u64,
+    /// Where the running game's XBE header was last found (physical).
+    title_at: Option<u64>,
 }
 
 impl<S: Read + Write> XemuBackend<S> {
@@ -95,6 +98,7 @@ impl<S: Read + Write> XemuBackend<S> {
             regions: vec![region],
             capabilities: Capabilities::untested(),
             reads: 0,
+            title_at: None,
         })
     }
 
@@ -102,29 +106,43 @@ impl<S: Read + Write> XemuBackend<S> {
     /// RAM must name the same title; none, or two that differ, refuses.
     pub fn running_title(&mut self) -> Result<RunningTitle, BackendError> {
         let ram = self.regions[0].len;
-        let mut found: Option<RunningTitle> = None;
+        let mut found: Option<(u64, RunningTitle)> = None;
         let mut at = 0u64;
         while at < ram {
             let want = usize::try_from((ram - at).min(MAX_READ as u64)).unwrap_or(MAX_READ);
             let block = self.read_physical(at, want)?;
-            for page in block.chunks_exact(PAGE) {
+            for (n, page) in block.chunks_exact(PAGE).enumerate() {
                 let Some(title) = title_in(page) else {
                     continue;
                 };
                 match &found {
-                    Some(seen) if seen.title_id != title.title_id => {
+                    Some((_, seen)) if seen.title_id != title.title_id => {
                         return Err(BackendError::Refused(format!(
                             "two different games are loaded ({:08X} and {:08X})",
                             seen.title_id, title.title_id
                         )));
                     }
                     Some(_) => {}
-                    None => found = Some(title),
+                    None => found = Some((at + (n * PAGE) as u64, title)),
                 }
             }
             at += want as u64;
         }
-        found.ok_or_else(|| BackendError::Refused("no game is loaded in xemu yet".into()))
+        let (page, title) =
+            found.ok_or_else(|| BackendError::Refused("no game is loaded in xemu yet".into()))?;
+        self.title_at = Some(page);
+        Ok(title)
+    }
+
+    /// Where the running game's XBE header was found by the last look
+    /// (physical address of its page); `None` before one.
+    pub fn title_at(&self) -> Option<u64> {
+        self.title_at
+    }
+
+    /// The title EmuWiz verified for the game started.
+    pub fn expected_title_id(&self) -> u32 {
+        self.expected_title_id
     }
 
     /// Asks xemu to close.
@@ -196,7 +214,7 @@ fn read_whole(file: &Path, len: usize) -> Result<Vec<u8>, BackendError> {
 
 /// The title a page names, if the page is the start of a loaded XBE whose
 /// certificate lies within the same page.
-fn title_in(page: &[u8]) -> Option<RunningTitle> {
+pub(super) fn title_in(page: &[u8]) -> Option<RunningTitle> {
     let word = |at: usize| {
         let bytes = page.get(at..at + 4)?;
         Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
@@ -297,5 +315,7 @@ fn identity_of(title: &RunningTitle) -> ContentIdentity {
     }
 }
 
+#[cfg(test)]
+pub(super) mod fake;
 #[cfg(test)]
 mod tests;

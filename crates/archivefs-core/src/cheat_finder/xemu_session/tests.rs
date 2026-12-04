@@ -1,10 +1,12 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use super::super::standalone::flatpak::Devices;
 use super::super::standalone::{SaveChoice, StandaloneEmulator};
 use super::super::xemu_backend::{FRAME_NOTE, RETAIL_RAM};
 use super::{
-    DISK_LABEL, DiskFormat, DiskTool, Flatpak, NO_FRESH_START, NO_KEEPING, XemuEmulator, XemuFiles,
+    DISK_LABEL, DiskFormat, DiskTool, NO_FRESH_START, NO_KEEPING, XemuEmulator, XemuFiles,
+    XemuFlatpak,
 };
 
 struct World {
@@ -293,7 +295,8 @@ fn xemu_is_given_the_game_its_own_settings_and_a_monitor_inside_the_folder() {
         .unwrap();
     assert_eq!(plan.program, Path::new("/usr/bin/xemu"));
     let monitor = scratch.join("xemu-monitor.sock");
-    assert_eq!(plan.sockets, [monitor.clone()]);
+    let debugger = scratch.join("xemu-gdb.sock");
+    assert_eq!(plan.sockets, [monitor.clone(), debugger.clone()]);
     let expected: Vec<OsString> = vec![
         "-config_path".into(),
         scratch.join("xemu.toml").into(),
@@ -302,8 +305,11 @@ fn xemu_is_given_the_game_its_own_settings_and_a_monitor_inside_the_folder() {
         "-snapshot".into(),
         "-qmp".into(),
         format!("unix:{},server=on,wait=off", monitor.display()).into(),
+        "-gdb".into(),
+        format!("unix:{},server=on,wait=off", debugger.display()).into(),
     ];
     assert_eq!(plan.arguments, expected);
+    assert_eq!(plan.preflight, None);
 }
 
 #[test]
@@ -377,26 +383,14 @@ fn a_comma_in_the_folder_s_name_does_not_cut_the_monitor_option_short() {
     );
 }
 
-/// A pretend `flatpak`: a script that behaves as the real one's sandbox
-/// would for the proof, with `HOME` deciding where the profile is, and
-/// `fault` making one thing wrong.
-fn pretend_flatpak(world: &World, fault: &str) -> Flatpak {
-    use std::os::unix::fs::PermissionsExt as _;
-    let program = world.theirs("flatpak");
-    let script = format!(
-        "#!/bin/sh\ncase \"$*\" in *--command=sh*) ;; *) exit 0;; esac\n\
-         profile=\"$HOME/.var/app/app.xemu.xemu/config\"\n\
-         case '{fault}' in elsewhere) profile=/somewhere/else;; writable) exit 14;; real) exit 12;; esac\n\
-         mkdir -p \"$HOME/.var/app/app.xemu.xemu/config\" && : > \"$HOME/.var/app/app.xemu.xemu/config/emuwiz-session-proof\"\n\
-         echo \"profile $profile\"\n"
-    );
-    std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    Flatpak {
-        program,
-        app_id: "app.xemu.xemu".into(),
+fn flatpak(world: &World) -> XemuFlatpak {
+    XemuFlatpak {
+        flatpak: "/usr/bin/flatpak".into(),
         user_dir: world.theirs("flatpak-installation"),
-        real_home: world.home.path().to_path_buf(),
+        commit: "2f8b8889edcf69fb2ba2a8691371a7bb49febeba360e9c87555379c50ba946e9".into(),
+        devices: Devices::GraphicsOnly,
+        protect: vec![world.theirs(".var/app/app.xemu.xemu")],
+        extra_options: Vec::new(),
     }
 }
 
@@ -404,52 +398,108 @@ fn pretend_flatpak(world: &World, fault: &str) -> Flatpak {
 fn a_flatpak_xemu_is_given_only_the_session_folder_and_read_only_game_and_disk() {
     let world = World::new();
     let scratch = world.scratch.path();
-    let mut emulator = world.emulator();
-    emulator.flatpak = Some(pretend_flatpak(&world, "none"));
+    let mut emulator = world.with_tool();
+    emulator.flatpak = Some(flatpak(&world));
     let plan = emulator
         .prepare(scratch, Path::new(GAME), SaveChoice::PlayersCopies)
         .unwrap();
-    assert_eq!(plan.program, world.theirs("flatpak"));
+    assert_eq!(plan.program, Path::new("/usr/bin/flatpak"));
     let disk = world.theirs("xbox_hdd.qcow2");
-    let start: Vec<OsString> = vec![
-        "run".into(),
-        "--user".into(),
-        "--nofilesystem=host:reset".into(),
-        "--nofilesystem=home".into(),
-        "--nodevice=all".into(),
-        "--device=dri".into(),
-        "--unshare=network".into(),
-        format!("--filesystem={}", scratch.display()).into(),
-        format!("--filesystem={GAME}:ro").into(),
-        format!("--filesystem={}:ro", disk.display()).into(),
-        "app.xemu.xemu".into(),
-        "-config_path".into(),
-    ];
-    assert_eq!(plan.arguments[..start.len()], start);
+    for wanted in [
+        "--nofilesystem=host:reset".to_string(),
+        "--nofilesystem=home".to_string(),
+        "--nodevice=all".to_string(),
+        "--device=dri".to_string(),
+        format!("--filesystem={}", scratch.display()),
+        format!("--filesystem={GAME}:ro"),
+        format!("--filesystem={}:ro", disk.display()),
+        "--commit=2f8b8889edcf69fb2ba2a8691371a7bb49febeba360e9c87555379c50ba946e9".to_string(),
+    ] {
+        assert!(
+            plan.arguments.contains(&OsString::from(&wanted)),
+            "{wanted} in {:?}",
+            plan.arguments
+        );
+    }
+    // xemu's own arguments follow the application id.
+    let app = plan
+        .arguments
+        .iter()
+        .position(|a| a == "app.xemu.xemu")
+        .unwrap();
+    assert_eq!(plan.arguments[app + 1], "-config_path");
     assert!(plan.environment.contains(&(
         OsString::from("FLATPAK_USER_DIR"),
         world.theirs("flatpak-installation").into()
     )));
+    // The session proves the sandbox before xemu starts: the player's xemu
+    // folder and hard disk must be out of reach.
+    let proof = plan.preflight.expect("a Flatpak launch is proven first");
+    let script = proof
+        .arguments
+        .last()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        script.contains(&format!("'{}'", disk.display())),
+        "{script}"
+    );
+    assert!(
+        script.contains(&format!(
+            "'{}'",
+            world.theirs(".var/app/app.xemu.xemu").display()
+        )),
+        "{script}"
+    );
+    assert!(script.contains("/dev/input"), "{script}");
+    assert!(scratch.join("home").is_dir());
 }
 
 #[test]
-fn a_flatpak_sandbox_that_cannot_be_proved_safe_never_starts_the_game() {
-    for (fault, said) in [
-        ("elsewhere", "not the session's"),
-        ("writable", "hard disk can be written"),
-        ("real", "real xemu profile is reachable"),
-    ] {
-        let world = World::new();
-        let mut emulator = world.emulator();
-        emulator.flatpak = Some(pretend_flatpak(&world, fault));
-        let refused = emulator
-            .prepare(
-                world.scratch.path(),
-                Path::new(GAME),
-                SaveChoice::PlayersCopies,
-            )
-            .unwrap_err();
-        assert!(refused.contains(said), "{fault}: {refused}");
-        assert!(refused.contains("the game was not started"), "{refused}");
-    }
+fn a_flatpak_xemu_without_qemu_img_keeps_its_temporary_disk_file_in_the_session_folder() {
+    let world = World::new();
+    let scratch = world.scratch.path();
+    let mut emulator = world.emulator();
+    emulator.flatpak = Some(flatpak(&world));
+    let plan = emulator
+        .prepare(scratch, Path::new(GAME), SaveChoice::PlayersCopies)
+        .unwrap();
+    let inside = format!("--env=TMPDIR={}", scratch.display());
+    assert!(
+        plan.arguments.contains(&OsString::from(&inside)),
+        "{:?}",
+        plan.arguments
+    );
+    assert!(plan.arguments.contains(&OsString::from("-snapshot")));
+}
+
+#[test]
+fn on_a_test_display_controller_one_is_the_keyboard() {
+    let world = World::new();
+    let mut emulator = world.emulator();
+    emulator.keyboard = true;
+    emulator
+        .prepare(
+            world.scratch.path(),
+            Path::new(GAME),
+            SaveChoice::PlayersCopies,
+        )
+        .unwrap();
+    let settings = std::fs::read_to_string(world.scratch.path().join("xemu.toml")).unwrap();
+    assert!(
+        settings.ends_with("[input.bindings]\nport1 = 'keyboard'\n"),
+        "{settings}"
+    );
+    let world = World::new();
+    world
+        .emulator()
+        .prepare(
+            world.scratch.path(),
+            Path::new(GAME),
+            SaveChoice::PlayersCopies,
+        )
+        .unwrap();
+    let settings = std::fs::read_to_string(world.scratch.path().join("xemu.toml")).unwrap();
+    assert!(!settings.contains("input.bindings"), "{settings}");
 }
