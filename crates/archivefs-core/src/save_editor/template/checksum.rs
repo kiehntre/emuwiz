@@ -297,7 +297,7 @@ impl TemplateChecksum {
             None => String::new(),
         };
         format!(
-            "Position {}: {} of bytes {} to {}{gap}{order}{finish}",
+            "Position {}: {}, covering bytes {} to {}{gap}{order}{finish}",
             self.at,
             self.algorithm.describe(),
             self.start,
@@ -305,7 +305,8 @@ impl TemplateChecksum {
         )
     }
 
-    pub(super) fn check(&self, size: u64) -> Result<(), TemplateError> {
+    /// Whether it fits a save of `size` bytes on its own.
+    pub fn check(&self, size: u64) -> Result<(), TemplateError> {
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > super::MAX_TEXT_CHARS {
             return refuse("a checksum needs a short name");

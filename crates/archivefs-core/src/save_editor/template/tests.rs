@@ -755,7 +755,7 @@ fn a_template_checksum_is_recomputed_on_edit_and_described_without_hexadecimal()
     assert_eq!(Template::from_json(&template.to_json()).unwrap(), template);
     let description = template.checksums[0].describe();
     assert!(
-        description.contains("16-bit sum of the bytes 0 to 8189"),
+        description.contains("16-bit sum of the bytes, covering bytes 0 to 8189"),
         "{description}"
     );
     assert!(!description.contains("0x"), "{description}");

@@ -473,7 +473,11 @@ impl Creator {
         }
         draft.version = 2;
         draft.checksums.push(sum.clone());
-        draft.check().map_err(|error| error.0)?;
+        sum.check(size).map_err(|error| error.0)?;
+        // With values, also that it overlaps none (saving checks it again).
+        if !draft.fields.is_empty() {
+            draft.check().map_err(|error| error.0)?;
+        }
         if let Some(index) = self.copies.iter().position(|copy| !sum.ok(&copy.bytes)) {
             return Err(format!(
                 "that checksum does not match copy {}, so it is not the one this game uses",
