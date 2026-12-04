@@ -368,33 +368,18 @@ impl Prepared {
             current(&self.ctx.cartridge)?;
             current(&self.ctx.core)?;
             current(&self.ctx.executable)?;
-            // Plain Play starts RetroArch with the person's own settings
-            // file, which RetroArch may rewrite when it exits (save on exit,
-            // perhaps as a new file). That file, as it is now at its path,
-            // must still mean the same for every provenance-critical
-            // setting. A cheat session reads a composed file instead, and
-            // the person's own file must not change at all.
-            let plain = self.launch_config.path == self.ctx.scope.configuration.path;
-            if plain {
-                settings_at_path_mean_the_same(
-                    &self.ctx.scope.configuration,
-                    &self.launch_bytes,
-                    self.launch_home.as_deref(),
-                )?;
-            } else {
-                current(&self.ctx.scope.configuration)?;
-            }
+            current(&self.ctx.scope.configuration)?;
             unchanged_since_launch(
                 &self.launch_file,
                 &self.launch_config,
                 &self.launch_bytes,
                 self.launch_home.as_deref(),
             )?;
-            let now = discover_scope(crate::emulator_environment::retroarch::ProfileRef {
+            if discover_scope(crate::emulator_environment::retroarch::ProfileRef {
                 profile_kind: ProfileKind::Native,
                 scope: crate::emulator_environment::retroarch::ProfileScope::User,
-            })?;
-            if !same_scope(&now, &self.ctx.scope, plain) {
+            })? != self.ctx.scope
+            {
                 return Err("Selected save configuration scope changed".into());
             }
             if let Some(attestation) = &self.cheats {
@@ -567,52 +552,6 @@ pub(super) fn unchanged_since_launch(
     super::settings_check::equivalent(launch, &now, home).map_err(|why| {
         format!("Launch settings changed during the session ({why}); no new provenance")
     })
-}
-
-/// The settings file now at `proved`'s path, opened afresh (not through a
-/// descriptor held since launch, which would still read a replaced file's
-/// old bytes): a bounded, single-link regular file with exactly the proved
-/// bytes, or one whose provenance-critical settings mean the same as the
-/// launch bytes (`settings_check`).
-pub(super) fn settings_at_path_mean_the_same(
-    proved: &Object,
-    launch: &[u8],
-    home: Option<&Path>,
-) -> Result<(), String> {
-    let changed = |why: String| {
-        format!("Launch settings changed during the session ({why}); no new provenance")
-    };
-    let file = open_object(&proved.path).map_err(changed)?;
-    let stamp = Stamp::from_metadata(&file.metadata().map_err(|e| changed(e.to_string()))?);
-    if stamp.size > MAX_FILE || stamp.links != 1 {
-        return Err(changed(
-            "the settings file is too large or hard-linked".into(),
-        ));
-    }
-    let now = read_up_to(&file, MAX_FILE)?;
-    if now.len() as u64 > MAX_FILE {
-        return Err(changed("the settings file grew past the size limit".into()));
-    }
-    if sha(&now) == proved.sha256 {
-        return Ok(());
-    }
-    super::settings_check::equivalent(launch, &now, home).map_err(changed)
-}
-
-/// The save scope found at the end is the launch's. For plain Play the
-/// settings file itself may have been rewritten (checked by
-/// [`settings_at_path_mean_the_same`]), so only its path must match; every
-/// other part, including the save folder and its identity, must be equal.
-pub(super) fn same_scope(now: &Scope, launch: &Scope, plain: bool) -> bool {
-    if !plain {
-        return now == launch;
-    }
-    let mut now = now.clone();
-    if now.configuration.path != launch.configuration.path {
-        return false;
-    }
-    now.configuration = launch.configuration.clone();
-    &now == launch
 }
 
 pub(super) fn attested_config(
