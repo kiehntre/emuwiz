@@ -76,9 +76,31 @@ pub(crate) fn launch_identity(
                 }
                 _ => None,
             };
+        if let Some(CanonicalIdentityStatus::Resolved(verified)) = &identity {
+            remember_previous_key(focused, verified);
+        }
         *cache.borrow_mut() = Some((focused.to_path_buf(), now, Instant::now(), identity.clone()));
         identity
     })
+}
+
+/// Before the catalogue verified it, this file was planned under the
+/// unverified lane's content key (`platform_media_identity`, the same call
+/// that lane makes). Telling the choice store keeps a per-game emulator
+/// choice saved then applying, read-only, until one is saved under the
+/// verified key. The key is derived from this same file's contents, so no
+/// other game (even one with the same name) can match it.
+fn remember_previous_key(focused: &Path, verified: &archivefs_core::launch::ResolvedIdentity) {
+    if let Some(previous) = archivefs_core::launch::unverified_media::platform_media_identity(
+        focused,
+        &verified.platform_id,
+    ) {
+        archivefs_core::launch::launch_choice::remember_previous_game_key(
+            &verified.platform_id,
+            &verified.game_key,
+            &previous.game_key,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -92,5 +114,46 @@ mod tests {
         assert!(!is_candidate(Path::new("/g/Game.dsk"), Some("ZX Spectrum")));
         assert!(!is_candidate(Path::new("/g/Game.sna"), None));
         assert!(!is_candidate(Path::new("/g/Game.zip"), Some("Amstrad CPC")));
+    }
+
+    #[test]
+    fn verification_keeps_the_choice_saved_under_the_lanes_own_key_for_that_file() {
+        use archivefs_core::launch::launch_choice::{
+            LaunchChoiceInputs, LaunchChoiceSource, LaunchPreference, effective_choice,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("Game.dsk");
+        std::fs::write(&disk, b"MV - CPCEMU Disk-File registration").unwrap();
+        // Exactly the key the unverified lane planned this file under.
+        let lane =
+            archivefs_core::launch::unverified_media::platform_media_identity(&disk, "Amstrad CPC")
+                .unwrap();
+        let saved = [LaunchPreference::game(
+            "Amstrad CPC",
+            &lane.game_key,
+            "retroarch/cap32/p",
+        )];
+        let verified = archivefs_core::launch::ResolvedIdentity {
+            platform_id: "Amstrad CPC".into(),
+            game_key: "tosec-cpc-sha1:00000000000000000000000000000000000000c3".into(),
+        };
+        let chosen = || {
+            effective_choice(
+                "Amstrad CPC",
+                Some(&verified.game_key),
+                LaunchChoiceInputs {
+                    once: None,
+                    preferences: Ok(&saved),
+                },
+            )
+            .unwrap()
+            .map(|(source, option)| (source, option.to_string()))
+        };
+        assert_eq!(chosen(), None);
+        remember_previous_key(&disk, &verified);
+        assert_eq!(
+            chosen(),
+            Some((LaunchChoiceSource::Game, "retroarch/cap32/p".to_string()))
+        );
     }
 }
