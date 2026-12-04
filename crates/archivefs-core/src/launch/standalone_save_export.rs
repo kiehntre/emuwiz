@@ -41,8 +41,21 @@ pub struct SaveExport<'a> {
     pub backup_root: &'a Path,
     /// For the backup record, e.g. "Snes9x".
     pub emulator: &'a str,
-    /// Proves the emulator is closed for a file about to be replaced.
-    pub closed: &'a dyn Fn(&Path) -> Result<(), String>,
+    /// Proves the emulator is closed for a file about to be replaced, and
+    /// keeps that proof held until the replacement is done.
+    pub closed: &'a dyn ReplaceGuard,
+}
+
+/// Proof that the emulator is closed for one file, held while it is replaced.
+pub trait ReplaceGuard {
+    /// Proves it now (`Err` says why not) and holds it until the window drops.
+    fn hold<'t>(&'t self, target: &'t Path) -> Result<Box<dyn HeldWindow + 't>, String>;
+}
+
+/// A held proof of closure.
+pub trait HeldWindow {
+    /// Still proved now, under what was taken when held.
+    fn still_closed(&self) -> bool;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,23 +152,50 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Writes `bytes` to a new file beside `target`, reads it back, then renames
-/// it into place (`replace`) or only if `target` is still free.
-fn place(target: &Path, bytes: &[u8], replace: bool) -> Result<(), ExportStopped> {
+/// A new file of EmuWiz's own beside `target`, under a name nobody else
+/// has: created exclusively (never a link), so nothing existing is opened.
+fn own_temporary(target: &Path) -> Result<(PathBuf, fs::File), ExportStopped> {
     use std::os::unix::fs::OpenOptionsExt;
-    let mut temporary = target.as_os_str().to_os_string();
-    temporary.push(format!(".emuwiz-export-{}", std::process::id()));
-    let temporary = PathBuf::from(temporary);
-    let _ = fs::remove_file(&temporary);
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        });
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    for attempt in 0..100u32 {
+        let mut name = target.as_os_str().to_os_string();
+        name.push(format!(
+            ".emuwiz-export-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        let path = PathBuf::from(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(refused(format!(
+                    "Could not write beside {}: {error}",
+                    target.display()
+                )));
+            }
+        }
+    }
+    Err(refused(format!(
+        "Could not find a free temporary name beside {}.",
+        target.display()
+    )))
+}
+
+/// Writes `bytes` to a new file of EmuWiz's own beside `target`, reads it
+/// back, then renames it into place (`replace`) or only if `target` is still
+/// free. Only that file is ever removed, and only while it was not moved.
+fn place(target: &Path, bytes: &[u8], replace: bool) -> Result<(), ExportStopped> {
+    let (temporary, mut file) = own_temporary(target)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let mut moved = false;
     let result = written
         .map_err(|error| refused(format!("Could not write {}: {error}", temporary.display())))
         .and_then(|()| match fs::read(&temporary) {
@@ -171,6 +211,7 @@ fn place(target: &Path, bytes: &[u8], replace: bool) -> Result<(), ExportStopped
                 // Fails if the name was taken meanwhile.
                 rename_no_replace(&temporary, target)
             }
+            .inspect(|()| moved = true)
             .map_err(|error| match error.raw_os_error() {
                 _ if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     ExportStopped::Exists(target.to_path_buf())
@@ -183,7 +224,9 @@ fn place(target: &Path, bytes: &[u8], replace: bool) -> Result<(), ExportStopped
                 _ => refused(format!("Could not write {}: {error}", target.display())),
             })
         });
-    let _ = fs::remove_file(&temporary);
+    if !moved {
+        let _ = fs::remove_file(&temporary);
+    }
     result
 }
 
@@ -232,11 +275,16 @@ pub fn export_save_to(export: &SaveExport<'_>) -> Result<ExportDone, ExportStopp
                     target.display()
                 ))
             };
-            (export.closed)(&target).map_err(not_closed)?;
+            // Held from here until the replacement is done.
+            let window = export.closed.hold(&target).map_err(not_closed)?;
             let before = read_bounded(&target)?;
             let backup = keep_a_copy(&target, export)?;
             // Right before it is replaced: still closed, still what was kept.
-            (export.closed)(&target).map_err(not_closed)?;
+            if !window.still_closed() {
+                return Err(not_closed(
+                    "The emulator opened the save while it was being backed up.".into(),
+                ));
+            }
             if read_bounded(&target)? != before {
                 return Err(refused(format!(
                     "{} changed while it was being backed up, so it was not replaced. \
@@ -246,6 +294,7 @@ pub fn export_save_to(export: &SaveExport<'_>) -> Result<ExportDone, ExportStopp
                 )));
             }
             place(&target, &bytes, true)?;
+            drop(window);
             Ok(ExportDone::Replaced {
                 path: target,
                 backup,

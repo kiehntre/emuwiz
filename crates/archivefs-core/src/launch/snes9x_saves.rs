@@ -1408,6 +1408,38 @@ pub fn export_saves_to(
     )
 }
 
+/// Snes9x proved closed for a file about to be replaced, held (CHRONOS's
+/// kernel lease and process scan) until the replacement is done.
+struct Snes9xClosed<'o> {
+    observer: &'o dyn QuiescenceProvider,
+}
+
+impl super::standalone_save_export::ReplaceGuard for Snes9xClosed<'_> {
+    fn hold<'t>(
+        &'t self,
+        target: &'t Path,
+    ) -> Result<Box<dyn super::standalone_save_export::HeldWindow + 't>, String> {
+        let held = crate::save_snapshots::single_file_guard::HeldClosure::open(
+            crate::persistent_state_inventory::StateEmulator::Snes9x,
+            target,
+            self.observer,
+        );
+        if held.proved_closed() {
+            Ok(Box::new(held))
+        } else {
+            Err("Snes9x is running, or EmuWiz could not confirm it is closed.".into())
+        }
+    }
+}
+
+impl super::standalone_save_export::HeldWindow
+    for crate::save_snapshots::single_file_guard::HeldClosure<'_>
+{
+    fn still_closed(&self) -> bool {
+        crate::save_snapshots::single_file_guard::HeldClosure::still_closed(self)
+    }
+}
+
 /// [`export_saves_to`], with Snes9x proved closed by `observer` before a file
 /// is replaced.
 pub(crate) fn export_saves_to_with(
@@ -1422,16 +1454,7 @@ pub(crate) fn export_saves_to_with(
     Vec<super::standalone_save_export::ExportDone>,
     super::standalone_save_export::ExportStopped,
 > {
-    let closed = |target: &Path| -> Result<(), String> {
-        match crate::save_snapshots::history::restore_quiescence(
-            crate::persistent_state_inventory::StateEmulator::Snes9x,
-            target,
-            observer,
-        ) {
-            crate::save_snapshots::SaveQuiescenceRequirement::ConfirmedClosed => Ok(()),
-            _ => Err("Snes9x is running, or EmuWiz could not confirm it is closed.".into()),
-        }
-    };
+    let closed = Snes9xClosed { observer };
     use super::standalone_save_export::{ExportStopped, SaveExport, export_save_to};
     let save_dir = save_folder(game_key, roots);
     let files: Vec<(OsString, &Path)> = BATTERY_FILES
