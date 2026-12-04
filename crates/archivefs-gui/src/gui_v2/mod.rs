@@ -22,6 +22,7 @@ pub(crate) mod classic_trainers;
 mod collection_reconcile;
 mod collections;
 mod confirmed_folders_page;
+mod dat_auto_update;
 #[cfg(test)]
 mod dat_exact_tests;
 mod database_recovery;
@@ -469,6 +470,7 @@ pub(super) struct App {
     game_dat_check: game_dat_check::State,
     saved_recheck: saved_recheck::State,
     auto_identify: auto_identify::State,
+    dat_auto_update: dat_auto_update::State,
     folder_check: folder_check::State,
     hasheous_check: hasheous_check::State,
     notice: Option<Notice>,
@@ -633,6 +635,7 @@ impl App {
             game_dat_check: Default::default(),
             saved_recheck: Default::default(),
             auto_identify: Default::default(),
+            dat_auto_update: Default::default(),
             folder_check: Default::default(),
             hasheous_check: Default::default(),
             notice: None,
@@ -733,6 +736,7 @@ impl App {
             Route::Section(Section::Setup),
             false,
         );
+        app.activity.not_library_work(environment_job);
         app.environment_job = Some(environment_job);
         app.send(environment_job, Command::EnvironmentCheck);
         app.send(0, Command::Restore);
@@ -1029,6 +1033,7 @@ impl App {
             Route::Section(Section::Setup),
             false,
         );
+        self.activity.not_library_work(id);
         self.environment_job = Some(id);
         if self.send(id, Command::EnvironmentCheck) {
             context.request_repaint();
@@ -2277,6 +2282,7 @@ impl App {
                                         Route::Section(Section::Setup),
                                         false,
                                     );
+                                    self.activity.not_library_work(refresh);
                                     self.environment_job = Some(refresh);
                                     self.send(refresh, Command::EnvironmentCheck);
                                 }
@@ -2819,6 +2825,7 @@ impl App {
                         Route::Section(Section::Games),
                         true,
                     );
+                    self.activity.not_library_work(id);
                     self.activity.start(id);
                     self.artwork_totals.entry = Some(id);
                     id
@@ -2945,6 +2952,10 @@ impl eframe::App for App {
             reload_library = true;
         }
         if self.load_job.is_none() && self.auto_identify.take_saved() {
+            reload_library = true;
+        }
+        // A catalogue an automatic update changed: identification looks again.
+        if self.load_job.is_none() && self.poll_dat_auto_update() {
             reload_library = true;
         }
         if self.load_job.is_none() && self.saved_recheck.take_saved() {

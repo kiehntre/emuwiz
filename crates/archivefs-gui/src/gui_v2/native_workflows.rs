@@ -753,6 +753,7 @@ impl NativeWorkflows {
                 Route::Section(super::routes::Section::Emulators),
                 false,
             );
+            activity.not_library_work(job);
             activity.start(job);
             self.setup_job = Some(job);
         } else if !checking_setup && let Some(job) = self.setup_job.take() {
