@@ -120,13 +120,7 @@ struct Disk<'a> {
 
 impl<'a> Disk<'a> {
     fn parse(image: &'a [u8]) -> Option<Self> {
-        let extended = if image.starts_with(b"EXTENDED CPC DSK File") {
-            true
-        } else if image.starts_with(b"MV - CPCEMU Disk-File") {
-            false
-        } else {
-            return None;
-        };
+        let extended = super::dsk_container(image)? == super::DskContainer::Extended;
         let header = image.get(..0x100)?;
         let (count, sides) = (usize::from(header[0x30]), usize::from(header[0x31]));
         if count == 0 || !(1..=2).contains(&sides) || count * sides > 0x100 - 0x34 {

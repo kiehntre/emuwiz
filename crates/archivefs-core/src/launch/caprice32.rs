@@ -55,6 +55,32 @@ pub const CLASSIFICATION: super::native_support::NativeAdapterClassification =
 pub const PLATFORM_ID: &str = "Amstrad CPC";
 pub const DISPOSABLE_SESSION_WARNING: &str = "Temporary Caprice32 session: disk and tape changes are discarded; persistent-save sessions are not supported.";
 
+/// Which CPCEMU disk container a `.dsk` file claims to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DskContainer {
+    /// Standard container: identifier `MV - CPCEMU Disk-File\r\nDisk-Info`
+    /// in current tools, `MV - CPCEMU / 04 Feb 96 ...` and similar in older
+    /// ones. Upstream Caprice32 (like every CPCEMU reader) compares only the
+    /// `MV - CPC` prefix; the rest of the identifier is free text.
+    Standard,
+    /// Extended container, identifier `EXTENDED CPC DSK File`.
+    Extended,
+}
+
+/// The one CPCEMU container signature check shared by the setup resolver,
+/// the launch planner and the autostart reader. Only the signature: track
+/// structure is validated where it is used (autostart walks it; upstream
+/// parses it at launch).
+pub fn dsk_container(header: &[u8]) -> Option<DskContainer> {
+    if header.starts_with(b"EXTENDED CPC DSK File") {
+        Some(DskContainer::Extended)
+    } else if header.starts_with(b"MV - CPC") {
+        Some(DskContainer::Standard)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Caprice32Machine {
@@ -308,12 +334,9 @@ fn validate_media(media: &Caprice32Media, source: &SourceProvenance) -> Result<(
     let header = prefix(source, 64)?;
     let size = source.original_identity.size;
     let valid = match media.format {
-        // CPCEMU's two authoritative container signatures. The parser remains
-        // upstream; these are only bounded attachment guards.
-        Caprice32MediaFormat::Dsk => {
-            header.starts_with(b"MV - CPCEMU Disk-File")
-                || header.starts_with(b"EXTENDED CPC DSK File")
-        }
+        // CPCEMU's two container signatures (`dsk_container`). The parser
+        // remains upstream; these are only bounded attachment guards.
+        Caprice32MediaFormat::Dsk => dsk_container(&header).is_some(),
         // CDT is a TZX-compatible container. Platform identity must already
         // be verified because the same signature is shared with Spectrum TZX.
         Caprice32MediaFormat::Cdt => header.starts_with(b"ZXTape!\x1a"),

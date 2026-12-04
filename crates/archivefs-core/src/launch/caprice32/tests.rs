@@ -694,6 +694,65 @@ fn amsdos_dsk(first: u8, entries: &[(u8, &[u8; 8], &[u8; 3], u8)]) -> Vec<u8> {
     v
 }
 
+/// The identifier an older CPCEMU-compatible tool wrote (the 720 Degrees
+/// copy from #753 acceptance begins exactly like this).
+const OLDER_STANDARD_DSK_ID: &[u8] = b"MV - CPCEMU / 04 Feb 96 15:15\0";
+
+#[test]
+fn dsk_signatures_follow_the_cpcemu_prefixes() {
+    let cases: [(&[u8], Option<DskContainer>); 8] = [
+        (
+            b"MV - CPCEMU Disk-File\r\nDisk-Info\r\n",
+            Some(DskContainer::Standard),
+        ),
+        (OLDER_STANDARD_DSK_ID, Some(DskContainer::Standard)),
+        (b"MV - CPC", Some(DskContainer::Standard)),
+        (
+            b"EXTENDED CPC DSK File\r\nDisk-Info\r\n",
+            Some(DskContainer::Extended),
+        ),
+        (b"MV - CP", None),
+        (b"MV-CPCEMU Disk-File", None),
+        (b"EXTENDED CPC", None),
+        (b"ZXTape!\x1a", None),
+    ];
+    for (header, expected) in cases {
+        assert_eq!(dsk_container(header), expected, "{header:?}");
+    }
+}
+
+#[test]
+fn an_older_standard_dsk_plans_and_a_foreign_header_still_does_not() {
+    let mut f = Fixture::new(Caprice32MediaFormat::Dsk);
+    let mut set = |f: &mut Fixture, bytes: Vec<u8>| {
+        std::fs::write(&f.media.path, &bytes).unwrap();
+        f.media.verified_source_sha256 = Sha256::digest(&bytes).into();
+    };
+    let mut older = dsk_bytes();
+    older[..21].fill(0);
+    older[..OLDER_STANDARD_DSK_ID.len()].copy_from_slice(OLDER_STANDARD_DSK_ID);
+    set(&mut f, older);
+    assert!(plan_caprice32(&f.profile, &f.media).is_ok());
+    let mut foreign = dsk_bytes();
+    foreign[..8].copy_from_slice(b"MV - CPX");
+    set(&mut f, foreign);
+    assert!(matches!(
+        plan_caprice32(&f.profile, &f.media),
+        Err(Caprice32Error::UnsupportedMedia(_))
+    ));
+}
+
+#[test]
+fn an_older_standard_dsk_header_still_gets_its_autostart() {
+    let mut image = amsdos_dsk(0xC1, &[(0, b"720D    ", b"BIN", 0)]);
+    image[..0x22].fill(0);
+    image[..OLDER_STANDARD_DSK_ID.len()].copy_from_slice(OLDER_STANDARD_DSK_ID);
+    assert_eq!(
+        autostart_for_dsk(&image),
+        Some(Caprice32Autostart::Run("720D".into()))
+    );
+}
+
 #[test]
 fn one_program_on_the_disk_is_typed_as_a_user_would() {
     // The 720 Degrees layout: blank, .BAS and .BIN under one name.

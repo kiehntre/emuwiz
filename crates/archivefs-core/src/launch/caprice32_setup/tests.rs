@@ -440,6 +440,18 @@ fn a_game_changed_after_offer_or_with_the_wrong_header_is_refused() {
     assert!(verify_selected_cpc(&sna, KEY, &offered, catalogue).is_err());
 }
 
+/// #753 acceptance: a catalogue-verified DSK written by an older tool
+/// ("MV - CPCEMU / 04 Feb 96 ...") was refused as having the wrong header.
+#[test]
+fn an_older_standard_dsk_header_is_accepted_at_click_time() {
+    let f = Fixture::complete("exit 0");
+    let mut bytes = dsk_bytes();
+    bytes[..34].fill(0);
+    bytes[..29].copy_from_slice(b"MV - CPCEMU / 04 Feb 96 15:15");
+    std::fs::write(&f.game, &bytes).unwrap();
+    assert!(verify_selected_cpc(&f.game, KEY, &f.offered(), catalogue).is_ok());
+}
+
 #[test]
 fn a_symlinked_game_path_is_refused() {
     let f = Fixture::complete("exit 0");

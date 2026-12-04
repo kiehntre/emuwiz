@@ -755,10 +755,7 @@ pub fn verify_selected_cpc(
         ));
     }
     let header_ok = match format {
-        Caprice32MediaFormat::Dsk => {
-            bytes.starts_with(b"MV - CPCEMU Disk-File")
-                || bytes.starts_with(b"EXTENDED CPC DSK File")
-        }
+        Caprice32MediaFormat::Dsk => super::caprice32::dsk_container(&bytes).is_some(),
         Caprice32MediaFormat::Cdt => bytes.starts_with(b"ZXTape!\x1a"),
         _ => false,
     };
