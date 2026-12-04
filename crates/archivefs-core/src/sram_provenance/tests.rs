@@ -1423,3 +1423,83 @@ fn failed_cheat_sessions_name_their_game_core_and_time_newest_first() {
     assert_eq!(newest.when, 200);
     assert_eq!(newest.reason, "Launch settings changed during the session");
 }
+
+/// S4 (AIO Collection 2): plain Play reads the person's own settings file,
+/// which RetroArch may rewrite on exit, also as a new file. The end check
+/// reads the file now at the path (not the descriptor held since launch),
+/// accepts the same bytes or an equivalent rewrite, and refuses a changed
+/// critical setting, a hard link and a symlink.
+#[test]
+fn plain_play_accepts_retroarchs_own_rewrite_of_the_real_settings_file() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let (scope, _) = cheat_launch(
+        t.path(),
+        &format!(
+            "video_scale = \"3\"\nconfig_save_on_exit = \"true\"\nsavefile_directory = \"{h}/ra/saves\"\n",
+            h = home.display()
+        ),
+        &t.path().join("generated"),
+    );
+    let cfg = scope.configuration.path.clone();
+    let launch = fs::read(&cfg).unwrap();
+    let (_, held) = object(&cfg).unwrap();
+    let check =
+        || capture::settings_at_path_mean_the_same(&scope.configuration, &launch, Some(&home));
+    check().unwrap();
+    // Rewritten as a new file (new inode, sorted, path under HOME as "~/",
+    // another setting changed): the held descriptor would still read the old
+    // bytes, the path check reads the new ones and accepts them.
+    let replacement = t.path().join("retroarch.cfg.tmp");
+    fs::write(
+        &replacement,
+        "config_save_on_exit = \"true\"\nsavefile_directory = \"~/ra/saves\"\nvideo_scale = \"2\"\n",
+    )
+    .unwrap();
+    fs::rename(&replacement, &cfg).unwrap();
+    check().unwrap();
+    // The old descriptor still reads the launch bytes: only the path shows
+    // what RetroArch left.
+    assert_eq!(
+        capture::read_held(&held, &scope.configuration).unwrap(),
+        launch
+    );
+    let now = Scope {
+        configuration: object(&cfg).unwrap().0,
+        ..scope.clone()
+    };
+    assert_ne!(now, scope);
+    assert!(capture::same_scope(&now, &scope, true));
+    assert!(!capture::same_scope(&now, &scope, false));
+    let elsewhere = Scope {
+        saves: t.path().join("elsewhere"),
+        ..now.clone()
+    };
+    assert!(!capture::same_scope(&elsewhere, &scope, true));
+    let moved = Scope {
+        configuration: Object {
+            path: t.path().join("other.cfg"),
+            ..now.configuration.clone()
+        },
+        ..now.clone()
+    };
+    assert!(!capture::same_scope(&moved, &scope, true));
+    // A changed save folder setting is refused, through a new file too.
+    fs::write(
+        &replacement,
+        "config_save_on_exit = \"true\"\nsavefile_directory = \"~/elsewhere\"\n",
+    )
+    .unwrap();
+    fs::rename(&replacement, &cfg).unwrap();
+    assert!(check().unwrap_err().contains("savefile_directory changed"));
+    // A hard-linked or symlinked settings file is never read as the person's.
+    fs::write(&cfg, &launch).unwrap();
+    check().unwrap();
+    fs::hard_link(&cfg, t.path().join("second-name.cfg")).unwrap();
+    assert!(check().unwrap_err().contains("hard-linked"));
+    fs::remove_file(t.path().join("second-name.cfg")).unwrap();
+    fs::write(&replacement, &launch).unwrap();
+    fs::remove_file(&cfg).unwrap();
+    std::os::unix::fs::symlink(&replacement, &cfg).unwrap();
+    assert!(check().is_err());
+}
