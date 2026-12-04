@@ -288,6 +288,8 @@ fn explicit_native_choice_resolves_same_core_in_unsupported_flatpak_profile() {
         .retain(|c| c.core_stem == "yabause");
     let mut flatpak = report.profiles[0].clone();
     flatpak.profile_kind = ProfileKind::Flatpak;
+    // An installed Flatpak: an uninstalled scope offers no candidate.
+    flatpak.evidence.flatpak_metadata_found = true;
     report.profiles.push(flatpak);
     let content = f.plan().candidates[0].content.clone();
     let mut plan = build_launch_plan(

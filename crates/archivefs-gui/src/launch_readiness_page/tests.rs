@@ -1704,6 +1704,149 @@ fn ineligible_candidates_never_yield_a_launch_request() {
     assert!(retroarch_launch_request(&plan, &flatpak, None).is_none());
 }
 
+// --- Flatpak RetroArch: plain Play is offered, every refusal is named ---------
+
+const FLATPAK_DATA: &str = "/home/player/.var/app/org.libretro.RetroArch";
+
+/// An installed user-scope Flatpak RetroArch as discovery reports one. The
+/// `flatpak` program is this test binary: a real file, so its identity can be
+/// bound, and never this machine's own `flatpak`.
+fn flatpak_environment() -> RetroArchEnvironmentReport {
+    use archivefs_core::emulator_environment::EncodedPath;
+    let mut environment = multidisc::environment(&["bin"]);
+    let profile = &mut environment.profiles[0];
+    profile.profile_kind = ProfileKind::Flatpak;
+    profile.evidence.executables.clear();
+    profile.evidence.flatpak_metadata_found = true;
+    profile.evidence.flatpak_program =
+        Some(EncodedPath::from_path(&std::env::current_exe().unwrap()));
+    profile.config_directory.path =
+        EncodedPath::from_path(&PathBuf::from(format!("{FLATPAK_DATA}/config/retroarch")));
+    profile.config_file.path = EncodedPath::from_path(&PathBuf::from(format!(
+        "{FLATPAK_DATA}/config/retroarch/retroarch.cfg"
+    )));
+    profile.cores[0].full_path = EncodedPath::from_path(&PathBuf::from(format!(
+        "{FLATPAK_DATA}/config/retroarch/cores/mednafen_psx_hw_libretro.so"
+    )));
+    environment
+}
+
+fn flatpak_candidate(content: &str) -> LaunchCandidate {
+    let mut candidate = ready_candidate();
+    candidate.target = LaunchTarget::RetroArchCore {
+        profile: ProfileRef {
+            profile_kind: ProfileKind::Flatpak,
+            scope: ProfileScope::User,
+        },
+        core_stem: "mednafen_psx_hw".to_string(),
+        platform_id: "PSX",
+    };
+    candidate.content = resolved_content(content);
+    candidate
+}
+
+#[test]
+fn flatpak_candidate_gets_a_plain_play_request_bound_to_the_flatpak_program() {
+    let flatpak = std::env::current_exe().unwrap();
+    let candidate = flatpak_candidate("/library/PlayStation/Game.bin");
+    let plan = plan_with(vec![candidate.clone()]);
+    let context = retroarch_launch_context(&flatpak_environment());
+
+    let request = retroarch_launch_request_unexplained(&plan, &candidate, Some(&context))
+        .unwrap_or_else(|refusal| panic!("{}", refusal.message()));
+    assert_eq!(request.profile.profile_kind, ProfileKind::Flatpak);
+    assert_eq!(request.expected_appimage_executable, None);
+    assert_eq!(
+        request.expected_executable_binding.as_ref().unwrap().path,
+        flatpak
+    );
+    assert_eq!(
+        request.expected_configuration_file,
+        Some(PathBuf::from(format!(
+            "{FLATPAK_DATA}/config/retroarch/retroarch.cfg"
+        )))
+    );
+    // Cheats turned on in the library never turn this Play into a cheat
+    // launch, which a Flatpak RetroArch cannot run.
+    assert!(!library_cheats::has_cheats_on(&request));
+
+    // Preview shows the command Play starts: `flatpak run`, the game's own
+    // folder read-only, and RetroArch's arguments.
+    let spec = launch_command_preview(
+        &plan,
+        &candidate,
+        Some(&context),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("a Flatpak RetroArch candidate previews a command");
+    assert_eq!(spec.executable, flatpak);
+    let arguments: Vec<_> = spec
+        .arguments
+        .iter()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        arguments,
+        [
+            "run".to_string(),
+            "--filesystem=/library/PlayStation:ro".to_string(),
+            "org.libretro.RetroArch".to_string(),
+            "-L".to_string(),
+            format!("{FLATPAK_DATA}/config/retroarch/cores/mednafen_psx_hw_libretro.so"),
+            "/library/PlayStation/Game.bin".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn flatpak_candidate_that_cannot_start_is_refused_with_its_reason() {
+    let candidate = flatpak_candidate("/library/PlayStation/Game.bin");
+    let plan = plan_with(vec![candidate.clone()]);
+    let refusal = |environment: &RetroArchEnvironmentReport, candidate: &LaunchCandidate| {
+        let context = retroarch_launch_context(environment);
+        let Err(refusal) = retroarch_launch_request_unexplained(&plan, candidate, Some(&context))
+        else {
+            panic!("Play must be withheld");
+        };
+        // An installation problem: the card says Needs attention, not Ready.
+        assert!(refusal.installation_problem());
+        let message = refusal.message();
+        assert!(
+            message.starts_with("The Flatpak RetroArch can't start this game: "),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("Nothing was started or changed."),
+            "{message}"
+        );
+        message
+    };
+
+    // Installed, but no `flatpak` program on PATH. A launcher script listed
+    // as evidence is never what gets started.
+    let mut no_program = flatpak_environment();
+    no_program.profiles[0].evidence.flatpak_program = None;
+    no_program.profiles[0].evidence.executables = vec![
+        archivefs_core::emulator_environment::EncodedPath::from_path(
+            &std::env::current_exe().unwrap(),
+        ),
+    ];
+    assert!(refusal(&no_program, &candidate).contains("no `flatpak` program was found on PATH"));
+
+    // A game sitting directly in a broad location would expose all of it.
+    let broad = flatpak_candidate("/mnt/Game.bin");
+    assert!(refusal(&flatpak_environment(), &broad).contains("broad host location"));
+
+    // Without a RetroArch scan there is nothing to decide from: no request.
+    assert!(retroarch_launch_request(&plan, &candidate, None).is_none());
+}
+
 // --- Starting disables a duplicate click -------------------------------------
 
 #[test]
@@ -3307,6 +3450,7 @@ mod multidisc {
                 evidence: Evidence {
                     executables: vec![EncodedPath::from_path(&std::env::current_exe().unwrap())],
                     flatpak_metadata_found: false,
+                    flatpak_program: None,
                     config_directory_found: true,
                     config_file_found: true,
                 },

@@ -2658,6 +2658,13 @@ impl RetroArchLaunchState {
         let Some((game_key, launched)) = self.run_note.take() else {
             return;
         };
+        // For a Flatpak launch the program EmuWiz started is `flatpak`, not
+        // RetroArch, so there is no RetroArch build to fingerprint: nothing
+        // is recorded and the states it wrote stay Unknown, never Verified
+        // against the wrong program.
+        if facts.profile.profile_kind == ProfileKind::Flatpak {
+            return;
+        }
         let run = archivefs_core::save_library::state_origin::RetroArchRun {
             executable: facts.executable.clone(),
             arguments: facts.arguments.clone(),
@@ -4083,7 +4090,10 @@ pub(crate) enum RetroArchRequestRefusal {
     MultiDisc,
     NeedsMount,
     NotPlainFile,
-    FlatpakProfile,
+    /// The Flatpak RetroArch cannot start this game: the reason the command
+    /// planner gave (no `flatpak` program, or a file or folder its sandbox
+    /// cannot be shown safely). Preflight refuses the same launch.
+    FlatpakRefused(String),
     Unconfirmed,
 }
 
@@ -4095,7 +4105,7 @@ impl RetroArchRequestRefusal {
             Self::Installation(_)
                 | Self::ProgramChanged(_)
                 | Self::ProgramMissing
-                | Self::FlatpakProfile
+                | Self::FlatpakRefused(_)
         )
     }
 
@@ -4118,7 +4128,9 @@ impl RetroArchRequestRefusal {
             Self::NotPlainFile => {
                 "This game is not a single plain file RetroArch opens directly (for example it is inside an archive).".into()
             }
-            Self::FlatpakProfile => "The Flatpak RetroArch can't be used for Play or bezel Apply. Choose a native or verified AppImage installation in Emulator Setup.".into(),
+            Self::FlatpakRefused(detail) => format!(
+                "The Flatpak RetroArch can't start this game: {detail}. Nothing was started or changed."
+            ),
             Self::Unconfirmed => {
                 "EmuWiz can't confirm the RetroArch settings this game launches with.".into()
             }
@@ -4196,7 +4208,23 @@ fn retroarch_launch_request_unexplained(
         ProfileKind::AppImage => retroarch
             .ok_or(R::Unconfirmed)?
             .exact_appimage_executable(*profile),
-        ProfileKind::Flatpak => return Err(R::FlatpakProfile),
+        // Plain Play starts a Flatpak RetroArch with `flatpak run`, showing
+        // its sandbox only this game's folder. Whether that can be done is
+        // the command planner's decision, taken here from the same report
+        // preflight rebuilds, so Play is never offered for a press that
+        // would be refused.
+        ProfileKind::Flatpak => {
+            let context = retroarch.ok_or(R::Unconfirmed)?;
+            let planned = build_retroarch_command_plan(
+                &preview_identity(plan),
+                candidate,
+                &context.environment,
+            );
+            if let Some(blocker) = planned.blockers.first() {
+                return Err(R::FlatpakRefused(blocker.detail.clone()));
+            }
+            None
+        }
     };
     let no_verified_appimage = expected_appimage_executable.is_none();
     Ok(RetroArchLaunchRequest {
@@ -4252,14 +4280,16 @@ fn retroarch_launch_request_unexplained(
                 .iter()
                 .find(|p| p.profile_kind == profile.profile_kind && p.scope == profile.scope)
                 .ok_or(R::Unconfirmed)?;
-            let executable_paths: Vec<_> = if profile.profile_kind == ProfileKind::AppImage {
-                profile
+            let executable_paths: Vec<_> = match profile.profile_kind {
+                ProfileKind::AppImage => profile
                     .app_images
                     .iter()
                     .map(|candidate| &candidate.path)
-                    .collect()
-            } else {
-                profile.evidence.executables.iter().collect()
+                    .collect(),
+                // What is started is the `flatpak` program; a launcher
+                // script listed as evidence never is.
+                ProfileKind::Flatpak => profile.evidence.flatpak_program.iter().collect(),
+                ProfileKind::Native => profile.evidence.executables.iter().collect(),
             };
             match executable_paths.as_slice() {
                 [executable] if !executable.lossy => {
@@ -4337,7 +4367,7 @@ fn launch_error_message(error: &LaunchExecutionError) -> (&'static str, String) 
                     "This game's identity changed since it was last checked."
                 }
                 LaunchPreflightErrorKind::UnsupportedProfileKind => {
-                    "The selected RetroArch profile is not supported for launch."
+                    "The Flatpak RetroArch is supported for plain Play only; this kind of launch needs a native or AppImage RetroArch. Nothing was started."
                 }
                 LaunchPreflightErrorKind::AppImageMissing => {
                     "The selected RetroArch AppImage is no longer available."

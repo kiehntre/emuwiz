@@ -674,6 +674,304 @@ fn flatpak_profile_kind_is_rejected() {
     assert_eq!(error.kind, LaunchPreflightErrorKind::UnsupportedProfileKind);
 }
 
+// --- Flatpak: plain Play only --------------------------------------------------------------
+
+const FLATPAK_SANDBOX: &str = ".var/app/org.libretro.RetroArch";
+
+/// An installed user-scope Flatpak RetroArch, as real discovery sees one: the
+/// app's folder under the user Flatpak root, a compiled stand-in `flatpak`
+/// program on the injected `PATH` (never this machine's), and the Flatpak's
+/// own data folder holding its settings, core and core info.
+fn build_ready_flatpak_fixture(label: &str) -> ReadyFixture {
+    let fixture = Fixture::new(label);
+    fixture.write_executable("bin/flatpak", b"#!/bin/sh\nexit 0\n");
+    fs::create_dir_all(fixture.path("user-flatpak/app/org.libretro.RetroArch")).unwrap();
+    let retroarch = format!("{FLATPAK_SANDBOX}/config/retroarch");
+    fixture.write(
+        &format!("{retroarch}/retroarch.cfg"),
+        format!(
+            "libretro_directory = \"{}\"\nlibretro_info_path = \"{}\"\n",
+            fixture.path(&format!("{retroarch}/cores")).display(),
+            fixture.path(&format!("{retroarch}/info")).display()
+        )
+        .as_bytes(),
+    );
+    fixture.write(
+        &format!("{retroarch}/cores/genesis_plus_gx_libretro.so"),
+        b"stub core",
+    );
+    fixture.write(
+        &format!("{retroarch}/info/genesis_plus_gx.info"),
+        b"systemname = \"megadrive\"\ncorename = \"Genesis Plus GX\"\n",
+    );
+    let content = fixture.write("content/game.md", b"synthetic mega drive rom bytes");
+    let expected_game_key = inspect_catalogued_game_identity(&content, Some("MegaDrive"))
+        .verified_loose_rom_sha256()
+        .expect("fixture content must be a verifiable loose Mega Drive ROM")
+        .to_string();
+    let request = RetroArchLaunchRequest {
+        launch_choice: None,
+        selected_content_path: content,
+        expected_platform_id: "MegaDrive".to_string(),
+        expected_game_key,
+        profile: ProfileRef {
+            profile_kind: ProfileKind::Flatpak,
+            scope: ProfileScope::User,
+        },
+        core_stem: "genesis_plus_gx".to_string(),
+        saturn_core_selection: None,
+        expected_snapshot_evidence: None,
+        expected_appimage_executable: None,
+        expected_executable_binding: None,
+        expected_configuration_file: None,
+    };
+    let environment = fixture.env();
+    ReadyFixture {
+        fixture,
+        request,
+        environment,
+    }
+}
+
+fn plain_play_preflight(ready: &ReadyFixture) -> Result<RetroArchCommand, LaunchPreflightError> {
+    preflight_retroarch_launch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        None,
+    )
+}
+
+#[test]
+fn flatpak_plain_play_preflights_to_the_exact_flatpak_run_command() {
+    let mut ready = build_ready_flatpak_fixture("flatpak-plain-play");
+    let flatpak = ready.fixture.path("bin/flatpak");
+    let content = ready.request.selected_content_path.clone();
+    let core = ready.fixture.path(&format!(
+        "{FLATPAK_SANDBOX}/config/retroarch/cores/genesis_plus_gx_libretro.so"
+    ));
+    let mut grant = std::ffi::OsString::from("--filesystem=");
+    grant.push(ready.fixture.path("content"));
+    grant.push(":ro");
+    let expected = vec![
+        "run".into(),
+        grant,
+        "org.libretro.RetroArch".into(),
+        "-L".into(),
+        core.clone().into_os_string(),
+        content.clone().into_os_string(),
+    ];
+
+    let command = plain_play_preflight(&ready).expect("Flatpak plain Play preflights");
+    assert_eq!(command.executable, flatpak);
+    assert_eq!(command.arguments, expected);
+    assert_eq!(command.selection.profile, ready.request.profile);
+    assert_eq!(command.selection.core_library, core);
+    assert_eq!(command.selection.content_path, content);
+
+    // The program and settings shown at readiness are bound like any other.
+    ready.request.expected_executable_binding =
+        Some(RetroArchExecutableBinding::capture(flatpak.clone()).unwrap());
+    ready.request.expected_configuration_file = Some(
+        ready
+            .fixture
+            .path(&format!("{FLATPAK_SANDBOX}/config/retroarch/retroarch.cfg")),
+    );
+    assert_eq!(plain_play_preflight(&ready).unwrap().arguments, expected);
+
+    // Every route that would treat the command's program as RetroArch itself
+    // (cheats, trainers, the Cheat Finder, bezels) still refuses a Flatpak.
+    let error = preflight(&ready).unwrap_err();
+    assert_eq!(error.kind, LaunchPreflightErrorKind::UnsupportedProfileKind);
+    assert!(error.detail.contains("plain Play only"), "{}", error.detail);
+    assert!(matches!(
+        preflight_and_launch_retroarch(&ready.request, &HostReadOnlyFilesystem, &ready.environment),
+        Err(LaunchExecutionError::Preflight(LaunchPreflightError {
+            kind: LaunchPreflightErrorKind::UnsupportedProfileKind,
+            ..
+        }))
+    ));
+
+    // The stand-in `flatpak` is started with exactly the planned command.
+    let mut process = preflight_and_launch_retroarch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        None,
+    )
+    .expect("the stand-in flatpak program must spawn");
+    assert_eq!(process.command_facts.executable, flatpak);
+    assert_eq!(process.command_facts.arguments, expected);
+    // Not RetroArch's own process: a stop request must never be sent to it.
+    assert_ne!(
+        process.stop_target(),
+        process_spawn::OwnedExecutable::Matches
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while process.poll().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stand-in did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A replaced `flatpak` program is not the one that was shown.
+    ready
+        .fixture
+        .write_executable("bin/flatpak", b"#!/bin/sh\nexit 1\n");
+    assert_eq!(
+        plain_play_preflight(&ready).unwrap_err().kind,
+        LaunchPreflightErrorKind::ExecutableSelectionStale
+    );
+}
+
+#[test]
+fn flatpak_plain_play_refuses_when_nothing_can_start_it() {
+    // No `flatpak` program on PATH: installed, but nothing to start it with.
+    let ready = build_ready_flatpak_fixture("flatpak-no-program");
+    fs::remove_file(ready.fixture.path("bin/flatpak")).unwrap();
+    let error = plain_play_preflight(&ready).unwrap_err();
+    assert_eq!(error.kind, LaunchPreflightErrorKind::CommandBlocked);
+    assert!(
+        error
+            .detail
+            .contains("no `flatpak` program was found on PATH"),
+        "{}",
+        error.detail
+    );
+
+    // A script named `flatpak` is never run.
+    fs::write(
+        ready.fixture.path("bin/flatpak"),
+        "#!/bin/sh\nexec /usr/bin/flatpak \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(
+        ready.fixture.path("bin/flatpak"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert_eq!(
+        plain_play_preflight(&ready).unwrap_err().kind,
+        LaunchPreflightErrorKind::CommandBlocked
+    );
+
+    // Settings and cores left by an uninstalled Flatpak are not a way to play.
+    let ready = build_ready_flatpak_fixture("flatpak-uninstalled");
+    fs::remove_dir_all(ready.fixture.path("user-flatpak")).unwrap();
+    assert_eq!(
+        plain_play_preflight(&ready).unwrap_err().kind,
+        LaunchPreflightErrorKind::RequestedCandidateNotFound
+    );
+
+    // The system scope shares the user's settings folder but is not
+    // installed here, so it is never offered or started.
+    let mut ready = build_ready_flatpak_fixture("flatpak-other-scope");
+    ready.request.profile.scope = ProfileScope::System;
+    assert_eq!(
+        plain_play_preflight(&ready).unwrap_err().kind,
+        LaunchPreflightErrorKind::RequestedCandidateNotFound
+    );
+}
+
+#[test]
+fn flatpak_plain_play_refuses_saves_kept_beside_the_read_only_game_folder() {
+    let config = format!("{FLATPAK_SANDBOX}/config/retroarch/retroarch.cfg");
+    for (key, what) in [
+        ("savefiles_in_content_dir", "save files"),
+        ("savestates_in_content_dir", "save states"),
+    ] {
+        let ready = build_ready_flatpak_fixture("flatpak-saves-beside");
+        let mut text = fs::read_to_string(ready.fixture.path(&config)).unwrap();
+        // Explicitly off is fine.
+        fs::write(
+            ready.fixture.path(&config),
+            format!("{text}{key} = \"false\"\n"),
+        )
+        .unwrap();
+        plain_play_preflight(&ready).expect("explicitly off");
+        text.push_str(&format!("{key} = \"true\"\n"));
+        fs::write(ready.fixture.path(&config), &text).unwrap();
+        let error = plain_play_preflight(&ready).unwrap_err();
+        assert_eq!(error.kind, LaunchPreflightErrorKind::CandidateNotReady);
+        assert!(
+            error.detail.contains(what) && error.detail.contains("read-only"),
+            "{}",
+            error.detail
+        );
+    }
+
+    // The core's own override file (named after the core) counts too, and so
+    // does one for this game; another core's does not.
+    let ready = build_ready_flatpak_fixture("flatpak-saves-override");
+    let overrides = format!("{FLATPAK_SANDBOX}/config/retroarch/config");
+    ready.fixture.write(
+        &format!("{overrides}/Some Other Core/Some Other Core.cfg"),
+        b"savefiles_in_content_dir = \"true\"\n",
+    );
+    plain_play_preflight(&ready).expect("another core's override is irrelevant");
+    let game = ready.fixture.write(
+        &format!("{overrides}/Genesis Plus GX/game.cfg"),
+        b"savestates_in_content_dir = \"true\"\n",
+    );
+    assert_eq!(
+        plain_play_preflight(&ready).unwrap_err().kind,
+        LaunchPreflightErrorKind::CandidateNotReady
+    );
+    fs::remove_file(game).unwrap();
+    ready.fixture.write(
+        &format!("{overrides}/Genesis Plus GX/Genesis Plus GX.cfg"),
+        b"savefiles_in_content_dir = \"true\"\n",
+    );
+    assert_eq!(
+        plain_play_preflight(&ready).unwrap_err().kind,
+        LaunchPreflightErrorKind::CandidateNotReady
+    );
+
+    // Settings that include other files cannot be proved.
+    let ready = build_ready_flatpak_fixture("flatpak-saves-include");
+    let mut text = fs::read_to_string(ready.fixture.path(&config)).unwrap();
+    text.push_str("#include \"more.cfg\"\n");
+    fs::write(ready.fixture.path(&config), text).unwrap();
+    assert!(plain_play_preflight(&ready).is_err());
+}
+
+#[test]
+fn flatpak_never_gets_a_playlist_or_a_private_working_copy() {
+    let mut ready = build_ready_flatpak_fixture("flatpak-no-playlist");
+    // Planning itself never offers a Flatpak profile a playlist, so one is
+    // planned as for a native profile and then handed to the Flatpak request.
+    ready.request.profile.profile_kind = ProfileKind::Native;
+    let (sets, playlist) = playlist_for(&ready);
+    ready.request.profile.profile_kind = ProfileKind::Flatpak;
+    let error = preflight_retroarch_launch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        Some((&sets, &playlist)),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.kind,
+        LaunchPreflightErrorKind::MultiDiscPlaylistRefused
+    );
+
+    // A hand-built Flatpak command for a game that is started from a private
+    // working copy is refused at the spawn boundary, before any copy is made
+    // and before anything starts.
+    let mut command = plain_play_preflight(&ready).unwrap();
+    command.selection.platform_id = "Commodore 64".to_string();
+    command.selection.content_path = ready.fixture.path("content/game.d64");
+    let Err(LaunchSpawnError::Spawn(error)) = spawn_retroarch(command) else {
+        panic!("a Flatpak working-copy launch must be refused");
+    };
+    assert!(
+        error.to_string().contains("private writable copy"),
+        "{error}"
+    );
+}
+
 // --- verified AppImage profile ----------------------------------------------------------
 
 #[test]

@@ -519,7 +519,8 @@ pub use resource_grants::{
     LaunchResourceGrantError, LaunchResourceGrantSet, LaunchResourceLifetime, LaunchResourceRole,
 };
 pub use retroarch_command::{
-    RetroArchCommand, RetroArchCommandPlan, RetroArchCommandSelection, build_retroarch_command_plan,
+    RetroArchCommand, RetroArchCommandPlan, RetroArchCommandSelection,
+    build_retroarch_command_plan, build_retroarch_command_plan_with_grants,
 };
 pub use retroarch_resource_projection::{
     RetroArchBiosRequirement, RetroArchProjectionError, RetroArchProjectionReceipt,

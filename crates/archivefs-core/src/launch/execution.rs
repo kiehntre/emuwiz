@@ -208,9 +208,12 @@ pub enum LaunchPreflightErrorKind {
     /// (zip/7z/rar) - an outer archive path is never a runnable content
     /// path in this module, exactly like the rest of the launch pipeline.
     ContentRequiresMount,
-    /// The requested profile kind is not explicitly supported by the
-    /// RetroArch executor. Flatpak remains refused; AppImage is authorized
-    /// only by this RetroArch-specific preflight path.
+    /// The requested profile kind is not supported by the route that asked.
+    /// A Flatpak profile is accepted only for plain Play
+    /// ([`prepare_retroarch_launch_with_playlist`]); every route that needs
+    /// RetroArch's own program on the host (cheats, trainers, the Cheat
+    /// Finder, bezels) still refuses it. AppImage is authorized only by this
+    /// RetroArch-specific preflight path.
     UnsupportedProfileKind,
     /// The selected AppImage is no longer present in fresh discovery.
     AppImageMissing,
@@ -347,8 +350,12 @@ impl From<LaunchSpawnError> for LaunchExecutionError {
 /// 3. A [`LaunchContentIdentity`] is captured from the content's current
 ///    metadata.
 /// 4. `request.profile.profile_kind` must be Native or a freshly verified,
-///    exact-path-bound AppImage profile. Flatpak is refused before any plan
-///    exists.
+///    exact-path-bound AppImage profile. Flatpak is refused here before any
+///    plan exists: the command this function returns is used by routes that
+///    rewrite it for RetroArch's own program (cheats, trainers, the Cheat
+///    Finder). Plain Play accepts a Flatpak profile through
+///    [`prepare_retroarch_launch_with_playlist`], which runs these same
+///    steps and returns the `flatpak run` command unmodified.
 /// 5. The content is freshly re-identified via [`inspect_game_identity`]
 ///    (never the caller's old report) and converted through
 ///    [`canonical_identity_from_game_report`]; the result must be
@@ -380,6 +387,102 @@ pub fn preflight_retroarch_launch(
     request: &RetroArchLaunchRequest,
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
+) -> Result<RetroArchCommand, LaunchPreflightError> {
+    preflight_retroarch_launch_for(request, filesystem, environment, FlatpakProfiles::Refused)
+}
+
+/// Whether a preflight may return a command for a Flatpak RetroArch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatpakProfiles {
+    /// The caller goes on to use `command.executable` as RetroArch itself or
+    /// to rewrite its arguments; for a Flatpak launch the executable is the
+    /// `flatpak` program and every path must stay inside what the sandbox is
+    /// shown, so such a caller is refused.
+    Refused,
+    /// Plain Play: the command is started exactly as planned.
+    PlainPlay,
+}
+
+/// Why a Flatpak RetroArch launch of this game would lose saves, if it would.
+///
+/// The game's folder is shown to the sandbox read-only, and that narrower
+/// grant applies even where the person's own Flatpak permissions make a
+/// parent folder writable. RetroArch settings that keep save files or states
+/// beside the game would therefore fail to write them, so such a launch is
+/// refused instead. Reads `retroarch.cfg` and the default-location override
+/// files for this core and game; never writes. A settings file that includes
+/// others cannot be proved and is refused too.
+fn flatpak_saves_beside_game_refusal(
+    profile: &crate::emulator_environment::retroarch::RetroArchProfile,
+    core_stem: &str,
+    content_path: &Path,
+) -> Option<String> {
+    use crate::cheat_finder::play_protect::content_dir_settings;
+    if profile.config_file.path.lossy || profile.config_directory.path.lossy {
+        return Some("the Flatpak RetroArch's settings path is not exact".into());
+    }
+    let core_name = profile
+        .cores
+        .iter()
+        .find(|core| core.core_stem == core_stem)
+        .and_then(|core| match &core.info {
+            crate::emulator_environment::retroarch::CoreInfoFinding::Found {
+                core_name, ..
+            } => core_name.clone(),
+            _ => None,
+        })
+        .filter(|name| !name.is_empty() && !name.contains(['/', '\\', '\0']) && name != "..");
+    let mut files = vec![PathBuf::from(&profile.config_file.path.display)];
+    if let Some(name) = &core_name {
+        let folder = Path::new(&profile.config_directory.path.display)
+            .join("config")
+            .join(name);
+        files.push(folder.join(format!("{name}.cfg")));
+        for part in [
+            content_path.file_stem(),
+            content_path.parent().and_then(Path::file_name),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let mut file_name = part.to_os_string();
+            file_name.push(".cfg");
+            files.push(folder.join(file_name));
+        }
+    }
+    for file in files {
+        match fs::symlink_metadata(&file) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => {}
+        }
+        match content_dir_settings(&file) {
+            Ok((saves, states)) if saves == Some(true) || states == Some(true) => {
+                return Some(format!(
+                    "the Flatpak RetroArch is set to keep {} beside the game ({}), but EmuWiz shows its sandbox the game's folder read-only, so they could not be written. Turn that setting off in RetroArch (Settings > Saving), or use a native RetroArch",
+                    if saves == Some(true) {
+                        "save files"
+                    } else {
+                        "save states"
+                    },
+                    file.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(detail) => {
+                return Some(format!(
+                    "where the Flatpak RetroArch keeps saves cannot be proved ({detail})"
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn preflight_retroarch_launch_for(
+    request: &RetroArchLaunchRequest,
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    environment: &DiscoveryEnvironment,
+    flatpak: FlatpakProfiles,
 ) -> Result<RetroArchCommand, LaunchPreflightError> {
     // --- 1-3: content path facts + identity capture ---
     let content_path = &request.selected_content_path;
@@ -423,16 +526,10 @@ pub fn preflight_retroarch_launch(
     }
 
     // --- 4: RetroArch-specific profile kind gate ---
-    if !matches!(
-        request.profile.profile_kind,
-        ProfileKind::Native | ProfileKind::AppImage
-    ) {
+    if request.profile.profile_kind == ProfileKind::Flatpak && flatpak == FlatpakProfiles::Refused {
         return Err(preflight_error(
             LaunchPreflightErrorKind::UnsupportedProfileKind,
-            format!(
-                "RetroArch launch does not support {:?} profiles",
-                request.profile.profile_kind
-            ),
+            "this kind of launch needs RetroArch's own program on this computer; the Flatpak RetroArch is supported for plain Play only",
         ));
     }
 
@@ -557,6 +654,19 @@ pub fn preflight_retroarch_launch(
             request.profile,
             request.expected_appimage_executable.as_deref(),
         )?;
+    }
+    if request.profile.profile_kind == ProfileKind::Flatpak
+        && let Some(profile) = fresh_environment.profiles.iter().find(|profile| {
+            profile.profile_kind == request.profile.profile_kind
+                && profile.scope == request.profile.scope
+        })
+        && let Some(detail) =
+            flatpak_saves_beside_game_refusal(profile, &request.core_stem, content_path)
+    {
+        return Err(preflight_error(
+            LaunchPreflightErrorKind::CandidateNotReady,
+            detail,
+        ));
     }
 
     // --- 7: rebuild the plan, find the exact requested candidate ---
@@ -684,10 +794,21 @@ pub fn preflight_retroarch_launch(
     if !command_plan.blockers.is_empty() {
         return Err(preflight_error(
             LaunchPreflightErrorKind::CommandBlocked,
-            format!(
-                "command plan reported {} blocker(s)",
-                command_plan.blockers.len()
-            ),
+            if request.profile.profile_kind == ProfileKind::Flatpak {
+                // The reason is the whole point of a Flatpak refusal (what
+                // cannot be shown to the sandbox, or what is not installed).
+                command_plan
+                    .blockers
+                    .iter()
+                    .map(|blocker| blocker.detail.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            } else {
+                format!(
+                    "command plan reported {} blocker(s)",
+                    command_plan.blockers.len()
+                )
+            },
         ));
     }
     let mut command = command_plan.command.ok_or_else(|| {
@@ -954,7 +1075,12 @@ fn recheck_selected_executable(
     {
         return Err(preflight_error(
             LaunchPreflightErrorKind::ExecutableSelectionStale,
-            "The chosen RetroArch program is now a launcher script or cannot be verified; choose a supported installation in Emulator Setup.",
+            if profile_kind == ProfileKind::Flatpak {
+                // For a Flatpak profile `path` is the `flatpak` program.
+                "The `flatpak` program is now a script or cannot be verified, so the Flatpak RetroArch was not started; check the Flatpak installation."
+            } else {
+                "The chosen RetroArch program is now a launcher script or cannot be verified; choose a supported installation in Emulator Setup."
+            },
         ));
     }
     Ok(())
@@ -1312,6 +1438,24 @@ fn spawn_retroarch_inner(
     };
     let facts = command_facts(&command);
     let mut prepared = command.command_spec();
+    // A Flatpak RetroArch sees only what its `flatpak run` command shows it.
+    // The planner already refuses a game that is started from a private
+    // working copy; this repeats it at the last moment, before any copy is
+    // made, for a command that did not come from the planner.
+    let flatpak = command.selection.profile.profile_kind == ProfileKind::Flatpak;
+    if flatpak
+        && (super::amiga_hdf_working_copy::applies(
+            &command.selection.platform_id,
+            &command.selection.content_path,
+        ) || super::game_working_copy::applies(
+            &command.selection.platform_id,
+            &command.selection.content_path,
+        ))
+    {
+        return Err(LaunchSpawnError::Spawn(std::io::Error::other(
+            "This game is played from a private writable copy the Flatpak RetroArch is not shown; nothing was started.",
+        )));
+    }
     let observation = crate::sram_provenance::prepare_attested(&command, attestation)
         .map_err(LaunchSpawnError::Spawn)?;
     final_sources().map_err(|e| LaunchSpawnError::Spawn(std::io::Error::other(e)))?;
@@ -1362,6 +1506,13 @@ fn spawn_retroarch_inner(
             )));
         }
     }
+    // Nothing above may have pointed a Flatpak launch at a file its grants
+    // do not cover: the argv must still be exactly the planned one.
+    if flatpak && prepared.arguments != command.arguments {
+        return Err(LaunchSpawnError::Spawn(std::io::Error::other(
+            "The Flatpak RetroArch command changed after it was checked; nothing was started.",
+        )));
+    }
     let launched_file = process_spawn::ExecutableFile::of(&command.executable).ok();
     // Asked for last, after every check above: the planned and verified
     // command is untouched, and the only difference from a quiet launch is
@@ -1406,6 +1557,11 @@ pub fn preflight_and_launch_retroarch(
 /// [`preflight_retroarch_launch`] (unchanged) followed, when Preview planned
 /// one, by staging the verified managed playlist and handing it to the core in
 /// place of the selected disc. `None` is exactly the ordinary preflight.
+///
+/// This is the plain Play route, so a Flatpak profile is accepted here: the
+/// returned command is `flatpak run ...` exactly as
+/// [`build_retroarch_command_plan`] planned it. A playlist is never handed to
+/// a Flatpak RetroArch (it lives outside the one folder its sandbox is shown).
 pub fn preflight_retroarch_launch_with_playlist(
     request: &RetroArchLaunchRequest,
     filesystem: &dyn ReadOnlyHostFilesystem,
@@ -1415,7 +1571,18 @@ pub fn preflight_retroarch_launch_with_playlist(
         &crate::launch::multidisc_launch::MultiDiscPlaylist,
     )>,
 ) -> Result<RetroArchCommand, LaunchPreflightError> {
-    let mut command = preflight_retroarch_launch(request, filesystem, environment)?;
+    if playlist.is_some() && request.profile.profile_kind == ProfileKind::Flatpak {
+        return Err(preflight_error(
+            LaunchPreflightErrorKind::MultiDiscPlaylistRefused,
+            "the Flatpak RetroArch's sandbox is shown only the selected disc's folder, so no multi-disc playlist is handed over",
+        ));
+    }
+    let mut command = preflight_retroarch_launch_for(
+        request,
+        filesystem,
+        environment,
+        FlatpakProfiles::PlainPlay,
+    )?;
     let Some((sets, playlist)) = playlist else {
         return Ok(command);
     };

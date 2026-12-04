@@ -41,7 +41,7 @@ impl SelectionIssue {
                         "The RetroArch program you chose ({path}) is not a runnable program file."
                     ),
                     SelectedExecutableProblem::FlatpakLauncher => format!(
-                        "The RetroArch program you chose ({path}) is a launcher for the Flatpak RetroArch, which can't be used for Play or bezel Apply."
+                        "The RetroArch program you chose ({path}) is a launcher for the Flatpak RetroArch. EmuWiz never runs a launcher script; with automatic detection it starts the Flatpak RetroArch itself for plain Play."
                     ),
                     SelectedExecutableProblem::UnsupportedProgram => format!(
                         "The RetroArch program you chose ({path}) is a script or program EmuWiz can't confirm is RetroArch."
@@ -434,7 +434,7 @@ impl InstallationPicker {
             ui.label(format!("Read-only: {unsupported}"));
         }
         ui.small(
-            "Flatpak and unresolved launcher scripts cannot be selected for Play or bezel Apply.",
+            "The Flatpak RetroArch is not picked here: with automatic detection it is offered for plain Play beside the installations above (not for cheats or bezel Apply). Launcher scripts are never run.",
         );
         ui.horizontal_wrapped(|ui| {
             if ui

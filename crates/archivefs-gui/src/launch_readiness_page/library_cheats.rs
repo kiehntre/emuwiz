@@ -40,6 +40,14 @@ const MAX_GAME_BYTES: u64 = 8 * 1024 * 1024;
 /// archive, and at least one cheat is on for exactly this file. Reads the
 /// file only when the first checks pass. Any doubt is `false` (plain Play).
 pub(crate) fn has_cheats_on(request: &RetroArchLaunchRequest) -> bool {
+    // The cheat launch drives RetroArch's own program; a Flatpak RetroArch is
+    // started through `flatpak` and plays without cheats (the cheat cards say
+    // so), instead of having its Play refused.
+    if request.profile.profile_kind
+        == archivefs_core::emulator_environment::retroarch::ProfileKind::Flatpak
+    {
+        return false;
+    }
     let content = &request.selected_content_path;
     if !native_export::has_rule_for_core(&request.core_stem)
         || archivefs_core::archive_mount_stage::is_staged_request(

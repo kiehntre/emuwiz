@@ -32,7 +32,7 @@ use super::{
 
 /// Official Flatpak application ID for RetroArch, confirmed against the
 /// official Flathub manifest (`flathub/org.libretro.RetroArch`).
-const FLATPAK_APP_ID: &str = "org.libretro.RetroArch";
+pub const FLATPAK_APP_ID: &str = "org.libretro.RetroArch";
 const CORE_SUFFIX: &str = "_libretro.so";
 
 /// Bounded read/listing limits. Exceeding one produces a structured
@@ -270,13 +270,24 @@ pub struct Evidence {
     /// list of verified regular executable targets resolved from PATH
     /// candidates literally named `retroarch`. A PATH symlink is resolved
     /// and its target re-checked before this exact target path is recorded.
-    /// Always empty for Flatpak profiles.
+    /// For the user-scope Flatpak profile this instead lists any literal
+    /// `flatpak run org.libretro.RetroArch` launcher scripts found on PATH
+    /// (evidence only: a script is never started; see `flatpak_program`).
     pub executables: Vec<EncodedPath>,
     /// Flatpak-only: whether this scope's Flatpak app directory for
     /// `org.libretro.RetroArch` exists. Always `false` for Native
     /// profiles. This is evidence the app is *installed*, not that it has
     /// ever been launched or has a config file - see `config_file_found`.
     pub flatpak_metadata_found: bool,
+    /// Flatpak-only: the `flatpak` program itself, as the exact regular
+    /// executable (an ELF file, never a script) the first `PATH` entry
+    /// holding one resolves to. Recorded only for a scope whose app is
+    /// installed (`flatpak_metadata_found`). This is what starts a Flatpak
+    /// RetroArch (`flatpak run org.libretro.RetroArch ...`); it is not
+    /// RetroArch, which is why it is kept apart from `executables`. `None`
+    /// for every other profile kind and when no such program is on `PATH`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flatpak_program: Option<EncodedPath>,
     pub config_directory_found: bool,
     pub config_file_found: bool,
 }
@@ -1038,6 +1049,15 @@ pub fn discover_retroarch_environment_with_core_directory_override(
             }
         }
     }
+    // What starts an installed Flatpak RetroArch. Found from the injected
+    // `PATH` like the native executables, so a report (and every test built
+    // on one) never depends on the machine it is read on.
+    let flatpak_program = discover_flatpak_program(filesystem, environment.path.as_deref());
+    for (profile, _, _) in &mut profiles {
+        if profile.profile_kind == ProfileKind::Flatpak && profile.evidence.flatpak_metadata_found {
+            profile.evidence.flatpak_program = flatpak_program.clone();
+        }
+    }
     installation_selection::apply_selection(
         filesystem,
         &mut profiles,
@@ -1212,6 +1232,7 @@ fn discover_profile(
     let evidence = Evidence {
         executables: executables.clone(),
         flatpak_metadata_found: flatpak_metadata_found.unwrap_or(false),
+        flatpak_program: None,
         config_directory_found,
         config_file_found,
     };
@@ -1344,6 +1365,24 @@ pub fn native_retroarch_executables_on_path(
                 == installation_selection::InstallationExecutable::Native
         })
         .collect()
+}
+
+/// The `flatpak` program on `PATH`: the first absolute entry whose `flatpak`
+/// resolves to a regular executable ELF file. A script named `flatpak` is
+/// never accepted (it is not read further and never run). Read-only.
+fn discover_flatpak_program(
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    path_value: Option<&OsStr>,
+) -> Option<EncodedPath> {
+    std::env::split_paths(path_value?)
+        .filter(|directory| directory.is_absolute())
+        .take(64)
+        .filter_map(|directory| filesystem.resolve_executable(&directory.join("flatpak")))
+        .find(|program| {
+            installation_selection::classify_installation_executable(filesystem, program)
+                == installation_selection::InstallationExecutable::Native
+        })
+        .map(|program| EncodedPath::from_path(&program))
 }
 
 fn discover_path_executables(
@@ -5210,6 +5249,70 @@ mod tests {
         assert!(user_flatpak.evidence.flatpak_metadata_found);
         assert_eq!(system_flatpak.scope, ProfileScope::System);
         assert!(!system_flatpak.evidence.flatpak_metadata_found);
+    }
+
+    #[test]
+    fn flatpak_program_is_recorded_from_the_injected_path_for_installed_scopes_only() {
+        let fixture = Fixture::new("flatpak-program");
+        fixture.mkdir("user-flatpak/app/org.libretro.RetroArch");
+        fixture.mkdir("script");
+        fixture.mkdir("plain");
+        fixture.mkdir("real");
+        // A script named `flatpak` is never accepted, nor a file that cannot
+        // be executed; the first real program after them is.
+        fixture.write(
+            "script/flatpak",
+            "#!/bin/sh\nexec /usr/bin/flatpak \"$@\"\n",
+        );
+        make_executable(&fixture.path("script/flatpak"));
+        fixture.write("plain/flatpak", "\x7fELF");
+        fixture.write("real/flatpak", "\x7fELF");
+        make_executable(&fixture.path("real/flatpak"));
+        let mut env = fixture.env();
+        env.path = Some(
+            std::env::join_paths([
+                PathBuf::from("relative"),
+                fixture.path("script"),
+                fixture.path("plain"),
+                fixture.path("real"),
+            ])
+            .unwrap(),
+        );
+
+        let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &env).unwrap();
+        let program = Some(EncodedPath::from_path(&fixture.path("real/flatpak")));
+        for profile in &report.profiles {
+            let installed =
+                profile.profile_kind == ProfileKind::Flatpak && profile.scope == ProfileScope::User;
+            assert_eq!(
+                profile
+                    .evidence
+                    .flatpak_program
+                    .as_ref()
+                    .map(|p| &p.display),
+                if installed {
+                    program.as_ref().map(|p| &p.display)
+                } else {
+                    None
+                },
+                "{:?}/{:?}",
+                profile.profile_kind,
+                profile.scope
+            );
+            // The program that starts the sandbox is never listed as RetroArch.
+            assert!(profile.evidence.executables.is_empty());
+        }
+
+        // No PATH, or no `flatpak` on it: installed, but nothing to start it.
+        env.path = None;
+        let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &env).unwrap();
+        assert!(
+            report
+                .profiles
+                .iter()
+                .all(|profile| profile.evidence.flatpak_program.is_none())
+        );
+        assert!(report.profiles[1].evidence.flatpak_metadata_found);
     }
 
     #[test]

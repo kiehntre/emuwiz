@@ -515,6 +515,16 @@ fn matching_retroarch_cores(
 ) -> Vec<RetroArchCoreMatch> {
     let mut matches = Vec::new();
     for profile in &environment.profiles {
+        // Both Flatpak scopes read the same per-user settings and cores
+        // folder, so each lists the same cores whether or not the app is
+        // installed for that scope (or at all: the folder outlives an
+        // uninstall). Only a scope whose app is installed is a way to play;
+        // the other would be a second, identical-looking option that can
+        // never start and would tie with the real one.
+        if profile.profile_kind == ProfileKind::Flatpak && !profile.evidence.flatpak_metadata_found
+        {
+            continue;
+        }
         for core in &profile.cores {
             if retroarch_platform_matches(&core.info, platform_id) {
                 matches.push(RetroArchCoreMatch {
@@ -859,7 +869,7 @@ fn apply_preference(candidates: &mut [LaunchCandidate], remembered: &[Remembered
     // CHD-capable RetroArch core (SwanStation), tier 1 the standalone
     // DuckStation adapter, tier 2 every other RetroArch PSX core. The best
     // tier that has a clean candidate (Ready, no warning, not a Flatpak
-    // profile, which cannot be launched) is kept for automatic selection and
+    // profile) is kept for automatic selection and
     // every other PSX CHD candidate is demoted to an explicit choice. When no
     // candidate is clean nothing is demoted. Other candidates are untouched.
     let chd_tier = |candidate: &LaunchCandidate| -> Option<u8> {
@@ -882,6 +892,12 @@ fn apply_preference(candidates: &mut [LaunchCandidate], remembered: &[Remembered
             _ => None,
         }
     };
+    // A Flatpak RetroArch can be started for plain Play (since 2026-12-04),
+    // but it is deliberately still not what decides this tier: the plan
+    // cannot tell whether its sandbox can be shown this game's folder or
+    // whether a `flatpak` program is present (the command planner decides
+    // that), and it has no multi-disc playlist. It stays an explicit choice
+    // and never demotes a route that is known to start.
     let clean = |candidate: &LaunchCandidate| {
         candidate.readiness == LaunchReadiness::Ready
             && candidate.warnings.is_empty()

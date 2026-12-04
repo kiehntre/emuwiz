@@ -1984,13 +1984,21 @@ impl NativeWorkflows {
         if launch_readiness_page::retroarch_playlist(candidate, retroarch.as_ref()).is_some() {
             return Err("This game launches as a multi-disc playlist, so a per-game bezel can't be named for one file.".into());
         }
-        launch_readiness_page::retroarch_launch_request_checked(&plan, candidate, retroarch.as_ref())
+        let request = launch_readiness_page::retroarch_launch_request_checked(&plan, candidate, retroarch.as_ref())
             .map_err(|refusal| {
                 format!(
                     "{} A per-game bezel can only be named for the exact file and core a normal launch uses.",
                     refusal.message()
                 )
-            })
+            })?;
+        // Naming a bezel asks RetroArch's own program which core it loads; a
+        // Flatpak RetroArch has no such program on this computer.
+        if request.profile.profile_kind
+            == archivefs_core::emulator_environment::retroarch::ProfileKind::Flatpak
+        {
+            return Err("A per-game bezel can't be applied for the Flatpak RetroArch yet; it is supported for plain Play only. Use a native or verified AppImage RetroArch for bezels.".into());
+        }
+        Ok(request)
     }
 
     /// Multi-disc guidance for the focused game: its verified disc set, this

@@ -1045,6 +1045,7 @@ mod tests {
                 evidence: Evidence {
                     executables: Vec::new(),
                     flatpak_metadata_found: false,
+                    flatpak_program: None,
                     config_directory_found: true,
                     config_file_found: true,
                 },
@@ -1100,6 +1101,7 @@ mod tests {
                 evidence: Evidence {
                     executables: Vec::new(),
                     flatpak_metadata_found: false,
+                    flatpak_program: None,
                     config_directory_found: true,
                     config_file_found: true,
                 },
@@ -2732,6 +2734,7 @@ mod tests {
                     evidence: Evidence {
                         executables: Vec::new(),
                         flatpak_metadata_found: false,
+                        flatpak_program: None,
                         config_directory_found: true,
                         config_file_found: true,
                     },
@@ -2986,6 +2989,8 @@ mod tests {
     fn a_flatpak_core_keeps_its_existing_place_and_native_atari800_stays_choosable() {
         let mut retroarch = retroarch_with_atari800_core(false);
         retroarch.profiles[0].profile_kind = ProfileKind::Flatpak;
+        // An installed Flatpak: an uninstalled scope offers no candidate.
+        retroarch.profiles[0].evidence.flatpak_metadata_found = true;
         let before = atari_plan(None, &retroarch);
         let after = atari_plan(Some(FirmwareReadiness::PresentUnverified), &retroarch);
         // Whatever Play did with the Flatpak core before, it still does.
@@ -3467,6 +3472,7 @@ mod tests {
                     evidence: Evidence {
                         executables: Vec::new(),
                         flatpak_metadata_found: false,
+                        flatpak_program: None,
                         config_directory_found: true,
                         config_file_found: true,
                     },
@@ -3686,6 +3692,7 @@ mod tests {
                     evidence: Evidence {
                         executables: Vec::new(),
                         flatpak_metadata_found: false,
+                        flatpak_program: None,
                         config_directory_found: true,
                         config_file_found: true,
                     },
@@ -4012,6 +4019,8 @@ mod tests {
         swan.core_stem = "swanstation".to_string();
         report.profiles[0].cores.push(swan);
         report.profiles[0].profile_kind = kind;
+        // An installed Flatpak: an uninstalled scope offers no candidate.
+        report.profiles[0].evidence.flatpak_metadata_found = kind == ProfileKind::Flatpak;
         report
     }
 
