@@ -562,7 +562,10 @@ fn atr_envelope_refuses_inconsistent_or_oversized_headers() {
         (bad_magic, "wrong magic"),
         (atr_with(5760, 512, 92160), "sector size 512"),
         (atr_with(5760, 0, 92160), "sector size 0"),
-        (atr_with(0x0440, 128, 8704 + 128), "more data than declared"),
+        (
+            atr_with(0x0440, 128, 17408 + 128),
+            "more data than declared",
+        ),
         (atr_with(0x0440, 128, 8700), "ends inside a sector"),
         (
             atr_with(5761, 128, 92160),
