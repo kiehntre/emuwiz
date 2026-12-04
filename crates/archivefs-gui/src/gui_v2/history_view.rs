@@ -927,6 +927,9 @@ pub(super) struct HistoryViewState {
     /// Safety previews the person asked for, by transaction id.
     pub previews: BTreeMap<String, UndoPreview>,
     pub confirm_undo: Option<String>,
+    /// For the export being confirmed: what Undo would do with ES-DE's game
+    /// list, read once when the confirmation opens.
+    pub game_list_preview: Option<(String, Result<Option<String>, String>)>,
     /// Session-only links to the existing Activity results, by receipt id.
     pub undo_attempts: BTreeMap<String, u64>,
     /// Why the last confirmed Undo did not start, until the next attempt.
@@ -934,21 +937,19 @@ pub(super) struct HistoryViewState {
 }
 
 pub(super) const ORGANISATION_UNDO_CONFIRM: &str = "Undo now";
-/// A linked-library export History may undo as plain links: only one its
-/// own record marks as a plain export. Exports for a front end carry no such
-/// mark, and a game list published for one keeps no record to reverse it
-/// from, so undoing their links here could leave that list pointing at
-/// nothing. They keep their hand-off until that is recorded (open item
-/// 2026-12-04).
+/// A linked-library export History may undo itself: one its own record
+/// marks with the front end it was for. "generic" and "romm" are links only.
+/// "es_de" may also have published game-list entries; those are recorded
+/// beside its journal and undone with the links (changed entries are kept
+/// together with their links). Exports made before the mark existed could
+/// have published without a record, so they keep their hand-off.
 fn undoes_here_as_plain_links(transaction: &RenameTransaction) -> bool {
-    // "romm" is links only: RomM reads the folder itself. "es_de" is not
-    // listed: its game list may have been published since.
     matches!(
         transaction
             .unknown
             .get("playing_library_profile")
             .and_then(serde_json::Value::as_str),
-        Some("generic" | "romm")
+        Some("generic" | "romm" | "es_de")
     )
 }
 
@@ -958,6 +959,7 @@ fn undoes_here_as_plain_links(transaction: &RenameTransaction) -> bool {
 const PBP_NO_UNDO: &str = "EmuWiz does not offer Undo for a PBP export. It only made a new playing copy and a receipt beside it; your original discs were kept and nothing else was changed, so there is nothing to put back. EmuWiz has no checked way to remove the finished copy for you. An export that was interrupted is handled under Review recovery records.";
 
 const MAME_UNDO_INTRO: &str = "Undo puts back what this arcade rebuild or repair changed. Your source archives are not touched. Each file is checked again first; anything that changed since is left alone and reported.";
+const GAME_LIST_UNREADABLE: &str = "ES-DE's game list cannot be checked safely right now, so Undo is not offered: undoing the links alone could leave ES-DE pointing at nothing.";
 const MAME_UNDO_NOT_NOW: &str = "Undo could not be opened: another arcade job is running, or nothing this rebuild made is left to reverse. Nothing was changed.";
 const ORGANISATION_UNDO_RECHECK: &str = "Each file is checked again before it is moved back; anything that changed since is left alone and reported.";
 const ORGANISATION_UNDO_BUSY: &str = "Another organise or rename job is still running. Undo can start when it has finished; nothing was changed.";
@@ -1373,6 +1375,12 @@ impl super::App {
         if let Some(notice) = self.history_view.notice.clone() {
             ui.colored_label(ui.visuals().warn_fg_color, notice);
         }
+        // Result of the last linked-library Undo's game-list half.
+        if self.playing_library_job.is_none()
+            && let Some(summary) = self.playing_library.esde_undo_summary()
+        {
+            ui.label(summary);
+        }
         // Library-database restore receipts: the same records and the same
         // executors as the full History window, gated on this window's own
         // catalogue writers (a load or scan, the Database status upgrade).
@@ -1609,13 +1617,28 @@ impl super::App {
                 .repair_history
                 .iter()
                 .position(|record| record.transaction.transaction_id == id);
-            // Only an export marked as plain links is undone as plain links.
-            // An unmarked export may be for ES-DE or RomM, where a published
-            // game list could be left pointing at links that are gone
+            // Only an export marked with its front end is undone here
             // (see `undoes_here_as_plain_links`).
             let library_index = self.playing_library_history.iter().position(|transaction| {
                 transaction.transaction_id == id && undoes_here_as_plain_links(transaction)
             });
+            if let Some(index) = library_index
+                && view
+                    .game_list_preview
+                    .as_ref()
+                    .is_none_or(|(previewed, _)| *previewed != id)
+            {
+                view.game_list_preview = Some((
+                    id.clone(),
+                    self.playing_library
+                        .esde_undo_preview(&self.playing_library_history[index]),
+                ));
+            }
+            let game_list = view
+                .game_list_preview
+                .as_ref()
+                .filter(|(previewed, _)| *previewed == id && library_index.is_some())
+                .map(|(_, preview)| preview.clone());
             if repair_index.is_some() || library_index.is_some() {
                 let mut confirmed = false;
                 let mut cancelled = false;
@@ -1630,12 +1653,27 @@ impl super::App {
                     } else {
                         "EmuWiz will re-verify the quarantined files and restore them to their original locations. If anything changed unexpectedly it will refuse and tell you why."
                     });
+                    // Preview of the game-list half: what goes, what stays.
+                    let game_list_blocked = match &game_list {
+                        Some(Ok(Some(preview))) => {
+                            ui.label(preview);
+                            false
+                        }
+                        Some(Err(error)) => {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                format!("{GAME_LIST_UNREADABLE} ({error})"),
+                            );
+                            true
+                        }
+                        _ => false,
+                    };
                     let undo_running = self.undo_job.is_some();
                     if undo_running {
                         ui.label("Another Undo is still running. This one can start when it has finished.");
                     }
                     if ui.add_enabled(
-                        self.playing_library_job.is_none() && !undo_running,
+                        self.playing_library_job.is_none() && !undo_running && !game_list_blocked,
                         egui::Button::new(if library_index.is_some() { "Undo these links" } else { "Undo this repair" }),
                     ).clicked() {
                         confirmed = true;
@@ -1651,6 +1689,7 @@ impl super::App {
                         return;
                     }
                     view.confirm_undo = None;
+                    view.game_list_preview = None;
                     self.undo_confirm = None;
                     self.history_view = view;
                     if repair_index.is_some() {
@@ -1669,6 +1708,7 @@ impl super::App {
                 }
                 if cancelled {
                     view.confirm_undo = None;
+                    view.game_list_preview = None;
                 }
             }
         }

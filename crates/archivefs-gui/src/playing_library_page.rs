@@ -191,6 +191,8 @@ pub(crate) struct PlayingLibraryPageState {
     esde_pending_publish: bool,
     esde_publish_error: Option<(String, Option<String>)>,
     esde_published: bool,
+    /// What the last Undo did with ES-DE's game list, in plain words.
+    esde_undo_summary: Option<String>,
     /// Test-only ES-DE discovery seam, exactly like `journal_dir`/
     /// `with_journal_dir` above: production always calls
     /// `discover_es_de_environment_default`, so a test never depends on the
@@ -274,6 +276,7 @@ impl Default for PlayingLibraryPageState {
             esde_pending_publish: false,
             esde_publish_error: None,
             esde_published: false,
+            esde_undo_summary: None,
             #[cfg(test)]
             esde_home_override: None,
         }
@@ -1417,12 +1420,48 @@ impl PlayingLibraryPageState {
         let Some(transaction) = &mut self.applied else {
             return;
         };
-        self.apply_error = incomplete_undo_error(rollback_transaction(
-            transaction,
-            &self.journal_dir,
-            &AtomicBool::new(false),
-        ));
+        // ES-DE's game list first: entries EmuWiz added and nobody changed
+        // are removed; a changed entry is kept, and so is the link it points
+        // at. If the list cannot be dealt with safely, no link is touched.
+        self.esde_undo_summary = None;
+        let keep = match esde_gamelist_undo(&self.journal_dir, transaction, true) {
+            Ok(None) => std::collections::BTreeSet::new(),
+            Ok(Some(review)) => {
+                self.esde_undo_summary = Some(review.summary(true));
+                review.keep
+            }
+            Err(error) => {
+                self.apply_error = Some(format!(
+                    "Nothing was undone: ES-DE's game list could not be updated safely ({error})."
+                ));
+                self.apply_error_is_undo = true;
+                return;
+            }
+        };
+        self.apply_error = incomplete_undo_error(
+            archivefs_core::dat::rename_apply::rollback_transaction_keeping(
+                transaction,
+                &self.journal_dir,
+                &AtomicBool::new(false),
+                &keep,
+            ),
+        );
         self.apply_error_is_undo = self.apply_error.is_some();
+    }
+
+    /// What the last Undo did with ES-DE's game list, if it had one.
+    pub(crate) fn esde_undo_summary(&self) -> Option<&str> {
+        self.esde_undo_summary.as_deref()
+    }
+
+    /// What undoing `transaction` would do with ES-DE's game list: read-only.
+    /// `Ok(None)` when the export never published one.
+    pub(crate) fn esde_undo_preview(
+        &self,
+        transaction: &RenameTransaction,
+    ) -> Result<Option<String>, String> {
+        Ok(esde_gamelist_undo(&self.journal_dir, transaction, false)?
+            .map(|review| review.summary(false)))
     }
 
     pub(crate) fn load_generic_history_receipt(&mut self, transaction: RenameTransaction) {
@@ -1641,6 +1680,23 @@ impl PlayingLibraryPageState {
         let Some(publication) = &self.esde_publication else {
             return;
         };
+        // What this adds is recorded beside the export's journal first, so
+        // Undo can later take out exactly these entries. A record of entries
+        // that then fail to be written is harmless: Undo finds them absent.
+        if let Some(export) = &self.applied
+            && let Err(error) = archivefs_core::launch::es_de_publish::record_es_de_publication(
+                &self.journal_dir,
+                &export.transaction_id,
+                publication,
+            )
+        {
+            self.esde_publish_error = Some((
+                "EmuWiz could not record these entries for Undo, so nothing was published."
+                    .to_string(),
+                Some(error),
+            ));
+            return;
+        }
         match apply_es_de_gamelist_publication(publication) {
             Ok(()) => {
                 self.esde_published = true;
@@ -3235,6 +3291,115 @@ fn resolved_journal_dir() -> PathBuf {
 }
 
 /// The actionable refusal when no absolute journal folder is available.
+/// What an Undo does (or would do) with the game lists an export published to.
+pub(crate) struct EsdeUndoReview {
+    removed: usize,
+    already_gone: usize,
+    /// Links whose game-list entry was changed since: kept with the entry.
+    keep: std::collections::BTreeSet<PathBuf>,
+}
+
+impl EsdeUndoReview {
+    fn summary(&self, done: bool) -> String {
+        let entries = |count: usize| {
+            if count == 1 {
+                "1 entry".to_string()
+            } else {
+                format!("{count} entries")
+            }
+        };
+        let mut text = format!(
+            "ES-DE's game list: {} EmuWiz added {} removed with {}.",
+            entries(self.removed),
+            if done { "was" } else { "will be" },
+            if self.removed == 1 {
+                "its link"
+            } else {
+                "their links"
+            },
+        );
+        if !self.keep.is_empty() {
+            text.push_str(&format!(
+                " {} changed since (by you or by ES-DE) {} kept, with {}, so ES-DE is not left pointing at nothing.",
+                entries(self.keep.len()),
+                if done { "was" } else { "will be" },
+                if self.keep.len() == 1 { "its link" } else { "their links" },
+            ));
+        }
+        if self.already_gone > 0 {
+            text.push_str(&format!(
+                " {} already gone from the list.",
+                entries(self.already_gone)
+            ));
+        }
+        text.push_str(" Nothing else in the list is touched.");
+        text
+    }
+}
+
+/// Plans, and with `apply` carries out, the game-list half of undoing an
+/// export, through `es_de_publish`'s own removal. Every list is planned
+/// before any is written, so a list that cannot be read stops the Undo
+/// before anything changes. Each list is copied beside the export's journal
+/// before it is written.
+fn esde_gamelist_undo(
+    journal_dir: &std::path::Path,
+    transaction: &RenameTransaction,
+    apply: bool,
+) -> Result<Option<EsdeUndoReview>, String> {
+    use archivefs_core::launch::es_de_publish as publish;
+    let id = &transaction.transaction_id;
+    let Some(record) = publish::read_es_de_publication_record(journal_dir, id)? else {
+        return Ok(None);
+    };
+    // Only links this export still has in place are in question.
+    let live: std::collections::BTreeSet<&std::path::Path> = transaction
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.state == archivefs_core::dat::rename_apply::model::EntryState::Applied
+        })
+        .map(|entry| entry.destination_path.as_path())
+        .collect();
+    let mut review = EsdeUndoReview {
+        removed: 0,
+        already_gone: 0,
+        keep: Default::default(),
+    };
+    let mut removals = Vec::new();
+    for list in &record.lists {
+        let added: Vec<_> = list
+            .added
+            .iter()
+            .filter(|entry| live.contains(std::path::Path::new(&entry.path)))
+            .cloned()
+            .collect();
+        let removal = publish::plan_es_de_gamelist_removal(&list.gamelist_path, &added)
+            .map_err(|error| error.to_string())?;
+        review.removed += removal.removed.len();
+        review.already_gone += removal.already_gone.len();
+        review
+            .keep
+            .extend(removal.changed_since.iter().map(PathBuf::from));
+        removals.push(removal);
+    }
+    if apply {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis());
+        let record_path = publish::es_de_publication_record_path(journal_dir, id)
+            .ok_or("invalid transaction identifier")?;
+        for (index, removal) in removals.iter().enumerate() {
+            // One copy per Undo and list; an earlier copy is never replaced.
+            let backup =
+                record_path.with_extension(format!("es-de-gamelist-before-undo-{stamp}-{index}"));
+            publish::apply_es_de_gamelist_removal(removal, &backup)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(Some(review))
+}
+
 fn journal_dir_refusal(journal_dir: &std::path::Path) -> Option<String> {
     (!journal_dir.is_absolute())
         .then(|| archivefs_core::dat::rename_apply::journal::JOURNAL_DIR_UNAVAILABLE.to_string())

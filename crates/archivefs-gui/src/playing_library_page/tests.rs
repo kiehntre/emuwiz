@@ -1196,6 +1196,110 @@ fn rollback_uses_the_existing_journal_backed_rollback_path() {
     assert_eq!(on_disk.state, TransactionState::RolledBack);
 }
 
+/// Applies the one-link export and records `entry_xml` as what EmuWiz
+/// published for it into a game list that also holds someone else's entry.
+fn export_with_a_published_game_list(
+    fixture: &Fixture,
+    entry_xml: &dyn Fn(&str) -> String,
+) -> (PlayingLibraryPageState, PathBuf, PathBuf, String) {
+    use archivefs_core::launch::es_de_publish as publish;
+    let (mut state, _original, destination) = preview_a_single_election(fixture);
+    state.request_apply();
+    confirm_library(&mut state);
+    assert!(state.apply_error().is_none());
+    let link = destination.join("unknown/europe.bin");
+    assert!(link.is_symlink());
+    let list = destination.join("gamelist.xml");
+    let theirs = "\t<game>\n\t\t<path>./Theirs.bin</path>\n\t\t<name>Theirs</name>\n\t\t<playcount>3</playcount>\n\t</game>\n";
+    let without = format!("<?xml version=\"1.0\"?>\n<gameList>\n{theirs}</gameList>\n");
+    let with = without.replace(
+        "</gameList>",
+        &format!("{}</gameList>", entry_xml(link.to_str().unwrap())),
+    );
+    std::fs::write(&list, &with).unwrap();
+    let id = state.applied().unwrap().transaction_id.clone();
+    let record = publish::EsDePublicationRecord {
+        version: 1,
+        lists: vec![publish::EsDePublishedList {
+            gamelist_path: list.clone(),
+            added: vec![publish::EsDePublishedEntry {
+                path: link.to_str().unwrap().to_string(),
+                name: "Europe".into(),
+            }],
+        }],
+    };
+    std::fs::write(
+        publish::es_de_publication_record_path(&state.journal_dir, &id).unwrap(),
+        serde_json::to_string(&record).unwrap(),
+    )
+    .unwrap();
+    (state, link, list, without)
+}
+
+#[test]
+fn undo_removes_an_untouched_esde_game_list_entry_with_its_link() {
+    let fixture = Fixture::new("esde-undo-untouched");
+    let (mut state, link, list, without) = export_with_a_published_game_list(&fixture, &|path| {
+        format!("\t<game>\n\t\t<path>{path}</path>\n\t\t<name>Europe</name>\n\t</game>\n")
+    });
+    let export = state.applied().unwrap().clone();
+    let preview = state.esde_undo_preview(&export).unwrap().unwrap();
+    assert!(
+        preview.contains("1 entry EmuWiz added will be removed"),
+        "{preview}"
+    );
+    assert!(link.is_symlink(), "a preview changes nothing");
+
+    state.rollback_last();
+
+    assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+    assert!(!link.exists() && !link.is_symlink());
+    // Byte-for-byte the list from before the publication: their entry stays.
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), without);
+    assert!(state.esde_undo_summary().unwrap().contains("was removed"));
+    assert_eq!(state.applied().unwrap().state, TransactionState::RolledBack);
+}
+
+#[test]
+fn undo_keeps_a_changed_esde_game_list_entry_and_the_link_it_needs() {
+    let fixture = Fixture::new("esde-undo-changed");
+    // ES-DE added a play count to EmuWiz's entry after the export.
+    let (mut state, link, list, _without) = export_with_a_published_game_list(&fixture, &|path| {
+        format!(
+            "\t<game>\n\t\t<path>{path}</path>\n\t\t<name>Europe</name>\n\t\t<playcount>1</playcount>\n\t</game>\n"
+        )
+    });
+    let before = std::fs::read_to_string(&list).unwrap();
+
+    state.rollback_last();
+
+    assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+    assert!(
+        link.is_symlink(),
+        "the link a kept entry points at must stay"
+    );
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), before);
+    let summary = state.esde_undo_summary().unwrap();
+    assert!(summary.contains("1 entry changed since"), "{summary}");
+    // Still applied, so a later Undo can finish once the entry is gone.
+    assert_eq!(state.applied().unwrap().state, TransactionState::Applied);
+}
+
+#[test]
+fn undo_touches_no_link_when_the_esde_game_list_cannot_be_read() {
+    let fixture = Fixture::new("esde-undo-unreadable");
+    let (mut state, link, list, _without) = export_with_a_published_game_list(&fixture, &|path| {
+        format!("\t<game>\n\t\t<path>{path}</path>\n\t\t<name>Europe</name>\n\t</game>\n")
+    });
+    std::fs::write(&list, "<gameList><game>").unwrap();
+
+    state.rollback_last();
+
+    assert!(state.apply_error().unwrap().contains("Nothing was undone"));
+    assert!(link.is_symlink());
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), "<gameList><game>");
+}
+
 // --- explanation reuses ElectionExplanation, invents nothing new --------
 
 #[test]
