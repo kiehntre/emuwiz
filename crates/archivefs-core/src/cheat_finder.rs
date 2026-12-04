@@ -33,3 +33,4 @@ pub mod write_op;
 pub mod xemu_backend;
 pub mod xemu_qmp;
 pub mod xemu_session;
+pub mod xenia_backend;
