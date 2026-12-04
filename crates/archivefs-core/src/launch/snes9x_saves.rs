@@ -1215,10 +1215,10 @@ fn prune_save_choices(
         Ok(removed) => removed,
         Err(paused) => {
             log::warn!("{}", paused.notice());
-            if let Some(notice) = paused.new_notice(roots) {
-                if let Ok(mut notices) = RETENTION_PAUSED.lock() {
-                    notices.push(notice);
-                }
+            if let Some(notice) = paused.new_notice(roots)
+                && let Ok(mut notices) = RETENTION_PAUSED.lock()
+            {
+                notices.push(notice);
             }
             0
         }
