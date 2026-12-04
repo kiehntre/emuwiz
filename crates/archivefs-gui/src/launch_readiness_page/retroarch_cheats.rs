@@ -102,6 +102,9 @@ pub(super) struct Choice {
     pub(super) file: PathBuf,
     pub(super) rows: Vec<Row>,
     pub(super) excluded: Vec<ExcludedCheat>,
+    /// EmuWiz library cheats only: see
+    /// `RetroArchCheatSelection::gb_bank1_after_check`.
+    pub(super) gb_bank1_wires: Vec<u32>,
 }
 
 impl Choice {
@@ -177,6 +180,7 @@ impl Choice {
                 })
                 .collect(),
             excluded: found.excluded,
+            gb_bank1_wires: Vec::new(),
         })
     }
 
@@ -197,6 +201,7 @@ impl Choice {
             file: file.to_path_buf(),
             rows,
             excluded,
+            gb_bank1_wires: Vec::new(),
         }
     }
 
@@ -389,6 +394,7 @@ pub(super) fn launch_protected(
             additional_sources: Vec::new(),
             start_from_snapshot: false,
             pre_cheat_snapshots: Vec::new(),
+            gb_bank1_after_check: choice.gb_bank1_wires.clone(),
         },
         probe,
         environment,
@@ -408,6 +414,7 @@ pub(super) fn empty_selection() -> RetroArchCheatSelection {
         additional_sources: Vec::new(),
         start_from_snapshot: false,
         pre_cheat_snapshots: Vec::new(),
+        gb_bank1_after_check: Vec::new(),
     }
 }
 
@@ -729,6 +736,20 @@ pub(super) fn session_summary(
     lines.insert(0, requested_label(session));
     lines.extend(receipt.notes.iter().cloned());
     lines.extend(receipt.errors.iter().cloned());
+    lines
+}
+
+/// The lines shown while RetroArch runs. The receipt's notes are said at
+/// once (for example, which Game Boy work RAM bank 1 cheats were turned on
+/// or left off and why, and that core option changes in this session are
+/// not kept), not only after the game is closed.
+pub(super) fn running_lines(
+    session: &archivefs_core::launch::cheat_runtime::CheatRuntimeSession<
+        archivefs_core::launch::LaunchedRetroArchProcess,
+    >,
+) -> Vec<String> {
+    let mut lines = vec![requested_label(session), activation_label()];
+    lines.extend(session.receipt().notes.iter().cloned());
     lines
 }
 

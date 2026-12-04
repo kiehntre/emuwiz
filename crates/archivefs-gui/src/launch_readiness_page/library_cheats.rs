@@ -209,7 +209,7 @@ fn from_library(
             play.included.len()
         ));
     }
-    Ok(Choice::ticked(
+    let mut choice = Choice::ticked(
         request,
         source,
         found
@@ -231,7 +231,10 @@ fn from_library(
             })
             .collect(),
         found.excluded,
-    ))
+    );
+    // Turned on by the launch only after its memory-map check.
+    choice.gb_bank1_wires = play.gb_bank1_wires.clone();
+    Ok(choice)
 }
 
 /// Whether the person's tick on this game's Game Details card stands in for

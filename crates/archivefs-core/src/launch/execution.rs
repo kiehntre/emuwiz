@@ -1048,6 +1048,11 @@ impl Drop for LaunchedRetroArchProcess {
 }
 
 impl LaunchedRetroArchProcess {
+    /// The short command connection asked for at spawn, once.
+    pub(crate) fn take_command_channel(&mut self) -> Option<super::process_spawn::CommandChannel> {
+        self.watched.take_command_channel()
+    }
+
     /// Non-blocking: returns the exit report once the background reaper
     /// thread has observed the process exit, `None` while it is still
     /// running. Safe to call every GUI frame.
@@ -1139,8 +1144,11 @@ impl LaunchedRetroArchProcess {
 ///   every argument (including the content path) is passed as its own
 ///   `OsString`, so spaces, quotes, and shell metacharacters in a path are
 ///   inert data, never re-parsed as syntax.
-/// - `stdin` is `Stdio::null()` - RetroArch never needs to read from this
-///   process's stdin.
+/// - `stdin` is `Stdio::null()`, unless a Play with cheats launch asked
+///   for its short command connection ([`spawn_retroarch_attested`] with
+///   `command_channel`: Game Boy work RAM bank 1 cheats, turned on after a
+///   memory-map check and then closed; see
+///   [`super::process_spawn::OutputCapture::CommandChannel`]).
 /// - `stdout` and `stderr`: RetroArch is asked for detailed logging and
 ///   both go through one pipe into a bounded capture (the first
 ///   [`LAUNCH_STDERR_CAPTURE_LIMIT`] bytes and the last
@@ -1197,7 +1205,7 @@ pub(crate) fn spawn_retroarch_guarded(
     command: RetroArchCommand,
     final_sources: impl FnOnce() -> Result<(), String>,
 ) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
-    spawn_retroarch_inner(command, None, final_sources)
+    spawn_retroarch_inner(command, None, false, final_sources)
 }
 
 /// [`spawn_retroarch_guarded`] for a Play with cheats launch: its attestation
@@ -1205,17 +1213,22 @@ pub(crate) fn spawn_retroarch_guarded(
 /// not trusted), so its saves are recorded as this game's, made with cheats.
 /// Plain Play never calls this. Its caller is the Play with cheats runtime
 /// (EXCALIBUR #626), which lands after this PR.
+/// `command_channel`: also open the short command connection
+/// ([`LaunchedRetroArchProcess::take_command_channel`]); every check below
+/// and the save observer apply unchanged.
 pub(crate) fn spawn_retroarch_attested(
     command: RetroArchCommand,
     attestation: &crate::sram_provenance::CheatRunAttestation,
+    command_channel: bool,
     final_sources: impl FnOnce() -> Result<(), String>,
 ) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
-    spawn_retroarch_inner(command, Some(attestation), final_sources)
+    spawn_retroarch_inner(command, Some(attestation), command_channel, final_sources)
 }
 
 fn spawn_retroarch_inner(
     command: RetroArchCommand,
     attestation: Option<&crate::sram_provenance::CheatRunAttestation>,
+    command_channel: bool,
     final_sources: impl FnOnce() -> Result<(), String>,
 ) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
     if command.selection.platform_id == "Saturn" {
@@ -1354,6 +1367,12 @@ fn spawn_retroarch_inner(
     // command is untouched, and the only difference from a quiet launch is
     // one argument. See the module for what was verified about it.
     let capture = super::retroarch_launch_diagnostics::prepare_launch(&mut prepared.arguments);
+    // The command replies need standard output to themselves.
+    let capture = if command_channel {
+        super::process_spawn::OutputCapture::CommandChannel
+    } else {
+        capture
+    };
     let (watched, cheat_tracking) = observation
         .spawn(&prepared, capture)
         .map_err(LaunchSpawnError::Spawn)?;
