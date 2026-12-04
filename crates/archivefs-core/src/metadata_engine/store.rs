@@ -6,7 +6,7 @@
 //! these records by [`resolve_game`], so changing the provider priority
 //! changes the result without fetching anything again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,10 @@ pub struct GameRecord {
     /// Other providers' ids for this game, learned from a hash lookup.
     #[serde(default)]
     pub provider_ids: BTreeMap<Provider, String>,
+    /// Ids the user rejected by dismissing the result they led to. They are
+    /// never learned again from a hash lookup. See [`GameRecord::dismiss`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dismissed_provider_ids: BTreeMap<Provider, BTreeSet<String>>,
     #[serde(default)]
     pub manual_fields: BTreeMap<MetadataField, ManualField>,
     #[serde(default)]
@@ -106,6 +110,7 @@ impl GameRecord {
             providers: BTreeMap::new(),
             not_found: BTreeMap::new(),
             provider_ids: BTreeMap::new(),
+            dismissed_provider_ids: BTreeMap::new(),
             manual_fields: BTreeMap::new(),
             manual_assets: BTreeMap::new(),
         }
@@ -115,6 +120,7 @@ impl GameRecord {
         self.providers.is_empty()
             && self.not_found.is_empty()
             && self.provider_ids.is_empty()
+            && self.dismissed_provider_ids.is_empty()
             && self.manual_fields.is_empty()
             && self.manual_assets.is_empty()
     }
@@ -158,6 +164,10 @@ impl GameRecord {
     pub fn keep_user_state_of(&mut self, newer: GameRecord) {
         self.manual_fields = newer.manual_fields;
         self.manual_assets = newer.manual_assets;
+        self.dismissed_provider_ids = newer.dismissed_provider_ids;
+        let dismissed = &self.dismissed_provider_ids;
+        self.provider_ids
+            .retain(|provider, id| !dismissed.get(provider).is_some_and(|ids| ids.contains(id)));
         for (provider, reviewed) in newer.providers {
             if !matches!(
                 reviewed.state,
@@ -238,8 +248,22 @@ impl GameRecord {
         }
     }
 
+    /// Whether a hash lookup may (still) teach this record that `provider`
+    /// knows the game as `id`.
+    pub fn may_learn_provider_id(&self, provider: Provider, id: &str) -> bool {
+        !self
+            .dismissed_provider_ids
+            .get(&provider)
+            .is_some_and(|ids| ids.contains(id))
+    }
+
     /// Dismisses a suggestion (or a result the user disagrees with) so it is
     /// not used and not offered again.
+    ///
+    /// The ids that led to it stop being trusted too, and are remembered so
+    /// the same hash lookup cannot bring them back:
+    /// - dismissing the Hasheous result drops every id it supplied;
+    /// - dismissing a result that was found by such an id drops that id.
     pub fn dismiss(&mut self, provider: Provider, now_unix_seconds: u64) -> Result<(), String> {
         let record = self
             .providers
@@ -248,6 +272,20 @@ impl GameRecord {
         record.state = RecordState::Dismissed {
             at_unix_seconds: now_unix_seconds,
         };
+        let found_by_id = record.basis == MatchBasis::ProviderIdFromHash;
+        let its_id = record.provider_game_id.clone();
+        if provider == Provider::Hasheous {
+            for (other, id) in std::mem::take(&mut self.provider_ids) {
+                self.dismissed_provider_ids
+                    .entry(other)
+                    .or_default()
+                    .insert(id);
+            }
+        } else if found_by_id {
+            let rejected = self.dismissed_provider_ids.entry(provider).or_default();
+            rejected.extend(self.provider_ids.remove(&provider));
+            rejected.extend(its_id);
+        }
         Ok(())
     }
 }

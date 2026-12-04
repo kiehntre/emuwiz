@@ -1169,3 +1169,106 @@ fn two_records_with_the_same_title_are_suggestions_not_an_acceptance() {
         "Tengen's"
     );
 }
+
+/// R1: a wrong id from a hash lookup. Dismissing the result it led to drops
+/// the id, and the same lookup cannot teach it again.
+#[test]
+fn a_dismissed_by_id_result_is_never_asked_for_by_that_id_again() {
+    let mut fixture = Fixture::new(&["hasheous", "thegamesdb"]);
+    // It claims a field too, so a refresh has a reason to repeat the lookup.
+    let mut mapping = Fake::new(Provider::Hasheous, GENRE, &[], |_| {
+        ScrapeOutcome::Found(vec![ProviderCandidate {
+            provider_game_id: None,
+            platform: None,
+            provider_ids: BTreeMap::from([
+                (Provider::TheGamesDb, "666".to_string()),
+                (Provider::SteamGridDb, "777".to_string()),
+            ]),
+            ..candidate(MatchBasis::Hash, "Super Mario World", &[])
+        }])
+    });
+    mapping.provider_ids = true;
+    let by_id = Fake::new(Provider::TheGamesDb, GENRE, &[], |query| {
+        match query.provider_ids.get(&Provider::TheGamesDb) {
+            Some(id) => ScrapeOutcome::Found(vec![ProviderCandidate {
+                provider_game_id: Some(id.clone()),
+                ..candidate(
+                    MatchBasis::ProviderIdFromHash,
+                    "A Different Game",
+                    &[(MetadataField::Genre, "Wrong")],
+                )
+            }]),
+            None => ScrapeOutcome::NotFound,
+        }
+    });
+    let evidence = game("/games/smw.sfc");
+    let request = fields_only(GENRE);
+    let known = KnownFacts::default();
+    fixture
+        .scraper(vec![&mapping, &by_id])
+        .scrape_game(&evidence, &known, &request, 100, None)
+        .unwrap();
+    assert_eq!(
+        fixture.resolved(&evidence).fields[&MetadataField::Genre].value,
+        "Wrong"
+    );
+    assert!(by_id.calls.borrow()[0].contains("666"));
+
+    fixture
+        .store
+        .update(&evidence.key, |record| {
+            record.dismiss(Provider::TheGamesDb, 150)
+        })
+        .unwrap();
+    let record = fixture.store.load(&evidence.key).unwrap();
+    assert!(!record.provider_ids.contains_key(&Provider::TheGamesDb));
+    assert_eq!(record.provider_ids[&Provider::SteamGridDb], "777");
+    assert!(!record.may_learn_provider_id(Provider::TheGamesDb, "666"));
+
+    // A normal run asks nobody again and uses nothing.
+    fixture
+        .scraper(vec![&mapping, &by_id])
+        .scrape_game(&evidence, &known, &request, 200, None)
+        .unwrap();
+    assert_eq!((mapping.calls(), by_id.calls()), (1, 1));
+    assert!(fixture.resolved(&evidence).fields.is_empty());
+
+    // A refresh repeats the hash lookup, which offers the same id again.
+    fixture.policy.mode = ScrapeMode::Refresh;
+    fixture
+        .scraper(vec![&mapping, &by_id])
+        .scrape_game(&evidence, &known, &request, 300, None)
+        .unwrap();
+    assert_eq!((mapping.calls(), by_id.calls()), (2, 2));
+    assert!(
+        !by_id.calls.borrow()[1].contains("666"),
+        "the provider must not be asked by the dismissed id"
+    );
+    let record = fixture.store.load(&evidence.key).unwrap();
+    assert!(!record.provider_ids.contains_key(&Provider::TheGamesDb));
+    assert!(!record.providers[&Provider::TheGamesDb].state.is_used());
+    assert!(fixture.resolved(&evidence).fields.is_empty());
+
+    // Dismissing the hash lookup itself drops every id it supplied.
+    fixture
+        .store
+        .update(&evidence.key, |record| {
+            record.dismiss(Provider::Hasheous, 400)
+        })
+        .unwrap();
+    let record = fixture.store.load(&evidence.key).unwrap();
+    assert!(record.provider_ids.is_empty());
+    assert!(!record.may_learn_provider_id(Provider::SteamGridDb, "777"));
+    fixture
+        .scraper(vec![&mapping, &by_id])
+        .scrape_game(&evidence, &known, &request, 500, None)
+        .unwrap();
+    assert!(
+        fixture
+            .store
+            .load(&evidence.key)
+            .unwrap()
+            .provider_ids
+            .is_empty()
+    );
+}

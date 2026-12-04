@@ -490,7 +490,10 @@ impl<'a> Scraper<'a> {
                         MatchBasis::Hash | MatchBasis::Serial | MatchBasis::ProviderIdFromHash
                     ) {
                         for (other, id) in provider_ids {
-                            record.provider_ids.entry(other).or_insert(id);
+                            // An id the user rejected is not learned again.
+                            if record.may_learn_provider_id(other, &id) {
+                                record.provider_ids.entry(other).or_insert(id);
+                            }
                         }
                     }
                     return None;
