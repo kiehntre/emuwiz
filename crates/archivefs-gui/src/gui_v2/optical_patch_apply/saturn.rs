@@ -161,6 +161,14 @@ pub(super) fn review(cue: &Path, patch: &Path, declared_disc: u32) -> Result<Rev
         StandalonePatchFormat::Bps | StandalonePatchFormat::Ups => {
             "This patch carries a checksum of the file it was made for; Core checked it against this track file.".to_string()
         }
+        StandalonePatchFormat::Ppf
+            if inspection
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("carries a 1024-byte check")) =>
+        {
+            "This patch carries a 1024-byte check of one part of the image it was made for; Core compared it with this track file. It is not a checksum of the whole disc: confirm below that this is the disc the patch was made for.".to_string()
+        }
         _ => "This patch format carries no checksum of the file it was made for. EmuWiz cannot prove it was made for this exact disc: your confirmation below is the only check, and the result is not a verified game.".to_string(),
     });
     Ok(Reviewed {
