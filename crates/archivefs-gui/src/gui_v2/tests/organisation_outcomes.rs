@@ -1234,6 +1234,9 @@ fn history_undoes_an_organisation_itself_and_marks_its_row() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while app.canonical_organisation_job.is_some() {
         assert!(std::time::Instant::now() < deadline, "Undo did not finish");
+        // The test frame only draws; results are collected by the poll the
+        // running app makes before each frame.
+        app.poll(&context);
         super::frame(&context, &mut app, size);
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
