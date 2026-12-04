@@ -1553,7 +1553,7 @@ fn independently_protected_regions_are_each_found() {
 /// Real Dragon Warrior I & II (GBC) saves made in a scratch emulator: three
 /// journals 0x400 bytes apart, each starting with a 16-bit sum of the rest
 /// of the journal started from a value of the game's own. Run with
-/// EMUWIZ_REAL_DW_COPIES naming a folder of copies; EMUWIZ_REAL_SAVE_OUT
+/// EMUWIZ_REAL_DW_COPIES naming a folder of copies; EMUWIZ_REAL_DW_OUT
 /// names where to write a copy with journal 1's name changed, fixed up by
 /// the rule found, for trying in the game.
 #[test]
@@ -1627,7 +1627,7 @@ fn real_dragon_warrior_journals_are_found_as_one_seeded_sum() {
         .collect();
     assert!(changed.iter().all(|&i| i < 0x400), "{changed:?}");
     eprintln!("renamed copy changed {changed:?}");
-    if let Some(out) = std::env::var_os("EMUWIZ_REAL_SAVE_OUT") {
+    if let Some(out) = std::env::var_os("EMUWIZ_REAL_DW_OUT") {
         fs::write(out, &renamed).unwrap();
     }
 }
