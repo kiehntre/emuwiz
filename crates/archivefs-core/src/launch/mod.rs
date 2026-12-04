@@ -129,6 +129,7 @@ pub mod game_working_copy;
 pub mod hatari_command;
 pub mod hatari_execution;
 pub mod hatari_session;
+pub mod hatari_tos_evidence;
 pub mod input_projection;
 pub mod integration;
 pub mod mame_command;
@@ -137,6 +138,7 @@ pub mod media_handoff;
 pub mod multidisc_launch;
 pub mod pc8801_disk_saves;
 pub mod save_disk;
+pub mod tosec_disk_launch;
 pub use multidisc_launch::{MultiDiscLaunch, MultiDiscPlaylist, plan_multidisc_launch};
 #[cfg(target_os = "linux")]
 pub mod libretro_probe;
@@ -592,6 +594,11 @@ pub use stella_execution::{
 pub use topology::{
     MediaTopologyActionSafety, MediaTopologyLaunchProjection, MediaTopologyMissingMedia,
     build_launch_plan_with_media_set, project_media_set_for_launch,
+};
+pub use tosec_disk_launch::{
+    TosecDiskDecision, current_tosec_disk_launch_decision, default_tosec_identity_paths,
+    recheck_tosec_disk_identity, tosec_disk_canonical_identity, tosec_disk_launch_decision,
+    tosec_disk_launch_decision_at,
 };
 pub use tsugaru_command::{
     TSUGARU_SUPPORTED_PLATFORM_ID, TsugaruCommand, TsugaruCommandPlan, TsugaruMediaFormat,
