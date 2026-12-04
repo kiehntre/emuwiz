@@ -31,6 +31,7 @@ pub mod work_session;
 pub mod workshop;
 pub mod write;
 pub mod write_op;
+pub mod xbox_disc_key;
 pub mod xemu_backend;
 pub mod xemu_qmp;
 pub mod xemu_session;
