@@ -771,7 +771,9 @@ fn build_retroarch_candidates(
 /// Standalone adapters added beside an already working route for the same
 /// platform. Becoming ready must never take over (or stall) the Play action
 /// of a game that another emulator already starts: see `apply_preference`.
-const OPT_IN_STANDALONE_ADAPTERS: &[&str] = &["atari800"];
+/// Native Mesen 2 joins Atari800 here: a NES game RetroArch already plays
+/// keeps that route, and Mesen is used only when chosen or the sole route.
+const OPT_IN_STANDALONE_ADAPTERS: &[&str] = &["atari800", "mesen"];
 
 /// Applies remembered-profile preference to standalone candidates, and
 /// surfaces [`LaunchWarningKind::MultipleEligibleProfiles`] when more than

@@ -144,6 +144,7 @@ pub mod melonds_command;
 pub mod melonds_execution;
 pub mod mesen_command;
 pub mod mesen_execution;
+pub mod mesen_version;
 pub mod mgba_command;
 pub mod mgba_execution;
 #[cfg(target_os = "linux")]
@@ -209,6 +210,7 @@ pub mod stella_execution;
 pub mod topology;
 pub mod tsugaru_command;
 pub mod tsugaru_execution;
+pub mod version_probe;
 pub mod vice_command;
 pub mod vice_execution;
 pub mod vita3k_command;
