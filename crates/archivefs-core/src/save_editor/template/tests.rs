@@ -938,3 +938,46 @@ impl TemplateChecksumNamed {
         }
     }
 }
+
+#[test]
+fn templates_are_shared_as_files_never_overwriting_and_never_accepted_for_the_person() {
+    let home = tempfile::tempdir().unwrap();
+    let mine = TemplateStore::at(home.path().join("mine"));
+    let theirs = TemplateStore::at(home.path().join("theirs"));
+    let mut template = quest_with_sum();
+    template.recognise.games = vec!["product code QST-01".into()];
+    let stored = mine.save(&template, None).unwrap();
+    mine.accept(&template).unwrap();
+
+    let shared = home.path().join("shared.json");
+    mine.export(&stored, &shared).unwrap();
+    let why = mine.export(&stored, &shared).unwrap_err();
+    assert!(why.0.contains("already exists"), "{why}");
+    assert_eq!(
+        Template::from_json(&fs::read_to_string(&shared).unwrap()).unwrap(),
+        template
+    );
+
+    // Someone else imports it: same template, not accepted for them.
+    let imported = theirs.import(&shared).unwrap();
+    assert_eq!(imported.template, template);
+    assert!(!theirs.accepted(&imported.template));
+    // Imported again: kept beside, never replacing the first.
+    let again = theirs.import(&shared).unwrap();
+    assert_ne!(again.key, imported.key);
+    assert_eq!(theirs.list().templates.len(), 2);
+
+    // A file that is not a valid template, or a link to one, is refused.
+    fs::write(home.path().join("bad.json"), "{\"script\": 1}").unwrap();
+    assert!(theirs.import(&home.path().join("bad.json")).is_err());
+    std::os::unix::fs::symlink(&shared, home.path().join("link.json")).unwrap();
+    assert!(theirs.import(&home.path().join("link.json")).is_err());
+    assert_eq!(theirs.list().templates.len(), 2);
+
+    // Unlinking a game keeps the person's acceptance: it reads and writes
+    // the same bytes.
+    let unlinked = mine.unlink(&stored, "product code QST-01").unwrap();
+    assert_eq!(unlinked.key, stored.key);
+    assert!(unlinked.template.recognise.games.is_empty());
+    assert!(mine.accepted(&unlinked.template));
+}

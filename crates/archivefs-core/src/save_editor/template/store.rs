@@ -251,6 +251,42 @@ impl TemplateStore {
         })
     }
 
+    /// Adds the template in the file at `path` (shared by someone, or
+    /// exported earlier) under a new key. It is checked like any template,
+    /// never replaces one already kept, and is accepted only if the person
+    /// already accepted exactly this layout.
+    pub fn import(&self, path: &Path) -> Result<Stored, StoreError> {
+        let text = read_text(path)?;
+        let template = Template::from_json(&text)?;
+        self.save(&template, None)
+    }
+
+    /// Writes `stored` to a new file at `destination` to share; an existing
+    /// file is never overwritten.
+    pub fn export(&self, stored: &Stored, destination: &Path) -> Result<(), StoreError> {
+        stored.template.check()?;
+        crate::atomic_text::create_new_private(destination, stored.template.to_json().as_bytes())
+            .map_err(|error| match error {
+                crate::ArchiveFsError::Io { source, .. }
+                    if source.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    StoreError(format!(
+                        "{} already exists: choose a new file name",
+                        destination.display()
+                    ))
+                }
+                error => StoreError(format!("could not export: {error}")),
+            })
+    }
+
+    /// Stops offering `stored` for saves of `game` (linking never changes
+    /// what it reads or writes, so acceptance is kept).
+    pub fn unlink(&self, stored: &Stored, game: &str) -> Result<Stored, StoreError> {
+        let mut template = stored.template.clone();
+        template.recognise.games.retain(|linked| linked != game);
+        self.save(&template, Some(&stored.key))
+    }
+
     /// Whether the person accepted exactly this layout.
     pub fn accepted(&self, template: &Template) -> bool {
         self.accepted_digests()

@@ -642,6 +642,7 @@ fn an_unidentified_save_can_remember_its_template_and_then_opens_without_asking(
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
     }
     assert!(!text.contains("Use this template for this save?"));
+    assert!(text.contains("Your templates ("), "the template list");
 }
 
 #[test]

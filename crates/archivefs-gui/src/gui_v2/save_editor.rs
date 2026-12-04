@@ -758,6 +758,14 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
         }
     }
     card(ui, |ui| {
+        egui::CollapsingHeader::new(format!(
+            "Your templates ({})",
+            state.listing.templates.len()
+        ))
+        .id_salt("save_editor_templates")
+        .show(ui, |ui| your_templates(ui, state, idle));
+    });
+    card(ui, |ui| {
         egui::CollapsingHeader::new("Create an editor for another game")
             .id_salt("save_editor_creator")
             .show(ui, |ui| {
@@ -773,6 +781,124 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                 }
             });
     });
+}
+
+/// What the person can do with templates they made or were given.
+enum TemplateAction {
+    Import(PathBuf),
+    Export(Stored, PathBuf),
+    Unlink(Stored, String),
+}
+
+/// The person's templates: what each is linked to and whether it was
+/// accepted, with import, export and unlinking.
+fn your_templates(ui: &mut egui::Ui, state: &mut State, idle: bool) {
+    ui.label(
+        "Templates you made or were given. They are user-defined, not verified by EmuWiz, and \
+         contain no code. A template you import still has to be accepted before its first \
+         edit, unless you accepted exactly the same layout before.",
+    );
+    let store = state.store();
+    let mut action = None;
+    if action_button(
+        ui,
+        "Import a template…",
+        ActionStyle::Secondary,
+        idle && store.is_some(),
+    )
+    .clicked()
+        && let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose a save template to import")
+            .add_filter("Save template", &["json"])
+            .pick_file()
+    {
+        action = Some(TemplateAction::Import(path));
+    }
+    for problem in &state.listing.problems {
+        ui.colored_label(theme::warning(ui), problem);
+    }
+    for stored in &state.listing.templates {
+        let template = &stored.template;
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&template.name);
+            if !template.game.trim().is_empty() {
+                ui.label(format!("for {}", template.game));
+            }
+            if !template.platform.trim().is_empty() {
+                status_badge(ui, &template.platform, StatusTone::Info);
+            }
+            let accepted = store.as_ref().is_some_and(|store| store.accepted(template));
+            if accepted {
+                status_badge(ui, "Accepted by you", StatusTone::Success);
+            } else {
+                status_badge(ui, "Not accepted yet", StatusTone::Warning);
+            }
+        });
+        let remembered = state
+            .listing
+            .remembered
+            .values()
+            .filter(|kept| kept.template == stored.key)
+            .count();
+        ui.label(
+            egui::RichText::new(format!(
+                "{} values, {} checksums; fits saves of {} bytes; remembered for {remembered} \
+                 save files",
+                template.fields.len(),
+                template.checksums.len(),
+                template.recognise.size
+            ))
+            .small(),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if template.recognise.games.is_empty() {
+                ui.label(egui::RichText::new("Not linked to any game.").small());
+            }
+            for game in &template.recognise.games {
+                ui.label(format!("Linked to {game}"));
+                if ui
+                    .add_enabled(idle, egui::Button::new("Unlink").small())
+                    .on_hover_text("Saves of this game are no longer offered this template.")
+                    .clicked()
+                {
+                    action = Some(TemplateAction::Unlink(stored.clone(), game.clone()));
+                }
+            }
+            if action_button(ui, "Export…", ActionStyle::Secondary, idle)
+                .on_hover_text("Writes the template to a new file you can share.")
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export the template to a new file")
+                    .set_file_name(format!("{}.json", stored.key))
+                    .save_file()
+            {
+                action = Some(TemplateAction::Export(stored.clone(), path));
+            }
+        });
+    }
+    let (Some(action), Some(store)) = (action, store) else {
+        return;
+    };
+    let result = match action {
+        TemplateAction::Import(path) => store.import(&path).map(|stored| {
+            format!(
+                "Imported “{}”. Check it on a copy, and accept it before the first edit.",
+                stored.template.name
+            )
+        }),
+        TemplateAction::Export(stored, path) => store
+            .export(&stored, &path)
+            .map(|()| format!("Exported to {}.", path.display())),
+        TemplateAction::Unlink(stored, game) => store
+            .unlink(&stored, &game)
+            .map(|_| format!("“{}” is no longer linked to {game}.", stored.template.name)),
+    };
+    state.message = Some(match result {
+        Ok(done) => (Notice::Done, done),
+        Err(error) => (Notice::NotDone, error.to_string()),
+    });
+    state.listing = store.list();
 }
 
 enum Confirmed {
