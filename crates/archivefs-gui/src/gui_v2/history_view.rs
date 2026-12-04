@@ -1526,6 +1526,8 @@ impl super::App {
         // existing exact-match rollback.
         if scoped_game.is_none() {
             self.retroarch_cheat_history.show(ui);
+            // Save restores: the Saves page's own receipts and Undo job.
+            super::history_save_restores::show(ui, self);
         }
 
         if trainer_scope_available && let Some(workflows) = self.native_workflows.as_mut() {

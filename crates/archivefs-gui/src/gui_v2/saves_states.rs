@@ -48,6 +48,8 @@ pub(super) struct SavesStatesState {
     pub(super) snapshots: super::save_snapshots::SnapshotPanelState,
     pub(super) card_restore: super::card_restore::CardRestoreState,
     pub(super) single_file: super::single_file_restore::State,
+    /// The save restores History lists (its page state is taken while it draws).
+    pub(super) history_restores: super::history_save_restores::State,
     pub(super) kept: Box<super::kept_copies::State>,
     pub(super) play: Box<super::computer_play::State>,
     pub(super) compatibility: super::save_compatibility::Panel,
