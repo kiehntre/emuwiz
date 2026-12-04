@@ -62,6 +62,8 @@
 //! "Launch-preparation workflows" note for the wider design context this
 //! module implements the first slice of.
 
+#[cfg(target_os = "linux")]
+pub mod amiberry_adf;
 pub mod amiberry_cd_command;
 pub mod amiberry_cd_discovery;
 pub mod amiberry_cd_execution;
@@ -234,6 +236,12 @@ mod plan_to_spawn_tests;
 #[cfg(test)]
 mod tests;
 
+#[cfg(target_os = "linux")]
+pub use amiberry_adf::{
+    AMIBERRY_ADF_DISPOSABLE_WARNING, AMIBERRY_ADF_LIMITATION, AmiberryAdfLaunchRequest,
+    AmiberryAdfRefusal, LaunchedAmiberryAdf, ReviewedAmiberryAdfProfile,
+    build_amiberry_adf_request, preflight_and_launch_amiberry_adf, review_amiberry_adf_profile,
+};
 pub use amiberry_cd_command::{
     AmiberryCdCommand, AmiberryCdCommandPlan, AmiberryCdFileBinding, AmiberryCdLaunchRequest,
     build_amiberry_cd_command_plan,

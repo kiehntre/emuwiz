@@ -127,6 +127,8 @@ fn play(lab: &Lab) -> (AdfLaunchInputs, GamerPlayAction) {
             requests: Vec::new(),
             adf: inputs.requests.clone(),
             ipf_zip: Vec::new(),
+            #[cfg(target_os = "linux")]
+            amiberry_adf: inputs.amiberry.clone(),
         }),
         #[cfg(target_os = "linux")]
         shadps4: None,
@@ -246,6 +248,8 @@ fn local_play(lab: &Lab) -> (AdfLaunchInputs, GamerPlayAction) {
             requests: Vec::new(),
             adf: inputs.requests.clone(),
             ipf_zip: Vec::new(),
+            #[cfg(target_os = "linux")]
+            amiberry_adf: Vec::new(),
         }),
         #[cfg(target_os = "linux")]
         shadps4: None,
@@ -548,3 +552,7 @@ fn the_local_route_needs_an_amiga_library_platform() {
     );
     assert!(inputs.requests.is_empty());
 }
+
+#[cfg(target_os = "linux")]
+#[path = "amiga_adf_amiberry_tests.rs"]
+mod amiberry;

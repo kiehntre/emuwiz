@@ -9,6 +9,10 @@
 //! at click time. The plan-time identity is cached briefly because checking
 //! it hashes every configured DAT; it is never launch authority.
 use archivefs_core::dat::amiga_adf_identity::{AmigaAdfIdentityRefusal, AmigaAdfLaunchIdentity};
+#[cfg(target_os = "linux")]
+use archivefs_core::launch::{
+    AmiberryAdfLaunchRequest, AmiberryAdfRefusal, build_amiberry_adf_request,
+};
 use archivefs_core::launch::{
     CanonicalIdentityStatus, FirmwareReadiness, FsUaeAdfLaunchError, FsUaeAdfLaunchRequest,
     LocalAdfMedia, StandaloneProfileInput, adf_canonical_identity, build_fsuae_adf_request,
@@ -30,6 +34,10 @@ pub(crate) struct AdfLaunchInputs<R = FsUaeAdfLaunchRequest> {
     pub(crate) identity: CanonicalIdentityStatus,
     pub(crate) profiles: Vec<StandaloneProfileInput>,
     pub(crate) requests: Vec<(String, String, R)>,
+    /// Native Amiberry offers for the same catalogue-verified disk, keyed
+    /// like `requests`. Never filled by the local-media or IPF routes.
+    #[cfg(target_os = "linux")]
+    pub(crate) amiberry: Vec<(String, String, AmiberryAdfLaunchRequest)>,
 }
 
 /// The FS-UAE inputs for a zipped Amiga IPF disk set.
@@ -167,7 +175,8 @@ pub(crate) fn inputs_for(
     config: PathBuf,
 ) -> AdfLaunchInputs {
     let (status, _) = adf_canonical_identity(identity);
-    collect(status, roots, |profile| {
+    #[allow(unused_mut)]
+    let mut inputs = collect(status, roots, |profile| {
         build_fsuae_adf_request(
             identity,
             content,
@@ -176,7 +185,58 @@ pub(crate) fn inputs_for(
             database.clone(),
             config.clone(),
         )
-    })
+    });
+    #[cfg(target_os = "linux")]
+    collect_amiberry(&mut inputs, identity, content, roots, &database, &config);
+    inputs
+}
+
+/// Native Amiberry beside FS-UAE for the same catalogue-verified disk (owner
+/// batch #753). Only an existing installation with a program is listed; a
+/// missing Kickstart is a firmware step, and any other refusal leaves the
+/// installation ineligible with core's reason kept for the click.
+#[cfg(target_os = "linux")]
+fn collect_amiberry(
+    inputs: &mut AdfLaunchInputs,
+    identity: &AmigaAdfLaunchIdentity,
+    content: &Path,
+    roots: &AmigaProfileDiscoveryRoots,
+    database: &Path,
+    config: &Path,
+) {
+    for profile in discover_amiga_profiles(roots).profiles {
+        if profile.emulator != AmigaEmulatorKind::Amiberry
+            || !profile.eligible
+            || profile.executable_candidates.is_empty()
+        {
+            continue;
+        }
+        let built = build_amiberry_adf_request(
+            identity,
+            content,
+            &profile,
+            roots,
+            database.to_path_buf(),
+            config.to_path_buf(),
+        );
+        let (eligible, firmware) = match built {
+            Ok(request) => {
+                inputs
+                    .amiberry
+                    .push(("amiberry".to_string(), profile.profile_id.clone(), request));
+                (true, FirmwareReadiness::NotRequired)
+            }
+            Err(AmiberryAdfRefusal::KickstartNotReady(_)) => (true, FirmwareReadiness::Missing),
+            Err(_) => (false, FirmwareReadiness::NotRequired),
+        };
+        inputs.profiles.push(StandaloneProfileInput {
+            adapter_id: "amiberry",
+            profile_id: profile.profile_id.clone(),
+            profile_path: Some(profile.configuration_root.clone()),
+            eligible,
+            firmware,
+        });
+    }
 }
 
 /// FS-UAE as a per-game alternative to RetroArch PUAE for a zipped Amiga
@@ -279,6 +339,8 @@ fn collect<R, E>(
         identity: status,
         profiles,
         requests,
+        #[cfg(target_os = "linux")]
+        amiberry: Vec::new(),
     }
 }
 
