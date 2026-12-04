@@ -804,7 +804,11 @@ fn xemu_run(
         .map(|e| e.path.clone())
         .unwrap_or_else(|| PathBuf::from("/usr/bin/xemu"));
     let mut emulator = XemuEmulator::new(executable, files, RETAIL_RAM, title_id);
-    let user_dir = home.join(".local/share/flatpak");
+    // Flatpak's own variable first, as `flatpak` itself reads it.
+    let user_dir = std::env::var_os("FLATPAK_USER_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share/flatpak"));
     if chosen.installation_type == XemuInstallationType::FlatpakUser {
         let commit = installed_flatpak_commit(&user_dir, xemu_session::APP_ID)
             .ok_or_else(|| fail("the installed xemu Flatpak could not be named".into()))?;
