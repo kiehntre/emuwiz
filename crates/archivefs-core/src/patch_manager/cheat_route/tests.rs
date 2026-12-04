@@ -720,3 +720,18 @@ fn standalone_fbneo_is_named_apart_from_the_retroarch_core_and_refused() {
     assert_eq!(decision.headline(), FBNEO_STANDALONE_CHEAT_ROUTE_HEADLINE);
     assert!(decision.headline().contains("RetroArch's fbneo core"));
 }
+
+#[test]
+fn trainer_option_routes_are_named_in_plain_words() {
+    for (platform, adapter, name) in [
+        ("ScummVM", "scummvm", "ScummVM"),
+        ("Amiga", "amiga_whdload", "Amiga WHDLoad"),
+    ] {
+        let mut req = request(platform);
+        req.selected = Some(CheatRouteTarget::standalone(adapter));
+        assert_eq!(
+            route_cheat_install(&req).headline(),
+            format!("Cheats will be installed for {name}.")
+        );
+    }
+}
