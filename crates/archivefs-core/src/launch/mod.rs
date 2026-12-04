@@ -82,6 +82,7 @@ pub mod azahar_execution;
 pub mod azahar_homebrew;
 #[cfg(target_os = "linux")]
 pub mod b_em;
+pub mod beebjit;
 #[cfg(target_os = "linux")]
 pub mod caprice32;
 pub mod cemu_command;
@@ -97,8 +98,11 @@ pub mod dosbox_command;
 pub mod dosbox_execution;
 pub mod dosbox_sandbox;
 pub mod dosbox_target;
+mod loose_disk_set;
 pub mod unverified_media;
 pub use dosbox_target::{DosBoxLaunchIdentity, UserApprovedDosBoxTarget};
+pub mod computer_play;
+mod copy_settings;
 pub mod duckstation_command;
 pub mod duckstation_execution;
 #[cfg(target_os = "linux")]
@@ -117,8 +121,11 @@ pub mod flycast_gdi_readiness;
 pub mod fsuae_adf;
 pub mod fsuae_adf_local;
 pub mod fsuae_command;
+pub mod fsuae_disk_progress;
 pub mod fsuae_execution;
+pub mod fsuae_ipf_zip;
 pub mod fuse_command;
+pub mod game_working_copy;
 pub mod hatari_command;
 pub mod hatari_execution;
 pub mod hatari_session;
@@ -128,6 +135,8 @@ pub mod mame_command;
 pub mod mame_execution;
 pub mod media_handoff;
 pub mod multidisc_launch;
+pub mod pc8801_disk_saves;
+pub mod save_disk;
 pub use multidisc_launch::{MultiDiscLaunch, MultiDiscPlaylist, plan_multidisc_launch};
 #[cfg(target_os = "linux")]
 pub mod libretro_probe;
@@ -194,6 +203,8 @@ pub mod shadps4_input;
 pub mod shadps4_profile;
 pub mod snes9x_command;
 pub mod snes9x_execution;
+pub mod snes9x_saves;
+pub mod standalone_save_export;
 pub mod stella_command;
 pub mod stella_execution;
 pub mod topology;
@@ -346,9 +357,9 @@ pub use es_de_export::{
     es_de_system_for_platform,
 };
 pub use evidence_bridge::{
-    ZIPPED_CARTRIDGE_PROVENANCE, canonical_identity_from_game_report,
-    launch_content_ref_for_unmounted, launch_content_ref_for_zipped_cartridge,
-    launch_content_ref_from_archive_record,
+    MOUNTED_ARCHIVE_PROVENANCE, ZIPPED_CARTRIDGE_PROVENANCE, canonical_identity_from_game_report,
+    is_staged_provenance, launch_content_ref_for_mounted_archive, launch_content_ref_for_unmounted,
+    launch_content_ref_for_zipped_cartridge, launch_content_ref_from_archive_record,
 };
 pub use evidence_freshness::{
     EvidenceFreshness, INSPECTION_INCOMPLETE_REASON, canonical_identity_for_saved_report,
@@ -614,8 +625,8 @@ pub use vita3k_installed::{
 };
 pub use vita3k_library::{
     Vita3kLibraryLaunchError, Vita3kLibraryLaunchRequest, Vita3kLibraryResolution, VpkEvidence,
-    VpkRefusal, VpkRefusalKind, inspect_vpk, is_vpk, preflight_and_launch_vita3k_library,
-    resolve_vpk, resolve_vpk_against,
+    VpkRefusal, VpkRefusalKind, inspect_vpk, inspect_vpk_whole, is_vpk,
+    preflight_and_launch_vita3k_library, resolve_vpk, resolve_vpk_against,
 };
 pub use xemu_command::{
     XEMU_SUPPORTED_PLATFORM_ID, XemuCommand, XemuCommandPlan, XemuCommandSelection,

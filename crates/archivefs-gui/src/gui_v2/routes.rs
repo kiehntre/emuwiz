@@ -419,7 +419,7 @@ pub(super) fn family_children(family: FeatureFamily) -> Vec<FamilyAction> {
             action(
                 "quick-rename",
                 "Quick Rename",
-                "Rename verified games through the existing easy organisation workflow.",
+                "Rename files to their verified catalogue names after a preview.",
                 Route::QuickRename,
                 Easy,
             ),
@@ -790,11 +790,14 @@ pub(super) enum ToolPage {
     FolderCheck,
     Relocation,
     MemoryCards,
+    SaveManager,
+    SaveEditor,
     GameRecovery,
+    HexWorkshop,
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 28] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -819,7 +822,10 @@ impl ToolPage {
         Self::FolderCheck,
         Self::Relocation,
         Self::MemoryCards,
+        Self::SaveManager,
+        Self::SaveEditor,
         Self::GameRecovery,
+        Self::HexWorkshop,
     ];
 
     pub fn title(self) -> &'static str {
@@ -848,7 +854,10 @@ impl ToolPage {
             Self::FolderCheck => "Organise my games",
             Self::Relocation => "Move a game between library folders",
             Self::MemoryCards => "PlayStation memory cards",
+            Self::SaveManager => "Save Manager",
+            Self::SaveEditor => "Save Editor",
             Self::GameRecovery => "Game recovery",
+            Self::HexWorkshop => "Hex Workshop",
         }
     }
 
@@ -885,7 +894,7 @@ impl ToolPage {
                 "Preview one library source at a new folder without relocating anything."
             }
             Self::HomebrewBrowser => {
-                "Browse homebrew titles offline, or look up a GitHub repository's releases on request. Nothing is downloaded."
+                "Find homebrew games, download a checked selection of free ones, and play them."
             }
             Self::NetplayPreview => {
                 "Compare two manually supplied peer observations without connecting."
@@ -909,13 +918,22 @@ impl ToolPage {
                 "Identify every game by its content, then move games in the wrong system folder (or with no known system) after one preview and approval. Undo puts them back."
             }
             Self::Relocation => {
-                "Preview moving one game file to another library folder or drive, and see every recorded move with its true recovery state. Moving is disabled in this build."
+                "Move a game (with all its files) to another library folder or drive after one preview and approval. Recover or undo moves, and free up the space of kept originals."
+            }
+            Self::SaveManager => {
+                "Your PS1 and PS2 saves and save states by game: see what you have, back it up and export it, and restore a whole memory card from its backup. A card is replaced only after you confirm, with a backup and Undo."
+            }
+            Self::SaveEditor => {
+                "Change money, lives, items and other values in a saved game. You see every original and proposed value first; a replaced save is backed up and can be undone."
             }
             Self::MemoryCards => {
                 "See the saves on PS1 and PS2 memory cards, back a card up, and copy single saves in and out. A card is never changed: every result is a separate file."
             }
             Self::GameRecovery => {
                 "See why a game cannot start, with the evidence, and let EmuWiz prepare a verified playable copy where that is safe. Your game file is only read; a copy is made of new files after you confirm."
+            }
+            Self::HexWorkshop => {
+                "Look at the bytes and checksums of any ROM, save or file, change bytes on a copy, compare two files, and export the changes as a new file or an IPS or BPS patch. The original is only read."
             }
         }
     }
@@ -945,8 +963,9 @@ impl ToolPage {
             Self::OpenRct2 => Section::Games,
             Self::FolderCheck => Section::Games,
             Self::Relocation => Section::Games,
-            Self::MemoryCards => Section::Saves,
+            Self::MemoryCards | Self::SaveEditor | Self::SaveManager => Section::Saves,
             Self::GameRecovery => Section::Problems,
+            Self::HexWorkshop => Section::Mods,
         }
     }
 
@@ -974,8 +993,9 @@ impl ToolPage {
             Self::OpenRct2 => "Games & collection",
             Self::FolderCheck => "Games & collection",
             Self::Relocation => "Games & collection",
-            Self::MemoryCards => "Saves & States",
+            Self::MemoryCards | Self::SaveEditor | Self::SaveManager => "Saves & States",
             Self::GameRecovery => "Health & Recovery",
+            Self::HexWorkshop => "Tools",
         }
     }
 }
@@ -1001,12 +1021,18 @@ pub(super) enum Route {
     GameCheck(i64),
     /// Read-only comparison of the files in the game folders with the catalogue.
     LibraryFiles,
+    /// Systems confirmed once for whole folders, with bulk confirmation.
+    FolderSystems,
     /// A native page for a former legacy-only tool.
     Tool(ToolPage),
     Task {
         section: Section,
         game: i64,
     },
+    /// The Cheat Finder for one game ("Find a value myself"). Never saved
+    /// as a place to reopen: [`migrate_route`] turns it back into the
+    /// game's Mods & Cheats page, so reopening EmuWiz never starts a game.
+    CheatFinder(i64),
 }
 
 impl Route {
@@ -1017,12 +1043,14 @@ impl Route {
             Self::MameWorkflow => Section::Mame,
             Self::TosecInventory => Section::Dat,
             Self::Section(section) | Self::Task { section, .. } => *section,
+            Self::CheatFinder(_) => Section::Mods,
             Self::Game(_) => Section::Games,
             Self::ReviewIdentity(_) => Section::Check,
             Self::QuickRename => Section::Dat,
             Self::PlatformCheck(_) => Section::Check,
             Self::GameCheck(_) => Section::Check,
             Self::LibraryFiles => Section::Problems,
+            Self::FolderSystems => Section::Check,
             Self::Tool(tool) => tool.home(),
         }
     }
@@ -1032,6 +1060,7 @@ impl Route {
             Self::Game(id)
             | Self::ReviewIdentity(id)
             | Self::GameCheck(id)
+            | Self::CheatFinder(id)
             | Self::Task { game: id, .. } => Some(*id),
             _ => None,
         }
@@ -1044,6 +1073,7 @@ impl Route {
             Self::Game(_) => Self::Game(new),
             Self::ReviewIdentity(_) => Self::ReviewIdentity(new),
             Self::GameCheck(_) => Self::GameCheck(new),
+            Self::CheatFinder(_) => Self::CheatFinder(new),
             Self::Task { section, .. } => Self::Task {
                 section: *section,
                 game: new,
@@ -1065,6 +1095,17 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
     }
     if matches!(route, Route::QuickRename) {
         return vec!["DATs & Verification".into(), "Quick Rename".into()];
+    }
+    if matches!(route, Route::CheatFinder(_)) {
+        let mut labels = vec!["Cheats & Mods".to_string(), "Mods & Cheats".to_string()];
+        if let Some(game_title) = game_title.filter(|title| !title.trim().is_empty()) {
+            labels.push(game_title.to_string());
+        }
+        labels.push("Find a value".to_string());
+        return labels;
+    }
+    if matches!(route, Route::FolderSystems) {
+        return vec!["Check Games".into(), "Folder systems".into()];
     }
     if matches!(route, Route::LibraryFiles) {
         return vec!["Problems & Repair".into(), "Library files check".into()];
@@ -1173,10 +1214,14 @@ mod tests {
 /// Migrate routes written by the pre-retirement shell.  `Advanced` used to
 /// be the normal DAT page; it now intentionally names the specialist escape.
 pub(super) fn migrate_route(route: Route) -> Route {
-    if route == Route::Section(Section::Advanced) {
-        Route::Section(Section::Dat)
-    } else {
-        route
+    match route {
+        Route::Section(Section::Advanced) => Route::Section(Section::Dat),
+        // Reopening EmuWiz never starts a game: back to Mods & Cheats.
+        Route::CheatFinder(game) => Route::Task {
+            section: Section::Mods,
+            game,
+        },
+        route => route,
     }
 }
 

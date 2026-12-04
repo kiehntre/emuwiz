@@ -645,7 +645,20 @@ pub(super) fn spawn_test_process(executable: &str, arguments: &[&str]) -> Launch
             content_path: PathBuf::from("/library/Game.bin"),
         },
     };
-    spawn_retroarch(command).expect("spawning the fixture test process must succeed")
+    // Executing a just-written fixture can race other test threads' forks
+    // (ETXTBSY, issue #479); the process never started then, so it is tried
+    // again, as in identity_source/providers/mame/tests.rs.
+    for attempt in 0..8 {
+        match spawn_retroarch(command.clone()) {
+            Err(archivefs_core::launch::execution::LaunchSpawnError::Spawn(error))
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 7 =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            other => return other.expect("spawning the fixture test process must succeed"),
+        }
+    }
+    unreachable!()
 }
 
 pub(super) fn wait_until_exited(process: &mut LaunchedRetroArchProcess) {

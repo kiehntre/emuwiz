@@ -143,3 +143,37 @@ fn shared_start_refuses_duplicates_even_after_selection_changes() {
     assert!(state.is_active());
     drop(sender);
 }
+
+/// Both Amiga launchers read a WHDLoad package again at Play. An unchanged one
+/// reaches the launcher's own preflight, which refuses this synthetic request.
+#[test]
+fn a_package_replaced_after_readiness_is_refused_at_play() {
+    use crate::emulator_setup::media_checks::{self, tests as checks};
+    for emulator in [AmigaEmulatorKind::Amiberry, AmigaEmulatorKind::FsUae] {
+        for replaced in [false, true] {
+            checks::while_drawing(move || {
+                let dir = tempfile::tempdir().unwrap();
+                let package = dir.path().join("game.lha");
+                std::fs::write(&package, b"a WHDLoad package").unwrap();
+                checks::until_known(|| media_checks::facts(&package));
+                if replaced {
+                    checks::replace(&package);
+                }
+                let mut request = request();
+                request.profile.emulator = emulator;
+                request.target.as_mut().unwrap().package_path = package;
+                let mut state = AmigaWHDLoadLaunchState::default();
+                state.start(request);
+                for _ in 0..500 {
+                    state.poll();
+                    if let Some(refusal) = state.failure_detail() {
+                        assert_eq!(refusal == media_checks::CHANGED_SINCE_CHECKED, replaced);
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                panic!("no answer");
+            });
+        }
+    }
+}

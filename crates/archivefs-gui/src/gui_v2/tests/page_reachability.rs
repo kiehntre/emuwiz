@@ -110,3 +110,71 @@ pub(in crate::gui_v2) fn scroll_to_text(
         text(&frame(context, app, size))
     );
 }
+
+#[test]
+fn organise_my_games_reaches_its_last_results_section_from_the_page() {
+    // RC 72d9abda: the results sat in a scroll area nested inside the page
+    // scroll and only got the viewport left below the page text, so turning
+    // the wheel over the page stopped before the Probable rows. Scroll the way
+    // a user does, with the pointer in the middle of the page.
+    use archivefs_core::folder_platform_check::{Finding, Tier};
+    let finding = |id: i64, tier: Tier| Finding {
+        archive_id: id,
+        title: format!("Game {id}"),
+        path: format!("/library/nes/Game {id}.gbc").into(),
+        folder: "/library/nes".into(),
+        assigned: "NES".into(),
+        assigned_source: Some("folder_alias".into()),
+        tier,
+        detected: "Game Boy".into(),
+        lines: vec!["Catalogue X version 1: entry \"E\", SHA-1 ab.".into()],
+        has_unh: false,
+    };
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.router.current = Route::Tool(super::super::routes::ToolPage::FolderCheck);
+    app.folder_check.findings = vec![
+        finding(1, Tier::Confirmed),
+        finding(2, Tier::Confirmed),
+        finding(3, Tier::Confirmed),
+        finding(4, Tier::Probable),
+        finding(5, Tier::Probable),
+    ];
+    let size = [1280.0, 720.0];
+    let wanted = "Probable (heuristic) (2)";
+    context.style_mut(|style| style.debug.warn_if_rect_changes_id = false);
+    let middle = egui::pos2(size[0] / 2.0, size[1] / 2.0);
+    for _ in 0..40 {
+        let output = frame(&context, &mut app, size);
+        assert_viewport_is(&context, &output, size);
+        if visible_text(&output, wanted) {
+            return;
+        }
+        for phase in [
+            egui::TouchPhase::Start,
+            egui::TouchPhase::Move,
+            egui::TouchPhase::End,
+        ] {
+            let delta = if phase == egui::TouchPhase::Move {
+                -120.0
+            } else {
+                0.0
+            };
+            frame_with(
+                &context,
+                &mut app,
+                size,
+                vec![
+                    egui::Event::PointerMoved(middle),
+                    egui::Event::MouseWheel {
+                        phase,
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, delta),
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+    }
+    panic!("{wanted} never became visible scrolling the page at {size:?}");
+}

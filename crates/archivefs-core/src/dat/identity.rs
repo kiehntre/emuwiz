@@ -424,11 +424,15 @@ pub fn negative_dat_result_applies(
 /// game's system: every matched file confirmed by SHA-256 or SHA-1. MD5
 /// alone (for any file of the match) is not; CRC32 never reaches an exact
 /// label. Labels are the audit's own (`"SHA-1"`, `"SHA-256/SHA-1"`, ...).
+/// A CHD disc matched on every track's SHA-1 (`"track-sha1"`, a label of its
+/// own, never combined with others) is as strong: its tracks are the files
+/// the catalogue lists.
 pub fn identifies_by_strong_hash(algorithm: &str) -> bool {
-    !algorithm.is_empty()
-        && algorithm
-            .split('/')
-            .all(|part| matches!(part, "SHA-256" | "SHA-1"))
+    algorithm == super::chd_track_audit::TRACK_SHA1
+        || (!algorithm.is_empty()
+            && algorithm
+                .split('/')
+                .all(|part| matches!(part, "SHA-256" | "SHA-1")))
 }
 
 /// Why a result was not saved for a game ([`dat_result_platform_refusal`]).
@@ -717,6 +721,12 @@ fn header_segments(text: &str) -> Vec<String> {
 ///    while a single generic word (`"Commodore"`, `"Software"`) is never
 ///    trimmed down to nothing and invented into a platform.
 fn resolve_segment(segment: &str) -> Option<&'static str> {
+    // A reviewed TOSEC system ("MSX MSX2") names one machine; trimming its
+    // last word would name a different one ("MSX").
+    if let Some(platform) = crate::dat::catalogue_recognition::reviewed_tosec_system(segment.trim())
+    {
+        return Some(platform);
+    }
     if let Some(platform) = platform_for_alias(segment) {
         return Some(platform.id);
     }

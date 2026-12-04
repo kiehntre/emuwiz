@@ -3,6 +3,7 @@ members = [
     "crates/archivefs-core",
     "crates/archivefs-cli",
     "crates/archivefs-gui",
+    "crates/archivefs-memscan",
 ]
 resolver = "2"
 # Vendored dependency security patches; neither is a workspace member.

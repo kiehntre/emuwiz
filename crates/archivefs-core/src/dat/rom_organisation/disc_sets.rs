@@ -113,7 +113,7 @@ pub(crate) fn is_plain_reference(name: &str) -> bool {
 }
 
 /// The references of one sheet, read without following a link, bounded.
-fn read_references(sheet: &Path, kind: SheetKind) -> Result<Vec<String>, String> {
+pub(crate) fn read_references(sheet: &Path, kind: SheetKind) -> Result<Vec<String>, String> {
     let name = display_name(sheet);
     let metadata = std::fs::symlink_metadata(sheet)
         .map_err(|error| format!("{name} could not be read ({error})"))?;

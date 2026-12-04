@@ -28,6 +28,7 @@ use super::library_verification::{
 };
 use super::sources::DatSourceKind;
 use super::sources::audit_run::DatAuditProgress;
+use super::sources::audit_targets::{RemoteCount, remote_cost};
 use crate::Database;
 use crate::database::SavedDatEvidenceStatus;
 use crate::safe_read::TrustedRoots;
@@ -45,6 +46,9 @@ pub struct ReauditItem {
     /// Why the saved result is not current; `None` for a game with no saved
     /// result yet (first-time matching, [`plan_first_matching`]).
     pub status: Option<SavedDatEvidenceStatus>,
+    /// On network or archive-mounted storage, planned because the person
+    /// asked for such games (all of them, or this one).
+    pub remote: bool,
 }
 
 /// Rows that can be checked together: one catalogue, one system.
@@ -99,6 +103,10 @@ pub enum ReauditBlock {
     /// The person limited this run to fewer games; this one waits for the
     /// next run.
     LeftOutOfThisRun,
+    /// The file is on network or archive-mounted storage, which a check of
+    /// many games does not read unless the person includes such games. A
+    /// check of that one game reads it.
+    RemoteStorage,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +116,7 @@ pub struct ReauditBlocked {
     pub path: PathBuf,
     pub saved_verdict: String,
     pub status: Option<SavedDatEvidenceStatus>,
+    pub size_bytes: Option<u64>,
     pub block: ReauditBlock,
 }
 
@@ -142,6 +151,9 @@ pub struct ReauditTally {
     /// Could be checked, but not now: the catalogue is unavailable, the
     /// game's system is not known, or the file cannot be reached.
     pub skipped: usize,
+    /// Those of `skipped` that are only left out because they are on network
+    /// or archive-mounted storage.
+    pub skipped_remote: usize,
     /// What a check will read: saved results that lost their proof, for a
     /// game whose system the catalogue covers.
     pub eligible: usize,
@@ -176,6 +188,41 @@ impl ReauditPlan {
             .count()
     }
 
+    /// Games left out only because they are on network or archive-mounted
+    /// storage, and the size of reading them. Not failed, not unmatched.
+    pub fn remote_skipped(&self) -> RemoteCount {
+        // A game can have results from several catalogues; it is one game.
+        let mut games = BTreeMap::new();
+        for blocked in &self.blocked {
+            if blocked.block == ReauditBlock::RemoteStorage {
+                games.insert(blocked.archive_id, blocked.size_bytes.unwrap_or(0));
+            }
+        }
+        RemoteCount {
+            games: games.len(),
+            bytes: games.values().sum(),
+        }
+    }
+
+    /// Games on such storage this plan reads, and how much: what the
+    /// person has to confirm. Matching against a set of catalogues can read
+    /// a game twice for each of them (once to compare, once to save).
+    pub fn remote_included(&self) -> RemoteCount {
+        let mut games = BTreeSet::new();
+        let mut bytes = 0u64;
+        for group in &self.groups {
+            let reads = (2 * group.pool.len() as u64).max(1);
+            for item in group.items.iter().filter(|item| item.remote) {
+                games.insert(item.archive_id);
+                bytes = bytes.saturating_add(item.size_bytes.unwrap_or(0).saturating_mul(reads));
+            }
+        }
+        RemoteCount {
+            games: games.len(),
+            bytes,
+        }
+    }
+
     /// Saved results that cannot be checked now, for a reason that can change.
     pub fn skipped(&self) -> usize {
         self.blocked.len() - self.not_applicable()
@@ -188,6 +235,12 @@ impl ReauditPlan {
             current: self.current,
             not_applicable: self.not_applicable(),
             skipped: self.skipped(),
+            // Saved results here, like the other counts; a game can have several.
+            skipped_remote: self
+                .blocked
+                .iter()
+                .filter(|blocked| blocked.block == ReauditBlock::RemoteStorage)
+                .count(),
             eligible: self.games(),
             not_reached: self.games(),
             ..Default::default()
@@ -233,6 +286,7 @@ impl ReauditPlan {
                     path: item.path,
                     saved_verdict: item.saved_verdict,
                     status: item.status,
+                    size_bytes: item.size_bytes,
                     block: ReauditBlock::LeftOutOfThisRun,
                 });
             }
@@ -243,17 +297,79 @@ impl ReauditPlan {
     }
 }
 
+impl ReauditPlan {
+    /// For automatic runs: drops the saved rows whose last re-check saved
+    /// nothing and that [`prior_attempt`] says not to read again yet, with the
+    /// file unchanged since. Returns (settled, retry later). A catalogue set's
+    /// digest is not known here, so its rows are only ever held back for a
+    /// day, never as settled.
+    pub fn for_automatic_run(
+        &mut self,
+        database_path: &Path,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+    ) -> Result<(usize, usize), String> {
+        let notes: HashMap<(i64, String), crate::database::DatRecheckAttempt> =
+            Database::open_read_only(database_path)
+                .and_then(|db| db.dat_recheck_attempts())
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|note| ((note.archive_id, note.dat_source_id.clone()), note))
+                .collect();
+        let now_unix = crate::retroachievements::now_unix_seconds();
+        let (mut settled, mut later) = (0, 0);
+        for group in &mut self.groups {
+            let sha = catalogues
+                .get(&group.source_id)
+                .and_then(|catalogue| catalogue.sha256.as_deref());
+            let source_id = group.source_id.clone();
+            group.items.retain(|item| {
+                match notes
+                    .get(&(item.archive_id, source_id.clone()))
+                    .and_then(|note| prior_attempt(note, sha, &item.path, now_unix))
+                {
+                    Some(PriorAttempt::Settled) => settled += 1,
+                    Some(PriorAttempt::RetryLater) => later += 1,
+                    Some(PriorAttempt::RetryDue) | None => return true,
+                }
+                false
+            });
+        }
+        self.groups.retain(|group| !group.items.is_empty());
+        Ok((settled, later))
+    }
+}
+
 /// Lists the saved rows that are not current evidence and groups the ones a
 /// check can cover. Opens the library read-only; reads no game content.
+/// Games on network or archive-mounted storage are left out
+/// ([`ReauditPlan::remote_skipped`]).
 pub fn plan_reaudit(
     database_path: &Path,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
+) -> Result<ReauditPlan, String> {
+    plan_reaudit_of(database_path, catalogues, false)
+}
+
+/// [`plan_reaudit`] with the games on network and archive-mounted storage.
+/// Running it reads them, so it is only for a person who was shown
+/// [`ReauditPlan::remote_included`] and confirmed it.
+pub fn plan_reaudit_with_remote(
+    database_path: &Path,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+) -> Result<ReauditPlan, String> {
+    plan_reaudit_of(database_path, catalogues, true)
+}
+
+fn plan_reaudit_of(
+    database_path: &Path,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    include_remote: bool,
 ) -> Result<ReauditPlan, String> {
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let rows = db
         .saved_dat_evidence_status(catalogues)
         .map_err(|e| e.to_string())?;
-    Ok(plan_from_rows(rows, catalogues))
+    Ok(plan_from_rows(rows, catalogues, include_remote))
 }
 
 /// [`plan_reaudit`] for one library game: its own saved rows only.
@@ -266,12 +382,13 @@ pub fn plan_reaudit_for_game(
     let rows = db
         .saved_dat_evidence_status_for(catalogues, archive_id)
         .map_err(|e| e.to_string())?;
-    Ok(plan_from_rows(rows, catalogues))
+    Ok(plan_from_rows(rows, catalogues, true))
 }
 
 fn plan_from_rows(
     rows: Vec<crate::database::SavedDatEvidenceRow>,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
+    include_remote: bool,
 ) -> ReauditPlan {
     let mut plan = ReauditPlan {
         saved_rows: rows.len(),
@@ -289,7 +406,7 @@ fn plan_from_rows(
             S::DoesNotApply => Some(ReauditBlock::DoesNotApply),
             S::FileUnavailable => Some(ReauditBlock::FileUnavailable),
             S::CatalogueUnavailable => Some(ReauditBlock::CatalogueUnavailable),
-            S::MissingProof | S::FileChanged | S::CatalogueChanged => None,
+            S::ContentUnconfirmed | S::MissingProof | S::FileChanged | S::CatalogueChanged => None,
         };
         let block = block.or_else(|| {
             catalogue
@@ -303,11 +420,18 @@ fn plan_from_rows(
         let block = block.or(platform.is_none().then_some(ReauditBlock::SystemUnknown));
         // Disconnected storage or a deleted file: nothing can be read now, and
         // the saved row is left exactly as it is.
-        let block = block.or_else(|| {
-            std::fs::symlink_metadata(&row.path)
-                .is_err()
-                .then_some(ReauditBlock::FileUnavailable)
-        });
+        let on_disk = std::fs::symlink_metadata(&row.path).ok();
+        let block = block.or(on_disk.is_none().then_some(ReauditBlock::FileUnavailable));
+        let size_bytes = row.size_bytes.or(on_disk.map(|m| m.len()));
+        // Last, so what is left out here is exactly what including it reads.
+        // A local disc sheet with a remote track is a remote read too.
+        let cost = block
+            .is_none()
+            .then(|| remote_cost(&row.path, include_remote))
+            .flatten();
+        let remote = cost.is_some();
+        let size_bytes = cost.or(size_bytes);
+        let block = block.or((remote && !include_remote).then_some(ReauditBlock::RemoteStorage));
         if let Some(block) = block {
             plan.blocked.push(ReauditBlocked {
                 archive_id: row.archive_id,
@@ -315,6 +439,7 @@ fn plan_from_rows(
                 path: row.path,
                 saved_verdict: row.saved_verdict,
                 status: Some(row.status),
+                size_bytes,
                 block,
             });
             continue;
@@ -325,9 +450,10 @@ fn plan_from_rows(
             .push(ReauditItem {
                 archive_id: row.archive_id,
                 path: row.path,
-                size_bytes: row.size_bytes,
+                size_bytes,
                 saved_verdict: row.saved_verdict,
                 status: Some(row.status),
+                remote,
             });
     }
     plan.groups = groups
@@ -361,6 +487,23 @@ pub enum FirstMatchWait {
     CatalogueUnusable(String),
     /// The file is missing or its storage is not connected.
     FileUnavailable,
+    /// The file is on network or archive-mounted storage, which a check of
+    /// many games does not read unless the person includes such games.
+    RemoteStorage,
+}
+
+/// Which games first-time matching looks at.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FirstMatchScope<'a> {
+    /// Canonical platform id; games of every other system, and games with no
+    /// known system, are not looked at and not counted anywhere.
+    pub platform: Option<&'a str>,
+    /// Only this library game. The person chose it, so it is read wherever
+    /// it is, and although an earlier run listed it in no catalogue.
+    pub game: Option<i64>,
+    /// Plan games on network and archive-mounted storage too: only for a
+    /// person who then confirms [`ReauditPlan::remote_included`].
+    pub include_remote: bool,
 }
 
 /// Games that wait for the same reason on the same system.
@@ -390,12 +533,21 @@ pub struct FirstMatchPlan {
     /// catalogue bytes without saving a result. A limited run takes them
     /// last, so it always reaches games never tried.
     pub retry: BTreeSet<i64>,
+    /// Of [`Self::retry`]: games whose earlier answer was definitive
+    /// ([`PriorAttempt::Settled`]).
+    pub settled_before: BTreeSet<i64>,
+    /// Of [`Self::retry`]: games that failed for a reason that can pass, too
+    /// recently to try again automatically ([`PriorAttempt::RetryLater`]).
+    pub retry_later: BTreeSet<i64>,
     /// Games without a saved result that cannot be matched now, by system
     /// and reason, in a stable order.
     pub waiting: Vec<FirstMatchWaiting>,
     /// Games already checked against every catalogue of their system's
     /// current catalogue set and listed in none, unchanged since. Not read.
     pub not_listed: usize,
+    /// The [`FirstMatchWait::RemoteStorage`] games, and the size of reading
+    /// them. Not failed, not unmatched.
+    pub remote_skipped: RemoteCount,
     /// Catalogues installed for a system that the check cannot use for it
     /// (not a game list for that system, say), with why: `(system,
     /// catalogue, reason)`. The rest of the system's catalogues are used.
@@ -441,6 +593,7 @@ impl FirstMatchPlan {
                         path: item.path,
                         saved_verdict: item.saved_verdict,
                         status: item.status,
+                        size_bytes: item.size_bytes,
                         block: ReauditBlock::LeftOutOfThisRun,
                     });
                 }
@@ -454,7 +607,28 @@ impl FirstMatchPlan {
             .flat_map(|group| group.items.iter().map(|item| item.archive_id))
             .collect();
         self.retry.retain(|id| planned.contains(id));
+        self.settled_before.retain(|id| planned.contains(id));
+        self.retry_later.retain(|id| planned.contains(id));
         self
+    }
+
+    /// For automatic runs: drops the games an earlier run already answered
+    /// definitively against these catalogue bytes, and the ones that failed
+    /// for a reason that can pass less than a day ago; both with the file
+    /// unchanged since. Returns how many of each. A person's own check reads
+    /// them all.
+    pub fn for_automatic_run(&mut self) -> (usize, usize) {
+        let settled = std::mem::take(&mut self.settled_before);
+        let later = std::mem::take(&mut self.retry_later);
+        for group in &mut self.plan.groups {
+            group.items.retain(|item| {
+                !settled.contains(&item.archive_id) && !later.contains(&item.archive_id)
+            });
+        }
+        self.plan.groups.retain(|group| !group.items.is_empty());
+        self.retry
+            .retain(|id| !settled.contains(id) && !later.contains(id));
+        (settled.len(), later.len())
     }
 
     /// Games left out of this run by a limit.
@@ -486,19 +660,51 @@ pub fn plan_first_matching(
     for_platform: &dyn Fn(&str) -> Result<ResolvedCatalogue, CatalogueResolveError>,
     resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
 ) -> Result<FirstMatchPlan, String> {
+    plan_first_matching_for(database_path, catalogues, for_platform, resolve, None)
+}
+
+/// [`plan_first_matching`] limited to one system: `only` is a canonical
+/// platform id ([`crate::canonical_platform_for_alias`]). Games of every
+/// other system, and games with no known system, are not looked at and are
+/// not counted anywhere in the plan, so the plan describes that system
+/// alone. `None` is exactly [`plan_first_matching`].
+pub fn plan_first_matching_for(
+    database_path: &Path,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    for_platform: &dyn Fn(&str) -> Result<ResolvedCatalogue, CatalogueResolveError>,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    only: Option<&str>,
+) -> Result<FirstMatchPlan, String> {
+    plan_first_matching_in(
+        database_path,
+        catalogues,
+        for_platform,
+        resolve,
+        FirstMatchScope {
+            platform: only,
+            ..Default::default()
+        },
+    )
+}
+
+/// [`plan_first_matching`] for the games `scope` names.
+pub fn plan_first_matching_in(
+    database_path: &Path,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    for_platform: &dyn Fn(&str) -> Result<ResolvedCatalogue, CatalogueResolveError>,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    scope: FirstMatchScope<'_>,
+) -> Result<FirstMatchPlan, String> {
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let saved = db.saved_dat_result_sources().map_err(|e| e.to_string())?;
-    // (game, catalogue, catalogue digest) a previous run tried and saved
-    // nothing for.
-    let tried: BTreeSet<(i64, String, String)> = db
+    // (game, catalogue): what a previous run that saved nothing found.
+    let tried: HashMap<(i64, String), crate::database::DatRecheckAttempt> = db
         .dat_recheck_attempts()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter_map(|note| {
-            note.catalogue_sha256
-                .map(|sha| (note.archive_id, note.dat_source_id, sha))
-        })
+        .map(|note| ((note.archive_id, note.dat_source_id.clone()), note))
         .collect();
+    let now_unix = crate::retroachievements::now_unix_seconds();
     let not_listed = db.catalogue_set_no_matches().map_err(|e| e.to_string())?;
     let mut archives = db.load_archives().map_err(|e| e.to_string())?;
     archives.sort_by_key(|archive| archive.id);
@@ -507,6 +713,15 @@ pub fn plan_first_matching(
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
     let mut waiting: BTreeMap<(Option<String>, FirstMatchWait), usize> = BTreeMap::new();
     for archive in archives {
+        let platform = archive
+            .platform
+            .as_deref()
+            .and_then(crate::canonical_platform_for_alias);
+        if scope.platform.is_some_and(|only| platform != Some(only))
+            || scope.game.is_some_and(|only| archive.id != only)
+        {
+            continue;
+        }
         let saved_here = saved.get(&archive.id);
         // A game with any saved result that cannot be planned now is left to
         // the re-check; it is not "waiting" for a first match.
@@ -517,10 +732,6 @@ pub fn plan_first_matching(
                 *waiting.entry(key).or_insert(0) += 1;
             }
         };
-        let platform = archive
-            .platform
-            .as_deref()
-            .and_then(crate::canonical_platform_for_alias);
         let Some(platform) = platform else {
             wait((None, FirstMatchWait::SystemUnknown));
             continue;
@@ -561,15 +772,15 @@ pub fn plan_first_matching(
         }
         // Disconnected storage, a deleted file, or a row the last scan found
         // missing: nothing can be read now.
-        if archive.last_verified_missing_at.is_some()
-            || std::fs::symlink_metadata(&archive.absolute_path).is_err()
-        {
+        let on_disk = std::fs::symlink_metadata(&archive.absolute_path).ok();
+        if archive.last_verified_missing_at.is_some() || on_disk.is_none() {
             wait((Some(platform.to_string()), FirstMatchWait::FileUnavailable));
             continue;
         }
         // Read against this very catalogue set before, listed in none, and
         // nothing about the game, its system or the set has changed since.
         if !pool.is_empty()
+            && scope.game.is_none()
             && not_listed.get(&archive.id).is_some_and(|record| {
                 record.holds(
                     &archive.absolute_path,
@@ -583,11 +794,33 @@ pub fn plan_first_matching(
             first.not_listed += 1;
             continue;
         }
+        // Last, so what is left out here is exactly what including it reads.
+        let include_remote = scope.include_remote || scope.game.is_some();
+        let cost = remote_cost(&archive.absolute_path, include_remote);
+        let remote = cost.is_some();
+        let size_bytes = cost.or(archive.size_bytes).or(on_disk.map(|m| m.len()));
+        if remote && !include_remote {
+            first.remote_skipped.add(size_bytes.unwrap_or(0));
+            *waiting
+                .entry((Some(platform.to_string()), FirstMatchWait::RemoteStorage))
+                .or_insert(0) += 1;
+            continue;
+        }
         if saved_here.is_some() {
             first.checked_elsewhere += 1;
         }
-        if tried.contains(&(archive.id, source_id.clone(), catalogue_sha)) {
+        if let Some(prior) = tried
+            .get(&(archive.id, source_id.clone()))
+            .and_then(|note| {
+                prior_attempt(note, Some(&catalogue_sha), &archive.absolute_path, now_unix)
+            })
+        {
             first.retry.insert(archive.id);
+            match prior {
+                PriorAttempt::Settled => first.settled_before.insert(archive.id),
+                PriorAttempt::RetryLater => first.retry_later.insert(archive.id),
+                PriorAttempt::RetryDue => false,
+            };
         }
         groups
             .entry((source_id, platform))
@@ -596,9 +829,10 @@ pub fn plan_first_matching(
             .push(ReauditItem {
                 archive_id: archive.id,
                 path: archive.absolute_path,
-                size_bytes: archive.size_bytes,
+                size_bytes,
                 saved_verdict: String::new(),
                 status: None,
+                remote,
             });
     }
     first.plan.groups = groups
@@ -819,6 +1053,12 @@ impl ReauditCatalogues {
     pub fn for_platform(&self, platform: &str) -> Result<ResolvedCatalogue, CatalogueResolveError> {
         super::catalogue_selection::resolve_catalogue_for_platform(platform, self.inputs())
     }
+
+    /// Catalogues set to a system that [`Self::for_platform`] leaves out
+    /// until they are validated: `(system, catalogue name)`.
+    pub fn needing_validation(&self) -> Vec<(String, String)> {
+        super::catalogue_selection::catalogues_needing_validation(self.inputs())
+    }
 }
 
 /// How much one set may hold. A set is the unit of work that is lost when a
@@ -892,14 +1132,24 @@ pub struct ReauditReport {
 impl ReauditReport {
     /// The counts after this run of `plan` (the plan that was run).
     pub fn tally(&self, plan: &ReauditPlan) -> ReauditTally {
+        let planned = plan.tally();
+        // Moved to remote storage since they were planned: skipped, not failed.
+        let remote = self
+            .not_checked
+            .iter()
+            .filter(|note| note.reason == super::library_verification::REMOTE_NOT_READ)
+            .count();
         ReauditTally {
+            eligible: planned.eligible.saturating_sub(remote),
+            skipped: planned.skipped + remote,
+            skipped_remote: planned.skipped_remote + remote,
             completed: self.verified + self.no_match + self.ambiguous,
             verified: self.verified,
             no_match: self.no_match,
             need_choice: self.ambiguous,
-            failed: self.not_checked.len(),
+            failed: self.not_checked.len() - remote,
             not_reached: self.not_reached,
-            ..plan.tally()
+            ..planned
         }
     }
 }
@@ -937,16 +1187,97 @@ pub enum ReauditProgress {
 /// Held for a whole run so two re-checks of one library never interleave.
 struct RunLock {
     _file: File,
+    background: bool,
+    path: PathBuf,
+}
+
+/// Per library (by its run-lock path): whether an automatic background run
+/// ([`run_reaudit_in_background`]) of this process holds the run lock, and
+/// how many runs someone asked for are waiting for it to let go. Keyed by
+/// library so a re-check of one library never stops a background run of
+/// another, and one background run ending never clears another's flag.
+#[derive(Default)]
+struct YieldState {
+    background_holding: bool,
+    foreground_waiting: usize,
+}
+static YIELD: std::sync::Mutex<Option<HashMap<PathBuf, YieldState>>> = std::sync::Mutex::new(None);
+/// How long a run someone asked for waits for a background run to stop.
+const FOREGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn with_yield<T>(lock_path: &Path, f: impl FnOnce(&mut YieldState) -> T) -> T {
+    let mut all = YIELD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let map = all.get_or_insert_with(HashMap::new);
+    let state = map.entry(lock_path.to_path_buf()).or_default();
+    let out = f(state);
+    if !state.background_holding && state.foreground_waiting == 0 {
+        map.remove(lock_path);
+    }
+    out
+}
+
+/// Whether a run someone asked for is waiting for this library's background
+/// run: that run should stop at once (its current set is given up, so
+/// nothing of it is saved) and try again later.
+pub fn background_yield_requested(database_path: &Path) -> bool {
+    RunLock::lock_path(database_path)
+        .is_ok_and(|path| with_yield(&path, |state| state.foreground_waiting > 0))
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        if self.background {
+            with_yield(&self.path, |state| state.background_holding = false);
+        }
+    }
 }
 
 impl RunLock {
-    fn acquire(database_path: &Path) -> Result<Self, String> {
+    fn lock_path(database_path: &Path) -> Result<PathBuf, String> {
         let mut name = database_path
             .file_name()
             .ok_or("The library database path has no file name.")?
             .to_os_string();
         name.push(".recheck.lock");
-        let path = database_path.with_file_name(name);
+        Ok(database_path.with_file_name(name))
+    }
+
+    /// A background run never waits. A run someone asked for waits (at most
+    /// [`FOREGROUND_WAIT`]) only for a background run of this process on the
+    /// same library, which stops as soon as it sees
+    /// [`background_yield_requested`]; any other holder is refused at once,
+    /// as before.
+    fn acquire_as(database_path: &Path, background: bool) -> Result<Self, String> {
+        let first = Self::acquire(database_path, background);
+        if first.is_ok() || background {
+            return first;
+        }
+        let path = Self::lock_path(database_path)?;
+        let waiting = with_yield(&path, |state| {
+            state.background_holding && {
+                state.foreground_waiting += 1;
+                true
+            }
+        });
+        if !waiting {
+            return first;
+        }
+        let deadline = std::time::Instant::now() + FOREGROUND_WAIT;
+        let result = loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let attempt = Self::acquire(database_path, false);
+            if attempt.is_ok() || std::time::Instant::now() >= deadline {
+                break attempt;
+            }
+        };
+        with_yield(&path, |state| state.foreground_waiting -= 1);
+        result
+    }
+
+    fn acquire(database_path: &Path, background: bool) -> Result<Self, String> {
+        let path = Self::lock_path(database_path)?;
         let file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -961,7 +1292,14 @@ impl RunLock {
                 "Another re-check of this library is already running. Nothing was checked.".into(),
             );
         }
-        Ok(Self { _file: file })
+        if background {
+            with_yield(&path, |state| state.background_holding = true);
+        }
+        Ok(Self {
+            _file: file,
+            background,
+            path,
+        })
     }
 }
 
@@ -984,6 +1322,18 @@ fn sets(items: &[ReauditItem], limits: ReauditLimits) -> Vec<&[ReauditItem]> {
         out.push(&items[start..]);
     }
     out
+}
+
+/// The rows on network or archive-mounted storage the plan was confirmed
+/// with. A row that is on such storage by the time it is read, but was not
+/// when it was planned, is skipped.
+fn remote_rows(group: &ReauditGroup) -> BTreeSet<i64> {
+    group
+        .items
+        .iter()
+        .filter(|item| item.remote)
+        .map(|item| item.archive_id)
+        .collect()
 }
 
 struct SetOutcome {
@@ -1026,6 +1376,11 @@ fn run_set(
         group_only: false,
         settled_notes: Vec::new(),
     };
+    let remote: BTreeSet<i64> = set
+        .iter()
+        .filter(|item| item.remote)
+        .map(|item| item.archive_id)
+        .collect();
     let mut plain_retry_used = false;
     loop {
         if rows.is_empty() {
@@ -1041,6 +1396,7 @@ fn run_set(
                 database_path.to_path_buf(),
                 group.platform.clone(),
                 rows.clone(),
+                remote_rows(group),
             )
         });
         let preview = match attempt {
@@ -1093,7 +1449,22 @@ fn run_set(
                     }
                     !(own || beside)
                 });
-                let retrying = dropped_now > 0 || !plain_retry_used;
+                // Never a second remote read the person did not confirm: when
+                // a file changed, only the local games are tried again.
+                let retrying = dropped_now > 0 || (remote.is_empty() && !plain_retry_used);
+                if dropped_now > 0 {
+                    rows.retain(|id, path| {
+                        let again = !remote.contains(id);
+                        if !again {
+                            outcome.dropped.push((
+                                *id,
+                                path.clone(),
+                                "Another file checked with it changed, so it was not read again; check it again later".into(),
+                            ));
+                        }
+                        again
+                    });
+                }
                 if dropped_now == 0 {
                     plain_retry_used = true;
                 }
@@ -1138,9 +1509,7 @@ impl Seen {
             | DatVerificationState::Conflicting { .. } => Self::Ambiguous,
             DatVerificationState::NoMatch => Self::NoMatch(Box::new(identity)),
             DatVerificationState::FilenameOnlyNotVerified => Self::NoEntry,
-            DatVerificationState::NoUsableEvidence => {
-                Self::Unsettled("no usable content evidence".into())
-            }
+            DatVerificationState::NoUsableEvidence => Self::Unsettled(NO_USABLE_EVIDENCE.into()),
         }
     }
 
@@ -1160,6 +1529,91 @@ impl Seen {
             Self::Unsettled(reason.to_string())
         }
     }
+}
+
+const LISTED_MORE_THAN_ONCE: &str = " lists it more than once, or only in part";
+const CATALOGUES_DISAGREE: &str = "The catalogues disagree: ";
+const ONLY_CRC_MATCH: &str = "Only a CRC match; not verified";
+const NO_CATALOGUE_DEFINITIVE: &str =
+    "No catalogue of the system could give a definitive result for it";
+const NO_USABLE_EVIDENCE: &str = "no usable content evidence";
+
+/// How long a game whose last check failed for a reason that can pass (a
+/// read error, storage, the file changing during the read, a catalogue that
+/// could not be read) waits before an automatic run tries it again. Each
+/// try records a new time, so an automatic run tries it at most once a day.
+pub const TEMPORARY_FAILURE_RETRY_AFTER_SECS: i64 = 24 * 60 * 60;
+
+/// What an earlier check that saved nothing means for reading a game again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorAttempt {
+    /// The answer was definitive (catalogues disagree, one lists it twice,
+    /// only a CRC match, formats or evidence the catalogue cannot settle):
+    /// the same file against the same catalogue bytes gives it again.
+    Settled,
+    /// The failure can pass, and it was less than a day ago.
+    RetryLater,
+    /// The failure can pass, and an automatic run may try it again now.
+    RetryDue,
+}
+
+/// Whether a saved reason is a definitive answer for unchanged inputs.
+/// Anything not named here counts as a failure that can pass, so a new
+/// reason is retried (at most daily), never given up on.
+fn reason_is_definitive(reason: &str) -> bool {
+    use super::library_verification::{
+        MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
+    };
+    [
+        NOT_IN_CATALOGUE_FORMATS,
+        MEMBERS_WITHOUT_RESULT,
+        NO_DEFINITIVE_RESULT,
+        ONLY_CRC_MATCH,
+        NO_CATALOGUE_DEFINITIVE,
+    ]
+    .contains(&reason)
+        || reason.starts_with(CATALOGUES_DISAGREE)
+        || reason.ends_with(LISTED_MORE_THAN_ONCE)
+        || (reason.starts_with("Not settled by ")
+            && reason.ends_with(&format!(": {NO_USABLE_EVIDENCE}")))
+}
+
+/// Whether the file at `path` changed (written, replaced, moved in) after
+/// `attempted_at` (`YYYY-MM-DDTHH:MM:SSZ`, which sorts as time). Metadata
+/// only; a file that cannot be looked at counts as changed.
+fn changed_since(path: &Path, attempted_at: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            crate::format_unix_timestamp_utc(meta.mtime().max(meta.ctime())).as_str() > attempted_at
+        }
+        Err(_) => true,
+    }
+}
+
+/// What `note` (an earlier check of the game at `path` that saved nothing)
+/// means now, or `None` when it no longer applies: other catalogue bytes, or
+/// the file changed since. `catalogue_sha256` is the digest the game would
+/// be read against now, when known; without it nothing counts as settled.
+pub fn prior_attempt(
+    note: &crate::database::DatRecheckAttempt,
+    catalogue_sha256: Option<&str>,
+    path: &Path,
+    now_unix: i64,
+) -> Option<PriorAttempt> {
+    let then = note.catalogue_sha256.as_deref()?;
+    if catalogue_sha256.is_some_and(|now| now != then) || changed_since(path, &note.attempted_at) {
+        return None;
+    }
+    if catalogue_sha256 == Some(then) && reason_is_definitive(&note.reason) {
+        return Some(PriorAttempt::Settled);
+    }
+    let due = crate::format_unix_timestamp_utc(now_unix - TEMPORARY_FAILURE_RETRY_AFTER_SECS);
+    Some(if note.attempted_at.as_str() > due.as_str() {
+        PriorAttempt::RetryLater
+    } else {
+        PriorAttempt::RetryDue
+    })
 }
 
 /// How one game of a set is settled from what every catalogue of its
@@ -1182,13 +1636,13 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         .enumerate()
         .find(|(_, s)| matches!(s, Seen::Unsettled(_)))
     {
+        if why == super::library_verification::REMOTE_NOT_READ {
+            return Settled::Unsettled(why.clone());
+        }
         return Settled::Unsettled(format!("Not settled by {}: {why}", names[index]));
     }
     if let Some(index) = seen.iter().position(|s| matches!(s, Seen::Ambiguous)) {
-        return Settled::Ambiguous(format!(
-            "{} lists it more than once, or only in part",
-            names[index]
-        ));
+        return Settled::Ambiguous(format!("{}{LISTED_MORE_THAN_ONCE}", names[index]));
     }
     let named: Vec<(usize, &Option<String>)> = seen
         .iter()
@@ -1200,9 +1654,9 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         })
         .collect();
     let distinct: BTreeSet<&Option<String>> = named.iter().map(|(_, name)| *name).collect();
-    if distinct.len() > 1 || distinct.contains(&None) {
+    if distinct.contains(&None) || (distinct.len() > 1 && !one_release(seen)) {
         return Settled::Ambiguous(format!(
-            "The catalogues disagree: {}",
+            "{CATALOGUES_DISAGREE}{}",
             named
                 .iter()
                 .map(|(index, name)| format!(
@@ -1222,7 +1676,7 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
             .map(|(index, _)| index)
             .collect();
         if verified.is_empty() {
-            return Settled::Unsettled("Only a CRC match; not verified".into());
+            return Settled::Unsettled(ONLY_CRC_MATCH.into());
         }
         // Every verifying catalogue must have read the same content from the
         // same file object.
@@ -1249,9 +1703,7 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         })
         .collect();
     let Some(first) = negatives.first() else {
-        return Settled::Unsettled(
-            "No catalogue of the system could give a definitive result for it".into(),
-        );
+        return Settled::Unsettled(NO_CATALOGUE_DEFINITIVE.into());
     };
     if first.audit_file.is_none() && first.disc_members.is_empty() {
         return Settled::Unsettled("The file read was not recorded; check it again".into());
@@ -1260,6 +1712,43 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         return Settled::Unsettled("The file changed while it was being checked".into());
     }
     Settled::NotListed(Box::new((*first).clone()))
+}
+
+/// Whether catalogues that use different names for a game name one release:
+/// every one of them matched the game by SHA-1 or SHA-256 and no two names
+/// contradict each other ([`compatible_release_names`]). Each catalogue's row
+/// keeps its own name. A weaker match or any contradiction (title, region,
+/// revision, hack, bad or alternate dump...) stays a disagreement; whether
+/// they all read the same content is checked by the caller.
+///
+/// [`compatible_release_names`]: super::release_names::compatible_release_names
+fn one_release(seen: &[Seen]) -> bool {
+    let mut names = Vec::new();
+    for answer in seen {
+        match answer {
+            Seen::Verified(identity) => {
+                let DatVerificationState::VerifiedSingleMatch { algorithm } =
+                    &identity.verification_state
+                else {
+                    return false;
+                };
+                let (true, Some(name)) = (
+                    ["SHA-1", "SHA-256"].contains(&algorithm.as_str()),
+                    identity.canonical.canonical_dat_name.as_deref(),
+                ) else {
+                    return false;
+                };
+                names.push(name);
+            }
+            Seen::Probable(_) => return false,
+            _ => {}
+        }
+    }
+    names.iter().enumerate().all(|(index, a)| {
+        names[index + 1..]
+            .iter()
+            .all(|b| super::release_names::compatible_release_names(a, b))
+    })
 }
 
 /// Whether two results were read from the same content of the same file
@@ -1376,6 +1865,7 @@ fn screen_pool(
                     database_path.to_path_buf(),
                     group.platform.clone(),
                     rows.clone(),
+                    remote_rows(group),
                     &library,
                 )
             })
@@ -1468,6 +1958,11 @@ fn run_pool_set(
         settled_notes: Vec::new(),
     };
     let names: Vec<String> = group.pool.iter().map(|c| c.display_name.clone()).collect();
+    let remote: BTreeSet<i64> = set
+        .iter()
+        .filter(|item| item.remote)
+        .map(|item| item.archive_id)
+        .collect();
     let mut plain_retry_used = false;
     let screen = loop {
         if rows.is_empty() {
@@ -1520,7 +2015,22 @@ fn run_pool_set(
                     !(own || beside)
                 });
                 let dropped_now = before - rows.len();
-                let retrying = dropped_now > 0 || !plain_retry_used;
+                // Never a second remote read the person did not confirm: when
+                // a file changed, only the local games are tried again.
+                let retrying = dropped_now > 0 || (remote.is_empty() && !plain_retry_used);
+                if dropped_now > 0 {
+                    rows.retain(|id, path| {
+                        let again = !remote.contains(id);
+                        if !again {
+                            outcome.dropped.push((
+                                *id,
+                                path.clone(),
+                                "Another file checked with it changed, so it was not read again; check it again later".into(),
+                            ));
+                        }
+                        again
+                    });
+                }
                 if dropped_now == 0 {
                     plain_retry_used = true;
                 }
@@ -1597,6 +2107,7 @@ fn run_pool_set(
                     database_path.to_path_buf(),
                     group.platform.clone(),
                     chosen.clone(),
+                    remote_rows(group),
                 )
             })
             .and_then(|preview| {
@@ -1715,7 +2226,56 @@ pub fn run_reaudit(
     limits: ReauditLimits,
     progress: &dyn Fn(ReauditProgress),
 ) -> Result<ReauditReport, String> {
-    let _lock = RunLock::acquire(database_path)?;
+    let lock = RunLock::acquire_as(database_path, false)?;
+    run_locked(
+        database_path,
+        plan,
+        resolve,
+        trusted,
+        cancel,
+        limits,
+        progress,
+        lock,
+    )
+}
+
+/// [`run_reaudit`] for automatic background identification
+/// ([`super::auto_identify`]): it never waits for the run lock, and a run
+/// someone asks for meanwhile waits for it to stop instead of being refused
+/// (the background run watches [`background_yield_requested`]).
+pub fn run_reaudit_in_background(
+    database_path: &Path,
+    plan: &ReauditPlan,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    limits: ReauditLimits,
+    progress: &dyn Fn(ReauditProgress),
+) -> Result<ReauditReport, String> {
+    let lock = RunLock::acquire_as(database_path, true)?;
+    run_locked(
+        database_path,
+        plan,
+        resolve,
+        trusted,
+        cancel,
+        limits,
+        progress,
+        lock,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_locked(
+    database_path: &Path,
+    plan: &ReauditPlan,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    limits: ReauditLimits,
+    progress: &dyn Fn(ReauditProgress),
+    _lock: RunLock,
+) -> Result<ReauditReport, String> {
     let planned = plan.games();
     let mut report = ReauditReport {
         planned,

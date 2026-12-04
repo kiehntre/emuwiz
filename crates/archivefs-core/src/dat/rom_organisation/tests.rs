@@ -399,6 +399,53 @@ fn case_only_destination_is_a_conflict() {
     assert_eq!(plan.entries[0].status, OrganisationStatus::Conflict);
 }
 
+/// Stage B (owner 2026-11-26): a rename that only changes the case of a
+/// file's own name is not a conflict with that file. (Run on a
+/// case-sensitive temporary folder; on a case-insensitive one the live
+/// folder would hold only one name and the rename is still judged by name.)
+#[test]
+fn a_case_only_rename_does_not_conflict_with_its_own_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("psp");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("tetris dx (world).iso"), b"rom").unwrap();
+    let mut cand = candidate(
+        &folder,
+        "tetris dx (world).iso",
+        resolved("PSP", PlatformIdentitySource::Romm),
+    );
+    cand.canonical_name = Some("Tetris DX (World).iso".to_string());
+    let plan = plan_for(dir.path(), OrganisationMode::RenameInPlace, &[cand], 1);
+    assert_eq!(
+        plan.entries[0].status,
+        OrganisationStatus::Suggested,
+        "{:?}",
+        plan.entries[0].reason
+    );
+    assert_eq!(
+        plan.entries[0].destination_path,
+        folder.join("Tetris DX (World).iso")
+    );
+}
+
+/// A different file that differs only by case is still a conflict.
+#[test]
+fn a_genuine_case_sibling_is_still_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("psp");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("tetris dx (world).iso"), b"rom").unwrap();
+    std::fs::write(folder.join("TETRIS DX (WORLD).iso"), b"another file").unwrap();
+    let mut cand = candidate(
+        &folder,
+        "tetris dx (world).iso",
+        resolved("PSP", PlatformIdentitySource::Romm),
+    );
+    cand.canonical_name = Some("Tetris DX (World).iso".to_string());
+    let plan = plan_for(dir.path(), OrganisationMode::RenameInPlace, &[cand], 1);
+    assert_eq!(plan.entries[0].status, OrganisationStatus::Conflict);
+}
+
 #[test]
 fn two_plans_targeting_one_destination_are_conflicts() {
     let dir = tempfile::tempdir().unwrap();
@@ -1647,6 +1694,41 @@ fn a_changed_romm_mapping_does_not_invalidate_a_generic_plan() {
     let _ = changed_slug; // the new revalidate signature takes no slug source
     revalidate_organisation_plan(&plan, &dir.path().join("test.db"), &|_| None)
         .expect("a generic plan is not affected by a RomM mapping change");
+}
+
+/// Owner follow-up (audit shot 25): a destination that appears after the
+/// preview is named as such, not as a changed platform identity.
+#[test]
+fn a_destination_that_appears_after_preview_is_said_to_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("library");
+    std::fs::create_dir_all(&source).unwrap();
+    let source_file = source.join("Game.iso");
+    std::fs::write(&source_file, b"game").unwrap();
+    let db = db_with_assignment(dir.path(), &source_file, "PSP", "romm");
+    let plan = plan_from_live_db(
+        dir.path(),
+        &source_file,
+        &db,
+        OrganisationMode::MoveRealFile,
+        1,
+    );
+    let destination = plan.entries[0].destination_path.clone();
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    std::fs::write(&destination, b"sneaky").unwrap();
+    let database = dir.path().join("test.db");
+    let error = revalidate_organisation_plan(&plan, &database, &|_| None).unwrap_err();
+    assert!(error.contains("now exists"), "{error}");
+    assert!(
+        error.contains(&destination.display().to_string()),
+        "{error}"
+    );
+    assert!(!error.contains("platform identity"), "{error}");
+    assert_eq!(
+        super::transaction::revalidate_organisation_plan_per_entry(&plan, &database, &|_| None),
+        Err(error),
+        "the per-entry check says the same"
+    );
 }
 
 #[test]

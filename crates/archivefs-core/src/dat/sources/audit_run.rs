@@ -46,7 +46,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use super::audit_cache::{AuditCacheConfig, AuditCacheMetrics, AuditHashCache};
-use super::audit_targets::{AuditPopulation, AuditPopulationBasis, AuditTargets};
+use super::audit_targets::{AuditPopulation, AuditPopulationBasis, AuditTargets, RemoteFiles};
 use super::{DatSourceKind, validation};
 use crate::dat::archive::lha::{LhaError, LhaProvider};
 use crate::dat::archive::limits::{ArchiveLimits, MAX_ARCHIVE_RUN_LOGICAL_BYTES};
@@ -225,6 +225,12 @@ pub enum DatAuditError {
     NoCatalogue(String),
     /// There was nothing to compare.
     NothingToAudit(String),
+    /// Every file found is on network or archive-mounted storage, which a
+    /// check of many files does not read unless the person asks for it.
+    OnlyRemote {
+        files: usize,
+        bytes: u64,
+    },
     /// A DAT declared a packing-policy marker (e.g. RomVault's
     /// `<romvault forcepacking="..." />`) this crate does not recognise.
     /// Refused rather than guessed - see [`DatPackingPolicy::Unrecognized`].
@@ -243,6 +249,12 @@ impl std::fmt::Display for DatAuditError {
             Self::ScanPath(detail) => write!(f, "the folder could not be read: {detail}"),
             Self::NoCatalogue(detail) => write!(f, "no usable catalogue: {detail}"),
             Self::NothingToAudit(detail) => write!(f, "{detail}"),
+            Self::OnlyRemote { files, bytes } => write!(
+                f,
+                "nothing was read: all {files} files here ({:.2} GiB) are on network or \
+                 archive-mounted storage, which a check of many files skips",
+                *bytes as f64 / (1u64 << 30) as f64
+            ),
             Self::UnrecognizedPackingPolicy(value) => write!(
                 f,
                 "DAT declares an unrecognised packing policy (forcepacking=\"{value}\"); \
@@ -841,6 +853,48 @@ pub fn run_dat_audit_with_targets(
     if cancelled(cancel) {
         return Err(DatAuditError::Cancelled);
     }
+    // A CHD CD image against a Redump catalogue: every track is hashed as
+    // Redump hashed its `.bin` and the disc is judged as a whole (see
+    // `dat::chd_track_audit`). Other catalogues identify a CHD by its header
+    // (step 3.5), never by these track hashes.
+    let mut chd_known = std::collections::BTreeMap::new();
+    // Joined to the report only after the content and policy notes, which
+    // pair report entries with `known` evidence by position.
+    let mut chd_entries = Vec::new();
+    if catalogue_ecosystem == Some(DatEcosystem::Redump) {
+        let chds: Vec<&PathBuf> = scan
+            .files
+            .iter()
+            .filter(|path| path.to_str().is_some() && is_chd_path(path))
+            .collect();
+        for (at, path) in chds.iter().enumerate() {
+            on_progress(DatAuditProgress::Hashing {
+                index: at + 1,
+                total: chds.len(),
+                file_name: file_name_of(path),
+            });
+            let judged = crate::dat::chd_track_audit::audit_chd_tracks(
+                path,
+                trusted,
+                &catalogue_games,
+                &index,
+                cancel,
+                // Screening (a run-private hash cache) may reuse a recent read
+                // of the same unchanged disc; every other run reads it afresh.
+                matches!(cache_config, AuditCacheConfig::At(_)),
+            )
+            .map_err(|_| DatAuditError::Cancelled)?;
+            let local_path = path.to_string_lossy().into_owned();
+            chd_entries.push(AuditEntry {
+                local_path: local_path.clone(),
+                local_filename: file_name_of(path),
+                verdict: judged.verdict,
+            });
+            if let Some(hashes) = judged.hashes {
+                chd_known.insert(local_path, hashes);
+            }
+        }
+    }
     // `forcepacking="fileonly"` (see `DatPackingPolicy::FileOnly`): the
     // archive file itself is the hashed DAT item, already matched above
     // through `known`/`report` (loose-file evidence already includes each
@@ -983,6 +1037,10 @@ pub fn run_dat_audit_with_targets(
             &request.source_id,
         )
     });
+    if !chd_entries.is_empty() {
+        report.entries.extend(chd_entries);
+        report.summary = combined_summary(&report.entries);
+    }
 
     let outcome = DatAuditOutcome {
         source_id: request.source_id.clone(),
@@ -1028,6 +1086,7 @@ pub fn run_dat_audit_with_targets(
                     hashes.header_removal = Some(header_match);
                 }
             }
+            known_hashes.extend(chd_known);
             known_hashes
         },
         loose_discs,
@@ -1250,9 +1309,11 @@ fn collect_loose_file_evidence(
     if cancelled(cancel) {
         return Err(DatAuditError::Cancelled);
     }
-    let (scan, population) = match targets {
-        AuditTargets::FolderWalk | AuditTargets::FolderWalkGamesOnly => {
-            let skip_support = matches!(targets, AuditTargets::FolderWalkGamesOnly);
+    let (mut scan, mut population) = match targets {
+        AuditTargets::FolderWalk
+        | AuditTargets::FolderWalkGamesOnly
+        | AuditTargets::FolderWalkGamesOnlyWithRemote(_) => {
+            let skip_support = !matches!(targets, AuditTargets::FolderWalk);
             let scan = scan_local_files(scan_root, cancel, on_progress, skip_support)?;
             let population = AuditPopulation {
                 basis: AuditPopulationBasis::FolderWalk,
@@ -1279,14 +1340,56 @@ fn collect_loose_file_evidence(
                 catalogue_rows: catalogue.catalogue_rows,
                 catalogue_rows_unavailable: catalogue.catalogue_rows_unavailable,
                 companion_files: catalogue.companion_files,
-                support_files_skipped: 0,
+                ..AuditPopulation::default()
             };
             (scan, population)
         }
     };
+    // A check of many files never reads network or archive-mounted storage
+    // by itself. One file the person pointed at is their own choice.
+    let remote = match targets {
+        AuditTargets::Catalogue(catalogue) => catalogue.remote.clone(),
+        _ if scan_root.is_file() => RemoteFiles::Read,
+        AuditTargets::FolderWalkGamesOnlyWithRemote(count) => RemoteFiles::Confirmed(*count),
+        AuditTargets::FolderWalk | AuditTargets::FolderWalkGamesOnly => RemoteFiles::Skip,
+    };
+    if remote != RemoteFiles::Read {
+        let (kept, skipped): (Vec<PathBuf>, Vec<PathBuf>) =
+            scan.files.iter().cloned().partition(|path| {
+                // A disc sheet goes with its tracks: without one of them it
+                // could only be judged wrongly.
+                remote.allows(path)
+                    && crate::catalogue_reconciliation::descriptor_companions(path)
+                        .is_none_or(|(_, tracks)| tracks.iter().all(|track| remote.allows(track)))
+            });
+        let mut count = super::audit_targets::RemoteCount::default();
+        for path in &skipped {
+            count.add(
+                std::fs::metadata(path)
+                    .map_or(0, |m| super::audit_targets::read_volume(path, m.len())),
+            );
+        }
+        if remote != RemoteFiles::Confirmed(count) {
+            scan.files = kept;
+            population.remote_skipped = count.games;
+            population.remote_skipped_bytes = count.bytes;
+        }
+        if population.remote_skipped > 0 {
+            // What was not read says nothing about what is missing.
+            scan.scan_complete = false;
+            if scan.files.is_empty() {
+                return Err(DatAuditError::OnlyRemote {
+                    files: population.remote_skipped,
+                    bytes: population.remote_skipped_bytes,
+                });
+            }
+        }
+    }
     if scan.files.is_empty() {
         return Err(DatAuditError::NothingToAudit(match targets {
-            AuditTargets::FolderWalk | AuditTargets::FolderWalkGamesOnly => {
+            AuditTargets::FolderWalk
+            | AuditTargets::FolderWalkGamesOnly
+            | AuditTargets::FolderWalkGamesOnlyWithRemote(_) => {
                 format!("no files were found in {}", scan_root.display())
             }
             AuditTargets::Catalogue(catalogue) => format!(
@@ -3022,7 +3125,9 @@ fn audit_loose_cue_discs(
             Path::new(&entry.local_path)
                 .extension()
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"))
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("cue") || extension.eq_ignore_ascii_case("gdi")
+                })
         })
         .map(|entry| {
             let refused = |detail: String| LooseDiscAudit {
@@ -3032,12 +3137,19 @@ fn audit_loose_cue_discs(
                 detail: Some(detail),
             };
             let cue = Path::new(&entry.local_path);
-            let companions = match crate::ingestion::cue_bin::resolve_cue_all_files_lenient(cue) {
-                Ok(all) => match all.into_iter().collect::<Result<Vec<_>, _>>() {
-                    Ok(canonical) => canonical,
-                    Err(error) => return refused(error.to_string()),
-                },
-                Err(error) => return refused(error.to_string()),
+            let gdi = cue
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("gdi"));
+            let resolved = if gdi {
+                crate::ingestion::gdi::resolve_gdi_all_tracks(cue).map_err(|e| e.to_string())
+            } else {
+                crate::ingestion::cue_bin::resolve_cue_all_files_lenient(cue)
+                    .and_then(|all| all.into_iter().collect::<Result<Vec<_>, _>>())
+                    .map_err(|e| e.to_string())
+            };
+            let companions = match resolved {
+                Ok(canonical) => canonical,
+                Err(error) => return refused(error),
             };
             // The resolver returns canonical paths; audit entries use the
             // walk's spelling, so map back through the sheet's folder.
@@ -3087,7 +3199,7 @@ fn audit_loose_cue_discs(
             let disc = DatArchiveAudit {
                 archive_path: cue.to_path_buf(),
                 outer_identity: None,
-                format: "cue".into(),
+                format: if gdi { "gdi" } else { "cue" }.into(),
                 total_members: evidence.len(),
                 completion: ArchivePassCompletion::Complete,
                 members: evidence,

@@ -38,6 +38,15 @@ pub fn is_unverified_key(game_key: &str) -> bool {
     game_key.starts_with(UNVERIFIED_KEY_PREFIX)
 }
 
+/// The content part of an `unverified:<name>:<digest>` key: the same for
+/// the same bytes whatever the file is called, so a rename or move keeps
+/// anything stored by it. `None` for any other key.
+pub fn unverified_content_digest(game_key: &str) -> Option<&str> {
+    let rest = game_key.strip_prefix(UNVERIFIED_KEY_PREFIX)?;
+    let digest = rest.rsplit(':').next()?;
+    (digest.len() == 16 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
+}
+
 /// Readiness-time identity, cached by (path, size, mtime) so rebuilding the
 /// plan never re-reads the file. Preflight and spawn use [`zx_tape_identity_fresh`].
 pub fn zx_tape_identity(path: &Path) -> Option<ResolvedIdentity> {
@@ -347,8 +356,27 @@ pub fn media_system_evidence(path: &Path, platform_id: &str) -> MediaSystemEvide
             MediaSystemEvidence::Contradicts(SEGA_PICO_PLATFORM)
         };
     }
+    // Launch-only, as above: an IPF image lists the machines it is for.
+    if let Ok(Some(named)) = crate::ipf_info::read_ipf_platforms(path) {
+        if named.iter().flatten().any(|other| same(other)) {
+            return MediaSystemEvidence::Agrees;
+        }
+        // A machine this build does not map might be this one.
+        if let Some(other) = named
+            .iter()
+            .copied()
+            .collect::<Option<Vec<_>>>()
+            .and_then(|all| all.first().copied())
+        {
+            return MediaSystemEvidence::Contradicts(other);
+        }
+        return MediaSystemEvidence::Silent;
+    }
     // The file itself is the source root, so no folder alias can be read.
-    let report = detect_platform_report(&DetectionRequest::new(path, path).inspecting_content());
+    // Only signatures count below, so the folder is not listed either.
+    let mut request = DetectionRequest::new(path, path);
+    request.read_signatures = true;
+    let report = detect_platform_report(&request);
     let content: Vec<_> = report
         .evidence
         .iter()
@@ -395,7 +423,7 @@ fn cartridge_leading_bytes(path: &Path, platform_id: &str) -> Option<Vec<u8>> {
         if !is_loose_cartridge_platform(platform) {
             return None;
         }
-        let mut archive = zip::ZipArchive::new(file).ok()?;
+        let mut archive = crate::zip_open::open_zip(file).ok()?;
         let member = select_zip_cartridge_member(&mut archive, platform, &mut 0).ok()?;
         let entry = archive.by_index(member.index).ok()?;
         entry
@@ -434,7 +462,7 @@ fn names_sega_pico(bytes: &[u8]) -> bool {
 
 /// The machine a VICE `.crt` cartridge image declares in its 16-byte
 /// signature (VICE CRT format), or `None` for anything else.
-fn vice_crt_machine(path: &Path) -> Option<&'static str> {
+pub(crate) fn vice_crt_machine(path: &Path) -> Option<&'static str> {
     use std::io::Read;
     if !path
         .extension()
@@ -487,6 +515,27 @@ pub fn media_system_evidence_cached(path: &Path, platform_id: &str) -> MediaSyst
         guard.insert(key, answer);
     }
     answer
+}
+
+/// What the rules for a loose Spectrum file say about the one game inside an
+/// archive, read whole: a tape that passes the strict structural validator,
+/// or a snapshot its parser accepts in a format only the Spectrum uses. A
+/// `.tzx` is a container other systems' tapes use too; inside an archive it
+/// establishes nothing.
+pub(crate) fn spectrum_member_shows_system(name: &Path, bytes: &[u8]) -> bool {
+    let extension = name
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "tap" => validate_tap(bytes).is_ok(),
+        "z80" => {
+            format_only_this_system_uses(ZX_PLATFORM, "z80")
+                && crate::zx_spectrum_snapshot::parse_z80_snapshot(bytes).is_ok()
+        }
+        _ => false,
+    }
 }
 
 /// A strong, non-shared extension listed by this system and by no other.
@@ -547,7 +596,13 @@ pub fn platform_media_key_of_open_file(
 ) -> Option<String> {
     use std::io::{Seek, SeekFrom};
     let extension = path.extension()?.to_str()?;
-    if !platform_lists_extension(platform_id, extension) {
+    // An archive Play mounts for this system is keyed as it is stored; the
+    // game inside is held to its own key once mounted.
+    if !platform_lists_extension(platform_id, extension)
+        && !crate::archive_mount_stage::is_archive_mount_request(path, platform_id)
+        && !crate::zip_cartridge_stage::is_computer_archive(path, platform_id)
+        && !super::beebjit::is_zipped_disc(path, platform_id)
+    {
         return None;
     }
     file.seek(SeekFrom::Start(0)).ok()?;
@@ -683,6 +738,94 @@ mod platform_media_tests {
             media_system_evidence(&proper, "NES"),
             MediaSystemEvidence::Agrees
         );
+    }
+
+    /// The folder is not listed for this answer: what listing it adds was
+    /// never used, whatever lies beside the game.
+    #[test]
+    fn listing_the_folder_never_changed_the_media_answer() {
+        use crate::platform::detect::{DetectionRequest, DetectionSource, detect_platform_report};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dosbox.conf"),
+            "[autoexec]\nmount c .\nc:\ngame.exe\n",
+        )
+        .unwrap();
+        for platform in crate::platform::PLATFORMS {
+            for name in platform.layout.iter().flat_map(|rule| rule.any_of_files) {
+                let path = dir.path().join(name);
+                if !path.exists() {
+                    std::fs::write(path, "x").unwrap();
+                }
+            }
+        }
+        let mut games = vec![ines("Misfiled (USA).sfc", &dir), ines("Game.nes", &dir)];
+        for (name, bytes) in [
+            ("Disc.chd", vec![0u8; 4096]),
+            ("Disc.iso", vec![0u8; 64 * 1024]),
+            ("Rom.bin", vec![7u8; 4096]),
+            ("Game.exe", b"MZ".to_vec()),
+            ("Empty.md", Vec::new()),
+        ] {
+            games.push(dir.path().join(name));
+            std::fs::write(games.last().unwrap(), bytes).unwrap();
+        }
+        let (mut listed_something, mut signatures) = (false, 0);
+        for game in &games {
+            let listed =
+                detect_platform_report(&DetectionRequest::new(game, game).inspecting_content());
+            let mut request = DetectionRequest::new(game, game);
+            request.read_signatures = true;
+            let unlisted = detect_platform_report(&request);
+            let used = |report: &crate::platform::detect::PlatformDetectionReport| {
+                report
+                    .evidence
+                    .iter()
+                    .filter(|e| e.source == DetectionSource::Signature)
+                    .map(|e| (e.platform, e.conclusive, e.detail.clone()))
+                    .collect::<Vec<_>>()
+            };
+            listed_something |= listed
+                .evidence
+                .iter()
+                .any(|e| e.source == DetectionSource::Layout);
+            assert!(
+                unlisted
+                    .evidence
+                    .iter()
+                    .all(|e| e.source != DetectionSource::Layout)
+            );
+            signatures += used(&listed).len();
+            assert_eq!(used(&listed), used(&unlisted), "{}", game.display());
+        }
+        assert!(listed_something && signatures > 0);
+        assert_eq!(
+            media_system_evidence(&games[0], "SNES"),
+            MediaSystemEvidence::Contradicts("NES")
+        );
+    }
+
+    #[test]
+    fn an_ipf_disk_agrees_only_with_the_machines_it_names() {
+        use MediaSystemEvidence::{Agrees, Contradicts, Silent};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game (Europe).ipf");
+        for (named, platform, expected) in [
+            (&[1][..], "Amiga", Agrees),
+            (&[1], "AtariST", Contradicts("Amiga")),
+            (&[1], "ZX Spectrum", Contradicts("Amiga")),
+            (&[2], "Amiga", Contradicts("AtariST")),
+            (&[1, 2], "AtariST", Agrees),
+            (&[1, 9], "AtariST", Silent),
+            (&[9], "Amiga", Silent),
+        ] {
+            std::fs::write(&path, crate::ipf_info::tests::ipf_naming(named)).unwrap();
+            assert_eq!(
+                media_system_evidence(&path, platform),
+                expected,
+                "{named:?}"
+            );
+        }
     }
 
     #[test]

@@ -60,7 +60,8 @@ pub(super) enum Played {
     Game(i64),
     /// Its path is the path of more than one Library entry.
     Ambiguous,
-    /// An EmuWiz temporary copy extracted from a ZIP for one launch.
+    /// An EmuWiz copy of a game taken out of an archive, made for one launch
+    /// or kept (`launch::game_working_copy`).
     TemporaryCopy,
     /// An EmuWiz private Amiga hard-disk working copy.
     AmigaWorkingCopy,
@@ -77,7 +78,7 @@ impl Played {
         match self {
             Self::Game(_) => "In your Library",
             Self::Ambiguous => "Matches more than one Library entry",
-            Self::TemporaryCopy => "EmuWiz temporary copy from a ZIP; the ZIP is not recorded",
+            Self::TemporaryCopy => "Played from inside an archive; the archive is not recorded",
             Self::AmigaWorkingCopy => {
                 "EmuWiz Amiga working copy; the original file is not recorded"
             }
@@ -238,11 +239,23 @@ pub(super) struct Context {
 impl Context {
     fn emuwiz_copy(&self, path: &Path) -> Option<Played> {
         let parent = path.parent()?;
-        if parent
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with(ZIP_STAGE_PREFIX))
-            && parent.parent() == Some(self.temp_dir.as_path())
+        // A game may be in a folder of its archive, so any level of a mount.
+        let real_temp = self.temp_dir.canonicalize().ok();
+        if parent.ancestors().any(|folder| {
+            let name = folder.file_name().and_then(|name| name.to_str());
+            let ours = name.is_some_and(|name| {
+                (folder == parent && name.starts_with(ZIP_STAGE_PREFIX))
+                    || name.starts_with(archivefs_core::archive_mount_stage::MOUNT_PREFIX)
+            });
+            ours && folder
+                .parent()
+                .is_some_and(|base| base == self.temp_dir || Some(base) == real_temp.as_deref())
+        }) {
+            return Some(Played::TemporaryCopy);
+        }
+        // A home computer's game, kept so its saves last.
+        if archivefs_core::launch::game_working_copy::root()
+            .is_ok_and(|root| path.starts_with(root))
         {
             return Some(Played::TemporaryCopy);
         }

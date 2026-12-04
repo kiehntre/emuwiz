@@ -1390,7 +1390,7 @@ fn write_stage_marker(stage: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn available_bytes(directory: &Path) -> Result<u64, String> {
+pub(crate) fn available_bytes(directory: &Path) -> Result<u64, String> {
     use std::os::unix::ffi::OsStrExt;
     let name = std::ffi::CString::new(directory.as_os_str().as_bytes())
         .map_err(|_| "destination path contains NUL".to_string())?;

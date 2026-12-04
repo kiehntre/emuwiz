@@ -84,6 +84,7 @@ use archivefs_core::{
 use serde::Serialize;
 
 mod bsfree;
+mod cheat_finder;
 mod cheat_reconcile;
 mod cheat_source;
 mod cheatbase;
@@ -110,6 +111,7 @@ mod retroarch_cheat_sources;
 mod rom_organise;
 mod romm_identity;
 mod saves;
+mod subcommand_help;
 #[cfg(target_os = "linux")]
 mod transform;
 
@@ -125,7 +127,11 @@ impl log::Log for StderrLogger {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
-            eprintln!("{}: {}", record.level(), record.args());
+            // Never panics: after the terminal closes (SIGHUP) stderr fails
+            // with EIO, and a panic here, inside a close step or a Drop,
+            // aborted the process and skipped the cleanup that was running.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{}: {}", record.level(), record.args());
         }
     }
 
@@ -175,15 +181,27 @@ fn startup_registration(cli: &CliArgs) -> StartupRegistration {
 /// asked to do: deleting, clearing and switching change only its own
 /// `launch-diagnostics` folder, so starting it never opens the Undo seal
 /// store, the writer registry in the data directory or the library database.
-/// `memory-cards` likewise: it reads memory cards and creates only new files
+/// `cheat-finder` likewise: it reads a running game's memory in its own
+/// scratch session (a copy of the game, settings and saves) and writes only
+/// that session folder, which it removes again; it never opens the library
+/// database. `memory-cards` likewise: it reads memory cards and creates only new files
 /// (backups, exported saves, new cards); it never opens the library database
 /// and never writes a rename journal or seal. `recovery` likewise: it reads a
 /// game file and creates or removes only its own prepared copies.
 /// `continuity` is the same: it reads saves and writes only new files in its
 /// own snapshot folder or a new folder the person names.
 /// `collection` reads the library database read-only and lists folders; it
-/// writes nothing.
+/// writes nothing. `transform` is read-only except `apply` and `recover`,
+/// which move files and write the library database.
 fn is_read_only_invocation(cli: &CliArgs) -> bool {
+    // Asking for help runs nothing (see `subcommand_help`), whatever the
+    // subcommand would otherwise do.
+    if subcommand_help::help_flag_present(&cli.args) {
+        return true;
+    }
+    if cli.command == "transform" {
+        return transform::is_read_only(&cli.args);
+    }
     matches!(
         cli.command.as_str(),
         "--version"
@@ -196,6 +214,7 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
             | "launch-history"
             | "saves"
             | "memory-cards"
+            | "cheat-finder"
             | "recovery"
             | "continuity"
             | "collection"
@@ -218,23 +237,60 @@ fn main() -> ExitCode {
     // falls back to writing the data directory: without a private runtime
     // registry it runs unregistered, and a concurrent EmuWiz then pauses
     // organising, renaming and Undo (fails closed) until it ends.
-    let _sealed_writer = match startup_registration(&parse_cli_args(env::args().skip(1))) {
+    let cli = parse_cli_args(env::args().skip(1));
+    let _sealed_writer = match startup_registration(&cli) {
         StartupRegistration::Reader => writer_gate::register_reader_at_startup()
             .map_err(|error| {
                 REGISTRATION_NOTE.with(|note| *note.borrow_mut() = Some(error));
             })
             .ok(),
         StartupRegistration::Writer => writer_gate::register_at_startup()
-            .map_err(|error| eprintln!("emuwiz-cli: {error}"))
+            .map_err(|error| {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "emuwiz-cli: {error}");
+            })
             .ok(),
     };
-    if env::args().nth(1).as_deref() == Some("--r2-operator") {
-        return archivefs_cli::r2_operator::dispatch(&env::args().skip(2).collect::<Vec<_>>());
-    }
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("emuwiz-cli: {error}");
+    help_or_dispatch(cli, &mut std::io::stdout(), |cli| {
+        if env::args().nth(1).as_deref() == Some(subcommand_help::R2_OPERATOR) {
+            return archivefs_cli::r2_operator::dispatch(&env::args().skip(2).collect::<Vec<_>>());
+        }
+        match run(cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                // Never panics, as in StderrLogger::log.
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "emuwiz-cli: {error}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+/// The one gate every command line passes before any subcommand can run:
+/// with `--help` or `-h` among a subcommand's arguments (before a literal
+/// `--`) only help is written to `out` and `dispatch` is never called.
+fn help_or_dispatch(
+    cli: CliArgs,
+    out: &mut dyn std::io::Write,
+    dispatch: impl FnOnce(CliArgs) -> ExitCode,
+) -> ExitCode {
+    use subcommand_help::HelpRequest;
+    match subcommand_help::requested(&cli.command, &cli.args) {
+        HelpRequest::None => dispatch(cli),
+        HelpRequest::Subcommand(index) => {
+            let entry = &subcommand_help::SUBCOMMANDS[index];
+            subcommand_help::write_text(out, &subcommand_help::text(entry));
+            ExitCode::SUCCESS
+        }
+        HelpRequest::UnknownCommand => {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "emuwiz-cli: unknown command '{}'; nothing was run. `emuwiz-cli help` lists \
+                 every command.",
+                cli.command
+            );
             ExitCode::FAILURE
         }
     }
@@ -332,8 +388,7 @@ fn explain_config_load_error(error: ArchiveFsError) -> Box<dyn std::error::Error
     error.into()
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = parse_cli_args(env::args().skip(1));
+fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     init_logging(cli.log_level);
     if let Some(reason) = REGISTRATION_NOTE.with(|note| note.borrow_mut().take()) {
         log::info!(
@@ -352,6 +407,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "discovery" => discovery::run(args)?,
         "saves" => saves::run(args.collect())?,
         "memory-cards" => memory_cards::run(args.collect())?,
+        "cheat-finder" => cheat_finder::run(args.collect())?,
         "recovery" => recovery::run(args.collect())?,
         "continuity" => continuity::run(args.collect())?,
         "collection" => collection::run(args.collect())?,
@@ -1120,6 +1176,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 run_id: generate_cheat_install_run_id(),
                 started_at_unix_seconds: unix_seconds_now(),
                 catalogue_source: snapshot.source_name.clone(),
+                destination_folder: None,
             };
 
             let outcome: CheatInstallRunOutcome =
@@ -1249,6 +1306,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 dry_run,
                 confirmed,
             };
+            if confirmed && !dry_run {
+                archivefs_core::cheat_finder::native_undo::check_cli_rollback(
+                    &journal_path,
+                    &options.destination_root,
+                )?;
+            }
             let outcome = execute_cheat_rollback_run(&journal_path, &options);
             if json {
                 println!("{}", serde_json::to_string_pretty(&outcome.run)?);
@@ -6170,6 +6233,8 @@ fn print_help() {
     println!("  -v, --verbose  Show operational logs");
     println!("  --debug        Show diagnostic logs");
     println!();
+    println!("`emuwiz-cli <command> --help` (or -h) prints that command's help and runs nothing.");
+    println!();
     println!("Commands:");
     println!("{}", read_only_status::HELP);
     println!("{}", diagnose_launch::HELP);
@@ -6228,7 +6293,7 @@ fn print_help() {
         "  cheat-source set-priority <id> <priority>  Set a cheat source's priority (1-999) and persist to cheat_sources.toml; add --json for structured output. Ties are broken by source ID."
     );
     println!(
-        "  identity source romm <status|configure|test|mappings|import|refresh|records|record|conflicts|verify-hash|enable|disable|remove>  Use a local RomM server as an external identity source. Read-only towards RomM: no command writes to it, triggers a scan, edits metadata, or touches a ROM. Only loopback and private LAN addresses are accepted. The token is passed by file path with --token-file and is never printed, logged or stored in config or cache JSON. Add --json for structured output on stdout, with progress on stderr."
+        "  identity source romm <status|configure|test|mappings|import|refresh|records|record|conflicts|verify-hash|hash-matches|enable|disable|remove>  Use a local RomM server as an external identity source. Read-only towards RomM: no command writes to it, triggers a scan, edits metadata, or touches a ROM. Only loopback and private LAN addresses are accepted. The token is passed by file path with --token-file and is never printed, logged or stored in config or cache JSON. Add --json for structured output on stdout, with progress on stderr."
     );
     println!(
         "  identity source romm configure --url <local-url> --token-file <path> [--path-kind relative|absolute] [--page-size <n>] [--enable]  Store the RomM URL and the path to a read-only client token (suggested ~/.config/emuwiz/romm-token, which EmuWiz never creates for you). The URL is resolved and refused now if it is not local; the token file must be a regular non-symlink file with restrictive permissions. --path-kind declares the shape of path this instance reports: `relative` for RomM 5.1.0, which returns `roms/gb/game.gb`, or `absolute` for an installation that returns `/romm/library/gb/game.gb`. The shape is never guessed from an individual path; run `test` to see which one your server uses. Contacts nothing."
@@ -6244,6 +6309,9 @@ fn print_help() {
     );
     println!(
         "  identity source romm verify-hash --path <file>  Hash one local file (CRC32, MD5, SHA-1 in one pass) and compare it with what RomM published for that path. Opens the file read-only through the shared trusted-root policy; refuses escaping symlinks, broken symlinks, non-regular files, paths outside the configured source folders, and files that change while being read. Never triggers whole-library hashing."
+    );
+    println!(
+        "  identity source romm hash-matches [--platform P] [--limit N]  For up to N games EmuWiz has verified against a DAT (default 25, at most 500), list the RomM games in the imported cache that hold the same content: one, several (duplicates) or none, and whether RomM's platform agrees. Uses each game's current verified lookup hashes; for a game inside an archive these describe the ROM, never the archive. Read-only: never contacts RomM, never writes, never proof of identity.",
     );
     println!(
         "  identity source romm stale-summary [--examples <n>]  Explain the stale records in the published cache instead of just counting them: grouped by why no file could be matched (nothing there, a directory, a link whose target is gone, a whole folder missing), and by platform, RomM path prefix, local folder, extension and mapping used. Says how many RomM itself already reports as missing on its own filesystem, which is what distinguishes ordinary library drift from a mapping fault. Reads the cache and file metadata only: no network request, no file contents, no hashing, and nothing written. Group and example lists are bounded, with the remainder stated as a count."
@@ -7578,6 +7646,7 @@ mod tests {
             &["inspect", "/x"],
             &["saves", "list"],
             &["memory-cards", "import", "/card", "/save", "/new"],
+            &["cheat-finder", "find", "--profile", "spectrum-48k-fuse"],
             &["recovery", "prepare", "/game.zip", "--system", "AmigaCD32"],
             &["continuity", "snapshot", "0123abcd"],
             &["collection", "reconcile", "--json"],
@@ -7589,6 +7658,13 @@ mod tests {
             &["config-check"],
             &["config-dir"],
             &["data-dir"],
+            &["transform"],
+            &["transform", "plan", "--journal", "/j"],
+            &["transform", "status", "--journal", "/j"],
+            &["transform", "undo-plan", "--journal", "/j"],
+            &["transform", "retained", "--journal", "/j"],
+            &["transform", "release-plan", "--journal", "/j"],
+            &["transform", "apply", "--help"],
             &["launch-history"],
             &["launch-history", "clear"],
             &["launch-history", "off"],
@@ -7612,6 +7688,9 @@ mod tests {
             &["library-scan"],
             &["library-upgrade", "--confirm"],
             &["organise"],
+            &["transform", "apply", "--journal", "/j"],
+            &["transform", "recover", "--journal", "/j"],
+            &["transform", "something-new"],
             &["--r2-operator"],
             &["unknown-command"],
         ] {
@@ -7680,6 +7759,84 @@ mod tests {
         assert_eq!(
             parse_cli_args(["-h"].into_iter().map(str::to_string)).command,
             "-h"
+        );
+    }
+
+    fn cli_for(args: &[&str]) -> CliArgs {
+        parse_cli_args(args.iter().map(|arg| (*arg).to_string()))
+    }
+
+    #[test]
+    fn help_flag_never_reaches_any_subcommand() {
+        // The dispatcher panics: the test passes only because the gate
+        // returns before it for every registered subcommand.
+        for entry in subcommand_help::SUBCOMMANDS {
+            for args in [
+                &["--help"][..],
+                &["-h"],
+                &["apply", "--confirm", "--yes", "--help"],
+                &["-h", "--", "name"],
+            ] {
+                for globals in [&[][..], &["--debug"], &["-v"]] {
+                    let line = [globals, &[entry.name], args].concat();
+                    let cli = cli_for(&line);
+                    assert_eq!(
+                        startup_registration(&cli),
+                        StartupRegistration::Reader,
+                        "{line:?}"
+                    );
+                    let mut out = Vec::new();
+                    let code = help_or_dispatch(cli, &mut out, |cli| {
+                        panic!("{} was dispatched for help", cli.command)
+                    });
+                    assert_eq!(code, ExitCode::SUCCESS, "{line:?}");
+                    let out = String::from_utf8(out).unwrap();
+                    assert!(out.contains(entry.name), "{line:?}: {out}");
+                    assert!(out.contains(entry.summary), "{line:?}: {out}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn help_flag_after_an_unknown_command_dispatches_nothing() {
+        let mut out = Vec::new();
+        let code = help_or_dispatch(cli_for(&["no-such-command", "--help"]), &mut out, |_| {
+            panic!("an unknown command was dispatched for help")
+        });
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn arguments_without_a_help_flag_or_after_double_dash_are_dispatched_unchanged() {
+        for line in [
+            &["mount-one", "--", "--help"][..],
+            &["continuity", "snapshot", "--", "-h"],
+            &["library-find", "help"],
+            &["scan"],
+            &["--debug", "status", "--json"],
+            &["--help"],
+            &["-h"],
+            &["help", "--help"],
+            &["--version", "--help"],
+        ] {
+            let cli = cli_for(line);
+            let expected = cli.clone();
+            let mut seen = None;
+            let mut out = Vec::new();
+            let code = help_or_dispatch(cli, &mut out, |cli| {
+                seen = Some(cli);
+                ExitCode::from(7)
+            });
+            assert_eq!(code, ExitCode::from(7), "{line:?}");
+            assert_eq!(seen, Some(expected), "{line:?}");
+            assert!(out.is_empty(), "{line:?}");
+        }
+        // A writer stays a writer when the help flag is only a file name.
+        assert_eq!(
+            startup_registration(&cli_for(&["mount-one", "--", "--help"])),
+            StartupRegistration::Writer
         );
     }
 

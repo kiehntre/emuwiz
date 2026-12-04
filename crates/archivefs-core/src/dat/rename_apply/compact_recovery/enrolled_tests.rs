@@ -13,6 +13,19 @@ struct Fixture {
     config: admission::Configuration,
     issuer: approval::Issuer,
     ticket: Ticket,
+    // Last, so the folder goes only after the fields that use it.
+    _directory: FixtureDirectory,
+}
+/// Removes the fixture folder when the test is done with it. A failing test
+/// keeps its folder, so there is something to look at.
+struct FixtureDirectory(tempfile::TempDir);
+impl Drop for FixtureDirectory {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.disable_cleanup(true);
+            eprintln!("fixture kept at {}", self.0.path().display());
+        }
+    }
 }
 fn transaction(root: &Path, n: usize) -> RenameTransaction {
     let entries = (0..n)
@@ -65,12 +78,14 @@ fn fixture_mode(n: usize, fd: bool, anchor: bool) -> (Fixture, Rc<Bridge>) {
     fixture_engine_mode(n, fd, anchor, false)
 }
 fn fixture_engine_mode(n: usize, fd: bool, anchor: bool, engine: bool) -> (Fixture, Rc<Bridge>) {
-    let home = tempfile::Builder::new()
-        .prefix("emuwiz-r2-enrolled-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap()
-        .keep();
+    let directory = FixtureDirectory(
+        tempfile::Builder::new()
+            .prefix("emuwiz-r2-enrolled-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
+    let home = directory.0.path().to_path_buf();
     let root = home.join("files");
     private_dir(&root);
     let auth = home.join("admission");
@@ -110,6 +125,7 @@ fn fixture_engine_mode(n: usize, fd: bool, anchor: bool, engine: bool) -> (Fixtu
         config,
         issuer,
         ticket: b.store.ticket.clone(),
+        _directory: directory,
     };
     (f, b)
 }
@@ -436,6 +452,29 @@ fn worker() {
 }
 #[path = "production_boundary_tests.rs"]
 mod production_boundaries;
+
+#[test]
+fn fixture_folder_is_kept_by_a_failing_test_and_removed_otherwise() {
+    let (f, b) = fixture(1);
+    let home = f.home.clone();
+    drop(b);
+    drop(f);
+    assert!(!home.exists(), "a finished test leaves nothing behind");
+
+    let mut kept = PathBuf::new();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (f, _b) = fixture(1);
+        kept = f.home.clone();
+        panic!("expected by the test: stands in for a failing assertion");
+    }));
+    assert!(failed.is_err());
+    assert!(
+        kept.join("files").is_dir(),
+        "a failing test keeps its folder"
+    );
+    assert!(kept.join("admission").is_dir());
+    fs::remove_dir_all(&kept).unwrap();
+}
 
 #[test]
 fn active_round_trip_exact_current_readers_and_release() {

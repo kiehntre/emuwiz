@@ -102,6 +102,9 @@ pub(super) struct Choice {
     pub(super) file: PathBuf,
     pub(super) rows: Vec<Row>,
     pub(super) excluded: Vec<ExcludedCheat>,
+    /// EmuWiz library cheats only: see
+    /// `RetroArchCheatSelection::gb_bank1_after_check`.
+    pub(super) gb_bank1_wires: Vec<u32>,
 }
 
 impl Choice {
@@ -177,7 +180,29 @@ impl Choice {
                 })
                 .collect(),
             excluded: found.excluded,
+            gb_bank1_wires: Vec::new(),
         })
+    }
+
+    /// Stage B: a choice whose rows were prepared elsewhere (the library's
+    /// cheats, matched by content), for exactly this request.
+    pub(super) fn ticked(
+        request: &RetroArchLaunchRequest,
+        file: &Path,
+        rows: Vec<Row>,
+        excluded: Vec<ExcludedCheat>,
+    ) -> Self {
+        Self {
+            content: request.selected_content_path.clone(),
+            game_key: request.expected_game_key.clone(),
+            platform: request.expected_platform_id.clone(),
+            profile: request.profile,
+            core_stem: request.core_stem.clone(),
+            file: file.to_path_buf(),
+            rows,
+            excluded,
+            gb_bank1_wires: Vec::new(),
+        }
     }
 
     pub(super) fn matches(&self, request: &RetroArchLaunchRequest) -> bool {
@@ -258,7 +283,13 @@ pub(super) fn describe(error: RetroArchCheatLaunchError) -> String {
                     format!("RetroArch could not be started ({detail})")
                 }
             };
-            format!("{what}. Temporary files: {:?}.", receipt.cleanup)
+            let left = match receipt.cleanup {
+                archivefs_core::launch::cheat_runtime::CleanupOutcome::Failed { .. } => {
+                    " Some temporary files could not be removed."
+                }
+                _ => "",
+            };
+            format!("{what}.{left}")
         }
         RetroArchCheatLaunchError::Preflight(error) => preflight_message(error),
         RetroArchCheatLaunchError::Cheats(error) => {
@@ -329,6 +360,17 @@ pub(super) fn launch(
     probe: &dyn ProbeLauncher,
     environment: &DiscoveryEnvironment,
 ) -> Result<RetroArchCheatLaunch, String> {
+    launch_protected(request, choice, probe, environment, &protect_saves)
+}
+
+/// [`launch`] with the save protection given (tests).
+pub(super) fn launch_protected(
+    request: &RetroArchLaunchRequest,
+    choice: &Choice,
+    probe: &dyn ProbeLauncher,
+    environment: &DiscoveryEnvironment,
+    protect: &ProtectSaves<'_>,
+) -> Result<RetroArchCheatLaunch, String> {
     let refuse = |why: String| format!("RetroArch was not started: {why}");
     if !choice.matches(request) {
         return Err(refuse(
@@ -340,7 +382,7 @@ pub(super) fn launch(
     }
     let selections = choice.selections().map_err(refuse)?;
     let candidates = choice.rows.iter().map(|r| r.candidate.clone()).collect();
-    launch_selection(
+    launch_selection_protected(
         request,
         RetroArchCheatSelection {
             candidates,
@@ -351,19 +393,59 @@ pub(super) fn launch(
             expected_executable: None,
             additional_sources: Vec::new(),
             start_from_snapshot: false,
+            pre_cheat_snapshots: Vec::new(),
+            gb_bank1_after_check: choice.gb_bank1_wires.clone(),
         },
         probe,
         environment,
+        protect,
     )
+}
+
+/// Stage B: no cheats (the canonical handoff then starts a plain launch).
+pub(super) fn empty_selection() -> RetroArchCheatSelection {
+    RetroArchCheatSelection {
+        candidates: Vec::new(),
+        selections: Vec::new(),
+        core_library_name: String::new(),
+        effective_overrides: Vec::new(),
+        expected_core: None,
+        expected_executable: None,
+        additional_sources: Vec::new(),
+        start_from_snapshot: false,
+        pre_cheat_snapshots: Vec::new(),
+        gb_bank1_after_check: Vec::new(),
+    }
 }
 
 /// Common canonical handoff for native .cht choices and verified Fuse POK
 /// projections. Callers own format-specific compatibility and evidence checks.
 pub(super) fn launch_selection(
     request: &RetroArchLaunchRequest,
+    selection: RetroArchCheatSelection,
+    probe: &dyn ProbeLauncher,
+    environment: &DiscoveryEnvironment,
+) -> Result<RetroArchCheatLaunch, String> {
+    launch_selection_protected(request, selection, probe, environment, &protect_saves)
+}
+
+/// What keeps a game's saves before it starts with cheats: production uses
+/// [`protect_saves`]; tests give their own snapshot folder and process table.
+pub(super) type ProtectSaves<'a> = dyn Fn(
+        &RetroArchLaunchRequest,
+        &archivefs_core::launch::RetroArchCommand,
+        &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
+        &str,
+        &[PathBuf],
+    ) -> Result<Vec<String>, String>
+    + 'a;
+
+pub(super) fn launch_selection_protected(
+    request: &RetroArchLaunchRequest,
     mut selection: RetroArchCheatSelection,
     probe: &dyn ProbeLauncher,
     environment: &DiscoveryEnvironment,
+    protect: &ProtectSaves<'_>,
 ) -> Result<RetroArchCheatLaunch, String> {
     let refuse = |why: String| format!("RetroArch was not started: {why}");
     let filesystem = HostReadOnlyFilesystem;
@@ -418,7 +500,16 @@ pub(super) fn launch_selection(
     if let Some(why) = overrides.refusal() {
         return Err(refuse(why));
     }
-    selection.effective_overrides = overrides.findings;
+    selection.effective_overrides = overrides.findings.clone();
+    // Before RetroArch starts with any cheat, the game's saves and states
+    // are kept as pre-cheat snapshots; on failure nothing is started. Every
+    // applicable override counts here, not only those setting a pinned key:
+    // one may keep saves beside the game.
+    if !selection.selections.is_empty() {
+        let overrides: Vec<PathBuf> = overrides.applicable.clone();
+        selection.pre_cheat_snapshots =
+            protect(request, &command, &facts, &probed.library_name, &overrides).map_err(refuse)?;
+    }
     // 3. Everything verified is re-checked immediately before the launch.
     probed
         .ensure_unchanged()
@@ -434,6 +525,130 @@ pub(super) fn launch_selection(
         &launch_id(),
     )
     .map_err(|e| refuse(describe(e)))
+}
+
+pub(crate) const PROTECTION_FAILED: &str = "Your saves could not be backed up before playing with \
+     cheats, so the game was not started with cheats: ";
+
+/// Keeps this game's saves and states as pre-cheat snapshots (CHRONOS's
+/// shared save snapshots: verified, listed and restored with Undo on the
+/// Saves page), reusing an unchanged one. Nothing is restored afterwards:
+/// progress made with cheats is kept.
+fn protect_saves(
+    request: &RetroArchLaunchRequest,
+    command: &archivefs_core::launch::RetroArchCommand,
+    facts: &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
+    core_library_name: &str,
+    overrides: &[PathBuf],
+) -> Result<Vec<String>, String> {
+    let root = archivefs_core::save_snapshots::default_snapshot_root()
+        .map_err(|e| protection_failed(e.to_string()))?;
+    protect_saves_in(
+        request,
+        command,
+        facts,
+        core_library_name,
+        overrides,
+        &root,
+        &archivefs_core::save_library::storage::Guard::default(),
+        &archivefs_core::save_snapshots::history::default_closure_observer(),
+        &|path, kind| {
+            archivefs_core::save_library::pre_cheat::location_for_path(
+                archivefs_core::persistent_state_inventory::StateEmulator::RetroArch,
+                path,
+                kind,
+                &archivefs_core::save_library::storage::Guard::default(),
+            )
+        },
+    )
+}
+
+fn protection_failed(why: String) -> String {
+    format!("{PROTECTION_FAILED}{why}. You can play without cheats.")
+}
+
+/// [`protect_saves`] with its snapshot folder, storage guard, process table
+/// and save locations given.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn protect_saves_in(
+    request: &RetroArchLaunchRequest,
+    command: &archivefs_core::launch::RetroArchCommand,
+    facts: &archivefs_core::launch::cheat_launch_plan::RetroArchLaunchFacts,
+    core_library_name: &str,
+    overrides: &[PathBuf],
+    root: &Path,
+    guard: &archivefs_core::save_library::storage::Guard,
+    observer: &dyn archivefs_core::save_snapshots::tree_restore::safety::QuiescenceProvider,
+    locate: &dyn Fn(
+        &Path,
+        archivefs_core::save_snapshots::SaveArtifactType,
+    ) -> Result<archivefs_core::save_snapshots::SaveLocation, String>,
+) -> Result<Vec<String>, String> {
+    use archivefs_core::cheat_finder::play_protect;
+    let (Some(saves), Some(states), Some(config)) = (
+        &facts.real_save_directory,
+        &facts.real_state_directory,
+        &facts.real_config_path,
+    ) else {
+        return Err(protection_failed(
+            "RetroArch's save folders are not known".into(),
+        ));
+    };
+    // Where this launch's saves really go, as RetroArch's own settings and
+    // overrides say: beside the game too, when they keep them there.
+    let mut files = Vec::new();
+    let mut beside_game = Vec::new();
+    for content in [
+        &request.selected_content_path,
+        &command.selection.content_path,
+    ] {
+        let folders =
+            play_protect::effective_save_folders(config, overrides, saves, states, content)
+                .map_err(protection_failed)?;
+        beside_game.extend(folders.beside_game.clone());
+        for f in play_protect::save_files(&folders, core_library_name, content)
+            .map_err(protection_failed)?
+        {
+            if !files.contains(&f) {
+                files.push(f);
+            }
+        }
+    }
+    // Both names together may match more than are backed up: refused, never
+    // cut short.
+    if files.len() > play_protect::MAX_FILES {
+        return Err(protection_failed(format!(
+            "this game has more than {} save and state files, more than EmuWiz backs up before cheats",
+            play_protect::MAX_FILES
+        )));
+    }
+    // The one key backups are kept and listed under (the Saves page derives
+    // it the same way from the same file).
+    let sha = archivefs_core::save_library::pre_cheat::game_key_of_content(
+        &request.selected_content_path,
+    )
+    .map_err(protection_failed)?;
+    // A save kept beside the game is not in a save folder the Saves page
+    // inventories: it is named by its own place, and listed by its snapshot.
+    let located = |path: &Path, kind: archivefs_core::save_snapshots::SaveArtifactType| {
+        archivefs_core::cheat_finder::progress::or_beside_game(
+            locate(path, kind),
+            path,
+            kind,
+            &beside_game,
+        )
+    };
+    play_protect::protect(
+        &files,
+        &sha,
+        Some(request.expected_platform_id.clone()),
+        root,
+        guard,
+        observer,
+        &located,
+    )
+    .map(|protection| protection.snapshot_ids)
+    .map_err(protection_failed)
 }
 
 /// The exact content file, core `library_name`, settings file and overlay
@@ -524,6 +739,20 @@ pub(super) fn session_summary(
     lines
 }
 
+/// The lines shown while RetroArch runs. The receipt's notes are said at
+/// once (for example, which Game Boy work RAM bank 1 cheats were turned on
+/// or left off and why, and that core option changes in this session are
+/// not kept), not only after the game is closed.
+pub(super) fn running_lines(
+    session: &archivefs_core::launch::cheat_runtime::CheatRuntimeSession<
+        archivefs_core::launch::LaunchedRetroArchProcess,
+    >,
+) -> Vec<String> {
+    let mut lines = vec![requested_label(session), activation_label()];
+    lines.extend(session.receipt().notes.iter().cloned());
+    lines
+}
+
 /// Shown while RetroArch runs: the process started, but no cheat is confirmed.
 pub(super) fn activation_label() -> String {
     format!(
@@ -547,18 +776,30 @@ pub(super) fn show_chooser(
     if state.is_active() {
         return;
     }
-    if state
-        .cheats
-        .as_ref()
-        .is_some_and(|choice| !choice.matches(request))
-    {
-        state.cheats = None;
-        state.cheats_message = None;
-    }
+    // A reviewed choice belongs to one card (game, file, profile and core).
+    // Another selection drops it, so a review never carries over; but a game
+    // with several cores draws a card for each in the same pass, and those
+    // must not wipe the one the player is using.
+    let pass = ui.ctx().cumulative_pass_nr();
+    let mine = match state.cheats.as_ref().map(|choice| choice.matches(request)) {
+        Some(true) => {
+            state.cheats_owner_pass = pass;
+            true
+        }
+        Some(false) if pass > state.cheats_owner_pass.saturating_add(1) => {
+            state.cheats = None;
+            state.cheats_message = None;
+            true
+        }
+        Some(false) => false,
+        None => true,
+    };
     ui.separator();
     ui.label("Cheats for this launch (optional)");
     if let Some(reason) = unavailable_reason(request, multi_disc) {
-        state.cheats = None;
+        if mine {
+            state.cheats = None;
+        }
         ui.label(reason);
         return;
     }
@@ -577,6 +818,7 @@ pub(super) fn show_chooser(
             Ok(choice) => {
                 state.cheats = Some(choice);
                 state.cheats_message = None;
+                state.cheats_owner_pass = pass;
             }
             Err(error) => {
                 state.cheats = None;
@@ -585,7 +827,17 @@ pub(super) fn show_chooser(
         }
     }
     let mut clear = false;
-    if let Some(choice) = state.cheats.as_mut() {
+    // Another core's card shows its own chooser, never that card's cheats.
+    let mine = mine
+        || state
+            .cheats
+            .as_ref()
+            .is_some_and(|choice| choice.matches(request));
+    if mine && state.cheats.is_some() {
+        // Chosen on this card this pass (file or cheat set): it owns it now.
+        state.cheats_owner_pass = pass;
+    }
+    if let Some(choice) = state.cheats.as_mut().filter(|_| mine) {
         if let Some(name) = choice.file.file_name() {
             ui.small(format!("Previewing {}", name.to_string_lossy()));
         }
@@ -645,7 +897,7 @@ pub(super) fn show_chooser(
     if clear {
         state.cheats = None;
     }
-    if let Some(message) = &state.cheats_message {
+    if let Some(message) = state.cheats_message.as_ref().filter(|_| mine) {
         ui.label(message.as_str());
     }
 }

@@ -7,9 +7,16 @@
 #[path = "native_romm.rs"]
 pub(super) mod native_romm;
 
+mod interrupted_installs;
+#[cfg(test)]
+mod interrupted_installs_tests;
+mod save_choice;
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "native_workflows/cemu_stop_tests.rs"]
 mod cemu_stop_tests;
+#[cfg(test)]
+mod fresh_session_cheats_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod retroarch_stop_tests;
 
@@ -36,6 +43,8 @@ use super::{
     launch_readiness_summary::{self, ReadinessAction, ReadinessFreshness},
     routes::{Route, Section},
 };
+use crate::emulator_setup::firmware_answers::LaunchAnswer;
+use crate::emulator_setup::media_checks;
 use crate::{
     ArchiveFsApp, DolphinLocalProfilesState, FlycastProfilesState, LoadState,
     Pcsx2FirmwareEvidenceState, Pcsx2LaunchProfilesState, RetroArchProfilesState, app_polling,
@@ -55,20 +64,40 @@ pub(super) struct NativeWorkflows {
     pub(super) app: ArchiveFsApp,
     /// Set by the readiness card's Hasheous shortcut; Game Details takes it.
     lookup_online_requested: bool,
+    /// Set by the Launch page's "Confirm for this folder…" shortcut: the
+    /// folder and system for the Folder systems page to tick.
+    folder_confirm_requested: Option<(PathBuf, String)>,
     /// "Rename also updates RomM's title", read when the RomM card is first
     /// drawn and after each change (and why saving it failed, if it did).
     romm_title_setting: Option<bool>,
     romm_title_setting_error: Option<String>,
     romm_title_token_draft: Option<String>,
     native_romm: native_romm::State,
+    interrupted_installs: interrupted_installs::State,
     selected: Option<PathBuf>,
     catalogue_identity_report: Option<archivefs_core::game_identity::GameIdentityReport>,
     selected_game: Option<i64>,
     readiness_job: Option<u64>,
     setup_job: Option<u64>,
     launch_job: Option<u64>,
+    /// Whether this launch's failed cheat tracking is already in Activity
+    /// (once per launch; owner 2026-12-03).
+    launch_tracking_reported: bool,
     launch_game_at_start: Option<i64>,
+    /// The file the launch in progress was started from.
+    launch_played: Option<PathBuf>,
+    /// How many launches have finished: what a game's page shows from them
+    /// is read again after each.
+    launches_finished: u64,
     launch_was_active: bool,
+    /// Offers Play for this game whatever its checks say.
+    #[cfg(test)]
+    pub(super) offer_play_for_test: Option<i64>,
+    /// What the readiness checks answer for the drawn pages, in place of
+    /// scanning emulators this test does not have. Play itself still builds
+    /// its own input.
+    #[cfg(test)]
+    pub(super) shown_input_for_test: Option<launch_readiness_page::LaunchReadinessInput>,
     launch_kind: Option<LaunchKind>,
     /// Records each launch in the save-continuity session journal (records
     /// only; never touches a save).
@@ -77,6 +106,8 @@ pub(super) struct NativeWorkflows {
     /// launch was active.
     launch_sequence_mark: u64,
     launch_attempts: launch_readiness_summary::AttemptTracker,
+    /// A failed launch that has not been brought into view yet.
+    launch_refusal_new: bool,
     /// The summary the Game Details readiness card last displayed, keyed by
     /// game and path; read-only input for the Game Doctor.
     shown_readiness: Option<(i64, PathBuf, launch_readiness_summary::GameReadinessSummary)>,
@@ -85,6 +116,25 @@ pub(super) struct NativeWorkflows {
     /// The pass number is the last egui pass this game's Launch page was
     /// drawn in: see [`pending_play_is_live`].
     pending_play: Option<(i64, u64)>,
+    /// The pending Play waits on the card it was pressed on, not on the
+    /// Launch page: only its BIOS check is unfinished.
+    pending_on_card: bool,
+    /// When the Play being answered was pressed, and for which game: its BIOS
+    /// answers are verified after that.
+    play_asked: Option<(i64, std::time::Instant)>,
+    /// The last answer to Play was that its BIOS check is still running.
+    waiting_for_bios: bool,
+    /// The save check of the current Play press (see `save_choice`).
+    save_check: Option<save_choice::SaveCheck>,
+    /// A Play waiting for the person to choose a save.
+    save_choice: Option<save_choice::SaveChoice>,
+    /// The game whose Play was refused because its BIOS check never answered.
+    play_check_failed: Option<i64>,
+    /// Stage B: the next Play is plain, without the cheats ("Play without
+    /// cheats"). Consumed by that Play.
+    plain_next: bool,
+    /// A Play that waited on its card was refused: its game, and the pass.
+    card_play_refused: Option<(i64, u64)>,
     /// Scan history read straight from the library database on a background
     /// thread, so Sources shows real history while the full library snapshot
     /// is still loading.
@@ -137,6 +187,29 @@ enum LaunchKind {
     Pcsx2,
     Standalone,
     AmigaWhdLoad,
+}
+
+/// The card's and Play's shared answer when the chosen RetroArch cannot run.
+fn note_retroarch_refusal(
+    summary: &mut launch_readiness_summary::GameReadinessSummary,
+    input: &launch_readiness_page::LaunchReadinessInput,
+) {
+    if let launch_readiness_page::LaunchReadinessInput::Plan {
+        plan, retroarch, ..
+    } = input
+        && let Some(candidate) = launch_readiness_summary::selected_candidate(plan)
+        && matches!(
+            candidate.target,
+            archivefs_core::launch::LaunchTarget::RetroArchCore { .. }
+        )
+        && let Err(refusal) = launch_readiness_page::retroarch_launch_request_checked(
+            plan,
+            candidate,
+            retroarch.as_ref(),
+        )
+    {
+        launch_readiness_summary::note_retroarch_installation_refusal(summary, &refusal);
+    }
 }
 
 fn dat_health_label(state: archivefs_core::dat::sources::DatHealthState) -> &'static str {
@@ -348,6 +421,21 @@ fn save_remembered_launch_choice(path: &Path, system: Option<&'static str>) -> R
     .map_err(|error| format!("The launch choice was not saved: {error}"))
 }
 
+/// What this file is remembered to start as, with the button that forgets it
+/// and brings the question back. True when the button was pressed.
+fn remembered_launch_choice_row(ui: &mut egui::Ui, path: &Path) -> bool {
+    let Some(system) =
+        archivefs_core::launch::remembered_launch_system::remembered_launch_system(path)
+    else {
+        return false;
+    };
+    ui.label(format!(
+        "Remembered launch choice: this file starts as {} while it is unchanged. This is your choice, not game identification.",
+        archivefs_core::platform::display_name_for(system)
+    ));
+    ui.button(FORGET_LAUNCH_CHOICE).clicked()
+}
+
 /// The Launch page's identity button and the sentence above it, per reason.
 /// Unsupported archives have no identity screen to go to, so they offer only
 /// the readiness retry plus the plain instruction.
@@ -429,6 +517,17 @@ pub(super) struct SavedFileFacts {
 }
 
 impl NativeWorkflows {
+    /// After [`Self::note_catalogue_row`]: what this game's current verified
+    /// catalogue match says its system is, when `verified` (the caller's own
+    /// current answer) holds. Read for launch only; nothing is saved.
+    pub(super) fn note_verified_system(&mut self, game: &super::library::Game, verified: bool) {
+        self.app.catalogued_verified_system = game
+            .verified_system
+            .clone()
+            .filter(|_| verified && game.dat_exact.is_some() && !game.dat_proof_invalidated)
+            .map(|system| (game.archive.absolute_path.clone(), system));
+    }
+
     /// Hand the page's own catalogue row to the launch planner (see
     /// `ArchiveFsApp::catalogued_scummvm_folder`).
     pub(super) fn note_catalogue_row(&mut self, archive: &archivefs_core::PersistedArchive) {
@@ -459,6 +558,8 @@ impl NativeWorkflows {
         }
         self.app.catalogued_platform_hint = platform_hint;
         self.app.catalogued_platform_source = platform_source;
+        // Only [`Self::note_verified_system`] states one, for this row alone.
+        self.app.catalogued_verified_system = None;
         self.app.catalogued_row_health = Some((
             archive.absolute_path.clone(),
             archive.last_known_health.clone(),
@@ -510,6 +611,9 @@ impl NativeWorkflows {
 
     pub(super) fn new(context: egui::Context) -> Self {
         crate::emulator_setup::zx_snapshot::poll(&context);
+        crate::emulator_setup::archive_member::poll(&context);
+        crate::emulator_setup::dosbox_folder::poll(&context);
+        crate::emulator_setup::media_checks::poll(&context);
         #[cfg(not(test))]
         let mut app = ArchiveFsApp::new_without_initial_load(context.clone());
         #[cfg(test)]
@@ -525,9 +629,11 @@ impl NativeWorkflows {
         Self {
             app,
             lookup_online_requested: false,
+            folder_confirm_requested: None,
             romm_title_setting: None,
             romm_title_setting_error: None,
             romm_title_token_draft: None,
+            interrupted_installs: Default::default(),
             native_romm: native_romm::State::default(),
             selected: None,
             catalogue_identity_report: None,
@@ -535,14 +641,30 @@ impl NativeWorkflows {
             readiness_job: None,
             setup_job: None,
             launch_job: None,
+            launch_tracking_reported: false,
             launch_game_at_start: None,
+            launch_played: None,
+            launches_finished: 0,
             launch_was_active: false,
+            #[cfg(test)]
+            offer_play_for_test: None,
+            #[cfg(test)]
+            shown_input_for_test: None,
             launch_kind: None,
             session_tracking: Default::default(),
             launch_sequence_mark: archivefs_core::launch::process_log::next_sequence(),
             launch_attempts: Default::default(),
+            launch_refusal_new: false,
             shown_readiness: None,
             pending_play: None,
+            pending_on_card: false,
+            play_asked: None,
+            waiting_for_bios: false,
+            save_check: None,
+            save_choice: None,
+            play_check_failed: None,
+            plain_next: false,
+            card_play_refused: None,
             saved_source_history: SavedSourceHistory::default(),
             route_truth: Default::default(),
             launch_input_memo: Default::default(),
@@ -581,6 +703,7 @@ impl NativeWorkflows {
     }
 
     pub(super) fn poll(&mut self, context: &egui::Context, activity: &mut Activity) {
+        self.show_save_choice(context);
         self.scummvm_trainer.poll();
         self.poll_texture_jobs(context);
         self.poll_cheat_catalogues(context);
@@ -630,6 +753,7 @@ impl NativeWorkflows {
                 Route::Section(super::routes::Section::Emulators),
                 false,
             );
+            activity.not_library_work(job);
             activity.start(job);
             self.setup_job = Some(job);
         } else if !checking_setup && let Some(job) = self.setup_job.take() {
@@ -648,6 +772,7 @@ impl NativeWorkflows {
         if active && !self.launch_was_active {
             self.launch_kind = self.active_launch_kind();
             self.launch_game_at_start = self.selected_game;
+            self.launch_played = self.selected.clone();
             self.launch_attempts.started();
             self.session_tracking.launch_began(
                 self.launch_sequence_mark,
@@ -657,14 +782,21 @@ impl NativeWorkflows {
             let job = activity.queue("Launching game", self.selected_route(), false);
             activity.start(job);
             self.launch_job = Some(job);
+            self.launch_tracking_reported = false;
         } else if !active
             && self.launch_was_active
             && let Some(job) = self.launch_job.take()
         {
             let error = self.launch_failure();
+            let failure = error
+                .clone()
+                .map(|error| self.launch_failure_in_words(error));
             self.session_tracking.launch_finished(error.clone());
+            super::kept_copies::session_ended(self.launch_played.take());
+            self.launches_finished = self.launches_finished.wrapping_add(1);
+            self.launch_refusal_new = failure.is_some();
             self.launch_attempts
-                .finished(self.launch_game_at_start.take(), error.clone());
+                .finished(self.launch_game_at_start.take(), failure);
             activity.finish(
                 job,
                 if error.is_some() {
@@ -677,6 +809,35 @@ impl NativeWorkflows {
             self.launch_kind = None;
         }
         self.launch_was_active = active;
+        self.observe_cheat_tracking(activity);
+    }
+
+    /// Owner 2026-12-03: Play with cheats tracking that applies but could not
+    /// be verified needs attention in Activity, as soon as it is known (the
+    /// game keeps running). Unsupported tracking is information only and is
+    /// shown on Game Details, never as needing attention.
+    fn observe_cheat_tracking(&mut self, activity: &mut Activity) {
+        if self.launch_tracking_reported || !matches!(self.launch_kind, Some(LaunchKind::RetroArch))
+        {
+            return;
+        }
+        if let Some(note) = self.app.launch_retroarch.tracked_cheat_tracking_warning() {
+            self.launch_tracking_reported = true;
+            if note.attention {
+                let job = activity.queue("Cheat tracking", self.selected_route(), false);
+                activity.start(job);
+                activity.finish(
+                    job,
+                    "Saves from this session are not recorded as made with cheats.".into(),
+                    Some(note.text),
+                );
+            }
+        }
+    }
+
+    /// How many launches have finished since EmuWiz started.
+    pub(super) fn launches_finished(&self) -> u64 {
+        self.launches_finished
     }
 
     /// Finishes the "Preparing launch" job from the input its caller is
@@ -689,7 +850,7 @@ impl NativeWorkflows {
     /// nothing unless such a job exists.
     fn observe_readiness_activity_now(&mut self, activity: &mut Activity) {
         if self.readiness_job.is_some() {
-            let input = self.launch_input();
+            let input = self.launch_input_to_show();
             self.observe_readiness_activity(activity, &input);
         }
     }
@@ -765,8 +926,6 @@ impl NativeWorkflows {
         {
             self.app.launch_remember_error = None;
         }
-        let remembered_system =
-            archivefs_core::launch::remembered_launch_system::remembered_launch_system(path);
         self.app.launch_standalone.focus_dosbox_game(Some(path));
         self.app.emulator_readiness.flycast_gdi.show(ui, Some(path));
         self.app.emulator_readiness.vice.show(ui, Some(path));
@@ -784,7 +943,7 @@ impl NativeWorkflows {
             .show(ui, Some(path));
         self.start_launch_readiness(ui.ctx());
 
-        let input = self.launch_input();
+        let input = self.launch_input_to_show();
         // A folder guess or no system at all: the person picks the system for
         // one try (or remembers it); see `unverified_media`.
         let folder_only = matches!(
@@ -806,12 +965,13 @@ impl NativeWorkflows {
                 _ => None,
             };
             let has_route = |system: &str| {
-                environment.is_some_and(|environment| {
-                    archivefs_core::launch::planning::retroarch_core_installed_for(
-                        system,
-                        environment,
-                    )
-                })
+                crate::emulator_setup::beebjit::has_route(path, system)
+                    || environment.is_some_and(|environment| {
+                        archivefs_core::launch::planning::retroarch_core_installed_for(
+                            system,
+                            environment,
+                        )
+                    })
             };
             // A disc started from its verified prepared copy is offered for
             // the one system it was prepared for, never for every system
@@ -863,23 +1023,27 @@ impl NativeWorkflows {
         // A Play pressed while the plan was still loading waits, however long
         // the checks take, only while this game's Launch page stays on screen;
         // it can never fire on a later visit or for another game.
-        let pass = ui.ctx().cumulative_pass_nr();
-        if pending_play_is_live(self.pending_play, game_id, pass) {
-            match self.try_play(game_id) {
-                PlayOutcome::Started | PlayOutcome::Blocked => self.pending_play = None,
-                PlayOutcome::Waiting => {
-                    self.pending_play = Some((game_id, pass));
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(100));
-                }
-            }
-        } else {
-            self.pending_play = None;
-        }
+        self.pending_on_card = false;
+        self.continue_pending_play(ui.ctx(), game_id);
+        let play_waiting = self.play_pending() == Some(game_id);
 
         let (recovery_route, retry_readiness) = launch_scroll(ui, game_id, |ui| {
             ui.label("Choose an emulator, review its readiness, then launch. EmuWiz will refuse unsafe or incomplete media.");
             show_three_ds_retail_identity(ui, self.catalogue_identity_report.as_ref());
+            if play_waiting && self.play_waits_for_bios() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(CHECKING_BIOS);
+                });
+            }
+            if self.play_check_failed == Some(game_id) {
+                crate::ui::components::banner(
+                    ui,
+                    "The BIOS check did not finish",
+                    "The game was not started. Press Play to check again.",
+                    crate::ui::components::StatusTone::Warning,
+                );
+            }
             if readiness_error.is_some() {
                 crate::ui::components::banner(
                     ui,
@@ -937,12 +1101,46 @@ impl NativeWorkflows {
             {
                 ui.label(note);
             }
+            // A game whose system needs no try still hears why its archive has
+            // nothing to start.
+            if let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = &input
+                && let Some(note) =
+                    crate::emulator_setup::unverified_media::archive_play_note(plan, path)
+            {
+                ui.label(note);
+            }
             // Unverified identity is not a dead end: the one place a game's
             // identity is explained and finished is Review identity.
             if is_unsupported_archive(&input) {
                 ui.label(
                     "Next step: this archive format is not supported for launch identity. Extract the game or use a supported format, then press Retry readiness check.",
                 );
+            }
+            // A folder named for the recorded system: confirm it once for
+            // every game in it instead of trying each game.
+            if folder_only
+                && let Some((_, recorded)) = self
+                    .app
+                    .catalogued_platform_hint
+                    .as_ref()
+                    .filter(|(hinted, _)| hinted == path)
+                && let Some(system) = archivefs_core::canonical_platform_for_alias(recorded)
+                && trial_systems.contains(&system)
+                && let Some(folder) =
+                    archivefs_core::confirmed_folders::suggested_folder(path, system)
+            {
+                let name = archivefs_core::platform::display_name_for(system);
+                let folder_name = folder.file_name().map_or_else(
+                    || folder.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                if ui
+                    .button(format!("Use {name} for every game in \"{folder_name}\"…"))
+                    .on_hover_text("Shows what confirming this folder would do before anything changes. Its games, and games added to it later, then play without asking. Your choice, not identification; you can undo it.")
+                    .clicked()
+                {
+                    self.folder_confirm_requested = Some((folder, system.to_string()));
+                }
             }
             if folder_only && !trial_systems.is_empty() {
                 ui.label(format!(
@@ -958,8 +1156,13 @@ impl NativeWorkflows {
                     .is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("7z"));
                 if archive
                     && !trial_systems.iter().any(|system| {
-                        archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(path, system)
+                        crate::emulator_setup::unverified_media::archive_member_fits(path, system)
                             == Some(true)
+                            || crate::emulator_setup::media_checks::cartridge_may_fit(path, system)
+                                != crate::emulator_setup::media_checks::Checked::Known(false)
+                            || crate::emulator_setup::archive_member::is_bbc_disc(path, system)
+                            || crate::emulator_setup::prepared_media::for_game(path, Some(system))
+                                .is_some()
                     })
                 {
                     ui.label(ARCHIVE_TRY_NOTE);
@@ -972,10 +1175,10 @@ impl NativeWorkflows {
                 }
                 let folder_hint = crate::emulator_setup::unverified_media::folder_hint(path);
                 if let Some(hint) = folder_hint {
-                    let header_agrees =
-                        archivefs_core::launch::unverified_media::media_system_evidence_cached(
-                            path, hint,
-                        ) == archivefs_core::launch::unverified_media::MediaSystemEvidence::Agrees;
+                    let header_agrees = media_checks::system(path, hint)
+                        == media_checks::Checked::Known(
+                            archivefs_core::launch::unverified_media::MediaSystemEvidence::Agrees,
+                        );
                     if trial_systems.contains(&hint) && header_agrees {
                         ui.label(format!(
                             "The file's own header says this is a {hint} game, and the folder name agrees. EmuWiz has no system recorded for it yet, so try it as {hint}; only {hint} can be remembered for this file."
@@ -1002,7 +1205,7 @@ impl NativeWorkflows {
                 if folder_hint.is_none_or(|hint| trial_systems.contains(&hint))
                     && ui
                     .checkbox(&mut remember, REMEMBER_LAUNCH_CHOICE)
-                    .on_hover_text("Saves the system you press next for this file only, so you are not asked again. It applies only while the file is unchanged, is not game identification, never changes the library's recorded system, and anything the file itself shows still wins. Launch safety checks still apply. You can forget it here later.")
+                    .on_hover_text("Saves the system you press next for this file only, so you are not asked again. It applies only while the file is unchanged, is not game identification, never changes the library's recorded system, and anything the file itself shows still wins. Launch safety checks still apply. You can forget it here or in Game Details later.")
                     .changed()
                 {
                     self.app.launch_remember_choice = remember.then(|| path.to_path_buf());
@@ -1040,14 +1243,8 @@ impl NativeWorkflows {
                     }
                 });
             }
-            if let Some(system) = remembered_system {
-                ui.label(format!(
-                    "Remembered launch choice: this file starts as {} while it is unchanged. This is your choice, not game identification.",
-                    archivefs_core::platform::display_name_for(system)
-                ));
-                if ui.button(FORGET_LAUNCH_CHOICE).clicked() {
-                    remember_pick = Some(None);
-                }
+            if remembered_launch_choice_row(ui, path) {
+                remember_pick = Some(None);
             }
             if let Some((_, error)) = self
                 .app
@@ -1085,16 +1282,25 @@ impl NativeWorkflows {
             self.recheck_readiness_in_place(ui.ctx());
         }
         if let Some(pick) = remember_pick {
-            let result = save_remembered_launch_choice(path, pick);
-            self.app.launch_remember_error = result.err().map(|error| (path.to_path_buf(), error));
-            self.app.launch_remember_choice = None;
-            self.recheck_readiness_in_place(ui.ctx());
+            self.apply_remembered_launch_choice(ui.ctx(), path, pick);
         }
         if retry_readiness {
             self.recheck_readiness_in_place(ui.ctx());
         }
         self.observe_launch_activity(activity);
         recovery_route
+    }
+
+    fn apply_remembered_launch_choice(
+        &mut self,
+        context: &egui::Context,
+        path: &Path,
+        pick: Option<&'static str>,
+    ) {
+        let result = save_remembered_launch_choice(path, pick);
+        self.app.launch_remember_error = result.err().map(|error| (path.to_path_buf(), error));
+        self.app.launch_remember_choice = None;
+        self.recheck_readiness_in_place(context);
     }
 
     /// Render the compact Game Details projection over the same launch input
@@ -1153,6 +1359,27 @@ impl NativeWorkflows {
             launch_readiness_summary::note_file_missing(&mut summary);
         }
         let action = launch_readiness_summary::show(ui, &summary, saved.identity_label);
+        // A ready game's Play never opens the Launch page, so the remembered
+        // choice can be taken back here too. Not while a game is starting.
+        let launch_active = self.launch_active();
+        let remembered =
+            archivefs_core::launch::remembered_launch_system::remembered_launch_system(path)
+                .is_some();
+        if remembered
+            && ui
+                .add_enabled_ui(!launch_active, |ui| remembered_launch_choice_row(ui, path))
+                .inner
+        {
+            self.apply_remembered_launch_choice(ui.ctx(), path, None);
+        }
+        if let Some((_, error)) = self
+            .app
+            .launch_remember_error
+            .as_ref()
+            .filter(|(p, _)| p == path)
+        {
+            ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+        }
         let unchanged = self
             .shown_readiness
             .as_ref()
@@ -1208,7 +1435,7 @@ impl NativeWorkflows {
         {
             launch_readiness_summary::note_vita3k_package(&mut summary, &vita);
         }
-        launch_readiness_summary::compact(&summary, self.selected_checksum_pending())
+        self.compact_of(&summary)
     }
 
     /// True when the current selected-evidence state (loading, ready or
@@ -1275,6 +1502,14 @@ impl NativeWorkflows {
         }
     }
 
+    fn selected_checksum_running(&self) -> bool {
+        matches!(
+            &self.app.selected_evidence_ui.selected_evidence_enrichment,
+            crate::selected_evidence_pipeline::SelectedEvidenceEnrichmentState::Loading { path, .. }
+                if self.selected.as_ref() == Some(path)
+        )
+    }
+
     /// Select the game, start (or keep) its read-only readiness check, and
     /// project the current launch input. Owns no readiness facts. `checksum`
     /// also starts the deferred whole-file checksum pass.
@@ -1297,6 +1532,7 @@ impl NativeWorkflows {
         self.select(path);
         self.start_launch_readiness_with(context, checksum);
         let input = self.shown_launch_input().input;
+        self.continue_card_play(context, game_id);
         let error = self.readiness_error();
         let freshness = if error.is_some() {
             ReadinessFreshness::Stale
@@ -1308,22 +1544,7 @@ impl NativeWorkflows {
         if let Some(error) = &error {
             launch_readiness_summary::describe_check_error(&mut summary, error);
         }
-        if let launch_readiness_page::LaunchReadinessInput::Plan {
-            plan, retroarch, ..
-        } = &*input
-            && let Some(candidate) = launch_readiness_summary::selected_candidate(plan)
-            && matches!(
-                candidate.target,
-                archivefs_core::launch::LaunchTarget::RetroArchCore { .. }
-            )
-            && let Err(refusal) = launch_readiness_page::retroarch_launch_request_checked(
-                plan,
-                candidate,
-                retroarch.as_ref(),
-            )
-        {
-            launch_readiness_summary::note_retroarch_installation_refusal(&mut summary, &refusal);
-        }
+        note_retroarch_refusal(&mut summary, &input);
         self.note_launch_route(&mut summary, game_id, path, &input, Some(context));
         launch_readiness_summary::note_flatpak_graphics(
             &mut summary,
@@ -1334,7 +1555,11 @@ impl NativeWorkflows {
         if catalogue_verified {
             launch_readiness_summary::note_catalogue_verified(&mut summary);
         }
+        if self.play_pending() == Some(game_id) && self.play_waits_for_bios() {
+            summary.warnings.insert(0, CHECKING_BIOS.into());
+        }
         summary.attempt = self.launch_attempts.for_game(game_id).cloned();
+        summary.cheat_notes = self.app.launch_retroarch.cheat_notes_for_content(path);
         (summary, input)
     }
 
@@ -1345,22 +1570,78 @@ impl NativeWorkflows {
         action: ReadinessAction,
         game_id: i64,
     ) -> Option<Route> {
+        if action == ReadinessAction::PlayWithoutCheats {
+            return self.play_without_cheats(context, game_id);
+        }
         if action == ReadinessAction::RecheckReadiness {
             self.recheck_readiness_in_place(context);
         }
         if action == ReadinessAction::LookUpOnline {
             self.lookup_online_requested = true;
         }
-        if action == ReadinessAction::Play {
+        if action == ReadinessAction::Play && !self.play_offered(game_id) {
+            // Nothing is queued: the Launch page shows the checks, and Play
+            // is pressed again once they pass.
+            self.pending_play = None;
+            self.play_asked = None;
+        } else if action == ReadinessAction::Play {
             // Play launches. The Launch page is only the fallback for a plan
-            // that is still loading, needs an emulator choice, or is blocked.
+            // that needs an emulator choice, is blocked, or changed since.
             self.pending_play = Some((game_id, context.cumulative_pass_nr()));
-            if self.try_play(game_id) == PlayOutcome::Started {
-                self.pending_play = None;
-                return None;
+            self.pending_on_card = false;
+            self.play_asked = Some((game_id, std::time::Instant::now()));
+            self.play_check_failed = None;
+            match self.try_play(game_id) {
+                PlayOutcome::Started => {
+                    self.pending_play = None;
+                    return None;
+                }
+                // Only the BIOS check or the save question is unfinished:
+                // wait where it was pressed.
+                PlayOutcome::Waiting
+                    if self.play_waits_for_bios() || self.play_waits_for_save() =>
+                {
+                    self.pending_on_card = true;
+                    context.request_repaint_after(PLAY_WAIT_REPAINT);
+                    return None;
+                }
+                PlayOutcome::Waiting | PlayOutcome::Blocked => {}
             }
         }
         route_for_action(action, game_id)
+    }
+
+    /// Stage B: Play once without the cheats turned on in Game Details
+    /// (offered when the saves cannot be protected or the cheats not used).
+    pub(super) fn play_without_cheats(
+        &mut self,
+        context: &egui::Context,
+        game_id: i64,
+    ) -> Option<Route> {
+        self.plain_next = true;
+        let route = self.readiness_action_route(context, ReadinessAction::Play, game_id);
+        if self.pending_play.is_none() {
+            // Started, or nothing will start: never a plain Play by surprise.
+            self.plain_next = false;
+        }
+        route
+    }
+
+    /// Whether the checks for exactly this game, the one selected, have passed,
+    /// so that Play may be pressed. Another game's answer never counts.
+    pub(super) fn play_offered(&self, game_id: i64) -> bool {
+        #[cfg(test)]
+        if self.offer_play_for_test == Some(game_id) {
+            return true;
+        }
+        // Asks for the launch-route answer as the card does (off this
+        // thread), so a page without the card still gets its answer.
+        self.selected_game == Some(game_id)
+            && self
+                .selected
+                .as_deref()
+                .and_then(|path| self.summary_of(game_id, path, Some(&self.context)))
+                .is_some_and(|summary| self.compact_of(&summary).play_enabled)
     }
 
     /// Starts the game through the planner's single safe request, exactly as
@@ -1374,8 +1655,45 @@ impl NativeWorkflows {
             // Never swallow Play: the Launch page says a launch is running.
             return PlayOutcome::Blocked;
         }
-        match launch_readiness_page::gamer_play_action(&self.launch_input()) {
+        let asked = match self.play_asked {
+            Some((game, asked)) if game == game_id => asked,
+            _ => std::time::Instant::now(),
+        };
+        self.play_asked = Some((game_id, asked));
+        let (input, firmware) = self.play_input(asked);
+        self.waiting_for_bios = false;
+        match firmware {
+            LaunchAnswer::Current => {}
+            LaunchAnswer::Pending => {
+                self.waiting_for_bios = true;
+                return PlayOutcome::Waiting;
+            }
+            LaunchAnswer::Failed => {
+                self.play_asked = None;
+                self.play_check_failed = Some(game_id);
+                return PlayOutcome::Blocked;
+            }
+        }
+        match launch_readiness_page::gamer_play_action(&input) {
             GamerPlayAction::Launch(request) => {
+                // The save beside the game moved on: the person chooses first.
+                let context = self.context.clone();
+                if !self.save_choice_clear(&context, game_id, asked, &request) {
+                    return PlayOutcome::Waiting;
+                }
+                self.play_asked = None;
+                // Stage B: cheats turned on for this game in Game Details:
+                // the canonical cheat launch with the person's own RetroArch
+                // settings; never after "Play without cheats".
+                let plain = std::mem::take(&mut self.plain_next);
+                if !plain
+                    && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, None) = &*request
+                    && launch_readiness_page::library_cheats::has_cheats_on(r)
+                {
+                    self.app.launch_retroarch.start_library_cheats(r.clone());
+                    self.app.launch_system_trial = None;
+                    return PlayOutcome::Started;
+                }
                 request.start(
                     &mut self.app.launch_retroarch,
                     &mut self.app.launch_dolphin,
@@ -1390,8 +1708,77 @@ impl NativeWorkflows {
             GamerPlayAction::BlockedTyped(blocker) if still_checking(blocker.kind) => {
                 PlayOutcome::Waiting
             }
-            GamerPlayAction::BlockedTyped(_) => PlayOutcome::Blocked,
+            // The whole-file check this press asked for has not answered yet.
+            GamerPlayAction::BlockedTyped(blocker)
+                if blocker.kind == launch_readiness_page::GamerBlockerKind::UnknownSystem
+                    && self.selected_checksum_pending() =>
+            {
+                PlayOutcome::Waiting
+            }
+            GamerPlayAction::BlockedTyped(_) => {
+                self.play_asked = None;
+                PlayOutcome::Blocked
+            }
         }
+    }
+
+    /// Only a running BIOS check keeps the pending Play waiting.
+    pub(super) fn play_waits_for_bios(&self) -> bool {
+        self.pending_play.is_some() && self.waiting_for_bios
+    }
+
+    /// Answers a pending Play again while the page it waits on is drawn, and
+    /// drops it otherwise (see [`pending_play_is_live`]).
+    fn continue_pending_play(
+        &mut self,
+        context: &egui::Context,
+        game_id: i64,
+    ) -> Option<PlayOutcome> {
+        let pass = context.cumulative_pass_nr();
+        if !pending_play_is_live(self.pending_play, game_id, pass) {
+            self.pending_play = None;
+            return None;
+        }
+        let outcome = self.try_play(game_id);
+        match outcome {
+            PlayOutcome::Started | PlayOutcome::Blocked => self.pending_play = None,
+            PlayOutcome::Waiting => {
+                self.pending_play = Some((game_id, pass));
+                context.request_repaint_after(PLAY_WAIT_REPAINT);
+            }
+        }
+        Some(outcome)
+    }
+
+    /// The same for a Play that waits on its own card. A refusal opens the
+    /// Launch page, as a refusal at the press does.
+    fn continue_card_play(&mut self, context: &egui::Context, game_id: i64) {
+        if !self.pending_on_card || self.play_pending() != Some(game_id) {
+            return;
+        }
+        if self.continue_pending_play(context, game_id) == Some(PlayOutcome::Blocked) {
+            self.card_play_refused = Some((game_id, context.cumulative_pass_nr()));
+        }
+        if self.pending_play.is_none() {
+            self.pending_on_card = false;
+        }
+    }
+
+    /// Where a Play that waited on its card and was refused goes, once.
+    pub(super) fn take_card_play_route(
+        &mut self,
+        context: &egui::Context,
+        game_id: i64,
+    ) -> Option<Route> {
+        let (game, pass) = self.card_play_refused.take()?;
+        (game == game_id && context.cumulative_pass_nr() <= pass + 2)
+            .then(|| route_for_action(ReadinessAction::Play, game))
+            .flatten()
+    }
+
+    /// Once after the Launch page's "Confirm for this folder…" shortcut.
+    pub(super) fn take_folder_confirm(&mut self) -> Option<(PathBuf, String)> {
+        self.folder_confirm_requested.take()
     }
 
     /// True once after the card's "Check Hasheous…" shortcut was pressed.
@@ -1434,7 +1821,12 @@ impl NativeWorkflows {
         &self,
         summary: &launch_readiness_summary::GameReadinessSummary,
     ) -> launch_readiness_summary::CompactReadiness {
-        launch_readiness_summary::compact(summary, self.selected_checksum_pending())
+        let view = launch_readiness_summary::compact(summary, self.selected_checksum_pending());
+        if self.selected_checksum_running() {
+            launch_readiness_summary::compact_while_reading_whole_file(view)
+        } else {
+            view
+        }
     }
 
     /// The current readiness answer for the game on screen, for reading only.
@@ -1442,6 +1834,16 @@ impl NativeWorkflows {
         &self,
         game_id: i64,
         path: &Path,
+    ) -> Option<launch_readiness_summary::GameReadinessSummary> {
+        self.summary_of(game_id, path, None)
+    }
+
+    /// `repaint`: also asks for the launch-route answer when it is missing.
+    fn summary_of(
+        &self,
+        game_id: i64,
+        path: &Path,
+        repaint: Option<&egui::Context>,
     ) -> Option<launch_readiness_summary::GameReadinessSummary> {
         if self.selected_game != Some(game_id) || self.selected.as_deref() != Some(path) {
             return None;
@@ -1457,7 +1859,8 @@ impl NativeWorkflows {
         if let Some(error) = &error {
             launch_readiness_summary::describe_check_error(&mut summary, error);
         }
-        self.note_launch_route(&mut summary, game_id, path, &input, None);
+        note_retroarch_refusal(&mut summary, &input);
+        self.note_launch_route(&mut summary, game_id, path, &input, repaint);
         launch_readiness_summary::note_flatpak_graphics(
             &mut summary,
             &input,
@@ -1564,7 +1967,7 @@ impl NativeWorkflows {
         }
         let launch_readiness_page::LaunchReadinessInput::Plan {
             plan, retroarch, ..
-        } = self.launch_input()
+        } = self.launch_input_to_show()
         else {
             // RetroArch discovery itself refused (for example an unusable
             // saved installation): say so rather than "not ready".
@@ -2686,20 +3089,51 @@ impl NativeWorkflows {
                 super::dreamcast_ipbin::show(ui, game);
             });
         }
-        let path = game.archive.absolute_path.clone();
-        if !self
+        if let Some(finished) = self
+            .app
+            .poll_retained_cheat_adapters(&game.archive.absolute_path)
+        {
+            let job = activity.queue(
+                &format!("Cheat task: {finished}"),
+                Route::Section(Section::History),
+                false,
+            );
+            activity.start(job);
+            activity.finish(
+                job,
+                "The task ended. History shows what it recorded.".into(),
+                None,
+            );
+        }
+        self.app
+            .open_catalogued_cheats_workspace(ui.ctx(), &game.archive);
+        // Same stale-target refresh as Classic's reconcile step.
+        self.app
+            .refresh_cheat_workflow_after_target_change(ui.ctx());
+        if let Some(retained) = self
             .app
             .cheat_workflow
             .as_ref()
-            .is_some_and(|workflow| workflow.archive_path == path)
+            .filter(|workflow| workflow.archive_path != game.archive.absolute_path)
         {
-            self.app.open_cheats_mods_workspace(ui.ctx(), path);
-        } else {
-            // Same stale-target refresh as Classic's reconcile step.
-            self.app
-                .refresh_cheat_workflow_after_target_change(ui.ctx());
+            // A task for another game is still running: its controls must
+            // never appear under this game's title.
+            ui.label(format!(
+                "{} is still being worked on. Its cheat controls return when you reopen that game; this game's appear when the work finishes.",
+                retained.display_name
+            ));
+            return None;
         }
         let Some(workflow) = self.app.cheat_workflow.as_ref() else {
+            if game.archive.last_verified_missing_at.is_some() {
+                crate::ui::components::banner(
+                    ui,
+                    "This game's file is missing",
+                    "The last scan could not find this game's file, so cheats cannot be matched to it. Reconnect its folder and scan it again; no files were changed.",
+                    crate::ui::components::StatusTone::Warning,
+                );
+                return None;
+            }
             if !game.identified {
                 crate::ui::components::banner(
                     ui,
@@ -2773,7 +3207,7 @@ impl NativeWorkflows {
             &mut self.app.dolphin_texture_mod,
             &mut self.app.local_mod_package,
         );
-        let library = live
+        let mut library = live
             .map(|data| {
                 data.records
                     .iter()
@@ -2804,6 +3238,21 @@ impl NativeWorkflows {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        // No loaded snapshot (a fresh session): the open game is still a game
+        // an imported cheat file can match.
+        let selected_id = game.archive.absolute_path.display().to_string();
+        if !library.iter().any(|entry| entry.game_id == selected_id) {
+            library.push(archivefs_core::patch_manager::UserCheatLibraryGame {
+                game_id: selected_id,
+                title: game.title.clone(),
+                platform: game.archive.platform.clone(),
+                region: None,
+                serial: None,
+                title_id: None,
+                crc: None,
+                content_hash: None,
+            });
+        }
         let selected_game = self.app.cheat_workflow.as_ref().map(|workflow| {
             (
                 workflow.archive_path.display().to_string(),
@@ -3300,7 +3749,7 @@ impl NativeWorkflows {
             .as_ref()
             .map(|page| page.view());
         let mut dat_advanced = Vec::new();
-        let dat_status = if let Some(view) = dat.as_ref() {
+        let (dat_status, dat_reason) = if let Some(view) = dat.as_ref() {
             dat_advanced.push(format!("validated_sources={}", view.rows.len()));
             dat_advanced.push("provider_id=dat-sources".into());
             dat_advanced.extend(view.rows.iter().map(|row| {
@@ -3322,50 +3771,17 @@ impl NativeWorkflows {
                     row.source_label, row.configured, row.installed, row.status
                 )
             }));
-            let enabled = view
-                .rows
-                .iter()
-                .filter(|row| row.enabled)
-                .collect::<Vec<_>>();
-            if view.rows.is_empty() && !view.managed_rows.iter().any(|row| row.installed) {
-                SourceStatus::NeedsSetup
-            } else if !enabled.is_empty()
-                && enabled.iter().all(|row| {
-                    row.health_state == archivefs_core::dat::sources::DatHealthState::Unreadable
-                        || row.health_state == archivefs_core::dat::sources::DatHealthState::Invalid
-                })
-            {
-                SourceStatus::Problem
-            } else if enabled.iter().any(|row| {
-                row.health_state == archivefs_core::dat::sources::DatHealthState::Unreadable
-                    || row.health_state == archivefs_core::dat::sources::DatHealthState::Invalid
-            }) {
-                SourceStatus::NeedsAttention
-            } else if enabled.iter().any(|row| row.health_stale) {
-                SourceStatus::Stale
-            } else if enabled.iter().any(|row| {
-                row.health_state == archivefs_core::dat::sources::DatHealthState::Valid
-                    || row.health_state
-                        == archivefs_core::dat::sources::DatHealthState::ValidWithWarnings
-            }) || view.managed_rows.iter().any(|row| row.installed)
-            {
-                SourceStatus::Ready
-            } else if !view.rows.is_empty() && enabled.is_empty() {
-                SourceStatus::Disabled
-            } else {
-                SourceStatus::NotChecked
-            }
+            super::sources_providers::dat_sources_status(
+                &view.rows,
+                view.managed_rows.iter().any(|row| row.installed),
+            )
         } else {
             dat_advanced.push("The DAT registry has not been opened in this session.".into());
-            SourceStatus::NotChecked
-        };
-        let dat_reason = match dat_status {
-            SourceStatus::NeedsSetup => "No DAT source is configured. Game identity verification needs a trusted DAT source.".into(),
-            SourceStatus::Problem => "A DAT source cannot currently be read or validated. Review its details.".into(),
-            SourceStatus::Stale => "A DAT source changed since validation. Refresh its validation.".into(),
-            SourceStatus::Disabled => "Configured DAT sources are disabled. Enable one to use it for verification.".into(),
-            SourceStatus::Ready => "A usable DAT source is available for game identity and verification.".into(),
-            _ => "DAT status has not been checked here. Open DAT Sources to review the registry.".into(),
+            (
+                SourceStatus::NotChecked,
+                "DAT status has not been checked here. Open DAT Sources to review the registry."
+                    .into(),
+            )
         };
         cards.push(ProviderCard {
             id: "dat-sources",
@@ -4213,6 +4629,7 @@ impl NativeWorkflows {
         // An explicit recheck also forgets any cached MAME answer for this game,
         // and the launch input the pages were drawing.
         crate::arcade_mame_probe::invalidate_path(&path);
+        crate::emulator_setup::media_checks::retry(&path);
         self.launch_input_memo.forget();
         // ... and has the BIOS answers the card shows verified again.
         self.app.emulator_readiness.pcsx2_bios_cache.verify_again();
@@ -4327,18 +4744,49 @@ impl NativeWorkflows {
                 "IdentityConflicting".into()
             }
             launch_readiness_page::LaunchReadinessInput::AtariSt(_) => "AtariSt".into(),
+            launch_readiness_page::LaunchReadinessInput::Bbc(_) => "Bbc".into(),
             launch_readiness_page::LaunchReadinessInput::DosBoxReview => "DosBoxReview".into(),
         }
     }
 
-    /// A launch input built now. Everything that starts or authorises a
-    /// launch (Play, the Launch page, the bezel preview) uses this and never
-    /// the drawing memo. Its BIOS answers are fresh ones, never ones held for
-    /// drawing.
+    /// A launch input built now, with BIOS answers computed here if they are
+    /// not fresh. For tests: the interface never asks for this one.
+    #[cfg(test)]
     fn launch_input(&self) -> launch_readiness_page::LaunchReadinessInput {
         self.launch_input_memo.fresh(|| self.build_launch_input())
     }
 
+    /// What Play decides on, built now and never remembered: its BIOS answers
+    /// are verified since `asked`, off this thread, or still pending.
+    fn play_input(
+        &self,
+        asked: std::time::Instant,
+    ) -> (launch_readiness_page::LaunchReadinessInput, LaunchAnswer) {
+        let live = match &self.app.state {
+            LoadState::Ready(data) => Some(data.as_ref()),
+            LoadState::Loading { previous, .. } => previous.as_deref(),
+            LoadState::Error(_) => None,
+        };
+        let mut firmware = LaunchAnswer::Current;
+        let input = self.launch_input_memo.fresh(|| {
+            let (input, answer) = self.app.build_play_readiness_input(live, asked);
+            firmware = answer;
+            input
+        });
+        (input, firmware)
+    }
+
+    /// A launch input built now for the Launch page and the bezel preview.
+    /// Its BIOS answers may be held ones being verified again off this
+    /// thread. A launch button pressed there hands its request to the
+    /// launch's own worker, whose core preflight verifies the BIOS again
+    /// before anything is started.
+    fn launch_input_to_show(&self) -> launch_readiness_page::LaunchReadinessInput {
+        self.launch_input_memo
+            .fresh(|| self.build_shown_launch_input())
+    }
+
+    #[cfg(test)]
     fn build_launch_input(&self) -> launch_readiness_page::LaunchReadinessInput {
         let live = match &self.app.state {
             LoadState::Ready(data) => Some(data.as_ref()),
@@ -4352,6 +4800,10 @@ impl NativeWorkflows {
     /// [`Self::build_launch_input`] in one way only: its BIOS answers may be
     /// ones already held while they are verified again off this thread.
     fn build_shown_launch_input(&self) -> launch_readiness_page::LaunchReadinessInput {
+        #[cfg(test)]
+        if let Some(input) = &self.shown_input_for_test {
+            return input.clone();
+        }
         let live = match &self.app.state {
             LoadState::Ready(data) => Some(data.as_ref()),
             LoadState::Loading { previous, .. } => previous.as_deref(),
@@ -4445,6 +4897,11 @@ impl NativeWorkflows {
         // What the catalogue says about this file, and a one-launch choice.
         self.app.catalogued_platform_hint.hash(&mut hasher);
         self.app.catalogued_platform_source.hash(&mut hasher);
+        self.app
+            .catalogued_verified_system
+            .as_ref()
+            .and_then(|(path, system)| system.current_for(path))
+            .hash(&mut hasher);
         self.app.catalogued_row_health.hash(&mut hasher);
         self.app.catalogued_loose_content.hash(&mut hasher);
         self.app
@@ -4469,12 +4926,75 @@ impl NativeWorkflows {
         self.launch_active()
     }
 
+    /// What stopped this game's last launch. The Launch page shows it above
+    /// its buttons and its scroll area, so it is seen where Play or Try once
+    /// was pressed.
+    pub(super) fn show_launch_refusal(&mut self, ui: &mut egui::Ui, game: i64) -> Option<Route> {
+        if self.launch_active() {
+            return None;
+        }
+        let attempt = self.launch_attempts.for_game(game)?.clone();
+        if !matches!(
+            attempt,
+            launch_readiness_summary::Attempt::CouldNotStart { .. }
+        ) {
+            return None;
+        }
+        let shown = ui.scope(|ui| launch_readiness_summary::show_attempt(ui, &attempt));
+        if std::mem::take(&mut self.launch_refusal_new) {
+            // The button may be far down the page.
+            shown.response.scroll_to_me(Some(egui::Align::Center));
+        }
+        self.readiness_action_route(ui.ctx(), shown.inner?, game)
+    }
+
+    #[cfg(test)]
+    pub(super) fn launch_failed_for_test(&mut self, game: i64, message: &str, technical: &str) {
+        self.launch_refusal_new = true;
+        self.launch_attempts.started();
+        self.launch_attempts.finished(
+            Some(game),
+            Some(launch_readiness_summary::LaunchFailure::new(
+                Some(message),
+                technical.into(),
+            )),
+        );
+    }
+
     /// How the last launch of this game went, if it went wrong.
     pub(super) fn launch_attempt(&self, game: i64) -> Option<&launch_readiness_summary::Attempt> {
         self.launch_attempts.for_game(game)
     }
 
-    fn launch_active(&self) -> bool {
+    /// The RetroArch settings and core Play would start the game shown with,
+    /// where the launch planner has settled on one.
+    pub(super) fn selected_retroarch_core(
+        &self,
+        game_id: i64,
+        path: &Path,
+    ) -> Option<(
+        archivefs_core::emulator_environment::retroarch::ProfileRef,
+        String,
+    )> {
+        if self.selected_game != Some(game_id)
+            || self.selected.as_deref() != Some(path)
+            || self.readiness_error().is_some()
+        {
+            return None;
+        }
+        let input = self.shown_launch_input().input;
+        let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = &*input else {
+            return None;
+        };
+        match &launch_readiness_summary::selected_candidate(plan)?.target {
+            archivefs_core::launch::LaunchTarget::RetroArchCore {
+                profile, core_stem, ..
+            } => Some((*profile, core_stem.clone())),
+            _ => None,
+        }
+    }
+
+    pub(super) fn launch_active(&self) -> bool {
         self.app.launch_retroarch.is_active()
             || self.app.launch_dolphin.is_active()
             || self.app.launch_pcsx2.is_active()
@@ -4518,6 +5038,19 @@ impl NativeWorkflows {
             Some(LaunchKind::AmigaWhdLoad) => self.app.launch_amiga_whdload.failure_detail(),
             None => None,
         }
+    }
+
+    fn launch_failure_in_words(
+        &self,
+        technical: String,
+    ) -> launch_readiness_summary::LaunchFailure {
+        let message = match self.launch_kind {
+            Some(LaunchKind::RetroArch) => self.app.launch_retroarch.failure_message(),
+            Some(LaunchKind::Dolphin) => self.app.launch_dolphin.failure_message(),
+            Some(LaunchKind::Pcsx2) => self.app.launch_pcsx2.failure_message(),
+            _ => None,
+        };
+        launch_readiness_summary::LaunchFailure::new(message, technical)
     }
 
     fn active_launch_kind(&self) -> Option<LaunchKind> {
@@ -4646,16 +5179,19 @@ mod tests {
     }
 
     #[test]
-    fn play_waits_then_falls_back_to_the_launch_page_instead_of_launching_blind() {
+    fn play_before_the_checks_pass_queues_nothing_and_opens_the_launch_page() {
         let mut workflows = NativeWorkflows::new(egui::Context::default());
-        // No selected game / no loaded evidence: Play must not start anything,
-        // must remember the request, and must route to the Launch page.
+        // No selected game / no loaded evidence: Play must not start or queue
+        // anything, and must route to the Launch page, which shows the checks.
         let route =
             workflows.readiness_action_route(&egui::Context::default(), ReadinessAction::Play, 5);
-        assert_eq!(workflows.pending_play.map(|(game, _)| game), Some(5));
+        assert!(!workflows.play_offered(5));
+        assert_eq!(workflows.pending_play, None);
         assert!(matches!(route, Some(Route::Task { game: 5, .. })));
         assert!(!workflows.launch_active());
-        // A different game's pending request is never carried over.
+        // Nor does another game's answer ever offer Play.
+        workflows.selected_game = Some(5);
+        assert!(!workflows.play_offered(6));
         assert_eq!(workflows.try_play(6), PlayOutcome::Waiting);
     }
 
@@ -5771,6 +6307,13 @@ fn saved_sources_from(
     })
 }
 
+/// Shown while only the BIOS check keeps Play waiting.
+const CHECKING_BIOS: &str =
+    "Checking the BIOS file. The game starts by itself when the check passes.";
+
+/// How soon a waiting Play is looked at again.
+const PLAY_WAIT_REPAINT: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Only checks still running keep a pending Play waiting. Anything that needs
 /// the player (a choice, "Try anyway", setup) or refuses is a definite answer:
 /// the pending Play ends and the Launch page shows what is needed.
@@ -5804,12 +6347,13 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::RecheckReadiness | ReadinessAction::LookUpOnline => None,
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),
         ReadinessAction::OpenActivity => Some(Route::Section(Section::Activity)),
-        ReadinessAction::Play | ReadinessAction::ChooseEmulator | ReadinessAction::TryAnyway => {
-            Some(Route::Task {
-                section: Section::Launch,
-                game: game_id,
-            })
-        }
+        ReadinessAction::Play
+        | ReadinessAction::PlayWithoutCheats
+        | ReadinessAction::ChooseEmulator
+        | ReadinessAction::TryAnyway => Some(Route::Task {
+            section: Section::Launch,
+            game: game_id,
+        }),
         ReadinessAction::SetUpEmulator => Some(Route::Section(Section::Emulators)),
         ReadinessAction::CheckFirmware => Some(Route::Section(Section::Firmware)),
         ReadinessAction::ReviewIdentity

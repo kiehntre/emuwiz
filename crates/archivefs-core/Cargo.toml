@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+# Cheat Finder: emulator-agnostic, read-only memory scan engine (no I/O, no
+# dependencies of its own). Adapters in crate::cheat_finder implement its
+# MemoryBackend trait.
+archivefs-memscan = { path = "../archivefs-memscan" }
 ring = "0.17"
 serde = { version = "1", features = ["derive", "rc"] }
 # Library Views manifests (crates::library_views): a per-view JSON record
@@ -96,6 +100,10 @@ rars = { version = "=0.10.2", default-features = false }
 # ZIP member streams are decoded from preflight-validated packed ranges rather
 # than `ZipArchive`'s name-keyed index (which collapses duplicate names).
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# DuckStation stores its save states' screenshots as Zstandard
+# (save_library::states). Pure Rust, MIT, and already in the tree through `chd`
+# at exactly this version; decode only, output bounded by the caller.
+ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
 # Universal source ingestion (read-only TAR listing): pure-Rust, used only
 # to enumerate entry names for content classification - never unpacks.
 tar = { version = "0.4", default-features = false }

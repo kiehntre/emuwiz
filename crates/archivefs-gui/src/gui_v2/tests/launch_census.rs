@@ -67,6 +67,7 @@ fn paint(app: &mut App, context: &eframe::egui::Context) -> Vec<String> {
 fn input_name(input: &LaunchReadinessInput) -> String {
     match input {
         LaunchReadinessInput::AtariSt(_) => "AtariSt".into(),
+        LaunchReadinessInput::Bbc(_) => "Bbc".into(),
         LaunchReadinessInput::EvidenceNotLoaded => "EvidenceNotLoaded".into(),
         LaunchReadinessInput::RetroArchNotScanned => "RetroArchNotScanned".into(),
         LaunchReadinessInput::IdentityUnknown(reason) => format!("IdentityUnknown({reason:?})"),
@@ -268,6 +269,8 @@ fn real_library_launch_census() {
             let verified = identity.as_ref().is_some_and(|i| i.is_verified());
             let dat_identity = identity.as_ref().and_then(|i| i.card_identity());
             let summary = app.native_workflows.as_mut().map(|workflows| {
+                workflows.note_catalogue_row(&game.archive);
+                workflows.note_verified_system(&game, verified);
                 let (mut summary, input) = workflows.readiness_projection(
                     &context,
                     id,

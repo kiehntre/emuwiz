@@ -537,10 +537,15 @@ pub fn canonical_identity_from_game_report(
 fn cue_bin_release_ok(cue: &Path) -> bool {
     type Fingerprint = crate::identity_source::hashing::FileFingerprint;
     type Key = (Vec<Option<Fingerprint>>, Option<std::time::SystemTime>);
-    thread_local! {
-        static ACCEPTED: std::cell::RefCell<std::collections::HashMap<PathBuf, (Vec<PathBuf>, Key)>> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
-    }
+    type Accepted = std::collections::HashMap<PathBuf, (Vec<PathBuf>, Key)>;
+    // Shared between threads, and never locked while a disk is waited for.
+    static ACCEPTED: std::sync::LazyLock<std::sync::Mutex<Accepted>> =
+        std::sync::LazyLock::new(Default::default);
+    let accepted = || {
+        ACCEPTED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
     let key_of = |files: &[PathBuf]| -> Key {
         (
             files
@@ -552,37 +557,34 @@ fn cue_bin_release_ok(cue: &Path) -> bool {
                 .and_then(|metadata| metadata.modified().ok()),
         )
     };
-    let reused = ACCEPTED.with(|cache| {
-        cache.borrow().get(cue).is_some_and(|(files, seen)| {
-            let now = key_of(files);
-            now.0.iter().all(Option::is_some) && &now == seen
-        })
+    let held = accepted().get(cue).cloned();
+    let reused = held.is_some_and(|(files, seen)| {
+        let now = key_of(&files);
+        now.0.iter().all(Option::is_some) && now == seen
     });
     if reused {
         return true;
     }
-    let Ok(disc) = crate::ingestion::ps1_cue_disc::inspect_ps1_cue_disc(cue) else {
-        ACCEPTED.with(|cache| cache.borrow_mut().remove(cue));
+    let Ok(companions) = crate::ingestion::disc_sheet::inspect_listed_sheet(cue) else {
+        accepted().remove(cue);
         return false;
     };
     let mut files = vec![cue.to_path_buf()];
-    files.extend(disc.companions);
+    files.extend(companions);
     // Remembered only when the files were the same objects just before and
     // just after a confirming inspection, so a change racing the first
     // inspection is never stored as current.
     let key = key_of(&files);
-    let confirmed = crate::ingestion::ps1_cue_disc::inspect_ps1_cue_disc(cue).is_ok();
+    let confirmed = crate::ingestion::disc_sheet::inspect_listed_sheet(cue).is_ok();
     if !confirmed || key_of(&files) != key {
-        ACCEPTED.with(|cache| cache.borrow_mut().remove(cue));
+        accepted().remove(cue);
         return confirmed;
     }
-    ACCEPTED.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(cue.to_path_buf(), (files, key));
-    });
+    let mut cache = accepted();
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache.insert(cue.to_path_buf(), (files, key));
     true
 }
 
@@ -644,14 +646,25 @@ pub fn launch_content_ref_for_unmounted(
             && archive_path
                 .extension()
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"));
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("cue") || extension.eq_ignore_ascii_case("gdi")
+                });
+        if is_cue && let Some(reason) = crate::ingestion::disc_sheet::launch_withheld(archive_path)
+        {
+            return Some(LaunchContentRef {
+                kind: Some(LaunchContentKind::OpticalDisc),
+                container: None,
+                resolved_path: None,
+                requires_mount: false,
+                provenance: format!("{CUE_BIN_REFUSED_PREFIX}{reason}"),
+            });
+        }
         let cue_bin = is_cue && cue_bin_release_ok(archive_path);
         if is_cue && !cue_bin {
             // Say what the inspection found (which track is missing, shared or
             // unsafe), never a guess; fall back to the general wording when
             // the disc passes on a second look (a change racing the check).
-            let provenance = match crate::ingestion::ps1_cue_disc::inspect_ps1_cue_disc(archive_path)
-            {
+            let provenance = match crate::ingestion::disc_sheet::inspect_listed_sheet(archive_path) {
                 Err(refusal) => format!(
                     "{CUE_BIN_REFUSED_PREFIX}{refusal}. Recheck its sheet and companion tracks"
                 ),
@@ -671,11 +684,16 @@ pub fn launch_content_ref_for_unmounted(
             } else {
                 kind
             },
-            container: Some(if cue_bin {
-                LaunchContainerKind::CueBin
-            } else {
-                LaunchContainerKind::PlainFile
-            }),
+            // The compound PlayStation marker is for DuckStation's reviewed
+            // route only. Other systems' emulators take the sheet's own path;
+            // it is offered only while every file it names is in place.
+            container: Some(
+                if cue_bin && crate::ingestion::disc_sheet::play_station_rules(archive_path) {
+                    LaunchContainerKind::CueBin
+                } else {
+                    LaunchContainerKind::PlainFile
+                },
+            ),
             resolved_path: Some(archive_path.to_path_buf()),
             requires_mount: false,
             provenance: "loose/direct content: the archive record's own path is the runnable \
@@ -714,6 +732,38 @@ pub fn launch_content_ref_for_zipped_cartridge(
 
 /// Provenance text marking content that must be extracted before launch.
 pub const ZIPPED_CARTRIDGE_PROVENANCE: &str = "zipped cartridge: its single verified ROM member is extracted to a private temporary file when you press Play";
+
+/// Provenance text marking content Play mounts read-only (nothing unpacked).
+pub const MOUNTED_ARCHIVE_PROVENANCE: &str =
+    "archived game: the archive is mounted read-only when you press Play; nothing is unpacked";
+
+/// Content served from a temporary place for one launch: RetroArch only, and
+/// only with save folders of its own.
+pub fn is_staged_provenance(provenance: &str) -> bool {
+    matches!(
+        provenance,
+        ZIPPED_CARTRIDGE_PROVENANCE | MOUNTED_ARCHIVE_PROVENANCE
+    )
+}
+
+/// The launch content of an archive the caller found mountable for its
+/// system ([`crate::archive_mount_stage::mounted_member_fits`]).
+pub fn launch_content_ref_for_mounted_archive(path: &Path) -> LaunchContentRef {
+    let disc = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+    LaunchContentRef {
+        kind: Some(if disc {
+            LaunchContentKind::OpticalDisc
+        } else {
+            LaunchContentKind::Cartridge
+        }),
+        container: Some(LaunchContainerKind::PlainFile),
+        resolved_path: Some(path.to_path_buf()),
+        requires_mount: false,
+        provenance: MOUNTED_ARCHIVE_PROVENANCE.to_string(),
+    }
+}
 
 pub fn launch_content_ref_from_archive_record(
     record: &ArchiveRecord,

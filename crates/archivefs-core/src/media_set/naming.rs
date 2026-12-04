@@ -94,9 +94,25 @@ pub fn filename_evidence(name: &str, family: Option<MediaFamily>) -> MediaEviden
     let mut sides = Vec::new();
     let mut roles = Vec::new();
     let mut counts = Vec::new();
+    // `Disk A`, only at the end of a floppy's name or of a group in it.
+    let lettered = |i: usize| {
+        let letter = tokens[i + 1].as_bytes()[0];
+        (family == Some(MediaFamily::Floppy)
+            && matches!(tokens[i].as_str(), "disk" | "disc")
+            && tokens[i + 1].len() == 1
+            && letter.is_ascii_lowercase()
+            && letter <= b'h'
+            && name[ranges[i + 1].1..]
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, ')' | ']')))
+        .then(|| u16::from(letter - b'a') + 1)
+    };
     for (i, t) in tokens.iter().enumerate() {
         if let Some(u) = unit(t, family)
-            && let Some(n) = tokens.get(i + 1).and_then(|s| number(s))
+            && let Some(n) = tokens
+                .get(i + 1)
+                .and_then(|s| number(s).or_else(|| lettered(i)))
         {
             ordinals.push(MediaOrdinal { number: n, unit: u });
             used[i] = true;
@@ -119,6 +135,21 @@ pub fn filename_evidence(name: &str, family: Option<MediaFamily>) -> MediaEviden
                 });
                 used[i + 2] = true;
             }
+        }
+        // `Game_s1` and `Game_d1s2`, at the very end of a floppy's name.
+        if t == "s"
+            && family == Some(MediaFamily::Floppy)
+            && i + 2 == tokens.len()
+            && i > 0
+            && ranges[i].1 == ranges[i + 1].0
+            && ranges[i + 1].1 == name.len()
+            && (name[..ranges[i].0].ends_with(['_', '-'])
+                || (ranges[i - 1].1 == ranges[i].0 && used[i - 1]))
+            && let Some(n @ 1..=2) = number(&tokens[i + 1])
+        {
+            sides.push(MediaSide { number: n as u8 });
+            used[i] = true;
+            used[i + 1] = true;
         }
         if t == "side"
             && let Some(n) = tokens.get(i + 1).and_then(|s| match s.as_str() {

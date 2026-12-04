@@ -8,6 +8,7 @@ mod arcade_input_details;
 mod archive_inspector;
 mod artwork;
 mod artwork_fallback;
+mod auto_identify;
 mod backend;
 mod bezel;
 mod bezel_history;
@@ -16,9 +17,12 @@ mod big_picture;
 mod browse_play;
 mod card_restore;
 mod cheat_extras_page;
+mod cheat_finder_page;
 pub(crate) mod classic_trainers;
 mod collection_reconcile;
 mod collections;
+mod confirmed_folders_page;
+mod dat_auto_update;
 #[cfg(test)]
 mod dat_exact_tests;
 mod database_recovery;
@@ -28,11 +32,13 @@ mod doctor_launch_check;
 mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;
+mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
 mod environment;
 mod equivalent_duplicates;
 mod folder_check;
+mod game_cheats;
 mod game_dat_check;
 mod game_detail_blue;
 mod game_detail_facts;
@@ -47,8 +53,12 @@ mod guidance;
 mod hackhash;
 mod hasheous_check;
 mod hdf_contents;
+mod hex_view;
+mod hex_workshop;
+mod hex_workshop_large;
 mod history_discovery_import;
 mod history_duckstation;
+mod history_retroarch_cheats;
 mod history_view;
 mod home_blue;
 mod homebrew_browser;
@@ -83,15 +93,18 @@ mod netplay_preview;
 mod next_disc_guidance;
 mod nkit;
 mod onboarding;
+mod one_per_game;
 mod optical_compare;
 mod organisation;
 mod organise;
 mod osk;
 mod pad_mouse;
+mod pad_play;
 mod pad_shell;
 #[cfg(target_os = "linux")]
 mod relocation_page;
 mod romm_title;
+mod save_editor;
 mod saved_recheck;
 mod suggest;
 pub(crate) use pad_shell::mark_secret;
@@ -111,6 +124,8 @@ mod r2_rename;
 mod rename_scope;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
+mod computer_play;
+mod kept_copies;
 mod recently_played;
 mod recording_integrity;
 #[cfg(test)]
@@ -120,6 +135,7 @@ mod routes;
 mod saturn_manifest;
 mod save_compatibility;
 mod save_continuity_page;
+mod save_manager;
 mod save_snapshots;
 mod save_state_guidance;
 mod saves_states;
@@ -161,6 +177,7 @@ mod view_history_page;
 mod visual_pages;
 mod whdload_option_preview;
 mod wiiu_disc;
+mod zip_loose_duplicates;
 
 use crate::optical_conversion_page::OpticalConversionPageState;
 use crate::playing_library_page::{PlayingLibraryPageAction, PlayingLibraryPageState};
@@ -221,6 +238,15 @@ pub fn run() -> eframe::Result<()> {
             } else {
                 1
             },
+        );
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == archivefs_core::save_library::disc_check::HELPER_ARGUMENT)
+    {
+        let arguments: Vec<_> = std::env::args_os().skip(2).collect();
+        std::process::exit(
+            archivefs_core::save_library::disc_check::run_helper(&arguments).is_err() as i32,
         );
     }
     crate::init_logging();
@@ -396,6 +422,7 @@ pub(super) struct App {
     indices: Vec<usize>,
     filter: Filter,
     collections: collections::State,
+    one_per_game: one_per_game::State,
     game_rename: game_rename::State,
     filter_generation: u64,
     filter_inflight: bool,
@@ -427,6 +454,9 @@ pub(super) struct App {
     batch_selecting: bool,
     batch_message: Option<String>,
     preferences_dirty: Option<Instant>,
+    /// When the session verifications were last looked at again, and the
+    /// answer still on its way: the games whose verification ended.
+    session_checks: (Option<Instant>, Option<std::sync::mpsc::Receiver<Vec<i64>>>),
     /// Initial Restore must finish before a settings snapshot can be queued.
     preferences_restored: bool,
     interacted: bool,
@@ -439,6 +469,8 @@ pub(super) struct App {
     review: identity_review_page::ReviewUi,
     game_dat_check: game_dat_check::State,
     saved_recheck: saved_recheck::State,
+    auto_identify: auto_identify::State,
+    dat_auto_update: dat_auto_update::State,
     folder_check: folder_check::State,
     hasheous_check: hasheous_check::State,
     notice: Option<Notice>,
@@ -458,7 +490,7 @@ pub(super) struct App {
     duplicate_job: Option<u64>,
     problem_summary: Option<Arc<problems::ProblemSummary>>,
     problem_summary_job: Option<u64>,
-    duplicate_ignored: std::collections::HashSet<String>,
+    duplicate_review: duplicates_page::State,
     problem_selected: Option<String>,
     problem_filter: problems::ProblemFilter,
     problem_nav: problem_actions::ProblemNav,
@@ -490,13 +522,20 @@ pub(super) struct App {
     discovery_import_history: history_discovery_import::State,
     database_recovery: database_recovery::State,
     duckstation_history: history_duckstation::State,
+    /// Boxed: `App` values are large and some tests hold several on one stack.
+    retroarch_cheat_history: Box<history_retroarch_cheats::State>,
     /// Home's "Continue playing" row, from RetroArch's own history.
     recently_played: recently_played::State,
     canonical_organisation_generation: u64,
     canonical_organisation_history:
         Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
     mods: ModsPageState,
+    /// Where the person wanted to go while a Cheat Finder game runs: asked
+    /// first ("Close the game window?").
+    finder_leave: Option<FinderLeave>,
     native_workflows: Option<native_workflows::NativeWorkflows>,
+    /// Stage B: the cheats card on Game Details.
+    game_cheats: game_cheats::GameCheats,
     environment: Option<environment::EnvironmentSnapshot>,
     environment_job: Option<u64>,
     /// Setup & Doctor's confirmed create actions and Copy summary.
@@ -533,12 +572,14 @@ pub(super) struct App {
     equiv: equivalent_duplicates::EquivalentState,
     storage: storage_review::StorageState,
     reconcile: library_reconciliation::ReconcileState,
+    folder_systems: confirmed_folders_page::State,
     multi: media_sets::MultiDiscState,
     pbp_export: Box<ps1_pbp_export::State>,
     /// Simple v1 shell: presentation state only.
     simple: simple_shell::ShellState,
-    /// Native pages of former legacy-only tools.
-    tools: tool_pages::ToolPagesState,
+    /// Native pages of former legacy-only tools. Boxed: tests hold several
+    /// `App` values in one frame of a 2 MiB test thread.
+    tools: Box<tool_pages::ToolPagesState>,
 }
 
 impl App {
@@ -555,6 +596,7 @@ impl App {
                 archivefs_core::default_database_path().ok(),
                 context.clone(),
             ),
+            one_per_game: one_per_game::State::default(),
             game_rename: game_rename::State::default(),
             filter_generation: 0,
             filter_inflight: false,
@@ -583,6 +625,7 @@ impl App {
             batch_selecting: false,
             batch_message: None,
             preferences_dirty: None,
+            session_checks: (None, None),
             preferences_restored: false,
             interacted: false,
             loaded: false,
@@ -591,6 +634,8 @@ impl App {
             review: Default::default(),
             game_dat_check: Default::default(),
             saved_recheck: Default::default(),
+            auto_identify: Default::default(),
+            dat_auto_update: Default::default(),
             folder_check: Default::default(),
             hasheous_check: Default::default(),
             notice: None,
@@ -606,7 +651,7 @@ impl App {
             duplicate_job: None,
             problem_summary: None,
             problem_summary_job: None,
-            duplicate_ignored: std::collections::HashSet::new(),
+            duplicate_review: Default::default(),
             problem_selected: None,
             problem_filter: problems::ProblemFilter::default(),
             problem_nav: Default::default(),
@@ -639,11 +684,14 @@ impl App {
             discovery_import_history: Default::default(),
             database_recovery: Default::default(),
             duckstation_history: Default::default(),
+            retroarch_cheat_history: Default::default(),
             recently_played: Default::default(),
             canonical_organisation_generation: 0,
             canonical_organisation_history: Vec::new(),
             mods: ModsPageState::default(),
+            finder_leave: None,
             native_workflows: None,
+            game_cheats: Default::default(),
             environment: None,
             environment_job: None,
             setup_actions: Default::default(),
@@ -677,16 +725,18 @@ impl App {
             equiv: Default::default(),
             storage: Default::default(),
             reconcile: Default::default(),
+            folder_systems: Default::default(),
             multi: Default::default(),
             pbp_export: Default::default(),
             simple: Default::default(),
-            tools: tool_pages::ToolPagesState::live(),
+            tools: Box::new(tool_pages::ToolPagesState::live()),
         };
         let environment_job = app.activity.queue(
             "Checking EmuWiz setup",
             Route::Section(Section::Setup),
             false,
         );
+        app.activity.not_library_work(environment_job);
         app.environment_job = Some(environment_job);
         app.send(environment_job, Command::EnvironmentCheck);
         app.send(0, Command::Restore);
@@ -866,12 +916,23 @@ impl App {
             None => self.activity.finish(id, loaded, None),
         }
         self.library = library;
+        // Checked against what the library said before.
+        self.forget_duplicate_results();
+        // A move still waiting was judged against that library too.
+        if let Some(cancel) = self
+            .repair_job
+            .and_then(|id| self.activity.jobs.get(&id))
+            .and_then(|job| job.cancel.as_ref())
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.collections.library_changed(&self.library);
         self.recording_integrity.clear();
         // Remembered pages may name a game by an older catalogue
         // entry; point them at the current copy.
         let before = self.router.current.game();
         self.router.remap_games(|id| self.library.resolve(id));
+        self.mods.remap_finder_game(|id| self.library.resolve(id));
         let after = self.router.current.game();
         self.moved_game = (before != after).then_some(after).flatten();
         self.library_failure = None;
@@ -910,6 +971,14 @@ impl App {
             self.notice = Some(Notice {
                 message: "A library database upgrade is running. Scan again when it has finished; nothing was started.".into(),
                 technical: "Refused: Database status is scanning to upgrade the catalogue.".into(),
+            });
+            return;
+        }
+        // So does adding or taking out a homebrew game.
+        if scan && self.tools.homebrew_browser.changing_library() {
+            self.notice = Some(Notice {
+                message: "A homebrew game is being added or taken out. Scan again when it has finished; nothing was started.".into(),
+                technical: "Refused: the Homebrew page holds the catalogue writer.".into(),
             });
             return;
         }
@@ -964,6 +1033,7 @@ impl App {
             Route::Section(Section::Setup),
             false,
         );
+        self.activity.not_library_work(id);
         self.environment_job = Some(id);
         if self.send(id, Command::EnvironmentCheck) {
             context.request_repaint();
@@ -973,6 +1043,7 @@ impl App {
         &mut self,
         root: std::path::PathBuf,
         targets: Vec<save_snapshots::SnapshotTarget>,
+        game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
     ) {
         let generation = self.saves_states.generation;
         let id = self.activity.queue(
@@ -986,6 +1057,7 @@ impl App {
             Command::SaveSnapshotHistory {
                 root,
                 targets,
+                game_content,
                 generation,
             },
         ) {
@@ -1064,7 +1136,11 @@ impl App {
         if !self.send(
             id,
             Command::PersistentStateInventory {
-                roots: saves_states::configured_roots(),
+                roots: {
+                    let mut roots = saves_states::configured_roots();
+                    roots.extend(saves_states::emuwiz_snes9x_roots(&self.library.games));
+                    roots
+                },
                 generation,
             },
         ) {
@@ -1107,6 +1183,10 @@ impl App {
         self.index_job = Some(id);
     }
     fn go(&mut self, route: Route) {
+        if self.leaving_running_finder(&route) {
+            self.finder_leave = Some(FinderLeave::Go(route));
+            return;
+        }
         if route == Route::MameWorkflow {
             self.organisation.view = organisation::OrganisationView::MameNormalizer;
         }
@@ -1190,10 +1270,15 @@ impl App {
     fn navigation_changed(&mut self) {
         // Choosing any location closes the All Tools browser.
         self.simple.all_tools = false;
+        // A held "Close the game window?" belongs to the page just left.
+        self.finder_leave = None;
         self.interacted = true;
         self.preferences_dirty = Some(Instant::now());
         self.screenshots = false;
         self.detail_generation += 1;
+        // Cheat Finder (or any other page) may have saved, edited or deleted
+        // cheats: the Cheats card reads the store again on the next visit.
+        self.game_cheats.invalidate();
         // A file that was missing may be back: look again on the next visit.
         if self
             .detail
@@ -1214,9 +1299,88 @@ impl App {
             self.simple.all_tools = false;
             return;
         }
+        if self.leaving_running_finder(&Route::Home) {
+            self.finder_leave = Some(FinderLeave::Back);
+            return;
+        }
         self.router.back();
         self.navigation_changed();
     }
+    /// Reads the Cheat Finder session's events (every frame) and gives a
+    /// closing report to the Activity entry waiting for it, a kept folder
+    /// as needing attention.
+    fn poll_finder_and_report(&mut self) {
+        let Some(end) = self.mods.poll_finder() else {
+            return;
+        };
+        let error = end.kept.then(|| end.summary.clone());
+        match end.job {
+            Some(job) => self.activity.finish(job, end.summary, error),
+            // A kept folder always reaches Activity, however the session
+            // was stopped and wherever the person is.
+            None if end.kept => {
+                let route = end
+                    .game
+                    .map_or(Route::Section(Section::Mods), Route::CheatFinder);
+                let job = self
+                    .activity
+                    .queue("Cheat Finder: temporary folder kept", route, false);
+                self.activity.start(job);
+                self.activity.finish(job, end.summary, error);
+            }
+            None => {}
+        }
+    }
+
+    /// A finished platform check opens its results, unless that would leave
+    /// a running Cheat Finder game without asking: the results then wait on
+    /// the Check page.
+    fn show_check_results(&mut self) {
+        let check = Route::Section(Section::Check);
+        if !self.leaving_running_finder(&check) {
+            self.router.current = check;
+        }
+    }
+
+    /// True when this navigation would leave the Cheat Finder page while
+    /// its game runs, so the person is asked first.
+    fn leaving_running_finder(&self, to: &Route) -> bool {
+        matches!(self.router.current, Route::CheatFinder(_))
+            && !matches!(to, Route::CheatFinder(_))
+            && self.mods.finder_running()
+            && !self.mods.finder_stopping()
+    }
+
+    /// The answer to "Close the game window?". `close`: the game is closed
+    /// through the finder's normal quit path and the navigation goes on;
+    /// otherwise the person stays.
+    fn answer_finder_leave(&mut self, close: bool) {
+        let Some(leave) = self.finder_leave.take() else {
+            return;
+        };
+        if !close {
+            return;
+        }
+        // The closing report goes to the Activity list, since the page is
+        // left before it arrives.
+        if let Some(game) = self.mods.finder_game() {
+            let job = self.activity.queue(
+                "Closing the Cheat Finder game",
+                Route::CheatFinder(game),
+                false,
+            );
+            self.activity.start(job);
+            self.mods.set_finder_close_job(job);
+        }
+        self.mods.stop_finder();
+        // The session is now closing (it stays in the slot until it has),
+        // so the guard does not ask again.
+        match leave {
+            FinderLeave::Go(route) => self.go(route),
+            FinderLeave::Back => self.back(),
+        }
+    }
+
     /// What Blue writes to `gui-v2.json`: the live state, not a default.
     fn saved_preferences(&self) -> Preferences {
         Preferences {
@@ -1226,7 +1390,9 @@ impl App {
                 &self.playing_library,
             ),
             welcome_dismissed: self.welcome_dismissed,
+            cheat_tracking_dismissed: self.saves_states.cheat_tracking_dismissed.clone(),
             beginner_hints_enabled: self.beginner_hints_enabled,
+            auto_identify: self.auto_identify.enabled,
             document_roots: self.document_preferences.roots.clone(),
             document_associations: self.document_preferences.associations.clone(),
             document_reading: self.document_preferences.reading.clone(),
@@ -1234,12 +1400,15 @@ impl App {
             classic_view: !self.simple.enabled,
             ui_scale: self.simple.ui_scale,
             collection_sort: self.collections.sort,
+            one_per_game: self.one_per_game.view,
         }
     }
 
     fn restore_preferences(&mut self, mut preferences: Preferences) {
         self.welcome_dismissed = preferences.welcome_dismissed;
+        self.saves_states.cheat_tracking_dismissed = preferences.cheat_tracking_dismissed.clone();
         self.beginner_hints_enabled = preferences.beginner_hints_enabled;
+        self.auto_identify.enabled = preferences.auto_identify;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
         self.simple.set_ui_scale(preferences.ui_scale);
         self.document_preferences.roots = preferences.document_roots.clone();
@@ -1259,6 +1428,7 @@ impl App {
             }
             self.filter = preferences.filter;
             self.collections.sort = preferences.collection_sort;
+            self.one_per_game.view = preferences.one_per_game;
             self.filter_dirty = Some(Instant::now());
         }
         self.preferences_restored = true;
@@ -1356,12 +1526,19 @@ impl App {
         let Some(report) = self.duplicate_report.as_ref() else {
             return;
         };
-        let Some(group) = report.exact_groups.get(index).cloned() else {
+        let Some(group) = report.exact_groups.get(index) else {
             return;
         };
+        // The person's own choice of copy to keep, when they made one.
+        let group = self.duplicate_review.effective(group);
+        let matched = report.matched.clone();
+        if let Some(reason) = duplicates_page::library_refusal(&group, &self.library) {
+            self.repair_result = Some(format!("Nothing was moved: {reason}."));
+            return;
+        }
         let id = self.activity.queue(
             "Preparing the duplicate quarantine preview",
-            Route::Section(Section::Problems),
+            Route::Section(Section::Duplicates),
             false,
         );
         self.repair_preview = None;
@@ -1370,6 +1547,8 @@ impl App {
             id,
             Command::PrepareDuplicateRepair {
                 group: Box::new(group),
+                library: self.library.clone(),
+                matched,
             },
         );
     }
@@ -1377,9 +1556,19 @@ impl App {
         if self.repair_job.is_some() {
             return;
         }
+        if self.load_job.is_some() {
+            self.repair_result =
+                Some("Nothing was moved: your library is being read. Try again after.".into());
+            return;
+        }
         let Some(preview) = self.repair_preview.clone() else {
             return;
         };
+        if let Some(reason) = duplicates_page::library_refusal(&preview.group, &self.library) {
+            self.forget_duplicate_results();
+            self.repair_result = Some(format!("Nothing was moved: {reason}."));
+            return;
+        }
         let id = self.activity.queue(
             "Applying the approved duplicate quarantine",
             Route::Section(Section::History),
@@ -1397,6 +1586,7 @@ impl App {
             id,
             Command::ApplyDuplicateRepair {
                 preview: Box::new(preview),
+                library: self.library.clone(),
                 cancel,
             },
         );
@@ -1511,6 +1701,13 @@ impl App {
                 "The preview was discarded because the organisation settings changed. Preview again.".into(),
             );
             return;
+        }
+        if matches!(
+            kind,
+            CanonicalOrganisationJobKind::Apply | CanonicalOrganisationJobKind::Rollback
+        ) {
+            // Files may have moved, also when it stopped part way.
+            self.forget_zip_loose_results();
         }
         let previous_transaction_id = self
             .canonical_organisation
@@ -2034,6 +2231,15 @@ impl App {
     }
 
     fn poll(&mut self, context: &egui::Context) {
+        kept_copies::poll(self);
+        snes9x_settings_notices(
+            &mut self.activity,
+            archivefs_core::launch::snes9x_saves::take_settings_notices(),
+        );
+        snes9x_retention_notices(
+            &mut self.activity,
+            archivefs_core::launch::snes9x_saves::take_retention_notices(),
+        );
         self.pbp_export.poll();
         if self.pbp_export.take_history_refresh() {
             self.send(0, Command::LoadRepairHistory);
@@ -2049,6 +2255,7 @@ impl App {
         self.imagery.begin_frame(context);
         let library = self.library.clone();
         self.collections.poll(&library);
+        self.one_per_game.poll(&library);
         for _ in 0..32 {
             let Ok(event) = self.backend.rx.try_recv() else {
                 break;
@@ -2062,7 +2269,8 @@ impl App {
                         self.load_job = None;
                         self.scan_job = None;
                     }
-                    if self.problem_summary_job == Some(id) {
+                    let wanted_summary = self.problem_summary_job == Some(id);
+                    if wanted_summary {
                         self.problem_summary_job = None;
                     }
                     match outcome {
@@ -2078,6 +2286,7 @@ impl App {
                                         Route::Section(Section::Setup),
                                         false,
                                     );
+                                    self.activity.not_library_work(refresh);
                                     self.environment_job = Some(refresh);
                                     self.send(refresh, Command::EnvironmentCheck);
                                 }
@@ -2107,6 +2316,7 @@ impl App {
                                 }
                                 Payload::PersistentStateInventory {
                                     inventory,
+                                    cheat_failures,
                                     generation,
                                 } => {
                                     if self.saves_states.job == Some(id) {
@@ -2115,6 +2325,7 @@ impl App {
                                     }
                                     if generation == self.saves_states.generation {
                                         self.saves_states.inventory = Some(inventory);
+                                        self.saves_states.cheat_failures = cheat_failures;
                                         self.activity.finish(
                                             id,
                                             "Save locations checked. No files were changed.".into(),
@@ -2197,7 +2408,7 @@ impl App {
                                             == Some(result.platform.as_str())
                                     {
                                         self.verification = Some(result);
-                                        self.router.current = Route::Section(Section::Check);
+                                        self.show_check_results();
                                     }
                                 }
                                 Payload::Duplicates(report) => {
@@ -2216,12 +2427,18 @@ impl App {
                                         ),
                                         activity::Settled::Done,
                                     );
+                                    // A fresh check changes no file, so the ZIP
+                                    // results beside it still stand.
+                                    let zips = std::mem::take(&mut self.equiv.zips);
+                                    self.forget_duplicate_results();
+                                    self.equiv.zips = zips;
                                     self.duplicate_report = Some(report);
-                                    self.problem_summary = None;
                                 }
                                 Payload::ProblemSummary(summary) => {
-                                    self.problem_summary_job = None;
-                                    self.problem_summary = Some(summary);
+                                    // One built from results dropped since is not shown.
+                                    if wanted_summary {
+                                        self.problem_summary = Some(summary);
+                                    }
                                 }
                                 Payload::DuplicatePreview(preview) => {
                                     self.repair_preview = Some(*preview);
@@ -2248,6 +2465,12 @@ impl App {
                                     self.canonical_organisation_history = organisations;
                                     self.organisation.mame_reconstruction.history =
                                         mame_reconstructions;
+                                }
+                                Payload::LooseChecksums(report) => {
+                                    self.loose_checksums_done(id, report)
+                                }
+                                Payload::ZipLooseScan(report) => {
+                                    self.zip_loose_scan_done(id, *report)
                                 }
                                 Payload::EquivalentScan(scan) => self.equivalent_scan_done(*scan),
                                 Payload::EquivalentApplied(record) => {
@@ -2336,6 +2559,13 @@ impl App {
                                     );
                                     self.finish_system_assignment(archive_id);
                                 }
+                                Payload::FolderSystems(found) => {
+                                    let note = found.note.clone().unwrap_or_else(|| {
+                                        "Read the folder systems. Nothing was changed.".into()
+                                    });
+                                    self.activity.settle(id, note, activity::Settled::Done);
+                                    self.finish_folder_systems(Ok(found));
+                                }
                                 Payload::SystemAssigned { archive_id } => {
                                     self.activity.settle(
                                         id,
@@ -2363,6 +2593,9 @@ impl App {
                             if self.review.assign_job.is_some_and(|(job, _)| job == id) {
                                 self.review.assign_job = None;
                             }
+                            if self.folder_systems.job == Some(id) {
+                                self.finish_folder_systems(Err(error.clone()));
+                            }
                             if was_load_job {
                                 self.library_load_failed(&error);
                             }
@@ -2379,6 +2612,7 @@ impl App {
                                 .is_some_and(|job| job.id == id)
                             {
                                 self.canonical_organisation_job = None;
+                                self.forget_zip_loose_results();
                             }
                             if self.environment_job == Some(id) {
                                 self.environment_job = None;
@@ -2416,9 +2650,12 @@ impl App {
                             }
                             if self.repair_job == Some(id) {
                                 self.repair_job = None;
+                                // Refused or uncertain: no earlier result stands.
+                                self.forget_duplicate_results();
                             }
                             if self.undo_job.as_ref().is_some_and(|job| job.id == id) {
                                 self.undo_job = None;
+                                self.forget_duplicate_results();
                             }
                             if self.missing.job == Some(id) {
                                 self.missing_failed(&error);
@@ -2427,6 +2664,7 @@ impl App {
                                 // Untracked jobs share id 0; the flag says ours was out.
                                 self.missing_receipts_failed();
                             }
+                            self.zip_loose_scan_failed(id, &error);
                             if self.equiv.job == Some(id) {
                                 self.equivalent_failed(&error);
                             }
@@ -2448,8 +2686,17 @@ impl App {
                                 self.romm_library.refresh_baseline = None;
                                 self.romm_library.operation_error = Some(error.clone());
                             }
-                            self.detail_failed = self.detail_pending.take();
-                            self.filter_inflight = false;
+                            // The ZIP check runs beside the other commands: its end says
+                            // nothing about a detail or a filter still on its way.
+                            if !self
+                                .activity
+                                .jobs
+                                .get(&id)
+                                .is_some_and(|job| zip_loose_duplicates::runs_beside(&job.title))
+                            {
+                                self.detail_failed = self.detail_pending.take();
+                                self.filter_inflight = false;
+                            }
                             let title = self.activity.jobs.get(&id).map(|job| job.title.clone());
                             if error == activity::CANCELLED {
                                 // The worker stopped on request: say so, with no error banner.
@@ -2582,6 +2829,7 @@ impl App {
                         Route::Section(Section::Games),
                         true,
                     );
+                    self.activity.not_library_work(id);
                     self.activity.start(id);
                     self.artwork_totals.entry = Some(id);
                     id
@@ -2646,12 +2894,27 @@ fn resize_needs_repaint(previous: Option<egui::Vec2>, now: egui::Vec2) -> bool {
     previous.is_some_and(|previous| (previous - now).abs().max_elem() > 0.5)
 }
 
+/// A navigation held back while a Cheat Finder game runs.
+#[derive(Debug, Clone, PartialEq)]
+enum FinderLeave {
+    Go(Route),
+    Back,
+}
+
 /// The grouped artwork entry's title once no pictures are loading.
 pub(super) const ARTWORK_FINISHED_TITLE: &str = "Artwork";
 
 impl eframe::App for App {
+    /// Closing EmuWiz closes a running Cheat Finder session first.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.mods.shutdown_finder();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.mods.poll();
+        // Every frame, whatever page is open, so a session's end is always
+        // read and its slot emptied.
+        self.poll_finder_and_report();
         let mut reload_library = false;
         let mut reload_artwork = false;
         if let Some(workflows) = &mut self.native_workflows {
@@ -2669,9 +2932,11 @@ impl eframe::App for App {
         // A finished one-game check saves new evidence even when its page is
         // no longer showing; reload so Game Details reads it.
         self.game_dat_check.poll();
+        self.poll_session_checks(ui.ctx());
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();
+        self.poll_auto_identify(ui.ctx());
         self.folder_check.poll();
         self.folder_check.organise.poll();
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {
@@ -2690,11 +2955,30 @@ impl eframe::App for App {
         if self.load_job.is_none() && self.game_dat_check.take_saved() {
             reload_library = true;
         }
+        if self.load_job.is_none() && self.auto_identify.take_saved() {
+            reload_library = true;
+        }
+        // A catalogue an automatic update changed: identification looks again.
+        if self.load_job.is_none() && self.poll_dat_auto_update() {
+            reload_library = true;
+        }
         if self.load_job.is_none() && self.saved_recheck.take_saved() {
             reload_library = true;
         }
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
             reload_library = true;
+        }
+        // Whatever page is open, so a finished download reaches the library.
+        self.tools.homebrew_browser.poll();
+        if self.load_job.is_none() && self.tools.homebrew_browser.take_library_changed() {
+            reload_library = true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.tools.relocation.poll();
+            if self.load_job.is_none() && self.tools.relocation.take_library_changed() {
+                reload_library = true;
+            }
         }
         if reload_library {
             self.load(false);
@@ -2707,5 +2991,84 @@ impl eframe::App for App {
         self.show_with_shortcuts(ui.ctx());
         self.simple.paint_focus_ring(ui.ctx());
         self.finish_frame();
+    }
+}
+
+/// Each Snes9x session whose changed settings could not go back to the
+/// person's own settings file becomes an Activity entry that needs
+/// attention, naming where the settings were kept.
+fn snes9x_settings_notices(activity: &mut Activity, notices: Vec<String>) {
+    for reason in notices {
+        let id = activity.queue(
+            "Snes9x settings not saved",
+            Route::Section(Section::Launch),
+            false,
+        );
+        activity.start(id);
+        activity.finish(
+            id,
+            "Settings changed while playing were not written to your Snes9x settings file. \
+             They are kept in a copy; see the details."
+                .into(),
+            Some(reason),
+        );
+    }
+}
+
+/// Owner 2026-12-04: a pause in clearing older Snes9x restore points is
+/// shown in Activity, once per pause, never only in a log.
+fn snes9x_retention_notices(activity: &mut Activity, notices: Vec<String>) {
+    for reason in notices {
+        let id = activity.queue(
+            "Older Snes9x restore points not cleared",
+            Route::Section(Section::Launch),
+            false,
+        );
+        activity.start(id);
+        activity.finish(
+            id,
+            "A kept save could not be read, so EmuWiz stopped clearing older restore points \
+             rather than risk removing one you need. Nothing was deleted or changed; see the \
+             details."
+                .into(),
+            Some(reason),
+        );
+    }
+}
+
+#[cfg(test)]
+mod snes9x_settings_notice_tests {
+    use super::*;
+
+    /// Owner 2026-12-03: settings that could not be saved are shown in
+    /// Activity, with where they were kept, never only in a log.
+    #[test]
+    fn unsaved_snes9x_settings_need_attention_in_activity() {
+        let mut activity = Activity::default();
+        snes9x_settings_notices(&mut activity, Vec::new());
+        assert!(activity.jobs.is_empty());
+        let reason = "/home/p/.config/snes9x/snes9x.conf is a link, so EmuWiz left it unchanged. \
+                      The settings changed while playing are kept in /data/b/1-snes9x.conf.session.";
+        snes9x_settings_notices(&mut activity, vec![reason.into()]);
+        assert_eq!(activity.failed(), 1);
+        let job = activity.jobs.values().next().unwrap();
+        assert_eq!(job.title, "Snes9x settings not saved");
+        assert_eq!(job.phase.label(), "Needs attention");
+        assert_eq!(job.technical, reason);
+    }
+
+    #[test]
+    fn paused_snes9x_restore_point_clearing_needs_attention_in_activity() {
+        let mut activity = Activity::default();
+        snes9x_retention_notices(&mut activity, Vec::new());
+        assert!(activity.jobs.is_empty());
+        let reason = "EmuWiz has stopped clearing older Snes9x restore points for the game \
+                      whose kept saves are in /data/snapshots/g: /data/snapshots/g/s: bad.";
+        snes9x_retention_notices(&mut activity, vec![reason.into()]);
+        assert_eq!(activity.failed(), 1);
+        let job = activity.jobs.values().next().unwrap();
+        assert_eq!(job.title, "Older Snes9x restore points not cleared");
+        assert_eq!(job.phase.label(), "Needs attention");
+        assert_eq!(job.technical, reason);
     }
 }

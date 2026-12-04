@@ -12,7 +12,7 @@ use super::*;
 use crate::dat::sources::DatSourceKind;
 use crate::dat::sources::audit_cache::AuditCacheConfig;
 use crate::dat::sources::audit_run::{DatAuditRequest, run_dat_audit_with_targets};
-use crate::dat::sources::audit_targets::{AuditTargets, catalogue_audit_targets};
+use crate::dat::sources::audit_targets::{AuditTargets, RemoteFiles, catalogue_audit_targets_with};
 use crate::safe_read::TrustedRoots;
 use std::sync::atomic::AtomicBool;
 
@@ -81,7 +81,10 @@ impl Database {
             return refused("the disc is no longer in the library");
         };
         let cue = archive.absolute_path;
-        if let Err(refusal) = crate::ingestion::ps1_cue_disc::inspect_ps1_cue_disc(&cue) {
+        if let Err(refusal) = crate::ingestion::disc_sheet::inspect_disc_sheet(
+            &cue,
+            archive.platform.as_deref().unwrap_or("PSX"),
+        ) {
             return Ok(CueDiscRevalidation::Refused {
                 reason: refusal.to_string(),
             });
@@ -101,7 +104,12 @@ impl Database {
             // system: the save checks one against the other.
             platform: saved.source.configured_platform.clone(),
         };
-        let targets = AuditTargets::Catalogue(catalogue_audit_targets([cue.clone()], &folder));
+        let targets = AuditTargets::Catalogue(catalogue_audit_targets_with(
+            [cue.clone()],
+            &folder,
+            // One disc the person is starting.
+            RemoteFiles::Read,
+        ));
         let outcome = match run_dat_audit_with_targets(
             &request,
             trusted,

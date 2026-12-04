@@ -481,6 +481,23 @@ fn directory_content_is_rejected() {
     assert_eq!(error.kind, LaunchPreflightErrorKind::ContentNotRegularFile);
 }
 
+// --- a Dreamcast CUE is withheld whatever folder it is in -----------------------
+
+#[test]
+fn a_dreamcast_cue_is_rejected_before_anything_else_is_read() {
+    let ready = build_ready_fixture("dreamcast-cue");
+    let mut request = ready.request.clone();
+    request.selected_content_path = ready.fixture.write("content/game.cue", b"FILE");
+    request.expected_platform_id = "Dreamcast".into();
+    let error = preflight_retroarch_launch(&request, &HostReadOnlyFilesystem, &ready.fixture.env())
+        .unwrap_err();
+    assert_eq!(
+        error.kind,
+        LaunchPreflightErrorKind::CandidateContentUnsupported
+    );
+    assert!(error.detail.contains("not played yet"), "{}", error.detail);
+}
+
 // --- changed content identity rejected before spawn -----------------------------
 
 #[test]
@@ -1254,6 +1271,11 @@ fn staged_dirs() -> Vec<PathBuf> {
 
 static STAGING_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Held by every test that stages an archive: some count the staged folders.
+pub(crate) fn staging_serial() -> std::sync::MutexGuard<'static, ()> {
+    STAGING_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn zipped_cartridge_launches_from_a_private_copy_and_cleans_up_after_exit() {
     let _serial = STAGING_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1573,6 +1595,10 @@ fn only_cartridge_platform_zips_count_as_zipped_cartridges() {
     assert!(zipped(Path::new("/r/g.ZIP"), "MegaDrive"));
     // A zipped Amiga floppy game stages its IPF disks the same way.
     assert!(zipped(Path::new("/r/g.zip"), "Amiga"));
+    // Home computers with zipped cartridges.
+    for platform in ["MSX", "MSX2", "Commodore 64"] {
+        assert!(zipped(Path::new("/r/g.zip"), platform), "{platform}");
+    }
     for platform in ["Arcade", "MAME", "PlayStation", "GameCube"] {
         assert!(!zipped(Path::new("/r/g.zip"), platform), "{platform}");
     }
@@ -2563,4 +2589,119 @@ fn retroarch_verbose_leaves_settings_untouched() {
     );
     assert_eq!(verbose, normal);
     assert!(String::from_utf8_lossy(&verbose).contains("log_verbosity = \"false\""));
+}
+
+// ---------------------------------------------------------------------------
+// Archive Play mounts read-only (nothing unpacked)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_7z_game_reaches_the_emulator_through_a_private_read_only_mount() {
+    use crate::archive_mount_stage::tests::{tools_available, write_7z};
+    let _serial = STAGING_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !tools_available() {
+        return;
+    }
+    let rom = b"synthetic mega drive rom bytes";
+    let mut ready = build_ready_fixture("mounted-7z");
+    write_zip_test_config(&ready, "");
+    let archive = ready.fixture.path("content/Game.7z");
+    write_7z(&archive, &[("Game (USA).md", rom)]);
+    ready.request.selected_content_path = archive.clone();
+    ready.request.expected_game_key = unverified_key(&archive);
+    let (path_out, bytes_out) = record_handoff(&ready);
+    let before = fs::read(&archive).unwrap();
+    let launch = || {
+        preflight_and_launch_retroarch_with_playlist(
+            &ready.request,
+            &HostReadOnlyFilesystem,
+            &ready.environment,
+            None,
+        )
+    };
+    let mut process = launch().expect("a 7z game launches from its mount");
+    let staged = process.staged_cartridge.as_ref().expect("mount travels");
+    assert!(staged.is_mounted());
+    let staged = staged.path().to_path_buf();
+    wait_for_exit(&mut process);
+    assert_eq!(
+        fs::read_to_string(&path_out).unwrap().trim(),
+        staged.to_str().unwrap(),
+        "the emulator is given the game inside the mount, never the archive"
+    );
+    assert_eq!(fs::read(&bytes_out).unwrap(), rom);
+    assert!(!staged.parent().unwrap().exists(), "released at exit");
+    assert_eq!(fs::read(&archive).unwrap(), before);
+
+    // Another archive in its place is refused before anything is mounted.
+    write_7z(&archive, &[("Game (USA).md", b"a different rom entirely")]);
+    let replaced = launch().err().expect("refused");
+    assert!(
+        format!("{replaced:?}").contains("IdentityUnresolved"),
+        "{replaced:?}"
+    );
+    // Save folders RetroArch would not keep refuse the launch, as for a ZIP.
+    write_7z(&archive, &[("Game (USA).md", rom)]);
+    ready.request.expected_game_key = unverified_key(&archive);
+    write_zip_test_config(&ready, "savefiles_in_content_dir = \"true\"\n");
+    let refused = preflight_and_launch_retroarch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        None,
+    );
+    let refused = refused.err().expect("refused");
+    assert!(
+        format!("{refused:?}").contains("the game inside this archive cannot be launched"),
+        "{refused:?}"
+    );
+    let base = crate::archive_mount_stage::mount_base();
+    assert!(
+        fs::read_dir(base).unwrap().next().is_none(),
+        "the refused launch released its mount"
+    );
+}
+
+/// A ROM check that cannot return these systems' own names must not decide:
+/// such a game keeps its own key instead of always being refused.
+#[test]
+fn a_7z_game_of_a_system_its_rom_check_cannot_name_still_launches() {
+    use crate::archive_mount_stage::tests::{tools_available, write_7z};
+    use crate::launch::evidence_bridge::launch_platform_id;
+    use crate::zip_cartridge_stage::staging_platform;
+    let _serial = STAGING_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let named = |id: &str| launch_platform_id(staging_platform(id)) == Some(id);
+    for id in ["Sega Pico", "Pokemon Mini", "PC Engine"] {
+        assert!(!named(id), "{id}");
+    }
+    for id in ["Sega 32X", "SNES", "MegaDrive", "N64"] {
+        assert!(named(id), "{id}");
+    }
+    if !tools_available() {
+        return;
+    }
+    let mut ready = build_ready_fixture("mounted-7z-pico");
+    write_zip_test_config(&ready, "");
+    let archive = ready.fixture.path("content/Game.7z");
+    write_7z(
+        &archive,
+        &[("Game (Japan).md", b"synthetic pico rom bytes")],
+    );
+    ready.request.selected_content_path = archive.clone();
+    ready.request.expected_platform_id = "Sega Pico".into();
+    ready.request.expected_game_key = unverified_key(&archive);
+    let prepared = preflight_and_launch_retroarch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        None,
+    );
+    if let Err(error) = &prepared {
+        assert!(
+            !format!("{error:?}").contains("ROM check"),
+            "refused by a check it cannot pass: {error:?}"
+        );
+    } else if let Ok(mut process) = prepared {
+        wait_for_exit(&mut process);
+    }
 }

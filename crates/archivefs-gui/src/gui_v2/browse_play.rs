@@ -41,6 +41,8 @@ pub(super) const SELECT_FOR_ARTWORK_SHORT: &str = "Artwork";
 /// label fits on screen.
 pub(super) const SELECT_FOR_ARTWORK_NAME: &str = "Select for artwork (up to 25 games)";
 /// Shown while the artwork picker is open, so its purpose never depends on hover.
+/// Below this height the page keeps its rows for the games.
+const SHORT_WINDOW: f32 = 640.0;
 pub(super) const ARTWORK_PICKER_PURPOSE: &str = "Artwork selection: pick up to 25 games, then \
      Enrich metadata looks up their artwork and details on ScreenScraper. Separate from \
      Selected games.";
@@ -129,7 +131,7 @@ type FilterKey = (
     String,
     String,
     (ReadinessFilter, bool),
-    (bool, SortOrder),
+    (bool, SortOrder, bool),
     usize,
     CollectionKey,
 );
@@ -167,9 +169,9 @@ pub(super) struct BrowsePlayState {
     /// A jump asked for by the strip, applied by the shelf in the same pass.
     alpha_jump: Option<usize>,
     /// The game to focus once the shelf has drawn it (after a jump).
-    focus_game: Option<i64>,
+    pub(super) focus_game: Option<i64>,
     /// The card holding keyboard focus this frame: (control, game id).
-    focused_card: Option<(egui::Id, i64)>,
+    pub(super) focused_card: Option<(egui::Id, i64)>,
     /// Where the shelf's scrolling viewport was drawn last frame.
     pub(super) shelf_rect: Option<egui::Rect>,
     key: Option<FilterKey>,
@@ -342,8 +344,8 @@ fn status_text(game: &Game, blue: bool) -> (&'static str, Color32) {
         )
     } else {
         match game.identity_summary() {
-            "Verified" => (
-                "Verified",
+            known @ ("Verified" | super::library::VERIFIED_THIS_SESSION) => (
+                known,
                 if blue {
                     theme::blue::OK
                 } else {
@@ -466,12 +468,21 @@ impl App {
 
         let sort_in_toolbar = self.browse_play_toolbar(ui);
         self.browse_play_scope_bar(ui);
+        // A short window has no room for another row: the same choices are in a
+        // menu beside the systems.
+        let short = ui.ctx().screen_rect().height() < SHORT_WINDOW;
+        if !short {
+            self.one_per_game_bar(ui);
+            self.missing_games_bar(ui, &library);
+        }
+        self.edition_notices_bar(ui);
         self.batch_selection
             .retain(|id| library.by_id.contains_key(&id));
         self.browse_play_batch_controls(ui, &library);
         ui.add_space(theme::SPACE_XS);
-        self.browse_play_systems(ui, &library, !sort_in_toolbar);
+        self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
         let indices = self.browse_play_indices();
+        let indices = self.one_per_game_rows(ui.ctx(), indices);
         self.library_selection_shortcuts(ui.ctx(), &indices);
         self.browse_play_sort_note(ui, &library, &indices);
         self.library_selection_bar(ui, &indices);
@@ -523,6 +534,71 @@ impl App {
         self.browse_play_batch_window(ui.ctx());
         self.collection_dialogs(ui.ctx());
         self.surprise_me_window(ui.ctx());
+        self.edition_counts_window(ui.ctx());
+        self.systems_review_window(ui.ctx());
+    }
+
+    /// The view choices as one button, for a short window.
+    fn view_menu(&mut self, ui: &mut egui::Ui) {
+        let library = self.library.clone();
+        ui.menu_button("View", |ui| {
+            ui.set_min_width(280.0);
+            self.one_per_game_bar(ui);
+            self.missing_games_bar(ui, &library);
+        });
+    }
+
+    /// Games whose files are known to be missing: hidden unless asked for.
+    fn missing_games_bar(&mut self, ui: &mut egui::Ui, library: &super::library::Library) {
+        if self.collections.scoped().is_some() {
+            return;
+        }
+        let here = |counts: &std::collections::BTreeMap<String, usize>| -> usize {
+            match self.filter.platform.as_str() {
+                "" => counts.values().sum(),
+                platform => counts.get(platform).copied().unwrap_or(0),
+            }
+        };
+        let (missing, unavailable) = (here(&library.known_missing), here(&library.unavailable));
+        if missing == 0 && unavailable == 0 && !self.filter.show_missing {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let changed = ui
+                .checkbox(&mut self.filter.show_missing, "Show missing games")
+                .on_hover_text(
+                    "Games whose files were gone when EmuWiz last scanned their folder. Their records and saved information are kept either way. Files on storage that is not connected are not hidden. The numbers are for the whole library or the chosen system; a search does not change them.",
+                )
+                .changed();
+            let scope = match self.filter.platform.as_str() {
+                "" => "in all systems",
+                platform => &format!("in {platform}"),
+            };
+            let games = format!(
+                "{} missing {}",
+                thousands(missing),
+                if missing == 1 { "game" } else { "games" }
+            );
+            let shown = match self.filter.shows_missing() {
+                true => "included",
+                false => "hidden",
+            };
+            ui.small(format!("{games} {shown} {scope}"));
+            if unavailable > 0 {
+                ui.small(format!(
+                    "· {} on storage not available now, still listed",
+                    thousands(unavailable)
+                ))
+                .on_hover_text(
+                    "The drive or network folder is not connected, is not responding, or cannot be shown to be the one EmuWiz recorded. These games are not counted as missing.",
+                );
+            }
+            if changed {
+                self.browse_play_reset_scroll();
+                self.interacted = true;
+                self.preferences_dirty = Some(std::time::Instant::now());
+            }
+        });
     }
 
     fn browse_play_batch_controls(&mut self, ui: &mut egui::Ui, library: &super::library::Library) {
@@ -636,7 +712,11 @@ impl App {
             self.filter.platform.clone(),
             self.filter.search.trim().to_lowercase(),
             (self.filter.readiness, self.filter.cache_aware),
-            (self.filter.unverified_only, self.filter.sort),
+            (
+                self.filter.unverified_only,
+                self.filter.sort,
+                self.filter.show_missing,
+            ),
             Arc::as_ptr(&self.library) as usize,
             self.collections
                 .scoped()
@@ -712,6 +792,10 @@ impl App {
         ));
         self.browse_play.readiness_view = Some((token, version, filter, view.clone()));
         view
+    }
+
+    pub(super) fn browse_play_reset_scroll(&mut self) {
+        self.browse_play.reset_scroll = true;
     }
 
     /// Drop every readiness answer whose inputs moved: the library snapshot
@@ -852,7 +936,8 @@ impl App {
             }
         };
         let search = if stacked {
-            (available - clear - gap).clamp(SEARCH_MIN_WIDTH.min(available), 300.0)
+            let menu = measure("View") + gap;
+            (available - clear - menu - gap).clamp(SEARCH_MIN_WIDTH.min(available), 300.0)
         } else {
             search
         };
@@ -911,6 +996,9 @@ impl App {
             super::pad_shell::mark_suggestions(&field);
             if !self.filter.search.is_empty() && ui.button("Clear").clicked() {
                 self.filter.search.clear();
+            }
+            if stacked && ui.ctx().screen_rect().height() < SHORT_WINDOW {
+                self.view_menu(ui);
             }
             if !stacked {
                 attention_filter(self, ui);
@@ -1127,6 +1215,7 @@ impl App {
         ui: &mut egui::Ui,
         library: &super::library::Library,
         with_sort: bool,
+        short: bool,
     ) {
         let ordered: Vec<(String, usize)> = match self.collections.scoped() {
             Some(view) => view.platforms.clone(),
@@ -1134,7 +1223,14 @@ impl App {
                 let mut ordered: Vec<(String, usize)> = library
                     .platforms
                     .iter()
-                    .map(|(name, count)| (name.clone(), *count))
+                    .map(|(name, count)| {
+                        let hidden = match self.filter.shows_missing() {
+                            true => 0,
+                            false => library.known_missing.get(name).copied().unwrap_or(0),
+                        };
+                        (name.clone(), count.saturating_sub(hidden))
+                    })
+                    .filter(|(name, count)| *count > 0 || *name == self.filter.platform)
                     .collect();
                 ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 ordered
@@ -1197,6 +1293,9 @@ impl App {
                             }
                         }
                     });
+            }
+            if short && with_sort {
+                self.view_menu(ui);
             }
             self.browse_play_verify_button(ui);
             self.browse_play_surprise_button(ui);
@@ -1763,6 +1862,10 @@ impl App {
                     child.new_child(egui::UiBuilder::new().max_rect(grid_star_rect(rect)));
                 let star = self.favourite_star(&mut over_cover, id, &game.title);
                 self.note_focused_star(star, id);
+                let mut on_cover =
+                    child.new_child(egui::UiBuilder::new().max_rect(edition_badge_rect(rect)));
+                let badge = self.edition_badge(&mut on_cover, id);
+                self.note_focused_star(badge, id);
             }
             Self::paint_selection_mark(ui, rect, in_set);
             let response = response
@@ -1794,6 +1897,11 @@ impl App {
         if let Some(star) = star.filter(egui::Response::has_focus) {
             self.browse_play.focused_card = Some((star.id, game));
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn focus_library_card_for_test(&mut self, game: i64) {
+        self.browse_play.focus_game = Some(game);
     }
 
     /// A card or list row was clicked (or activated from the keyboard). Ctrl
@@ -1846,7 +1954,12 @@ impl App {
             );
             self.picture_tile(&mut child, game, Kind::Cover, LIST_COVER_SIZE);
             self.note_cover_problem(game, note);
-            let text_width = (inner.width() - LIST_COVER_SIZE.x - 44.0).max(80.0);
+            let badge_room = if self.has_edition_badge(id) {
+                EDITION_BADGE_WIDTH
+            } else {
+                0.0
+            };
+            let text_width = (inner.width() - LIST_COVER_SIZE.x - 44.0 - badge_room).max(80.0);
             child.vertical(|ui| {
                 ui.set_width(text_width);
                 ui.add(
@@ -1872,6 +1985,8 @@ impl App {
             });
             // Centred in the row, so below the selection tick in its corner.
             if !self.batch_selecting {
+                let badge = self.edition_badge(&mut child, id);
+                self.note_focused_star(badge, id);
                 let star = self.favourite_star(&mut child, id, &game.title);
                 self.note_focused_star(star, id);
             }
@@ -2005,7 +2120,11 @@ impl App {
                                             ui.label(RichText::new(status).strong().color(colour))
                                         }
                                     };
-                                    ui.label(format!("DAT: {}", game.dat_identity_summary()));
+                                    let dat =
+                                        ui.label(format!("DAT: {}", game.dat_identity_summary()));
+                                    if let Some(note) = game.weak_storage_note() {
+                                        dat.on_hover_text(note);
+                                    }
                                 }
                                 this.game_collection_actions(ui, id, &game.title);
                                 if tight {
@@ -2031,6 +2150,7 @@ impl App {
                                 Self::play_row(self, ui, game, inner - 12.0, tight);
                             }
                             ui.add_space(theme::SPACE_LG);
+                            self.edition_summary(ui, game);
                             ui.label(RichText::new("More for this game").strong());
                             for (label, route) in browse_play_contextual_routes(id) {
                                 ui.push_id(("v2_browse_play_action", id, label), |ui| {
@@ -2055,7 +2175,13 @@ impl App {
     /// when the game is ready or not yet checked, otherwise the step that
     /// fixes the first problem), then Game details. Preservation-only media
     /// gets no readiness check and no Play, only Game details.
-    fn play_row(this: &mut Self, ui: &mut egui::Ui, game: &Game, width: f32, tight: bool) {
+    pub(super) fn play_row(
+        this: &mut Self,
+        ui: &mut egui::Ui,
+        game: &Game,
+        width: f32,
+        tight: bool,
+    ) {
         use super::launch_readiness_summary::{self as readiness, CompactChoice};
         let id = game.archive.id;
         let details = if game.is_preservation_only() {
@@ -2086,6 +2212,7 @@ impl App {
                 readiness::compact(&readiness::not_started_summary(), false)
             } else {
                 workflows.note_catalogue_row(&game.archive);
+                workflows.note_verified_system(game, game.dat_exact.is_some());
                 workflows.compact_readiness(
                     ui.ctx(),
                     id,
@@ -2110,7 +2237,12 @@ impl App {
                     }
                     false
                 }
-                None => false,
+                None => {
+                    if let Some(route) = workflows.take_card_play_route(ui.ctx(), id) {
+                        this.go(route);
+                    }
+                    false
+                }
             }
         };
         if details {
@@ -2247,6 +2379,18 @@ fn grid_star_rect(rect: egui::Rect) -> egui::Rect {
     )
 }
 
+/// Room the list keeps for a game's versions button.
+const EDITION_BADGE_WIDTH: f32 = 160.0;
+
+/// Over the top left of the cover, clear of the star, the selection tick and
+/// a placeholder's name.
+fn edition_badge_rect(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(rect.left() + CARD_PAD + 4.0, rect.top() + CARD_PAD + 24.0),
+        egui::vec2(rect.width() - 2.0 * CARD_PAD - 72.0, 24.0),
+    )
+}
+
 /// The sort control's closed text: says what it is, not just the order.
 fn sort_button_text(sort: SortOrder) -> String {
     format!("Sort: {}", sort.label())
@@ -2379,7 +2523,7 @@ mod classic_identity_status_tests {
 #[cfg(test)]
 mod play_wording_tests {
     use super::SELECT_VS_PLAY;
-    use crate::gui_v2::launch_readiness_summary::PLAY_RUNS_THE_CHECK;
+    use crate::gui_v2::launch_readiness_summary::PLAY_WAITS_FOR_CHECKS;
 
     /// Play launches directly now; no hint may still promise a detour through
     /// a readiness page or a confirmation step.
@@ -2387,7 +2531,7 @@ mod play_wording_tests {
     fn play_hints_do_not_describe_the_old_detour() {
         for text in [
             SELECT_VS_PLAY,
-            PLAY_RUNS_THE_CHECK,
+            PLAY_WAITS_FOR_CHECKS,
             crate::gui_v2::surprise_me::PLAY_NOTE,
         ] {
             let lower = text.to_lowercase();

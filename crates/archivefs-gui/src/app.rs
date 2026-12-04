@@ -171,6 +171,8 @@ pub(crate) struct ArchiveFsApp {
     pub(crate) catalogued_platform_hint: Option<(PathBuf, String)>,
     /// How that catalogued platform was set (`platform_assignments.source`).
     pub(crate) catalogued_platform_source: Option<(PathBuf, String)>,
+    /// The system a current verified match gives this path (launch only).
+    pub(crate) catalogued_verified_system: Option<(PathBuf, archivefs_core::VerifiedSystem)>,
     /// A one-launch "Try anyway" system for one file. In memory only: never
     /// saved, never a manual choice, consumed by the next launch attempt.
     pub(crate) launch_system_trial: Option<(PathBuf, &'static str)>,
@@ -183,6 +185,10 @@ pub(crate) struct ArchiveFsApp {
     /// (Blue does not load the library snapshot on the Launch route). The
     /// freshest word on whether that file's last inspection completed.
     pub(crate) catalogued_row_health: Option<(PathBuf, String)>,
+    /// The catalogue row of the game Blue's Mods & Cheats pages are showing,
+    /// handed over with the page for the same reason: the embedded host has
+    /// no library snapshot of its own to look the game up in.
+    pub(crate) catalogued_cheat_game: Option<archivefs_core::PersistedArchive>,
     /// That row's path and kind when it is never mounted (loose/direct
     /// content) and not missing; launch content then follows core's shared
     /// per-kind rule (`launch_content_ref_for_unmounted`).
@@ -461,7 +467,7 @@ impl ArchiveFsApp {
             state: if initial_load {
                 start_load(context.clone(), generation, None)
             } else {
-                LoadState::Error("embedded v2 host has no legacy library snapshot".into())
+                LoadState::embedded_host()
             },
             database_state: if initial_load {
                 start_database_load(context.clone(), database_generation, None, false)
@@ -519,10 +525,12 @@ impl ArchiveFsApp {
             catalogued_scummvm_folder: None,
             catalogued_platform_hint: None,
             catalogued_platform_source: None,
+            catalogued_verified_system: None,
             launch_system_trial: None,
             launch_remember_choice: None,
             launch_remember_error: None,
             catalogued_row_health: None,
+            catalogued_cheat_game: None,
             catalogued_loose_content: None,
             refresh_generation: generation,
             snapshot_generation: None,

@@ -1,0 +1,535 @@
+//! Where a game file is kept, from the kernel's mount table and never from
+//! its name. Classifying a path never touches remote storage: the walk stops
+//! at the first remote or unrecognised mount, so nothing is read, mounted or
+//! waited for.
+
+use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::fs;
+use std::os::fd::AsRawFd;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const MAX_LINKS: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Storage {
+    /// On a filesystem of this machine's own disks, and there now.
+    Local,
+    /// Cannot be told, or not there now (for example not mounted).
+    Unknown,
+    /// Network, or a FUSE mount such as Ratarmount or rclone.
+    Remote,
+}
+
+impl Storage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Unknown => "Unknown storage",
+            Self::Remote => "Ratarmount / remote-backed",
+        }
+    }
+
+    pub fn explanation(self) -> &'static str {
+        match self {
+            Self::Local => "This file is on one of this computer's own disks.",
+            Self::Unknown => {
+                "EmuWiz cannot tell where this file is kept, or it is not there now (its storage may not be connected)."
+            }
+            Self::Remote => {
+                "This file is on network storage or a mounted archive. Checking it reads that storage, which can be slow or unavailable."
+            }
+        }
+    }
+}
+
+/// A path's storage and, unless local, the one mount it is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    pub storage: Storage,
+    /// Set while the path is on a mount that is not local. The kernel may
+    /// give the id to another mount once this one is gone: see [`MountWatch`].
+    pub mount_id: Option<u64>,
+    /// Nothing is there: either it never was, or its storage is not connected.
+    pub absent: bool,
+    /// Absent, and a link leads there: something was meant to be.
+    #[serde(default)]
+    pub through_link: bool,
+}
+
+/// Notices any mount or unmount since it was started. Mount ids are reused,
+/// so nothing else tells that a mount is still the one that was looked at.
+/// Asks the kernel about its mount table only, never any storage.
+#[derive(Debug, Clone)]
+pub struct MountWatch(Arc<Watched>);
+
+#[derive(Debug)]
+struct Watched {
+    table: fs::File,
+    changed: AtomicBool,
+}
+
+impl MountWatch {
+    pub fn start() -> Option<Self> {
+        Self::on("/proc/self/mountinfo")
+    }
+
+    /// One that sees no changes but [`Self::note_change`].
+    #[cfg(test)]
+    pub(super) fn quiet() -> Self {
+        Self::on("/dev/null").unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_change(&self) {
+        self.0.changed.store(true, Ordering::Relaxed);
+    }
+
+    fn on(path: &str) -> Option<Self> {
+        Some(Self(Arc::new(Watched {
+            table: fs::File::open(path).ok()?,
+            changed: AtomicBool::new(false),
+        })))
+    }
+
+    /// Stays true once it was.
+    pub fn changed(&self) -> bool {
+        let mut ask = libc::pollfd {
+            fd: self.0.table.as_raw_fd(),
+            events: libc::POLLPRI,
+            revents: 0,
+        };
+        // SAFETY: one valid descriptor, and no waiting. The kernel reports
+        // an event (or an error, which tells nothing) once per change.
+        if unsafe { libc::poll(&mut ask, 1, 0) } != 0 {
+            self.0.changed.store(true, Ordering::Relaxed);
+        }
+        self.0.changed.load(Ordering::Relaxed)
+    }
+}
+
+impl PartialEq for MountWatch {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for MountWatch {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mount {
+    id: u64,
+    parent: u64,
+    point: PathBuf,
+    storage: Storage,
+}
+
+/// The mount table as it was when read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Mounts {
+    mounts: Vec<Mount>,
+}
+
+impl Mounts {
+    /// An unreadable table knows no mounts: everything is then unknown.
+    pub fn live() -> Self {
+        fs::read("/proc/self/mountinfo")
+            .map(|table| Self::parse(&table))
+            .unwrap_or_default()
+    }
+
+    pub fn parse(table: &[u8]) -> Self {
+        let mounts = table
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| {
+                let mut fields = line.split(|byte| *byte == b' ');
+                let id = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+                let parent = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+                let point = crate::mountinfo_path_for_diagnostics(fields.nth(2)?)?;
+                let mut rest = fields.skip_while(|field| *field != b"-").skip(1);
+                let kind = std::str::from_utf8(rest.next()?).ok()?;
+                let source = std::str::from_utf8(rest.next().unwrap_or_default()).unwrap_or("");
+                Some(Mount {
+                    id,
+                    parent,
+                    point,
+                    storage: classify(kind, source),
+                })
+            })
+            .collect();
+        Self { mounts }
+    }
+
+    /// The mount `path` is on by its spelling: down from the root, each mount
+    /// on the one below it, so a mount hidden by a later one does not count.
+    fn on(&self, path: &Path) -> Option<&Mount> {
+        let known = |id: u64| self.mounts.iter().any(|mount| mount.id == id);
+        let mut mount = self.mounts.iter().find(|mount| {
+            mount.point == Path::new("/") && (mount.parent == mount.id || !known(mount.parent))
+        })?;
+        let mut at = PathBuf::new();
+        for part in path.components() {
+            at.push(part);
+            while let Some(above) = self
+                .mounts
+                .iter()
+                .find(|other| other.parent == mount.id && other.id != mount.id && other.point == at)
+            {
+                mount = above;
+            }
+        }
+        Some(mount)
+    }
+
+    /// Follows `path` one name at a time, looking only at names that are
+    /// themselves on local storage.
+    pub fn place(&self, path: &Path) -> Place {
+        self.follow(path).0
+    }
+
+    /// `path` with its links followed as far as that needs local storage
+    /// only; the rest as it is spelt.
+    pub fn resolved(&self, path: &Path) -> PathBuf {
+        self.follow(path).1
+    }
+
+    /// Where the mount is that `path` is on, or would be.
+    pub fn mount_point(&self, path: &Path) -> Option<PathBuf> {
+        self.on(&self.resolved(path))
+            .map(|mount| mount.point.clone())
+    }
+
+    /// Whether anything but local storage is mounted somewhere inside.
+    pub fn other_inside(&self, path: &Path) -> bool {
+        let (_, path) = self.follow(path);
+        self.mounts.iter().any(|mount| {
+            mount.storage != Storage::Local && mount.point != path && mount.point.starts_with(&path)
+        })
+    }
+
+    fn follow(&self, path: &Path) -> (Place, PathBuf) {
+        let mut place = Place {
+            storage: Storage::Unknown,
+            mount_id: None,
+            absent: false,
+            through_link: false,
+        };
+        if !path.is_absolute() {
+            return (place, path.to_path_buf());
+        }
+        let mut at = PathBuf::from("/");
+        let mut left: Vec<OsString> = names(path);
+        let mut links = 0;
+        // How many of the names left are from a link's target.
+        let mut from_link = 0;
+        let whole = |at: &Path, left: &[OsString]| {
+            let mut whole = at.to_path_buf();
+            whole.extend(left.iter().rev());
+            whole
+        };
+        loop {
+            match self.on(&at) {
+                None => return (place, whole(&at, &left)),
+                Some(mount) if mount.storage != Storage::Local => {
+                    place.storage = mount.storage;
+                    place.mount_id = Some(mount.id);
+                    return (place, whole(&at, &left));
+                }
+                Some(_) => {}
+            }
+            let Some(name) = left.pop() else { break };
+            let led_here = from_link > 0;
+            from_link -= usize::from(led_here);
+            if name == ".." {
+                at.pop();
+                continue;
+            }
+            let next = at.join(&name);
+            // A mount on this very folder decides before it is looked at.
+            if self
+                .on(&next)
+                .is_some_and(|mount| mount.storage != Storage::Local)
+            {
+                at = next;
+                continue;
+            }
+            let target = fs::symlink_metadata(&next).and_then(|meta| {
+                meta.file_type()
+                    .is_symlink()
+                    .then(|| fs::read_link(&next))
+                    .transpose()
+            });
+            match target {
+                Ok(None) => at = next,
+                Ok(Some(target)) if links < MAX_LINKS => {
+                    links += 1;
+                    if target.is_absolute() {
+                        at = PathBuf::from("/");
+                    }
+                    let target = names(&target);
+                    from_link += target.len();
+                    left.extend(target);
+                }
+                Ok(Some(_)) => return (place, whole(&next, &left)),
+                Err(error) => {
+                    place.absent = error.kind() == std::io::ErrorKind::NotFound;
+                    place.through_link = place.absent && led_here;
+                    return (place, whole(&next, &left));
+                }
+            }
+        }
+        place.storage = Storage::Local;
+        (place, at)
+    }
+}
+
+/// Decides what may be read without being asked: local storage only. The
+/// mount table is read again for every question.
+#[derive(Debug, Clone, Default)]
+pub struct Guard {
+    /// A fixed table (tests); otherwise the kernel's, as it is now.
+    pub fixed: Option<Mounts>,
+}
+
+impl Guard {
+    pub fn mounts(&self) -> Mounts {
+        self.fixed.clone().unwrap_or_else(Mounts::live)
+    }
+
+    pub fn place(&self, path: &Path) -> Place {
+        match &self.fixed {
+            Some(mounts) => mounts.place(path),
+            None => Mounts::live().place(path),
+        }
+    }
+
+    pub fn is_local(&self, path: &Path) -> bool {
+        self.place(path).storage == Storage::Local
+    }
+
+    /// For a save the person acts on: it may have moved since it was listed.
+    pub fn require_local(&self, path: &Path) -> Result<(), String> {
+        let place = self.place(path);
+        if place.storage == Storage::Local {
+            return Ok(());
+        }
+        Err(format!(
+            "{} was not read: {}",
+            path.display(),
+            place.because()
+        ))
+    }
+
+    /// For what is read with all in it: no other storage is mounted inside.
+    pub fn require_whole(&self, path: &Path) -> Result<(), String> {
+        self.require_local(path)?;
+        if self.mounts().other_inside(path) {
+            return Err(format!("{} was not read: {OTHER_INSIDE}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// For a folder of copies EmuWiz writes: local, or not made yet on local
+    /// storage. A link to nowhere may be storage that is not connected.
+    pub fn require_local_destination(&self, path: &Path) -> Result<(), String> {
+        let place = self.place(path);
+        if place.storage == Storage::Local || (place.absent && !place.through_link) {
+            return Ok(());
+        }
+        Err(format!(
+            "{} cannot be used: {}. Choose a folder on local storage",
+            path.display(),
+            place.because()
+        ))
+    }
+}
+
+/// Why a folder on local storage is not read either.
+pub const OTHER_INSIDE: &str = "other storage is mounted inside it";
+
+impl Place {
+    /// Why a save here is not read.
+    pub fn because(&self) -> &'static str {
+        match (self.storage, self.absent) {
+            (Storage::Remote, _) => "it is on remote-backed storage (network or mounted archive)",
+            (_, true) => "nothing is there now; its storage may not be connected",
+            _ => "EmuWiz cannot tell what storage it is on",
+        }
+    }
+}
+
+/// Names of `path`, last first, so the next one is popped off the end.
+fn names(path: &Path) -> Vec<OsString> {
+    path.components()
+        .rev()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_os_string()),
+            Component::ParentDir => Some("..".into()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn classify(kind: &str, source: &str) -> Storage {
+    match kind {
+        "ext2" | "ext3" | "ext4" | "btrfs" | "xfs" | "f2fs" | "zfs" | "bcachefs" | "jfs"
+        | "reiserfs" | "vfat" | "exfat" | "ntfs" | "ntfs3" | "fuseblk" | "hfsplus" | "iso9660"
+        | "udf" | "tmpfs" | "overlay" => Storage::Local,
+        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "9p" | "ceph" | "afs" | "coda" | "ncpfs"
+        | "glusterfs" | "lustre" | "autofs" => Storage::Remote,
+        // What Ratarmount's FUSE library mounts as.
+        "fuse" if source == "FuseMount" || source == "ratarmount" => Storage::Remote,
+        "fuse.ratarmount" | "fuse.rclone" | "fuse.sshfs" | "fuse.s3fs" | "fuse.davfs"
+        | "fuse.glusterfs" | "fuse.decypharr" | "fuse.altmount" | "fuse.archivemount"
+        | "fuse.fuse-zip" | "fuse.gvfsd-fuse" => Storage::Remote,
+        // Including mergerfs, whose branches can be either.
+        _ => Storage::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn line(id: u64, parent: u64, point: &Path, kind: &str, source: &str) -> String {
+        let point = point.to_str().unwrap().replace(' ', "\\040");
+        format!("{id} {parent} 0:{id} / {point} rw,relatime shared:1 - {kind} {source} rw\n")
+    }
+
+    #[test]
+    fn a_watch_stays_changed() {
+        let quiet = MountWatch::quiet();
+        assert!(!quiet.changed());
+        quiet.note_change();
+        assert!(quiet.changed() && quiet.clone().changed());
+        assert!(MountWatch::start().is_some());
+    }
+
+    /// Run in a mount namespace of its own, where it may mount.
+    #[test]
+    #[ignore = "mounts a tmpfs: run it under unshare -Urm"]
+    fn a_real_mount_or_unmount_is_noticed() {
+        if std::env::var_os("EMUWIZ_OWN_MOUNTS").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let run = |program: &str, arguments: &[&str]| {
+            let status = std::process::Command::new(program)
+                .args(arguments)
+                .arg(dir.path())
+                .status();
+            assert!(status.unwrap().success());
+        };
+        let idle = MountWatch::start().unwrap();
+        let before = Mounts::live();
+        assert!(!idle.changed());
+        run("mount", &["-t", "tmpfs", "none"]);
+        assert!(idle.changed());
+        let first = Mounts::live();
+        let mounted = MountWatch::start().unwrap();
+        assert!(!mounted.changed());
+        run("umount", &[]);
+        run("mount", &["-t", "tmpfs", "none"]);
+        // The table alone cannot tell the two mounts apart.
+        println!("same table: {}", first == Mounts::live());
+        assert!(first != before && mounted.changed());
+        run("umount", &[]);
+    }
+
+    #[test]
+    fn the_mount_decides_not_the_name_and_remote_paths_are_never_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        // A folder merely called ratarmount, and one a mount really covers.
+        fs::create_dir_all(root.join("ratarmount")).unwrap();
+        fs::write(root.join("ratarmount/a.chd"), b"x").unwrap();
+        fs::create_dir_all(root.join("plain name")).unwrap();
+        symlink(root.join("plain name/x.chd"), root.join("link.chd")).unwrap();
+        symlink("loop2", root.join("loop")).unwrap();
+        symlink("loop", root.join("loop2")).unwrap();
+        let mut table = line(1, 1, Path::new("/"), "ext4", "/dev/a");
+        table += &line(2, 1, &root.join("plain name"), "fuse", "FuseMount");
+        table += &line(3, 1, &root.join("merged"), "fuse.mergerfs", "mergerfs");
+        table += &line(4, 1, &root.join("odd"), "fuse", "something");
+        let mounts = Mounts::parse(table.as_bytes());
+        let of = |name: &str| mounts.place(&root.join(name));
+        assert_eq!(of("ratarmount/a.chd").storage, Storage::Local);
+        // Never looked at: there is no such file under it.
+        assert_eq!(
+            of("plain name/x.chd"),
+            Place {
+                storage: Storage::Remote,
+                mount_id: Some(2),
+                absent: false,
+                through_link: false
+            }
+        );
+        assert_eq!(of("link.chd").storage, Storage::Remote);
+        assert_eq!(
+            of("ratarmount/../plain name/x.chd").storage,
+            Storage::Remote
+        );
+        assert_eq!(of("merged/a.chd").storage, Storage::Unknown);
+        assert_eq!(of("odd/a.chd").storage, Storage::Unknown);
+        assert_eq!(of("loop").storage, Storage::Unknown);
+        // Not there, as when its mount is gone.
+        assert_eq!(of("ratarmount/gone.chd").storage, Storage::Unknown);
+        assert_eq!(
+            mounts.place(Path::new("relative.chd")).storage,
+            Storage::Unknown
+        );
+        assert!(of("ratarmount/gone.chd").absent && !of("odd/a.chd").absent);
+        assert!(!of("ratarmount/gone.chd").through_link);
+        symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+        assert!(of("dangling").absent && of("dangling/x").through_link);
+        // A link that leads somewhere: what is not made there yet is only that.
+        symlink(root.join("real"), root.join("leads")).unwrap();
+        fs::create_dir(root.join("real")).unwrap();
+        assert!(of("leads/new/x").absent && !of("leads/new/x").through_link);
+        symlink(root.join("real/gone/deep"), root.join("half")).unwrap();
+        assert!(of("half").through_link && of("half/x").through_link);
+        symlink(root.join("leads/gone"), root.join("twice")).unwrap();
+        assert!(of("twice").through_link);
+        assert_eq!(
+            mounts.resolved(&root.join("link.chd")),
+            root.join("plain name/x.chd")
+        );
+        assert_eq!(
+            mounts.resolved(&root.join("plain name/a/b")),
+            root.join("plain name/a/b")
+        );
+        // Without the mount, the same path is an ordinary absent file.
+        let unmounted = Mounts::parse(line(1, 1, Path::new("/"), "ext4", "/dev/a").as_bytes());
+        assert_eq!(
+            unmounted.place(&root.join("plain name/x.chd")).storage,
+            Storage::Unknown
+        );
+        assert_eq!(
+            Mounts::default()
+                .place(&root.join("ratarmount/a.chd"))
+                .storage,
+            Storage::Unknown
+        );
+        // The mount on top counts.
+        let stacked = table.clone() + &line(9, 2, &root.join("plain name"), "ext4", "/dev/b");
+        fs::write(root.join("plain name/x.chd"), b"x").unwrap();
+        assert_eq!(
+            Mounts::parse(stacked.as_bytes())
+                .place(&root.join("plain name/x.chd"))
+                .storage,
+            Storage::Local
+        );
+        // A mount over a parent folder hides the mounts below it.
+        fs::create_dir_all(root.join("plain name")).unwrap();
+        let hidden = table + &line(8, 1, &root, "ext4", "/dev/c");
+        assert_eq!(
+            Mounts::parse(hidden.as_bytes())
+                .place(&root.join("plain name/x.chd"))
+                .storage,
+            Storage::Local
+        );
+    }
+}

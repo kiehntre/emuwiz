@@ -82,7 +82,7 @@ pub fn preflight_vice_launch(
     let Some(kind) = vice_content_kind(&request.selected_content_path) else {
         return Err(fail(
             ViceLaunchPreflightErrorKind::ContentFormatUnsupported,
-            "not a direct strong C64 VICE content form",
+            "not a direct C64 VICE content form",
         ));
     };
     if crate::archive_kind(&request.selected_content_path).is_some_and(|k| k.is_mount_input()) {
@@ -182,7 +182,14 @@ pub fn preflight_vice_launch(
     })
 }
 pub fn spawn_vice(command: &PreparedProcessCommand) -> std::io::Result<WatchedProcess> {
-    process_spawn::spawn_watched_process(command)
+    process_spawn::spawn_watched_process(&with_private_copy(command)?)
+}
+/// VICE writes into a cartridge or disk file, so it gets EmuWiz's private copy.
+fn with_private_copy(command: &PreparedProcessCommand) -> std::io::Result<PreparedProcessCommand> {
+    let mut command = command.clone();
+    super::game_working_copy::redirect_vice(&mut command.arguments)
+        .map_err(std::io::Error::other)?;
+    Ok(command)
 }
 
 // ---------------------------------------------------------------------
@@ -424,7 +431,7 @@ pub fn spawn_vice_with_cheats(
     script: ViceMonitorScript,
 ) -> std::io::Result<ViceCheatSession> {
     Ok(ViceCheatSession {
-        process: process_spawn::spawn_watched_process(command)?,
+        process: process_spawn::spawn_watched_process(&with_private_copy(command)?)?,
         script,
     })
 }
@@ -752,7 +759,7 @@ mod tests {
     #[test]
     fn unsupported_extension_is_refused() {
         let fx = fixture();
-        let bin = fx.rom.with_extension("d64");
+        let bin = fx.rom.with_extension("p00");
         fs::write(&bin, b"disk").unwrap();
         let mut req = request(&fx);
         req.selected_content_path = bin.clone();

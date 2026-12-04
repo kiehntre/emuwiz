@@ -80,6 +80,7 @@ use archivefs_core::dat::sources::audit_run::{
     CombinedDatAuditRequest, CombinedDatAuditSource, DatAuditOutcome, DatAuditProgress,
     DatAuditRequest, run_combined_dat_audit_with_targets, run_dat_audit_with_targets,
 };
+use archivefs_core::dat::sources::audit_targets::RemoteCount;
 use archivefs_core::dat::sources::{
     DatFileOutcome, DatHealthState, DatSourceEntry, DatSourceHealth, DatSourceKind,
     DatSourceRegistry, DatSourcesRevision, DatValidationReport, UnresolvedDatSetting,
@@ -131,6 +132,7 @@ use crate::{
 
 mod custom;
 mod native_verification;
+mod platform_corrections_panel;
 mod save_result;
 #[cfg(test)]
 pub(crate) use save_result::{DatSaveOutcome as FixtureDatSaveOutcome, persist_audit};
@@ -833,6 +835,7 @@ pub(crate) struct RecognitionView {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DatSourcesPageView {
+    pub(crate) platform_corrections: Option<platform_corrections_panel::PlatformCorrectionsView>,
     pub(crate) rows: Vec<DatSourceRowView>,
     pub(crate) update_health: Vec<update_health::HealthRow>,
     /// Separately configured, app-managed DATs. These are never inferred from
@@ -893,6 +896,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) library_folders: Vec<PathBuf>,
     pub(crate) audit: Option<Box<AuditResultView>>,
     pub(crate) audit_error: Option<String>,
+    /// Files the last audit skipped on network or archive-mounted storage.
+    pub(crate) remote_offer: Option<RemoteCount>,
     pub(crate) identity_enrichment: Option<Box<archivefs_core::PlatformIdentityEnrichmentSummary>>,
     /// The DAT Matching Policy section, including the Effective Policy
     /// Summary resolved for the scope the user is inspecting.
@@ -1131,6 +1136,36 @@ fn source_requires_dat_identity_stale_mark(
 /// managed catalogue's audit results are persisted under (see
 /// [`archivefs_core::dat::catalogue_selection::managed_dat_audit_source_id`]),
 /// never `ManagedDatSourceId`'s own `Display`.
+/// Marks the saved identity and set-audit results checked against
+/// `source_id` stale unless they were checked against `current_revision`:
+/// what a person's own Update does after a catalogue changes.
+fn mark_dat_source_stale(
+    database_path: &std::path::Path,
+    source_id: &str,
+    current_revision: Option<&str>,
+) -> archivefs_core::Result<()> {
+    let mut database = archivefs_core::Database::open_or_create(database_path)?;
+    database.mark_library_dat_identity_stale_for_source_revision(source_id, current_revision)?;
+    database.mark_dat_set_results_stale(source_id, current_revision)?;
+    Ok(())
+}
+
+/// After an update of managed source `source_id` (manual or automatic):
+/// when it installed a new revision, the results saved against the old one
+/// are marked stale, exactly as the DAT page does.
+pub(crate) fn mark_stale_after_managed_update(
+    database_path: &std::path::Path,
+    source_id: &ManagedDatSourceId,
+    result: &archivefs_core::Result<ManagedDatUpdateOutcome>,
+) -> archivefs_core::Result<()> {
+    match managed_update_stale_mark_target(source_id, result) {
+        Some((dat_source_id, revision)) => {
+            mark_dat_source_stale(database_path, &dat_source_id, Some(&revision))
+        }
+        None => Ok(()),
+    }
+}
+
 fn managed_update_stale_mark_target(
     source_id: &ManagedDatSourceId,
     result: &archivefs_core::Result<ManagedDatUpdateOutcome>,
@@ -1907,6 +1942,13 @@ fn dat_completion_view(outcome: &DatAuditOutcome) -> Option<DatCompletionView> {
                 .to_string(),
         );
     }
+    if outcome.population.remote_skipped > 0 {
+        caveat_parts.push(format!(
+            "{} file(s) on network or archive-mounted storage were not read, so completion may \
+             understate the true total.",
+            outcome.population.remote_skipped
+        ));
+    }
     if !outcome.unreadable_catalogues.is_empty() {
         caveat_parts.push(
             "Part of this source's catalogue could not be read, so the total entry count may be \
@@ -2109,6 +2151,13 @@ pub(crate) fn rename_plan_page_bounds(total: usize, page: usize) -> (usize, usiz
 /// the global preferences by accident.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DatSourcesPageAction {
+    /// Runs the last audit again, reading the files on network or
+    /// archive-mounted storage it skipped. `confirmed` is the number of
+    /// files and the size the person was shown.
+    AuditWithRemote {
+        confirmed: RemoteCount,
+    },
+    PlatformCorrections(platform_corrections_panel::CorrectionsAction),
     ViewPlatformGames {
         platform: String,
     },
@@ -2224,6 +2273,12 @@ pub(crate) enum DatSourcesPageAction {
     },
     RemoveManagedRedumpBios {
         system: RedumpBiosSystem,
+    },
+    /// The person switched automatic updates for one configured source on
+    /// (automatic) or off (manual: updated only when they press Update).
+    SetManagedUpdatePolicy {
+        source_id: ManagedDatSourceId,
+        policy: ManagedDatUpdatePolicy,
     },
     AddManagedRedumpGames {
         system: RedumpGameSystem,
@@ -2473,12 +2528,38 @@ enum JobMessage {
         generation: u64,
         outcome: Box<DatAuditOutcome>,
         enrichment: Option<Box<archivefs_core::PlatformIdentityEnrichmentSummary>>,
+        /// The read-only Platform Corrections preview, when the audit found any.
+        corrections: Option<Box<archivefs_core::PlatformCorrectionPreview>>,
         /// The read-only rename plan derived from the audit, when one could be
         /// built (and was not cancelled).
         plan: Option<Box<RenamePlan>>,
     },
     Failed(String),
+    /// An audit found only files on remote storage and read none of them.
+    OnlyRemote(RemoteCount),
     Cancelled,
+}
+
+/// The last audit, so it can be run again with its remote files.
+#[derive(Clone)]
+enum AuditRun {
+    One {
+        request: Box<DatAuditRequest>,
+        source_id: String,
+        platform_display: Option<String>,
+    },
+    Combined(PathBuf),
+}
+
+fn audit_failure(error: archivefs_core::dat::sources::audit_run::DatAuditError) -> JobMessage {
+    use archivefs_core::dat::sources::audit_run::DatAuditError as E;
+    match error {
+        E::OnlyRemote { files, bytes } => JobMessage::OnlyRemote(RemoteCount {
+            games: files,
+            bytes,
+        }),
+        error => JobMessage::Failed(error.to_string()),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3264,6 +3345,10 @@ pub(crate) struct DatSourcesPageState {
     last_validate_all_summary: Option<ValidateAllSummary>,
     audit: Option<Box<DatAuditOutcome>>,
     audit_error: Option<String>,
+    /// What the last audit skipped on remote storage, and how to run that
+    /// audit again with those files once the person confirmed them.
+    remote_offer: Option<RemoteCount>,
+    last_audit_run: Option<AuditRun>,
     /// How long the most recent completed audit took, read from the job's start
     /// instant when its result arrived. `None` until an audit completes.
     audit_elapsed_seconds: Option<u64>,
@@ -3294,6 +3379,8 @@ pub(crate) struct DatSourcesPageState {
     /// one-shot flag above.
     identity_enrichment_generation: u64,
     identity_enrichment: Option<Box<archivefs_core::PlatformIdentityEnrichmentSummary>>,
+    /// Platform Corrections preview, selection, Apply and Undo.
+    platform_corrections: platform_corrections_panel::PlatformCorrectionsState,
     /// Session-only review decisions, keyed by source path. Recording one
     /// never touches a file; nothing here persists them (deferral documented).
     review_decisions: BTreeMap<String, ReviewDecision>,
@@ -3590,6 +3677,8 @@ impl DatSourcesPageState {
             last_validate_all_summary: None,
             audit: None,
             audit_error: None,
+            remote_offer: None,
+            last_audit_run: None,
             audit_elapsed_seconds: None,
             job: None,
             mame_replacement_job: None,
@@ -3604,6 +3693,7 @@ impl DatSourcesPageState {
             identity_enrichment_completed: false,
             identity_enrichment_generation: 0,
             identity_enrichment: None,
+            platform_corrections: Default::default(),
             review_decisions: BTreeMap::new(),
             transaction_dir,
             journal_dir_unavailable: journal_dir_unavailable.clone(),
@@ -4010,6 +4100,15 @@ impl DatSourcesPageState {
 
     pub(crate) fn poll(&mut self) -> bool {
         let mut changed = self.poll_apply();
+        let (corrections_changed, library_changed) = self
+            .platform_corrections
+            .poll(self.database_path.as_deref());
+        changed |= corrections_changed;
+        if library_changed {
+            // Library views reload: systems and results changed.
+            self.identity_enrichment_generation += 1;
+            self.identity_enrichment_completed = true;
+        }
         changed |= self.poll_managed_dat_job();
         changed |= self.poll_health_checks();
         changed |= self.poll_mame_replacement_job();
@@ -4165,6 +4264,7 @@ impl DatSourcesPageState {
                     generation,
                     outcome,
                     enrichment,
+                    corrections,
                     plan,
                 }) => {
                     if job.cancel_requested {
@@ -4183,12 +4283,19 @@ impl DatSourcesPageState {
                         // instant, so the summary can say how long the run took
                         // without the worker carrying any timestamps.
                         self.audit_elapsed_seconds = Some(job.started_at.elapsed().as_secs());
+                        let skipped = RemoteCount {
+                            games: outcome.population.remote_skipped,
+                            bytes: outcome.population.remote_skipped_bytes,
+                        };
+                        self.remote_offer = (skipped.games > 0).then_some(skipped);
                         self.audit = Some(outcome);
                         self.identity_enrichment_completed = self.database_path.is_some();
                         if self.database_path.is_some() {
                             self.identity_enrichment_generation += 1;
                         }
                         self.identity_enrichment = enrichment;
+                        self.platform_corrections
+                            .set_preview(corrections, self.database_path.as_deref());
                         self.audit_error = None;
                         match plan {
                             Some(plan) => {
@@ -4207,6 +4314,15 @@ impl DatSourcesPageState {
                         changed = true;
                         finished = true;
                     }
+                }
+                Ok(JobMessage::OnlyRemote(skipped)) => {
+                    self.audit = None;
+                    self.audit_elapsed_seconds = None;
+                    if !job.cancel_requested {
+                        self.remote_offer = Some(skipped);
+                    }
+                    changed = true;
+                    finished = true;
                 }
                 Ok(JobMessage::Failed(error)) => {
                     match job.kind {
@@ -4293,6 +4409,10 @@ impl DatSourcesPageState {
             self.platform_assignment = None;
         }
         match action {
+            DatSourcesPageAction::PlatformCorrections(action) => {
+                self.platform_corrections
+                    .handle(action, self.database_path.as_deref());
+            }
             DatSourcesPageAction::ImportVerificationData { path } => {
                 if !self.is_busy() {
                     let id = self.draft.suggest_id(&path);
@@ -4402,7 +4522,10 @@ impl DatSourcesPageState {
                 scan_root,
             } => self.start_selected_catalogue_audit(reference, scan_root),
             DatSourcesPageAction::AuditAllEnabled { scan_root } => {
-                self.start_combined_audit(scan_root)
+                self.start_combined_audit(scan_root, None)
+            }
+            DatSourcesPageAction::AuditWithRemote { confirmed } => {
+                self.audit_with_remote(confirmed)
             }
             DatSourcesPageAction::OpenDatSources
             | DatSourcesPageAction::ViewPlatformGames { .. }
@@ -4418,6 +4541,9 @@ impl DatSourcesPageState {
             }
             DatSourcesPageAction::RemoveManagedRedumpBios { system } => {
                 self.remove_managed_redump_bios(system);
+            }
+            DatSourcesPageAction::SetManagedUpdatePolicy { source_id, policy } => {
+                self.set_managed_update_policy(&source_id, policy);
             }
             DatSourcesPageAction::AddManagedRedumpGames { system } => {
                 self.add_managed_redump_games(system);
@@ -4510,6 +4636,7 @@ impl DatSourcesPageState {
                 self.policy_scope = None;
                 // The audit result, its plan and the session-only review
                 // decisions describe a discarded state, so they go with it.
+                self.remote_offer = None;
                 self.audit = None;
                 self.audit_elapsed_seconds = None;
                 self.rename_plan = None;
@@ -4597,6 +4724,7 @@ impl DatSourcesPageState {
                 });
                 // The completed audit remains authoritative, but its selection
                 // annotation and any action plan were built for the old policy.
+                self.remote_offer = None;
                 self.audit = None;
                 self.audit_error = None;
                 self.rename_plan = None;
@@ -4671,6 +4799,7 @@ impl DatSourcesPageState {
                 self.resume_error = None;
             }
             DatSourcesPageAction::ResetQuickRenameSession => {
+                self.remote_offer = None;
                 self.audit = None;
                 self.audit_error = None;
                 self.identity_enrichment = None;
@@ -5388,7 +5517,7 @@ impl DatSourcesPageState {
         }
         let mut next = self.managed_sources.clone();
         if let Err(error) =
-            next.add_mame_software_list(authoritative_name, ManagedDatUpdatePolicy::Manual)
+            next.add_mame_software_list(authoritative_name, ManagedDatUpdatePolicy::Automatic)
         {
             self.managed_action_error = Some(error.to_string());
             return;
@@ -5429,6 +5558,22 @@ impl DatSourcesPageState {
         }
     }
 
+    fn set_managed_update_policy(
+        &mut self,
+        source_id: &ManagedDatSourceId,
+        policy: ManagedDatUpdatePolicy,
+    ) {
+        if !self.can_change_managed_sources() {
+            return;
+        }
+        let mut next = self.managed_sources.clone();
+        match next.set_update_policy(source_id, policy) {
+            Ok(true) => self.save_managed_sources(next),
+            Ok(false) => {}
+            Err(error) => self.managed_action_error = Some(error.to_string()),
+        }
+    }
+
     fn save_managed_sources(&mut self, next: ManagedDatSources) {
         match save_managed_dat_sources_to(&self.managed_config_path, &next) {
             Ok(()) => self.managed_sources = next,
@@ -5455,7 +5600,7 @@ impl DatSourcesPageState {
             return;
         }
         let mut next = self.managed_sources.clone();
-        if let Err(error) = next.add_redump_bios(system, ManagedDatUpdatePolicy::Manual) {
+        if let Err(error) = next.add_redump_bios(system, ManagedDatUpdatePolicy::Automatic) {
             self.managed_action_error = Some(error.to_string());
             return;
         }
@@ -5481,7 +5626,7 @@ impl DatSourcesPageState {
             return;
         }
         let mut next = self.managed_sources.clone();
-        if let Err(error) = next.add_redump_games(system, ManagedDatUpdatePolicy::Manual) {
+        if let Err(error) = next.add_redump_games(system, ManagedDatUpdatePolicy::Automatic) {
             self.managed_action_error = Some(error.to_string());
             return;
         }
@@ -6092,16 +6237,7 @@ impl DatSourcesPageState {
         let Some(database_path) = self.database_path.clone() else {
             return;
         };
-        let result =
-            archivefs_core::Database::open_or_create(database_path).and_then(|mut database| {
-                database.mark_library_dat_identity_stale_for_source_revision(
-                    source_id,
-                    current_revision,
-                )?;
-                database.mark_dat_set_results_stale(source_id, current_revision)?;
-                Ok(())
-            });
-        if let Err(error) = result {
+        if let Err(error) = mark_dat_source_stale(&database_path, source_id, current_revision) {
             self.managed_action_error = Some(format!(
                 "Managed DAT updated, but existing audit results could not be marked stale: {error}"
             ));
@@ -6758,7 +6894,7 @@ impl DatSourcesPageState {
             policy: Some(policy),
             platform: canonical_platform.map(str::to_string),
         };
-        self.start_audit_request(request, id, platform_display);
+        self.start_audit_request(request, id, platform_display, None);
     }
 
     fn start_selected_catalogue_audit(&mut self, reference: CatalogueRef, scan_root: PathBuf) {
@@ -6794,6 +6930,7 @@ impl DatSourcesPageState {
             request,
             reference.token(),
             resolved.assigned_platform.clone(),
+            None,
         );
     }
 
@@ -6802,8 +6939,17 @@ impl DatSourcesPageState {
         request: DatAuditRequest,
         source_id: String,
         platform_display: Option<String>,
+        confirmed: Option<RemoteCount>,
     ) {
+        self.remote_offer = None;
+        self.last_audit_run = Some(AuditRun::One {
+            request: Box::new(request.clone()),
+            source_id: source_id.clone(),
+            platform_display: platform_display.clone(),
+        });
         self.audit = None;
+        // The old audit's corrections are not offered beside a new check.
+        self.platform_corrections.drop_preview();
         self.identity_enrichment_completed = false;
         self.identity_enrichment = None;
         self.audit_error = None;
@@ -6825,6 +6971,7 @@ impl DatSourcesPageState {
                 request.platform.as_deref(),
                 &request.scan_root,
                 database_path.as_deref(),
+                confirmed,
             );
             let outcome = run_dat_audit_with_targets(
                 &request,
@@ -6844,6 +6991,14 @@ impl DatSourcesPageState {
                         generation,
                         &worker_cancel,
                     );
+                    // Read-only: corrections change nothing until the person
+                    // applies them from the preview.
+                    let corrections = database_path
+                        .as_deref()
+                        .and_then(|path| archivefs_core::Database::open_or_create(path).ok())
+                        .and_then(|db| db.preview_platform_corrections(&outcome, generation).ok())
+                        .filter(|preview| !preview.candidates.is_empty())
+                        .map(Box::new);
                     if sender
                         .send(JobMessage::SaveResult {
                             generation: Some(generation),
@@ -6871,13 +7026,14 @@ impl DatSourcesPageState {
                         generation,
                         outcome: Box::new(outcome),
                         enrichment,
+                        corrections,
                         plan,
                     })
                 }
                 Err(archivefs_core::dat::sources::audit_run::DatAuditError::Cancelled) => {
                     sender.send(JobMessage::Cancelled)
                 }
-                Err(error) => sender.send(JobMessage::Failed(error.to_string())),
+                Err(error) => sender.send(audit_failure(error)),
             };
         });
 
@@ -6895,14 +7051,35 @@ impl DatSourcesPageState {
         });
     }
 
+    /// Only for exactly the files and size the person confirmed: an offer
+    /// that has changed since asks again.
+    fn audit_with_remote(&mut self, confirmed: RemoteCount) {
+        if self.is_busy() || self.remote_offer != Some(confirmed) {
+            return;
+        }
+        match self.last_audit_run.clone() {
+            Some(AuditRun::One {
+                request,
+                source_id,
+                platform_display,
+            }) => self.start_audit_request(*request, source_id, platform_display, Some(confirmed)),
+            Some(AuditRun::Combined(scan_root)) => {
+                self.start_combined_audit(scan_root, Some(confirmed))
+            }
+            None => {}
+        }
+    }
+
     /// Starts the normal Identify & Rename audit.  The source list is built
     /// entirely from already-enabled local entries and locally validated
     /// managed *current* snapshots; it performs no check, download, or source
     /// configuration mutation.
-    fn start_combined_audit(&mut self, scan_root: PathBuf) {
+    fn start_combined_audit(&mut self, scan_root: PathBuf, confirmed: Option<RemoteCount>) {
         if self.is_busy() {
             return;
         }
+        self.remote_offer = None;
+        self.last_audit_run = Some(AuditRun::Combined(scan_root.clone()));
         let sources = self.combined_audit_sources();
         if sources.is_empty() {
             self.audit_error = Some(
@@ -6945,7 +7122,7 @@ impl DatSourcesPageState {
                 audit_cache_config(),
                 // Identify & Rename looks at games only: artwork and manuals
                 // beside them are counted, never hashed.
-                &archivefs_core::dat::sources::audit_targets::AuditTargets::FolderWalkGamesOnly,
+                &folder_walk(confirmed),
             );
             let _ = match outcome {
                 Ok(outcome) => {
@@ -6973,13 +7150,14 @@ impl DatSourcesPageState {
                         generation,
                         outcome: Box::new(outcome),
                         enrichment: None,
+                        corrections: None,
                         plan,
                     })
                 }
                 Err(archivefs_core::dat::sources::audit_run::DatAuditError::Cancelled) => {
                     sender.send(JobMessage::Cancelled)
                 }
-                Err(error) => sender.send(JobMessage::Failed(error.to_string())),
+                Err(error) => sender.send(audit_failure(error)),
             };
         });
 
@@ -7185,7 +7363,9 @@ impl DatSourcesPageState {
                 .as_ref()
                 .map(|outcome| Box::new(audit_view(outcome, self.audit_elapsed_seconds))),
             audit_error: self.audit_error.clone(),
+            remote_offer: self.remote_offer,
             identity_enrichment: self.identity_enrichment.clone(),
+            platform_corrections: self.platform_corrections.view(),
             policy: self.policy_view(),
             rename_plan: self.rename_plan_view(),
             rename_apply: self.rename_apply_view(),
@@ -8346,6 +8526,20 @@ fn audit_cache_config() -> archivefs_core::dat::sources::audit_cache::AuditCache
 
 /// What the audit actually looked at, in plain words.
 fn population_note(outcome: &DatAuditOutcome) -> String {
+    let mut note = checked_population_note(outcome);
+    if outcome.population.remote_skipped > 0 {
+        if !note.is_empty() {
+            note.push(' ');
+        }
+        note.push_str(&format!(
+            "{} file(s) on network or archive-mounted storage were skipped, not read.",
+            outcome.population.remote_skipped
+        ));
+    }
+    note
+}
+
+fn checked_population_note(outcome: &DatAuditOutcome) -> String {
     use archivefs_core::dat::sources::audit_targets::AuditPopulationBasis;
     let population = &outcome.population;
     match population.basis {
@@ -8392,6 +8586,55 @@ fn population_note(outcome: &DatAuditOutcome) -> String {
     }
 }
 
+fn folder_walk(
+    confirmed: Option<RemoteCount>,
+) -> archivefs_core::dat::sources::audit_targets::AuditTargets {
+    use archivefs_core::dat::sources::audit_targets::AuditTargets;
+    confirmed.map_or(
+        AuditTargets::FolderWalkGamesOnly,
+        AuditTargets::FolderWalkGamesOnlyWithRemote,
+    )
+}
+
+/// The files the last audit skipped on remote storage, and the deliberate
+/// way to read them: the number of files and the size come first.
+fn show_remote_offer(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
+    let count = view.remote_offer.filter(|_| view.running.is_none())?;
+    let size = count.size_text();
+    let asking = egui::Id::new(("remote-audit-confirm", count.games, count.bytes));
+    let mut action = None;
+    widgets::card(ui, |ui| {
+        ui.strong(format!(
+            "{} file(s) skipped: on network or archive-mounted storage ({size})",
+            count.games
+        ));
+        ui.label("They were not read, so they neither failed nor are unmatched. You can check one game from its own page.");
+        if !ui.data(|data| data.get_temp(asking).unwrap_or(false)) {
+            if ui.button("Include them…").clicked() {
+                ui.data_mut(|data| data.insert_temp(asking, true));
+            }
+            return;
+        }
+        ui.label(format!(
+            "This checks the folder again and reads {} more file(s), about {size}, over the network or from mounted archives. It can take long and use that much download.",
+            count.games
+        ));
+        ui.horizontal(|ui| {
+            if ui
+                .button(format!("Read {} file(s) ({size})", count.games))
+                .clicked()
+            {
+                ui.data_mut(|data| data.insert_temp(asking, false));
+                action = Some(DatSourcesPageAction::AuditWithRemote { confirmed: count });
+            }
+            if ui.button("Not now").clicked() {
+                ui.data_mut(|data| data.insert_temp(asking, false));
+            }
+        });
+    });
+    action
+}
+
 /// The files a platform audit verifies: the catalogue's game units assigned
 /// to that platform inside the scan folder, never unclassified files or
 /// whatever else sits beside them.
@@ -8402,19 +8645,28 @@ fn audit_targets_for(
     platform: Option<&str>,
     scan_root: &std::path::Path,
     database_path: Option<&std::path::Path>,
+    confirmed: Option<RemoteCount>,
 ) -> archivefs_core::dat::sources::audit_targets::AuditTargets {
-    use archivefs_core::dat::sources::audit_targets::{AuditTargets, catalogue_audit_targets};
+    use archivefs_core::dat::sources::audit_targets::{
+        AuditTargets, RemoteFiles, catalogue_audit_targets_with,
+    };
+    // One file the person pointed at is their own choice.
+    let remote = if scan_root.is_file() {
+        RemoteFiles::Read
+    } else {
+        confirmed.map_or(RemoteFiles::Skip, RemoteFiles::Confirmed)
+    };
     let (Some(platform), Some(database_path)) = (platform, database_path) else {
-        return AuditTargets::FolderWalkGamesOnly;
+        return folder_walk(confirmed);
     };
     if platform == "Arcade" || !database_path.exists() {
-        return AuditTargets::FolderWalkGamesOnly;
+        return folder_walk(confirmed);
     }
     let Ok(database) = archivefs_core::Database::open_read_only(database_path) else {
-        return AuditTargets::FolderWalkGamesOnly;
+        return folder_walk(confirmed);
     };
     let Ok(archives) = database.load_archives() else {
-        return AuditTargets::FolderWalkGamesOnly;
+        return folder_walk(confirmed);
     };
     // Only this platform's rows. A row with no platform, or another platform,
     // is not read or hashed: it could never be in this catalogue, so checking
@@ -8431,7 +8683,7 @@ fn audit_targets_for(
                 == Some(platform)
         })
         .map(|archive| archive.absolute_path);
-    AuditTargets::Catalogue(catalogue_audit_targets(rows, scan_root))
+    AuditTargets::Catalogue(catalogue_audit_targets_with(rows, scan_root, remote))
 }
 
 fn audit_view(outcome: &DatAuditOutcome, elapsed_seconds: Option<u64>) -> AuditResultView {
@@ -8922,6 +9174,34 @@ pub(crate) fn local_dat_row_visible(
         )
 }
 
+/// Whether the "Installed DATs" list shows `row`. A typed search reaches
+/// every catalogue, including unassigned ones the relevant-only view hides:
+/// someone searching for a catalogue by name, path or id must find it.
+pub(crate) fn local_dat_row_listed(
+    row: &DatSourceRowView,
+    show_all: bool,
+    show_unassigned: bool,
+    query: &str,
+    status: LocalDatStatusFilter,
+) -> bool {
+    (!query.trim().is_empty() || local_dat_row_visible(row, show_all, show_unassigned))
+        && local_dat_row_matches_filter(row, query, status)
+}
+
+/// `Some(true)` on the first frame a search changes to a non-empty text, or
+/// when its matches were asked for, so the collapsed list holding them opens;
+/// `None` otherwise, leaving the list as the person left it.
+fn local_dat_search_opens_list(ui: &egui::Ui, query: &str, show_matches: bool) -> Option<bool> {
+    let id = egui::Id::new("local-dat-search-last-query");
+    let query = query.trim().to_string();
+    let last = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+    let changed = last != query;
+    if changed {
+        ui.data_mut(|d| d.insert_temp(id, query.clone()));
+    }
+    (show_matches || changed && !query.is_empty()).then_some(true)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LocalDatStatusFilter {
     #[default]
@@ -8939,6 +9219,7 @@ pub(crate) fn local_dat_row_matches_filter(
     let query = query.trim().to_lowercase();
     let text_matches = query.is_empty()
         || row.display_name.to_lowercase().contains(&query)
+        || row.id.to_lowercase() == query
         || row.path.to_lowercase().contains(&query)
         || row
             .platform_display
@@ -9109,8 +9390,33 @@ pub(crate) fn show_dat_sources_page(
                     "Not configured",
                 );
             });
-        ui.label("Searches name, path and platform.");
+        ui.label("Searches name, path, platform and catalogue id.");
     });
+    let searching = !ui_state.local_source_query.trim().is_empty();
+    let mut show_matches = false;
+    if searching {
+        let matches = view
+            .rows
+            .iter()
+            .filter(|row| {
+                local_dat_row_listed(
+                    row,
+                    ui_state.show_all_local_dat_sources,
+                    ui_state.show_unassigned_local_dat_sources,
+                    &ui_state.local_source_query,
+                    ui_state.local_source_status,
+                )
+            })
+            .count();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(if matches == 0 {
+                "No installed catalogue matches this search.".to_string()
+            } else {
+                format!("{matches} matching catalogue(s), including unassigned ones.")
+            });
+            show_matches = matches > 0 && ui.button("Show matches").clicked();
+        });
+    }
     ui.add_space(6.0);
 
     if action.is_none()
@@ -9156,12 +9462,19 @@ pub(crate) fn show_dat_sources_page(
         .rows
         .iter()
         .any(|row| row.mame_replacement_available && row.current_file_missing_or_invalid);
-    egui::CollapsingHeader::new("Installed DATs — local files")
+    let installed = egui::CollapsingHeader::new("Installed DATs — local files")
         // Keep the established small-source workflow expanded; the wall of
         // rows is the large-registry case this wrapper is meant to contain.
         // A broken MAME source is different: its recovery action must be
         // visible without making the user discover two disclosure controls.
         .default_open(view.rows.len() < 10 || has_mame_recovery)
+        // A new search opens the list its matches are in; the person can
+        // still close it again without the search reopening it every frame.
+        .open(local_dat_search_opens_list(
+            ui,
+            &ui_state.local_source_query,
+            show_matches,
+        ))
         .show(ui, |ui| {
     ui.label(egui::RichText::new("User-added DAT files and folders. These stay local-only and are never updateable.").color(theme::muted(ui)).small());
     ui.horizontal(|ui| {
@@ -9211,12 +9524,10 @@ pub(crate) fn show_dat_sources_page(
             .rows
             .iter()
             .filter(|row| {
-                local_dat_row_visible(
+                local_dat_row_listed(
                     row,
                     ui_state.show_all_local_dat_sources,
                     ui_state.show_unassigned_local_dat_sources,
-                ) && local_dat_row_matches_filter(
-                    row,
                     &ui_state.local_source_query,
                     ui_state.local_source_status,
                 )
@@ -9224,18 +9535,33 @@ pub(crate) fn show_dat_sources_page(
             .collect::<Vec<_>>();
         if visible_rows.is_empty() {
             ui.label(
-                egui::RichText::new(
-                    "No assigned DATs are in the main view. Use Show unassigned or Show all DATs to browse the rest.",
-                )
+                egui::RichText::new(if searching {
+                    "No installed catalogue matches this search."
+                } else {
+                    "No assigned DATs are in the main view. Use Show unassigned or Show all DATs to browse the rest."
+                })
                 .color(theme::muted(ui))
                 .small(),
             );
         }
+        // Catalogues that share a name are told apart by their id.
+        let mut names = std::collections::HashSet::new();
+        let shared_names: std::collections::HashSet<&str> = view
+            .rows
+            .iter()
+            .map(|row| row.display_name.as_str())
+            .filter(|name| !names.insert(*name))
+            .collect();
         for row in visible_rows {
             let open = ui_state
                 .local_sources_expanded
                 .unwrap_or(view.rows.len() < 10 || row.current_file_missing_or_invalid);
-            egui::CollapsingHeader::new(format!("{} · {}", row.display_name, row.kind_label))
+            let title = if shared_names.contains(row.display_name.as_str()) {
+                format!("{} · {} · id {}", row.display_name, row.kind_label, row.id)
+            } else {
+                format!("{} · {}", row.display_name, row.kind_label)
+            };
+            egui::CollapsingHeader::new(title)
                 .id_salt(("local-dat-source", row.id.as_str()))
                 .default_open(open)
                 .show(ui, |ui| {
@@ -9249,6 +9575,11 @@ pub(crate) fn show_dat_sources_page(
         }
     }
     });
+    if show_matches {
+        installed
+            .header_response
+            .scroll_to_me(Some(egui::Align::TOP));
+    }
 
     ui.add_space(12.0);
     if action.is_none()
@@ -9272,6 +9603,11 @@ pub(crate) fn show_dat_sources_page(
         action = Some(policy_action);
     }
 
+    if let Some(offer) = show_remote_offer(ui, view)
+        && action.is_none()
+    {
+        action = Some(offer);
+    }
     if let Some(error) = &view.audit_error {
         ui.add_space(8.0);
         widgets::banner(
@@ -9280,6 +9616,14 @@ pub(crate) fn show_dat_sources_page(
             error,
             widgets::StatusTone::Blocked,
         );
+    }
+    if action.is_none()
+        && let Some(corrections) = &view.platform_corrections
+        && let Some(corrections_action) = platform_corrections_panel::show(ui, corrections)
+    {
+        action = Some(DatSourcesPageAction::PlatformCorrections(
+            corrections_action,
+        ));
     }
     if let Some(enrichment) = &view.identity_enrichment {
         ui.add_space(8.0);
@@ -10198,6 +10542,11 @@ pub(crate) fn show_identify_rename_page(
     {
         action = Some(job_action);
     }
+    if let Some(offer) = show_remote_offer(ui, view)
+        && action.is_none()
+    {
+        action = Some(offer);
+    }
     if let Some(error) = &view.audit_error {
         ui.add_space(8.0);
         widgets::banner(
@@ -10369,6 +10718,11 @@ pub(crate) fn show_quick_rename_page(
         && let Some(job_action) = show_running_job(ui, running)
     {
         action = Some(job_action);
+    }
+    if let Some(offer) = show_remote_offer(ui, view)
+        && action.is_none()
+    {
+        action = Some(offer);
     }
     if let Some(error) = &view.audit_error {
         widgets::banner(
@@ -11088,6 +11442,29 @@ fn show_managed_dat_source_row(
             _ => {}
         }
 
+        if remote_acquisition
+            && ManagedDatUpdatePolicy::automatic_possible(row.provider)
+            && row.update_policy != ManagedDatUpdatePolicy::Disabled
+        {
+            let mut automatic = row.update_policy == ManagedDatUpdatePolicy::Automatic;
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Checkbox::new(&mut automatic, MANAGED_AUTOMATIC_TOGGLE),
+                )
+                .changed()
+                && action.is_none()
+            {
+                action = Some(DatSourcesPageAction::SetManagedUpdatePolicy {
+                    source_id: row.source_id.clone(),
+                    policy: if automatic {
+                        ManagedDatUpdatePolicy::Automatic
+                    } else {
+                        ManagedDatUpdatePolicy::Manual
+                    },
+                });
+            }
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if row.provider == ManagedDatProvider::Fbneo
@@ -11282,10 +11659,15 @@ fn managed_provider_short_label(provider: ManagedDatProvider) -> &'static str {
     }
 }
 
+/// The switch on each configured source EmuWiz can fetch. Check and Update
+/// stay available either way.
+const MANAGED_AUTOMATIC_TOGGLE: &str = "Update automatically (checked about once a week)";
+
 fn managed_update_policy_label(policy: ManagedDatUpdatePolicy) -> &'static str {
     match policy {
         ManagedDatUpdatePolicy::Disabled => "disabled",
         ManagedDatUpdatePolicy::Manual => "manual",
+        ManagedDatUpdatePolicy::Automatic => "automatic",
     }
 }
 

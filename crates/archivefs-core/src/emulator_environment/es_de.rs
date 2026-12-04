@@ -1425,6 +1425,22 @@ fn parse_systems_xml(
     systems
 }
 
+/// The systems declared in ES-DE's own `custom_systems/es_systems.xml`
+/// under `es_de_root`, read the way discovery reads it (bounded,
+/// read-only; `~` expanded against `home`). Empty when there is none.
+pub fn custom_systems_in(es_de_root: &Path, home: &Path) -> Vec<EsDeSystemFinding> {
+    let mut diagnostics = Vec::new();
+    read_systems_file(
+        &HostReadOnlyFilesystem,
+        &es_de_root.join(CUSTOM_SYSTEMS_RELATIVE_PATH),
+        SystemsFileRole::Custom,
+        ProfileKind::Native,
+        home,
+        &mut diagnostics,
+    )
+    .1
+}
+
 /// Production convenience wrapper around [`discover_es_de_environment`]
 /// with [`DiscoveryEnvironment::from_process_environment`] - production
 /// code should prefer calling this or constructing its own

@@ -400,6 +400,28 @@ pub fn preflight_retroarch_launch(
         ));
     }
 
+    if let Some(detail) =
+        crate::ingestion::disc_sheet::launch_refusal(content_path, &request.expected_platform_id)
+    {
+        return Err(preflight_error(
+            LaunchPreflightErrorKind::CandidateContentUnsupported,
+            detail,
+        ));
+    }
+
+    // A prepared Saturn copy is removed or replaced as a whole, so saves must
+    // not be kept beside it: the same check a game inside an archive passes.
+    if request.expected_platform_id == crate::recovery::capability::SATURN
+        && crate::recovery::prepared_media::is_prepared_launch(content_path)
+    {
+        staged_launch_is_safe(request, filesystem, environment).map_err(|detail| {
+            preflight_error(
+                LaunchPreflightErrorKind::CandidateContentUnsupported,
+                format!("the prepared copy cannot be launched: {detail}"),
+            )
+        })?;
+    }
+
     // --- 4: RetroArch-specific profile kind gate ---
     if !matches!(
         request.profile.profile_kind,
@@ -1000,6 +1022,11 @@ pub use crate::launch::process_spawn::ProcessExitReport as LaunchExitReport;
 pub struct LaunchedRetroArchProcess {
     pub pid: u32,
     pub command_facts: LaunchCommandFacts,
+    /// Play with cheats only: whether this session is observed so its saves
+    /// are recorded as made with cheats, is not tracked because tracking
+    /// does not exist for this system yet, or failed (the last two are
+    /// shown; the game still runs). `None` for plain Play.
+    pub cheat_tracking: Option<crate::sram_provenance::CheatTracking>,
     watched: WatchedProcess,
     /// The launched file as it was when the launch started. `None` refuses Stop.
     launched_file: Option<process_spawn::ExecutableFile>,
@@ -1021,6 +1048,11 @@ impl Drop for LaunchedRetroArchProcess {
 }
 
 impl LaunchedRetroArchProcess {
+    /// The short command connection asked for at spawn, once.
+    pub(crate) fn take_command_channel(&mut self) -> Option<super::process_spawn::CommandChannel> {
+        self.watched.take_command_channel()
+    }
+
     /// Non-blocking: returns the exit report once the background reaper
     /// thread has observed the process exit, `None` while it is still
     /// running. Safe to call every GUI frame.
@@ -1112,8 +1144,11 @@ impl LaunchedRetroArchProcess {
 ///   every argument (including the content path) is passed as its own
 ///   `OsString`, so spaces, quotes, and shell metacharacters in a path are
 ///   inert data, never re-parsed as syntax.
-/// - `stdin` is `Stdio::null()` - RetroArch never needs to read from this
-///   process's stdin.
+/// - `stdin` is `Stdio::null()`, unless a Play with cheats launch asked
+///   for its short command connection ([`spawn_retroarch_attested`] with
+///   `command_channel`: Game Boy work RAM bank 1 cheats, turned on after a
+///   memory-map check and then closed; see
+///   [`super::process_spawn::OutputCapture::CommandChannel`]).
 /// - `stdout` and `stderr`: RetroArch is asked for detailed logging and
 ///   both go through one pipe into a bounded capture (the first
 ///   [`LAUNCH_STDERR_CAPTURE_LIMIT`] bytes and the last
@@ -1170,6 +1205,32 @@ pub(crate) fn spawn_retroarch_guarded(
     command: RetroArchCommand,
     final_sources: impl FnOnce() -> Result<(), String>,
 ) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
+    spawn_retroarch_inner(command, None, false, final_sources)
+}
+
+/// [`spawn_retroarch_guarded`] for a Play with cheats launch: its attestation
+/// lets the save observer witness the run (the attested settings are checked,
+/// not trusted), so its saves are recorded as this game's, made with cheats.
+/// Plain Play never calls this. Its caller is the Play with cheats runtime
+/// (EXCALIBUR #626), which lands after this PR.
+/// `command_channel`: also open the short command connection
+/// ([`LaunchedRetroArchProcess::take_command_channel`]); every check below
+/// and the save observer apply unchanged.
+pub(crate) fn spawn_retroarch_attested(
+    command: RetroArchCommand,
+    attestation: &crate::sram_provenance::CheatRunAttestation,
+    command_channel: bool,
+    final_sources: impl FnOnce() -> Result<(), String>,
+) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
+    spawn_retroarch_inner(command, Some(attestation), command_channel, final_sources)
+}
+
+fn spawn_retroarch_inner(
+    command: RetroArchCommand,
+    attestation: Option<&crate::sram_provenance::CheatRunAttestation>,
+    command_channel: bool,
+    final_sources: impl FnOnce() -> Result<(), String>,
+) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
     if command.selection.platform_id == "Saturn" {
         let selected = command.saturn_core_selection.as_ref().ok_or_else(|| {
             LaunchSpawnError::Spawn(std::io::Error::other(
@@ -1188,6 +1249,12 @@ pub(crate) fn spawn_retroarch_guarded(
     // The same prepared-copy check as preflight, repeated at the last moment.
     if let Some(detail) =
         crate::recovery::prepared_media::launch_refusal(&command.selection.content_path)
+    {
+        return Err(LaunchSpawnError::Spawn(std::io::Error::other(detail)));
+    }
+    // Starting now: the ZIP the copy came from must still be that disc.
+    if let Some(detail) =
+        crate::recovery::prepared_media::source_refusal(&command.selection.content_path)
     {
         return Err(LaunchSpawnError::Spawn(std::io::Error::other(detail)));
     }
@@ -1245,7 +1312,8 @@ pub(crate) fn spawn_retroarch_guarded(
     };
     let facts = command_facts(&command);
     let mut prepared = command.command_spec();
-    let observation = crate::sram_provenance::prepare(&command).map_err(LaunchSpawnError::Spawn)?;
+    let observation = crate::sram_provenance::prepare_attested(&command, attestation)
+        .map_err(LaunchSpawnError::Spawn)?;
     final_sources().map_err(|e| LaunchSpawnError::Spawn(std::io::Error::other(e)))?;
     // An Amiga hard-disk image is mounted read-write by the emulator, so it is
     // started from EmuWiz's private working copy, never the library file. Made
@@ -1258,6 +1326,17 @@ pub(crate) fn spawn_retroarch_guarded(
     .map_err(|detail| {
         LaunchSpawnError::Spawn(std::io::Error::other(format!(
             "The Amiga hard-disk game could not be prepared: {detail}"
+        )))
+    })?;
+    super::game_working_copy::redirect_for_launch(
+        &command.selection.platform_id,
+        &command.selection.content_path,
+        &command.selection.profile,
+        &mut prepared.arguments,
+    )
+    .map_err(|detail| {
+        LaunchSpawnError::Spawn(std::io::Error::other(format!(
+            "The private copy that keeps this game's saves could not be prepared: {detail}"
         )))
     })?;
     if let Some(selected) = &command.saturn_core_selection {
@@ -1288,13 +1367,20 @@ pub(crate) fn spawn_retroarch_guarded(
     // command is untouched, and the only difference from a quiet launch is
     // one argument. See the module for what was verified about it.
     let capture = super::retroarch_launch_diagnostics::prepare_launch(&mut prepared.arguments);
-    let watched = observation
+    // The command replies need standard output to themselves.
+    let capture = if command_channel {
+        super::process_spawn::OutputCapture::CommandChannel
+    } else {
+        capture
+    };
+    let (watched, cheat_tracking) = observation
         .spawn(&prepared, capture)
         .map_err(LaunchSpawnError::Spawn)?;
     Ok(LaunchedRetroArchProcess {
         staged_cartridge: None,
         pid: watched.pid,
         command_facts: facts,
+        cheat_tracking,
         watched,
         launched_file,
     })
@@ -1426,7 +1512,7 @@ pub fn apply_zipped_cartridge_save_safety(
     findings_by_profile: &[(ProfileRef, Vec<String>)],
 ) {
     for candidate in &mut plan.candidates {
-        if candidate.content.provenance != super::ZIPPED_CARTRIDGE_PROVENANCE {
+        if !super::is_staged_provenance(&candidate.content.provenance) {
             continue;
         }
         let LaunchTarget::RetroArchCore { profile, .. } = &candidate.target else {
@@ -1443,7 +1529,12 @@ pub fn apply_zipped_cartridge_save_safety(
         candidate.blockers.push(super::readiness::LaunchBlocker::new(
             super::readiness::LaunchBlockerKind::RetroArchZippedSaveLocationUnsafe,
             format!(
-                "This game is inside a ZIP, so EmuWiz plays a temporary copy that is deleted when you quit, and RetroArch's save setup would lose your saves: {}. {}",
+                "This game is inside {}, and RetroArch's save setup would lose your saves: {}. {}",
+                if candidate.content.provenance == super::MOUNTED_ARCHIVE_PROVENANCE {
+                    "an archive, which EmuWiz opens read-only for as long as you play"
+                } else {
+                    "a ZIP, so EmuWiz plays a temporary copy that is deleted when you quit"
+                },
                 findings.join("; "),
                 super::planning::RETROARCH_RECHECK_HINT
             ),
@@ -1484,7 +1575,7 @@ pub fn zipped_cartridge_save_findings(
 
     if request_profile.profile_kind != ProfileKind::Native {
         return vec![
-            "a zipped cartridge can only be launched with a native RetroArch \
+            "a game inside an archive can only be launched with a native RetroArch \
              installation, because an AppImage or Flatpak launcher may exit while \
              the game is still running"
                 .into(),
@@ -1521,8 +1612,8 @@ pub fn zipped_cartridge_save_findings(
         });
         if !established {
             findings.push(format!(
-                "RetroArch has no explicit absolute `{key}` set, so saves for a zipped \
-                 cartridge would be written to a temporary folder and lost; set it in \
+                "RetroArch has no explicit absolute `{key}` set, so saves for a game \
+                 inside an archive would be written to a temporary folder and lost; set it in \
                  RetroArch first"
             ));
         }
@@ -1592,8 +1683,9 @@ pub fn zipped_cartridge_save_findings(
         {
             findings.push(format!(
                 "RetroArch sorts saves into a folder named after the game's folder (`{key}` \
-                 is not explicitly false), so saves for a zipped cartridge would land in a \
-                 per-launch emuwiz-zip-rom-* folder and never be found again; turn it off in \
+                 is not explicitly false), so saves for a game in an archive would land in a \
+                 per-launch folder (emuwiz-zip-rom-* or emuwiz-play-mount-*) and never be \
+                 found again; turn it off in \
                  RetroArch first"
             ));
         }
@@ -1641,7 +1733,7 @@ pub fn zipped_cartridge_save_findings(
                 if !fs::metadata(dir).is_ok_and(|meta| meta.is_dir()) {
                     findings.push(format!(
                         "RetroArch's `{key}` folder {} does not exist, so RetroArch would \
-                         ignore it and saves for a zipped cartridge would be lost; create \
+                         ignore it and saves for a game in an archive would be lost; create \
                          the folder first",
                         dir.display()
                     ));
@@ -1688,7 +1780,7 @@ pub fn zipped_cartridge_save_findings(
     if overrides_found {
         findings.push(
             "RetroArch has per-core or per-game override settings, which are not \
-             read; saves for a zipped cartridge cannot be proven safe"
+             read; saves for a game in an archive cannot be proven safe"
                 .into(),
         );
     }
@@ -1751,14 +1843,14 @@ pub fn prepare_retroarch_launch_with_playlist(
     )>,
 ) -> Result<PreparedRetroArchLaunch, LaunchPreflightError> {
     if playlist.is_some()
-        && crate::zip_cartridge_stage::is_zipped_cartridge_request(
+        && crate::archive_mount_stage::is_staged_request(
             &request.selected_content_path,
             &request.expected_platform_id,
         )
     {
         return Err(preflight_error(
             LaunchPreflightErrorKind::ContentRequiresMount,
-            "multi-disc play is not supported for a zipped cartridge",
+            "multi-disc play is not supported for a game inside an archive",
         ));
     }
     // A zipped cartridge is extracted to a private temporary file for this
@@ -1768,19 +1860,34 @@ pub fn prepare_retroarch_launch_with_playlist(
     // re-derived through the handle staging extracts from, so the member
     // launched comes from the very archive that was checked.
     let unverified_zip = super::unverified_media::is_unverified_key(&request.expected_game_key);
-    match crate::zip_cartridge_stage::stage_zip_cartridge_for_launch_checked(
+    let accept = |file: &mut fs::File| {
+        !unverified_zip
+            || super::unverified_media::platform_media_key_of_open_file(
+                file,
+                &request.selected_content_path,
+                &request.expected_platform_id,
+            )
+            .is_some_and(|key| key == request.expected_game_key)
+    };
+    // Any other archive the emulator cannot open is mounted read-only instead
+    // of extracted; everything after this point is the same for both.
+    let staging = if crate::archive_mount_stage::is_archive_mount_request(
         &request.selected_content_path,
         &request.expected_platform_id,
-        |file| {
-            !unverified_zip
-                || super::unverified_media::platform_media_key_of_open_file(
-                    file,
-                    &request.selected_content_path,
-                    &request.expected_platform_id,
-                )
-                .is_some_and(|key| key == request.expected_game_key)
-        },
     ) {
+        crate::archive_mount_stage::stage_archive_mount_for_launch(
+            &request.selected_content_path,
+            &request.expected_platform_id,
+            accept,
+        )
+    } else {
+        crate::zip_cartridge_stage::stage_zip_cartridge_for_launch_checked(
+            &request.selected_content_path,
+            &request.expected_platform_id,
+            accept,
+        )
+    };
+    match staging {
         Ok(staged) => {
             // The staged copy is deleted at exit, so anything RetroArch would
             // write beside it (saves, states) would be lost. Only a native
@@ -1790,7 +1897,7 @@ pub fn prepare_retroarch_launch_with_playlist(
             staged_launch_is_safe(request, filesystem, environment).map_err(|detail| {
                 preflight_error(
                     LaunchPreflightErrorKind::ContentRequiresMount,
-                    format!("zipped cartridge cannot be launched: {detail}"),
+                    format!("the game inside this archive cannot be launched: {detail}"),
                 )
             })?;
             let mut staged_request = request.clone();
@@ -1810,6 +1917,37 @@ pub fn prepare_retroarch_launch_with_playlist(
                     )
                 })?;
                 staged_request.expected_game_key = member.game_key;
+                // A loose ROM this system's own check reads is decided by
+                // that check alone, so a mounted one is too: it must pass,
+                // and is then held to its full verified key.
+                // Systems that check cannot name (Sega Pico, Pokemon Mini,
+                // PC Engine) keep the member's own key, as a zipped one does.
+                let checked_by =
+                    crate::zip_cartridge_stage::staging_platform(&request.expected_platform_id);
+                if staged.is_mounted()
+                    && super::evidence_bridge::launch_platform_id(checked_by)
+                        == Some(request.expected_platform_id.as_str())
+                    && crate::game_identity::supported_loose_rom_format(staged.path(), checked_by)
+                        .is_some()
+                {
+                    let report = inspect_catalogued_game_identity(
+                        staged.path(),
+                        Some(&request.expected_platform_id),
+                    );
+                    match canonical_identity_from_game_report(&report).0 {
+                        CanonicalIdentityStatus::Resolved(rom)
+                            if rom.platform_id == request.expected_platform_id =>
+                        {
+                            staged_request.expected_game_key = rom.game_key;
+                        }
+                        _ => {
+                            return Err(preflight_error(
+                                LaunchPreflightErrorKind::IdentityUnresolved,
+                                "The game inside this archive did not pass this system's own ROM check.",
+                            ));
+                        }
+                    }
+                }
             }
             let mut command = preflight_retroarch_launch_with_playlist(
                 &staged_request,
@@ -1846,7 +1984,7 @@ pub fn prepare_retroarch_launch_with_playlist(
         Err(crate::zip_cartridge_stage::StageZipError::Refused(detail)) => {
             return Err(preflight_error(
                 LaunchPreflightErrorKind::ContentRequiresMount,
-                format!("zipped cartridge cannot be launched: {detail}"),
+                format!("the game inside this archive cannot be launched: {detail}"),
             ));
         }
     }
@@ -1859,4 +1997,4 @@ pub fn prepare_retroarch_launch_with_playlist(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -126,6 +126,7 @@ fn play(lab: &Lab) -> (AdfLaunchInputs, GamerPlayAction) {
         amiga_whdload: Some(AmigaWHDLoadLaunchContext {
             requests: Vec::new(),
             adf: inputs.requests.clone(),
+            ipf_zip: Vec::new(),
         }),
         #[cfg(target_os = "linux")]
         shadps4: None,
@@ -244,6 +245,7 @@ fn local_play(lab: &Lab) -> (AdfLaunchInputs, GamerPlayAction) {
         amiga_whdload: Some(AmigaWHDLoadLaunchContext {
             requests: Vec::new(),
             adf: inputs.requests.clone(),
+            ipf_zip: Vec::new(),
         }),
         #[cfg(target_os = "linux")]
         shadps4: None,

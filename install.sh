@@ -2164,8 +2164,64 @@ for root in roots:
                 continue
             blocked.append(f"{path} is in state {state!r}")
 
+# Moves of games between library folders (transform-journals-v1): a record
+# without a finished outcome is a move only the EmuWiz installed now can
+# finish or reverse.
+moves = []
+for root in dict.fromkeys(roots):
+    folder = root / "transform-journals-v1"
+    try:
+        entries = sorted(os.scandir(folder), key=lambda e: e.name)
+    except FileNotFoundError:
+        continue
+    except OSError as error:
+        moves.append(f"{folder} cannot be read ({error.strerror})")
+        continue
+    for entry in entries:
+        if entry.name == "locks" or entry.name.endswith(".lock"):
+            continue
+        log = Path(entry.path) / "log.jsonl"
+        try:
+            if not entry.is_dir(follow_symlinks=False) or log.is_symlink():
+                raise ValueError("not a record")
+            lines = log.read_bytes().split(b"\n")
+        except FileNotFoundError:
+            continue  # never started: the log is made before any change
+        except (OSError, ValueError):
+            moves.append(f"{entry.path} cannot be read")
+            continue
+        settled = unreadable = False
+        for index, line in enumerate(lines):
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+                if type(record["version"]) is not int or record["version"] != 1:
+                    unreadable = True
+                    break
+                event = record["event"]
+                if event["kind"] == "outcome":
+                    settled = event["outcome"]["outcome"] in ("complete", "compensated")
+            except (ValueError, KeyError, TypeError):
+                unreadable = index != len(lines) - 1
+                if unreadable:
+                    break
+        if unreadable:
+            moves.append(f"{entry.path} cannot be read, or comes from a newer EmuWiz")
+        elif not settled:
+            moves.append(f"{entry.path} is unfinished")
+
 for path in review:
     print(f"{program}: warning: an Organise folder move needs review (its folder is recorded in two places): {path}", file=sys.stderr)
+if moves:
+    print(f"{program}: refusing: a game move between library folders is unfinished or unreadable:", file=sys.stderr)
+    for line in moves:
+        print(f"  {line}", file=sys.stderr)
+    print("Nothing was installed, replaced or removed. Open the EmuWiz installed now, go to All tools > Move a game "
+          "between library folders and choose \"Recover\", then run this installer again. A record that cannot be read "
+          "needs an explicit administrator decision.", file=sys.stderr)
+    if not blocked:
+        sys.exit(1)
 if blocked:
     print(f"{program}: refusing: Organise has unfinished game-folder operations that only the EmuWiz installed now can safely finish:", file=sys.stderr)
     for line in blocked:

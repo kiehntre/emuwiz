@@ -1,9 +1,16 @@
 //! Who may run the relocation executor. Fail closed.
 //!
 //! Every mutating entry point (`apply`, `recover`, `recover_all`,
-//! `apply_undo`) requires a `ScratchAuthority` in its [`Context`]. In this
-//! release that is the **only** way to execute a relocation, and it exists
-//! only inside this crate's own unit-test binary:
+//! `apply_undo`) refuses a [`Context`] that carries neither of:
+//!
+//! - a [`LibraryApproval`](super::approval::LibraryApproval): a person's
+//!   approval of one exact plan for their real library;
+//! - the `ScratchAuthority` defined here, which exists only inside this
+//!   crate's own unit-test binary and runs only test-policy plans on folders
+//!   it created. Neither can run the other's plans, and a context holding
+//!   both is refused.
+//!
+//! About the test authority:
 //!
 //! - the type is crate-private and every way to make one is `#[cfg(test)]`.
 //!   That is not a Cargo feature: it is set only when rustc compiles this
@@ -13,8 +20,8 @@
 //!   their test binaries, this crate's integration tests or its doctests.
 //!   `Context::with_authority` is crate-private and `#[cfg(test)]` too, and
 //!   the context's authority field is crate-private. Outside the crate,
-//!   `Context::new` is the only constructor and always carries none, so
-//!   `apply` refuses with [`PRODUCTION_UNAVAILABLE`] before it reads the
+//!   `Context::new` carries neither, so
+//!   `apply` refuses with [`NOT_APPROVED`] before it reads the
 //!   plan, and recovery refuses before it locks or writes anything. Nothing
 //!   in a game folder, a configuration file or an environment variable
 //!   can create one;
@@ -45,7 +52,7 @@
 //! ```
 //! // The ordinary context compiles, and it can execute nothing.
 //! let ctx = archivefs_core::transform::Context::new(std::env::temp_dir().join("emuwiz-no-such-journal"));
-//! let _ = archivefs_core::transform::PRODUCTION_UNAVAILABLE;
+//! let _ = archivefs_core::transform::NOT_APPROVED;
 //! # let _ = ctx;
 //! ```
 //!
@@ -74,20 +81,15 @@
 //! use archivefs_core::transform::plan::plan_relocation_scratch;
 //! ```
 //!
-//! A future production move capability needs its own authorisation model,
-//! an independent Tier-A review and separate deployment approval; nothing
-//! here is a switch for it.
-//!
 //! [`Context`]: super::engine::Context
 //! [`FsPolicy::TestScratch`]: super::fscompat::FsPolicy::TestScratch
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// Why execution is refused outside the test environment.
-pub const PRODUCTION_UNAVAILABLE: &str = "relocation cannot run in this build: the executor is available only \
-inside EmuWiz's test suite on scratch folders it created itself. Production relocation needs a separate \
-authorisation model, an independent safety review and the owner's approval. Nothing was changed.";
+/// Why execution is refused without an approval.
+pub const NOT_APPROVED: &str = "nobody approved this exact move, so nothing was changed. Preview it and approve that \
+preview first.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScratchRoot {

@@ -19,6 +19,7 @@ pub(super) fn media_kind_label(storage_name: &str) -> &'static str {
         None => "Media",
     }
 }
+use archivefs_core::catalogue_health::{FolderFinding, FolderState};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -96,6 +97,59 @@ pub(super) struct DuplicateReport {
     pub groups: Vec<DuplicateGroup>,
     pub files_examined: usize,
     pub exact_groups: Vec<archivefs_core::repair::ExactDuplicateGroup>,
+    pub storage: archivefs_core::repair::ScanStorageSummary,
+    /// Kept after an earlier group was moved: these are results of the
+    /// previous check, not a fresh one.
+    pub from_previous_check: bool,
+    /// Every file the check matched. What lies beside them is read again before
+    /// any move, also after some of their groups have left.
+    pub matched: std::sync::Arc<Vec<std::path::PathBuf>>,
+}
+
+impl DuplicateReport {
+    /// The report without any group that holds one of `paths`; `None` when no
+    /// group is left. The groups that stay were not part of the change, and
+    /// each is proven again from disk before anything in it may move. A group
+    /// whose link is one of `paths` depends on it, and leaves too.
+    pub fn without_groups_holding(
+        self,
+        paths: &std::collections::HashSet<std::path::PathBuf>,
+    ) -> Option<Self> {
+        let Self {
+            groups,
+            files_examined,
+            exact_groups,
+            storage,
+            from_previous_check: _,
+            matched,
+        } = self;
+        let mut kept_index = HashMap::new();
+        let mut kept_exact = Vec::new();
+        for (index, group) in exact_groups.into_iter().enumerate() {
+            let affected = group.members.iter().any(|m| {
+                paths.contains(&m.path) || m.linked_from.as_ref().is_some_and(|l| paths.contains(l))
+            });
+            if !affected {
+                kept_index.insert(index, kept_exact.len());
+                kept_exact.push(group);
+            }
+        }
+        let groups: Vec<_> = groups
+            .into_iter()
+            .filter_map(|mut group| {
+                group.exact_index = *kept_index.get(&group.exact_index)?;
+                Some(group)
+            })
+            .collect();
+        (!groups.is_empty()).then_some(Self {
+            groups,
+            files_examined,
+            exact_groups: kept_exact,
+            storage,
+            from_previous_check: true,
+            matched,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +164,8 @@ pub(super) struct Game {
     /// A saved DAT audit found exactly one exact hash match for this game.
     /// The inner label is the DAT's ecosystem when the saved row records one.
     pub dat_exact: Option<Option<&'static str>>,
+    /// The system its current verified match establishes, for launch only.
+    pub verified_system: Option<archivefs_core::VerifiedSystem>,
     /// The audited hashes behind that exact match, from the same current
     /// evidence. Only set alongside `dat_exact`.
     pub dat_exact_hashes: Option<archivefs_core::dat::library_identity_summary::LibraryItemHashes>,
@@ -123,10 +179,67 @@ pub(super) struct Game {
     /// the Library's earlier current match no longer holds. The database is
     /// unchanged; the next Library load re-derives everything from it.
     pub dat_proof_invalidated: bool,
+    /// What checks found for this game, whose storage cannot show whether
+    /// its file was replaced since. Display only, never `dat_exact`.
+    pub weak_storage: Option<archivefs_core::WeakStorageMatch>,
     pub attention: bool,
+    /// Why its storage cannot be relied on now; a saved Missing mark is then
+    /// not confirmed.
+    pub storage: Option<FolderState>,
     pub screenscraper:
         Option<archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
     pub(super) search: String,
+}
+
+pub(super) const VERIFIED_THIS_SESSION: &str = "Verified this session";
+pub(super) const PREVIOUSLY_MATCHED: &str = "Previously matched";
+pub(super) const NOT_MATCHED: &str = "Not matched";
+const AMBIGUOUS_MATCH: &str = "Ambiguous match";
+
+fn weak_storage_label(outcome: archivefs_core::WeakStorageOutcome) -> &'static str {
+    use archivefs_core::WeakStorageOutcome as O;
+    match outcome {
+        O::VerifiedThisSession => VERIFIED_THIS_SESSION,
+        O::PreviouslyMatched => PREVIOUSLY_MATCHED,
+        O::NotMatched => NOT_MATCHED,
+        O::NeedsReview => AMBIGUOUS_MATCH,
+    }
+}
+
+/// How many games each kind of verification covers, counted when the
+/// Library loads. A game is in at most one group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct VerificationCounts {
+    pub verified: usize,
+    pub this_session: usize,
+    pub previously_matched: usize,
+}
+
+impl VerificationCounts {
+    pub fn of(games: &[Game]) -> Self {
+        let mut counts = Self::default();
+        for game in games {
+            match game.dat_identity_summary() {
+                "Verified" => counts.verified += 1,
+                VERIFIED_THIS_SESSION => counts.this_session += 1,
+                PREVIOUSLY_MATCHED => counts.previously_matched += 1,
+                _ => {}
+            }
+        }
+        counts
+    }
+
+    /// "12 verified · 1 verified this session · 25 previously matched".
+    pub fn text(self) -> String {
+        let mut text = format!("{} verified", self.verified);
+        if self.this_session > 0 {
+            text += &format!(" · {} verified this session", self.this_session);
+        }
+        if self.previously_matched > 0 {
+            text += &format!(" · {} previously matched", self.previously_matched);
+        }
+        text
+    }
 }
 
 impl Game {
@@ -154,13 +267,43 @@ impl Game {
             identified,
             inspection_incomplete: freshness.is_incomplete(),
             dat_exact: None,
+            verified_system: None,
             dat_exact_hashes: None,
             saved_hashes: None,
             dat_state: None,
             dat_proof_invalidated: false,
+            weak_storage: None,
             attention,
+            storage: None,
             screenscraper: None,
             search,
+        }
+    }
+    /// Confirmed gone by a complete scan, on storage that is there now. Files on
+    /// storage that is away are not this.
+    pub fn known_missing(&self) -> bool {
+        self.archive.last_verified_missing_at.is_some() && self.storage.is_none()
+    }
+    /// Its storage is not connected or not answering.
+    pub fn storage_away(&self) -> bool {
+        matches!(
+            self.storage,
+            Some(FolderState::Away | FolderState::NotResponding)
+        )
+    }
+    /// Not there now, but not known to be gone: its storage is away, or its
+    /// Missing mark cannot be confirmed.
+    pub fn unavailable(&self) -> bool {
+        self.storage_away()
+            || self.storage.is_some() && self.archive.last_verified_missing_at.is_some()
+    }
+    /// Why it is not there now, if it is not.
+    pub fn not_here(&self) -> Option<&'static str> {
+        match self.storage {
+            Some(FolderState::Away) => Some("Storage not connected"),
+            Some(FolderState::NotResponding) => Some("Storage not responding"),
+            Some(FolderState::NotConfirmed) if self.unavailable() => Some("Storage not confirmed"),
+            _ => self.known_missing().then_some("Missing file"),
         }
     }
     /// A preservation-only record (an RZX gameplay recording): shown and
@@ -223,10 +366,59 @@ impl Game {
         use archivefs_core::LibraryDatState;
         match self.dat_state {
             Some(LibraryDatState::Verified) | Some(LibraryDatState::Probable) => "Possible match",
-            Some(LibraryDatState::Ambiguous) => "Ambiguous match",
+            Some(LibraryDatState::Ambiguous) => AMBIGUOUS_MATCH,
             Some(LibraryDatState::NoMatch) => "No catalogue match",
-            None => "Not checked",
+            None => match &self.weak_storage {
+                Some(found) => weak_storage_label(found.outcome),
+                None => "Not checked",
+            },
         }
+    }
+
+    /// This game with a session verification that no longer holds turned
+    /// back into an earlier match. Reads file metadata: not for a UI frame.
+    pub fn with_session_check_now(&self) -> Self {
+        let mut game = self.clone();
+        if game.weak_storage.as_ref().is_some_and(|found| {
+            found.outcome == archivefs_core::WeakStorageOutcome::VerifiedThisSession
+        }) && archivefs_core::identity_source::hashing::session_read(&game.archive.absolute_path)
+            .is_none()
+        {
+            game.lose_session_verification();
+        }
+        game
+    }
+
+    pub fn lose_session_verification(&mut self) {
+        if let Some(found) = &mut self.weak_storage
+            && found.outcome == archivefs_core::WeakStorageOutcome::VerifiedThisSession
+        {
+            found.outcome = archivefs_core::WeakStorageOutcome::PreviouslyMatched;
+        }
+    }
+
+    /// What the weak-storage status shown for this game means, for a tooltip.
+    pub fn weak_storage_note(&self) -> Option<String> {
+        use archivefs_core::WeakStorageOutcome as O;
+        let found = self.weak_storage.as_ref()?;
+        if self.dat_identity_summary() != weak_storage_label(found.outcome) {
+            return None;
+        }
+        let day = found.checked_at.get(..10).unwrap_or(&found.checked_at);
+        Some(match found.outcome {
+            O::VerifiedThisSession => format!(
+                "Last verified {day}: its content was read since EmuWiz started and matches a catalogue exactly. It is on network or archive-mounted storage, which cannot show every later change, so this is not a guarantee that the file stays the same. After EmuWiz restarts, or a change is seen, it returns to Previously matched."
+            ),
+            O::PreviouslyMatched => format!(
+                "Last verified {day}: its content matched a catalogue exactly then. It is on network or archive-mounted storage, which cannot show whether the file was replaced since, so this is not a current verification. Re-check this game to read it again."
+            ),
+            O::NeedsReview => format!(
+                "Checked {day}: its content fits more than one catalogue entry, or none exactly. Review the evidence before relying on it."
+            ),
+            O::NotMatched => format!(
+                "Checked {day}: its content matched no entry in the catalogue. That does not prove the file is damaged. Re-check with another catalogue if you have one."
+            ),
+        })
     }
 
     pub fn identity_summary(&self) -> &'static str {
@@ -240,7 +432,11 @@ impl Game {
         {
             return "Mismatch";
         }
-        if self.dat_exact.is_some() || self.dat_state.is_some() || self.dat_proof_invalidated {
+        if self.dat_exact.is_some()
+            || self.dat_state.is_some()
+            || self.dat_proof_invalidated
+            || self.weak_storage.is_some()
+        {
             if self.dat_exact.is_none()
                 && !self.dat_proof_invalidated
                 && self.dat_state == Some(archivefs_core::LibraryDatState::NoMatch)
@@ -290,6 +486,10 @@ pub(super) struct Library {
     pub games: Vec<Game>,
     pub by_id: HashMap<i64, usize>,
     pub(super) by_platform: BTreeMap<String, Vec<usize>>,
+    /// Games known to be missing, by system.
+    pub(super) known_missing: BTreeMap<String, usize>,
+    /// Games that are not there now but not known to be gone, by system.
+    pub(super) unavailable: BTreeMap<String, usize>,
     pub(super) title_twins: std::collections::HashSet<i64>,
     pub platforms: BTreeMap<String, usize>,
     pub platform_sources: BTreeMap<String, BTreeMap<(i64, std::path::PathBuf), usize>>,
@@ -297,6 +497,7 @@ pub(super) struct Library {
     pub sources: usize,
     pub load_ms: u128,
     pub scan_warning: Option<String>,
+    pub verification: VerificationCounts,
     /// Informational scan detail (archive mounts read), not a warning.
     pub scan_note: Option<String>,
     /// Superseded rows, preserved for provenance and Advanced details.
@@ -309,6 +510,8 @@ pub(super) struct Library {
     pub retired_reasons: HashMap<i64, archivefs_core::catalogue_supersession::Retirement>,
     /// What the identity classification needs beyond the rows themselves.
     pub identity_context: IdentityContext,
+    /// What One per Game reads. Absent until a library is loaded.
+    pub edition_sources: Option<std::sync::Arc<super::one_per_game::Sources>>,
 }
 
 /// Reference-data facts used to explain unconfirmed identities. Filled when the
@@ -413,6 +616,7 @@ impl Library {
                 .or_default() += 1;
             library.attention += usize::from(game.attention);
         }
+        library.set_storage(&[]);
         for (index, game) in library.historical.iter().enumerate() {
             if let Some(link) = links.get(&game.archive.id) {
                 library.historical_links.insert(
@@ -454,6 +658,26 @@ impl Library {
     pub(super) fn has_title_twin(&self, id: i64) -> bool {
         self.title_twins.contains(&id)
     }
+    /// Marks games on storage that cannot be relied on now.
+    pub fn set_storage(&mut self, findings: &[FolderFinding]) {
+        self.known_missing.clear();
+        self.unavailable.clear();
+        for game in &mut self.games {
+            let path = &game.archive.absolute_path;
+            // Away wins over not confirmed.
+            game.storage = findings
+                .iter()
+                .filter(|finding| path.starts_with(&finding.folder))
+                .map(|finding| finding.state)
+                .min_by_key(|state| *state == FolderState::NotConfirmed);
+            let counts = match game.not_here() {
+                None => continue,
+                Some(_) if game.known_missing() => &mut self.known_missing,
+                Some(_) => &mut self.unavailable,
+            };
+            *counts.entry(game.platform.clone()).or_default() += 1;
+        }
+    }
     /// [`Self::filter`] over `members` only, in title order: walks the members,
     /// not the library.
     pub(super) fn filter_members(
@@ -485,6 +709,7 @@ impl Library {
         let words: Vec<&str> = needle.split_whitespace().collect();
         let matches = |game: &Game| {
             filter.admits_before_check(game)
+                && (filter.shows_missing() || !game.known_missing())
                 && (!filter.unverified_only || !game.identified)
                 && words.iter().all(|word| game.search.contains(word))
         };
@@ -591,6 +816,10 @@ pub(super) struct Filter {
     pub cache_aware: bool,
     pub unverified_only: bool,
     pub list: bool,
+    /// Also list games whose files are known to be missing. Off by default and
+    /// then not written.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_missing: bool,
     /// Browse order. Saved with the view, so the Library opens as it was
     /// left. The default is not written, so a first-start save is unchanged.
     #[serde(skip_serializing_if = "SortOrder::is_default")]
@@ -609,6 +838,7 @@ struct SavedFilter {
     attention_only: bool,
     unverified_only: bool,
     list: bool,
+    show_missing: bool,
     sort: SortOrder,
 }
 
@@ -626,6 +856,7 @@ impl From<SavedFilter> for Filter {
             cache_aware: false,
             unverified_only: saved.unverified_only,
             list: saved.list,
+            show_missing: saved.show_missing,
             sort: saved.sort,
         }
     }
@@ -746,6 +977,11 @@ impl Filter {
         self.search.clear();
         self.readiness = ReadinessFilter::All;
         self.unverified_only = false;
+    }
+
+    /// Missing games are listed when asked for, and in Needs attention.
+    pub fn shows_missing(&self) -> bool {
+        self.show_missing || self.readiness == ReadinessFilter::NeedsAttention
     }
 
     /// Whether the catalogue-only part of the filter keeps `game`. Views that
@@ -893,7 +1129,10 @@ pub(super) type SharedLibrary = Arc<Library>;
 
 #[cfg(test)]
 mod tests {
-    use super::{Game, canonical_platform_name};
+    use super::{
+        Game, NOT_MATCHED, PREVIOUSLY_MATCHED, VERIFIED_THIS_SESSION, VerificationCounts,
+        canonical_platform_name,
+    };
     use archivefs_core::PersistedArchive;
 
     #[test]
@@ -908,9 +1147,8 @@ mod tests {
         assert_eq!(canonical_platform_name(Some("DOS")), "DOS");
     }
 
-    #[test]
-    fn identity_summary_does_not_promote_missing_evidence_to_verified() {
-        let archive = PersistedArchive {
+    fn fixture_archive() -> PersistedArchive {
+        PersistedArchive {
             id: 7,
             source_folder_id: 1,
             relative_path: "unknown.zip".into(),
@@ -926,8 +1164,12 @@ mod tests {
             last_seen_at: "fixture".into(),
             last_verified_missing_at: None,
             identity_report: None,
-        };
-        let game = Game::from_archive(archive);
+        }
+    }
+
+    #[test]
+    fn identity_summary_does_not_promote_missing_evidence_to_verified() {
+        let game = Game::from_archive(fixture_archive());
         assert_eq!(
             game.identity_summary(),
             "Platform recognised · Game not yet identified"
@@ -935,6 +1177,49 @@ mod tests {
         assert_eq!(
             game.status(),
             "Platform recognised · Game not yet identified"
+        );
+    }
+
+    #[test]
+    fn a_weak_storage_match_is_never_shown_as_plain_verified() {
+        use archivefs_core::{WeakStorageMatch, WeakStorageOutcome as O};
+        let with = |outcome| {
+            let mut game = Game::from_archive(fixture_archive());
+            game.weak_storage = Some(WeakStorageMatch {
+                outcome,
+                checked_at: "2026-11-20T10:00:00Z".into(),
+            });
+            game
+        };
+        let mut games = Vec::new();
+        for (outcome, label, says) in [
+            (
+                O::VerifiedThisSession,
+                VERIFIED_THIS_SESSION,
+                "not a guarantee",
+            ),
+            (O::PreviouslyMatched, PREVIOUSLY_MATCHED, "Re-check"),
+            (O::NotMatched, NOT_MATCHED, "no entry"),
+            (O::NeedsReview, super::AMBIGUOUS_MATCH, "Review"),
+        ] {
+            let game = with(outcome);
+            assert_eq!(game.dat_identity_summary(), label);
+            assert_eq!(game.identity_summary(), label);
+            assert!(!game.identified && !game.has_current_dat_verification());
+            let note = game.weak_storage_note().unwrap();
+            assert!(note.contains("2026-11-20") && note.contains(says), "{note}");
+            games.push(game);
+        }
+        // A current result always speaks instead.
+        let mut exact = with(O::PreviouslyMatched);
+        exact.mark_dat_exact(None);
+        assert_eq!(exact.dat_identity_summary(), "Verified");
+        assert!(exact.weak_storage_note().is_none());
+        games.push(exact);
+        let counts = VerificationCounts::of(&games);
+        assert_eq!(
+            counts.text(),
+            "1 verified · 1 verified this session · 1 previously matched"
         );
     }
 

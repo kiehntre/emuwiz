@@ -18,6 +18,9 @@
 //! ([`check_undo_safety`]), which runs when the person presses "Preview undo",
 //! never during paint, and never mutates anything.
 
+use archivefs_core::dat::rom_organisation::playlist_follow::{
+    self, FollowKind, PlaylistEvent, PlaylistRecord, Target,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -168,6 +171,9 @@ pub(super) struct HistoryEntry {
     pub advanced: Vec<(String, String)>,
     pub transaction: RenameTransaction,
     pub journal_dir: Option<PathBuf>,
+    /// RetroArch playlist changes made for this entry (read-only), from the
+    /// record kept beside the journals. `Err` when that record is unreadable.
+    pub playlists: Option<Result<PlaylistRecord, String>>,
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
@@ -720,6 +726,13 @@ impl HistoryEntry {
             advanced: advanced_of(transaction, journal_dir),
             transaction: transaction.clone(),
             journal_dir: journal_dir.map(Path::to_path_buf),
+            playlists: journal_dir.and_then(|dir| {
+                playlist_follow::load_record(
+                    &playlist_follow::record_folder(dir),
+                    &transaction.transaction_id,
+                )
+                .transpose()
+            }),
         }
     }
 
@@ -1340,6 +1353,7 @@ impl super::App {
         // than listing them.
         let database_busy = self.load_job.is_some()
             || self.tools.database.upgrading()
+            || self.tools.homebrew_browser.changing_library()
             || self.activity.running() > 0;
         if self.database_recovery.show(ui, database_busy) {
             // The live database file was replaced; the library in memory is
@@ -1380,6 +1394,8 @@ impl super::App {
         // Starting a load also makes its pending outcome distinct from empty.
         self.duckstation_history.poll();
         self.duckstation_history.ensure_fresh(ui.ctx(), false);
+        self.retroarch_cheat_history.poll(ui.ctx());
+        self.retroarch_cheat_history.ensure_fresh(ui.ctx(), false);
 
         ui.label("This is a record of what EmuWiz did earlier. It is history, not the current state of your files. Browsing it changes nothing.");
 
@@ -1415,6 +1431,8 @@ impl super::App {
                     || has_trainer_history
                     || self.duckstation_history.is_loading()
                     || !self.duckstation_history.operations().is_empty()
+                    || self.retroarch_cheat_history.is_loading()
+                    || !self.retroarch_cheat_history.is_empty()
                     || self.discovery_import_history.has_records()
                     || self.organisation.r2.has_state()
                     || has_conversion_records => {}
@@ -1500,6 +1518,12 @@ impl super::App {
             self.duckstation_history.ensure_fresh(ui.ctx(), true);
         }
 
+        // RetroArch cheat files (Cheat Finder): Undo runs here, through the
+        // existing exact-match rollback.
+        if scoped_game.is_none() {
+            self.retroarch_cheat_history.show(ui);
+        }
+
         if trainer_scope_available && let Some(workflows) = self.native_workflows.as_mut() {
             workflows.show_scummvm_trainer_history(ui, game_path.as_deref());
         }
@@ -1510,6 +1534,9 @@ impl super::App {
                 .is_some_and(|workflows| workflows.show_cheat_history(ui));
             if open_cheats {
                 go = Some(Route::Section(Section::Mods));
+            }
+            if let Some(workflows) = self.native_workflows.as_mut() {
+                workflows.show_interrupted_installs(ui);
             }
             // Gold records carry no game, so like cheat activity this is global.
             if let Some(workflows) = self.native_workflows.as_ref() {
@@ -1892,6 +1919,14 @@ fn show_row(
                 );
             }
 
+            if let Some(record) = &entry.playlists {
+                ui.collapsing("RetroArch playlists, ES-DE and RomM", |ui| {
+                    for line in playlist_lines(record) {
+                        ui.label(line);
+                    }
+                });
+            }
+
             ui.collapsing("Advanced details", |ui| {
                 egui::Grid::new(("history-advanced", &entry.transaction_id))
                     .num_columns(2)
@@ -1906,6 +1941,176 @@ fn show_row(
             });
         });
     });
+}
+
+/// What History shows of the RetroArch playlist changes recorded for one
+/// entry: each change (with the rename, or with its Undo), the entries
+/// re-pointed, the playlists rewritten with the backup kept for each, and
+/// the playlists not changed with why. Read-only.
+pub(super) fn playlist_lines(record: &Result<PlaylistRecord, String>) -> Vec<String> {
+    // Never the person's own RomM records in tests.
+    let romm = if cfg!(test) {
+        None
+    } else {
+        current_romm_cache()
+    };
+    playlist_lines_with(record, romm.as_deref())
+}
+
+/// EmuWiz's last import of RomM's records, read again only when the file
+/// changed (History is drawn every frame).
+fn current_romm_cache()
+-> Option<std::sync::Arc<archivefs_core::identity_source::cache::IdentityCache>> {
+    use archivefs_core::identity_source::cache::IdentityCacheLocation;
+    use archivefs_core::identity_source::model::IdentityProvider;
+    use std::sync::{Arc, Mutex};
+    type Held = Option<(
+        Option<std::time::SystemTime>,
+        Option<Arc<archivefs_core::identity_source::cache::IdentityCache>>,
+    )>;
+    static HELD: Mutex<Held> = Mutex::new(None);
+    let root = archivefs_core::identity_source::settings::default_identity_root().ok()?;
+    let path = IdentityCacheLocation::new(&root, IdentityProvider::Romm).cache_path();
+    let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let mut held = HELD.lock().ok()?;
+    if let Some((seen, cache)) = held.as_ref()
+        && *seen == stamp
+    {
+        return cache.clone();
+    }
+    let cache = archivefs_core::dat::rom_organisation::playlist_follow::romm_cache().map(Arc::new);
+    *held = Some((stamp, cache.clone()));
+    cache
+}
+
+/// [`playlist_lines`] with RomM's records from the last import, to confirm
+/// what RomM did with each predicted entry.
+pub(super) fn playlist_lines_with(
+    record: &Result<PlaylistRecord, String>,
+    romm: Option<&archivefs_core::identity_source::cache::IdentityCache>,
+) -> Vec<String> {
+    let record = match record {
+        Ok(record) => record,
+        Err(why) => return vec![format!("The playlist record could not be read: {why}")],
+    };
+    let mut lines = Vec::new();
+    for event in &record.events {
+        let when = format_time(event.at_unix);
+        let with = match event.kind {
+            FollowKind::Follow => "With the change",
+            FollowKind::Undo => "With its Undo",
+        };
+        if event.target == Target::EsDeMedia {
+            artwork_lines(event, with, &when, &mut lines);
+            continue;
+        }
+        if event.target == Target::Romm {
+            romm_lines(event, with, &when, romm, &mut lines);
+            continue;
+        }
+        let (app, list) = match event.target {
+            Target::RetroArch => ("RetroArch was open", "playlist"),
+            _ => ("ES-DE may have been open", "ES-DE gamelist"),
+        };
+        if event.retroarch_running {
+            lines.push(format!("{with} ({when}): {app}, so no {list} was changed."));
+            continue;
+        }
+        lines.push(format!(
+            "{with} ({when}): {} {list} entr{} re-pointed in {} {list}{}.",
+            event.items,
+            if event.items == 1 { "y" } else { "ies" },
+            event.rewritten.len(),
+            if event.rewritten.len() == 1 { "" } else { "s" },
+        ));
+        for (playlist, backup) in &event.rewritten {
+            lines.push(if backup.as_os_str().is_empty() {
+                format!("Created {}", playlist.display())
+            } else {
+                format!(
+                    "Changed {} (backup kept: {})",
+                    playlist.display(),
+                    backup.display()
+                )
+            });
+        }
+        for (playlist, why) in &event.skipped {
+            lines.push(format!("Not changed {}: {why}", playlist.display()));
+        }
+    }
+    let backups: usize = record
+        .events
+        .iter()
+        .filter(|e| !matches!(e.target, Target::EsDeMedia | Target::Romm))
+        .flat_map(|e| &e.rewritten)
+        .filter(|(_, backup)| !backup.as_os_str().is_empty())
+        .count();
+    if backups > 0 {
+        lines.push(format!(
+            "{backups} backup{} kept beside the files (EmuWiz never removes them).",
+            if backups == 1 { "" } else { "s" }
+        ));
+    }
+    lines
+}
+
+/// History lines for one RomM event: nothing was sent to RomM; each moved
+/// game's predicted outcome, confirmed (or not yet) by the last import of
+/// RomM's records. Predictions and confirmed results are always labelled.
+fn romm_lines(
+    event: &PlaylistEvent,
+    with: &str,
+    when: &str,
+    romm: Option<&archivefs_core::identity_source::cache::IdentityCache>,
+    lines: &mut Vec<String>,
+) {
+    use archivefs_core::identity_source::romm::continuity;
+    lines.push(format!(
+        "{with} ({when}): nothing was sent to RomM. What RomM does at its next scan was predicted; an import of RomM's records after that scan confirms it."
+    ));
+    let changed_at = i64::try_from(event.at_unix).unwrap_or(i64::MAX);
+    for prediction in &event.romm {
+        lines.push(match romm {
+            Some(cache) => continuity::confirmation_line(
+                prediction,
+                &continuity::confirm(cache, prediction, changed_at),
+            ),
+            None => format!(
+                "{} (not confirmed: there are no imported RomM records)",
+                continuity::prediction_line(prediction)
+            ),
+        });
+    }
+}
+
+/// History lines for one ES-DE artwork event: the renames planned (recorded
+/// before any was made), or made, and the files left with their name.
+fn artwork_lines(event: &PlaylistEvent, with: &str, when: &str, lines: &mut Vec<String>) {
+    if event.planned {
+        lines.push(format!(
+            "{with} ({when}): {} ES-DE artwork rename{} planned (recorded before any was made).",
+            event.rewritten.len(),
+            if event.rewritten.len() == 1 { "" } else { "s" },
+        ));
+        return;
+    }
+    if event.retroarch_running {
+        lines.push(format!(
+            "{with} ({when}): ES-DE may have been open, so no artwork was renamed."
+        ));
+        return;
+    }
+    lines.push(format!(
+        "{with} ({when}): {} ES-DE artwork file{} renamed.",
+        event.items,
+        if event.items == 1 { "" } else { "s" },
+    ));
+    for (from, to) in &event.rewritten {
+        lines.push(format!("Renamed {} to {}", from.display(), to.display()));
+    }
+    for (file, why) in &event.skipped {
+        lines.push(format!("Left {}: {why}", file.display()));
+    }
 }
 
 /// What History says, beyond the status label, about a ROM Organisation

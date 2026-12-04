@@ -81,6 +81,7 @@ pub(super) const ALL_KINDS: &[FactKind] = &[
     FactKind::LaunchFailed,
     FactKind::NoGameSelected,
     FactKind::CheatsNoneKnown,
+    FactKind::CheatFinderReadOnly,
     FactKind::PatchBaseMismatch,
     FactKind::PatchRevisionMismatchKnown,
     FactKind::ConversionPreviewAvailable,
@@ -290,6 +291,11 @@ pub(super) fn coverage_of(kind: FactKind) -> FactCoverage {
         FactKind::CheatsNoneKnown => (
             SimpleProjection,
             "cheat lookup count",
+            "CheatGuidanceEvidence",
+        ),
+        FactKind::CheatFinderReadOnly => (
+            SimpleProjection,
+            "the Cheat Finder route is the page shown",
             "CheatGuidanceEvidence",
         ),
         FactKind::PatchBaseMismatch => (

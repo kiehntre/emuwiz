@@ -3,7 +3,9 @@
 //! the same code serves the selected game (borrowing the app) and any later
 //! caller that supplies its own immutable snapshots.
 
+use super::media_checks::{self, Checked};
 use crate::*;
+use archivefs_core::launch::unverified_media::MediaSystemEvidence;
 
 use super::controller::disc_files_diagnostic;
 use super::profile_resolution::ppsspp::PpssppResolutionInputs;
@@ -25,7 +27,8 @@ pub(crate) struct ReadinessSources<'a> {
         &'a dyn Fn(&Path, Option<&LoadedData>) -> archivefs_core::launch::EvidenceFreshness,
     pub(crate) member_path: &'a dyn Fn(&ArchiveRecord) -> Option<PathBuf>,
     pub(crate) is_scummvm_folder: &'a dyn Fn(&Path) -> bool,
-    pub(crate) loose_ref: &'a dyn Fn(&Path) -> Option<archivefs_core::launch::LaunchContentRef>,
+    pub(crate) loose_ref:
+        &'a dyn Fn(&Path) -> Checked<Option<archivefs_core::launch::LaunchContentRef>>,
     /// True only for a catalogued `arcade_set_directory` at exactly this path.
     pub(crate) is_arcade_set_directory: &'a dyn Fn(&Path) -> bool,
     /// The catalogue's platform for exactly this path. The saved-library
@@ -35,6 +38,9 @@ pub(crate) struct ReadinessSources<'a> {
     /// How the catalogue's platform for exactly this path was set
     /// (`platform_assignments.source`: "manual", "folder_alias", ...).
     pub(crate) platform_source: &'a dyn Fn(&Path) -> Option<String>,
+    /// The system a current verified catalogue match gives exactly this
+    /// unchanged file (see `unverified_media::Established`).
+    pub(crate) verified_system: &'a dyn Fn(&Path) -> Option<&'static str>,
     /// A one-launch "Try anyway" system for exactly this path (in memory
     /// only; see `unverified_media`). Background workers never have one.
     pub(crate) system_trial: &'a dyn Fn(&Path) -> Option<&'static str>,
@@ -48,6 +54,13 @@ pub(crate) struct ReadinessSources<'a> {
     /// readiness card may ask for `Shown`; everything that can lead to a
     /// launch asks for `Fresh` (see `firmware_answers`).
     pub(crate) firmware_use: super::firmware_answers::FirmwareUse,
+}
+
+/// The file's own bytes could not be checked: nothing is started on that.
+fn not_checked(why: &'static str) -> launch_readiness_page::LaunchReadinessInput {
+    launch_readiness_page::LaunchReadinessInput::IdentityUnknown(
+        launch_readiness_page::IdentityUnknownReason::FileNotChecked(why),
+    )
 }
 
 impl ReadinessSources<'_> {
@@ -81,6 +94,15 @@ impl ReadinessSources<'_> {
         };
 
         let focused = self.focused;
+        // Everything below may ask what kind of file this is. While drawing
+        // that comes from a background worker, and no plan exists before it.
+        if let Some(path) = focused {
+            match media_checks::facts(path) {
+                Checked::Known(_) => {}
+                Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                Checked::Failed(why) => return not_checked(why),
+            }
+        }
         let selected_game_identity_report = focused.and_then(|focused| match &self.evidence {
             selected_evidence_page::SelectedEvidenceState::Ready { report, .. }
                 if report.path == focused =>
@@ -391,6 +413,17 @@ impl ReadinessSources<'_> {
             // copy confers no system or identity; a folder-only system still
             // needs the person's confirmation below.
             prepared_copy = crate::emulator_setup::prepared_media::for_game(path, hint.as_deref());
+            // The reasons below depend on what the archive holds.
+            if let Some(system) = hint
+                .as_deref()
+                .and_then(archivefs_core::canonical_platform_for_alias)
+            {
+                match media_checks::mounted(path, system) {
+                    Checked::Known(_) => {}
+                    Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                    Checked::Failed(why) => return not_checked(why),
+                }
+            }
             // A format EmuWiz explicitly does not start from here (Amiga HDF
             // and IPF, unsupported archives, cartridge formats the system's
             // check does not read) stays unsupported: the unverified lane
@@ -417,7 +450,7 @@ impl ReadinessSources<'_> {
                 let source = (catalogued.as_deref() == Some(hint.as_str()))
                     .then(|| (self.platform_source)(path))
                     .flatten();
-                use crate::emulator_setup::unverified_media::Outcome;
+                use crate::emulator_setup::unverified_media::{self, Outcome};
                 // The try and the remembered choice belong to the library
                 // file; for a prepared copy only its own system applies.
                 let own_system = |system: Option<&'static str>| {
@@ -436,6 +469,22 @@ impl ReadinessSources<'_> {
                     selected_game_identity_report.map(|report| report.platform),
                     own_system((self.system_trial)(path)),
                     own_system((self.remembered_system)(path)),
+                    crate::emulator_setup::unverified_media::Established {
+                        // A verified match is about the library's own file,
+                        // never about a prepared copy of it.
+                        verified_system: prepared_copy
+                            .is_none()
+                            .then(|| (self.verified_system)(path))
+                            .flatten(),
+                        member_shows_system: prepared_copy.is_none()
+                            && archivefs_core::canonical_platform_for_alias(&hint).is_some_and(
+                                |platform| {
+                                    crate::emulator_setup::archive_member::shows_system(
+                                        path, platform,
+                                    )
+                                },
+                            ),
+                    },
                 ) {
                     Outcome::Allowed(resolved, basis) => {
                         identity_status =
@@ -456,34 +505,42 @@ impl ReadinessSources<'_> {
                             },
                         );
                     }
-                    Outcome::NotApplicable => {
-                        if system_unknown
-                            && !crate::emulator_setup::unverified_media::trial_systems(
-                                path,
-                                None,
-                                &|system| {
-                                    archivefs_core::launch::planning::retroarch_core_installed_for(
+                    Outcome::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                    Outcome::NotChecked(why) => return not_checked(why),
+                    Outcome::NotApplicable if system_unknown => {
+                        let offered = match unverified_media::checked_trial_systems(
+                            path,
+                            None,
+                            &|system| {
+                                crate::emulator_setup::beebjit::has_route(path, system)
+                                    || archivefs_core::launch::planning::retroarch_core_installed_for(
                                         system,
                                         retroarch_environment,
                                     )
-                                },
-                            )
-                            .is_empty()
-                        {
+                            },
+                        ) {
+                            Ok(systems) => !systems.is_empty(),
+                            Err(Outcome::NotChecked(why)) => return not_checked(why),
+                            Err(_) => return LaunchReadinessInput::EvidenceNotLoaded,
+                        };
+                        let pico = archivefs_core::launch::unverified_media::SEGA_PICO_PLATFORM;
+                        if offered {
                             lane_reason =
                                 Some(launch_readiness_page::IdentityUnknownReason::SystemUnknown);
-                        } else if system_unknown
-                            && archivefs_core::launch::unverified_media::is_sega_pico_rom(path)
-                        {
+                        } else if match media_checks::system(path, pico) {
+                            Checked::Known(media) => media == MediaSystemEvidence::Agrees,
+                            Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                            Checked::Failed(why) => return not_checked(why),
+                        } {
                             // The header names the Pico and rules out every
                             // other system: say so instead of a generic
                             // "choose a system" (owner ruling 2026-11-10).
-                            lane_reason =
-                                Some(launch_readiness_page::IdentityUnknownReason::NoLaunchRoute(
-                                    archivefs_core::launch::unverified_media::SEGA_PICO_PLATFORM,
-                                ));
+                            lane_reason = Some(
+                                launch_readiness_page::IdentityUnknownReason::NoLaunchRoute(pico),
+                            );
                         }
                     }
+                    Outcome::NotApplicable => {}
                 }
             }
         }
@@ -493,20 +550,37 @@ impl ReadinessSources<'_> {
         if let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
             &identity_status
             && let Some(path) = focused
-            && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            && matches!(media_checks::facts(path), Checked::Known(Some(facts)) if facts.is_file)
             && let Some(recorded) =
                 archivefs_core::canonical_platform_for_alias(&resolved.platform_id)
-            && let archivefs_core::launch::unverified_media::MediaSystemEvidence::Contradicts(
-                content,
-            ) = archivefs_core::launch::unverified_media::media_system_evidence_cached(
-                path, recorded,
-            )
         {
-            return LaunchReadinessInput::IdentityUnknown(
-                launch_readiness_page::IdentityUnknownReason::MediaConflict {
-                    recorded: archivefs_core::platform::display_name_for(recorded),
-                    content: archivefs_core::platform::display_name_for(content),
-                },
+            match media_checks::system(path, recorded) {
+                Checked::Known(MediaSystemEvidence::Contradicts(content)) => {
+                    return LaunchReadinessInput::IdentityUnknown(
+                        launch_readiness_page::IdentityUnknownReason::MediaConflict {
+                            recorded: archivefs_core::platform::display_name_for(recorded),
+                            content: archivefs_core::platform::display_name_for(content),
+                        },
+                    );
+                }
+                Checked::Known(_) => {}
+                Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                Checked::Failed(why) => return not_checked(why),
+            }
+        }
+        // BBC Micro discs start in beebjit whenever the system is settled: a
+        // canonical identity from the game's identity report, or the lane
+        // above (a verified match, the person's choice, or a one-time try).
+        // A folder name alone never reaches this (the Electron shares DFS).
+        if let Some(path) = focused
+            && let Some(basis) = bbc_route_basis(identity_unverified, &identity_status, path)
+        {
+            return LaunchReadinessInput::Bbc(
+                crate::emulator_setup::beebjit::Controller::snapshot(
+                    &self.readiness.beebjit,
+                    path.into(),
+                    basis,
+                ),
             );
         }
         match identity_status {
@@ -519,9 +593,8 @@ impl ReadinessSources<'_> {
                     return LaunchReadinessInput::DiscFilesUnresolved(detail);
                 }
                 return if !evidence_freshness.is_incomplete()
-                    && focused.is_some_and(|path| {
-                        archivefs_core::launch::locate_dosbox_game_directory(path, None).is_some()
-                    }) {
+                    && focused.is_some_and(crate::emulator_setup::dosbox_folder::has_one)
+                {
                     LaunchReadinessInput::DosBoxReview
                 } else if evidence_freshness.is_incomplete() {
                     LaunchReadinessInput::InspectionIncomplete
@@ -556,6 +629,16 @@ impl ReadinessSources<'_> {
         // Archive safety: only the transient, selection-bound preparation
         // state may provide an inner member. The bridge still refuses it
         // unless the record is genuinely mounted.
+        let loose = match focused {
+            Some(path) if focused_record.is_none() && !(self.is_scummvm_folder)(path) => {
+                match (self.loose_ref)(path) {
+                    Checked::Known(content) => content,
+                    Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                    Checked::Failed(why) => return not_checked(why),
+                }
+            }
+            _ => None,
+        };
         let mut content = match focused_record {
             Some(record) => {
                 let member = (self.member_path)(record);
@@ -586,7 +669,7 @@ impl ReadinessSources<'_> {
             // row for this exact path is plain loose content, which core's
             // bridge would resolve to its own path; a vanished or replaced
             // file is still refused by launch preflight.
-            None if let Some(content) = focused.and_then(|path| (self.loose_ref)(path)) => content,
+            None if let Some(content) = loose => content,
             None => archivefs_core::launch::LaunchContentRef {
                 kind: None,
                 container: None,
@@ -634,10 +717,7 @@ impl ReadinessSources<'_> {
             && let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
                 &identity_status
             && let Some(path) = focused
-            && archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(
-                path,
-                &resolved.platform_id,
-            ) == Some(true)
+            && media_checks::cartridge_may_fit(path, &resolved.platform_id) == Checked::Known(true)
         {
             // The same extraction for a zipped cartridge the unverified lane
             // resolved (a try, a remembered or a saved choice): staging still
@@ -650,6 +730,36 @@ impl ReadinessSources<'_> {
                 requires_mount: false,
                 provenance: archivefs_core::launch::ZIPPED_CARTRIDGE_PROVENANCE.to_string(),
             };
+        } else if (content.requires_mount || content.resolved_path.is_none())
+            && identity_unverified.is_some()
+            && let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
+                &identity_status
+            && let Some(path) = focused
+            && media_checks::mounted(path, &resolved.platform_id) == Checked::Known(Some(true))
+        {
+            // Not extracted at all: Play mounts the archive read-only for as
+            // long as the emulator runs, with the same click-time checks.
+            content = archivefs_core::launch::launch_content_ref_for_mounted_archive(path);
+        }
+
+        // Whether an archive's game can be staged or mounted decides what
+        // would be started; until that is known there is no plan to show.
+        if (content.requires_mount || content.resolved_path.is_none())
+            && identity_unverified.is_some()
+            && let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
+                &identity_status
+            && let Some(path) = focused
+        {
+            for asked in [
+                media_checks::cartridge(path, &resolved.platform_id),
+                media_checks::mounted(path, &resolved.platform_id),
+            ] {
+                match asked {
+                    Checked::Known(_) => {}
+                    Checked::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                    Checked::Failed(why) => return not_checked(why),
+                }
+            }
         }
 
         if let Some((_, selected_content)) = flycast_inputs {
@@ -811,15 +921,34 @@ impl ReadinessSources<'_> {
                 }
             }
         }
-        let (amiga_adf_profiles, amiga_adf_requests, amiga_adf_scanned) = match amiga_adf {
+        let (mut amiga_adf_profiles, amiga_adf_requests, mut amiga_adf_scanned) = match amiga_adf {
             Some(inputs) => (inputs.profiles, inputs.requests, true),
             None => (Vec::new(), Vec::new(), false),
         };
+        // A zipped Amiga IPF disk set the unverified lane settled as Amiga
+        // under its own content key: FS-UAE is offered beside RetroArch PUAE
+        // as a per-game alternative (owner decision 2026-12-02).
+        let amiga_ipf_zip_requests = match (&identity_status, focused) {
+            (archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved), Some(path))
+                if identity_unverified.is_some() && resolved.platform_id == "Amiga" =>
+            {
+                crate::emulator_setup::amiga_adf::ipf_zip_inputs(path, &resolved.game_key)
+            }
+            _ => None,
+        }
+        .map(|inputs| {
+            amiga_adf_profiles.extend(inputs.profiles);
+            amiga_adf_scanned = true;
+            inputs.requests
+        })
+        .unwrap_or_default();
         let amiga_whdload_context = (!amiga_whdload_requests.is_empty()
-            || !amiga_adf_requests.is_empty())
+            || !amiga_adf_requests.is_empty()
+            || !amiga_ipf_zip_requests.is_empty())
         .then_some(launch_readiness_page::AmigaWHDLoadLaunchContext {
             requests: amiga_whdload_requests,
             adf: amiga_adf_requests,
+            ipf_zip: amiga_ipf_zip_requests,
         });
         if let Some(binding) = verified_whdload_content {
             content.kind = Some(archivefs_core::launch::LaunchContentKind::Whdload(binding));
@@ -1708,7 +1837,7 @@ impl ReadinessSources<'_> {
         );
         // Only RetroArch can launch a zipped cartridge; a standalone emulator
         // would be handed the ZIP itself, which its preflight refuses.
-        if content.provenance == archivefs_core::launch::ZIPPED_CARTRIDGE_PROVENANCE {
+        if archivefs_core::launch::is_staged_provenance(&content.provenance) {
             for candidate in &mut plan.candidates {
                 if matches!(
                     candidate.target,
@@ -1719,7 +1848,7 @@ impl ReadinessSources<'_> {
                         .blockers
                         .push(archivefs_core::launch::LaunchBlocker::new(
                             archivefs_core::launch::LaunchBlockerKind::ContentNotResolved,
-                            "a zipped cartridge launches through RetroArch only",
+                            "a game inside an archive launches through RetroArch only",
                         ));
                 }
             }
@@ -1757,7 +1886,24 @@ impl ReadinessSources<'_> {
         }
         launch_readiness_page::apply_mame_strict_preflight(&mut plan);
         if let Some(basis) = identity_unverified {
-            crate::emulator_setup::unverified_media::apply_warning(&mut plan, basis, focused);
+            let ipf_zip_routes: Vec<(&str, &str)> = amiga_whdload_context
+                .iter()
+                .flat_map(|context| context.ipf_zip.iter())
+                .map(|(adapter, profile, _)| (adapter.as_str(), profile.as_str()))
+                .collect();
+            crate::emulator_setup::unverified_media::apply_warning_except(
+                &mut plan,
+                basis,
+                focused,
+                &|candidate| match &candidate.target {
+                    archivefs_core::launch::LaunchTarget::Standalone {
+                        adapter_id,
+                        profile_id,
+                        ..
+                    } => ipf_zip_routes.contains(&(*adapter_id, profile_id.as_str())),
+                    _ => false,
+                },
+            );
         }
         if let Some(probe) = &arcade_probe {
             crate::arcade_mame_probe::apply_warnings(&mut plan, probe);
@@ -1941,6 +2087,15 @@ pub(crate) fn identity_unknown_reason(
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let archive = focused.is_some_and(is_archive_container);
+    // An archive Play can mount for the recorded system is not an unsupported
+    // one: whether the system is confirmed is the only question left.
+    if let (Some(path), Some(system)) = (
+        focused,
+        hint.and_then(archivefs_core::canonical_platform_for_alias),
+    ) && super::media_checks::mounted(path, system) == Checked::Known(Some(true))
+    {
+        return Reason::NotConfirmed;
+    }
     // Amiga hard-disk images (`.hdf`, started from EmuWiz's private working
     // copy: launch::amiga_hdf_working_copy) and IPF floppies (started when
     // the CAPS/SPS plugin is present: launch::amiga_caps_plugin) both take
@@ -1985,6 +2140,10 @@ pub(crate) fn identity_unknown_reason(
     // person to identity review for nothing (census 2026-11-10).
     if let Some(system) = hint.and_then(archivefs_core::canonical_platform_for_alias)
         && !extension.is_empty()
+        && !focused.is_some_and(|path| {
+            // A ZIP of one BBC disc is what beebjit's route starts.
+            crate::emulator_setup::archive_member::is_bbc_disc(path, system)
+        })
         && !archivefs_core::launch::unverified_media::platform_lists_extension(system, &extension)
         && !has_other_identity_route(system, &extension)
         && report.is_none_or(|r| r.format == IdentityImageFormat::Unsupported)
@@ -2062,12 +2221,35 @@ fn apply_mame_set_content(
     focused: Option<&Path>,
 ) {
     content.resolved_path = focused.map(Path::to_path_buf);
-    if focused.is_some_and(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())) {
+    if focused.is_some_and(
+        |path| matches!(media_checks::facts(path), Checked::Known(Some(facts)) if facts.is_dir),
+    ) {
         content.kind = Some(archivefs_core::launch::LaunchContentKind::ExtractedArcadeSet);
     }
     content.container = Some(archivefs_core::launch::LaunchContainerKind::PlainFile);
     content.requires_mount = false;
     content.provenance = "verified MAME logical-set directory from the persisted DAT join".into();
+}
+
+/// Why a BBC Micro disc may start in beebjit, if it may. A canonical BBC
+/// identity that was already resolved before the unverified lane (from the
+/// saved identity report) is itself verification; the lane's own basis
+/// applies otherwise.
+fn bbc_route_basis(
+    identity_unverified: Option<crate::emulator_setup::unverified_media::SystemBasis>,
+    identity_status: &archivefs_core::launch::CanonicalIdentityStatus,
+    path: &std::path::Path,
+) -> Option<crate::emulator_setup::unverified_media::SystemBasis> {
+    let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) = identity_status
+    else {
+        return None;
+    };
+    (resolved.platform_id == archivefs_core::launch::beebjit::PLATFORM_ID
+        && archivefs_core::launch::beebjit::is_candidate_path(path))
+    .then(|| {
+        identity_unverified
+            .unwrap_or(crate::emulator_setup::unverified_media::SystemBasis::Verified)
+    })
 }
 
 #[cfg(test)]
@@ -2638,5 +2820,55 @@ mod arcade_set_shape_tests {
             &dir.join("19xx.zip")
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod bbc_route_tests {
+    use super::bbc_route_basis;
+    use crate::emulator_setup::unverified_media::SystemBasis;
+    use archivefs_core::launch::{CanonicalIdentityStatus, ResolvedIdentity};
+    use std::path::Path;
+
+    fn resolved(platform: &str) -> CanonicalIdentityStatus {
+        CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+            platform_id: platform.into(),
+            game_key: "Chuckie Egg (1983)(A&F)".into(),
+        })
+    }
+
+    /// Codex review on #602: a disc with a canonical BBC identity from its
+    /// saved identity report never went through the unverified lane, so it
+    /// had no lane basis and was offered no beebjit Play.
+    #[test]
+    fn an_already_identified_bbc_disc_still_starts_in_beebjit() {
+        let bbc = archivefs_core::launch::beebjit::PLATFORM_ID;
+        let disc = Path::new("/games/Chuckie Egg.ssd");
+        assert_eq!(
+            bbc_route_basis(None, &resolved(bbc), disc),
+            Some(SystemBasis::Verified)
+        );
+        assert_eq!(
+            bbc_route_basis(None, &resolved(bbc), Path::new("/games/Chuckie Egg.zip")),
+            Some(SystemBasis::Verified)
+        );
+        // The lane's own basis is kept, so a try is still shown as a try.
+        assert_eq!(
+            bbc_route_basis(Some(SystemBasis::Trial), &resolved(bbc), disc),
+            Some(SystemBasis::Trial)
+        );
+        // Nothing else reaches beebjit.
+        assert_eq!(
+            bbc_route_basis(None, &resolved("Acorn Electron"), disc),
+            None
+        );
+        assert_eq!(
+            bbc_route_basis(None, &CanonicalIdentityStatus::Unknown, disc),
+            None
+        );
+        assert_eq!(
+            bbc_route_basis(None, &resolved(bbc), Path::new("/games/Chuckie Egg.uef")),
+            None
+        );
     }
 }

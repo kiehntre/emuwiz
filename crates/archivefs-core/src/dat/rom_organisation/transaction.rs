@@ -670,14 +670,31 @@ pub fn revalidate_organisation_plan(
             || re_entry.platform.as_deref() != entry.platform.as_deref()
             || re_entry.layout_folder != entry.layout_folder
         {
-            return Err(format!(
-                "the platform identity for {} changed since the plan was generated; regenerate \
-                 the plan",
-                entry.source_path.display()
-            ));
+            return Err(stale_entry_message(entry, &re_entry));
         }
     }
     Ok(())
+}
+
+/// Why a reviewed entry no longer matches a fresh plan: a destination that
+/// now exists is said as such; anything else is a changed identity.
+fn stale_entry_message(
+    entry: &super::model::OrganisationPlanEntry,
+    re_entry: &super::model::OrganisationPlanEntry,
+) -> String {
+    if re_entry.status == super::model::OrganisationStatus::Conflict
+        && re_entry.destination_path == entry.destination_path
+    {
+        return format!(
+            "{} now exists, so {} was not moved there; regenerate the plan",
+            entry.destination_path.display(),
+            entry.source_path.display()
+        );
+    }
+    format!(
+        "the platform identity for {} changed since the plan was generated; regenerate the plan",
+        entry.source_path.display()
+    )
 }
 
 /// The original one-entry-at-a-time revalidation, kept to prove the batched
@@ -738,11 +755,7 @@ pub(crate) fn revalidate_organisation_plan_per_entry(
             || re_entry.platform.as_deref() != entry.platform.as_deref()
             || re_entry.layout_folder != entry.layout_folder
         {
-            return Err(format!(
-                "the platform identity for {} changed since the plan was generated; regenerate \
-                 the plan",
-                entry.source_path.display()
-            ));
+            return Err(stale_entry_message(entry, re_entry));
         }
     }
     Ok(())
@@ -1026,6 +1039,9 @@ pub fn rollback_organisation_transaction(
         &transaction.transaction_id,
     );
     refuse_to_separate_a_game_from_its_saves(transaction)?;
+    if let Some(reason) = undo_refused_now(transaction, journal_dir) {
+        return Err(reason);
+    }
     let disc_checks =
         crate::database::organisation_paths::current_disc_set_checks(transaction, true);
     // Undo puts a prepared copy's link (and remembered launch choice) back
@@ -1101,6 +1117,101 @@ pub fn rollback_organisation_transaction(
         directories_remaining,
         tombstones,
     })
+}
+
+/// Why an Undo of disc sets has nothing it could put back as the files stand
+/// now, or `None`. Reads file metadata only; changes nothing. An operation an
+/// earlier Undo or Apply left part-way is never judged here: its own recovery
+/// must run.
+///
+/// A game renamed with its saves is not judged here: its Undo says itself what
+/// to do when playing has changed a save, which is nothing to put right.
+pub fn disc_sets_not_ready_to_undo(transaction: &RenameTransaction) -> Option<String> {
+    if transaction.entries.iter().any(|entry| {
+        entry
+            .unknown
+            .contains_key(crate::database::organisation_paths::SAVE_KEY)
+    }) {
+        return None;
+    }
+    groups_not_ready_to_undo(transaction)
+}
+
+fn groups_not_ready_to_undo(transaction: &RenameTransaction) -> Option<String> {
+    use crate::dat::rename_apply::model::EntryState;
+    if transaction.entries.iter().any(|entry| {
+        matches!(
+            entry.state,
+            EntryState::Applying | EntryState::RollingBack | EntryState::RollbackFailed
+        )
+    }) {
+        return None;
+    }
+    let held = crate::dat::rename_apply::rollback::disc_sets_to_keep_by_metadata(transaction);
+    let reason = held.values().next()?;
+    let groups = crate::dat::rename_apply::rollback::undo_groups(transaction);
+    transaction
+        .entries
+        .iter()
+        .zip(groups)
+        .filter(|(entry, _)| entry.state == EntryState::Applied)
+        .all(|(_, group)| group.is_some_and(|lead| held.contains_key(&lead)))
+        .then(|| format!("Undo cannot start yet: {reason}."))
+}
+
+/// [`disc_sets_not_ready_to_undo`], and the library's side of it: an Undo the
+/// library would refuse (for a disc set, for any one of its files) stops here,
+/// before the journal is marked as being undone or any file moves.
+///
+/// Judged only while the journal still says what `transaction` does: another
+/// Undo may have finished while this one waited, and then the engine, which
+/// takes the journal's word, decides.
+fn undo_refused_now(transaction: &RenameTransaction, journal_dir: &Path) -> Option<String> {
+    use crate::dat::rename_apply::model::EntryState;
+    use crate::database::organisation_paths::undo_problems;
+    let path = crate::dat::rename_apply::journal_path(journal_dir, &transaction.transaction_id)?;
+    let on_disk = crate::dat::rename_apply::read_journal(&path).ok()?;
+    let states = |tx: &RenameTransaction| tx.entries.iter().map(|e| e.state).collect::<Vec<_>>();
+    if on_disk.state != transaction.state || states(&on_disk) != states(transaction) {
+        return None;
+    }
+    if let Some(reason) = groups_not_ready_to_undo(transaction) {
+        return Some(reason);
+    }
+    if transaction
+        .entries
+        .iter()
+        .any(|entry| matches!(entry.state, EntryState::Applying | EntryState::RollingBack))
+    {
+        return None;
+    }
+    let problems = undo_problems(transaction);
+    if problems.is_empty() {
+        return None;
+    }
+    let held = crate::dat::rename_apply::rollback::disc_sets_to_keep_by_metadata(transaction);
+    let groups = crate::dat::rename_apply::rollback::undo_groups(transaction);
+    // Refused only when nothing at all could go back; otherwise the engine
+    // keeps just the sets it cannot move and undoes the rest.
+    let mut first = None;
+    for (index, entry) in transaction.entries.iter().enumerate() {
+        match entry.state {
+            EntryState::RollbackFailed => return None,
+            EntryState::Applied => {}
+            _ => continue,
+        }
+        if let Some(problem) = problems.get(&index) {
+            first.get_or_insert(problem);
+        } else if !groups[index].as_ref().is_some_and(|lead| {
+            held.contains_key(lead)
+                || problems
+                    .keys()
+                    .any(|other| groups[*other].as_ref() == Some(lead))
+        }) {
+            return None;
+        }
+    }
+    first.map(|problem| format!("Undo was not started, so no file was moved: {problem}"))
 }
 
 /// Disc sets an Apply left part-way: some files moved, others did not.

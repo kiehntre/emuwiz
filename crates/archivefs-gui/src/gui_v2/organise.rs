@@ -58,6 +58,11 @@ pub(super) struct Report {
     /// Destination folders that the run created.
     pub created_folders: Vec<PathBuf>,
     pub retroarch: RelinkReport,
+    /// What happened to ES-DE's gamelists, if they were involved.
+    pub es_de: Option<String>,
+    /// What RomM is predicted to do with each moved game's entry (nothing
+    /// is sent to RomM).
+    pub romm: Option<String>,
     /// Systems RomM should rescan (old and new folders).
     pub romm_platforms: BTreeSet<String>,
     pub transactions: Vec<String>,
@@ -130,6 +135,8 @@ impl Report {
                 file.display()
             ));
         }
+        lines.extend(self.es_de.clone());
+        lines.extend(self.romm.clone());
         if !self.romm_platforms.is_empty() && self.organised + self.to_unknown > 0 {
             lines.push(format!(
                 "RomM: run a Quick scan of {} so it sees the new locations. EmuWiz never edits RomM's database.",
@@ -213,7 +220,7 @@ pub(super) enum Phase {
         Summary,
         Vec<(PathBuf, String)>,
     ),
-    Done(Report),
+    Done(Box<Report>),
     Failed(String),
 }
 
@@ -412,7 +419,7 @@ impl State {
                 self.applied = transactions;
                 self.applied_folders = records;
                 self.pending_folder_moves = Some(pending_folder_moves());
-                self.phase = Phase::Done(*report);
+                self.phase = Phase::Done(report);
             }
             Ok(Message::Settled(report)) => {
                 self.receiver = None;
@@ -420,7 +427,7 @@ impl State {
                     self.library_changed = true;
                 }
                 self.pending_folder_moves = Some(pending_folder_moves());
-                self.phase = Phase::Done(*report);
+                self.phase = Phase::Done(report);
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
@@ -447,10 +454,20 @@ impl State {
         };
         let mut restored = 0;
         let mut problems = Vec::new();
+        // What this Undo put back, for RetroArch's playlists.
+        let mut back: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+        let mut history_ids: Vec<String> = Vec::new();
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
         // Folder moves ran last, so they are undone first.
         for mut record in std::mem::take(&mut self.applied_folders).into_iter().rev() {
             match folder_move::undo(&mut record, &journal) {
-                Ok(()) => restored += 1,
+                Ok(()) => {
+                    restored += 1;
+                    history_ids.push(record.id.clone());
+                    if follow::is_back(&record.destination, &record.source) {
+                        back.insert(record.destination.clone(), record.source.clone());
+                    }
+                }
                 Err(why) => problems.push(format!("{}: {why}", record.destination.display())),
             }
         }
@@ -461,6 +478,7 @@ impl State {
                 .iter()
                 .filter(|e| e.state == EntryState::Applied)
                 .count();
+            let before = transaction.clone();
             use archivefs_core::dat::rename_apply::RollbackResult;
             match archivefs_core::dat::rom_organisation::rollback_organisation_transaction(
                 &mut transaction,
@@ -491,17 +509,31 @@ impl State {
                 },
                 Err(error) => problems.push(error),
             }
+            back.extend(follow::undone_moves(&before, &transaction));
+            history_ids.push(transaction.transaction_id.clone());
         }
+        // Never part of the Undo: a playlist failure is only reported.
+        let home = (!cfg!(test)).then(follow::home_folder).flatten();
+        let ids: Vec<&str> = history_ids.iter().map(String::as_str).collect();
+        let playlists = follow::follow_in_home(
+            home.as_deref(),
+            &journal,
+            &ids,
+            follow::FollowKind::Undo,
+            &back,
+        )
+        .map(|line| format!(" {line}"))
+        .unwrap_or_default();
         self.library_changed = true;
         // An Undo that failed part-way leaves a record open: read it again.
         self.pending_folder_moves = None;
         self.undo_message = Some(if problems.is_empty() {
             format!(
-                "Undo reversed {restored} move(s): every game, set and game folder is back where it was, with its previous system."
+                "Undo reversed {restored} move(s): every game, set and game folder is back where it was, with its previous system.{playlists}"
             )
         } else {
             format!(
-                "Undo reversed {restored} move(s); some need History: {}",
+                "Undo reversed {restored} move(s); some need History: {}.{playlists}",
                 problems.join("; ")
             )
         });
@@ -643,6 +675,60 @@ fn apply_plans(
     }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         report.retroarch = relink::relink_playlists(&relink::playlist_dirs(&home), &moves);
+        // Recorded for History under every transaction and folder move of
+        // this run; never blocks the moves.
+        let ids: Vec<&str> = transactions
+            .iter()
+            .map(|transaction| transaction.transaction_id.as_str())
+            .chain(records.iter().map(|record| record.id.as_str()))
+            .collect();
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        if let Some(problem) = follow::record_event(
+            &journal,
+            &ids,
+            follow::FollowKind::Follow,
+            &moves,
+            &report.retroarch,
+        ) {
+            report.failed.push(problem);
+        }
+        // ES-DE's gamelists follow too (never the person's own in tests).
+        if !cfg!(test) {
+            use archivefs_core::es_de_gamelist_relink as es_de;
+            let es_de_root = es_de::es_de_root(&home);
+            let roots = es_de::rom_roots(&home);
+            let running = es_de::es_de_may_be_running();
+            let gamelists = follow::follow_gamelists_and_record(
+                &es_de_root,
+                &roots,
+                running,
+                &journal,
+                &ids,
+                follow::FollowKind::Follow,
+                &moves,
+            );
+            let artwork = follow::follow_media_and_record(
+                &archivefs_core::es_de_media_follow::media_root(&home),
+                &es_de_root.join("gamelists"),
+                &roots,
+                running,
+                &journal,
+                &ids,
+                follow::FollowKind::Follow,
+                &moves,
+            );
+            let lines: Vec<String> = gamelists.into_iter().chain(artwork).collect();
+            report.es_de = (!lines.is_empty()).then(|| lines.join(" "));
+            report.romm = follow::romm_cache().and_then(|cache| {
+                follow::record_romm_predictions(
+                    &cache,
+                    &journal,
+                    &ids,
+                    follow::FollowKind::Follow,
+                    &moves,
+                )
+            });
+        }
     }
     (report, transactions, records)
 }

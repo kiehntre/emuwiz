@@ -63,9 +63,11 @@ pub mod bbc_tape;
 pub mod bezel_apply;
 /// Read-only master BIOS inventory and emulator projection planning.
 pub mod bios_projection;
+pub mod bounded_paths;
 pub mod catalogue_health;
 pub mod catalogue_reconciliation;
 pub mod catalogue_supersession;
+pub mod cheat_finder;
 pub mod collection_intelligence;
 /// Daedalus: evidence-driven diagnosis of emulator launch problems.
 pub mod daedalus;
@@ -91,12 +93,19 @@ pub mod game_firmware_adapters;
 /// already selected launch candidate. Explains; never decides or mutates.
 pub mod game_firmware_readiness;
 pub mod game_profile_planner;
+/// Which homebrew files may be downloaded, and downloading one.
+pub mod homebrew_acquire;
 /// Provider-neutral homebrew project, release and artifact metadata types.
 pub mod homebrew_artifact;
 /// Offline discovery from an explicitly supplied local metadata catalogue.
 pub mod homebrew_catalogue;
 /// GitHub Releases provider for already-known homebrew repositories.
 pub mod homebrew_github;
+/// Homebrew Hub catalogue provider.
+pub mod homebrew_hub;
+/// Importing downloaded homebrew into the library, and undoing it.
+pub mod homebrew_library;
+pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
 pub mod identity_attention;
@@ -145,6 +154,9 @@ pub mod retrobios_provider;
 pub mod retrobios_viewer;
 pub mod rom_representation_diagnostics;
 pub mod save_continuity;
+/// Game-specific save editing on copies, committed through `save_snapshots`.
+pub mod save_editor;
+pub mod save_library;
 pub mod save_migration_planner;
 pub mod save_migration_readiness;
 /// Local immutable emulator-save snapshots and conservative restore previews.
@@ -172,26 +184,32 @@ pub mod whdload_options;
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
 pub use database::{
-    ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome, AutomaticPlatformDetails,
-    BulkPlatformAssignmentResult, CUSTOM_FOLDER_ALIAS_SOURCE, CatalogueStats, CompletedScanSummary,
-    CueDiscCatalogue, CueDiscRevalidation, CurrentLibraryDatEvidence, DAT_ROMM_AGREEMENT_SOURCE,
-    DatDiscOrderOutcome, DatRecheckAttempt, Database, DatabaseCheckOutcome, DatabaseCheckStatus,
-    DatabaseDiagnostic, DatabaseDiagnosticCode, DatabaseDiagnosticSeverity, DatabaseFileFinding,
-    DatabaseHealth, DatabaseHealthReport, DatabaseOpenOutcome, DatabaseRestorePlan,
-    DatabaseRestoreReceipt, DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding,
-    DatabaseSidecarKind, DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord,
-    DiscoveryDetailsPage, DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition,
-    JournalRecoveryReceipt, JournalRecoveryState, LibraryDatState, MANUAL_PLATFORM_SOURCE,
-    MAX_RETAINED_DISCOVERY_RUNS, MissingArchiveRemovalResult, PersistedArchive,
-    PersistedSetAuditDependency, PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange,
-    PlatformCorrectionReview, PlatformCorrections, PlatformIdentityApplyOutcome,
-    PlatformIdentityConflictDetail, PlatformIdentityEnrichmentSummary, PlatformProvenanceClass,
-    PlatformProvenanceDetails, PlatformRefusalCounts, PlatformReviewItem, PreservedFile,
-    ROMM_PLATFORM_SOURCE, RecentScanAdditions, RegisteredSourceFolder, RommPlatformSuggestion,
+    ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome,
+    AssignmentBinding as PlatformAssignmentBinding, AutomaticPlatformDetails,
+    BulkPlatformAssignmentResult, CONFIRMED_FOLDER_SOURCE, CUSTOM_FOLDER_ALIAS_SOURCE,
+    CatalogueStats, CompletedScanSummary, CueDiscCatalogue, CueDiscRevalidation,
+    CurrentLibraryDatEvidence, DAT_ROMM_AGREEMENT_SOURCE, DatDiscOrderOutcome, DatRecheckAttempt,
+    Database, DatabaseCheckOutcome, DatabaseCheckStatus, DatabaseDiagnostic,
+    DatabaseDiagnosticCode, DatabaseDiagnosticSeverity, DatabaseFileFinding, DatabaseHealth,
+    DatabaseHealthReport, DatabaseOpenOutcome, DatabaseRestorePlan, DatabaseRestoreReceipt,
+    DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding, DatabaseSidecarKind,
+    DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord, DiscoveryDetailsPage,
+    DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition, JournalRecoveryReceipt,
+    JournalRecoveryState, LibraryDatState, MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS,
+    MissingArchiveRemovalResult, PersistedArchive, PersistedSetAuditDependency,
+    PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate,
+    PlatformCorrectionGroup, PlatformCorrectionPreview, PlatformCorrectionReceiptSummary,
+    PlatformCorrectionRecordSummary, PlatformCorrectionRefusal, PlatformCorrectionReview,
+    PlatformCorrections, PlatformCorrectionsApplied, PlatformCorrectionsUndone,
+    PlatformIdentityApplyOutcome, PlatformIdentityConflictDetail,
+    PlatformIdentityEnrichmentSummary, PlatformProvenanceClass, PlatformProvenanceDetails,
+    PlatformRefusalCounts, PlatformReviewItem, PreservedFile, ROMM_PLATFORM_SOURCE,
+    RecentScanAdditions, RegisteredSourceFolder, RommPlatformSuggestion,
     SOURCE_PLATFORM_ASSIGNMENT_SOURCE, SavedDatEvidenceRow, SavedDatEvidenceStatus,
     ScanPersistSummary, ScanRunCounts, ScummVmScanReport, SourceFolderRecord, SourceRole,
     SourceScanStatus, TopologyPersistOutcome, UpgradeBackupInspection, UpgradeBackupState,
-    VERIFIED_DAT_PLATFORM_SOURCE, VerifiedDatEvidence, VerifiedDatName, apply_journal_recovery,
+    VERIFIED_DAT_PLATFORM_SOURCE, VerifiedDatEvidence, VerifiedDatName, VerifiedSystem,
+    WeakStorageMatch, WeakStorageOutcome, WhenSomeChanged, apply_journal_recovery,
     check_database_health, default_database_path, diagnose_database, format_unix_timestamp_utc,
     inspect_upgrade_backup_evidence, inspect_upgrade_backups, latest_schema_version,
     pending_schema_migration_versions, persisted_archive_has_unknown_platform,
@@ -213,6 +231,7 @@ pub use database::{
     review_database_rollback,
 };
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
+pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
 
 mod inspector;
 pub use inspector::{
@@ -234,13 +253,18 @@ pub mod save_state_resume_readiness;
 pub mod zip_cartridge_select;
 pub mod zip_converter;
 pub(crate) mod zip_member_name;
+pub mod zip_open;
 pub use archive_member_resolver::{
     ArchiveMemberResolution, MAX_PREPARE_CANDIDATES, MAX_PREPARE_MEMBER_COMPONENTS,
     MAX_PREPARE_MEMBER_PATH_BYTES, PreparedMemberCandidate, prepared_member_path,
     resolve_prepared_members,
 };
 
+pub mod archive_mount_stage;
+/// Floppy sets of home-computer games inside archives.
+pub mod floppy_set_stage;
 pub mod game_identity;
+pub mod ipf_info;
 pub mod scummvm_detection;
 pub mod zip_cartridge_stage;
 pub mod zip_floppy_set;
@@ -264,13 +288,13 @@ pub use library_views::{
     apply_library_view_default, classify_library_view_object, compute_view_profile_fingerprint,
     default_library_views_config_path, default_library_views_data_dir, derive_view_filename,
     edit_library_view_default, generate_library_view_id, generate_relative_link_path,
-    library_view_manifest_path, load_library_view_configs_default, load_library_view_configs_from,
-    load_library_view_manifest_at, load_library_view_manifest_default, plan_generated_file,
-    plan_library_view, preview_library_view_default, remove_library_view_default,
-    remove_library_view_symlinks, repair_library_view, repair_library_view_default,
-    resolve_library_view_identifier, resolve_romm_platform_slug, save_library_view_configs_default,
-    save_library_view_configs_to, set_library_view_enabled_default,
-    validate_library_view_destination,
+    library_view_link_targets_at, library_view_manifest_path, load_library_view_configs_default,
+    load_library_view_configs_from, load_library_view_manifest_at,
+    load_library_view_manifest_default, plan_generated_file, plan_library_view,
+    preview_library_view_default, remove_library_view_default, remove_library_view_symlinks,
+    repair_library_view, repair_library_view_default, resolve_library_view_identifier,
+    resolve_romm_platform_slug, save_library_view_configs_default, save_library_view_configs_to,
+    set_library_view_enabled_default, validate_library_view_destination,
 };
 
 /// The single authoritative platform registry and the evidence-based
@@ -307,6 +331,9 @@ pub mod registry_parity;
 /// provides a read-only audit that compares known hashes against the catalogue.
 /// Stage 1A: core model, parsers, indexes, and audit - no persistence or GUI.
 pub mod dat;
+
+/// One per Game: editions of one game and the one to show first. Read-only.
+pub mod editions;
 
 /// Read-only "Build Playing Library" 1G1R planner over authoritatively
 /// grouped DAT families. See the module documentation for the identity
@@ -723,6 +750,11 @@ pub mod mod_history;
 pub mod classic_poke_family;
 /// Per-game, read-only view of classic POKE trainers (never applies anything).
 pub mod classic_trainer_evidence;
+pub mod confirmed_folders;
+/// Re-points ES-DE gamelist entries at games EmuWiz moved.
+pub mod es_de_gamelist_relink;
+/// Renames ES-DE's downloaded artwork to follow games EmuWiz moved.
+pub mod es_de_media_follow;
 /// Game package boundaries (single file, CUE/GDI/M3U set, game folder).
 pub mod game_package;
 /// Manual system choices kept outside the database (survive rebuilds).
@@ -757,6 +789,8 @@ pub mod mod_download_transport;
 pub mod archived_mod_package;
 pub mod bezel_decorations;
 
+/// Hex Workshop (Project HEXDEX): byte-level work on copies, patch export.
+pub mod hex_workshop;
 pub mod patch_output_recovery;
 pub mod patch_package_composition;
 /// Bounded, read-only inspection and immutable-base planning for standalone
@@ -785,6 +819,10 @@ pub mod wiiu_disc;
 /// launch and cheat/mod execution keep re-verifying from a fresh
 /// [`game_identity::GameIdentityReport`].
 pub mod verified_identity_cache;
+
+/// One read-only view joining the live identity report, cached verified facts
+/// and saved DAT matches under one freshness rule. Never an authorization.
+pub mod game_identity_view;
 
 #[derive(Debug)]
 pub enum ArchiveFsError {
@@ -4825,7 +4863,16 @@ impl Archive {
                         loose_cartridge::LooseCartridge::IdenticalCopy { .. }
                     )))
             .then_some(ArchiveKind::DirectGameImage)?,
-            None => archive_kind_in_root(path, &source_root)?,
+            // An ISO already in the library keeps its row when a disc sheet
+            // that names it turns up.
+            None => archive_kind_in_root(path, &source_root).or_else(|| {
+                (keep_catalogued_copy
+                    && path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("iso")))
+                .then(|| archive_kind(path))
+                .flatten()
+            })?,
         };
         let metadata = fs::symlink_metadata(path)
             .ok()
@@ -4885,6 +4932,21 @@ impl Archive {
                             identity.inspection_problems.push(problem);
                         }
                         Err(_) => {}
+                    }
+                }
+                // A floppy image shared by several computers that names exactly
+                // one of them.
+                if kind == ArchiveKind::DirectGameImage && metadata.is_some() {
+                    match ipf_info::read_ipf_platforms(path) {
+                        Ok(Some(named)) => {
+                            if let [Some(platform)] = named[..] {
+                                identity.platform = Some(platform.into());
+                                identity.platform_provenance =
+                                    Some(PlatformProvenance::HeaderIdentity);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(problem) => identity.inspection_problems.push(problem.to_string()),
                     }
                 }
                 if path
@@ -4966,14 +5028,16 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
             "hdf" | "hdfx" => amiga_disk::inspect_amiga_image(path)
                 .is_ok()
                 .then_some(ArchiveKind::DirectGameImage),
-            // A loose CUE sheet is one PlayStation disc entry - its referenced
-            // files stay companions - only where folder evidence already says
-            // PlayStation and the sheet and every file it needs pass the
-            // strict inspector. Other platforms' sheets are unchanged: still
-            // not catalogued.
-            "cue" => (is_playstation_location(path, source_root)
-                && ingestion::ps1_cue_disc::inspect_ps1_cue_disc(path).is_ok())
-            .then_some(ArchiveKind::DirectGameImage),
+            // A loose CUE or GDI sheet is one disc entry - its referenced
+            // files stay companions - only where folder evidence already
+            // names a listed disc system and the sheet and every file it
+            // needs pass that system's strict inspector. Other platforms'
+            // sheets are still not catalogued.
+            "cue" | "gdi" => disc_sheet_platform(path, source_root, &extension)
+                .is_some_and(|platform| {
+                    ingestion::disc_sheet::inspect_disc_sheet(path, platform).is_ok()
+                })
+                .then_some(ArchiveKind::DirectGameImage),
             _ => ingestion::discovery::inspect_spectrum_media(path, source_root).and_then(|item| {
                 let kind = if item.content == Some(ingestion::ContentKind::GameplayRecording) {
                     ArchiveKind::PreservationRecording
@@ -4989,6 +5053,18 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     // `famibox/0.prg`). A folder naming a system that has no `.prg` media is a
     // positive refusal, exactly like the `.gen` rule below.
     if extension == "prg" && folder_refuses_commodore_program(path, source_root) {
+        return None;
+    }
+    if extension == "zip" && is_amiga_firmware_zip(path, source_root) {
+        return None;
+    }
+    // A disc's own track (a GDI's `track03.iso`, say) is never a second game.
+    if extension == "iso"
+        && ["cue", "gdi"]
+            .iter()
+            .filter_map(|sheet| disc_sheet_platform(path, source_root, sheet))
+            .any(|platform| ingestion::disc_sheet::is_listed_discs_track(path, platform))
+    {
         return None;
     }
     if let Some(kind) = archive_kind(path) {
@@ -5026,6 +5102,40 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     }
     let header_match = !nested_match && !source_root_match && has_mega_drive_cartridge_header(path);
     (nested_match || source_root_match || header_match).then_some(ArchiveKind::MegaDriveRom)
+}
+
+/// A catalogue's `[BIOS]` ZIP in an Amiga folder that holds only ROM chips (a
+/// Kickstart or bootstrap): firmware, never a game. Anything that cannot be
+/// read stays listed.
+fn is_amiga_firmware_zip(path: &Path, source_root: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("[BIOS] "))
+        && in_amiga_folder(path, source_root)
+        && game_identity::open_read_only_regular(path, &safe_read::TrustedRoots::none())
+            .ok()
+            .and_then(|file| zip_open::open_zip(file).ok())
+            .is_some_and(|archive| {
+                !archive.is_empty()
+                    && archive.file_names().all(|name| {
+                        name.is_ok_and(|name| {
+                            Path::new(name.as_ref())
+                                .extension()
+                                .is_some_and(|extension| extension.eq_ignore_ascii_case("rom"))
+                        })
+                    })
+            })
+}
+
+/// Whether the file's folder (or the source root) is named for the Amiga.
+fn in_amiga_folder(path: &Path, source_root: &Path) -> bool {
+    detect_platform_from_folder_alias_with_match(path, source_root)
+        .is_some_and(|(platform, _)| platform == "Amiga")
+        || source_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(folder_platform_alias)
+            == Some("Amiga")
 }
 
 /// Whether the nearest folder (or the source root) names a platform whose
@@ -6018,6 +6128,24 @@ impl RatarmountBackend {
             ratarmount_bin: ratarmount_bin.into(),
         }
     }
+
+    /// Mounts `archive` for one launch. The index stays in memory, so nothing
+    /// is ever written beside the archive.
+    pub(crate) fn mount_for_play(&self, archive: &Path, mount_path: &Path) -> Result<()> {
+        run_command_os(
+            &self.ratarmount_bin,
+            &[
+                "--index-file".as_ref(),
+                ":memory:".as_ref(),
+                // Kernel-enforced: ratarmount alone accepts an open for
+                // writing and only fails the write.
+                "-o".as_ref(),
+                "ro".as_ref(),
+                archive.as_os_str(),
+                mount_path.as_os_str(),
+            ],
+        )
+    }
 }
 
 pub struct ArchiveMountSession {
@@ -6179,6 +6307,10 @@ pub struct ArchiveScanner<'a> {
     /// Nested mounts whose cached observations may be reused (see
     /// [`ArchiveScanner::with_trusted_nested_areas`]).
     trusted_nested_areas: Vec<PathBuf>,
+    /// The disc sheets and ISOs already in the library, and whether each is
+    /// present (see
+    /// [`ArchiveScanner::with_listed_discs`]).
+    listed_discs: HashMap<PathBuf, bool>,
 }
 
 // v2 records that stable direct-media classifications are reusable under the
@@ -6510,7 +6642,16 @@ impl<'a> ArchiveScanner<'a> {
         Self {
             config,
             trusted_nested_areas: Vec::new(),
+            listed_discs: HashMap::new(),
         }
+    }
+
+    /// The disc sheets and ISOs already in the library, each with whether it
+    /// is present (not marked Missing). They keep their rows;
+    /// a file that is one disc with them never becomes a second game.
+    pub(crate) fn with_listed_discs(mut self, listed: HashMap<PathBuf, bool>) -> Self {
+        self.listed_discs = listed;
+        self
     }
 
     /// Nested mounts the caller has proven to be the same trusted mount as
@@ -6866,8 +7007,9 @@ impl<'a> ArchiveScanner<'a> {
                     // or a cartridge header corroborates them, so one that was
                     // skipped was skipped for an ambiguous platform - not
                     // because the extension is unsupported.
-                    let refused_playstation_sheet = extension.as_deref() == Some("cue")
-                        && is_playstation_location(&path, source_root);
+                    let refused_sheet = extension
+                        .as_deref()
+                        .is_some_and(|e| disc_sheet_platform(&path, source_root, e).is_some());
                     // The structural inspector's own refusal decides a Spectrum
                     // file's reason, so an unsupported variant or a
                     // size-only lookalike is never reported as corrupt.
@@ -6907,7 +7049,7 @@ impl<'a> ArchiveScanner<'a> {
                         // compatibility; per-item reasons remain distinct.
                         discovery.skipped_unsupported_extension += 1;
                         SkipReason::UnsupportedVariant
-                    } else if refused_playstation_sheet
+                    } else if refused_sheet
                         || extension
                             .as_deref()
                             .is_some_and(media_registry::requires_spectrum_structure)
@@ -7093,6 +7235,7 @@ impl<'a> ArchiveScanner<'a> {
             // trusted from the cache.
             if fingerprint.non_archive_kind.is_none()
                 && !platform_assignment_needs_re_evaluation(path, fingerprint)
+                && !row_predates_amiga_media_checks(path, source_root, fingerprint)
                 && fingerprint.cache_version == SCAN_CACHE_VERSION
                 && fingerprint.scanner_version == SCANNER_VERSION
                 && fingerprint.parser_version == ARCHIVE_PARSER_VERSION
@@ -7170,7 +7313,18 @@ impl<'a> ArchiveScanner<'a> {
                     already_catalogued,
                 )
             }
-            None => Archive::from_path_in_root(path, source_root),
+            None => Archive::from_path_in_root_with_loose(
+                path,
+                source_root,
+                None,
+                self.listed_discs.contains_key(path),
+            )
+            .filter(|archive| {
+                let platform = archive.identity.platform.as_deref().unwrap_or_default();
+                !ingestion::disc_sheet::twin_of_listed(path, platform, &|sheet| {
+                    self.listed_discs.get(sheet).copied()
+                })
+            }),
         };
         *loose_verdict = loose;
         if archive.is_none()
@@ -7266,6 +7420,42 @@ const CONTAINER_DIRECTORY_SUFFIXES: &[&str] = &[".ngage"];
 const SHARED_SIGNATURE_RE_EVALUATION_EXTENSIONS: &[&str] = &[
     "md", "gen", "bin", "68k", "32x", "smd", "iso", "img", "sms", "gg", "tap", "tzx", "cdt", "min",
 ];
+
+/// Whether a cached library row may predate the IPF `INFO`-record check or
+/// the Amiga `[BIOS]` firmware exclusion, so a rescan of a library scanned
+/// before them must look at the file again rather than reuse the row.
+///
+/// Targeted, like [`platform_assignment_needs_re_evaluation`], instead of a
+/// scanner-version bump: only these files are re-read.
+/// - An `.ipf` whose platform did not come from its own header. Once the
+///   header named one machine the row says so (`HeaderIdentity`) and is
+///   reused; an image whose header names several or none is re-read, which
+///   costs one 108-byte read.
+/// - A `[BIOS] ` ZIP in an Amiga folder still listed as a game: the new
+///   check decides whether it is firmware.
+fn row_predates_amiga_media_checks(
+    path: &Path,
+    source_root: &Path,
+    fingerprint: &ScanFingerprint,
+) -> bool {
+    let Some(extension) = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return false;
+    };
+    match extension.as_str() {
+        "ipf" => fingerprint.platform_provenance != Some(PlatformProvenance::HeaderIdentity),
+        "zip" => {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("[BIOS] "))
+                && in_amiga_folder(path, source_root)
+        }
+        _ => false,
+    }
+}
 
 fn platform_assignment_needs_re_evaluation(path: &Path, fingerprint: &ScanFingerprint) -> bool {
     fingerprint.platform_provenance == Some(PlatformProvenance::RegistryDetector)
@@ -7930,19 +8120,30 @@ fn folder_platform_alias(segment: &str) -> Option<&'static str> {
 /// components from the archive's nearest containing folder upward to and
 /// including `source_root` - the nearest matching folder wins. Nothing outside
 /// `source_root` participates, and the archive's own filename is excluded.
-/// Whether the folder holding `path`, or the configured source root itself,
-/// names PlayStation - the same folder evidence platform detection uses.
-fn is_playstation_location(path: &Path, source_root: &Path) -> bool {
+/// The disc system the folder holding `path` (or the source root) names, when
+/// that system lists loose sheets of this extension - the same folder
+/// evidence platform detection uses.
+pub(crate) fn disc_sheet_platform(
+    path: &Path,
+    source_root: &Path,
+    extension: &str,
+) -> Option<&'static str> {
+    let lists = |platform: &&'static str| ingestion::disc_sheet::lists_sheet(platform, extension);
     detect_platform_from_folder_alias_with_match(path, source_root)
-        .is_some_and(|(platform, _)| platform == "PSX")
-        || source_root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(folder_platform_alias)
-            == Some("PSX")
+        .map(|(platform, _)| platform)
+        .filter(lists)
+        .or_else(|| {
+            // Historical rule: a PlayStation root overrides other folders.
+            source_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(folder_platform_alias)
+                .filter(|platform| *platform == "PSX")
+                .filter(lists)
+        })
 }
 
-fn detect_platform_from_folder_alias_with_match(
+pub(crate) fn detect_platform_from_folder_alias_with_match(
     path: &Path,
     source_root: &Path,
 ) -> Option<(&'static str, String)> {
@@ -10030,9 +10231,18 @@ fn path_is_under(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
+/// Ordinary unmounts, in the order tried: never lazy, never forced.
+const UNMOUNT_COMMANDS: [(&str, &[&str]); 3] = [
+    ("fusermount3", &["-u"]),
+    ("fusermount", &["-u"]),
+    ("umount", &[]),
+];
+
 fn unmount_path(path: &Path) -> Result<()> {
-    for program in ["fusermount3", "fusermount", "umount"] {
-        match run_command(program, &[path]) {
+    for (program, options) in UNMOUNT_COMMANDS {
+        let mut args: Vec<&std::ffi::OsStr> = options.iter().map(AsRef::as_ref).collect();
+        args.push(path.as_os_str());
+        match run_command_os(program, &args) {
             Ok(()) => return Ok(()),
             Err(ArchiveFsError::ExternalCommand { .. }) => continue,
             Err(ArchiveFsError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {

@@ -11,7 +11,7 @@
 //! The page states loudly that planning changes nothing until the user
 //! approves, and never offers Apply for conflicts, blocked or unknown entries.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
@@ -70,6 +70,9 @@ pub(crate) struct RomOrganisationPageState {
     /// Source paths the user has approved (checked) for apply.
     approved: BTreeSet<String>,
     filter: Option<OrganisationStatus>,
+    /// Verified Rename (a scoped preview): the row filter is one of the six
+    /// result groups instead of a plan status.
+    group_filter: Option<scope::RenameGroup>,
     applied: Option<archivefs_core::dat::rename_apply::RenameTransaction>,
     applied_journal: PathBuf,
     /// Set when the data folder (and so the journal folder) could not be
@@ -89,6 +92,9 @@ pub(crate) struct RomOrganisationPageState {
     error: Option<String>,
     /// This error follows a run that may have changed files (not a plain refusal).
     error_after_changes: bool,
+    /// Why the held Undo cannot start as its files stand now (a disc set that
+    /// is not whole): Undo is then not offered until it is checked again.
+    undo_not_ready: Option<String>,
     /// The last apply stopped at a safe point because it was cancelled.
     stopped: bool,
     /// Set when the user asked to apply; holds the count awaiting a typed
@@ -145,6 +151,9 @@ pub(crate) struct RomOrganisationPageState {
     plan_page: usize,
     /// D2: the person ticked "also apply the changes the filter hides".
     include_hidden_rows: bool,
+    /// Which RetroArch playlists, ES-DE gamelists and RomM records list the
+    /// previewed games (read at Preview; display only).
+    external_listing: external::ExternalListing,
 }
 
 /// Result rows drawn per page. The rest of a large preview is never laid out.
@@ -263,6 +272,7 @@ impl RomOrganisationPageState {
             advanced_r2_selected: false,
             approved: BTreeSet::new(),
             filter: None,
+            group_filter: None,
             applied: None,
             applied_journal,
             applied_journal_unavailable: applied_journal_unavailable.clone(),
@@ -271,6 +281,7 @@ impl RomOrganisationPageState {
             last_rollback: None,
             quarantined_undo: None,
             error_after_changes: false,
+            undo_not_ready: None,
             // Shown as soon as the page opens, not only when an action is refused.
             error: applied_journal_unavailable,
             stopped: false,
@@ -291,6 +302,7 @@ impl RomOrganisationPageState {
             saved_checks: Default::default(),
             plan_page: 0,
             include_hidden_rows: false,
+            external_listing: Default::default(),
         }
     }
 }
@@ -433,6 +445,7 @@ impl RomOrganisationPageState {
     fn begin_outcome(&mut self) {
         self.error = None;
         self.error_after_changes = false;
+        self.undo_not_ready = None;
         self.result_message = None;
         self.result_complete = false;
         self.last_rollback = None;
@@ -942,6 +955,43 @@ impl RomOrganisationPageState {
             .suggested()
             .map(|entry| entry.source_path.to_string_lossy().into_owned())
             .collect();
+        // Which other libraries list these games, read only. A test build
+        // never reads the user's own playlists, gamelists or RomM records.
+        self.external_listing = Default::default();
+        if !cfg!(test)
+            && external_references_note(plan.mode).is_some()
+            && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        {
+            progress.phase(
+                "Checking RetroArch playlists, ES-DE and RomM",
+                "steps",
+                None,
+            );
+            progress.flush();
+            let games = plan
+                .suggested()
+                .map(|entry| entry.source_path.clone())
+                .collect();
+            self.external_listing = external::ExternalListing::read(
+                &games,
+                &home,
+                self.effective_root().as_deref(),
+                &RommTitles::new(load_romm_cache().as_ref()),
+                &stop,
+            );
+            let moves: BTreeMap<PathBuf, PathBuf> = plan
+                .suggested()
+                .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
+                .collect();
+            self.external_listing
+                .add_es_de_folder_alternatives(&moves, &home);
+            if let Some(cache) = load_romm_cache() {
+                self.external_listing.add_romm_predictions(&moves, &cache);
+            }
+            if stop() {
+                return false;
+            }
+        }
         self.name_choices = name_choices;
         self.plan = Some(plan);
         self.error = None;
@@ -961,7 +1011,7 @@ impl RomOrganisationPageState {
             .filter(|entry| {
                 self.approved
                     .contains(entry.source_path.to_string_lossy().as_ref())
-                    && !self.filter.is_none_or(|f| entry.status == f)
+                    && !self.shows(entry)
             })
             .count()
     }
@@ -971,7 +1021,7 @@ impl RomOrganisationPageState {
         let Some(plan) = &self.plan else { return };
         let hidden: Vec<String> = plan
             .suggested()
-            .filter(|entry| !self.filter.is_none_or(|f| entry.status == f))
+            .filter(|entry| !self.shows(entry))
             .map(|entry| entry.source_path.to_string_lossy().into_owned())
             .collect();
         for path in hidden {
@@ -1016,7 +1066,34 @@ impl RomOrganisationPageState {
         self.persist_approved_set();
     }
 
+    /// The one result group of a row (verified Rename's classification).
+    pub(crate) fn group_of(&self, entry: &OrganisationPlanEntry) -> scope::RenameGroup {
+        let check = self
+            .saved_checks
+            .get(&entry.source_path)
+            .copied()
+            .unwrap_or(scope::SavedCheck::Missing);
+        scope::rename_group(entry, self.name_choices.get(&entry.source_path), check)
+    }
+
+    /// Whether the current filter shows this row: the single predicate for
+    /// the row list, hidden approvals and the Apply confirmation.
+    pub(crate) fn shows(&self, entry: &OrganisationPlanEntry) -> bool {
+        match self.group_filter {
+            Some(group) => self.group_of(entry) == group,
+            None => self.filter.is_none_or(|f| entry.status == f),
+        }
+    }
+
+    /// Filter verified Rename's rows to one result group (or all).
+    pub(crate) fn set_group_filter(&mut self, group: Option<scope::RenameGroup>) {
+        self.filter = None;
+        self.group_filter = group;
+        self.plan_page = 0;
+    }
+
     pub(crate) fn set_filter(&mut self, filter: Option<OrganisationStatus>) {
+        self.group_filter = None;
         self.filter = filter;
     }
 
@@ -1184,6 +1261,16 @@ impl RomOrganisationPageState {
         >,
         transaction: archivefs_core::dat::rename_apply::RenameTransaction,
     ) {
+        // RetroArch playlists follow what this Apply moved (in full or in
+        // part). Never part of the Apply: a playlist failure is only reported.
+        let moved = match &result {
+            Ok(outcome) => &outcome.transaction,
+            Err(_) => &transaction,
+        };
+        let home = (!cfg!(test))
+            .then(archivefs_core::dat::rom_organisation::playlist_follow::home_folder)
+            .flatten();
+        let playlists = playlists_follow_apply(home.as_deref(), &self.applied_journal, moved);
         match result {
             Ok(outcome) => {
                 // Undo is offered only when something may have changed on disk;
@@ -1194,7 +1281,10 @@ impl RomOrganisationPageState {
                     self.applied = Some(outcome.transaction.clone());
                 }
                 let (message, complete) = apply_result_report(self.mode, &outcome.summary);
-                self.result_message = Some(message);
+                self.result_message = Some(match &playlists {
+                    Some(line) => format!("{message} {line}"),
+                    None => message,
+                });
                 self.result_complete = complete;
                 // Files or links changed on disk: list them again, so the
                 // next preview starts from where they are now.
@@ -1220,7 +1310,10 @@ impl RomOrganisationPageState {
                     self.applied = Some(transaction);
                     self.error_after_changes = true;
                 }
-                self.error = Some(error.to_string());
+                self.error = Some(match &playlists {
+                    Some(line) => format!("{error} {line}"),
+                    None => error.to_string(),
+                });
             }
         }
     }
@@ -1271,7 +1364,7 @@ impl RomOrganisationPageState {
             && held_needs_recovery(held)
         {
             self.error = Some(format!(
-                "Transaction {} still needs recovery and holds this page. Resolve it first, then open {id} from History. Nothing was changed.",
+                "Transaction {} still needs recovery and holds this page. Nothing was changed. To resolve it, press Undo on this page: it retries only what is still in place and names any file that stops it. Put that file right and press Undo again. Then open {id} from History.",
                 held.transaction_id
             ));
             return;
@@ -1317,7 +1410,17 @@ impl RomOrganisationPageState {
             }
             return;
         }
+        self.undo_not_ready = organisation::disc_sets_not_ready_to_undo(&opened);
         self.applied = Some(opened);
+    }
+
+    /// Looks again at whether the held Undo could start. Changes nothing.
+    fn recheck_undo_ready(&mut self) {
+        self.undo_not_ready = self
+            .applied
+            .as_ref()
+            .and_then(archivefs_core::dat::rom_organisation::disc_sets_not_ready_to_undo);
+        self.reveal = true;
     }
 
     /// Rolls back the last applied transaction.
@@ -1337,6 +1440,7 @@ impl RomOrganisationPageState {
                 Some("There is no applied organisation to undo. Nothing was changed.".into());
             return;
         };
+        let before = transaction.clone();
         let journal = self.applied_journal.clone();
         let Some(master_root) = self.effective_root() else {
             self.applied = Some(transaction);
@@ -1352,6 +1456,19 @@ impl RomOrganisationPageState {
             &master_root,
         ) {
             Ok(outcome) => {
+                // RetroArch playlists follow what this Undo put back. Never
+                // part of the Undo: a playlist failure is only reported.
+                let playlists = {
+                    use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+                    let home = (!cfg!(test)).then(follow::home_folder).flatten();
+                    follow::follow_in_home(
+                        home.as_deref(),
+                        &journal,
+                        &[transaction.transaction_id.as_str()],
+                        follow::FollowKind::Undo,
+                        &follow::undone_moves(&before, &transaction),
+                    )
+                };
                 let dirs = outcome.directories_removed.len();
                 // Complete only when the engine and the journal agree.
                 let fully = matches!(
@@ -1386,6 +1503,10 @@ impl RomOrganisationPageState {
                          ({dirs} empty platform director(ies) removed)."
                     )
                 });
+                if let (Some(line), Some(message)) = (&playlists, self.result_message.as_mut()) {
+                    message.push(' ');
+                    message.push_str(line);
+                }
                 if fully {
                     self.last_rollback = Some(transaction);
                     self.plan = None;
@@ -1414,9 +1535,12 @@ impl RomOrganisationPageState {
                 )
                 .and_then(|path| archivefs_core::dat::rename_apply::read_journal(&path).ok())
                 .filter(|recorded| recorded.transaction_id == transaction.transaction_id);
+                let refused_untouched = transaction == before && recorded.as_ref() == Some(&before);
                 self.applied = Some(recorded.unwrap_or(transaction));
                 self.error = Some(error);
-                self.error_after_changes = true;
+                // A refusal that left the journal exactly as it was started
+                // nothing, so it must not read as a half-finished Undo.
+                self.error_after_changes = !refused_untouched;
             }
         }
     }
@@ -1466,12 +1590,42 @@ fn held_needs_recovery(transaction: &archivefs_core::dat::rename_apply::RenameTr
             .entries
             .iter()
             .any(|entry| !matches!(entry.state, EntryState::Applied | EntryState::Skipped)),
+        // Every file is at one place or the other, recorded, and History can
+        // open the rest again: nothing here is lost or in flight.
+        TransactionState::RollingBack | TransactionState::RollbackFailed => {
+            transaction.entries.iter().any(|entry| {
+                !matches!(
+                    entry.state,
+                    EntryState::Applied | EntryState::RolledBack | EntryState::Skipped
+                )
+            })
+        }
         _ => true,
     }
 }
 
 /// Whether any entry may have left the source or any platform directory was
 /// created, so an Undo handle must be kept.
+/// The RetroArch playlist step after a bulk Apply: playlists under `home`
+/// that list a file this transaction moved are pointed at its new path, and
+/// the change is recorded for History beside `journal` under the
+/// transaction's id. Returns the line for the outcome message, if any.
+/// `home` is `None` in tests, so they never touch real playlists.
+fn playlists_follow_apply(
+    home: Option<&Path>,
+    journal: &Path,
+    transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
+) -> Option<String> {
+    use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+    follow::follow_in_home(
+        home,
+        journal,
+        &[transaction.transaction_id.as_str()],
+        follow::FollowKind::Follow,
+        &follow::applied_moves(transaction),
+    )
+}
+
 fn transaction_may_have_changed_disk(
     transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
 ) -> bool {
@@ -2155,10 +2309,34 @@ pub(crate) fn undo_availability(status: OrganisationStatus) -> &'static str {
     }
 }
 
+/// A file name that is itself an archive (a nested container).
+fn is_container_name(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .as_deref(),
+        Some("zip" | "7z" | "rar")
+    )
+}
+
+/// Shown with every archive renamed by its verified game name.
+pub(crate) const ARCHIVE_RENAME_NOTE: &str = "The archive holds one verified game (every game file in it matched that one game exactly), so it takes the game's catalogue name. Only the archive's own name changes; nothing inside it is touched.";
+
 /// The owner's rule (S1, 2026-11-16): a verified catalogue name wins; RomM is
 /// the fallback; otherwise the file keeps its name. A catalogue name is used
-/// only when it names a file of the same kind (same extension): a match made
-/// through an archive member never renames the archive here.
+/// only when it names a file of the same kind (same extension).
+///
+/// Archives (owner decision 2026-11-26): an outer ZIP is renamed to the
+/// verified catalogue *game* name, keeping its own extension, when its saved
+/// check matched it through its members. That provenance is recorded only
+/// when the check read the whole archive and every member is safe and is the
+/// same single, exactly matched game (a one-file game, or a complete
+/// multi-file set; never a partial set, several games, ambiguity or a nested
+/// archive: `library_identity_projection::parent_representative_member`).
+/// Weak evidence and RomM never rename an archive, and the contents are
+/// never touched: only the outer file's name changes. Other containers
+/// (7z, RAR) keep their name. This is the one rule for single-game Rename,
+/// bulk Rename, preview and Apply.
 pub(crate) fn choose_name(
     dat: archivefs_core::VerifiedDatName,
     romm: Option<String>,
@@ -2171,17 +2349,51 @@ pub(crate) fn choose_name(
     };
     let mut skipped_archive = false;
     let dat_refusal = match dat {
+        V::Usable {
+            through_archive_member: true,
+            game_name,
+            dat_source_id,
+            rom_name,
+        } if extension(source).as_deref() == Some("zip")
+            && !is_container_name(Path::new(&rom_name)) =>
+        {
+            // The source's own extension text, as written (".zip" or ".ZIP").
+            let own = source
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let note = romm.as_ref().map(|romm| {
+                format!("RomM suggests '{romm}'; the verified catalogue name is used instead")
+            });
+            return NameChoice {
+                name: Some(format!("{game_name}.{own}")),
+                source: NameSource::VerifiedDat {
+                    catalogue: dat_source_id,
+                },
+                note: Some(match note {
+                    Some(romm) => format!("{ARCHIVE_RENAME_NOTE} {romm}"),
+                    None => ARCHIVE_RENAME_NOTE.to_string(),
+                }),
+                skipped_archive: false,
+            };
+        }
         // Recorded provenance, not an extension guess: a member's name never
-        // renames its archive, even when the member is itself a .zip.
+        // renames a 7z or RAR archive.
         V::Usable {
             through_archive_member: true,
             rom_name,
             ..
         } => {
             skipped_archive = true;
-            Some(format!(
-                "the catalogue matched '{rom_name}', a file inside this archive; archives are not renamed with an inner file's name"
-            ))
+            Some(if is_container_name(Path::new(&rom_name)) {
+                format!(
+                    "the catalogue matched '{rom_name}', an archive inside this archive; an archive is never renamed after an archive it holds"
+                )
+            } else {
+                format!(
+                    "the catalogue matched '{rom_name}', a file inside this archive; only ZIP archives are renamed with their verified game's name"
+                )
+            })
         }
         V::Usable {
             rom_name,
@@ -2371,6 +2583,8 @@ impl NameResolver {
 pub(crate) struct RommTitles {
     by_path: std::collections::HashMap<PathBuf, (usize, String)>,
     by_provider: std::collections::HashMap<String, (usize, String)>,
+    /// Every record's EmuWiz and provider path, titled or not.
+    listed: std::collections::HashSet<PathBuf>,
 }
 
 impl RommTitles {
@@ -2379,6 +2593,8 @@ impl RommTitles {
     ) -> Self {
         let mut titles = Self::default();
         for (index, record) in cache.into_iter().flat_map(|c| c.records.iter()).enumerate() {
+            titles.listed.extend(record.archivefs_path.clone());
+            titles.listed.insert(PathBuf::from(&record.provider_path));
             let Some(title) = record.title.clone() else {
                 continue;
             };
@@ -2394,6 +2610,19 @@ impl RommTitles {
                 .or_insert((index, title));
         }
         titles
+    }
+
+    /// Whether any RomM record names this file, with or without a title.
+    pub(crate) fn lists(&self, source: &Path) -> bool {
+        self.listed.contains(source)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listing_for_test(paths: &[&Path]) -> Self {
+        Self {
+            listed: paths.iter().map(|path| path.to_path_buf()).collect(),
+            ..Self::default()
+        }
     }
 
     pub(crate) fn name_for(&self, source: &Path) -> Option<String> {
@@ -2514,6 +2743,38 @@ pub(crate) fn show_rom_organisation_page(ui: &mut egui::Ui, state: &mut RomOrgan
             RomOrganisationPageAction::OpenHistory => {}
             RomOrganisationPageAction::OpenGames => {}
         }
+    }
+}
+
+/// Why a source scan stopped early, in words: the first reason, and how many
+/// more the details list.
+fn scan_stop_reasons(reasons: &[String]) -> String {
+    match reasons {
+        [] => String::new(),
+        [only] => only.trim_end_matches('.').to_string(),
+        [first, rest @ ..] => format!(
+            "{}; {} more in the details",
+            first.trim_end_matches('.'),
+            rest.len()
+        ),
+    }
+}
+
+/// What renaming or moving files does not update outside EmuWiz, as the
+/// one-game Rename preview says. Links leave the originals where they are.
+pub(crate) fn external_references_note(mode: OrganisationMode) -> Option<&'static str> {
+    match mode {
+        OrganisationMode::RenameInPlace
+        | OrganisationMode::MoveRealFile
+        | OrganisationMode::OrganiseSymlinkOnly => Some(
+            "RetroArch playlists that list the old file names are updated to the new ones \
+             (not while RetroArch is open; a backup of each is kept), and back again on Undo. \
+             ES-DE gamelists follow the same way, and a game moved to another system takes \
+             its ES-DE entry with it (not while ES-DE may be open); so do its ES-DE covers, \
+             screenshots and videos (renamed, never overwritten). RomM is not told: it catches up at its \
+             next scan of the system.",
+        ),
+        OrganisationMode::BuildLinkedLibrary => None,
     }
 }
 
@@ -2969,7 +3230,7 @@ fn show_rom_organisation_page_with_options(
             ui.label(
                 egui::RichText::new(format!(
                     "Not every game was found: the scan stopped early ({}). Apply stays off until a complete scan. Narrow the source folders or rescan.",
-                    state.source_scan_incomplete.len()
+                    scan_stop_reasons(&state.source_scan_incomplete)
                 ))
                 .color(theme::warning(ui)),
             );
@@ -3029,6 +3290,7 @@ fn show_rom_organisation_page_with_options(
                 ui,
                 transaction,
                 !state.advanced_r2_selected
+                    && state.undo_not_ready.is_none()
                     && archivefs_core::dat::rom_organisation::undo_blocker(transaction).is_none(),
             );
         }
@@ -3101,6 +3363,28 @@ fn show_rom_organisation_page_with_options(
     }
     if state.applied.is_some()
         && undo_blocker.is_none()
+        && let Some(reason) = state.undo_not_ready.clone()
+    {
+        widgets::banner(
+            ui,
+            "Undo is not available yet",
+            &reason,
+            widgets::StatusTone::Blocked,
+        );
+        if widgets::action_button(
+            ui,
+            "Check again",
+            widgets::ActionStyle::Secondary,
+            !async_busy,
+        )
+        .clicked()
+        {
+            state.recheck_undo_ready();
+        }
+    }
+    if state.applied.is_some()
+        && undo_blocker.is_none()
+        && state.undo_not_ready.is_none()
         && !state.advanced_r2_selected
         && widgets::action_button(
             ui,
@@ -3120,7 +3404,11 @@ fn show_rom_organisation_page_with_options(
     }
     if state.pending_undo {
         match state.applied.as_ref() {
-            Some(transaction) if undo_blocker.is_none() && !state.advanced_r2_selected => {
+            Some(transaction)
+                if undo_blocker.is_none()
+                    && state.undo_not_ready.is_none()
+                    && !state.advanced_r2_selected =>
+            {
                 let confirmed = show_undo_confirmation(
                     ui,
                     transaction,
@@ -3521,37 +3809,15 @@ fn show_plan(
         // needs attention, using only the plan's own existing statuses.
         ui.horizontal_wrapped(|ui| {
             if let Some(groups) = &groups {
-                let count = |group| groups.get(&group).copied().unwrap_or(0);
-                let unverified = count(scope::RenameGroup::NeedsVerification)
-                    + count(scope::RenameGroup::NoCatalogueMatch);
-                let blocked = count(scope::RenameGroup::Blocked);
-                widgets::status_badge(
-                    ui,
-                    format!(
-                        "{} already correct",
-                        count(scope::RenameGroup::AlreadyCorrect)
-                    ),
-                    widgets::StatusTone::Success,
-                );
-                widgets::status_badge(
-                    ui,
-                    format!("{} will change", count(scope::RenameGroup::Ready)),
-                    widgets::StatusTone::Info,
-                );
-                widgets::status_badge(
-                    ui,
-                    format!("{unverified} need verification or have no catalogue match"),
-                    widgets::StatusTone::Pending,
-                );
-                widgets::status_badge(
-                    ui,
-                    format!("{blocked} blocked"),
-                    if blocked == 0 {
-                        widgets::StatusTone::Success
-                    } else {
-                        widgets::StatusTone::Blocked
-                    },
-                );
+                // The six result groups, as the filter and the rows use them.
+                for group in scope::RenameGroup::ALL {
+                    let count = groups.get(&group).copied().unwrap_or(0);
+                    widgets::status_badge(
+                        ui,
+                        format!("{}: {count}", group.label()),
+                        scope_group_tone(group, count),
+                    );
+                }
             } else if quick_only {
                 widgets::status_badge(
                     ui,
@@ -3631,31 +3897,68 @@ fn show_plan(
     let entries: Vec<&OrganisationPlanEntry> = plan
         .entries
         .iter()
-        .filter(|entry| state.filter.is_none_or(|f| entry.status == f))
+        .filter(|entry| state.shows(entry))
         .collect();
+    // Verified Rename: each row's status is its result group, from the same
+    // classification as the counts and filters (owner 2026-11-26).
+    let row_groups: Option<std::collections::HashMap<PathBuf, scope::RenameGroup>> =
+        state.uses_scope().then(|| {
+            entries
+                .iter()
+                .map(|entry| (entry.source_path.clone(), state.group_of(entry)))
+                .collect()
+        });
 
     // Both pages show the filter (D2): rows it hides are never out of sight
     // without saying so.
     {
-        ui.horizontal(|ui| {
-            ui.label("Filter:");
-            let all = state.filter.is_none();
-            if ui.selectable_label(all, "All").clicked() {
-                state.set_filter(None);
-            }
-            for status in [
-                OrganisationStatus::Suggested,
-                OrganisationStatus::AlreadyOrganised,
-                OrganisationStatus::Conflict,
-                OrganisationStatus::Blocked,
-                OrganisationStatus::Unsupported,
-            ] {
-                let selected = state.filter == Some(status);
-                if ui.selectable_label(selected, status.label()).clicked() {
-                    state.set_filter(if selected { None } else { Some(status) });
+        if state.uses_scope() {
+            // Verified Rename: the six result groups, each with the same
+            // count as the summary (one classification).
+            let counts = scope_group_counts(plan, state);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Show:");
+                if ui
+                    .selectable_label(
+                        state.group_filter.is_none(),
+                        format!("All ({})", plan.entries.len()),
+                    )
+                    .clicked()
+                {
+                    state.set_group_filter(None);
                 }
-            }
-        });
+                for group in scope::RenameGroup::ALL {
+                    let count = counts.get(&group).copied().unwrap_or(0);
+                    let selected = state.group_filter == Some(group);
+                    if ui
+                        .selectable_label(selected, format!("{} ({count})", group.label()))
+                        .clicked()
+                    {
+                        state.set_group_filter(if selected { None } else { Some(group) });
+                    }
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Filter:");
+                let all = state.filter.is_none();
+                if ui.selectable_label(all, "All").clicked() {
+                    state.set_filter(None);
+                }
+                for status in [
+                    OrganisationStatus::Suggested,
+                    OrganisationStatus::AlreadyOrganised,
+                    OrganisationStatus::Conflict,
+                    OrganisationStatus::Blocked,
+                    OrganisationStatus::Unsupported,
+                ] {
+                    let selected = state.filter == Some(status);
+                    if ui.selectable_label(selected, status.label()).clicked() {
+                        state.set_filter(if selected { None } else { Some(status) });
+                    }
+                }
+            });
+        }
     }
     ui.add_space(4.0);
     let pages = entries.len().div_ceil(PLAN_PAGE_ROWS).max(1);
@@ -3716,11 +4019,19 @@ fn show_plan(
                     ui,
                     if quick_mame {
                         "MAME tools"
+                    } else if let Some(group) =
+                        row_groups.as_ref().and_then(|g| g.get(&entry.source_path))
+                    {
+                        group.label()
                     } else {
                         entry.status.label()
                     },
                     if quick_mame {
                         widgets::StatusTone::Pending
+                    } else if let Some(group) =
+                        row_groups.as_ref().and_then(|g| g.get(&entry.source_path))
+                    {
+                        scope_group_tone(*group, 1)
                     } else {
                         status_tone(entry.status)
                     },
@@ -3776,7 +4087,13 @@ fn show_plan(
                             show_name_choice(ui, name_choices.get(&entry.source_path));
                             ui.label(format!("Identity: Verified by {}", entry.platform_source));
                         }
-                        ui.label(format!("Status: {}", entry.status.label()));
+                        ui.label(format!(
+                            "Status: {}",
+                            row_groups
+                                .as_ref()
+                                .and_then(|g| g.get(&entry.source_path))
+                                .map_or(entry.status.label(), |group| group.label())
+                        ));
                         ui.label(undo_availability(entry.status));
                         if let Some(reason) = &entry.reason {
                             ui.label(
@@ -3915,6 +4232,20 @@ fn show_plan(
             });
         });
     }
+    if suggested > 0
+        && let Some(note) = external_references_note(state.mode)
+    {
+        ui.label(egui::RichText::new(note).color(theme::muted(ui)));
+        let lines = state.external_listing.lines(&state.approved);
+        if !lines.is_empty() {
+            ui.label(
+                egui::RichText::new(external::EXTERNAL_LISTING_HEADING).color(theme::warning(ui)),
+            );
+            for line in lines {
+                ui.label(format!("• {line}"));
+            }
+        }
+    }
     let applyable = suggested > 0 && approved > 0 && state.sources_complete();
     if widgets::action_button(
         ui,
@@ -3950,7 +4281,7 @@ fn show_plan(
             let changes = approved_changes(plan, &state.approved);
             let hidden = changes
                 .iter()
-                .filter(|(entry, _)| !state.filter.is_none_or(|f| entry.status == f))
+                .filter(|(entry, _)| !state.shows(entry))
                 .count();
             ui.label(match &state.scope {
                 Some(scope) if state.uses_scope() => format!("Scope: {}", scope.label()),
@@ -3963,7 +4294,7 @@ fn show_plan(
                 .max_height(260.0)
                 .show_rows(ui, row_height, changes.len(), |ui, range| {
                     for (entry, line) in &changes[range] {
-                        let shown = state.filter.is_none_or(|f| entry.status == f);
+                        let shown = state.shows(entry);
                         ui.label(if shown {
                             line.clone()
                         } else {
@@ -4058,15 +4389,25 @@ fn scope_group_counts(
 ) -> std::collections::BTreeMap<scope::RenameGroup, usize> {
     let mut counts = std::collections::BTreeMap::new();
     for entry in &plan.entries {
-        let check = state
-            .saved_checks
-            .get(&entry.source_path)
-            .copied()
-            .unwrap_or(scope::SavedCheck::Missing);
-        let group = scope::rename_group(entry, state.name_choices.get(&entry.source_path), check);
-        *counts.entry(group).or_insert(0_usize) += 1;
+        *counts.entry(state.group_of(entry)).or_insert(0_usize) += 1;
     }
     counts
+}
+
+/// The badge tone of one result group.
+fn scope_group_tone(group: scope::RenameGroup, count: usize) -> widgets::StatusTone {
+    match group {
+        scope::RenameGroup::Ready => widgets::StatusTone::Info,
+        scope::RenameGroup::AlreadyCorrect => widgets::StatusTone::Success,
+        scope::RenameGroup::NeedsVerification | scope::RenameGroup::NoCatalogueMatch => {
+            widgets::StatusTone::Pending
+        }
+        scope::RenameGroup::Conflict | scope::RenameGroup::Blocked if count == 0 => {
+            widgets::StatusTone::Success
+        }
+        scope::RenameGroup::Conflict => widgets::StatusTone::Warning,
+        scope::RenameGroup::Blocked => widgets::StatusTone::Blocked,
+    }
 }
 
 fn show_scope_result_summary(
@@ -4079,16 +4420,11 @@ fn show_scope_result_summary(
         ui.label(egui::RichText::new("Result").strong());
         for group in scope::RenameGroup::ALL {
             let count = counts.get(&group).copied().unwrap_or(0);
-            let tone = match group {
-                scope::RenameGroup::Ready => widgets::StatusTone::Info,
-                scope::RenameGroup::AlreadyCorrect => widgets::StatusTone::Success,
-                scope::RenameGroup::NeedsVerification | scope::RenameGroup::NoCatalogueMatch => {
-                    widgets::StatusTone::Pending
-                }
-                scope::RenameGroup::Blocked if count == 0 => widgets::StatusTone::Success,
-                scope::RenameGroup::Blocked => widgets::StatusTone::Blocked,
-            };
-            widgets::status_badge(ui, format!("{}: {count}", group.label()), tone);
+            widgets::status_badge(
+                ui,
+                format!("{}: {count}", group.label()),
+                scope_group_tone(group, count),
+            );
         }
         if counts
             .get(&scope::RenameGroup::NeedsVerification)
@@ -4345,6 +4681,121 @@ mod tests {
             "nothing applied, nothing to undo"
         );
         assert!(!state.result_complete());
+    }
+
+    /// B15 (#663): after a bulk Apply, RetroArch playlists follow each file
+    /// that moved, and the change is recorded for History under the
+    /// transaction's id. A file left where it was (a linked library only
+    /// builds a link to it) is never re-pointed. Scratch home only.
+    #[test]
+    fn bulk_apply_points_playlists_at_moved_files_only() {
+        use archivefs_core::dat::rename_apply::model::{
+            EntryState, ObjectIdentity, ObjectKind, TransactionEntry, TransactionOperation,
+        };
+        use archivefs_core::dat::rename_apply::{RenameTransaction, TransactionState};
+        use archivefs_core::dat::rom_organisation::playlist_follow::{load_record, record_folder};
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let lpl_dir = home.join(".config/retroarch/playlists");
+        std::fs::create_dir_all(&lpl_dir).unwrap();
+        let library = temp.path().join("library");
+        let organised = temp.path().join("organised");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&organised).unwrap();
+        // Moved: gone from its old path, present at the new one.
+        let moved_old = library.join("old.nes");
+        let moved_new = organised.join("New (USA).nes");
+        std::fs::write(&moved_new, b"rom").unwrap();
+        // Linked: the file stays, the organised path is a link to it.
+        let linked_old = library.join("kept.nes");
+        let linked_new = organised.join("Kept (USA).nes");
+        std::fs::write(&linked_old, b"rom").unwrap();
+        std::os::unix::fs::symlink(&linked_old, &linked_new).unwrap();
+        let lpl = lpl_dir.join("Nintendo - NES.lpl");
+        let items = serde_json::json!({"version": "1.5", "items": [
+            {"path": moved_old.to_string_lossy(), "label": "A"},
+            {"path": linked_old.to_string_lossy(), "label": "B"},
+        ]});
+        std::fs::write(&lpl, items.to_string()).unwrap();
+        let entry = |from: &Path, to: &Path, operation| TransactionEntry {
+            source_path: from.to_path_buf(),
+            destination_path: to.to_path_buf(),
+            original_basename: from.file_name().unwrap().to_string_lossy().into(),
+            proposed_basename: to.file_name().unwrap().to_string_lossy().into(),
+            identity: ObjectIdentity {
+                size_bytes: 3,
+                modified_unix: 0,
+                kind: ObjectKind::RegularFile,
+                ino: 1,
+                dev: 1,
+                freshness: None,
+            },
+            operation,
+            preflight_passed: true,
+            preflight_failures: Vec::new(),
+            state: EntryState::Applied,
+            failure_reason: None,
+            applied_at_unix: Some(1),
+            rolled_back_at_unix: None,
+            unknown: Default::default(),
+        };
+        let transaction = RenameTransaction {
+            transaction_id: "bulk-1".into(),
+            plan_generation: 1,
+            classifier_version: None,
+            created_at_unix: 0,
+            source_scan_root: library.to_string_lossy().into(),
+            state: TransactionState::Applied,
+            entries: vec![
+                entry(&moved_old, &moved_new, TransactionOperation::RenameMove),
+                entry(
+                    &linked_old,
+                    &linked_new,
+                    TransactionOperation::CreateSymlink {
+                        expected_target: linked_old.clone(),
+                        destination_root: organised.clone(),
+                    },
+                ),
+            ],
+            created_directories: Vec::new(),
+            recovery_resolution: None,
+            recovery_resolved_at_unix: None,
+            unknown: Default::default(),
+        };
+        let journal = temp.path().join("journal");
+        std::fs::create_dir_all(&journal).unwrap();
+
+        let line = playlists_follow_apply(Some(&home), &journal, &transaction);
+        assert!(line.is_some(), "the outcome message says what happened");
+        let record = load_record(&record_folder(&journal), "bulk-1")
+            .unwrap()
+            .expect("recorded for History under the transaction id");
+        assert_eq!(
+            record.events[0].moves,
+            vec![(moved_old.clone(), moved_new.clone())],
+            "only the file that moved is followed"
+        );
+        let listed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&lpl).unwrap()).unwrap();
+        let paths: Vec<&str> = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["path"].as_str().unwrap())
+            .collect();
+        if record.events[0].retroarch_running {
+            // RetroArch open on this machine: nothing is written.
+            assert_eq!(paths[0], moved_old.to_string_lossy());
+        } else {
+            assert_eq!(paths[0], moved_new.to_string_lossy());
+        }
+        assert_eq!(
+            paths[1],
+            linked_old.to_string_lossy(),
+            "the linked file stays listed"
+        );
+        // Tests never touch the person's own playlists.
+        assert_eq!(playlists_follow_apply(None, &journal, &transaction), None);
     }
 
     #[test]
@@ -4938,19 +5389,25 @@ mod tests {
             generation: 1,
             entries,
         };
+        // disk.zip holds one verified game, so it takes the game's name
+        // (owner zip rule 2026-11-26): a verified change, not a RomM fallback
+        // and not a skipped archive.
         assert_eq!(
             name_counts(&plan, &choices),
             NameCounts {
-                dat_changes: 1,
+                dat_changes: 2,
                 dat_already_correct: 1,
-                romm_fallbacks: 2,
-                archives_skipped: 1
+                romm_fallbacks: 1,
+                archives_skipped: 0
             }
         );
     }
 
+    /// Owner zip rule 2026-11-26: a match through a member renames a ZIP to
+    /// the verified game's name (never the member's name); a 7z or RAR, or a
+    /// ZIP whose matched member is itself an archive, keeps its name.
     #[test]
-    fn a_match_through_an_archive_member_never_renames_the_archive() {
+    fn a_match_through_an_archive_member_renames_only_a_zip_and_only_by_game() {
         use archivefs_core::VerifiedDatName as V;
         let member = || V::Usable {
             rom_name: "Lemmings (1991).adf".into(),
@@ -4960,6 +5417,34 @@ mod tests {
         };
         let zip = Path::new("/roms/amiga/lemmings.zip");
         let choice = choose_name(member(), None, zip);
+        assert_eq!(
+            (choice.name.as_deref(), &choice.source),
+            (
+                Some("Lemmings (1991).zip"),
+                &NameSource::VerifiedDat {
+                    catalogue: "tosec-amiga".into()
+                }
+            )
+        );
+        assert!(!choice.skipped_archive);
+        assert!(
+            choice
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("nothing inside it is touched"))
+        );
+        // The verified name wins over RomM, which is only mentioned.
+        let with_romm = choose_name(member(), Some("Lemmings.zip".into()), zip);
+        assert_eq!(with_romm.name.as_deref(), Some("Lemmings (1991).zip"));
+        assert!(
+            with_romm
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("RomM suggests"))
+        );
+        // A 7z keeps its name; RomM is its fallback as before.
+        let seven = Path::new("/roms/amiga/lemmings.7z");
+        let choice = choose_name(member(), None, seven);
         assert_eq!((choice.name, choice.source), (None, NameSource::Original));
         assert!(
             choice
@@ -4968,10 +5453,10 @@ mod tests {
                 .is_some_and(|n| n.contains("file inside this archive"))
         );
         assert!(choice.skipped_archive);
-        let with_romm = choose_name(member(), Some("Lemmings.zip".into()), zip);
+        let with_romm = choose_name(member(), Some("Lemmings.7z".into()), seven);
         assert_eq!(
             (with_romm.name.as_deref(), with_romm.source),
-            (Some("Lemmings.zip"), NameSource::Romm)
+            (Some("Lemmings.7z"), NameSource::Romm)
         );
         // Even an inner .zip never renames the outer .zip.
         let inner_zip = V::Usable {
@@ -4980,9 +5465,14 @@ mod tests {
             dat_source_id: "x".into(),
             through_archive_member: true,
         };
-        assert_eq!(
-            choose_name(inner_zip, None, zip).source,
-            NameSource::Original
+        let nested = choose_name(inner_zip, None, zip);
+        assert_eq!(nested.source, NameSource::Original);
+        assert!(nested.skipped_archive);
+        assert!(
+            nested
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("an archive inside this archive"))
         );
         // A loose file of another kind is refused but is not an archive.
         let other_kind = V::Usable {
@@ -5672,13 +6162,195 @@ mod tests {
                 show_rom_organisation_page(ui, &mut state);
             });
         });
+        // The summary shows the six groups by their own names (owner
+        // 2026-11-26), with the result card's counts.
         assert!(rendered_text_contains(&output, "Needs verification: 2"));
-        assert!(rendered_text_contains(&output, "0 already correct"));
         assert!(rendered_text_contains(
             &output,
-            "2 need verification or have no catalogue match"
+            "Already correctly named: 0"
         ));
-        assert!(!rendered_text_contains(&output, "2 already correct"));
+        assert!(!rendered_text_contains(
+            &output,
+            "Already correctly named: 2"
+        ));
+    }
+
+    /// Stage B (owner 2026-11-26): one classification for the summary
+    /// counts, the filters, the row status and selection. For each of the six
+    /// groups the count equals the rows its filter shows; only Ready rows can
+    /// be selected; an approval a group filter hides is counted as hidden.
+    #[test]
+    fn counts_filters_and_selection_use_one_classification() {
+        use scope::RenameGroup as G;
+        let mut state = RomOrganisationPageState::default();
+        state.ensure_mode(OrganisationMode::RenameInPlace);
+        let verified = |name: &str| NameChoice {
+            name: Some(name.to_string()),
+            source: NameSource::VerifiedDat {
+                catalogue: "no-intro".into(),
+            },
+            note: None,
+            skipped_archive: false,
+        };
+        let row = |name: &str, status: OrganisationStatus| OrganisationPlanEntry {
+            source_path: PathBuf::from(format!("/g/{name}")),
+            destination_path: PathBuf::from(format!("/g/{name}")),
+            mode: OrganisationMode::RenameInPlace,
+            status,
+            ..linked_library_plan_entry(status)
+        };
+        let rows = [
+            (
+                "ready-1.gbc",
+                OrganisationStatus::Suggested,
+                Some(verified("Ready 1.gbc")),
+                scope::SavedCheck::Other,
+                G::Ready,
+            ),
+            (
+                "ready-2.gbc",
+                OrganisationStatus::Suggested,
+                Some(verified("Ready 2.gbc")),
+                scope::SavedCheck::Other,
+                G::Ready,
+            ),
+            (
+                "right.gbc",
+                OrganisationStatus::AlreadyOrganised,
+                Some(verified("right.gbc")),
+                scope::SavedCheck::Other,
+                G::AlreadyCorrect,
+            ),
+            (
+                "unchecked.gbc",
+                OrganisationStatus::AlreadyOrganised,
+                None,
+                scope::SavedCheck::Missing,
+                G::NeedsVerification,
+            ),
+            (
+                "nomatch.gbc",
+                OrganisationStatus::AlreadyOrganised,
+                None,
+                scope::SavedCheck::NoMatch,
+                G::NoCatalogueMatch,
+            ),
+            (
+                "clash.gbc",
+                OrganisationStatus::Conflict,
+                Some(verified("Clash.gbc")),
+                scope::SavedCheck::Other,
+                G::Conflict,
+            ),
+            (
+                "odd.gbc",
+                OrganisationStatus::Unsupported,
+                None,
+                scope::SavedCheck::Other,
+                G::Blocked,
+            ),
+        ];
+        let mut entries = Vec::new();
+        for (name, status, choice, check, _) in &rows {
+            let path = PathBuf::from(format!("/g/{name}"));
+            if let Some(choice) = choice {
+                state.name_choices.insert(path.clone(), choice.clone());
+            }
+            state.saved_checks.insert(path, *check);
+            entries.push(row(name, *status));
+        }
+        state.plan_generation = 1;
+        state.plan = Some(OrganisationPlan {
+            master_root: PathBuf::from("/g"),
+            mode: OrganisationMode::RenameInPlace,
+            content_policy: archivefs_core::dat::classification::ContentSelectionPolicy::AllEntries,
+            classifier_version: String::new(),
+            generation: 1,
+            entries,
+        });
+        let plan = state.plan.clone().unwrap();
+        for (name, _, _, _, group) in &rows {
+            let entry = plan
+                .entries
+                .iter()
+                .find(|e| e.source_path.ends_with(name))
+                .unwrap();
+            assert_eq!(state.group_of(entry), *group, "{name}");
+        }
+        let counts = scope_group_counts(&plan, &state);
+        for group in G::ALL {
+            state.set_group_filter(Some(group));
+            let shown = plan.entries.iter().filter(|e| state.shows(e)).count();
+            assert_eq!(counts.get(&group).copied().unwrap_or(0), shown, "{group:?}");
+            let selectable = plan
+                .entries
+                .iter()
+                .filter(|e| state.shows(e) && e.status == OrganisationStatus::Suggested)
+                .count();
+            assert_eq!(
+                selectable,
+                if group == G::Ready { shown } else { 0 },
+                "{group:?}"
+            );
+        }
+        assert_eq!(counts.values().sum::<usize>(), plan.entries.len());
+        // Approve both ready rows, then show only conflicts: both are hidden.
+        state.set_group_filter(None);
+        state.approved.insert("/g/ready-1.gbc".into());
+        state.approved.insert("/g/ready-2.gbc".into());
+        assert_eq!(state.hidden_approved(), 0);
+        state.set_group_filter(Some(G::Conflict));
+        assert_eq!(state.hidden_approved(), 2);
+        state.set_group_filter(Some(G::Ready));
+        assert_eq!(state.hidden_approved(), 0);
+        // The page renders the six groups with these counts (all rows shown).
+        state.set_group_filter(None);
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_rom_organisation_page(ui, &mut state);
+            });
+        });
+        assert!(rendered_text_contains(&output, "Ready to rename: 2"));
+        assert!(rendered_text_contains(&output, "Destination conflict: 1"));
+        assert!(rendered_text_contains(&output, "Safety or file blocker: 1"));
+        assert!(rendered_text_contains(&output, "Ready to rename (2)"));
+        // Each row's status chip is its group (exact text: the badges and
+        // filters carry a count), never the plan status.
+        fn exact(output: &egui::FullOutput, needle: &str) -> bool {
+            fn walk(shape: &egui::Shape, needle: &str) -> bool {
+                match shape {
+                    // A badge may draw its tone glyph first ("· Label").
+                    egui::Shape::Text(t) => {
+                        let text = t.galley.text();
+                        text == needle
+                            || text.strip_suffix(needle).is_some_and(|glyph| {
+                                glyph.chars().count() <= 2 && glyph.ends_with(' ')
+                            })
+                    }
+                    egui::Shape::Vec(v) => v.iter().any(|s| walk(s, needle)),
+                    _ => false,
+                }
+            }
+            output.shapes.iter().any(|c| walk(&c.shape, needle))
+        }
+        for group in [
+            G::NoCatalogueMatch,
+            G::NeedsVerification,
+            G::Conflict,
+            G::Blocked,
+        ] {
+            assert!(exact(&output, group.label()), "{group:?} row chip");
+        }
+        for status in [
+            OrganisationStatus::Conflict,
+            OrganisationStatus::Unsupported,
+        ] {
+            assert!(
+                !exact(&output, status.label()),
+                "{status:?} plan label on a row"
+            );
+        }
     }
 
     #[test]
@@ -5807,6 +6479,37 @@ mod tests {
         assert!(after.contains("3 game(s) ready to organise"), "{after}");
     }
 
+    /// Owner follow-up (msg 41): the bulk and Quick Rename previews say what
+    /// renaming or moving does not update, as the one-game preview does.
+    #[test]
+    fn renaming_or_moving_names_the_references_it_does_not_update() {
+        for mode in [
+            OrganisationMode::RenameInPlace,
+            OrganisationMode::MoveRealFile,
+            OrganisationMode::OrganiseSymlinkOnly,
+        ] {
+            let note = external_references_note(mode).expect("a note");
+            for name in ["RetroArch playlists", "ES-DE gamelists", "RomM"] {
+                assert!(note.contains(name), "{mode:?}: {note}");
+            }
+            // B15: playlists follow; ES-DE does not, and the note says which.
+            assert!(note.contains("playlists that list the old file names are updated"));
+            assert!(note.contains("not while RetroArch is open"));
+            assert!(note.contains("ES-DE gamelists follow the same way"));
+            assert!(note.contains("moved to another system takes"));
+            assert!(note.contains("ES-DE covers, screenshots"));
+        }
+        // A linked library leaves the originals where they are.
+        assert_eq!(
+            external_references_note(OrganisationMode::BuildLinkedLibrary),
+            None
+        );
+        assert_eq!(
+            scan_stop_reasons(&["a".into(), "b.".into(), "c".into()]),
+            "a; 2 more in the details"
+        );
+    }
+
     /// Night Watch S11-06: a walk that hit its limit is said out loud and
     /// Apply is refused; nothing is organised from a partial list.
     #[test]
@@ -5827,6 +6530,9 @@ mod tests {
         );
         let text = page_text(&mut state);
         assert!(text.contains("Not every game was found"), "{text}");
+        // The reason is said, not only counted.
+        assert!(text.contains("3-file limit"), "{text}");
+        assert!(!text.contains("stopped early (1)"), "{text}");
 
         state.apply();
 
@@ -5868,6 +6574,9 @@ mod hint_gate;
 #[path = "rom_organisation_page_scope.rs"]
 pub(crate) mod scope;
 
+#[path = "rom_organisation_page_external.rs"]
+pub(crate) mod external;
+
 #[cfg(test)]
 #[path = "rom_organisation_page_d2_tests.rs"]
 mod d2_tests;
@@ -5894,3 +6603,10 @@ mod hint_gate_runtime_tests;
 #[cfg(test)]
 #[path = "rom_organisation_page_undo_tests.rs"]
 mod undo_tests;
+
+#[cfg(test)]
+#[path = "rom_organisation_page_real_db_preview_tests.rs"]
+mod real_db_preview_tests;
+#[cfg(test)]
+#[path = "rom_organisation_page_zip_policy_tests.rs"]
+mod zip_policy_tests;

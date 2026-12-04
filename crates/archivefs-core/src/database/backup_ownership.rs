@@ -181,10 +181,26 @@ impl SourceIdentity {
 
 /// Held for the whole upgrade; released when dropped.
 pub(super) struct UpgradeLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for UpgradeLock {
+    fn drop(&mut self) {
+        // The lock belongs to the open file description, and any process started
+        // elsewhere in this program has a copy of the descriptor until it execs.
+        // Closing ours would leave the lock held by that copy, and the next
+        // upgrade, restore or rollback refused; unlocking releases it for every
+        // copy. Nothing is lost if it fails: the close still follows.
+        let _ = self.file.unlock();
+    }
 }
 
 impl UpgradeLock {
+    #[cfg(test)]
+    pub(super) fn duplicate_for_test(&self) -> File {
+        self.file.try_clone().unwrap()
+    }
+
     fn path(database_path: &Path) -> Result<PathBuf> {
         let mut name = file_name_of(database_path)?.to_os_string();
         name.push(".upgrade.lock");
@@ -235,7 +251,7 @@ impl UpgradeLock {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Some(Self { _file: file })),
+                Ok(()) => return Ok(Some(Self { file })),
                 Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -294,7 +310,7 @@ impl UpgradeLock {
                 ))
             })?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self { file }),
             Err(fs::TryLockError::WouldBlock) => Err(db_error(format!(
                 "another upgrade of {} is already running; refusing to start a second one. \
                  Nothing was changed.",
@@ -405,6 +421,23 @@ pub(super) fn preflight(database_path: &Path, source_bytes: u64) -> Result<()> {
             "not enough free space for a verified pre-upgrade backup beside {}: {free} bytes \
              available, {needed} needed (database plus {BACKUP_CAPACITY_HEADROOM_BYTES} bytes of \
              headroom). Nothing was changed.",
+            database_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The free-space half of [`preflight`], for a verified backup that is not an
+/// upgrade backup ([`super::create_verified_library_backup`]): such a backup
+/// is not counted against, and never blocked by, the upgrade-backup limit.
+pub(super) fn capacity_preflight(database_path: &Path, source_bytes: u64) -> Result<()> {
+    let free = available_bytes(parent_of(database_path))?;
+    let needed = source_bytes.saturating_add(BACKUP_CAPACITY_HEADROOM_BYTES);
+    if free < needed {
+        return Err(db_error(format!(
+            "not enough free space for a verified backup beside {}: {free} bytes available, \
+             {needed} needed (database plus {BACKUP_CAPACITY_HEADROOM_BYTES} bytes of headroom). \
+             Nothing was changed.",
             database_path.display()
         )));
     }

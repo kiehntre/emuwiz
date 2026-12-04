@@ -111,6 +111,7 @@ mod matching;
 mod mednafen_cheat;
 mod melonds_cheat;
 mod melonds_install;
+mod unreachable_install;
 pub use melonds_install::{
     MelonDsInstallPreview, MelonDsInstallRequest, MelonDsInstallSource, apply_melonds_install,
     inspect_melonds_local_cheats, melonds_entry_installable, melonds_install_attention,
@@ -388,7 +389,7 @@ pub use cheat_journey::{
 pub use cheat_launch_derivative::{
     CheatDerivativeEntryRecord, CheatDerivativeError, CheatDerivativeInput, CheatLaunchDerivative,
     CheatLaunchDerivativeKind, CheatSourceReference, MAX_LAUNCH_DERIVATIVE_ENTRIES,
-    is_safe_cheat_name_part, render_retroarch_selected_derivative,
+    is_safe_cheat_name_part, render_retroarch_selected_derivative, retroarch_cheat_basename,
 };
 pub use cheat_loadability::{
     CheatEnablementEvidence, CheatIdentityStrength, CheatInstalledFileCheck,
@@ -1137,6 +1138,11 @@ pub use tsugaru_local::{
     TsugaruExecutable, TsugaruFirmwareState, TsugaruInstallationType, TsugaruProfile,
     TsugaruProfileDiscovery, TsugaruProfileDiscoveryRoots, discover_tsugaru_profiles,
     resolve_tsugaru_native_launch_binding,
+};
+pub use unreachable_install::{
+    SetAsideInstall, UnreachableInstall, UnreachableInstallFile, put_back_set_aside_install,
+    review_set_aside_installs, review_unreachable_install, set_aside_installs,
+    set_aside_unreachable_install, unreachable_installs,
 };
 pub use user_cheat_import::{
     USER_CHEAT_MAX_CHEATS_PER_FILE, USER_CHEAT_MAX_DEPTH, USER_CHEAT_MAX_FILE_BYTES,

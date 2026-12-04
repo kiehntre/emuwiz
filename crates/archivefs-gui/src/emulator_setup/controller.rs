@@ -19,12 +19,23 @@ impl ArchiveFsApp {
     pub(crate) fn catalogued_loose_content_ref(
         &self,
         path: &Path,
-    ) -> Option<archivefs_core::launch::LaunchContentRef> {
-        let (row_path, kind) = self.catalogued_loose_content.as_ref()?;
-        if row_path != path || !super::catalogued_content_shape_ok(*kind, path) {
-            return None;
+    ) -> super::media_checks::Checked<Option<archivefs_core::launch::LaunchContentRef>> {
+        use super::media_checks::{self, Checked};
+        match self.catalogued_loose_content.as_ref() {
+            // Not "no content" while the file's kind is still being read.
+            // A file that cannot be read has no runnable content, as before.
+            Some((row_path, kind)) if row_path == path => match media_checks::facts(path) {
+                Checked::Checking => Checked::Checking,
+                Checked::Failed(_) => Checked::Known(None),
+                // Gone, or not a file: nothing to run.
+                Checked::Known(None) => Checked::Known(None),
+                Checked::Known(Some(_)) if super::catalogued_content_shape_ok(*kind, path) => {
+                    media_checks::loose_content(*kind, path)
+                }
+                Checked::Known(Some(_)) => Checked::Known(None),
+            },
+            _ => Checked::Known(None),
         }
-        archivefs_core::launch::launch_content_ref_for_unmounted(*kind, path)
     }
 
     /// Whether `path` is a catalogued `arcade_set_directory`. The page's own
@@ -964,6 +975,40 @@ impl ArchiveFsApp {
         self.build_launch_readiness_input_for(live, super::firmware_answers::FirmwareUse::Shown)
     }
 
+    /// The input Play decides on, and whether the BIOS answers it depends on
+    /// may decide a launch yet. They are verified since `asked` (when Play was
+    /// pressed), off the interface thread; a game whose routes use none of
+    /// them never waits.
+    pub(crate) fn build_play_readiness_input(
+        &self,
+        live: Option<&LoadedData>,
+        asked: std::time::Instant,
+    ) -> (
+        launch_readiness_page::LaunchReadinessInput,
+        super::firmware_answers::LaunchAnswer,
+    ) {
+        use super::firmware_answers::{FirmwareUse, LaunchAnswer};
+        let pcsx2 = &self.emulator_readiness.pcsx2_bios_cache;
+        let flycast = &self.emulator_readiness.flycast_bios_cache;
+        pcsx2.begin_launch();
+        flycast.begin_launch();
+        let input = self.build_launch_readiness_input_for(live, FirmwareUse::Launch { asked });
+        let mut answer = LaunchAnswer::Current;
+        if let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = &input {
+            for (adapter, cache) in [
+                ("pcsx2", pcsx2.launch_answer()),
+                ("flycast", flycast.launch_answer()),
+            ] {
+                if cache != LaunchAnswer::Current
+                    && launch_readiness_page::play_may_use(plan, adapter)
+                {
+                    answer = cache;
+                }
+            }
+        }
+        (input, answer)
+    }
+
     fn build_launch_readiness_input_for(
         &self,
         live: Option<&LoadedData>,
@@ -986,6 +1031,12 @@ impl ArchiveFsApp {
                 .as_ref()
                 .filter(|(hinted, _)| hinted == path)
                 .map(|(_, source)| source.clone())
+        };
+        let verified_system = |path: &Path| {
+            self.catalogued_verified_system
+                .as_ref()
+                .filter(|(hinted, _)| hinted == path)
+                .and_then(|(path, system)| system.current_for(path))
         };
         let system_unknown = |path: &Path| {
             self.catalogued_row_health
@@ -1016,6 +1067,7 @@ impl ArchiveFsApp {
             is_arcade_set_directory: &is_arcade_set_directory,
             platform_hint: &platform_hint,
             platform_source: &platform_source,
+            verified_system: &verified_system,
             system_trial: &system_trial,
             remembered_system:
                 &archivefs_core::launch::remembered_launch_system::remembered_launch_system,

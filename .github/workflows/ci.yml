@@ -271,9 +271,16 @@ jobs:
   r2-filesystem-gate:
     name: R2 filesystem gate
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      # Same as the validation and DOSBox jobs: the archivefs-core test build
+      # with debuginfo outgrew the runner (batch #602, 2026-12-02: runner shutdown
+      # signal, exit 143, mid-build before any test ran). Tests unchanged.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v5
+      - name: Ensure runner disk headroom
+        run: scripts/ci-disk.sh ensure 10
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97.1"
@@ -297,6 +304,26 @@ jobs:
           findmnt -no FSTYPE "$mnt" | grep -qx ext4
           TMPDIR="$mnt" EMUWIZ_R2_REQUIRE_QUALIFIED=1 \
             cargo test -p archivefs-cli --test r2_blue
+      # Moves, recovery and permanent removal across two real ext4 filesystems
+      # mounted errors=continue, then with real ext4 errors and a failing
+      # device. Every filesystem is an image made for this job.
+      - name: Ouroboros on disposable ext4, with real ext4 errors
+        run: |
+          set -o pipefail
+          dir="$RUNNER_TEMP/ouroboros-ext4"
+          fixture="$PWD/scripts/qa/ouroboros-ext4-fixture.sh"
+          sudo env GITHUB_ACTIONS=$GITHUB_ACTIONS RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT "$fixture" setup "$dir"
+          # The runner's own drive has no write barriers confirmed, so the
+          # engine (correctly) refuses it.
+          export TMPDIR="$dir/a"
+          EMUWIZ_OUROBOROS_SECOND_FS="$dir/b" \
+            cargo test -p archivefs-core --lib -- transform::
+          EMUWIZ_OUROBOROS_ERROR_FS="$dir/a:$dir/b" \
+          EMUWIZ_OUROBOROS_ERROR_CTL="sudo env GITHUB_ACTIONS=$GITHUB_ACTIONS RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT $fixture $dir" \
+            cargo test -p archivefs-core --lib -- --nocapture \
+              real_ext4_errors_stop_moves_and_permanent_removals | tee "$RUNNER_TEMP/ouroboros.log"
+          grep -q '1 passed' "$RUNNER_TEMP/ouroboros.log"
+          if grep -q SKIPPED "$RUNNER_TEMP/ouroboros.log"; then exit 1; fi
 
   # The DOSBox sandbox tests skip (and pass) where bubblewrap or DOSBox is missing.
   # Here both are installed, Ubuntu's AppArmor user-namespace restriction stays
@@ -314,8 +341,16 @@ jobs:
         os: [ubuntu-24.04, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      # Same reason as the validation job: the archivefs-core test build with
+      # debuginfo outgrew the runner (from 2026-12-01 this job was cancelled at
+      # the job limit 5 times in 40 runs, mid-build, runner unresponsive, no
+      # log kept). Without debuginfo the build is far smaller. Tests unchanged.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v5
+      - name: Ensure runner disk headroom
+        run: scripts/ci-disk.sh ensure 10
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97.1"
@@ -325,13 +360,20 @@ jobs:
           # must not be restored onto 24.04.
           key: ${{ matrix.os }}
           cache-on-failure: true
+      - name: Record disk and memory every 20 s (kept as an artifact)
+        run: |
+          nohup bash -c 'while :; do date -u +%T; free -m | sed -n 2,3p; df -m / "$RUNNER_TEMP" | tail -n +2; sleep 20; done' \
+            > "$RUNNER_TEMP/resources.log" 2>&1 &
+          df -h / ; free -m
       - name: Install bubblewrap, DOSBox, Xvfb and Ubuntu's extra AppArmor profiles
+        timeout-minutes: 8
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap dosbox xvfb xauth apparmor-utils apparmor-profiles
           test -x /usr/bin/bwrap
           test -x /usr/bin/dosbox
       - name: Record this runner's AppArmor behaviour
+        timeout-minutes: 2
         run: |
           echo "restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
           echo "apparmor enabled=$(cat /sys/module/apparmor/parameters/enabled)"
@@ -345,6 +387,7 @@ jobs:
             echo "this runner's stock AppArmor denies bwrap"
           fi
       - name: Where stock AppArmor denies bwrap, EmuWiz fails closed (real stock denial)
+        timeout-minutes: 15
         env:
           EMUWIZ_EXPECT_SANDBOX_DENIED: "1"
         run: |
@@ -358,6 +401,7 @@ jobs:
             -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/stock-denial.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/stock-denial.log"
       - name: Under an AppArmor denial (unprivileged_userns) EmuWiz fails closed
+        timeout-minutes: 15
         # The restriction stays on for the whole job. aa-exec places the test in
         # unprivileged_userns, so bwrap is denied by AppArmor. bwrap fails earlier
         # here than on a stock machine; this proves fail-closed, not stock fidelity.
@@ -377,6 +421,7 @@ jobs:
             -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/denial.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/denial.log"
       - name: Sandbox tests with this runner's stock AppArmor, where it allows bwrap
+        timeout-minutes: 12
         # Same zero-skip rules as the mandatory run below.
         env:
           EMUWIZ_REQUIRE_SANDBOX: "1"
@@ -395,6 +440,7 @@ jobs:
           fi
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"
       - name: Enable Ubuntu's bwrap-userns-restrict profile (restriction stays on)
+        timeout-minutes: 3
         run: |
           if [ ! -e /etc/apparmor.d/bwrap-userns-restrict ]; then
             sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
@@ -407,6 +453,7 @@ jobs:
           echo "inside bwrap: $label"
           case "$label" in 'bwrap//&unpriv_bwrap'*) ;; *) echo "::error::bwrap's children are not confined by unpriv_bwrap"; exit 1 ;; esac
       - name: Sandbox and execution tests must run, not skip
+        timeout-minutes: 12
         env:
           EMUWIZ_REQUIRE_SANDBOX: "1"
         run: |
@@ -419,6 +466,17 @@ jobs:
             exit 1
           fi
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"
+      - name: Disk space after tests
+        if: always()
+        run: scripts/ci-disk.sh report
+      - name: Keep the logs and resource record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dosbox-sandbox-logs-${{ matrix.os }}
+          path: ${{ runner.temp }}/*.log
+          retention-days: 14
+          if-no-files-found: ignore
 
   security:
     name: Dependency and secret audit

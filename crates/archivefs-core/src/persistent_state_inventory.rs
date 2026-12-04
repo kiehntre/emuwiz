@@ -55,6 +55,10 @@ pub enum StatePathOrigin {
     Configured,
 }
 
+/// The warning every save state carries: compatibility is never claimed.
+pub const SAVE_STATE_VERSION_WARNING: &str =
+    "savestate is emulator/core/version bound; no cross-version portability is claimed";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StateEmulator {
@@ -72,6 +76,7 @@ pub enum StateEmulator {
     Xenia,
     Cemu,
     Vita3k,
+    Snes9x,
     Unknown,
 }
 
@@ -92,6 +97,7 @@ impl StateEmulator {
             Self::Xenia => "Xenia",
             Self::Cemu => "Cemu",
             Self::Vita3k => "Vita3K",
+            Self::Snes9x => "Snes9x",
             Self::Unknown => "Unknown",
         }
     }
@@ -326,10 +332,7 @@ fn inspect_path(
         );
     }
     if state_type == PersistentStateType::SaveState {
-        warnings.push(
-            "savestate is emulator/core/version bound; no cross-version portability is claimed"
-                .into(),
-        );
+        warnings.push(SAVE_STATE_VERSION_WARNING.into());
     }
     add_record(root, path, container_path, state_type, warnings, inventory)
 }
@@ -606,6 +609,16 @@ fn classify_path(emulator: StateEmulator, path: &Path) -> PersistentStateType {
         && matches!(extension.as_str(), "st" | "msa" | "adf" | "hdf")
     {
         return PersistentStateType::NativeSave;
+    }
+    // Snes9x: `<rom stem>.srm` battery save (`.rtc` clock beside it) and
+    // numbered state slots `<rom stem>.000` to `.009`.
+    if emulator == StateEmulator::Snes9x {
+        if matches!(extension.as_str(), "srm" | "rtc") {
+            return PersistentStateType::NativeSave;
+        }
+        if extension.len() == 3 && extension.bytes().all(|b| b.is_ascii_digit()) {
+            return PersistentStateType::SaveState;
+        }
     }
     if emulator == StateEmulator::Ppsspp && name == "savedata" {
         return PersistentStateType::NativeSave;

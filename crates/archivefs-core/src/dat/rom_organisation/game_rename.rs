@@ -299,7 +299,7 @@ pub fn preview_game_rename(
     let mut notes = vec![
         format!("The file is renamed in place: {} to {}", current, new_file_name),
         "The game keeps its EmuWiz library entry: favourites, collections, play history and EmuWiz artwork stay with it.".into(),
-        "RetroArch playlists and ES-DE gamelists that list the old file name are not updated yet.".into(),
+        "RetroArch playlists that list the old file name are updated to the new one (not while RetroArch is open; a backup of each is kept), and back again on Undo. ES-DE gamelists and ES-DE artwork follow the same way (not while ES-DE may be open).".into(),
         if saves.is_empty() {
             "Undo is available in History.".into()
         } else {
@@ -1094,7 +1094,7 @@ fn is_extension_chain(rest: &str) -> bool {
 
 /// The stems of the other library files whose names start with `<stem>.`:
 /// the only games whose RetroArch saves could share this game's names.
-fn other_library_stems(
+pub(crate) fn other_library_stems(
     database: &crate::Database,
     source: &Path,
     stem: &str,
@@ -1114,7 +1114,7 @@ fn other_library_stems(
 /// The other library game that could also own the save named `save_name`:
 /// one with exactly this stem, or a longer one (`Gradius Vol.2` beside
 /// `Gradius Vol`) whose own save names include it.
-fn claimed_by_another_game<'a>(
+pub(crate) fn claimed_by_another_game<'a>(
     others: &'a [(PathBuf, String)],
     stem: &str,
     save_name: &str,

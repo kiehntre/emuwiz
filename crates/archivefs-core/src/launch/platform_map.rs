@@ -113,6 +113,16 @@ pub const LAUNCH_COMPATIBILITY: &[LaunchCompatibility] = &[
         retroarch_core_hints: &["vice_xplus4"],
         confidence: MappingConfidence::Exact,
     },
+    // A loose CPC disk plays from a private copy through RetroArch's
+    // Caprice32 core, which keeps each game's saves with its copy
+    // (`computer_play::saves_kept_with_copy`). The standalone Caprice32
+    // adapter is not wired (#348).
+    LaunchCompatibility {
+        platform_id: "Amstrad CPC",
+        standalone_adapters: &[],
+        retroarch_core_hints: &["cap32"],
+        confidence: MappingConfidence::Exact,
+    },
     LaunchCompatibility {
         platform_id: "PSX",
         standalone_adapters: &["duckstation"],
@@ -341,6 +351,12 @@ pub const LAUNCH_COMPATIBILITY: &[LaunchCompatibility] = &[
         standalone_adapters: &["stella"],
         retroarch_core_hints: &["stella"],
         confidence: MappingConfidence::StronglyKnown,
+    },
+    LaunchCompatibility {
+        platform_id: "BBC Micro",
+        standalone_adapters: &["beebjit"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
     },
     LaunchCompatibility {
         platform_id: "ZX Spectrum",
@@ -820,6 +836,17 @@ mod tests {
             assert!(row.standalone_adapters.is_empty(), "{platform}");
             assert!(extension_narrows_candidate("prg", platform), "{platform}");
         }
+    }
+
+    #[test]
+    fn cap32_runs_the_amstrad_cpc() {
+        // The installed core's own `.info` text (cap32_libretro.info).
+        let cap32 = found(Some("CPC/GX4000"), Some("Amstrad - CPC|Amstrad - GX4000"));
+        assert!(retroarch_platform_matches(&cap32, "Amstrad CPC"));
+        assert!(!retroarch_platform_matches(&cap32, "ZX Spectrum"));
+        let row = launch_compatibility_for_platform("Amstrad CPC").expect("reviewed row");
+        assert_eq!(row.retroarch_core_hints, &["cap32"]);
+        assert!(row.standalone_adapters.is_empty());
     }
 
     #[test]

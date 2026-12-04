@@ -408,3 +408,52 @@ fn the_system_line_never_claims_the_game_is_verified() {
     );
     assert!(!line.contains("Verified"));
 }
+
+/// #540: an Undo that cannot start is explained, not offered, until a fresh
+/// check finds it can.
+#[test]
+fn an_undo_that_cannot_start_is_explained_and_offered_again_once_it_can() {
+    let ctx = egui::Context::default();
+    let mut state = undo_ready();
+    state.undo_not_ready = Some("Undo cannot start yet: tale.iso has changed.".into());
+    let (output, _) = frame(&ctx, &mut state, Vec::new());
+    assert!(shows(&output, "tale.iso has changed"));
+    assert!(text_rect(&output, "Undo").is_none(), "no Undo button");
+    assert!(!shows(&output, "Undo available now"));
+    let (actions, output) = click(&ctx, &mut state, "Check again");
+    assert!(actions.is_empty(), "checking changes nothing");
+    assert!(state.undo_not_ready.is_none());
+    assert!(text_rect(&output, "Undo").is_some());
+}
+
+/// A partly undone operation with every file accounted for lets another Undo
+/// be opened; one with a file in flight still holds the page (#540).
+#[test]
+fn only_an_undo_with_a_file_in_flight_holds_the_page() {
+    let cases = [
+        (EntryState::RolledBack, false),
+        (EntryState::Applied, false),
+        (EntryState::RollingBack, true),
+        (EntryState::RollbackFailed, true),
+    ];
+    for overall in [
+        TransactionState::RollingBack,
+        TransactionState::RollbackFailed,
+    ] {
+        for (first, holds) in cases {
+            let mut state = undo_ready();
+            let held = state.applied.as_mut().unwrap();
+            held.state = overall;
+            held.entries[0].state = first;
+            let mut other = applied_transaction();
+            other.transaction_id = "1795351772-2".into();
+            state.select_history_transaction(&other);
+            let error = state.error.clone().unwrap_or_default();
+            assert_eq!(
+                error.contains("still needs recovery and holds this page"),
+                holds,
+                "{overall:?} {first:?}: {error}"
+            );
+        }
+    }
+}

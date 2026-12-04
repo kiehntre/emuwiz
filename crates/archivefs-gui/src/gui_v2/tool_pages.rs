@@ -37,6 +37,9 @@ pub(super) struct ToolPagesState {
     #[cfg(target_os = "linux")]
     pub relocation: super::relocation_page::State,
     pub memory_cards: super::memory_cards::State,
+    pub save_manager: Box<super::save_manager::State>,
+    pub save_editor: super::save_editor::State,
+    pub hex_workshop: super::hex_workshop::State,
     pub game_recovery: super::game_recovery::State,
 }
 
@@ -61,6 +64,9 @@ impl ToolPagesState {
             #[cfg(target_os = "linux")]
             relocation: Default::default(),
             memory_cards: Default::default(),
+            save_manager: Default::default(),
+            save_editor: Default::default(),
+            hex_workshop: Default::default(),
             game_recovery: Default::default(),
             host_diagnostics: Default::default(),
             homebrew_browser: Default::default(),
@@ -80,9 +86,7 @@ impl App {
                 super::host_diagnostics::show(ui, &mut self.tools.host_diagnostics)
             }
             ToolPage::NetplayPreview => super::netplay_preview::show(ui, &mut self.tools.netplay),
-            ToolPage::HomebrewBrowser => {
-                super::homebrew_browser::show(ui, &mut self.tools.homebrew_browser)
-            }
+            ToolPage::HomebrewBrowser => self.homebrew_page(ui),
             ToolPage::AlternativeProviders => super::alternative_provider_preview::show(
                 ui,
                 &mut self.tools.alternative_provider_preview,
@@ -117,7 +121,8 @@ impl App {
             }
             ToolPage::DatabaseStatus => {
                 use super::database_status_page::{Request, show};
-                let app_scan = self.load_job.is_some();
+                let app_scan =
+                    self.load_job.is_some() || self.tools.homebrew_browser.changing_library();
                 let state = &mut self.tools.database;
                 state.poll(ui.ctx());
                 // The app's own scan finished: show the new status.
@@ -164,6 +169,21 @@ impl App {
             }
             ToolPage::OpenRct2 => self.openrct2_page(ui),
             ToolPage::MemoryCards => super::memory_cards::show(ui, &mut self.tools.memory_cards),
+            ToolPage::SaveManager => {
+                use super::save_manager::{Request, show};
+                let state = &mut self.tools.save_manager;
+                state.follow(&self.library);
+                match show(ui, state) {
+                    Some(Request::OpenGame(id)) => self.go(super::routes::Route::Game(id)),
+                    Some(Request::OpenCard(path)) => {
+                        self.tools.memory_cards.open(ui.ctx(), path);
+                        self.go(super::routes::Route::Tool(ToolPage::MemoryCards));
+                    }
+                    None => {}
+                }
+            }
+            ToolPage::SaveEditor => super::save_editor::show(ui, &mut self.tools.save_editor),
+            ToolPage::HexWorkshop => super::hex_workshop::show(ui, &mut self.tools.hex_workshop),
             ToolPage::GameRecovery => {
                 use super::game_recovery::{Request, show};
                 // Walked only when the person asks for the list.
@@ -175,7 +195,7 @@ impl App {
                         .filter_map(|game| {
                             let platform =
                                 archivefs_core::canonical_platform_for_alias(&game.platform)?;
-                            archivefs_core::recovery::preparation_may_apply(
+                            archivefs_core::recovery::bulk_preparation_may_apply(
                                 &game.archive.absolute_path,
                                 Some(platform),
                             )

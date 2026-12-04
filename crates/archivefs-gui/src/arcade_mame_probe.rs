@@ -159,10 +159,14 @@ pub(crate) fn with_blocking<R>(cancel: &AtomicBool, f: impl FnOnce() -> R) -> R 
 
 /// The validated extra rompaths and a diagnostic per ignored line.
 pub(crate) fn configured_extra_rompaths() -> (Vec<PathBuf>, Vec<String>) {
-    let Ok(file) = archivefs_core::app_dirs::config_path(EXTRA_ROMPATHS_FILE) else {
-        return (Vec::new(), Vec::new());
-    };
-    split_extra_rompaths(&read_extra_rompath_file(&file))
+    split_extra_rompaths(&extra_rompath_lines())
+}
+
+/// The extra rompaths as written: none of them is looked at.
+pub(crate) fn extra_rompath_lines() -> Vec<PathBuf> {
+    archivefs_core::app_dirs::config_path(EXTRA_ROMPATHS_FILE)
+        .map(|file| read_extra_rompath_file(&file))
+        .unwrap_or_default()
 }
 
 pub(crate) fn split_extra_rompaths(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {

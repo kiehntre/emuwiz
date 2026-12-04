@@ -7,6 +7,29 @@ use crate::repair::quarantine::{
     apply_quarantine_transaction, build_quarantine_transaction, rollback_quarantine_transaction,
 };
 
+/// A folder whose parent is private too: the folder above a game is read for
+/// disc sheets, and other tests leave broken ones in the shared temporary one.
+struct Room {
+    _outer: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+
+impl Room {
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+fn room() -> Room {
+    let outer = tempfile::tempdir().unwrap();
+    let path = outer.path().join("room");
+    std::fs::create_dir(&path).unwrap();
+    Room {
+        _outer: outer,
+        path,
+    }
+}
+
 fn trusted_for(dir: &std::path::Path) -> TrustedRoots {
     TrustedRoots::from_paths([dir])
 }
@@ -15,7 +38,7 @@ fn trusted_for(dir: &std::path::Path) -> TrustedRoots {
 
 #[test]
 fn two_files_with_identical_size_and_hash_form_one_exact_group() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let a = temp.path().join("a.bin");
     let b = temp.path().join("b.bin");
     std::fs::write(&a, b"identical content").unwrap();
@@ -40,7 +63,7 @@ fn two_files_with_identical_size_and_hash_form_one_exact_group() {
 
 #[test]
 fn same_size_different_hash_does_not_group() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let a = temp.path().join("a.bin");
     let b = temp.path().join("b.bin");
     std::fs::write(&a, b"aaaaaaaaaaaaaaaaaa").unwrap();
@@ -61,7 +84,7 @@ fn same_size_different_hash_does_not_group() {
 
 #[test]
 fn same_dat_identity_different_bytes_does_not_group() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let a = temp.path().join("Sonic (Europe) [corrupt-copy-1].bin");
     let b = temp.path().join("Sonic (Europe) [corrupt-copy-2].bin");
     std::fs::write(&a, b"corrupt bytes one!").unwrap();
@@ -77,7 +100,7 @@ fn same_dat_identity_different_bytes_does_not_group() {
 
 #[test]
 fn a_zip_and_its_matching_loose_member_do_not_group_as_exact_files() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let loose = temp.path().join("game.bin");
     std::fs::write(&loose, b"the-rom-bytes").unwrap();
     // A trivial stand-in "zip": in reality this would be a real ZIP
@@ -99,7 +122,7 @@ fn a_zip_and_its_matching_loose_member_do_not_group_as_exact_files() {
 
 #[test]
 fn n64_alternate_byte_orders_are_not_exact_duplicates() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let big_endian = temp.path().join("game.z64");
     let byte_swapped = temp.path().join("game.v64");
     std::fs::write(&big_endian, [0x80, 0x37, 0x12, 0x40]).unwrap();
@@ -121,7 +144,7 @@ fn n64_alternate_byte_orders_are_not_exact_duplicates() {
 
 #[test]
 fn headered_and_unheadered_nes_are_not_exact_duplicates() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let headered = temp.path().join("game.nes");
     let unheadered = temp.path().join("game.unheadered.nes");
     let mut headered_bytes = vec![0x4E, 0x45, 0x53, 0x1A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -146,7 +169,7 @@ fn headered_and_unheadered_nes_are_not_exact_duplicates() {
 
 #[test]
 fn deterministic_retained_copy_uses_trusted_root_evidence() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let trusted_copy = temp.path().join("trusted").join("game.bin");
     let other_copy = temp.path().join("elsewhere").join("game.bin");
     std::fs::create_dir_all(trusted_copy.parent().unwrap()).unwrap();
@@ -177,7 +200,7 @@ fn deterministic_retained_copy_uses_trusted_root_evidence() {
 
 #[test]
 fn no_trusted_or_elected_distinction_requires_user_choice_not_path_sorting() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let a = temp.path().join("aaa.bin");
     let z = temp.path().join("zzz.bin");
     std::fs::write(&a, b"tied bytes, no evidence").unwrap();
@@ -202,7 +225,7 @@ fn no_trusted_or_elected_distinction_requires_user_choice_not_path_sorting() {
 
 #[test]
 fn a_cue_companion_cannot_be_quarantined_independently() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     // Release A: cue + bin, kept in place (not deduplicated away).
     let bin_a = temp.path().join("a.bin");
     std::fs::write(&bin_a, b"disc-bytes").unwrap();
@@ -241,7 +264,7 @@ fn a_cue_companion_cannot_be_quarantined_independently() {
 
 #[test]
 fn a_gdi_track_cannot_be_quarantined_independently() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let track = temp.path().join("track01.bin");
     std::fs::write(&track, b"gdi-track-bytes").unwrap();
     let gdi = temp.path().join("game.gdi");
@@ -275,7 +298,7 @@ fn a_gdi_track_cannot_be_quarantined_independently() {
 
 #[test]
 fn an_m3u_member_cannot_be_quarantined_independently() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let disc1 = temp.path().join("disc1.chd");
     std::fs::write(&disc1, b"disc-one-bytes").unwrap();
     let m3u = temp.path().join("game.m3u");
@@ -311,7 +334,7 @@ fn an_m3u_member_cannot_be_quarantined_independently() {
 
 #[test]
 fn an_ambiguous_shared_companion_blocks_automatic_quarantine() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let shared = temp.path().join("shared_track.bin");
     std::fs::write(&shared, b"shared-track-bytes").unwrap();
     let cue1 = temp.path().join("one.cue");
@@ -349,7 +372,7 @@ fn an_ambiguous_shared_companion_blocks_automatic_quarantine() {
 
 #[test]
 fn reclaimable_bytes_are_exact_and_never_double_counted() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let a = temp.path().join("a.bin");
     let b = temp.path().join("b.bin");
     let c = temp.path().join("c.bin");
@@ -377,7 +400,7 @@ fn reclaimable_bytes_are_exact_and_never_double_counted() {
 
 #[test]
 fn reclaimable_bytes_count_each_redundant_file_exactly_once_when_resolved() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let trusted_copy = temp.path().join("trusted").join("a.bin");
     let other1 = temp.path().join("other1.bin");
     let other2 = temp.path().join("other2.bin");
@@ -405,7 +428,7 @@ fn reclaimable_bytes_count_each_redundant_file_exactly_once_when_resolved() {
 // existing quarantine transaction engine unchanged ---------------------------
 
 struct LiveGroup {
-    temp: tempfile::TempDir,
+    temp: Room,
     trusted_root: std::path::PathBuf,
     retained: std::path::PathBuf,
     redundant: std::path::PathBuf,
@@ -413,7 +436,7 @@ struct LiveGroup {
 }
 
 fn live_two_copy_group() -> LiveGroup {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let trusted_dir = temp.path().join("trusted");
     std::fs::create_dir_all(&trusted_dir).unwrap();
     let retained = trusted_dir.join("game.bin");
@@ -550,7 +573,7 @@ fn an_existing_destination_collision_blocks_the_transaction() {
 
 #[test]
 fn an_induced_failure_rolls_back_every_move_in_the_batch() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let trusted_dir = temp.path().join("trusted");
     std::fs::create_dir_all(&trusted_dir).unwrap();
     let retained = trusted_dir.join("game.bin");
@@ -718,7 +741,7 @@ fn unrelated_source_files_are_never_touched_by_a_scan() {
 
 #[test]
 fn a_missing_candidate_is_reported_as_excluded_not_silently_dropped() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let missing = temp.path().join("does-not-exist.bin");
     let trusted = trusted_for(temp.path());
 
@@ -739,7 +762,7 @@ fn a_missing_candidate_is_reported_as_excluded_not_silently_dropped() {
 
 #[test]
 fn elected_library_membership_recommends_a_retained_copy_when_no_trusted_root_wins() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let elected = temp.path().join("elected.bin");
     let other = temp.path().join("other.bin");
     std::fs::write(&elected, b"same bytes for both").unwrap();
@@ -776,7 +799,7 @@ fn elected_library_membership_recommends_a_retained_copy_when_no_trusted_root_wi
 
 #[test]
 fn live_shape_scan_preview_apply_and_rollback() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let flat_dir = temp.path().join("flat");
     let nested_dir = temp.path().join("nested").join("SomeGame");
     let trusted_dir = temp.path().join("trusted-root");
@@ -934,7 +957,7 @@ fn triple_legacy_hashes_alone_do_not_authorize_quarantine_without_sha256() {
     // is infeasible, so this instead proves the scan pipeline never even
     // looks at the legacy triple to decide `sha256_buckets` membership -
     // only `(size_bytes, sha256)` from `hash_full_file_sha256` does.
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let one = temp.path().join("one.bin");
     let two = temp.path().join("two.bin");
     std::fs::write(&one, b"aaaaaaaaaaaaaaaa").unwrap();
@@ -949,7 +972,7 @@ fn triple_legacy_hashes_alone_do_not_authorize_quarantine_without_sha256() {
 
 #[test]
 fn matching_sha256_and_size_authorizes_an_exact_group() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let a = temp.path().join("a.bin");
     let b = temp.path().join("b.bin");
     std::fs::write(&a, b"byte-for-byte identical payload").unwrap();
@@ -974,7 +997,7 @@ fn matching_sha256_and_size_authorizes_an_exact_group() {
 #[cfg(unix)]
 #[test]
 fn full_hash_refuses_an_opened_replacement_even_after_original_path_is_restored() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let path = temp.path().join("recording.rzx");
     let replacement = temp.path().join("replacement.rzx");
     let held_original = temp.path().join("held-original.rzx");
@@ -1028,7 +1051,7 @@ fn archive_member_hashes_never_substitute_for_outer_file_sha256() {
     // file must never be treated as an "exact duplicate" of that member,
     // because their outer-file SHA-256 values are never equal (the ZIP
     // carries container framing bytes the loose member does not).
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let loose = temp.path().join("game.bin");
     std::fs::write(&loose, b"the-actual-rom-bytes").unwrap();
 
@@ -1138,7 +1161,7 @@ fn a_retained_copy_mutated_after_preview_also_blocks_apply() {
 
 #[test]
 fn a_user_choice_on_an_undecided_group_becomes_safe_and_labelled_as_chosen() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let a = temp.path().join("aaa.bin");
     let z = temp.path().join("zzz.bin");
     std::fs::write(&a, b"tied bytes, no evidence").unwrap();
@@ -1168,7 +1191,7 @@ fn a_user_choice_on_an_undecided_group_becomes_safe_and_labelled_as_chosen() {
 
 #[test]
 fn a_user_choice_naming_a_path_outside_the_group_is_refused() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let a = temp.path().join("aaa.bin");
     let z = temp.path().join("zzz.bin");
     let outsider = temp.path().join("not_in_group.bin");
@@ -1183,7 +1206,7 @@ fn a_user_choice_naming_a_path_outside_the_group_is_refused() {
 
 #[test]
 fn a_user_choice_on_a_blocked_multi_file_group_stays_blocked() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let shared = temp.path().join("shared_track.bin");
     std::fs::write(&shared, b"shared-track-bytes").unwrap();
     let cue1 = temp.path().join("one.cue");
@@ -1228,7 +1251,7 @@ fn a_user_choice_on_a_blocked_multi_file_group_stays_blocked() {
 #[test]
 fn the_scan_reports_real_phases_in_order_with_known_totals() {
     use crate::job_progress::{JobProgress, ProgressReporter};
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let mut files = Vec::new();
     for (name, body) in [("a", "same"), ("b", "same"), ("c", "different")] {
         let path = temp.path().join(name);
@@ -1256,6 +1279,7 @@ fn the_scan_reports_real_phases_in_order_with_known_totals() {
     assert_eq!(
         phases,
         [
+            "Comparing file sizes",
             "Hashing candidate files",
             "Comparing matching files",
             "Building results"
@@ -1266,7 +1290,10 @@ fn the_scan_reports_real_phases_in_order_with_known_totals() {
         .filter(|p| p.phase.starts_with("Hashing"))
         .next_back()
         .unwrap();
-    assert_eq!((hashing.completed, hashing.total), (3, Some(3)));
+    // "c" has a size of its own, so it is never read.
+    assert_eq!((hashing.completed, hashing.total), (2, Some(2)));
+    assert_eq!(report.files_examined, 3);
+    assert_eq!(report.storage.hashed_files, 2);
     let comparing = seen
         .iter()
         .filter(|p| p.phase.starts_with("Comparing"))
@@ -1282,7 +1309,7 @@ fn the_scan_reports_real_phases_in_order_with_known_totals() {
 #[test]
 fn a_cancelled_scan_stops_between_files_changes_nothing_and_returns_no_partial_report() {
     use crate::job_progress::ProgressReporter;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let mut files = Vec::new();
     for index in 0..5 {
         let path = temp.path().join(format!("f{index}"));
@@ -1334,7 +1361,7 @@ fn a_cancelled_scan_stops_between_files_changes_nothing_and_returns_no_partial_r
 #[test]
 fn progress_reporting_on_a_large_synthetic_scan_is_throttled_and_does_not_slow_it() {
     use crate::job_progress::{JobProgress, ProgressReporter};
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let files: Vec<_> = (0..3000)
         .map(|index| {
             let path = temp.path().join(format!("f{index}.bin"));
@@ -1410,7 +1437,7 @@ fn one_title_many_releases(dir: &std::path::Path) -> Vec<PathBuf> {
 
 #[test]
 fn regression_discs_companions_and_regional_variants_are_never_exact_duplicates() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let files = one_title_many_releases(temp.path());
     let trusted = trusted_for(temp.path());
 
@@ -1440,7 +1467,7 @@ fn regression_discs_companions_and_regional_variants_are_never_exact_duplicates(
 /// and it is the *only* thing found among the look-alike names.
 #[test]
 fn regression_only_the_byte_identical_copy_groups_among_look_alike_names() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = room();
     let mut files = one_title_many_releases(temp.path());
     let copy = temp.path().join("Totally Different Name (World).rom");
     std::fs::write(&copy, b"disc-two-payload").unwrap();
@@ -1459,4 +1486,552 @@ fn regression_only_the_byte_identical_copy_groups_among_look_alike_names() {
     let mut expected = vec![temp.path().join("Game (USA) (Disc 2).bin"), copy];
     expected.sort();
     assert_eq!(members, expected, "grouped by bytes, not by name");
+}
+
+// --- PROJECT JANUS J1 --------------------------------------------------------
+
+fn scan(files: &[PathBuf], root: &Path) -> ExactDuplicateScanReport {
+    scan_exact_duplicates(files, &trusted_for(root), &[], &BTreeSet::new(), None)
+}
+
+fn put(root: &Path, name: &str, body: &[u8]) -> PathBuf {
+    let path = root.join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+#[test]
+fn only_same_size_files_with_equal_samples_are_read_completely() {
+    let temp = room();
+    let big = 600 * 1024;
+    let mut other = vec![1_u8; big];
+    other[big / 2 + 100] = 2;
+    let mut sneaky = vec![1_u8; big];
+    sneaky[10] = 9; // same size, same middle sample, different content
+    let files = [
+        put(temp.path(), "a", &vec![1_u8; big]),
+        put(temp.path(), "b", &vec![1_u8; big]),
+        put(temp.path(), "other", &other),
+        put(temp.path(), "sneaky", &sneaky),
+        put(temp.path(), "alone", &vec![1_u8; big + 1]),
+        put(temp.path(), "empty1", b""),
+        put(temp.path(), "empty2", b""),
+    ];
+    let report = scan(&files, temp.path());
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(
+        report.groups[0]
+            .members
+            .iter()
+            .map(|member| member.path.clone())
+            .collect::<Vec<_>>(),
+        files[..2].to_vec()
+    );
+    assert_eq!(report.files_examined, 7);
+    assert_eq!(report.storage.same_size_files, 4);
+    assert_eq!(report.storage.hashed_files, 3, "\"other\" was ruled out");
+    assert_eq!(report.storage.hashed_bytes, 3 * big as u64);
+}
+
+#[test]
+fn links_are_not_second_copies() {
+    let temp = room();
+    let a = put(temp.path(), "a.bin", &[7; 8192]);
+    let hard = temp.path().join("hard.bin");
+    std::fs::hard_link(&a, &hard).unwrap();
+    let soft = temp.path().join("soft.bin");
+    std::os::unix::fs::symlink(&a, &soft).unwrap();
+    let report = scan(&[a.clone(), hard.clone(), soft.clone()], temp.path());
+    assert!(report.groups.is_empty(), "one file on disk, three names");
+    assert_eq!((report.storage.hard_links, report.storage.symlinks), (1, 1));
+
+    // With one real second copy: only that one is redundant, and a name that
+    // a link points at is never the one that moves.
+    let b = put(temp.path(), "b.bin", &[7; 8192]);
+    let report = scan(
+        &[a.clone(), hard.clone(), soft.clone(), b.clone()],
+        temp.path(),
+    );
+    let group = &report.groups[0];
+    assert_eq!(group.redundant_bytes(), 8192);
+    let keep_a = apply_user_choice(group, &a).unwrap();
+    assert_eq!(keep_a.redundant_paths, std::slice::from_ref(&b));
+    assert_eq!(keep_a.readiness, GroupQuarantineReadiness::Safe);
+    assert_eq!(keep_a.recoverable_bytes, 8192);
+    let keep_b = apply_user_choice(group, &b).unwrap();
+    assert!(
+        matches!(&keep_b.readiness, GroupQuarantineReadiness::Blocked(why) if why.contains("link")),
+        "{:?}",
+        keep_b.readiness
+    );
+}
+
+#[test]
+fn choosing_a_keeper_never_moves_part_of_a_disc_set_even_one_outside_the_library() {
+    let temp = room();
+    let track = put(temp.path(), "set/Game.bin", b"track-bytes");
+    // The CUE is on disk but is not a library candidate.
+    put(temp.path(), "set/Game.cue", b"FILE \"Game.bin\" BINARY\n");
+    let stray = put(temp.path(), "stray/Game.bin", b"track-bytes");
+    let report = scan(&[track.clone(), stray.clone()], temp.path());
+    let group = &report.groups[0];
+    let wrong = apply_user_choice(group, &stray).unwrap();
+    assert!(
+        matches!(&wrong.readiness, GroupQuarantineReadiness::Blocked(why) if why.contains("disc set")),
+        "{:?}",
+        wrong.readiness
+    );
+    let right = recommend_keeper(group, &BTreeSet::new(), true);
+    assert_eq!(right.recommendation.retained_path(), Some(track.as_path()));
+    assert_eq!(right.readiness, GroupQuarantineReadiness::Safe);
+
+    // A set that starts to depend on the stray copy after the scan is noticed.
+    put(temp.path(), "stray/New.cue", b"FILE \"Game.bin\" BINARY\n");
+    let error = build_exact_duplicate_group_proposals(
+        &right,
+        temp.path(),
+        &mut DuplicateHashCache::new(),
+        &trusted_for(temp.path()),
+        None,
+    )
+    .unwrap_err();
+    assert!(error.contains("disc set"), "{error}");
+
+    // Two copies that both belong to sets: no choice is ever offered.
+    let report = scan(&[track, stray], temp.path());
+    let both = recommend_keeper(&report.groups[0], &BTreeSet::new(), true);
+    assert!(matches!(
+        both.readiness,
+        GroupQuarantineReadiness::Blocked(_)
+    ));
+}
+
+#[test]
+fn identical_playlists_and_ccd_images_are_set_members() {
+    let temp = room();
+    let one = put(temp.path(), "a/Game.m3u", b"Game (Disc 1).chd\n");
+    let two = put(temp.path(), "b/Game.m3u", b"Game (Disc 1).chd\n");
+    let img = put(temp.path(), "c/Game.img", b"image");
+    put(temp.path(), "c/Game.ccd", b"[CloneCD]");
+    let loose = put(temp.path(), "d/Game.img", b"image");
+    let report = scan(&[one, two, img.clone(), loose], temp.path());
+    for group in &report.groups {
+        let advised = recommend_keeper(group, &BTreeSet::new(), true);
+        if group.size_bytes == 5 {
+            assert_eq!(advised.recommendation.retained_path(), Some(img.as_path()));
+        } else {
+            assert!(matches!(
+                advised.readiness,
+                GroupQuarantineReadiness::Blocked(_)
+            ));
+        }
+    }
+    assert_eq!(report.groups.len(), 2);
+}
+
+#[test]
+fn a_keeper_is_suggested_only_from_agreeing_evidence() {
+    let temp = room();
+    let original = put(temp.path(), "Game (USA).z64", b"rom");
+    let copy = put(temp.path(), "Game (USA) (copy 1).z64", b"rom");
+    let group = scan(&[original.clone(), copy.clone()], temp.path())
+        .groups
+        .remove(0);
+    let none = BTreeSet::new();
+    let advised = recommend_keeper(&group, &none, true);
+    assert_eq!(
+        advised.recommendation.retained_path(),
+        Some(original.as_path())
+    );
+    assert_eq!(advised.redundant_paths, std::slice::from_ref(&copy));
+    // Verified copy agrees, then disagrees.
+    let verified = BTreeSet::from([original.clone()]);
+    assert!(
+        recommend_keeper(&group, &verified, true)
+            .recommendation
+            .retained_path()
+            .is_some()
+    );
+    let verified = BTreeSet::from([copy.clone()]);
+    assert!(
+        recommend_keeper(&group, &verified, true)
+            .recommendation
+            .retained_path()
+            .is_none()
+    );
+    // Two systems: the person decides.
+    assert!(
+        recommend_keeper(&group, &none, false)
+            .recommendation
+            .retained_path()
+            .is_none()
+    );
+    // The person may override the suggestion.
+    let chosen = apply_user_choice(&advised, &copy).unwrap();
+    assert_eq!(chosen.redundant_paths, std::slice::from_ref(&original));
+    assert_eq!(
+        chosen.recommendation,
+        CanonicalRecommendation::UserChosen(copy)
+    );
+
+    // A protected group stays protected whatever is chosen.
+    let mut arcade = group.clone();
+    protect_group(&mut arcade, "arcade");
+    assert!(matches!(
+        apply_user_choice(&arcade, &original).unwrap().readiness,
+        GroupQuarantineReadiness::Blocked(_)
+    ));
+    assert!(
+        recommend_keeper(&arcade, &none, true)
+            .recommendation
+            .retained_path()
+            .is_none()
+    );
+}
+
+#[test]
+fn regions_revisions_and_translations_with_equal_bytes_get_no_suggestion() {
+    let temp = room();
+    for (index, (left, right)) in [
+        ("Game (USA).bin", "Game (Europe).bin"),
+        ("Game (USA).bin", "Game (USA) (Rev 1).bin"),
+        ("Game (Japan).bin", "Game (Japan) [T-En].bin"),
+        ("Game (Disc 1).bin", "Game (Disc 2).bin"),
+        ("Game (1991).bin", "Game.bin"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let root = temp.path().join(index.to_string());
+        let a = put(&root, left, b"same bytes");
+        let b = put(&root, right, b"same bytes");
+        let group = scan(&[a.clone(), b], &root).groups.remove(0);
+        assert!(!members_share_one_name(&group), "{left} / {right}");
+        let verified = BTreeSet::from([a]);
+        assert!(
+            recommend_keeper(&group, &verified, true)
+                .recommendation
+                .retained_path()
+                .is_none(),
+            "{left} / {right}"
+        );
+    }
+    for name in [
+        "Game (copy)",
+        "Game (copy 12)",
+        "Game - Copy",
+        "Game - Copy (2)",
+        "Game (1)",
+        "Game(2)",
+    ] {
+        assert_eq!(without_copy_marker(name), Some("Game"), "{name}");
+    }
+    assert_eq!(without_copy_marker("Game (Disc 1)"), None);
+    assert_eq!(without_copy_marker("(1)"), None);
+}
+
+#[test]
+fn a_keeper_on_weaker_storage_never_replaces_a_local_copy() {
+    let temp = room();
+    let here = put(temp.path(), "here/Game.bin", b"rom");
+    let far = put(temp.path(), "far/Game.bin", b"rom");
+    let mut group = scan(&[here.clone(), far.clone()], temp.path())
+        .groups
+        .remove(0);
+    for class in [
+        StorageClass::Network,
+        StorageClass::Virtual,
+        StorageClass::Unknown,
+    ] {
+        for member in &mut group.members {
+            if member.path == far {
+                member.storage.class = class;
+            }
+        }
+        let advised = recommend_keeper(&group, &BTreeSet::from([far.clone()]), true);
+        assert_ne!(advised.recommendation.retained_path(), Some(far.as_path()));
+        let forced = apply_user_choice(&group, &far).unwrap();
+        assert!(
+            matches!(forced.readiness, GroupQuarantineReadiness::Blocked(_)),
+            "{class:?}"
+        );
+    }
+}
+
+#[test]
+fn a_keeper_that_disappeared_or_changed_stops_the_whole_group() {
+    let temp = room();
+    let keep = put(temp.path(), "Game.z64", b"rom!");
+    let copy = put(temp.path(), "Game (copy 1).z64", b"rom!");
+    let group = scan(&[keep.clone(), copy.clone()], temp.path())
+        .groups
+        .remove(0);
+    let advised = recommend_keeper(&group, &BTreeSet::new(), true);
+    let attempt = || {
+        build_exact_duplicate_group_proposals(
+            &advised,
+            temp.path(),
+            &mut DuplicateHashCache::new(),
+            &trusted_for(temp.path()),
+            None,
+        )
+    };
+    assert_eq!(attempt().unwrap().len(), 1);
+    std::fs::write(&keep, b"mod!").unwrap();
+    assert!(attempt().is_err(), "changed content, same size");
+    std::fs::remove_file(&keep).unwrap();
+    assert!(attempt().unwrap_err().contains("copy to keep"));
+    std::os::unix::fs::symlink(&copy, &keep).unwrap();
+    assert!(attempt().unwrap_err().contains("symlink"));
+    assert!(copy.is_file());
+}
+
+#[test]
+fn a_link_the_library_does_not_list_still_protects_its_target() {
+    let temp = room();
+    let original = put(temp.path(), "Game.z64", b"rom");
+    let copy = put(temp.path(), "Game (copy 1).z64", b"rom");
+    let group = scan(&[original.clone(), copy.clone()], temp.path())
+        .groups
+        .remove(0);
+    let advised = recommend_keeper(&group, &BTreeSet::new(), true);
+    assert_eq!(advised.redundant_paths, std::slice::from_ref(&copy));
+
+    // A relative link appears beside them, unknown to the library.
+    std::os::unix::fs::symlink("./Game (copy 1).z64", temp.path().join("link")).unwrap();
+    let error = build_exact_duplicate_group_proposals(
+        &advised,
+        temp.path(),
+        &mut DuplicateHashCache::new(),
+        &trusted_for(temp.path()),
+        None,
+    )
+    .unwrap_err();
+    assert!(error.contains("link"), "{error}");
+    let group = scan(&[original.clone(), copy], temp.path())
+        .groups
+        .remove(0);
+    assert!(
+        recommend_keeper(&group, &BTreeSet::new(), true)
+            .recommendation
+            .retained_path()
+            .is_none(),
+        "the link and the copy marker disagree"
+    );
+    assert!(matches!(
+        apply_user_choice(&group, &original).unwrap().readiness,
+        GroupQuarantineReadiness::Blocked(_)
+    ));
+}
+
+fn mounted(root: &Path, extra: &str) -> StorageMap {
+    use std::os::unix::fs::MetadataExt;
+    let dev = std::fs::metadata(root).unwrap().dev();
+    StorageMap::from_mountinfo(&format!(
+        "1 0 {}:{} / / rw - ext4 /dev/x rw\n{extra}",
+        libc::major(dev),
+        libc::minor(dev)
+    ))
+}
+
+fn scan_mounted(map: &StorageMap, files: &[PathBuf], root: &Path) -> ExactDuplicateScanReport {
+    let mut ignore = |_: crate::job_progress::JobProgress| {};
+    scan_on(
+        map,
+        files,
+        &trusted_for(root),
+        &[],
+        &BTreeSet::new(),
+        None,
+        &mut crate::job_progress::ProgressReporter::new(&mut ignore),
+    )
+    .unwrap()
+}
+
+#[test]
+fn remote_and_pooled_files_are_never_read_by_a_scan() {
+    for kind in ["fuse.rclone", "fuse.mergerfs", "fuse", "fuse.glusterfs"] {
+        let temp = room();
+        let local = put(temp.path(), "local/Game.z64", b"rom");
+        let remote = put(temp.path(), "pool/Game.z64", b"rom");
+        let mount = format!(
+            "2 1 0:9 / {} rw - {kind} r: rw\n",
+            temp.path().join("pool").display()
+        );
+        let report = scan_mounted(&mounted(temp.path(), &mount), &[local, remote], temp.path());
+        assert!(report.groups.is_empty(), "{kind}");
+        assert_eq!(report.storage.hashed_files, 0, "{kind}");
+        assert_eq!(report.storage.skipped_remote, 1, "{kind}");
+    }
+}
+
+#[test]
+fn a_mount_that_appears_or_a_weaker_keeper_is_refused_at_proposal_time() {
+    let temp = room();
+    let keep = put(temp.path(), "keep/Game.z64", b"rom");
+    let copy = put(temp.path(), "copy/Game.z64", b"rom");
+    let plain = mounted(temp.path(), "");
+    let group = scan_mounted(&plain, &[keep.clone(), copy.clone()], temp.path())
+        .groups
+        .remove(0);
+    let chosen = apply_user_choice(&group, &keep).unwrap();
+    let propose = |map: &StorageMap| {
+        proposals_on(
+            map,
+            &chosen,
+            temp.path(),
+            (&[], &[]),
+            &mut DuplicateHashCache::new(),
+            &trusted_for(temp.path()),
+            None,
+        )
+    };
+    assert_eq!(propose(&plain).unwrap().len(), 1);
+    let at = |folder: &str, kind: &str| {
+        mounted(
+            temp.path(),
+            &format!(
+                "2 1 0:9 / {} rw - {kind} x rw\n",
+                temp.path().join(folder).display()
+            ),
+        )
+    };
+    for map in [
+        at("keep", "fuse.rclone"),
+        at("copy", "fuse.rclone"),
+        at("keep", "nfs4"),
+    ] {
+        assert!(propose(&map).is_err());
+    }
+    assert!(propose(&StorageMap::default()).is_err(), "no mount table");
+    assert!(copy.is_file());
+}
+
+#[test]
+fn the_move_itself_refuses_a_keeper_that_is_gone_or_linked() {
+    let temp = room();
+    let keep = put(temp.path(), "Game.z64", b"rom");
+    let copy = put(temp.path(), "Game (copy 1).z64", b"rom");
+    let map = StorageMap::load();
+    check_keeper_before_move(&map, &keep, &copy).unwrap();
+    std::fs::remove_file(&keep).unwrap();
+    std::fs::hard_link(&copy, &keep).unwrap();
+    assert!(
+        check_keeper_before_move(&map, &keep, &copy)
+            .unwrap_err()
+            .contains("hard link")
+    );
+}
+
+#[test]
+fn a_scan_made_choice_never_moves_a_file_a_link_points_at() {
+    let temp = room();
+    let trusted_dir = temp.path().join("trusted");
+    let keep = put(temp.path(), "trusted/Game.z64", b"rom");
+    let copy = put(temp.path(), "other/Game.z64", b"rom");
+    let link = temp.path().join("far/away/deep/L.z64");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&copy, &link).unwrap();
+    let run = |files: &[PathBuf]| {
+        scan_exact_duplicates(
+            files,
+            &trusted_for(temp.path()),
+            std::slice::from_ref(&trusted_dir),
+            &BTreeSet::new(),
+            None,
+        )
+        .groups
+        .remove(0)
+        .readiness
+    };
+    assert_eq!(
+        run(&[keep.clone(), copy.clone()]),
+        GroupQuarantineReadiness::Safe
+    );
+    assert!(matches!(
+        run(&[keep, copy, link]),
+        GroupQuarantineReadiness::Blocked(_)
+    ));
+}
+
+#[test]
+fn a_set_with_a_sheet_that_cannot_be_read_is_never_split() {
+    for (name, body) in [
+        ("Game.m3u", &b"caf\xe9 disc.chd\n"[..]),
+        (
+            "Game.cue",
+            b"FILE \"gone.bin\" BINARY\nFILE \"Disc 1.chd\" BINARY\n",
+        ),
+    ] {
+        let temp = room();
+        let in_set = put(temp.path(), "a/Disc 1.chd", b"disc");
+        let other = put(temp.path(), "b/Disc 1.chd", b"disc");
+        let before = scan(&[in_set.clone(), other.clone()], temp.path())
+            .groups
+            .remove(0);
+        let chosen = apply_user_choice(&before, &other).unwrap();
+        assert_eq!(chosen.readiness, GroupQuarantineReadiness::Safe);
+        put(temp.path(), &format!("a/{name}"), body);
+        let error = build_exact_duplicate_group_proposals(
+            &chosen,
+            temp.path(),
+            &mut DuplicateHashCache::new(),
+            &trusted_for(temp.path()),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("disc set"), "{error}");
+        let now = scan(&[in_set, other.clone()], temp.path()).groups.remove(0);
+        assert!(matches!(
+            apply_user_choice(&now, &other).unwrap().readiness,
+            GroupQuarantineReadiness::Blocked(_)
+        ));
+    }
+}
+
+#[test]
+fn a_sheet_beside_another_matched_file_is_read_again_before_a_move() {
+    let temp = room();
+    let keep = put(temp.path(), "keep/B.chd", b"disc two");
+    let copy = put(temp.path(), "psx/Game (Disc 2)/B.chd", b"disc two");
+    let other = put(temp.path(), "psx/Game (Disc 1)/A.chd", b"one");
+    let group = scan(&[keep.clone(), copy.clone()], temp.path())
+        .groups
+        .remove(0);
+    let chosen = apply_user_choice(&group, &keep).unwrap();
+    let propose = |nearby: &[std::path::PathBuf]| {
+        build_exact_duplicate_group_proposals_in(
+            &chosen,
+            temp.path(),
+            &[],
+            nearby,
+            &mut DuplicateHashCache::new(),
+            &trusted_for(temp.path()),
+            None,
+        )
+    };
+    assert!(propose(std::slice::from_ref(&other)).is_ok());
+    put(
+        temp.path(),
+        "psx/Game (Disc 1)/Game.m3u",
+        b"A.chd\n../Game (Disc 2)/B.chd\n",
+    );
+    let error = propose(&[other]).unwrap_err();
+    assert!(error.contains("Game.m3u"), "{error}");
+    assert!(copy.is_file());
+}
+
+#[test]
+fn a_hard_linked_match_is_kept_among_the_places_to_read_again() {
+    let temp = room();
+    let a = put(temp.path(), "x/one/A.chd", b"one");
+    let hard = temp.path().join("downloads-A.chd");
+    std::fs::hard_link(&a, &hard).unwrap();
+    let report = scan(&[a.clone(), hard.clone()], temp.path());
+    assert!(report.groups.is_empty());
+    assert_eq!(
+        report.matched.iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([&a, &hard])
+    );
 }

@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 fn machine(
     name: &str,
@@ -467,11 +466,26 @@ fn rompath_argument_puts_the_set_parent_first() {
     );
 }
 
+/// Writes a script to run, from a process of its own. If this process wrote
+/// it, a process another test starts at that moment would hold a copy of the
+/// writable descriptor until it execs, and running the script meanwhile fails
+/// with "Text file busy" (ETXTBSY, issue #479).
+fn write_script(path: &Path, body: &str) {
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut writer.stdin.take().unwrap(), body.as_bytes()).unwrap();
+    assert!(writer.wait().unwrap().success());
+}
+
 fn fake_mame(dir: &Path) -> PathBuf {
     // A stand-in for MAME: "good" only when the rompath carries an extra
     // entry; prints a one-machine listxml.
     let path = dir.join("fake-mame");
-    std::fs::write(
+    write_script(
         &path,
         r#"#!/bin/sh
 case "$*" in
@@ -483,9 +497,7 @@ case "$*" in
     esac ;;
 esac
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     path
 }
 
@@ -666,12 +678,10 @@ fn parent_folder_with_a_semicolon_is_refused() {
 fn a_grandchild_holding_the_pipe_does_not_hang_the_probe() {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("leaky");
-    std::fs::write(
+    write_script(
         &exe,
         "#!/bin/sh\ncase \"$*\" in *-listxml*) echo '<mame><machine name=\"x\"><driver status=\"good\" emulation=\"good\"/></machine></mame>';; *) echo 'romset x is good';; esac\n(sleep 30 &)\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let set_dir = dir.path().join("arcade").join("x");
     std::fs::create_dir_all(&set_dir).unwrap();
     let started = Instant::now();
@@ -691,8 +701,7 @@ fn a_grandchild_holding_the_pipe_does_not_hang_the_probe() {
 fn probe_is_bounded_and_cancellable() {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("slow");
-    std::fs::write(&exe, "#!/bin/sh\nsleep 30\n").unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&exe, "#!/bin/sh\nsleep 30\n");
     let set_dir = dir.path().join("arcade").join("x");
     std::fs::create_dir_all(&set_dir).unwrap();
     let started = Instant::now();

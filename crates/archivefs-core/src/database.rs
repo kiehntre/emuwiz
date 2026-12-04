@@ -74,6 +74,7 @@ mod collections_tests;
 #[cfg(test)]
 #[path = "database/collections_upgrade_tests.rs"]
 mod collections_upgrade_tests;
+pub mod confirmed_folders;
 mod discovery_import;
 mod skip_counts;
 #[cfg(test)]
@@ -98,10 +99,17 @@ mod amiga_adf_identity;
 #[path = "database/amiga_adf_identity_tests.rs"]
 mod amiga_adf_identity_tests;
 #[cfg(test)]
+#[path = "database/chd_redump_tests.rs"]
+mod chd_redump_tests;
+#[cfg(test)]
 #[path = "database/cue_bin_tests.rs"]
 mod cue_bin_tests;
 mod dat_current;
 mod dat_inventory;
+#[cfg(test)]
+#[path = "database/disc_sheet_tests.rs"]
+pub(crate) mod disc_sheet_tests;
+mod editions;
 #[cfg(test)]
 #[path = "database/gdi_disc_tests.rs"]
 mod gdi_disc_tests;
@@ -110,7 +118,8 @@ pub use preservation_fingerprint::PreservationFreshness;
 mod disc_order;
 pub use dat_current::{
     CatalogueSet, CurrentLibraryDatEvidence, DatRecheckAttempt, SavedDatEvidenceRow,
-    SavedDatEvidenceStatus, VerifiedDatEvidence, VerifiedDatName,
+    SavedDatEvidenceStatus, VerifiedDatEvidence, VerifiedDatName, VerifiedSystem, WeakStorageMatch,
+    WeakStorageOutcome,
 };
 #[cfg(test)]
 pub(crate) use dat_current::{SavedDatNameRow, decide_verified_dat_name};
@@ -124,6 +133,13 @@ mod collection_records;
 mod disc_order_tests;
 pub use collection_records::{CollectionRecordRow, CollectionSourceFolder};
 pub(crate) mod forget_missing;
+pub(crate) mod platform_corrections;
+pub use platform_corrections::{
+    AssignmentBinding, PlatformCorrectionCandidate, PlatformCorrectionGroup,
+    PlatformCorrectionPreview, PlatformCorrectionReceiptSummary, PlatformCorrectionRecordSummary,
+    PlatformCorrectionRefusal, PlatformCorrectionsApplied, PlatformCorrectionsUndone,
+    WhenSomeChanged,
+};
 mod missing_cleanup;
 pub use missing_cleanup::MissingCleanupTarget;
 #[cfg(test)]
@@ -687,7 +703,8 @@ pub(crate) fn changed_disc_identities_in(
     let mut statement = connection
         .prepare(
             "SELECT archive_id, dat_source_id, facts_json FROM library_dat_identities \
-             WHERE facts_json LIKE '%\"disc_members\"%' OR facts_json LIKE '%.cue\"%'",
+             WHERE facts_json LIKE '%\"disc_members\"%' OR facts_json LIKE '%.cue\"%' \
+             OR facts_json LIKE '%.gdi\"%'",
         )
         .map_err(|error| db_error("failed to prepare disc identity query", error))?;
     let rows = statement
@@ -2324,6 +2341,140 @@ fn sha256_file(path: &Path) -> Result<String> {
         .collect())
 }
 
+/// A verified copy of the library database, taken before work that saves
+/// results in bulk without a person confirming each run (automatic
+/// identification takes one before its first run).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VerifiedLibraryBackup {
+    pub backup_path: PathBuf,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub schema: i64,
+    pub created_unix: i64,
+}
+
+/// Copies the library database beside itself as
+/// `<db>.<purpose>-<unix time>.backup` with the same engine an upgrade uses
+/// (SQLite's online backup of a read-only connection, then `quick_check` and
+/// the schema of the copy, then its SHA-256), after the same free-space
+/// check. The live database is only read. A copy that cannot be made or
+/// verified is removed and the error says why; nothing else is touched.
+///
+/// It is not an upgrade backup: it has its own name, so it is never counted
+/// against or confused with those, and it is restored like any other backup
+/// (Database Recovery / `database-restore`). EmuWiz never deletes it.
+pub fn create_verified_library_backup(
+    path: impl AsRef<Path>,
+    purpose: &str,
+) -> Result<VerifiedLibraryBackup> {
+    let path = path.as_ref();
+    if purpose.is_empty()
+        || !purpose
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(ArchiveFsError::Database(format!(
+            "invalid backup purpose {purpose:?}. Nothing was changed."
+        )));
+    }
+    let identity = backup_ownership::SourceIdentity::capture(path)?;
+    let source = open_read_only_connection(path)?;
+    identity.recheck(path)?;
+    let schema = schema_version(&source)?;
+    verify_database_connection(&source, schema).map_err(|error| {
+        ArchiveFsError::Database(format!(
+            "The library database did not pass SQLite's safety check, so no backup was made. \
+             Nothing was changed: {error}"
+        ))
+    })?;
+    let wal_bytes = {
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        fs::metadata(PathBuf::from(wal))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+    let source_bytes = fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|error| ArchiveFsError::io(path.to_path_buf(), error))?;
+    backup_ownership::capacity_preflight(path, source_bytes.saturating_add(wal_bytes))?;
+
+    let created_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| ArchiveFsError::Database("the library database has no file name".into()))?
+        .to_string_lossy()
+        .into_owned();
+    // Claim a name that is not in use; never overwrite anything.
+    let mut backup_path = None;
+    for sequence in 0..100u32 {
+        let suffix = if sequence == 0 {
+            String::new()
+        } else {
+            format!(".{sequence}")
+        };
+        let candidate = parent.join(format!("{name}.{purpose}-{created_unix}.backup{suffix}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&candidate)
+        {
+            Ok(_) => {
+                backup_path = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(ArchiveFsError::io(candidate, error)),
+        }
+    }
+    let backup_path = backup_path.ok_or_else(|| {
+        ArchiveFsError::Database("could not find a free backup name. Nothing was changed.".into())
+    })?;
+    let give_up = |message: String| {
+        let _ = fs::remove_file(&backup_path);
+        ArchiveFsError::Database(message)
+    };
+    if let Err(error) = source.backup(
+        MAIN_DB,
+        &backup_path,
+        None::<fn(rusqlite::backup::Progress)>,
+    ) {
+        return Err(give_up(format!(
+            "Could not make a backup of the library database. Nothing was changed: {error}"
+        )));
+    }
+    drop(source);
+    if let Err(error) = verify_database_backup(&backup_path, schema) {
+        return Err(give_up(format!(
+            "The library database backup did not verify, so it was removed. Nothing else was \
+             changed: {error}"
+        )));
+    }
+    let sha256 = sha256_file(&backup_path).map_err(|error| give_up(error.to_string()))?;
+    let size_bytes = fs::metadata(&backup_path)
+        .map(|m| m.len())
+        .map_err(|error| give_up(error.to_string()))?;
+    fs::File::open(&backup_path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| give_up(format!("could not flush the backup to disk: {error}")))?;
+    if let Ok(directory) = fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
+    Ok(VerifiedLibraryBackup {
+        backup_path,
+        sha256,
+        size_bytes,
+        schema,
+        created_unix,
+    })
+}
+
 fn verify_database_backup(path: &Path, expected_version: i64) -> Result<()> {
     let connection = open_read_only_connection(path)?;
     verify_database_connection(&connection, expected_version)
@@ -3149,7 +3300,7 @@ fn now_unix_seconds() -> i64 {
         .unwrap_or(0)
 }
 
-fn now_utc_string() -> String {
+pub(crate) fn now_utc_string() -> String {
     format_unix_timestamp_utc(now_unix_seconds())
 }
 
@@ -4129,6 +4280,9 @@ pub const MANUAL_PLATFORM_SOURCE: &str = "manual";
 /// wins) - see [`provenance_priority`].
 pub const CUSTOM_FOLDER_ALIAS_SOURCE: &str = "custom_folder_alias";
 pub const SOURCE_PLATFORM_ASSIGNMENT_SOURCE: &str = "source_assignment";
+/// A system the person confirmed for every game in one folder
+/// ([`crate::confirmed_folders`]): their choice, never identity.
+pub const CONFIRMED_FOLDER_SOURCE: &str = "confirmed_folder";
 /// Automatic platform identity established by a usable, canonically mapped
 /// RomM record.
 pub const ROMM_PLATFORM_SOURCE: &str = "romm";
@@ -4162,7 +4316,9 @@ pub const ARCHIVE_MEMBER_PLATFORM_SOURCE: &str = "archive_member_structure";
 ///    for how a stale current assignment sourced from a since-removed
 ///    alias is un-stuck, which `provenance_priority` alone cannot do.
 /// 4. [`SOURCE_PLATFORM_ASSIGNMENT_SOURCE`] - an explicit default saved
-///    for one source folder.
+///    for one source folder; above it, [`CONFIRMED_FOLDER_SOURCE`], a system
+///    the person confirmed for one folder, which still never replaces the
+///    evidence ranked above it.
 /// 5. `"header_identity"` - bounded exact format/header evidence.
 /// 6. [`MANUAL_PLATFORM_SOURCE`] - strongest: a deliberate per-entry choice.
 ///    Nothing in tiers 1-5 can ever silently replace it; only another
@@ -4173,10 +4329,11 @@ fn provenance_priority(source: &str) -> u8 {
         CUSTOM_FOLDER_ALIAS_SOURCE => 2,
         ARCHIVE_MEMBER_PLATFORM_SOURCE => 2,
         SOURCE_PLATFORM_ASSIGNMENT_SOURCE => 3,
-        "header_identity" => 4,
-        ROMM_PLATFORM_SOURCE => 5,
-        VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 6,
-        MANUAL_PLATFORM_SOURCE => 7,
+        CONFIRMED_FOLDER_SOURCE => 4,
+        "header_identity" => 5,
+        ROMM_PLATFORM_SOURCE => 6,
+        VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 7,
+        MANUAL_PLATFORM_SOURCE => 8,
         _ => 1,
     }
 }
@@ -4545,6 +4702,50 @@ pub enum PlatformIdentityApplyOutcome {
     UnknownIgnored,
 }
 
+/// The columns [`persisted_archive_from_row`] reads, with the current
+/// platform joined in.
+const ARCHIVE_SELECT: &str = "SELECT a.id, a.source_folder_id, a.relative_path, a.absolute_path_cached, \
+     a.archive_kind, a.display_name, a.normalized_name, a.size_bytes, \
+     a.modified_time_unix_seconds, p.platform, p.source, a.last_known_health, \
+     a.last_seen_at, a.last_verified_missing_at, a.identity_report_json, \
+     a.identity_report_size_bytes, a.identity_report_modified_time_unix_seconds \
+     FROM archives a \
+     LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1";
+
+fn persisted_archive_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedArchive> {
+    let relative_path_bytes: Vec<u8> = row.get(2)?;
+    let absolute_path_bytes: Vec<u8> = row.get(3)?;
+    let size_bytes: Option<i64> = row.get(7)?;
+    let identity_json: Option<Vec<u8>> = row.get(14)?;
+    let identity_size: Option<i64> = row.get(15)?;
+    let identity_modified: Option<i64> = row.get(16)?;
+    let identity_report =
+        if identity_size == size_bytes && identity_modified == row.get::<_, Option<i64>>(8)? {
+            identity_json
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice(bytes).ok())
+        } else {
+            None
+        };
+    Ok(PersistedArchive {
+        id: row.get(0)?,
+        source_folder_id: row.get(1)?,
+        relative_path: PathBuf::from(OsString::from_vec(relative_path_bytes)),
+        absolute_path: PathBuf::from(OsString::from_vec(absolute_path_bytes)),
+        archive_kind: row.get(4)?,
+        display_name: row.get(5)?,
+        normalized_name: row.get(6)?,
+        size_bytes: size_bytes.map(|value| value as u64),
+        modified_time_unix_seconds: row.get(8)?,
+        platform: row.get(9)?,
+        platform_source: row.get(10)?,
+        last_known_health: row.get(11)?,
+        last_seen_at: row.get(12)?,
+        last_verified_missing_at: row.get(13)?,
+        identity_report,
+    })
+}
+
 /// Archive ids by stored path; see [`Database::archive_path_lookup`].
 #[derive(Debug, Default)]
 pub struct ArchivePathLookup {
@@ -4636,7 +4837,7 @@ pub(crate) mod test_seams {
 
 /// Who set a game's current system, as far as EmuWiz can tell from the
 /// assignment's recorded source (owner decision 2026-11-26).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PlatformProvenanceClass {
     /// A guess from the folder, file type, path, archive layout or RomM
     /// metadata: strong catalogue evidence may correct it.
@@ -5440,6 +5641,28 @@ impl Database {
         tx.commit()
             .map_err(|error| db_error("failed to commit upsert_archive", error))?;
         Ok(outcome)
+    }
+
+    /// The disc sheets and ISOs of one source that are library rows, present
+    /// (`true`) or Missing.
+    fn listed_disc_paths(&self, folder: &RegisteredSourceFolder) -> Result<HashMap<PathBuf, bool>> {
+        let failed = |error| db_error("failed to load listed disc paths", error);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT relative_path, last_verified_missing_at IS NULL FROM archives \
+                 WHERE source_folder_id = ?1 AND \
+                 lower(CAST(substr(relative_path, -4) AS TEXT)) IN ('.cue', '.gdi', '.iso')",
+            )
+            .map_err(failed)?;
+        statement
+            .query_map([folder.id], |row| {
+                let path = OsString::from_vec(row.get(0)?);
+                Ok((folder.path.join(path), row.get(1)?))
+            })
+            .map_err(failed)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(failed)
     }
 
     pub(crate) fn load_scan_fingerprints(
@@ -7858,57 +8081,37 @@ impl Database {
     pub fn load_archives(&self) -> Result<Vec<PersistedArchive>> {
         let mut stmt = self
             .connection
-            .prepare(
-                "SELECT a.id, a.source_folder_id, a.relative_path, a.absolute_path_cached, \
-                 a.archive_kind, a.display_name, a.normalized_name, a.size_bytes, \
-                 a.modified_time_unix_seconds, p.platform, p.source, a.last_known_health, \
-                 a.last_seen_at, a.last_verified_missing_at, a.identity_report_json, \
-                 a.identity_report_size_bytes, a.identity_report_modified_time_unix_seconds \
-                 FROM archives a \
-                 LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1 \
-                 ORDER BY a.id",
-            )
+            .prepare(&format!("{ARCHIVE_SELECT} ORDER BY a.id"))
             .map_err(|error| db_error("failed to prepare load_archives", error))?;
 
         let rows = stmt
-            .query_map([], |row| {
-                let relative_path_bytes: Vec<u8> = row.get(2)?;
-                let absolute_path_bytes: Vec<u8> = row.get(3)?;
-                let size_bytes: Option<i64> = row.get(7)?;
-                let identity_json: Option<Vec<u8>> = row.get(14)?;
-                let identity_size: Option<i64> = row.get(15)?;
-                let identity_modified: Option<i64> = row.get(16)?;
-                let identity_report = if identity_size == size_bytes
-                    && identity_modified == row.get::<_, Option<i64>>(8)?
-                {
-                    identity_json
-                        .as_deref()
-                        .and_then(|bytes| serde_json::from_slice(bytes).ok())
-                } else {
-                    None
-                };
-                Ok(PersistedArchive {
-                    id: row.get(0)?,
-                    source_folder_id: row.get(1)?,
-                    relative_path: PathBuf::from(OsString::from_vec(relative_path_bytes)),
-                    absolute_path: PathBuf::from(OsString::from_vec(absolute_path_bytes)),
-                    archive_kind: row.get(4)?,
-                    display_name: row.get(5)?,
-                    normalized_name: row.get(6)?,
-                    size_bytes: size_bytes.map(|value| value as u64),
-                    modified_time_unix_seconds: row.get(8)?,
-                    platform: row.get(9)?,
-                    platform_source: row.get(10)?,
-                    last_known_health: row.get(11)?,
-                    last_seen_at: row.get(12)?,
-                    last_verified_missing_at: row.get(13)?,
-                    identity_report,
-                })
-            })
+            .query_map([], persisted_archive_from_row)
             .map_err(|error| db_error("failed to query archives", error))?;
 
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| db_error("failed to read archives", error))
+    }
+
+    /// One archive, exactly as [`Self::load_archives`] would return it, or
+    /// `None` when no row has this id.
+    pub fn load_archive(&self, archive_id: i64) -> Result<Option<PersistedArchive>> {
+        let mut stmt = self
+            .connection
+            .prepare(&format!("{ARCHIVE_SELECT} WHERE a.id = ?1"))
+            .map_err(|error| db_error("failed to prepare load_archive", error))?;
+        stmt.query_row(params![archive_id], persisted_archive_from_row)
+            .optional()
+            .map_err(|error| db_error("failed to read archive", error))
+    }
+
+    /// SQLite's `data_version` for this connection: it changes whenever
+    /// another connection commits a change to the database. A long-lived
+    /// read-only reader uses it to notice that what it read may be out of
+    /// date.
+    pub fn data_version(&self) -> Result<i64> {
+        self.connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|error| db_error("failed to read data_version", error))
     }
 
     /// Loads the latest explicitly accepted ScreenScraper metadata. This is
@@ -10683,6 +10886,14 @@ pub(crate) fn scan_and_persist_folders_with_skipped(
             {
                 eprintln!("emuwiz: remembered system choices not restored: {error}");
             }
+            // Systems confirmed for whole folders reach games found since,
+            // after each game's own remembered choice.
+            let store = crate::confirmed_folders::store_path(database.path());
+            if store.exists()
+                && let Err(error) = crate::confirmed_folders::apply(database, &store)
+            {
+                eprintln!("emuwiz: confirmed system folders not applied: {error}");
+            }
             Ok(summary)
         }
         Err(error) => {
@@ -10840,6 +11051,7 @@ fn scan_and_persist_folders_transaction(
         let discovery_started = std::time::Instant::now();
         let discovery = match ArchiveScanner::new(&folder_config)
             .with_trusted_nested_areas(nested_scan::trusted_paths(&area_plans))
+            .with_listed_discs(database.listed_disc_paths(folder)?)
             .scan_archives_with_cache_excluding(&fingerprint_refs, &excluded_roots)
         {
             Ok(discovery) => discovery,
@@ -22015,6 +22227,79 @@ echo "$out"
         assert_eq!(summary.ingestion_stats.amiga_images, 1);
     }
 
+    /// A scan records the one machine an IPF disk names, over a folder that
+    /// says otherwise but never over the person's own choice.
+    #[test]
+    fn an_ipf_disk_is_filed_under_the_one_machine_it_names() {
+        use crate::ipf_info::tests::ipf_naming;
+        let root = temp_dir("ingestion-ipf");
+        let source = root.join("disks");
+        write_archive_file(&source, "Amiga Game.ipf", &ipf_naming(&[1]));
+        write_archive_file(&source, "Chosen.ipf", &ipf_naming(&[1]));
+        write_archive_file(&source, "Both.ipf", &ipf_naming(&[1, 2]));
+        write_archive_file(&source, "Unmapped.ipf", &ipf_naming(&[9]));
+        write_archive_file(&source, "Damaged.ipf", b"CAPS");
+        write_archive_file(&source, "atarist/Misfiled.ipf", &ipf_naming(&[1]));
+        let database_path = root.join("library.sqlite3");
+        let config = config_for(&source, &root.join("mount"));
+        let mut database = Database::open_or_create(&database_path).unwrap();
+        scan_and_persist(&mut database, &config, "initial").unwrap();
+        let found = |database: &Database, name: &str| {
+            let row = database
+                .load_archives()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.absolute_path.ends_with(name))
+                .unwrap();
+            (row.id, row.platform, row.platform_source)
+        };
+        let amiga = (Some("Amiga".into()), Some("header_identity".into()));
+        for name in ["Amiga Game.ipf", "atarist/Misfiled.ipf"] {
+            let (_, platform, source) = found(&database, name);
+            assert_eq!((platform, source), amiga, "{name}");
+        }
+        for name in ["Both.ipf", "Unmapped.ipf", "Damaged.ipf"] {
+            assert_eq!(found(&database, name).1, None, "{name}");
+        }
+        let chosen = found(&database, "Chosen.ipf").0;
+        database.set_manual_platform(chosen, "AtariST").unwrap();
+        scan_and_persist(&mut database, &config, "again").unwrap();
+        assert_eq!(found(&database, "Chosen.ipf").1.as_deref(), Some("AtariST"));
+    }
+
+    #[test]
+    fn kickstart_zips_in_an_amiga_folder_are_not_games() {
+        let root = temp_dir("ingestion-kickstart");
+        let source = root.join("Commodore - Amiga");
+        zip_fixture(&source, "[BIOS] Kickstart (v1.3).zip", "Kick.rom", b"rom");
+        zip_fixture(&source, "[BIOS] Really a game.zip", "Game.ipf", b"ipf");
+        zip_fixture(&source, "Kickstart story.zip", "Kick.rom", b"rom");
+        write_archive_file(&source, "[BIOS] Damaged.zip", b"not a zip");
+        let other = root.join("Sega - Master System");
+        zip_fixture(&other, "[BIOS] Console.zip", "Bios.rom", b"rom");
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        for folder in [&source, &other] {
+            let config = config_for(folder, &root.join("mount"));
+            scan_and_persist(&mut database, &config, "initial").unwrap();
+        }
+        let mut names: Vec<String> = database
+            .load_archives()
+            .unwrap()
+            .iter()
+            .filter_map(|row| Some(row.absolute_path.file_name()?.to_str()?.to_string()))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Kickstart story.zip",
+                "[BIOS] Console.zip",
+                "[BIOS] Damaged.zip",
+                "[BIOS] Really a game.zip"
+            ]
+        );
+    }
+
     #[test]
     fn whdload_folder_is_visible_in_ingestion_stats() {
         let root = temp_dir("ingestion-whdload");
@@ -22990,6 +23275,9 @@ echo "$out"
             assert!(strong("SHA-256") && strong("SHA-1") && strong("SHA-256/SHA-1"));
             assert!(!strong("MD5") && !strong("SHA-1/MD5") && !strong("SHA-256/SHA-1/MD5"));
             assert!(!strong("CRC32") && !strong("CRC32+size") && !strong(""));
+            // A CHD's per-track label, alone only.
+            assert!(strong("track-sha1"));
+            assert!(!strong("track-sha1/MD5") && !strong("SHA-1/track-sha1"));
         }
 
         #[test]

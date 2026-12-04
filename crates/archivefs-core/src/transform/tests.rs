@@ -16,6 +16,9 @@ use super::fault::{Action, FaultPlan, Point};
 use super::model::*;
 use super::*;
 
+#[path = "tests_game.rs"]
+mod game;
+
 const SMALL: usize = 64 * 1024;
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
@@ -53,7 +56,7 @@ fn template_catalogue() -> &'static Path {
 /// tmpfs is never used: it is not a supported filesystem.
 fn second_filesystem() -> Option<&'static Path> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
+    let found = DIR.get_or_init(|| {
         let candidate = match std::env::var_os("EMUWIZ_OUROBOROS_SECOND_FS") {
             Some(dir) => PathBuf::from(dir),
             None => std::env::current_exe()
@@ -75,8 +78,14 @@ fn second_filesystem() -> Option<&'static Path> {
             super::fscompat::supported(&facts, policy).ok()?;
         }
         Some(candidate)
-    })
-    .as_deref()
+    });
+    // Named but unusable must not pass as "nothing to test".
+    assert!(
+        found.is_some() || std::env::var_os("EMUWIZ_OUROBOROS_SECOND_FS").is_none(),
+        "EMUWIZ_OUROBOROS_SECOND_FS is not a supported ext4 filesystem separate from the \
+         temporary directory's"
+    );
+    found.as_deref()
 }
 
 fn cross_available() -> bool {
@@ -198,6 +207,7 @@ impl Fx {
             fault: Some(fault.clone()),
             cancel: None,
             authority: Some(&self.auth),
+            approval: None,
         }
     }
 
@@ -227,7 +237,7 @@ impl Fx {
         let mut places = vec![plan.source_path.clone(), plan.destination_path.clone()];
         places.extend(plan.retired_path.clone());
         for step in &plan.steps {
-            if let Step::CopyToStaging { staged } = step {
+            if let Step::CopyToStaging { staged, .. } = step {
                 places.push(staged.clone());
             }
         }
@@ -356,7 +366,10 @@ fn complete_journey(cross: bool) {
         })
     );
     assert!(
-        preview.effects.iter().any(|e| e.contains("re-checked")),
+        preview
+            .effects
+            .iter()
+            .any(|e| e.contains("any other saved check must be re-checked")),
         "{:?}",
         preview.effects
     );
@@ -928,6 +941,61 @@ fn overlapping_transformations_are_refused() {
     fx.assert_complete(&a, "first plan");
 }
 
+/// A process started elsewhere in the program has a copy of every open
+/// descriptor until it execs. Such a copy must not keep a finished
+/// transformation's locks held, or the next one, or a recovery, is refused.
+#[test]
+fn a_child_holding_inherited_descriptors_does_not_keep_released_locks() {
+    use std::process::{Command, Stdio};
+    let fx = Fx::new(false);
+    let (plan, _) = fx.plan();
+    let resources = resources(&plan);
+    super::journal::ensure_root(&fx.journal).unwrap();
+    let txn = tempfile::tempdir_in(&fx.journal).unwrap();
+    let held = lock::acquire(&fx.journal, &resources).unwrap();
+    let txn_held = lock::lock_transaction(txn.path()).unwrap();
+    // Each child's standard input is one lock's own open file description, as
+    // an inherited descriptor would be, for as long as the child lives.
+    let mut copies = held.duplicates_for_test();
+    copies.extend(txn_held.duplicates_for_test());
+    let mut children: Vec<_> = copies
+        .into_iter()
+        .map(|copy| {
+            Command::new("sleep")
+                .arg("60")
+                .stdin(Stdio::from(copy))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let while_held =
+        lock::acquire(&fx.journal, &resources).is_err() && lock::transaction_busy(txn.path());
+    // A refused attempt must not release the holder's locks either.
+    let still_held =
+        lock::acquire(&fx.journal, &resources).is_err() && lock::transaction_busy(txn.path());
+    drop(held);
+    drop(txn_held);
+    let after = lock::acquire(&fx.journal, &resources).map(drop);
+    let txn_busy = lock::transaction_busy(txn.path());
+    let alive = children.iter_mut().all(|c| c.try_wait().unwrap().is_none());
+    for child in &mut children {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert!(
+        while_held && still_held,
+        "the locks must exclude while held"
+    );
+    assert!(
+        alive && !children.is_empty(),
+        "the children must outlive the release for this to mean anything"
+    );
+    after.expect("released locks must be free at once");
+    assert!(!txn_busy, "a released transaction must not look busy");
+}
+
 #[test]
 fn two_threads_racing_on_one_file_move_it_once() {
     let fx = Fx::new(cross_available());
@@ -1113,6 +1181,7 @@ fn cancellation_compensates_before_and_completes_after_the_point_of_no_return() 
             fault: Some(f),
             cancel: Some(flag),
             authority: Some(&fx.auth),
+            approval: None,
         };
         let state = apply(&ctx, &plan, &digest).unwrap();
         if expect_complete {
@@ -1220,22 +1289,30 @@ fn set_members_descriptors_and_unreadable_descriptors_block_relocation() {
     .unwrap();
     let blockers = fx.preview(&bin, &fx.dest_dir).blockers;
     assert!(
-        blockers.iter().any(|b| b.contains("named by")),
+        blockers.iter().any(|b| b.contains("belongs to Disc.cue")),
         "{blockers:?}"
     );
+    // A set the library does not know is not moved either.
     let blockers = fx.preview(&folder.join("Disc.cue"), &fx.dest_dir).blockers;
-    assert!(
-        blockers.iter().any(|b| b.contains("descriptor")),
-        "{blockers:?}"
-    );
-    // An unreadable descriptor next to an unrelated file blocks too: whether
-    // it uses the file is unknown, and unknown never authorises a move.
-    std::fs::write(folder.join("Broken.cue"), "FILE \"Missing.bin\" BINARY\n").unwrap();
+    assert!(!blockers.is_empty());
+    // An incomplete sheet that names other files has nothing to do with the
+    // game; one that names the game, or cannot be read, blocks: whether it
+    // uses the file is unknown, and unknown never authorises a move.
+    let broken = folder.join("Broken.cue");
+    std::fs::write(&broken, "FILE \"Missing.bin\" BINARY\n").unwrap();
     let blockers = fx.preview(&fx.source, &fx.dest_dir).blockers;
-    assert!(
-        blockers.iter().any(|b| b.contains("could not be read")),
-        "{blockers:?}"
-    );
+    assert!(blockers.is_empty(), "{blockers:?}");
+    for text in [
+        "FILE \"Missing.bin\" BINARY\nFILE \"Game (USA).nes\" BINARY\n".as_bytes(),
+        b"\xff\xfe\x00\x01 FILE".as_slice(),
+    ] {
+        std::fs::write(&broken, text).unwrap();
+        let blockers = fx.preview(&fx.source, &fx.dest_dir).blockers;
+        assert!(
+            blockers.iter().any(|b| b.contains("Broken.cue")),
+            "{blockers:?}"
+        );
+    }
 }
 
 #[test]
@@ -1304,7 +1381,7 @@ fn execution_without_the_test_authority_is_refused_even_with_a_marker_file() {
     let production = Context::new(&fx.journal);
     let err = apply(&production, &plan, &digest).unwrap_err();
     assert!(
-        matches!(err, EngineError::Refused(ref m) if m == super::authority::PRODUCTION_UNAVAILABLE),
+        matches!(err, EngineError::Refused(ref m) if m == super::authority::NOT_APPROVED),
         "{err}"
     );
     assert_eq!(read(&fx.source).as_deref(), Some(&fx.content[..]));
@@ -1884,7 +1961,7 @@ fn lower_level_entry_points_refuse_without_the_test_authority() {
         recover(&production, &plan.txn_id)
             .unwrap_err()
             .to_string()
-            .contains("cannot run in this build")
+            .contains("nobody approved")
     );
     assert!(recover_all(&production).iter().all(|(_, r)| r.is_err()));
     assert_eq!(
@@ -1903,7 +1980,7 @@ fn lower_level_entry_points_refuse_without_the_test_authority() {
         apply_undo(&production, &undo, &d)
             .unwrap_err()
             .to_string()
-            .contains("cannot run in this build")
+            .contains("nobody approved")
     );
     fx.assert_complete(&plan, "undo refused");
     // A plan whose policy was edited to Production (and re-approved) is not
@@ -1922,14 +1999,14 @@ fn lower_level_entry_points_refuse_without_the_test_authority() {
         apply(&fx2.ctx(), &strict_edit, &ds)
             .unwrap_err()
             .to_string()
-            .contains("cannot run in this build")
+            .contains("nobody approved")
     );
     let d2 = plan_digest(&p2);
     assert!(
         apply(&fx2.ctx(), &p2, &d2)
             .unwrap_err()
             .to_string()
-            .contains("cannot run in this build")
+            .contains("nobody approved")
     );
 }
 
@@ -2217,7 +2294,7 @@ fn strict_policy_accepts_the_remount_ro_fixture_and_refuses_its_continue_twin() 
         assert_eq!(p.filesystem_policy, Production);
         for ctx in [Context::new(&fx.journal), fx.ctx()] {
             let err = apply(&ctx, p, d).unwrap_err().to_string();
-            assert!(err.contains("cannot run in this build"), "{err}");
+            assert!(err.contains("nobody approved"), "{err}");
         }
     }
     assert_eq!(read(&fx.source).as_deref(), Some(&fx.content[..]));
@@ -2454,6 +2531,7 @@ fn edited_or_forged_plan_shapes_are_refused_even_with_the_authority() {
             path: fx.source.clone(),
             keeper: fx.source.clone(),
             root: fx.root_a.clone(),
+            member: 0,
         },
     );
     p.point_of_no_return += 1;

@@ -1,8 +1,8 @@
 //! Blue game-page save snapshots: selection, missing saves, incompatible
 //! profiles, stale snapshots, closure refusal and the supported create action.
 use super::super::save_snapshots::{
-    RESTORE_UNAVAILABLE, RecordSnapshots, SnapshotReport, SnapshotTarget, closure_message, create,
-    freshness_label, load_history, snapshot_target,
+    PRE_CHEAT_BADGE, RESTORE_UNAVAILABLE, RecordSnapshots, SnapshotReport, SnapshotTarget,
+    closure_message, create, freshness_label, load_history, restore_button_text, snapshot_target,
 };
 use super::*;
 use archivefs_core::game_identity::{GameIdentityReport, IdentityImageFormat, IdentityPlatform};
@@ -82,6 +82,44 @@ fn snapshot_target_requires_shared_verified_identity_and_a_game_save_type() {
     let mut warned = record;
     warned.warnings.push("unreadable".into());
     assert!(snapshot_target(&warned, &game).is_err());
+}
+
+/// #367: EmuWiz's own Snes9x battery save is an SRAM target for its
+/// verified cartridge (so a save-choice snapshot restores from the Saves
+/// page); another cartridge's digest never matches.
+#[test]
+fn an_emuwiz_snes9x_battery_save_is_an_sram_target_for_its_verified_cartridge() {
+    let digest = "ab".repeat(32);
+    let sha = |value: &str| IdentityEvidence {
+        kind: IdentityKind::LooseRomSha256,
+        ..serial(value)
+    };
+    let mut archive = archive(302, "Synthetic SNES Game", Some("SNES"));
+    archive.identity_report = Some(GameIdentityReport {
+        archive_path: archive.absolute_path.clone(),
+        platform: IdentityPlatform::Snes,
+        format: IdentityImageFormat::LooseCartridgeRom,
+        evidence: vec![sha(&digest)],
+        warnings: vec![],
+        bytes_read: 0,
+        archive_members_inspected: 0,
+        metadata_paths_inspected: 0,
+        nested_container_depth: 0,
+        complete: true,
+    });
+    let game = Game::from_archive(archive);
+    let mut record = state_record(PersistentStateType::NativeSave, StateEmulator::Snes9x);
+    record.path = "/data/snes9x-saves/f00d/Game (USA).srm".into();
+    record.game_identity = vec![sha(&digest)];
+    let target = snapshot_target(&record, &game).unwrap();
+    assert_eq!(
+        target.location.artifact_type,
+        archivefs_core::save_snapshots::SaveArtifactType::Sram
+    );
+    assert_eq!(target.game_identity, format!("LooseRomSha256:{digest}"));
+    assert_eq!(target.emulator, StateEmulator::Snes9x);
+    record.game_identity = vec![sha(&"cd".repeat(32))];
+    assert!(snapshot_target(&record, &game).is_err());
 }
 
 #[test]
@@ -300,4 +338,39 @@ fn blue_section_explains_missing_saves_and_unsupported_emulators() {
             .any(|s| s.contains("cannot yet confirm this emulator is closed"))
     );
     assert!(app.saves_states.snapshots.create_job.is_none());
+}
+
+#[test]
+fn a_pre_cheat_snapshot_is_marked_and_its_restore_says_so() {
+    use archivefs_core::save_snapshots::{
+        SaveArtifactType, SaveLocation, SaveProvenance, SaveSnapshotRequest, create_snapshot,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let save = dir.path().join("game.srm");
+    fs::write(&save, b"before cheats").unwrap();
+    let make = |id: &str| {
+        create_snapshot(&SaveSnapshotRequest {
+            location: SaveLocation {
+                path: save.clone(),
+                emulator: Some("RetroArch".into()),
+                profile: None,
+                artifact_type: SaveArtifactType::Sram,
+                provenance: SaveProvenance::EmulatorProfile,
+            },
+            game_identity: Some("LooseRomSha256:abc".into()),
+            platform: None,
+            storage_root: dir.path().join("snapshots"),
+            available_space_bytes: None,
+            snapshot_id: Some(id.into()),
+            now_unix_seconds: Some(1),
+            emulator_use: EmulatorUseStatus::NotDetected,
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        restore_button_text(&make("pre-cheat-1-0")),
+        "Restore pre-cheat save…"
+    );
+    assert_eq!(restore_button_text(&make("1-abc")), "Preview restore…");
+    assert_eq!(PRE_CHEAT_BADGE, "Before cheats");
 }

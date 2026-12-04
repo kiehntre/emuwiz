@@ -148,7 +148,10 @@ fn applied_app(fixture: &Fixture, names: &[&str]) -> (App, RenameTransaction, u6
     let mut worker = reviewed_page(fixture);
     worker.record_apply_result_for_test(result, transaction.clone());
     app.canonical_organisation = reviewed_page(fixture);
+    app.equiv.zips.job = Some(u64::MAX);
     let id = finish(&mut app, Kind::Apply, worker);
+    // The files moved: what a ZIP check found describes their old places.
+    assert!(app.equiv.zips.job.is_none());
     // A complete Apply retires the preview it used: Apply stays off until a
     // fresh preview.
     assert!(!app.canonical_organisation.has_plan_for_test());

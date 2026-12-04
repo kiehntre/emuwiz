@@ -1,9 +1,6 @@
 //! The presentation's I/O boundary. Only this worker opens catalogue/config files.
 use super::{
-    library::{
-        Detail, DuplicateGroup, DuplicateMember, DuplicateReport, Filter, Game, Library,
-        SharedLibrary,
-    },
+    library::{Detail, DuplicateReport, Filter, Game, Library, SharedLibrary},
     problems::ProblemSummary,
     routes::Route,
 };
@@ -32,8 +29,23 @@ pub(super) struct Preferences {
     pub playing_library: crate::playing_library_page::preferences::SavedPreferences,
     #[serde(default)]
     pub welcome_dismissed: bool,
+    /// Play with cheats sessions whose "tracking could not be verified"
+    /// notice was dismissed on the Saves page. Only the notice is hidden;
+    /// the session's receipt is kept and nothing about its saves changes.
+    /// Not written while empty, so a first start saves exactly
+    /// `FIRST_START_GUI_PREFERENCES_JSON`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub cheat_tracking_dismissed: std::collections::BTreeSet<String>,
     #[serde(default = "default_beginner_hints_enabled")]
     pub beginner_hints_enabled: bool,
+    /// Automatic background identification against the installed
+    /// catalogues (Check Games). On unless the person switched it off.
+    /// The default is not written, so a first-start save is unchanged.
+    #[serde(
+        default = "default_auto_identify",
+        skip_serializing_if = "is_default_auto_identify"
+    )]
+    pub auto_identify: bool,
     #[serde(default)]
     pub document_roots: Vec<PathBuf>,
     #[serde(default)]
@@ -60,6 +72,13 @@ pub(super) struct Preferences {
         skip_serializing_if = "super::collections::CollectionSort::is_default"
     )]
     pub collection_sort: super::collections::CollectionSort,
+    /// Browse & Play's All Games / One per Game choice. The default is not
+    /// written, so a first-start save is unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "super::one_per_game::ViewPreferences::is_default"
+    )]
+    pub one_per_game: super::one_per_game::ViewPreferences,
 }
 
 fn default_ui_scale() -> f32 {
@@ -70,6 +89,14 @@ fn default_beginner_hints_enabled() -> bool {
     true
 }
 
+fn default_auto_identify() -> bool {
+    true
+}
+
+fn is_default_auto_identify(enabled: &bool) -> bool {
+    *enabled
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -77,7 +104,9 @@ impl Default for Preferences {
             filter: Filter::default(),
             playing_library: Default::default(),
             welcome_dismissed: false,
+            cheat_tracking_dismissed: Default::default(),
             beginner_hints_enabled: true,
+            auto_identify: true,
             document_roots: Vec::new(),
             document_associations: BTreeMap::new(),
             document_reading: BTreeMap::new(),
@@ -85,6 +114,7 @@ impl Default for Preferences {
             classic_view: false,
             ui_scale: 1.0,
             collection_sort: Default::default(),
+            one_per_game: Default::default(),
         }
     }
 }
@@ -151,6 +181,10 @@ pub(super) enum Command {
         archive_path: PathBuf,
         platform: String,
     },
+    /// Read, confirm or undo systems confirmed for whole folders.
+    FolderSystems {
+        action: super::confirmed_folders_page::FolderAction,
+    },
     /// Remove the person's own system choice for one game.
     ClearSystem {
         archive_id: i64,
@@ -158,9 +192,12 @@ pub(super) enum Command {
     },
     PrepareDuplicateRepair {
         group: Box<archivefs_core::repair::ExactDuplicateGroup>,
+        library: Arc<Library>,
+        matched: Arc<Vec<PathBuf>>,
     },
     ApplyDuplicateRepair {
         preview: Box<DuplicateRepairPreview>,
+        library: Arc<Library>,
         cancel: Arc<AtomicBool>,
     },
     UndoDuplicateRepair {
@@ -169,6 +206,14 @@ pub(super) enum Command {
         cancel: Arc<AtomicBool>,
     },
     LoadRepairHistory,
+    LooseChecksums {
+        files: Vec<PathBuf>,
+        cancel: Arc<AtomicBool>,
+    },
+    ZipLooseScan {
+        files: Vec<archivefs_core::repair::archive_loose_scan::ArchiveLooseCandidate>,
+        cancel: Arc<AtomicBool>,
+    },
     EquivalentScan {
         kind: super::equivalent_duplicates::EquivalentKind,
         cancel: Arc<AtomicBool>,
@@ -242,6 +287,9 @@ pub(super) enum Command {
     SaveSnapshotHistory {
         root: std::path::PathBuf,
         targets: Vec<super::save_snapshots::SnapshotTarget>,
+        /// What the catalogue records about this game, for its backups taken
+        /// before cheats (no game file is read).
+        game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
         generation: u64,
     },
     CreateSaveSnapshot {
@@ -292,6 +340,7 @@ pub(super) enum Payload {
     SystemAssigned {
         archive_id: i64,
     },
+    FolderSystems(super::confirmed_folders_page::FolderSystems),
     Library(SharedLibrary),
     Environment(crate::gui_v2::environment::EnvironmentSnapshot),
     /// A confirmed setup action finished; the plain sentence to show.
@@ -324,6 +373,8 @@ pub(super) enum Payload {
         mame_reconstructions: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
         evidence: Vec<archivefs_core::dat::rename_apply::seal::JournalEvidence>,
     },
+    LooseChecksums(archivefs_core::repair::loose_checksums::ChecksumReport),
+    ZipLooseScan(Box<archivefs_core::repair::archive_loose_scan::ArchiveLooseScanReport>),
     EquivalentScan(Box<super::equivalent_duplicates::EquivalentScan>),
     EquivalentApplied(Box<DuplicateRepairRecord>),
     StorageReview(Box<super::storage_review::StorageReview>),
@@ -359,6 +410,7 @@ pub(super) enum Payload {
     },
     PersistentStateInventory {
         inventory: archivefs_core::persistent_state_inventory::PersistentStateInventory,
+        cheat_failures: Vec<archivefs_core::sram_provenance::CheatTrackingFailure>,
         generation: u64,
     },
     SaveSnapshotHistory {
@@ -378,6 +430,8 @@ pub(super) struct DuplicateRepairPreview {
     pub proposals: Vec<archivefs_core::repair::RepairProposal>,
     pub trusted_root: PathBuf,
     pub journal_dir: PathBuf,
+    /// Every file the check matched; see `DuplicateReport::matched`.
+    pub matched: Arc<Vec<PathBuf>>,
 }
 
 #[derive(Clone, Debug)]
@@ -548,6 +602,31 @@ impl Backend {
                     break;
                 }
                 context.request_repaint();
+                // It can read for a long time and needs nothing the other commands
+                // change, so browsing and searching do not wait behind it.
+                if matches!(
+                    command,
+                    Command::ZipLooseScan { .. } | Command::LooseChecksums { .. }
+                ) {
+                    let (sent, repaint) = (answers.clone(), context.clone());
+                    let started = std::thread::Builder::new().spawn_worker_thread(move || {
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                execute(id, command, &sent)
+                            }))
+                            .unwrap_or_else(|_| {
+                                Err("The background operation stopped unexpectedly.".into())
+                            });
+                        let _ = sent.send(Event::Finished { id, outcome });
+                        repaint.request_repaint();
+                    });
+                    if let Err(error) = started {
+                        let outcome = Err(format!("The check could not start: {error}"));
+                        let _ = answers.send(Event::Finished { id, outcome });
+                        context.request_repaint();
+                    }
+                    continue;
+                }
                 // Contain third-party decoder/backend panics at the worker boundary.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     execute(id, command, &answers)
@@ -622,6 +701,38 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::NativeRomm(work) => {
             super::native_workflows::native_romm::run(*work);
             Ok(Payload::Done)
+        }
+        Command::LooseChecksums { files, cancel } => {
+            let mut send = |progress| {
+                let _ = answers.send(Event::Progress { id, progress });
+            };
+            let mut reporter = archivefs_core::job_progress::ProgressReporter::new(&mut send);
+            let record = archivefs_core::repair::loose_checksums::ChecksumRecord::default_place()?;
+            Ok(Payload::LooseChecksums(
+                archivefs_core::repair::loose_checksums::calculate_missing(
+                    &files,
+                    &record,
+                    &cancel,
+                    &mut reporter,
+                )?,
+            ))
+        }
+        Command::ZipLooseScan { mut files, cancel } => {
+            let mut send = |progress| {
+                let _ = answers.send(Event::Progress { id, progress });
+            };
+            let mut reporter = archivefs_core::job_progress::ProgressReporter::new(&mut send);
+            Ok(Payload::ZipLooseScan(Box::new(
+                super::zip_loose_duplicates::scan(
+                    &mut files,
+                    // Without the record the check only knows fewer checksums.
+                    archivefs_core::repair::loose_checksums::ChecksumRecord::default_place()
+                        .ok()
+                        .as_ref(),
+                    &cancel,
+                    &mut reporter,
+                )?,
+            )))
         }
         Command::EquivalentScan { kind, cancel } => Ok(Payload::EquivalentScan(Box::new(
             super::equivalent_duplicates::scan(kind, &cancel)?,
@@ -833,6 +944,10 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             super::identity_review_page::assign_system_at(&path, &archive_path, &platform)?;
             Ok(Payload::SystemAssigned { archive_id })
         }
+        Command::FolderSystems { action } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            super::confirmed_folders_page::run(&path, &action).map(Payload::FolderSystems)
+        }
         Command::ClearSystem {
             archive_id,
             archive_path,
@@ -854,54 +969,28 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 let _ = answers.send(Event::Progress { id, progress });
             };
             let mut reporter = archivefs_core::job_progress::ProgressReporter::new(&mut send);
+            // Configured game folders say what may be read, never which copy is
+            // better: no folder here is a preferred "trusted root".
             let report = archivefs_core::repair::scan_exact_duplicates_reporting(
                 &candidates,
                 &trusted,
-                &config.source_folders,
+                &[],
                 &std::collections::BTreeSet::new(),
                 Some(&cancel),
                 &mut reporter,
             )
             .map_err(|_| super::activity::CANCELLED.to_string())?;
-            let exact_groups = report.groups.clone();
-            let groups = report
-                .groups
-                .into_iter()
-                .enumerate()
-                .filter_map(|group| {
-                    let (exact_index, group) = group;
-                    let members = group
-                        .members
-                        .into_iter()
-                        .filter_map(|member| {
-                            let game = games
-                                .iter()
-                                .find(|game| game.archive.absolute_path == member.path)?;
-                            Some(DuplicateMember {
-                                path: member.path,
-                                title: game.title.clone(),
-                                platform: game.platform.clone(),
-                                size_bytes: group.size_bytes,
-                                evidence: format!("SHA-256 {}", group.sha256),
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    (members.len() > 1).then_some(DuplicateGroup {
-                        exact_index,
-                        kind: "Exact duplicates".into(),
-                        sha256: group.sha256,
-                        size_bytes: group.size_bytes,
-                        members,
-                    })
-                })
-                .collect();
-            Ok(Payload::Duplicates(DuplicateReport {
-                groups,
-                files_examined: report.files_examined,
-                exact_groups,
-            }))
+            Ok(Payload::Duplicates(super::duplicates_page::build_report(
+                report,
+                &games,
+                &super::duplicates_page::published_game_files(),
+            )))
         }
-        Command::PrepareDuplicateRepair { group } => {
+        Command::PrepareDuplicateRepair {
+            group,
+            library,
+            matched,
+        } => {
             let config =
                 archivefs_core::Config::load_default().map_err(|error| error.to_string())?;
             let trusted =
@@ -911,13 +1000,14 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 .retained_path()
                 .ok_or_else(|| "This duplicate group has no safe retained copy.".to_string())?;
             let trusted_root = trusted_root_for(retained, &config.source_folders)?;
-            let mut cache = archivefs_core::repair::DuplicateHashCache::new();
-            let proposals = archivefs_core::repair::build_exact_duplicate_group_proposals(
+            let proposals = prove_duplicate_group_now(
                 &group,
                 &trusted_root,
-                &mut cache,
+                &library,
+                &matched,
                 &trusted,
                 None,
+                &super::duplicates_page::published_game_files,
             )?;
             let journal_dir =
                 archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
@@ -927,11 +1017,16 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                     group: *group,
                     proposals,
                     trusted_root,
+                    matched,
                     journal_dir,
                 },
             )))
         }
-        Command::ApplyDuplicateRepair { preview, cancel } => {
+        Command::ApplyDuplicateRepair {
+            preview,
+            library,
+            cancel,
+        } => {
             if cancel.load(Ordering::Relaxed) {
                 return Err("The repair was cancelled before it changed anything.".into());
             }
@@ -940,56 +1035,16 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                     .map_err(|error| error.to_string())?
                     .source_folders,
             );
-            let retained = preview
-                .group
-                .recommendation
-                .retained_path()
-                .ok_or_else(|| {
-                    "The approved duplicate group no longer has a retained copy.".to_string()
-                })?;
-            std::fs::create_dir_all(&preview.journal_dir)
-                .map_err(|error| format!("Could not prepare repair history: {error}"))?;
-            let mut cache = archivefs_core::repair::DuplicateHashCache::new();
-            let mut transaction = archivefs_core::repair::build_quarantine_transaction(
-                &preview.proposals,
-                retained,
-                &preview.trusted_root,
-                0,
-                &mut cache,
-                &trusted,
-                Some(&cancel),
-            )
-            .map_err(|error| format!("The preview is no longer safe: {error}"))?;
-            let _ = answers.send(Event::Progress {
+            let record = apply_duplicate_group(
                 id,
-                progress: super::activity::JobProgress::new(
-                    "Validating the approved files",
-                    "files",
-                )
-                .with_total(transaction.entries.len() as u64),
-            });
-            let outcome = archivefs_core::repair::apply_quarantine_transaction(
-                &mut transaction,
-                retained,
-                &preview.trusted_root,
-                0,
+                &preview,
+                &library,
                 trusted,
-                &preview.journal_dir,
                 &cancel,
-                &mut cache,
-            )
-            .map_err(|error| error.to_string())?;
-            let _ = answers.send(Event::Progress {
-                id,
-                progress: super::activity::JobProgress::new("Writing the repair receipt", "files")
-                    .with_total(outcome.transaction.entries.len() as u64)
-                    .at(outcome.transaction.applied_count() as u64),
-            });
-            Ok(Payload::DuplicateApplied(Box::new(DuplicateRepairRecord {
-                transaction: outcome.transaction,
-                trusted_root: preview.trusted_root,
-                journal_dir: preview.journal_dir,
-            })))
+                &super::duplicates_page::published_game_files,
+                answers,
+            )?;
+            Ok(Payload::DuplicateApplied(Box::new(record)))
         }
         #[cfg(test)]
         Command::Block(gate) => {
@@ -1161,25 +1216,35 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::PersistentStateInventory { roots, generation } => {
             Ok(Payload::PersistentStateInventory {
                 inventory: archivefs_core::sram_provenance::inventory_with_sram_origins(&roots),
+                cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
                 generation,
             })
         }
         Command::SaveSnapshotHistory {
             root,
             targets,
+            game_content,
             generation,
-        } => Ok(Payload::SaveSnapshotHistory {
-            report: super::save_snapshots::load_history(
+        } => {
+            let restore_roots =
+                archivefs_core::save_snapshots::default_single_file_restore_roots().ok();
+            let receipt_roots = restore_roots
+                .as_ref()
+                .map(|(backups, receipts)| (receipts.as_path(), backups.as_path()));
+            let mut report = super::save_snapshots::load_history(
                 &root,
                 &targets,
                 &archivefs_core::save_snapshots::history::default_closure_observer(),
-                archivefs_core::save_snapshots::default_single_file_restore_roots()
-                    .ok()
-                    .as_ref()
-                    .map(|(backups, receipts)| (receipts.as_path(), backups.as_path())),
-            ),
-            generation,
-        }),
+                receipt_roots,
+            );
+            if let Some(content) = &game_content {
+                report.pre_cheat =
+                    super::save_snapshots::pre_cheat_backups(&root, content, &targets);
+                report.pre_cheat_undo =
+                    super::save_snapshots::pre_cheat_undo(&report.pre_cheat, receipt_roots);
+            }
+            Ok(Payload::SaveSnapshotHistory { report, generation })
+        }
         Command::SingleFileRestore(job) => Ok(Payload::SingleFileRestore(Box::new(
             super::single_file_restore::run(*job),
         ))),
@@ -1272,6 +1337,130 @@ fn more_text(count: usize) -> String {
     }
 }
 
+/// Proves a duplicate group from disk as it is now, whatever an earlier check
+/// said: the approved SHA-256 of every copy, where each copy is stored, the
+/// kept copy, disc sets and links beside a copy, and published libraries.
+pub(super) fn prove_duplicate_group_now(
+    group: &archivefs_core::repair::ExactDuplicateGroup,
+    trusted_root: &Path,
+    library: &Library,
+    matched: &[PathBuf],
+    trusted: &archivefs_core::safe_read::TrustedRoots,
+    cancel: Option<&AtomicBool>,
+    published: &dyn Fn() -> super::duplicates_page::Published,
+) -> Result<Vec<archivefs_core::repair::RepairProposal>, String> {
+    if let Some(why) = super::duplicates_page::library_refusal(group, library) {
+        return Err(why);
+    }
+    let paths: Vec<PathBuf> = library
+        .games
+        .iter()
+        .map(|game| game.archive.absolute_path.clone())
+        .collect();
+    let proposals = archivefs_core::repair::build_exact_duplicate_group_proposals_in(
+        group,
+        trusted_root,
+        &paths,
+        matched,
+        &mut archivefs_core::repair::DuplicateHashCache::new(),
+        trusted,
+        cancel,
+    )?;
+    // Last: a library published while the files were read counts too.
+    let published = published().map_err(|why| {
+        format!("EmuWiz cannot tell which files your published libraries use: {why}")
+    })?;
+    if let Some(path) = group
+        .redundant_paths
+        .iter()
+        .find(|path| published.contains(*path))
+    {
+        return Err(format!(
+            "'{}' is now used by a published library, so it is not moved",
+            path.display()
+        ));
+    }
+    Ok(proposals)
+}
+
+/// Moves the redundant copies of one previewed group, after proving the whole
+/// preview again and refusing it when any file is not the one previewed.
+pub(super) fn apply_duplicate_group(
+    id: u64,
+    preview: &DuplicateRepairPreview,
+    library: &Library,
+    trusted: archivefs_core::safe_read::TrustedRoots,
+    cancel: &AtomicBool,
+    published: &dyn Fn() -> super::duplicates_page::Published,
+    answers: &Sender<Event>,
+) -> Result<DuplicateRepairRecord, String> {
+    let retained = preview
+        .group
+        .recommendation
+        .retained_path()
+        .ok_or_else(|| "The approved duplicate group no longer has a retained copy.".to_string())?;
+    std::fs::create_dir_all(&preview.journal_dir)
+        .map_err(|error| format!("Could not prepare repair history: {error}"))?;
+    let current = prove_duplicate_group_now(
+        &preview.group,
+        &preview.trusted_root,
+        library,
+        &preview.matched,
+        &trusted,
+        Some(cancel),
+        published,
+    )
+    .map_err(|error| format!("The preview is no longer safe: {error}"))?;
+    if current.len() != preview.proposals.len()
+        || current.iter().zip(&preview.proposals).any(|(now, then)| {
+            now.source_path != then.source_path
+                || now.action != then.action
+                || now.survivor_path != then.survivor_path
+                || now.expected_source_identity != then.expected_source_identity
+        })
+    {
+        return Err("The preview no longer describes these files. Preview again.".into());
+    }
+    let mut cache = archivefs_core::repair::DuplicateHashCache::new();
+    let mut transaction = archivefs_core::repair::build_quarantine_transaction(
+        &current,
+        retained,
+        &preview.trusted_root,
+        0,
+        &mut cache,
+        &trusted,
+        Some(cancel),
+    )
+    .map_err(|error| format!("The preview is no longer safe: {error}"))?;
+    let _ = answers.send(Event::Progress {
+        id,
+        progress: super::activity::JobProgress::new("Validating the approved files", "files")
+            .with_total(transaction.entries.len() as u64),
+    });
+    let outcome = archivefs_core::repair::apply_quarantine_transaction(
+        &mut transaction,
+        retained,
+        &preview.trusted_root,
+        0,
+        trusted,
+        &preview.journal_dir,
+        cancel,
+        &mut cache,
+    )
+    .map_err(|error| error.to_string())?;
+    let _ = answers.send(Event::Progress {
+        id,
+        progress: super::activity::JobProgress::new("Writing the repair receipt", "files")
+            .with_total(outcome.transaction.entries.len() as u64)
+            .at(outcome.transaction.applied_count() as u64),
+    });
+    Ok(DuplicateRepairRecord {
+        transaction: outcome.transaction,
+        trusted_root: preview.trusted_root.clone(),
+        journal_dir: preview.journal_dir.clone(),
+    })
+}
+
 pub(super) fn trusted_root_for(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
     roots
         .iter()
@@ -1299,6 +1488,7 @@ pub(super) fn load_library_with_catalogues(
     if !path.exists() {
         return Ok(Library::default());
     }
+    use archivefs_core::catalogue_health::{FolderFinding, FolderState};
     let database = Database::open_read_only(path).map_err(|error| error.to_string())?;
     let archives = database
         .load_archives()
@@ -1332,17 +1522,32 @@ pub(super) fn load_library_with_catalogues(
     .collect();
     // An old-location row is retired only when its path is confirmed absent;
     // any other error (permission, I/O) keeps it listed.
+    // Storage that does not answer is given up, never waited for.
+    let gate = archivefs_core::bounded_paths::PathGate::new();
     let mut library =
         Library::with_history_retiring(archives, &renames, Some(&configured), |path| {
-            std::fs::symlink_metadata(path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            let file = path.to_path_buf();
+            gate.ask(path, move || std::fs::symlink_metadata(file).err())
+                .flatten()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         });
+    // Unknown is never treated as missing: every mark then counts as unconfirmed.
+    library.set_storage(
+        &archivefs_core::catalogue_health::storage_findings(&database, &gate).unwrap_or_else(
+            |_| {
+                vec![FolderFinding {
+                    folder: "/".into(),
+                    state: FolderState::NotConfirmed,
+                }]
+            },
+        ),
+    );
     library.identity_context = super::library::IdentityContext {
         inventory: crate::dat_catalogue_picker::reference_inventory(),
         matched,
     };
     let dat_evidence = database
-        .current_library_dat_evidence(sources)
+        .current_library_dat_evidence_within(sources, &gate)
         .map_err(|error| error.to_string())?;
     // Current source and content evidence is shared with Game Details.
     for (archive_id, ecosystem) in dat_evidence.exact {
@@ -1352,11 +1557,26 @@ pub(super) fn load_library_with_catalogues(
                 dat_evidence.exact_hashes.get(&archive_id).cloned();
         }
     }
+    for (archive_id, system) in dat_evidence.verified_systems {
+        if let Some(index) = library.by_id.get(&archive_id).copied() {
+            library.games[index].verified_system = Some(system);
+        }
+    }
+    for (archive_id, found) in dat_evidence.weak_storage {
+        if let Some(index) = library.by_id.get(&archive_id).copied() {
+            library.games[index].weak_storage = Some(found);
+        }
+    }
     for (archive_id, hashes) in dat_evidence.current_hashes {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
             library.games[index].saved_hashes = Some(hashes);
         }
     }
+    library.edition_sources = Some(std::sync::Arc::new(super::one_per_game::Sources {
+        database: path.to_path_buf(),
+        catalogues: sources.clone(),
+        verified: dat_evidence.exact_entries,
+    }));
     // Other saved DAT evidence, shown as such; never a verification.
     for (archive_id, state) in dat_evidence.states {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
@@ -1371,6 +1591,7 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].screenscraper = Some(enrichment);
         }
     }
+    library.verification = super::library::VerificationCounts::of(&library.games);
     library.load_ms = start.elapsed().as_millis();
     log::debug!(
         "gui_v2 library: {} games, {} ms",
@@ -1479,16 +1700,24 @@ fn preferences_path() -> Result<PathBuf, String> {
 }
 
 pub(super) fn save_preferences(path: &Path, preferences: &Preferences) -> Result<(), String> {
-    let parent = path.parent().ok_or("No settings directory.")?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     if fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_file()) {
         return Err("GUI v2 settings are not a regular file; no settings were replaced.".into());
     }
     let bytes = serde_json::to_vec(preferences).map_err(|error| error.to_string())?;
+    replace_settings_file(path, &bytes)
+}
+
+/// Replaces one settings file completely or not at all; never through a link.
+pub(super) fn replace_settings_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("No settings directory.")?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    if fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_file()) {
+        return Err("The settings file is not a regular file; it was not replaced.".into());
+    }
     let mut temporary =
         tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
     temporary
-        .write_all(&bytes)
+        .write_all(bytes)
         .map_err(|error| error.to_string())?;
     temporary
         .as_file()

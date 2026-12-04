@@ -159,6 +159,9 @@ impl App {
     }
 
     pub(super) fn duplicate_undo_done(&mut self, id: u64, mut result: DuplicateUndoResult) {
+        // Files came back, or their state is uncertain: check again,
+        // whichever Undo this answer belongs to.
+        self.forget_duplicate_results();
         let Some(job) = self.undo_job.as_ref() else {
             self.activity.supersede(
                 id,

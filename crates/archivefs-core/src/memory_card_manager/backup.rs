@@ -19,7 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardBackup {
     pub format_version: u32,
+    #[serde(with = "crate::save_library::path_text::one")]
     pub source: PathBuf,
+    #[serde(with = "crate::save_library::path_text::one")]
     pub backup_file: PathBuf,
     pub size_bytes: u64,
     pub sha256: String,
@@ -27,6 +29,30 @@ pub struct CardBackup {
     /// What the card was when it was backed up, for display.
     pub card_kind: String,
     pub save_names: Vec<String>,
+    /// The storage the card was on, so that a card that is missing later is
+    /// put back only on that. Nothing in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_storage: Option<SourceStorage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceStorage {
+    #[serde(with = "crate::save_library::path_text::one")]
+    pub mount_point: PathBuf,
+    /// Only where it can be verified again (ext4).
+    pub filesystem_id: Option<u64>,
+}
+
+impl SourceStorage {
+    /// Of the folder a card is in.
+    pub(super) fn of(card: &Path) -> Option<Self> {
+        let folder = fs::canonicalize(card.parent()?).ok()?;
+        let open = crate::safe_read::open_directory_no_symlinks(&folder).ok()?;
+        Some(Self {
+            mount_point: crate::save_library::storage::Mounts::live().mount_point(&folder)?,
+            filesystem_id: crate::recovery::disk_identity::verifiable_id(&open, &folder),
+        })
+    }
 }
 
 impl CardBackup {
@@ -35,7 +61,7 @@ impl CardBackup {
     }
 }
 
-fn record_path(backup_file: &Path) -> PathBuf {
+pub(super) fn record_path(backup_file: &Path) -> PathBuf {
     let mut name = backup_file.as_os_str().to_os_string();
     name.push(".json");
     PathBuf::from(name)
@@ -103,6 +129,7 @@ pub fn backup_card(card: &Path, backup_root: &Path) -> Result<CardBackup, CardEr
         created_unix_seconds,
         card_kind: report.format.label().to_string(),
         save_names: report.saves.iter().map(|save| save.name.clone()).collect(),
+        source_storage: SourceStorage::of(card),
     };
     let record = serde_json::to_vec_pretty(&backup)
         .map_err(|error| CardError::Io(format!("cannot write the backup record: {error}")))?;
@@ -121,6 +148,8 @@ pub enum SourceState {
     /// The card has been written since the backup (normal after playing).
     ChangedSinceBackup,
     Missing,
+    /// It was not looked at, for the storage it is on.
+    NotRead,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -156,14 +185,25 @@ pub fn load_backup(record_file: &Path) -> Result<CardBackup, CardError> {
 
 /// Re-reads a backup and compares it with its record and with the card.
 pub fn verify_backup(record_file: &Path) -> Result<BackupCheck, CardError> {
+    verify_backup_where(record_file, &|_| Ok(()))
+}
+
+/// Like [`verify_backup`], but looks at the card only if `allowed` says it may
+/// be read.
+pub(crate) fn verify_backup_where(
+    record_file: &Path,
+    allowed: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<BackupCheck, CardError> {
     let backup = load_backup(record_file)?;
     let backup_intact = read_card_bytes(&backup.backup_file).is_ok_and(|copy| {
         copy.len() as u64 == backup.size_bytes && sha256_hex(&copy) == backup.sha256
     });
-    let source = match read_card_bytes(&backup.source) {
-        Ok(card) if sha256_hex(&card) == backup.sha256 => SourceState::Unchanged,
-        Ok(_) => SourceState::ChangedSinceBackup,
-        Err(_) => SourceState::Missing,
+    let may_read = allowed(&backup.source);
+    let source = match may_read.is_ok().then(|| read_card_bytes(&backup.source)) {
+        None => SourceState::NotRead,
+        Some(Ok(card)) if sha256_hex(&card) == backup.sha256 => SourceState::Unchanged,
+        Some(Ok(_)) => SourceState::ChangedSinceBackup,
+        Some(Err(_)) => SourceState::Missing,
     };
     let detail = match (backup_intact, source) {
         (false, _) => "The backup file is missing or no longer matches its record.".to_string(),
@@ -176,6 +216,10 @@ pub fn verify_backup(record_file: &Path) -> Result<BackupCheck, CardError> {
         (true, SourceState::Missing) => {
             "The backup is intact. The card it was made from is no longer at its path.".to_string()
         }
+        (true, SourceState::NotRead) => format!(
+            "The backup is intact. The card it was made from was not compared: {}.",
+            may_read.err().unwrap_or_default()
+        ),
     };
     Ok(BackupCheck {
         backup_intact,

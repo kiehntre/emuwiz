@@ -1,9 +1,15 @@
 use super::*;
 
+#[path = "tests/cheat_finder_exit.rs"]
+mod cheat_finder_exit;
+#[path = "tests/cheat_finder_slot.rs"]
+mod cheat_finder_slot;
 #[path = "tests/database_recovery.rs"]
 mod database_recovery;
 #[path = "tests/first_start_preferences.rs"]
 mod first_start_preferences;
+#[path = "tests/launch_refusal.rs"]
+mod launch_refusal;
 #[path = "tests/visual_polish.rs"]
 mod visual_polish;
 
@@ -86,13 +92,17 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         moved_game: None,
         review: Default::default(),
         game_dat_check: Default::default(),
+        session_checks: (None, None),
         saved_recheck: Default::default(),
+        auto_identify: Default::default(),
+        dat_auto_update: Default::default(),
         folder_check: Default::default(),
         hasheous_check: Default::default(),
         indices: Vec::new(),
         filter: Filter::default(),
         collections: Default::default(),
         game_rename: Default::default(),
+        one_per_game: Default::default(),
         filter_generation: 0,
         filter_inflight: false,
         big_picture: None,
@@ -132,13 +142,14 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         check_platform: None,
         activity_attention_only: false,
         reconcile: Default::default(),
+        folder_systems: Default::default(),
         verification: None,
         verification_job: None,
         duplicate_report: None,
         duplicate_job: None,
         problem_summary: None,
         problem_summary_job: None,
-        duplicate_ignored: std::collections::HashSet::new(),
+        duplicate_review: Default::default(),
         problem_selected: None,
         problem_filter: super::problems::ProblemFilter::default(),
         problem_nav: Default::default(),
@@ -168,11 +179,14 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         discovery_import_history: Default::default(),
         database_recovery: Default::default(),
         duckstation_history: Default::default(),
+        retroarch_cheat_history: Default::default(),
         recently_played: Default::default(),
         canonical_organisation_generation: 0,
         canonical_organisation_history: Vec::new(),
         mods: super::mods::ModsPageState::default(),
+        finder_leave: None,
         native_workflows: None,
+        game_cheats: Default::default(),
         environment: None,
         environment_job: None,
         setup_actions: Default::default(),
@@ -1704,12 +1718,14 @@ fn gui_v2_organisation_landing_shows_the_plain_english_explainer_alongside_actio
             .iter()
             .any(|value| value == "Preview Playing Library")
     );
-    assert!(!strings.iter().any(|value| value == "Rename verified games"));
+    // Stage B (owner 2026-11-26): Rename verified games is top-level,
+    // visible without expanding anything.
+    assert!(strings.iter().any(|value| value == "Rename verified games"));
     let mut strings = text(&click_label(
         &context,
         &mut app,
         [1280.0, 1800.0],
-        "Other output destinations and verified-file naming",
+        "Other output destinations",
     ));
     strings.extend(text(&scroll_page(&context, &mut app, [1280.0, 1800.0])));
     // All five existing backed actions remain accessible after expansion and scrolling.
@@ -1749,13 +1765,8 @@ fn gui_v2_organisation_each_target_card_routes_to_its_own_destination() {
         let mut app = fixture(&context);
         let size = [1280.0, 2200.0];
         app.router.current = Route::Section(Section::Build);
-        if title != "Preview Playing Library" {
-            click_label(
-                &context,
-                &mut app,
-                size,
-                "Other output destinations and verified-file naming",
-            );
+        if !matches!(title, "Preview Playing Library" | "Rename verified games") {
+            click_label(&context, &mut app, size, "Other output destinations");
         }
         // Cards repeat their title as a heading. Click the last matching text,
         // which belongs to the actual action button, rather than its heading.
@@ -2883,6 +2894,9 @@ fn gui_v2_duplicate_badge_keeps_separate_files_visible() {
     app.indices = vec![0, 1];
     app.duplicate_report = Some(DuplicateReport {
         files_examined: 2,
+        storage: Default::default(),
+        from_previous_check: false,
+        matched: Default::default(),
         exact_groups: Vec::new(),
         groups: vec![DuplicateGroup {
             exact_index: 0,
@@ -3482,6 +3496,7 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             },
             welcome_dismissed: false,
             beginner_hints_enabled: true,
+            auto_identify: true,
             document_roots: Vec::new(),
             document_associations: std::collections::BTreeMap::new(),
             document_reading: std::collections::BTreeMap::new(),
@@ -3489,6 +3504,8 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             classic_view: false,
             ui_scale: 1.0,
             collection_sort: Default::default(),
+            one_per_game: Default::default(),
+            cheat_tracking_dismissed: Default::default(),
         },
     )
     .unwrap();
@@ -4454,6 +4471,7 @@ fn gui_v2_catalogue_projection_reconciles_aliases_unknowns_and_missing_rows() {
     assert_eq!(
         library
             .filter(&Filter {
+                show_missing: true,
                 platform: "Amiga".into(),
                 ..Default::default()
             })
@@ -7759,7 +7777,16 @@ fn a_replaced_old_row_leaves_the_game_list_but_stays_as_history() {
     for kept in [2, 3, 4, 5, 6, 7, 8] {
         assert!(ids.contains(&kept), "{kept} must stay visible: {ids:?}");
     }
-    assert_eq!(library.filter(&Filter::default()).len(), 7);
+    assert_eq!(
+        library.filter(&Filter::default()).len(),
+        5,
+        "3 and 6 are missing"
+    );
+    let with_missing = Filter {
+        show_missing: true,
+        ..Filter::default()
+    };
+    assert_eq!(library.filter(&with_missing).len(), 7);
     assert_eq!(
         library.platforms.values().sum::<usize>(),
         7,
@@ -8426,7 +8453,7 @@ fn dup_games(directory: &Path, count: usize) -> Vec<Game> {
         .collect()
 }
 
-fn drain(
+pub(super) fn drain(
     backend: &super::backend::Backend,
     id: u64,
 ) -> (Vec<activity::JobProgress>, Result<(), String>) {
@@ -8855,6 +8882,9 @@ fn the_duplicate_group_context_survives_a_page_switch_and_return() {
     let mut app = problem_app_with_library(&context);
     app.duplicate_report = Some(super::library::DuplicateReport {
         files_examined: 2,
+        storage: Default::default(),
+        from_previous_check: false,
+        matched: Default::default(),
         exact_groups: Vec::new(),
         groups: vec![super::library::DuplicateGroup {
             exact_index: 0,
@@ -11294,6 +11324,37 @@ mod manual_viewer_app_tests;
 
 // ------------------------------------------------------ History & Undo page
 
+/// W8.1: the existing History page lists the Cheat Finder's RetroArch files.
+#[test]
+fn the_history_page_lists_retroarch_cheat_files_with_undo() {
+    use super::history_retroarch_cheats::{Source, tests as cht};
+    let dir = tempfile::tempdir().unwrap();
+    cht::export(
+        dir.path(),
+        "run-1",
+        5,
+        &[cht::cheat("Level time held", 0xcfe1)],
+    );
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.retroarch_cheat_history.test_source = Some(Source {
+        data_dir: dir.path().join("data"),
+        target_root: Ok(dir.path().join("cheats")),
+        idle: |_| Ok(()),
+    });
+    app.router.current = Route::Section(Section::History);
+    for _ in 0..200 {
+        frame(&context, &mut app, [1280.0, 900.0]);
+        if !app.retroarch_cheat_history.is_loading() && !app.retroarch_cheat_history.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    for expected in ["RetroArch cheat files", "Undo available", "Undo…"] {
+        scroll_to_text(&context, &mut app, [1280.0, 900.0], expected);
+    }
+}
+
 mod history_duckstation_page {
     //! The CURRENT History page shows a DuckStation batch as one operation
     //! and links to the workflow that owns its single Undo.
@@ -12392,4 +12453,90 @@ fn a_window_resize_requests_a_repaint_but_the_first_frame_does_not() {
     assert!(!resize_needs_repaint(Some(a), a));
     assert!(resize_needs_repaint(Some(a), egui::vec2(1800.0, 820.0)));
     assert!(resize_needs_repaint(Some(a), egui::vec2(1280.0, 1000.0)));
+}
+
+/// Stage B B5: on a short window the Organisation landing keeps Rename
+/// verified games visible as a header button.
+#[test]
+fn compact_organisation_landing_keeps_rename_visible() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.router.current = Route::Section(Section::Build);
+    let output = frame(&context, &mut app, [1024.0, 520.0]);
+    assert!(organisation_label_is_visible(
+        &output,
+        "Rename verified games"
+    ));
+}
+
+/// Codex P2 on #626: a cheat saved in Cheat Finder must appear on the Game
+/// Details Cheats card on return. The card's cache key (path, size, change
+/// time of the game file) cannot see the store change, so every navigation,
+/// forward or Back, makes the card read the store again.
+#[test]
+fn every_navigation_makes_the_cheats_card_read_the_store_again() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("game.bin");
+    std::fs::write(&rom, vec![0u8; 9 * 1024 * 1024]).unwrap(); // over the size limit: no store read
+    app.game_cheats.load_for_test(&rom);
+    assert!(app.game_cheats.loaded_for_test());
+    app.go(Route::Section(Section::Platforms));
+    assert!(!app.game_cheats.loaded_for_test(), "forward navigation");
+    app.game_cheats.load_for_test(&rom);
+    app.back();
+    assert!(!app.game_cheats.loaded_for_test(), "Back");
+}
+
+/// A game with no cheats yet: its card is first loaded before any are stored,
+/// so it never learns the game's key. Restoring a backup that holds the game's
+/// first cheats must show them at once (the card used to stay empty).
+#[test]
+fn restoring_a_games_first_cheats_shows_them_on_its_card() {
+    use super::game_cheats::{GameCheats, STORE_ROOT};
+    use archivefs_core::cheat_finder::cheat_store::{
+        CheatStore, GameKey, KIND_FREEZE, SavedCheat, Stage,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("game.gb");
+    std::fs::write(&rom, vec![7u8; 32 * 1024]).unwrap();
+    // The backup comes from another store that has one cheat for this game.
+    let other = CheatStore::open(&dir.path().join("data-b/cheat-workshop")).unwrap();
+    other
+        .add(
+            &GameKey::of_file(&rom).unwrap(),
+            SavedCheat {
+                id: SavedCheat::new_id().unwrap(),
+                name: "Infinite lives".into(),
+                description: String::new(),
+                stage: Stage::BehaviourVerified,
+                evidence: "seen here".into(),
+                profile: "game-boy-gambatte".into(),
+                region: "WRAM".into(),
+                address: 0xc0a0,
+                ty: "u8".into(),
+                value: 9,
+                kind: KIND_FREEZE.into(),
+                enabled: false,
+                core_sha256: "ab".repeat(32),
+                saved_at: 1,
+                carried: None,
+                also_verified: Vec::new(),
+                more: Vec::new(),
+            },
+        )
+        .unwrap();
+    let backup = dir.path().join("backup.json");
+    std::fs::write(&backup, other.export_collection().unwrap().0).unwrap();
+    STORE_ROOT.with(|root| *root.borrow_mut() = Some(dir.path().join("data-a/cheat-workshop")));
+    let mut card = GameCheats::default();
+    card.load_for_test(&rom);
+    assert!(card.cheat_names_for_test().is_empty());
+    card.restore_for_test(&rom, &backup);
+    STORE_ROOT.with(|root| *root.borrow_mut() = None);
+    assert_eq!(
+        card.cheat_names_for_test(),
+        vec!["Infinite lives".to_string()]
+    );
 }

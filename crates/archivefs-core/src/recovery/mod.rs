@@ -20,6 +20,7 @@
 
 pub mod bulk;
 pub mod capability;
+pub mod component_install;
 pub mod cue_sheet;
 pub mod diagnose;
 pub mod disc_zip;
@@ -31,13 +32,16 @@ pub mod storage;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{prepared_copy_for_tests, prepared_copy_with_source_for_tests};
 
 pub use bulk::{BulkCandidate, BulkItemPlan, BulkPlan, Queue, QueueState};
 pub use capability::{
     CAPABILITY_MATRIX, CapabilityRow, CapabilityStatus, capability_matrix_markdown, capability_rows,
 };
 pub use diagnose::{
-    HostFacts, RecoveryContext, RetroArchHost, diagnose, may_apply, preparation_may_apply,
+    HostFacts, RecoveryContext, RetroArchHost, bulk_preparation_may_apply, diagnose, may_apply,
+    preparation_may_apply,
 };
 pub use disc_zip::{DiscSetInspection, DiscSetLimits, DiscSetRefusal, inspect_disc_zip};
 pub use model::{

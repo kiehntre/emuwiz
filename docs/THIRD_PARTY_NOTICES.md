@@ -22,3 +22,37 @@ Its original C implementation, used only as a differential-test reference,
 is [cb2util](https://github.com/mlafeldt/cb2util),
 Copyright (C) 2006-2013 Mathias Lafeldt, MIT licensed. The test reference is
 not linked into EmuWiz.
+
+## game-tools-collection (Save Editor field tables)
+
+The Nintendo 64, Super Nintendo, Game Boy, Game Boy Color and Game Boy Advance
+game definitions in `crates/archivefs-core/src/save_editor/games_*.rs` contain
+field names, offsets and checksum rules ported from
+[game-tools-collection](https://github.com/RyudoSynbios/game-tools-collection)
+(commit `ea24938c403e5e6b54a14d701b791f654080faa5`). No artwork, ROM tools or
+other assets were taken; its sample saves were used only to test locally and
+are not part of EmuWiz. Its licence:
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2024 RyudoSynbios
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```

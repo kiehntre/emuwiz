@@ -37,8 +37,10 @@ pub mod amiga_adf_identity;
 pub mod archive;
 pub mod audit;
 pub mod authority;
+pub mod auto_identify;
 pub mod catalogue_recognition;
 pub mod catalogue_selection;
+pub mod chd_track_audit;
 pub mod classification;
 pub mod coverage;
 pub mod coverage_expectations;
@@ -73,10 +75,12 @@ pub mod model;
 pub mod neogeo_set;
 pub mod parser;
 pub mod parsers;
+pub mod platform_discovery;
 pub mod policy;
 pub mod reaudit;
 #[cfg(test)]
 mod regression;
+pub mod release_names;
 pub mod rename_apply;
 pub mod rename_plan;
 pub mod rom_organisation;
@@ -91,3 +95,4 @@ pub mod updates;
 pub use mame_input_metadata::{MameControlMetadata, MameInputMetadata};
 
 pub mod configured_catalogues;
+pub mod current_dat_identity;

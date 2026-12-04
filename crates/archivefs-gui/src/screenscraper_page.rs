@@ -1333,23 +1333,36 @@ mod tests {
         );
     }
 
+    /// Writes a script to run, from a process of its own. If this process wrote
+    /// it, a process another test starts at that moment would hold a copy of the
+    /// writable descriptor until it execs, and running the script meanwhile fails
+    /// with "Text file busy" (ETXTBSY, issue #479).
+    #[cfg(unix)]
+    fn write_script(path: &std::path::Path, body: &str) {
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut writer.stdin.take().unwrap(), body.as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success());
+    }
+
     #[cfg(unix)]
     #[test]
     fn forget_removes_stale_store_item_even_when_lookup_was_unavailable() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let script = root.path().join("secret-tool");
         let stale = root.path().join("stale");
         std::fs::write(&stale, b"synthetic-stale-record").unwrap();
-        std::fs::write(
+        write_script(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\ncase \"$1\" in\n lookup) exit 1 ;;\n clear) rm -f '{}' ;;\nesac\n",
                 stale.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let store = SecretStore::new(&script);
         let mut state = ScreenScraperPageState {
             developer_id: "dev".into(),
@@ -1370,15 +1383,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn locked_store_does_not_block_ui_or_discard_session_credentials() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let script = root.path().join("secret-tool");
-        std::fs::write(
+        write_script(
             &script,
             "#!/bin/sh\ncase \"$1\" in\n lookup) sleep 1; echo locked >&2; exit 1 ;;\n store) cat >/dev/null; sleep 1; exit 1 ;;\n clear) sleep 1; exit 1 ;;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let mut state = ScreenScraperPageState::empty(true);
         let started = std::time::Instant::now();
         state.begin_load_with(SecretStore::new(&script));

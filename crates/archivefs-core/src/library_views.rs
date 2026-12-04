@@ -724,6 +724,60 @@ pub fn load_library_view_manifest_at(
     }
 }
 
+/// Every file a Library View's links point at, or may be about to: all saved
+/// manifests and unfinished apply records. Protective, so a record that cannot
+/// be read is an error, never "nothing is linked".
+pub fn library_view_link_targets_at(data_dir: &Path) -> Result<BTreeSet<PathBuf>> {
+    let mut targets = BTreeSet::new();
+    let read = match fs::read_dir(data_dir) {
+        Ok(read) => read,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(targets),
+        Err(error) => return Err(ArchiveFsError::io(data_dir, error)),
+    };
+    for entry in read {
+        let path = entry
+            .map_err(|error| ArchiveFsError::io(data_dir, error))?
+            .path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let manifest = name.ends_with(".manifest.json");
+        if !manifest && !name.ends_with(".intent.json") {
+            continue;
+        }
+        let contents =
+            fs::read_to_string(&path).map_err(|error| ArchiveFsError::io(&path, error))?;
+        let invalid = |error: serde_json::Error| {
+            ArchiveFsError::Config(format!("{} is invalid: {error}", path.display()))
+        };
+        let mut add = |root: &Path, link: &Path, target: &Path| {
+            let folder = root.join(link).parent().map(Path::to_path_buf);
+            targets.insert(crate::repair::duplicate_dependencies::clean(
+                &folder.unwrap_or_default().join(target),
+            ));
+        };
+        if manifest {
+            let record: LibraryViewManifest = serde_json::from_str(&contents).map_err(invalid)?;
+            for entry in &record.entries {
+                add(
+                    &record.destination_root,
+                    &entry.relative_link_path,
+                    &entry.target_path,
+                );
+            }
+        } else {
+            let record: LibraryViewIntentRecord =
+                serde_json::from_str(&contents).map_err(invalid)?;
+            for entry in &record.entries {
+                add(
+                    &record.destination_root,
+                    &entry.relative_link_path,
+                    &entry.target_path,
+                );
+            }
+        }
+    }
+    Ok(targets)
+}
+
 fn save_library_view_manifest_at(data_dir: &Path, manifest: &LibraryViewManifest) -> Result<()> {
     let path = library_view_manifest_path(data_dir, &manifest.view_id);
     let contents = serde_json::to_string_pretty(manifest).map_err(|error| {

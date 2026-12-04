@@ -1,12 +1,11 @@
 //! Paint-only pages: layout, in-memory projections and explicit user intents.
-use super::DUPLICATE_SCAN_TITLE;
 use super::{
     App,
     activity::Phase,
     artwork::Picture,
     backend::Command,
     imagery::{EmptyArt, empty_state},
-    library::{DuplicateGroup, Game, Library, media_kind_label},
+    library::{Game, Library, media_kind_label},
     media_sources::{Kind, Source},
     onboarding,
     problems::{Category, Problem, ProblemFilter, Severity},
@@ -325,8 +324,9 @@ impl App {
         // native Sources page must not start its own writer meanwhile. Set
         // here, on the one path every frame takes (eframe and tests alike).
         if let Some(workflows) = &mut self.native_workflows {
-            workflows.app.external_catalogue_writer_busy =
-                self.scan_job.is_some() || self.tools.database.upgrading();
+            workflows.app.external_catalogue_writer_busy = self.scan_job.is_some()
+                || self.tools.database.upgrading()
+                || self.tools.homebrew_browser.changing_library();
         }
         // Kept until no other load is in flight, so the reload is not lost.
         if self.load_job.is_none() && std::mem::take(&mut self.tools.database.library_changed) {
@@ -412,6 +412,9 @@ impl App {
                 }
             });
         });
+        // Just above the status bar, on every page except the finder's own:
+        // a running (or closing) Cheat Finder session is never hidden.
+        self.cheat_finder_banner(context);
         // Classic: the header spans the window. Simple: the sidebar runs the
         // full height and the header starts beside it, so it is added first.
         if !self.simple.simple_navigation() {
@@ -719,11 +722,13 @@ impl App {
                         }
                         Route::Section(Section::Artwork) => self.artwork_metadata(ui, None),
                         Route::Section(Section::Mods) => self.mods_page(ui, None),
+                        Route::CheatFinder(game) => self.cheat_finder(ui, game),
                         Route::Section(Section::Check) => self.check_games(ui, None),
                         Route::QuickRename => self.quick_rename(ui),
                         Route::PlatformCheck(platform) => self.platform_check(ui, &platform),
                         Route::GameCheck(id) => self.game_dat_check(ui, id),
                         Route::LibraryFiles => self.library_files_page(ui),
+                        Route::FolderSystems => self.folder_systems_page(ui),
                         Route::Tool(tool) => self.tool_page(ui, tool),
                         Route::Section(Section::Duplicates) => self.duplicates(ui),
                         Route::Section(Section::Storage) => self.storage_page(ui),
@@ -873,11 +878,14 @@ impl App {
                 section: Section::Advanced,
                 ..
             } => GuidancePage::ArchiveInspector,
-            Route::PlatformCheck(_) | Route::GameCheck(_) => GuidancePage::CheckGames,
+            Route::PlatformCheck(_) | Route::GameCheck(_) | Route::FolderSystems => {
+                GuidancePage::CheckGames
+            }
             Route::LibraryFiles => GuidancePage::ProblemsRepair,
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
             Route::Section(Section::Firmware) => GuidancePage::BiosFirmware,
             Route::Section(Section::Emulators) => GuidancePage::EmulatorSetup,
+            Route::CheatFinder(_) => GuidancePage::CheatFinder,
             // No page-specific guidance: show none rather than an unrelated tip.
             _ => return None,
         };
@@ -900,6 +908,7 @@ impl App {
             Route::Section(Section::Activity) => {
                 context.evidence.jobs_running = Some(self.activity.running());
             }
+            Route::CheatFinder(_) => super::guidance::add_cheat_finder(&mut context),
             _ => {}
         }
         Some(context)
@@ -1470,6 +1479,7 @@ impl App {
                 super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
             });
             workflows.note_catalogue_row(&game.archive);
+            workflows.note_verified_system(game, game.dat_exact.is_some());
             let (summary, _) = workflows.readiness_projection(
                 ui.ctx(),
                 id,
@@ -1616,6 +1626,9 @@ impl App {
             }
             let mut attention =
                 self.filter.readiness == super::library::ReadinessFilter::NeedsAttention;
+            changed |= ui
+                .checkbox(&mut self.filter.show_missing, "Show missing games")
+                .changed();
             if ui.checkbox(&mut attention, "Needs attention").changed() {
                 self.filter.readiness = if attention {
                     super::library::ReadinessFilter::NeedsAttention
@@ -1816,6 +1829,17 @@ impl App {
         {
             self.go(Route::Game(game.archive.id));
         }
+    }
+
+    /// The current result a duplicate problem names. Found by its SHA-256: the
+    /// position in the list changes when a moved group leaves it.
+    pub(super) fn duplicate_index_of(&self, problem_id: &str) -> Option<usize> {
+        let sha = problem_id.strip_prefix("duplicate-")?.split_once('-')?.1;
+        self.duplicate_report
+            .as_ref()?
+            .exact_groups
+            .iter()
+            .position(|group| group.sha256 == sha)
     }
 
     fn duplicate_badge(&mut self, ui: &mut egui::Ui, game: &Game) {
@@ -2069,9 +2093,24 @@ impl App {
 
     /// The existing platform-first Check My Games flow, opened on `platform`.
     fn platform_check(&mut self, ui: &mut egui::Ui, platform: &str) {
-        if ui.button("‹ Back to Check Games").clicked() {
+        // The link shares the Back button's row, which is as tall already.
+        let (back, folders) = ui
+            .horizontal(|ui| {
+                let back = ui.button("‹ Back to Check Games").clicked();
+                let folders = ui
+                    .link("Folder systems…")
+                    .on_hover_text("Confirm once that organised folders hold games for one system, so their games play without asking. Shows what it would do first; you can undo it.")
+                    .clicked();
+                (back, folders)
+            })
+            .inner;
+        if back {
             self.check_platform = Some(platform.to_string());
             self.go(Route::Section(Section::Check));
+        }
+        if folders {
+            self.open_folder_systems(None);
+            return;
         }
         let workflows = self
             .native_workflows
@@ -2140,6 +2179,7 @@ impl App {
         if self.check_platform.is_none() {
             // Saved results that stopped counting, and the way to check
             // those games again. Shows nothing when there are none.
+            self.show_auto_identify(ui);
             self.saved_recheck.show(ui);
             ui.label(theme::card_title("Choose a platform"));
             // Arcade readiness is read from the saved DAT registry, the same
@@ -2278,134 +2318,10 @@ impl App {
     }
 
     fn duplicates(&mut self, ui: &mut egui::Ui) {
-        self.duplicates_content(ui);
+        self.duplicates_page(ui);
     }
 
-    fn duplicates_content(&mut self, ui: &mut egui::Ui) {
-        self.duplicates_hero(ui);
-        self.equivalent_duplicates_section(ui);
-        ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
-        if self.duplicate_report.is_none() {
-            if let Some(job) = self
-                .duplicate_job
-                .and_then(|id| self.activity.jobs.get(&id))
-            {
-                // The Activity model owns this job, so leaving and returning
-                // shows the same one instead of starting another.
-                if super::job_card::show(ui, job, false).cancel {
-                    job.request_cancel();
-                }
-            } else {
-                if let Some(last) = self
-                    .activity
-                    .jobs
-                    .values()
-                    .rev()
-                    .find(|job| job.title == DUPLICATE_SCAN_TITLE)
-                    .filter(|job| matches!(job.phase, Phase::Failed | Phase::Cancelled))
-                {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        super::job_card::show(ui, last, true);
-                        if last.phase == Phase::Failed {
-                            ui.label("You can try again; nothing was changed.");
-                            ui.collapsing("Details", |ui| {
-                                ui.label(&last.technical);
-                            });
-                        }
-                    });
-                }
-                let clicked = if ui.available_width() < 560.0 {
-                    self.duplicate_narrow_empty_state(ui)
-                } else {
-                    empty_state(
-                        ui,
-                        &mut self.imagery,
-                        // The hero above already shows Mr Wiz: once per screen.
-                        EmptyArt::Glyph("console"),
-                        "Nothing has been compared yet",
-                        "Mr Wiz compares file evidence and verified hashes, not filenames alone. Finding duplicates never deletes anything; results are reviewed before any recoverable quarantine.",
-                        Some("Find duplicates"),
-                    )
-                };
-                if clicked {
-                    self.start_duplicate_scan();
-                }
-            }
-            return;
-        }
-        let report = self.duplicate_report.clone().unwrap_or_default();
-        ui.label(format!(
-            "{} files examined · {} exact groups",
-            report.files_examined,
-            report.groups.len()
-        ));
-        let focus = self
-            .problem_nav
-            .duplicate_focus
-            .clone()
-            .filter(|sha| report.groups.iter().any(|group| &group.sha256 == sha));
-        if focus.is_some() {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("Showing the group from Problems & Repair.");
-                if ui.button("Show all groups").clicked() {
-                    self.problem_nav.duplicate_focus = None;
-                }
-            });
-        }
-        for (index, group) in report.groups.iter().enumerate() {
-            let key = format!("{}:{}", group.sha256, index);
-            if self.duplicate_ignored.contains(&key) {
-                continue;
-            }
-            if focus.as_ref().is_some_and(|sha| sha != &group.sha256) {
-                continue;
-            }
-            ui.push_id(("duplicate-group", &group.sha256), |ui| {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.heading(format!("{} · {} copies", group.kind, group.members.len()));
-                if let Some(readiness) = self.duplicate_readiness(group) {
-                    ui.label(RichText::new(readiness).strong().color(
-                        if readiness.starts_with("Blocked") {
-                            theme::warning(ui)
-                        } else if readiness.starts_with("Review") {
-                            theme::accent(ui)
-                        } else {
-                            theme::success(ui)
-                        },
-                    ));
-                }
-                ui.label(format!("{} bytes · {}", group.size_bytes, group.sha256));
-                for member in &group.members {
-                    ui.label(format!("{} · {} · {} bytes", member.title, member.path.display(), member.size_bytes));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Keep both").clicked() { self.duplicate_ignored.insert(key.clone()); }
-                    if ui.button("Ignore group").clicked() { self.duplicate_ignored.insert(key.clone()); }
-                    if self.duplicate_readiness(group).is_none_or(|readiness| readiness.starts_with("Exact duplicate"))
-                        && ui.button("Quarantine duplicate").clicked()
-                    {
-                        self.go(Route::Section(Section::Problems));
-                    }
-                });
-                ui.label(if self.duplicate_readiness(group).is_some_and(|readiness| readiness.starts_with("Blocked")) {
-                    "This group is blocked from automatic action; review the evidence before deciding what to do."
-                } else {
-                    "Quarantine is recoverable and must be reviewed in Problems & Repair; there is no delete action here."
-                });
-                });
-            });
-        }
-    }
-
-    fn duplicate_readiness(&self, group: &DuplicateGroup) -> Option<&'static str> {
-        self.duplicate_report
-            .as_ref()
-            .and_then(|report| report.exact_groups.get(group.exact_index))
-            .map(|group| &group.readiness)
-            .map(duplicate_readiness_label)
-    }
-
-    fn duplicates_hero(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn duplicates_hero(&mut self, ui: &mut egui::Ui) {
         let wide = ui.available_width() >= 620.0;
         egui::Frame::new()
             .fill(theme::card_fill(ui))
@@ -2487,7 +2403,7 @@ impl App {
         ui.add_space(theme::SPACE_SM);
     }
 
-    fn duplicate_narrow_empty_state(&mut self, ui: &mut egui::Ui) -> bool {
+    pub(super) fn duplicate_narrow_empty_state(&mut self, ui: &mut egui::Ui) -> bool {
         let mut clicked = false;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.vertical_centered(|ui| {
@@ -2796,8 +2712,7 @@ impl App {
                         if problem.category == Category::Duplicates
                             && self.repair_preview.is_none()
                             && self.repair_job.is_none()
-                            && self.duplicate_report.is_some()
-                            && let Some(index) = problem.id.strip_prefix("duplicate-").and_then(|id| id.split('-').next()).and_then(|id| id.parse::<usize>().ok())
+                            && let Some(index) = self.duplicate_index_of(&problem.id)
                             && ui.button("Preview safe quarantine").clicked()
                         {
                             self.start_duplicate_preview(index);
@@ -2814,7 +2729,7 @@ impl App {
         });
     }
 
-    fn duplicate_preview(
+    pub(super) fn duplicate_preview(
         &mut self,
         ui: &mut egui::Ui,
         preview: &super::backend::DuplicateRepairPreview,
@@ -2822,13 +2737,13 @@ impl App {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.heading("Repair preview: quarantine duplicate files");
             ui.label("EmuWiz will move only the redundant byte-identical copies into its recoverable quarantine. It will not delete the retained copy or alter unrelated files.");
-            ui.label(format!("{} file(s) will change · {} byte(s) · retained copy: {}", preview.proposals.len(), preview.group.reclaimable_bytes, preview.group.recommendation.retained_path().map_or("unknown".into(), |path| path.display().to_string())));
+            ui.label(format!("{} file(s) will move · {} · retained copy: {}", preview.proposals.len(), super::equivalent_duplicates::bytes(preview.group.reclaimable_bytes), preview.group.recommendation.retained_path().map_or("unknown".into(), |path| path.display().to_string())));
             for proposal in &preview.proposals {
                 if let archivefs_core::repair::RepairAction::MovePath { destination } = &proposal.action {
                     ui.label(format!("Move {} -> {}", proposal.source_path.display(), destination.display()));
                 }
             }
-            ui.label("The transaction journal records the move; nothing is deleted.");
+            ui.label("The transaction journal records the move; nothing is deleted and no disk space is freed while the files are in quarantine.");
             ui.label(super::quarantine_confirm::UNDO_NOT_PROMISED);
             ui.horizontal_wrapped(|ui| {
                 if primary(ui, "Confirm quarantine") { self.repair_confirm = true; }
@@ -2987,6 +2902,7 @@ impl App {
                                 self.detail_readiness_notes(ui, game, latest_verification.as_deref());
                                 self.show_arcade_input_details(ui, game);
                                 self.classic_trainers.show(ui, game);
+                                self.detail_cheats(ui, game);
                             });
                             super::game_detail_blue::information_card(ui, game, self.artwork.index.as_deref());
                             self.detail_pbp_export(ui, game);
@@ -3061,6 +2977,7 @@ impl App {
             self.detail_body(ui, game, &key);
             self.detail_pbp_export(ui, game);
             self.classic_trainers.show(ui, game);
+            self.detail_cheats(ui, game);
             ui.add_space(theme::SPACE_MD);
             ui.collapsing("Advanced details", |ui| {
                 self.detail_advanced(ui, &library, game, &key);
@@ -3196,6 +3113,7 @@ impl App {
                 super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
             });
             workflows.note_catalogue_row(&game.archive);
+            workflows.note_verified_system(game, identity_verified);
             workflows.show_readiness_summary(
                 ui,
                 id,
@@ -3217,7 +3135,11 @@ impl App {
         if let Some(view) = shown {
             self.note_checked_readiness(game, &view);
         }
-        if let Some(route) = readiness_route {
+        let refused_route = self
+            .native_workflows
+            .as_mut()
+            .and_then(|workflows| workflows.take_card_play_route(ui.ctx(), id));
+        if let Some(route) = readiness_route.or(refused_route) {
             self.go(route);
         }
         if self
@@ -3234,6 +3156,28 @@ impl App {
     /// The recovery engine's card, for games it has a validated preparation
     /// for (decided by two string checks; nothing is read here). The diagnosis
     /// itself runs once on the Game recovery page's worker thread.
+    /// Stage B: the person's own cheats for this game, beside the other
+    /// game add-ons (after the facts, so Play and the facts come first).
+    fn detail_cheats(&mut self, ui: &mut egui::Ui, game: &Game) {
+        let id = game.archive.id;
+        match self.game_cheats.show(ui, &game.archive.absolute_path) {
+            Some(super::game_cheats::CardAction::FindCheat) => self.go(Route::Task {
+                section: Section::Mods,
+                game: id,
+            }),
+            Some(super::game_cheats::CardAction::PlayWithoutCheats) => {
+                let route = self
+                    .native_workflows
+                    .as_mut()
+                    .and_then(|w| w.play_without_cheats(ui.ctx(), id));
+                if let Some(route) = route {
+                    self.go(route);
+                }
+            }
+            None => {}
+        }
+    }
+
     fn detail_recovery(&mut self, ui: &mut egui::Ui, game: &Game) {
         let path = &game.archive.absolute_path;
         let platform = archivefs_core::canonical_platform_for_alias(&game.platform);
@@ -3243,19 +3187,21 @@ impl App {
         let recovery = &mut self.tools.game_recovery;
         recovery.poll();
         recovery.maintain(ui.ctx());
-        if recovery.report_for(path).is_none() && !recovery.is_working_on(path) {
-            recovery.open_for(
-                ui.ctx(),
-                super::game_recovery::Target {
-                    game_id: game.archive.id,
-                    title: game.title.clone(),
-                    path: path.clone(),
-                    platform: platform.map(str::to_string),
-                    platform_source: game.archive.platform_source.clone(),
-                },
-            );
+        let target = super::game_recovery::Target {
+            game_id: game.archive.id,
+            title: game.title.clone(),
+            path: path.clone(),
+            platform: platform.map(str::to_string),
+            platform_source: game.archive.platform_source.clone(),
+        };
+        // Looking opens the file (its index): not for a system whose games
+        // may be remote, until the person opens the recovery page.
+        let idle = recovery.report_for(path).is_none() && !recovery.is_working_on(path);
+        if idle && super::game_recovery::reads_unasked(path, platform) {
+            recovery.open_for(ui.ctx(), target.clone());
         }
         if super::game_recovery::show_game_card(ui, &self.tools.game_recovery, path) {
+            self.tools.game_recovery.open_for(ui.ctx(), target);
             self.go(Route::Tool(super::routes::ToolPage::GameRecovery));
         }
     }
@@ -3303,6 +3249,8 @@ impl App {
                 self.go(Route::Game(other));
             }
         }
+        ui.add_space(theme::SPACE_SM);
+        self.editions_panel(ui, game);
         // Amiga format, machine and readiness; links only, never Play.
         if super::amiga_game::machine(game).is_some() {
             ui.add_space(theme::SPACE_SM);
@@ -3733,6 +3681,40 @@ impl App {
     }
 
     fn mods_page(&mut self, ui: &mut egui::Ui, game_id: Option<i64>) {
+        let now = std::time::Instant::now();
+        if self.mods.poll_finder_offer(now) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if let Some(id) = game_id.filter(|id| self.mods.finder_offer_needed(*id, now)) {
+            // Read only, no process: does the launched core match a finder
+            // profile? The launch request is looked up here (in memory);
+            // the file checks run on their own thread. An answer is kept for
+            // this game; "could not tell yet" (the game's launch check has
+            // not finished) is asked again after a short wait.
+            let revalidate = self.mods.take_finder_offer_revalidate(id);
+            match self.finder_launch_request(ui.ctx(), id, revalidate) {
+                Ok(request) => {
+                    self.mods.start_finder_offer_check(id, move || {
+                        crate::gui_v2::cheat_finder_page::launch::resolve_launch(request)
+                            .ok()
+                            .map(|paths| {
+                                !matches!(
+                                    archivefs_core::cheat_finder::profiles::for_core(&paths.core),
+                                    archivefs_core::cheat_finder::profiles::CoreProfiles::NoProfile
+                                )
+                            })
+                    });
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(_) => {
+                    self.mods.set_finder_offer(id, None, now);
+                    ui.ctx()
+                        .request_repaint_after(crate::gui_v2::mods::FINDER_OFFER_RETRY);
+                }
+            }
+        }
         let selected = game_id.and_then(|id| self.library.game(id));
         let workflows = self
             .native_workflows
@@ -3787,19 +3769,34 @@ impl App {
             });
         });
         ui.add_space(12.0);
+        if let Some(route) = self
+            .native_workflows
+            .as_mut()
+            .and_then(|workflows| workflows.show_launch_refusal(ui, game_id))
+        {
+            self.go(route);
+        }
         self.nkit_guidance(ui, &game, true);
+        super::kept_copies::launch_offer(self, ui, &game);
+        super::computer_play::show(self, ui, &game);
         let workflows = self
             .native_workflows
             .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
         workflows.note_catalogue_row(&game.archive);
-        if let Some(route) = workflows.show_launch(
+        workflows.note_verified_system(&game, game.dat_exact.is_some());
+        let route = workflows.show_launch(
             ui,
             game_id,
             &game.archive.absolute_path,
             game.archive.identity_report.as_ref(),
             &mut self.activity,
-        ) {
+        );
+        let folder_confirm = workflows.take_folder_confirm();
+        if let Some(route) = route {
             self.go(route);
+        }
+        if let Some(wanted) = folder_confirm {
+            self.open_folder_systems(Some(wanted));
         }
     }
 
@@ -4370,6 +4367,7 @@ impl App {
         });
         self.setup_portability.render(ui);
         self.amiga_hdf_storage.render(ui);
+        super::kept_copies::settings(self, ui);
         ui.label("Readable text and a permanent sidebar are on by default. The library view and current location are remembered separately from the legacy interface.");
         ui.separator();
         ui.label(theme::card_title("Beginner guidance"));

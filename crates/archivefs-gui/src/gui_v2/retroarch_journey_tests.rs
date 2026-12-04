@@ -980,8 +980,11 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
 
 mod cartridge_cue;
 mod installation_save;
+mod mounted_archive;
 mod prepared_disc;
 mod readiness_memo;
 mod selection_truth;
+mod verified_launch;
+mod working_copy;
 
 mod fuse_snapshot;

@@ -579,6 +579,142 @@ fn a_longer_name_that_starts_the_same_is_another_game_and_is_left_alone() {
     }
 }
 
+/// #575 review: a library that cannot follow the game's Undo, or that another
+/// program holds, never leaves the saves at the other name.
+#[test]
+fn a_library_refusal_keeps_the_game_and_saves_together_on_undo() {
+    for locked in [false, true] {
+        let lib = Lib::new("Zelda.nes", Some("nes"));
+        let folder = lib.root.join("nes");
+        std::fs::write(folder.join("Zelda.srm"), b"save").unwrap();
+        std::fs::write(folder.join("Zelda.state"), b"state").unwrap();
+        let preview = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &none()).unwrap();
+        let outcome =
+            apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+        let sql = rusqlite::Connection::open(lib.db.path()).unwrap();
+        let missing = |at: Option<&str>| {
+            sql.execute(
+                "UPDATE archives SET last_verified_missing_at=?1 WHERE id=?2",
+                rusqlite::params![at, lib.id],
+            )
+            .unwrap();
+        };
+        if locked {
+            sql.execute_batch("BEGIN IMMEDIATE").unwrap();
+        } else {
+            missing(Some("2026-01-01T00:00:00Z"));
+        }
+        let undo = || {
+            // As History lists it now: an earlier Undo may have changed it.
+            let path = crate::dat::rename_apply::journal_path(
+                &lib.journal(),
+                &outcome.transaction.transaction_id,
+            )
+            .unwrap();
+            let listed = crate::dat::rename_apply::read_journal(&path).unwrap();
+            let mut reopened =
+                super::open_history_transaction_for_undo(&lib.journal(), &listed).unwrap();
+            rollback_organisation_transaction(
+                &mut reopened,
+                &lib.journal(),
+                &no_cancel(),
+                &preview.source_root,
+            )
+            .map(|undo| undo.rollback.result)
+        };
+        let names = ["nes", "srm", "state"];
+        let result = undo();
+        assert!(
+            !matches!(result, Ok(RollbackResult::FullyRolledBack)),
+            "{result:?}"
+        );
+        for name in names {
+            assert!(
+                folder.join(format!("Zelda (USA).{name}")).exists(),
+                "locked={locked} {name}: {result:?}"
+            );
+            assert!(!folder.join(format!("Zelda.{name}")).exists());
+        }
+        if locked {
+            sql.execute_batch("ROLLBACK").unwrap();
+        } else {
+            missing(None);
+        }
+        assert_eq!(undo().unwrap(), RollbackResult::FullyRolledBack);
+        for name in names {
+            assert!(folder.join(format!("Zelda.{name}")).exists());
+        }
+    }
+}
+
+/// #591 thread: a file goes back but its folder cannot be confirmed on disk
+/// (once, or for the rest of the Undo), whichever of the files it is.
+#[test]
+fn an_unconfirmed_file_never_parts_the_game_from_its_saves_on_undo() {
+    use crate::dat::rename_apply::dirsync::{DirSyncEvent, set_test_hook};
+    let names = ["nes", "srm", "state"];
+    for failing in names {
+        for lasting in [false, true] {
+            let case = format!("{failing} lasting={lasting}");
+            let lib = Lib::new("Zelda.nes", Some("nes"));
+            let folder = lib.root.join("nes");
+            std::fs::write(folder.join("Zelda.srm"), b"save").unwrap();
+            std::fs::write(folder.join("Zelda.state"), b"state").unwrap();
+            let preview =
+                preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &none()).unwrap();
+            let outcome =
+                apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+                    .unwrap();
+            let undo = || {
+                let path = crate::dat::rename_apply::journal_path(
+                    &lib.journal(),
+                    &outcome.transaction.transaction_id,
+                )
+                .unwrap();
+                let listed = crate::dat::rename_apply::read_journal(&path).unwrap();
+                let mut reopened =
+                    super::open_history_transaction_for_undo(&lib.journal(), &listed).unwrap();
+                rollback_organisation_transaction(
+                    &mut reopened,
+                    &lib.journal(),
+                    &no_cancel(),
+                    &preview.source_root,
+                )
+                .map(|undo| undo.rollback.result)
+            };
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let (fire, old) = (fired.clone(), folder.join(format!("Zelda.{failing}")));
+            set_test_hook(Some(Box::new(move |event| {
+                let first = !fire.get() && old.exists();
+                fire.set(fire.get() || first);
+                if matches!(event, DirSyncEvent::Before(_)) && (first || (lasting && fire.get())) {
+                    return Err(std::io::Error::other("injected"));
+                }
+                Ok(())
+            })));
+            let result = undo();
+            set_test_hook(None);
+            assert!(fired.get(), "{case}: the failure was injected");
+            assert!(
+                !matches!(result, Ok(RollbackResult::FullyRolledBack)),
+                "{case}: {result:?}"
+            );
+            for name in names {
+                assert!(
+                    folder.join(format!("Zelda (USA).{name}")).exists(),
+                    "{case} {name}: {result:?}"
+                );
+                assert!(!folder.join(format!("Zelda.{name}")).exists(), "{case}");
+            }
+            assert_eq!(undo().unwrap(), RollbackResult::FullyRolledBack, "{case}");
+            for name in names {
+                assert!(folder.join(format!("Zelda.{name}")).exists(), "{case}");
+            }
+            assert_eq!(lib.id_at(&lib.game), Some(lib.id), "{case}");
+        }
+    }
+}
+
 #[test]
 fn a_save_played_after_the_rename_keeps_the_game_and_saves_together_on_undo() {
     let lib = Lib::new("Zelda.nes", Some("nes"));
@@ -596,6 +732,8 @@ fn a_save_played_after_the_rename_keeps_the_game_and_saves_together_on_undo() {
 
     let mut reopened =
         super::open_history_transaction_for_undo(&lib.journal(), &outcome.transaction).unwrap();
+    // History still offers Undo, whose answer is the one that applies here.
+    assert_eq!(super::disc_sets_not_ready_to_undo(&reopened), None);
     let error = rollback_organisation_transaction(
         &mut reopened,
         &lib.journal(),
@@ -1016,4 +1154,209 @@ fn history_proves_a_games_earlier_names_and_refuses_when_it_cannot() {
     crate::dat::rename_apply::journal::write_journal(&journal, &twin).unwrap();
     let error = super::game_rename::earlier_paths_from_history(&journal, &classic).unwrap_err();
     assert!(error.contains("more than one rename"), "{error}");
+}
+
+fn playlist(dir: &Path, name: &str, paths: &[&Path]) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let items: Vec<serde_json::Value> = paths
+        .iter()
+        .map(|path| serde_json::json!({"path": path.to_string_lossy(), "label": "Game"}))
+        .collect();
+    let file = dir.join(name);
+    std::fs::write(
+        &file,
+        serde_json::to_string_pretty(&serde_json::json!({"version": "1.5", "items": items}))
+            .unwrap(),
+    )
+    .unwrap();
+    file
+}
+
+fn listed(file: &Path) -> Vec<String> {
+    let value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn retroarch_playlists_follow_a_rename_and_its_undo() {
+    use super::playlist_follow::{applied_moves, undone_moves};
+    use crate::retroarch_playlist_relink::relink_playlists_with;
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    // A scratch playlist folder, never the person's own.
+    let dirs = vec![lib.temp.path().join("playlists")];
+    let other = lib.root.join("nes").join("Other.nes");
+    let file = playlist(&dirs[0], "Nintendo - NES.lpl", &[&lib.game, &other]);
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let wanted = preview.destination.clone();
+
+    let forward = relink_playlists_with(&dirs, &applied_moves(&outcome.transaction), false);
+    assert_eq!(forward.items, 1);
+    assert_eq!(forward.rewritten.len(), 1);
+    assert!(forward.rewritten[0].1.exists(), "a backup is kept");
+    assert_eq!(
+        listed(&file),
+        vec![
+            wanted.to_string_lossy().to_string(),
+            other.to_string_lossy().to_string()
+        ]
+    );
+
+    // Undo: only items at the new path of a file the Undo put back follow.
+    let before = outcome.transaction.clone();
+    let mut transaction = outcome.transaction;
+    rollback_organisation_transaction(
+        &mut transaction,
+        &lib.journal(),
+        &no_cancel(),
+        &preview.source_root,
+    )
+    .unwrap();
+    let back = undone_moves(&before, &transaction);
+    assert_eq!(back.get(&wanted), Some(&lib.game));
+    let reverse = relink_playlists_with(&dirs, &back, false);
+    assert_eq!(reverse.items, 1);
+    assert_eq!(
+        listed(&file),
+        vec![
+            lib.game.to_string_lossy().to_string(),
+            other.to_string_lossy().to_string()
+        ],
+        "the other game's entry is never touched"
+    );
+}
+
+#[test]
+fn an_undo_that_did_not_restore_the_file_points_nothing_back() {
+    use super::playlist_follow::undone_moves;
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    // Nothing was undone: no entry is rolled back, so nothing points back.
+    assert!(undone_moves(&outcome.transaction, &outcome.transaction).is_empty());
+    // A rolled-back state whose file is not back at its old path is not
+    // trusted either.
+    let mut claimed = outcome.transaction.clone();
+    for entry in &mut claimed.entries {
+        entry.state = crate::dat::rename_apply::model::EntryState::RolledBack;
+    }
+    assert!(undone_moves(&outcome.transaction, &claimed).is_empty());
+}
+
+#[test]
+fn nothing_is_written_while_retroarch_is_open() {
+    use super::playlist_follow::{applied_moves, summary_line};
+    use crate::retroarch_playlist_relink::relink_playlists_with;
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let dirs = vec![lib.temp.path().join("playlists")];
+    let file = playlist(&dirs[0], "Nintendo - NES.lpl", &[&lib.game]);
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let report = relink_playlists_with(&dirs, &applied_moves(&outcome.transaction), true);
+    assert!(report.retroarch_running);
+    assert_eq!(listed(&file), vec![lib.game.to_string_lossy().to_string()]);
+    assert!(summary_line(&report).unwrap().contains("RetroArch is open"));
+}
+
+#[test]
+fn playlist_changes_are_recorded_for_history_and_never_touch_the_journal() {
+    use super::playlist_follow::{
+        FollowKind, applied_moves, follow_and_record, load_record, record_folder, undone_moves,
+    };
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let dirs = vec![lib.temp.path().join("playlists")];
+    let file = playlist(&dirs[0], "Nintendo - NES.lpl", &[&lib.game]);
+    // A legacy playlist that names the game is reported, never rewritten.
+    let legacy = dirs[0].join("Legacy.lpl");
+    std::fs::write(&legacy, format!("{}\nGame\n", lib.game.display())).unwrap();
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let id = outcome.transaction.transaction_id.clone();
+    let journal_before: Vec<_> = std::fs::read_dir(lib.journal())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+
+    let line = follow_and_record(
+        &dirs,
+        false,
+        &lib.journal(),
+        &[id.as_str()],
+        FollowKind::Follow,
+        &applied_moves(&outcome.transaction),
+    )
+    .unwrap();
+    assert!(
+        line.contains("1 RetroArch playlist entry updated"),
+        "{line}"
+    );
+    assert!(
+        line.contains("not updated"),
+        "the legacy file is named: {line}"
+    );
+
+    let before = outcome.transaction.clone();
+    let mut transaction = outcome.transaction;
+    rollback_organisation_transaction(
+        &mut transaction,
+        &lib.journal(),
+        &no_cancel(),
+        &preview.source_root,
+    )
+    .unwrap();
+    follow_and_record(
+        &dirs,
+        false,
+        &lib.journal(),
+        &[id.as_str()],
+        FollowKind::Undo,
+        &undone_moves(&before, &transaction),
+    );
+    assert_eq!(listed(&file), vec![lib.game.to_string_lossy().to_string()]);
+
+    let record = load_record(&record_folder(&lib.journal()), &id)
+        .unwrap()
+        .expect("a History record");
+    assert_eq!(record.history_id, id);
+    let kinds: Vec<FollowKind> = record.events.iter().map(|event| event.kind).collect();
+    assert_eq!(kinds, vec![FollowKind::Follow, FollowKind::Undo]);
+    let follow = &record.events[0];
+    assert_eq!(follow.items, 1);
+    assert_eq!(follow.rewritten[0].0, file);
+    assert!(
+        follow.rewritten[0].1.exists(),
+        "the backup it names is kept"
+    );
+    assert_eq!(follow.skipped[0].0, legacy);
+    assert_eq!(
+        follow.moves,
+        vec![(lib.game.clone(), preview.destination.clone())]
+    );
+    assert_eq!(record.events[1].items, 1);
+    assert_eq!(
+        record.events[1].moves,
+        vec![(preview.destination.clone(), lib.game.clone())]
+    );
+    // The record lives beside the journal folder, not in it.
+    assert!(!record_folder(&lib.journal()).starts_with(lib.journal()));
+    let journal_names: Vec<_> = std::fs::read_dir(lib.journal())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(
+        journal_names
+            .iter()
+            .all(|name| !name.to_string_lossy().contains("playlist")),
+        "nothing playlist-related is written into the journal folder: {journal_before:?} -> {journal_names:?}"
+    );
 }

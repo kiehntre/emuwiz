@@ -124,6 +124,221 @@ fn unfocused_window_ignores_the_controller() {
     assert_eq!(app.router.current, Route::Home);
 }
 
+mod card_double_x {
+    //! #437: X twice on a Library card, at a known clock.
+    use super::*;
+
+    const X: Control = Control::Button(Button::West);
+
+    fn at(context: &egui::Context, app: &mut App, time: f64, focused: bool) -> egui::FullOutput {
+        context.run(
+            egui::RawInput {
+                time: Some(time),
+                focused,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE.into())),
+                ..Default::default()
+            },
+            |context| app.show(context),
+        )
+    }
+
+    fn tap(context: &egui::Context, app: &mut App, control: Control, time: f64) {
+        let shell = app.pad_shell.as_mut().unwrap();
+        shell.inject(PadEvent::Pressed { device: 1, control });
+        shell.inject(PadEvent::Released { device: 1, control });
+        at(context, app, time, true);
+    }
+
+    /// The Library with game 1's card focused.
+    fn shelf(context: &egui::Context) -> App {
+        let mut app = fixture(context);
+        app.library = Arc::new(Library::new(vec![
+            archive(1, "Game 1", Some("SNES")),
+            archive(2, "Game 2", Some("SNES")),
+        ]));
+        app.loaded = true;
+        app.simple.enabled = true;
+        app.router.current = Route::BrowsePlay;
+        for step in 0..3 {
+            at(context, &mut app, 1.0 + f64::from(step) * 0.1, true);
+        }
+        app.focus_library_card_for_test(1);
+        for step in 3..6 {
+            at(context, &mut app, 1.0 + f64::from(step) * 0.1, true);
+        }
+        assert!(focused_game(context).is_some(), "a card has focus");
+        app
+    }
+
+    fn focused_game(context: &egui::Context) -> Option<i64> {
+        context.data(|d| d.get_temp::<i64>(crate::gui_v2::browse_play::focused_card_id()))
+    }
+
+    fn launch(game: i64) -> Route {
+        Route::Task {
+            section: Section::Launch,
+            game,
+        }
+    }
+
+    fn pending(app: &App) -> Option<i64> {
+        app.native_workflows
+            .as_ref()
+            .and_then(|workflows| workflows.play_pending())
+    }
+
+    #[test]
+    fn twice_is_the_cards_play_and_never_launches_blind() {
+        let context = egui::Context::default();
+        let mut app = shelf(&context);
+        tap(&context, &mut app, X, 10.0);
+        assert_eq!(app.router.current, Route::BrowsePlay, "the first tap waits");
+        tap(&context, &mut app, X, 10.2);
+        assert_eq!(app.router.current, launch(1));
+        assert!(
+            !app.native_workflows
+                .as_ref()
+                .unwrap()
+                .launch_was_requested(1),
+            "no ready plan: Play waits on its Launch page"
+        );
+    }
+
+    #[test]
+    fn once_is_still_the_previous_section() {
+        let context = egui::Context::default();
+        let mut app = shelf(&context);
+        tap(&context, &mut app, X, 10.0);
+        at(&context, &mut app, 10.5, true);
+        assert_eq!(
+            super::simple_shell::destination_for(&app.router.current),
+            Some(Destination::Home)
+        );
+        assert_eq!(pending(&app), None);
+    }
+
+    #[test]
+    fn two_slow_presses_never_play() {
+        let context = egui::Context::default();
+        let mut app = shelf(&context);
+        tap(&context, &mut app, X, 10.0);
+        tap(&context, &mut app, X, 10.6);
+        assert_eq!(pending(&app), None);
+        assert_ne!(app.router.current, launch(1));
+    }
+
+    #[test]
+    fn a_held_button_is_one_press() {
+        let context = egui::Context::default();
+        let mut app = shelf(&context);
+        let shell = app.pad_shell.as_mut().unwrap();
+        for _ in 0..4 {
+            shell.inject(PadEvent::Pressed {
+                device: 1,
+                control: X,
+            });
+        }
+        for step in 0..3 {
+            at(&context, &mut app, 10.0 + f64::from(step) * 0.1, true);
+        }
+        assert_eq!(app.router.current, Route::BrowsePlay);
+        assert_eq!(pending(&app), None);
+    }
+
+    #[test]
+    fn a_focus_change_between_presses_is_not_a_double_tap() {
+        let context = egui::Context::default();
+        let mut app = shelf(&context);
+        tap(&context, &mut app, X, 10.0);
+        app.focus_library_card_for_test(2);
+        at(&context, &mut app, 10.05, true);
+        at(&context, &mut app, 10.1, true);
+        assert_eq!(focused_game(&context), Some(2));
+        tap(&context, &mut app, X, 10.2);
+        assert_eq!(
+            app.router.current,
+            Route::BrowsePlay,
+            "armed on the new card"
+        );
+        assert_eq!(pending(&app), None);
+        tap(&context, &mut app, X, 10.3);
+        assert_eq!(app.router.current, launch(2));
+    }
+
+    #[test]
+    fn losing_the_window_or_the_controller_drops_the_first_tap() {
+        for reset in [false, true] {
+            let context = egui::Context::default();
+            let mut app = shelf(&context);
+            tap(&context, &mut app, X, 10.0);
+            if reset {
+                app.pad_shell
+                    .as_mut()
+                    .unwrap()
+                    .inject(PadEvent::Reset { device: 1 });
+            }
+            at(&context, &mut app, 10.1, reset);
+            at(&context, &mut app, 11.0, true);
+            assert_eq!(app.router.current, Route::BrowsePlay, "reset={reset}");
+            assert_eq!(pending(&app), None);
+        }
+    }
+
+    #[test]
+    fn a_dialog_over_the_card_is_never_played_through() {
+        let context = egui::Context::default();
+        let mut app = shelf(&context);
+        tap(&context, &mut app, X, 10.0);
+        for (step, time) in [10.1, 10.2].into_iter().enumerate() {
+            if step == 1 {
+                let shell = app.pad_shell.as_mut().unwrap();
+                shell.inject(PadEvent::Pressed {
+                    device: 1,
+                    control: X,
+                });
+            }
+            let _ = context.run(
+                egui::RawInput {
+                    time: Some(time),
+                    focused: true,
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE.into())),
+                    ..Default::default()
+                },
+                |context| {
+                    app.show(context);
+                    egui::Window::new("Confirm").show(context, |ui| ui.button("Yes"));
+                },
+            );
+        }
+        assert_eq!(pending(&app), None);
+        assert_ne!(app.router.current, launch(1));
+    }
+
+    #[test]
+    fn selection_mode_never_plays() {
+        let context = egui::Context::default();
+        let mut app = shelf(&context);
+        app.batch_selecting = true;
+        tap(&context, &mut app, X, 10.0);
+        tap(&context, &mut app, X, 10.1);
+        assert_eq!(pending(&app), None);
+    }
+
+    #[test]
+    fn the_hint_shows_only_for_the_controller_on_a_card() {
+        let hint = |output: &egui::FullOutput| text_pos(output, "X twice: Play").is_some();
+        let context = egui::Context::default();
+        let mut app = shelf(&context);
+        assert!(!hint(&at(&context, &mut app, 2.0, true)));
+        app.pad_shell.as_mut().unwrap().set_pad_mode_for_test();
+        at(&context, &mut app, 2.1, true);
+        assert!(hint(&at(&context, &mut app, 2.2, true)));
+        app.router.current = Route::Home;
+        at(&context, &mut app, 2.3, true);
+        assert!(!hint(&at(&context, &mut app, 2.4, true)));
+    }
+}
+
 /// The one way controller text-entry tests draw a frame. It uses `run_ui`
 /// (egui runs end-of-pass hooks only there, as the real app does) and fails
 /// explicitly if the hook did not run, so a test can never silently exercise

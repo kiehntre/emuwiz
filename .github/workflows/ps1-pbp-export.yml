@@ -16,6 +16,10 @@ permissions:
 jobs:
   synthetic-roundtrip:
     runs-on: ubuntu-latest
+    env:
+      # As in ci.yml: less debug information only; debug assertions, overflow
+      # checks and every test stay on.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master

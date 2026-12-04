@@ -6,9 +6,10 @@
 //! directory override (`.../<content folder name>.cfg`) and a per-game override
 //! (`.../<content file stem>.cfg`) on top of `retroarch.cfg`. A cheat launch
 //! pins a few settings (see [`RETROARCH_MANDATORY_KEYS`]) in its own generated
-//! profile and turns automatic overrides off, but the planner also refuses
-//! when an override that exists would set one of those keys, because then the
-//! launch's behaviour no longer matches what was planned.
+//! profile and keeps the person's overrides (Stage B, owner 2026-12-02: Play
+//! with cheats is ordinary Play), so the planner refuses when an override
+//! that exists would set one of those keys: then the saves or the cheats
+//! would no longer go where was planned.
 //!
 //! This module only looks. It never follows a link, opens nothing but regular
 //! files (no-follow, non-blocking, size-bounded), and treats anything it cannot
@@ -105,6 +106,10 @@ pub fn missing_settings_message(path: Option<&Path>) -> String {
 pub struct OverrideDiscovery {
     /// Existing override files that set a setting the cheat launch pins.
     pub findings: Vec<RetroArchOverrideFinding>,
+    /// Every existing override file for this core and game that was read,
+    /// whatever it sets. Save protection reads these for settings such as
+    /// `savefiles_in_content_dir` that the cheat launch does not pin.
+    pub applicable: Vec<PathBuf>,
     /// Locations that exist but could not be read safely (a link, a non-regular
     /// file, oversized, unreadable). Cheat launching must be refused while any
     /// remain: their contents are unknown.
@@ -219,28 +224,19 @@ pub fn discover_retroarch_overrides(
         }
     }
 
-    // Per-core, per-content-folder and per-game override names.
-    let content_folder = content_path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str());
-    let content_stem = content_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.rsplit_once('.').map(|(stem, _)| stem).or(Some(n)));
-    let mut names = vec![core_library_name.to_string()];
-    names.extend(content_folder.map(str::to_string));
-    names.extend(content_stem.map(str::to_string));
-    names.sort();
-    names.dedup();
-    for name in names {
-        if !is_safe_cheat_name_part(&name) {
-            continue; // cannot name a RetroArch override file; nothing to read
+    for name in override_names(core_library_name, content_path) {
+        // Every name RetroArch could read a file by is looked at, also one
+        // longer than EmuWiz's own cheat file names may be: RetroArch has no
+        // such limit. One that cannot be looked at (too long for the folder,
+        // say) is unverifiable, which refuses cheats; never passed over.
+        if !can_be_file_name(&name) {
+            continue; // RetroArch reads nothing there
         }
         let path = core_dir.join(format!("{name}.cfg"));
         match examine(&path) {
             Ok(None) => {}
             Ok(Some(text)) => {
+                discovery.applicable.push(path.clone());
                 let keys: Vec<String> = RETROARCH_MANDATORY_KEYS
                     .iter()
                     .filter(|key| sets_key(&text, key))
@@ -258,6 +254,67 @@ pub fn discover_retroarch_overrides(
         }
     }
     discovery
+}
+
+/// Whether RetroArch could read an override file named after `name`: any
+/// length (a name too long for the folder is then an error, never skipped),
+/// but not empty, `.`, `..`, or with a `/` or NUL.
+fn can_be_file_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
+}
+
+/// The names of the override files RetroArch applies over `retroarch.cfg`
+/// for `content_path` started with `core_library_name`, in the order it
+/// applies them, each later one over the earlier: the core's, the content
+/// folder's, the game's. A name that comes twice is read once, where it
+/// first comes.
+pub(crate) fn override_names(core_library_name: &str, content_path: &Path) -> Vec<String> {
+    let content_folder = content_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str());
+    let content_stem = content_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.rsplit_once('.').map(|(stem, _)| stem).or(Some(n)));
+    let mut names = vec![core_library_name.to_string()];
+    for name in [content_folder, content_stem].into_iter().flatten() {
+        if !names.iter().any(|known| known == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// The override files RetroArch applies for `content_path` in the core's
+/// folder `core_dir`, in order ([`override_names`]), with what each says:
+/// `None` when it is not there. Read as safely as for cheats: a link, a file
+/// that is not a regular one or too large is an error, never guessed at.
+/// Every name RetroArch could build a file from is looked at, the long ones
+/// the cheat name rule leaves out too (RetroArch has no such limit): one
+/// that cannot be looked at (too long for the folder, say) is an error, so a
+/// file RetroArch would read is never passed over. Only a name that cannot
+/// be a file's (empty, `.`, `..`, with a `/` or NUL) is skipped.
+pub(crate) fn override_layers(
+    core_dir: &Path,
+    core_library_name: &str,
+    content_path: &Path,
+) -> Result<Vec<(PathBuf, Option<String>)>, String> {
+    let mut layers = Vec::new();
+    for name in override_names(core_library_name, content_path) {
+        if !can_be_file_name(&name) {
+            continue; // RetroArch reads nothing there
+        }
+        let path = core_dir.join(format!("{name}.cfg"));
+        let text = examine(&path).map_err(|reason| {
+            format!(
+                "RetroArch's settings file {} could not be read safely ({reason})",
+                path.display()
+            )
+        })?;
+        layers.push((path, text));
+    }
+    Ok(layers)
 }
 
 /// Expands RetroArch's `~` for a directory value. Other shortcuts (`:` is the

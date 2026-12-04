@@ -182,6 +182,8 @@ fn selection() -> RetroArchCheatSelection {
     RetroArchCheatSelection {
         additional_sources: Vec::new(),
         start_from_snapshot: false,
+        pre_cheat_snapshots: Vec::new(),
+        gb_bank1_after_check: Vec::new(),
         expected_core: None,
         expected_executable: None,
         candidates: vec![candidate("lives", 0), candidate("ammo", 1)],
@@ -411,8 +413,10 @@ fn a_selected_cheat_launches_retroarch_with_a_prepared_scratch_config_and_cleans
         "user settings are inherited"
     );
     assert!(cfg.contains("input_player1_a = \"x\""));
-    assert!(cfg.contains("config_save_on_exit = \"false\""));
-    assert!(!cfg.contains("config_save_on_exit = \"true\""));
+    // Stage B: this person saves settings on exit, so the copy does too
+    // (what changed is written back after RetroArch exits); exactly once.
+    assert_eq!(cfg.matches("config_save_on_exit = ").count(), 1, "{cfg}");
+    assert!(cfg.contains("config_save_on_exit = \"true\""));
     assert!(
         !cfg.contains("/user/own/cheats"),
         "the user's cheat path is replaced"
@@ -1232,7 +1236,7 @@ fn a_zipped_cartridge_with_cheats_is_refused_before_anything_starts() {
                 crate::launch::LaunchPreflightErrorKind::ContentRequiresMount
             );
             assert!(
-                error.detail.contains("zipped cartridge"),
+                error.detail.contains("game inside an archive"),
                 "{}",
                 error.detail
             );
@@ -1252,7 +1256,7 @@ fn the_zipped_cartridge_cheat_guard_does_not_touch_other_zips_or_empty_selection
     world.request.expected_platform_id = "Arcade".into();
     if let Err(RetroArchCheatLaunchError::Preflight(error)) = launch(&world, &selection(), &id) {
         assert!(
-            !error.detail.contains("zipped cartridge"),
+            !error.detail.contains("game inside an archive"),
             "{}",
             error.detail
         );
@@ -1265,10 +1269,82 @@ fn the_zipped_cartridge_cheat_guard_does_not_touch_other_zips_or_empty_selection
     none.selections.clear();
     if let Err(RetroArchCheatLaunchError::Preflight(error)) = launch(&world, &none, &id) {
         assert!(
-            !error.detail.contains("zipped cartridge"),
+            !error.detail.contains("game inside an archive"),
             "{}",
             error.detail
         );
     }
     assert!(!world.root.join("record").exists());
+}
+
+/// Stage B + CHRONOS #670: a Play with cheats run states the exact `--config`
+/// it passes, its launch folder, the launched file's SHA-256 and the
+/// pre-cheat snapshots, so the save observer can witness it. Anything it
+/// cannot state leaves the run unwitnessed (never refused).
+#[test]
+fn a_cheat_run_attests_its_own_config_folder_game_and_pre_cheat_snapshots() {
+    let world = World::new("attest", true);
+    let root = world.root.join("launch-root");
+    let config = root.join("profile/retroarch.cfg");
+    let content = &world.request.selected_content_path;
+    let ids = vec!["pre-cheat-1".to_string()];
+    let argv = |config: &std::path::Path| -> Vec<OsString> {
+        vec![
+            "--verbose".into(),
+            "-L".into(),
+            "core.so".into(),
+            content.as_os_str().into(),
+            "--config".into(),
+            config.as_os_str().into(),
+        ]
+    };
+    let attested = cheat_run_attestation(&argv(&config), &root, content, &ids).unwrap();
+    assert_eq!(attested.composed_config, config);
+    assert_eq!(attested.launch_root, root);
+    assert_eq!(attested.pre_cheat_snapshots, ids);
+    assert_eq!(
+        attested.game_sha256,
+        crate::save_library::pre_cheat::game_key_of_content(content).unwrap()
+    );
+    // A config outside the launch folder, or none at all, is not attested.
+    let outside = world.root.join("elsewhere/retroarch.cfg");
+    assert!(cheat_run_attestation(&argv(&outside), &root, content, &ids).is_err());
+    assert!(cheat_run_attestation(&argv(&root), &root, content, &ids).is_err());
+    let mut no_config = argv(&config);
+    no_config.truncate(4);
+    assert!(cheat_run_attestation(&no_config, &root, content, &ids).is_err());
+    // A game file that cannot be read is not attested either.
+    let missing = world.root.join("content/missing.md");
+    assert!(cheat_run_attestation(&argv(&config), &root, &missing, &ids).is_err());
+}
+
+/// Owner 2026-12-03: a cheat launch that cannot be witnessed still plays,
+/// but says why its saves are not recorded as made with cheats.
+#[test]
+fn an_unwitnessed_cheat_launch_says_which_detail_was_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("gone.gb");
+    let config = root.path().join("cheats-1").join("retroarch.cfg");
+    let ids = vec!["pre-cheat-1".to_string()];
+    let why = cheat_run_attestation(&[], root.path(), &missing, &ids).unwrap_err();
+    assert_eq!(why, "the launch has no settings file of its own");
+    let args = vec![
+        std::ffi::OsString::from("--config"),
+        config.into_os_string(),
+    ];
+    let why = cheat_run_attestation(&args, root.path(), &missing, &ids).unwrap_err();
+    assert_eq!(why, "the game file's fingerprint could not be read");
+    let crate::sram_provenance::CheatTracking::Failed(shown) =
+        crate::sram_provenance::not_observed(true, &format!("{why}."))
+    else {
+        panic!("a launch that tracking applies to fails, it is never unsupported");
+    };
+    assert!(
+        shown.starts_with(crate::sram_provenance::CHEAT_TRACKING_UNVERIFIED),
+        "{shown}"
+    );
+    assert!(
+        shown.ends_with("the game file's fingerprint could not be read."),
+        "{shown}"
+    );
 }

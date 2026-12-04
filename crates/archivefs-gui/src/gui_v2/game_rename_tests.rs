@@ -305,12 +305,20 @@ mod verified_name_prefill {
 
     #[test]
     fn archives_and_other_extensions_follow_bulk_rename_and_keep_their_name() {
-        // Matched through the .gbc inside: bulk Rename keeps the archive's
-        // name today, so the card does too (shared rule; Stage B changes both).
+        // A ZIP holding one exactly verified game takes the game's name
+        // (owner zip rule 2026-11-26), in bulk Rename and here alike.
         assert_eq!(
             stem(
                 usable("Ecco Jr. (USA).gbc", "Ecco Jr. (USA)", true),
                 "/g/ecco.zip"
+            ),
+            Some("Ecco Jr. (USA)".into())
+        );
+        // Other containers keep their name.
+        assert_eq!(
+            stem(
+                usable("Ecco Jr. (USA).gbc", "Ecco Jr. (USA)", true),
+                "/g/ecco.7z"
             ),
             None
         );
@@ -335,6 +343,10 @@ mod verified_name_prefill {
             (
                 usable("Ecco Jr. (USA).gbc", "Ecco Jr. (USA)", true),
                 "/g/e.zip",
+            ),
+            (
+                usable("Ecco Jr. (USA).gbc", "Ecco Jr. (USA)", true),
+                "/g/e.7z",
             ),
             (
                 usable("Game (Europe).bin", "Game (Europe)", false),
@@ -387,4 +399,35 @@ mod verified_name_prefill {
             None
         );
     }
+}
+
+/// Owner 2026-12-03 (B22): the Rename preview says what RomM is predicted
+/// to do with the game's entry, and nothing when RomM does not list it.
+#[test]
+fn the_rename_preview_predicts_what_rom_m_does() {
+    let library = std::path::Path::new("/lib");
+    let cache = crate::rom_organisation_page::external::romm_test_cache(
+        library,
+        &[(1, 10, "snes", "Game.sfc")],
+        1,
+    );
+    let note = super::romm_note(
+        &cache,
+        &library.join("snes/Game.sfc"),
+        &library.join("snes/Game (USA).sfc"),
+    )
+    .expect("RomM lists the game");
+    assert!(
+        note.starts_with("RomM (predicted) Game (USA).sfc: keeps its entry"),
+        "{note}"
+    );
+    assert!(note.contains("History confirms it"));
+    assert!(
+        super::romm_note(
+            &cache,
+            &library.join("snes/Other.sfc"),
+            &library.join("snes/Other (USA).sfc")
+        )
+        .is_none()
+    );
 }
