@@ -132,7 +132,7 @@ fn something_that_is_not_the_monitor_is_not_talked_to() {
 
 #[test]
 fn an_emulator_that_closes_instead_of_answering_quit_has_closed() {
-    let qmp = Qmp::connect(Monitor::new(GREETING, &[""])).unwrap();
+    let mut qmp = Qmp::connect(Monitor::new(GREETING, &[""])).unwrap();
     qmp.quit().unwrap();
     let mut qmp = Qmp::connect(Monitor::new(GREETING, &[""])).unwrap();
     assert!(matches!(qmp.is_paused(), Err(BackendError::NotRunning)));

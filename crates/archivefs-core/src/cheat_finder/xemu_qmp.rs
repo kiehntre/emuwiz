@@ -75,7 +75,7 @@ impl<S: Read + Write> Qmp<S> {
 
     /// Asks the emulator to close. A connection that ends instead of
     /// answering counts as closed.
-    pub fn quit(mut self) -> Result<(), BackendError> {
+    pub fn quit(&mut self) -> Result<(), BackendError> {
         match self.run("quit", None) {
             Ok(_) | Err(BackendError::NotRunning) => Ok(()),
             Err(other) => Err(other),

@@ -128,6 +128,11 @@ impl<S: Read + Write> XemuBackend<S> {
         found.ok_or_else(|| BackendError::Refused("no game is loaded in xemu yet".into()))
     }
 
+    /// Asks xemu to close.
+    pub fn quit(&mut self) -> Result<(), BackendError> {
+        self.qmp.quit()
+    }
+
     fn checked_title(&mut self) -> Result<RunningTitle, BackendError> {
         let title = self.running_title()?;
         if title.title_id != self.expected_title_id {
