@@ -297,6 +297,7 @@ pub(super) enum Command {
         target: super::save_snapshots::SnapshotTarget,
     },
     CardRestore(Box<super::card_restore::Job>),
+    SaveTracking(super::save_tracking::Job),
     SingleFileRestore(Box<super::single_file_restore::Job>),
     /// Test only: holds the worker until `gate` is released, so queue order
     /// can be observed deterministically.
@@ -411,8 +412,11 @@ pub(super) enum Payload {
     PersistentStateInventory {
         inventory: archivefs_core::persistent_state_inventory::PersistentStateInventory,
         cheat_failures: Vec<archivefs_core::sram_provenance::CheatTrackingFailure>,
+        adoption_offers: Vec<archivefs_core::sram_provenance::AdoptionOffer>,
+        adopted: Vec<archivefs_core::sram_provenance::AdoptedSave>,
         generation: u64,
     },
+    SaveTracking(Result<String, String>),
     SaveSnapshotHistory {
         report: super::save_snapshots::SnapshotReport,
         generation: u64,
@@ -1228,9 +1232,12 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             Ok(Payload::PersistentStateInventory {
                 inventory,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
+                adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
+                adopted: archivefs_core::sram_provenance::adopted_saves(),
                 generation,
             })
         }
+        Command::SaveTracking(job) => Ok(Payload::SaveTracking(super::save_tracking::run(job))),
         Command::SaveSnapshotHistory {
             root,
             targets,

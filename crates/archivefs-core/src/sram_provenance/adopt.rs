@@ -227,7 +227,10 @@ fn confirmable(
     })
 }
 
-fn offers_in(store: &store::Store, scope: Option<&Scope>) -> Result<Vec<AdoptionOffer>, String> {
+pub(super) fn offers_in(
+    store: &store::Store,
+    scope: Option<&Scope>,
+) -> Result<Vec<AdoptionOffer>, String> {
     let claimed = Claims::read(store, scope)?;
     let mut offers: Vec<AdoptionOffer> = Vec::new();
     let mut candidates = store.sealed::<Candidate>(CANDIDATE)?;
@@ -267,7 +270,7 @@ pub fn adoption_offers() -> Vec<AdoptionOffer> {
         .unwrap_or_default()
 }
 
-fn adopted_in(store: &store::Store) -> Result<Vec<AdoptedSave>, String> {
+pub(super) fn adopted_in(store: &store::Store) -> Result<Vec<AdoptedSave>, String> {
     Ok(live(store)?
         .into_iter()
         .map(|a| AdoptedSave {

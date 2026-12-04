@@ -59,6 +59,8 @@ pub(super) struct SavesStatesState {
     pub(super) cheat_failures: Vec<archivefs_core::sram_provenance::CheatTrackingFailure>,
     /// Sessions whose notice was dismissed (kept in the preferences).
     pub(super) cheat_tracking_dismissed: std::collections::BTreeSet<String>,
+    /// Saves the person may confirm as a game's, and those confirmed.
+    pub(super) tracking: super::save_tracking::State,
 }
 
 impl SavesStatesState {
@@ -433,6 +435,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     // in view, above the list (before the inventory is borrowed), until dismissed: its saves are neither
     // labelled made with cheats nor treated as cheat-free.
     cheat_tracking_notices(ui, app, selected_game.as_ref());
+    super::save_tracking::show(ui, app, selected_game.as_ref());
     let Some(inventory) = app.saves_states.inventory.as_ref() else {
         return;
     };
@@ -745,8 +748,16 @@ pub(super) fn cheat_notices<'a>(
 /// SHA-256, or its own file when no recorded hash disagrees. No title or
 /// file name is used.
 pub(super) fn failure_belongs_to_game(failure: &CheatTrackingFailure, game: &Game) -> bool {
+    content_belongs_to_game(&failure.game_sha256, &failure.cartridge_path, game)
+}
+
+/// A session's cartridge (its SHA-256 and the file it ran) is this game.
+pub(super) fn content_belongs_to_game(
+    digest: &str,
+    cartridge_path: &std::path::Path,
+    game: &Game,
+) -> bool {
     use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
-    let digest = failure.game_sha256.as_str();
     let cached: Vec<&str> = game
         .dat_exact_hashes
         .as_ref()
@@ -767,7 +778,7 @@ pub(super) fn failure_belongs_to_game(failure: &CheatTrackingFailure, game: &Gam
     if cached.iter().any(|v| !v.eq_ignore_ascii_case(digest)) {
         return false;
     }
-    !cached.is_empty() || failure.cartridge_path == game.archive.absolute_path
+    !cached.is_empty() || cartridge_path == game.archive.absolute_path
 }
 
 /// "zelda · RetroArch · gambatte · 2026-12-03 11:46 UTC".

@@ -1429,3 +1429,322 @@ fn failed_cheat_sessions_name_their_game_core_and_time_newest_first() {
     assert_eq!(newest.when, 200);
     assert_eq!(newest.reason, "Launch settings changed during the session");
 }
+
+/// S4 (owner 2026-12-04): tracking depends on what the settings file says
+/// about save provenance, not on the whole file.
+#[test]
+fn an_unrelated_settings_change_keeps_the_same_scope_and_a_relevant_one_does_not() {
+    let home = Path::new("/home/p");
+    let base = "video_scale = \"3\"\nconfig_save_on_exit = \"true\"\nsavefile_directory = \"/home/p/ra/saves\"\nsort_savefiles_enable = \"false\"\n";
+    let effective = |text: &str| settings_check::effective(text.as_bytes(), Some(home));
+    let same = effective(base).unwrap();
+    // Unrelated settings, order, comments, `~/` paths and whether RetroArch
+    // saves its settings on exit do not change it.
+    for other in [
+        "savefile_directory = \"~/ra/saves\"\nvideo_scale = \"2\"\naudio_volume = \"1.0\"\nsort_savefiles_enable = \"false\"\nconfig_save_on_exit = \"true\"\n",
+        "# mine\nsort_savefiles_enable = false\nsavefile_directory = \"/home/p/ra/saves/\"\nconfig_save_on_exit = \"false\"\n",
+    ] {
+        assert_eq!(effective(other).as_ref(), Some(&same), "{other}");
+    }
+    // Where saves go, how they are named, or a critical setting appearing or
+    // going: another value.
+    for other in [
+        "savefile_directory = \"/home/p/elsewhere\"\nsort_savefiles_enable = \"false\"\n",
+        "savefile_directory = \"/home/p/ra/saves\"\nsort_savefiles_enable = \"true\"\n",
+        "savefile_directory = \"/home/p/ra/saves\"\n",
+        "savefile_directory = \"/home/p/ra/saves\"\nsort_savefiles_enable = \"false\"\nsavefiles_in_content_dir = \"true\"\n",
+    ] {
+        assert!(effective(other).is_some_and(|v| v != same), "{other}");
+    }
+    // A file that cannot be read with certainty has no value at all.
+    for unreadable in [
+        "#include \"other.cfg\"\nsavefile_directory = \"/a\"\n",
+        "savefile_directory = \"/a\"\nsavefile_directory = \"/b\"\n",
+        "savefile_directory = \"relative\"\n",
+    ] {
+        assert!(effective(unreadable).is_none(), "{unreadable}");
+    }
+    assert!(settings_check::effective(b"savefile_directory = \"~/s\"\n", None).is_none());
+
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let recorded = context(t.path());
+    fs::write(t.path().join("retroarch.cfg"), b"test=true\nvideo=2\n").unwrap();
+    let rewritten = object(&t.path().join("retroarch.cfg")).unwrap().0;
+    assert_ne!(rewritten, recorded.scope.configuration);
+    let with = |configuration: &Object, effective: Option<&str>| Scope {
+        configuration: configuration.clone(),
+        effective_settings: effective.map(str::to_string),
+        ..recorded.scope.clone()
+    };
+    let before = &recorded.scope.configuration;
+    // The same file saying the same: the same scope, whatever else changed.
+    assert_eq!(with(before, Some("a")), with(&rewritten, Some("a")));
+    // Saying something else, or one side without a value (an older record,
+    // an unreadable file): only the exact same file counts.
+    assert_ne!(with(before, Some("a")), with(&rewritten, Some("b")));
+    assert_ne!(with(before, None), with(&rewritten, Some("a")));
+    assert_ne!(with(before, None), with(&rewritten, None));
+    assert_eq!(with(before, None), with(before, None));
+    assert_eq!(with(before, None), with(before, Some("a")));
+    // Another settings file, save folder, core or executable is another
+    // scope even with the same value.
+    let moved = Object {
+        path: t.path().join("other.cfg"),
+        ..rewritten.clone()
+    };
+    assert_ne!(with(before, Some("a")), with(&moved, Some("a")));
+    for changed in [
+        Scope {
+            saves: t.path().join("elsewhere"),
+            ..with(&rewritten, Some("a"))
+        },
+        Scope {
+            selected_core: t.path().join("other.so"),
+            ..with(&rewritten, Some("a"))
+        },
+        Scope {
+            selected_executable: t.path().join("other"),
+            ..with(&rewritten, Some("a"))
+        },
+    ] {
+        assert_ne!(with(before, Some("a")), changed);
+    }
+}
+
+/// S1: the person confirms a save an observed session read; it is never an
+/// observation, needs a backup first, and can be taken back.
+#[test]
+fn an_existing_save_is_confirmed_only_as_sealed_backed_up_first_and_can_be_taken_back() {
+    use crate::persistent_state_inventory::*;
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let ctx = context(t.path());
+    let save = ctx.scope.saves.join("game.srm");
+    fs::write(&save, b"made before tracking").unwrap();
+    let store_path = t.path().join("origins");
+    let store = store::Store::open(&store_path, true).unwrap();
+    let scope = Some(&ctx.scope);
+    adopt::publish_candidate(&store, "seen", &ctx, vec![object(&save).unwrap().0]).unwrap();
+    // The new kinds of record are not session receipts.
+    assert!(store.receipts().unwrap().is_empty());
+    let offers = adopt::offers_in(&store, scope).unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].save, save);
+    assert_eq!(offers[0].game_sha256, ctx.cartridge.sha256);
+    let backed_up = std::cell::Cell::new(0);
+    let backup = |path: &Path, game: &str| {
+        assert_eq!(
+            (path, game),
+            (save.as_path(), ctx.cartridge.sha256.as_str())
+        );
+        backed_up.set(backed_up.get() + 1);
+        Ok("backup-1".to_string())
+    };
+    // No backup, no record. A session that did not read it, or a save it
+    // did not read: refused.
+    let refused = adopt::adopt_in(&store, scope, "seen", &save, 7, &|_, _| {
+        Err("closed?".into())
+    });
+    assert!(refused.unwrap_err().contains("not backed up first"));
+    assert!(adopt::live(&store).unwrap().is_empty());
+    assert!(adopt::adopt_in(&store, scope, "other", &save, 7, &backup).is_err());
+    assert!(
+        adopt::adopt_in(
+            &store,
+            scope,
+            "seen",
+            &ctx.scope.saves.join("x.srm"),
+            7,
+            &backup
+        )
+        .is_err()
+    );
+    assert_eq!(backed_up.get(), 0);
+    // A backup that changes the save: nothing recorded.
+    let spoiling = |path: &Path, _: &str| {
+        fs::write(path, b"changed by the backup step").unwrap();
+        Ok("backup-0".to_string())
+    };
+    assert!(adopt::adopt_in(&store, scope, "seen", &save, 7, &spoiling).is_err());
+    assert!(adopt::live(&store).unwrap().is_empty());
+    // A changed save is no longer offered until a session sees it again.
+    assert!(adopt::offers_in(&store, scope).unwrap().is_empty());
+    adopt::publish_candidate(&store, "seen-again", &ctx, vec![object(&save).unwrap().0]).unwrap();
+    let done = adopt::adopt_in(&store, scope, "seen-again", &save, 7, &backup).unwrap();
+    assert_eq!(backed_up.get(), 1);
+    assert_eq!(
+        (done.save.as_path(), done.confirmed_at),
+        (save.as_path(), 7)
+    );
+    assert_eq!(done.backup_snapshot, "backup-1");
+    // In force: not offered or confirmed twice; listed as the person's.
+    assert!(adopt::offers_in(&store, scope).unwrap().is_empty());
+    assert!(
+        adopt::adopt_in(&store, scope, "seen-again", &save, 8, &backup)
+            .unwrap_err()
+            .contains("already tracked")
+    );
+    assert_eq!(adopt::adopted_in(&store).unwrap().len(), 1);
+    // Shown as confirmed by the person: never Associated, never a warning.
+    let roots = [PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        ctx.scope.saves.clone(),
+        Some(PersistentStateType::NativeSave),
+    )];
+    let shown = |scope: Option<&Scope>| {
+        let mut inventory = inventory_persistent_state(&roots);
+        inventory::project(&mut inventory, store.receipts().unwrap(), scope);
+        inventory::project_adopted(&mut inventory, adopt::live(&store).unwrap(), scope);
+        inventory
+            .records
+            .into_iter()
+            .find(|r| r.path == save)
+            .unwrap()
+    };
+    let record = shown(scope);
+    let origin = record.sram_origin.as_ref().unwrap();
+    assert_eq!(origin.state, OriginState::NeedsReview);
+    assert_eq!(origin.adopted.as_ref().unwrap().confirmed_at, 7);
+    assert_eq!(origin.explanation, adopt::ADOPTED_EXPLANATION);
+    assert!(!origin.continues_adopted && !origin.made_with_cheats);
+    assert!(record.warnings.is_empty(), "{:?}", record.warnings);
+    assert!(record.game_identity.is_empty());
+    // An observed session may read it now, exactly as sealed.
+    let live = adopt::live(&store).unwrap();
+    assert!(live[0].context == ctx && current(&live[0].artifact).is_ok());
+    // Taken back: a second sealed record, nothing deleted, not in force.
+    let files = |ext: &str| {
+        fs::read_dir(&store_path)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == ext)
+            })
+            .count()
+    };
+    assert!(adopt::withdraw_in(&store, "no-such", 9).is_err());
+    adopt::withdraw_in(&store, &done.id, 9).unwrap();
+    assert!(adopt::withdraw_in(&store, &done.id, 9).is_err());
+    assert_eq!((files("adoption"), files("withdrawn")), (1, 1));
+    assert!(adopt::live(&store).unwrap().is_empty());
+    assert!(shown(scope).sram_origin.is_none());
+    assert_eq!(fs::read(&save).unwrap(), b"changed by the backup step");
+    // A forged record of any of the new kinds refuses them all.
+    fs::write(store_path.join("forged.adoption"), b"{}").unwrap();
+    assert!(adopt::live(&store).is_err());
+    assert!(adopt::offers_in(&store, scope).is_err());
+}
+
+/// S1 + S4: a save recorded for another game is never confirmable; one
+/// recorded for this same game whose records are no longer current can be
+/// confirmed again, and then shows as confirmed without the lapsed warning.
+#[test]
+fn a_lapsed_save_of_the_same_game_can_be_confirmed_again_but_never_another_games() {
+    use crate::persistent_state_inventory::*;
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let mut ctx = context(t.path());
+    ctx.scope.effective_settings = Some("now".into());
+    let save = ctx.scope.saves.join("game.srm");
+    fs::write(&save, b"tracked under the old settings").unwrap();
+    let artifact = object(&save).unwrap().0;
+    let store_path = t.path().join("origins");
+    let store = store::Store::open(&store_path, true).unwrap();
+    let recorded = |session: &str, context: &Context| Receipt {
+        version: 1,
+        session: session.into(),
+        context: context.clone(),
+        origins: vec![SramOrigin {
+            state: OriginState::Associated,
+            session: session.into(),
+            context: context.clone(),
+            artifact: artifact.clone(),
+            explanation: "witness".into(),
+            made_with_cheats: false,
+            adopted: None,
+            continues_adopted: false,
+        }],
+        reason: None,
+    };
+    // Recorded when the settings said something else about saves.
+    let mut old = ctx.clone();
+    old.scope.effective_settings = Some("before".into());
+    old.scope.configuration.sha256 = "0".repeat(64);
+    assert_ne!(old, ctx);
+    store.publish("old.json", &recorded("old", &old)).unwrap();
+    let scope = Some(&ctx.scope);
+    let roots = [PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        ctx.scope.saves.clone(),
+        Some(PersistentStateType::NativeSave),
+    )];
+    let shown = || {
+        let mut inventory = inventory_persistent_state(&roots);
+        inventory::project(&mut inventory, store.receipts().unwrap(), scope);
+        inventory::project_adopted(&mut inventory, adopt::live(&store).unwrap(), scope);
+        inventory
+            .records
+            .into_iter()
+            .find(|r| r.path == save)
+            .unwrap()
+    };
+    let lapsed = shown();
+    assert_eq!(
+        lapsed.sram_origin.as_ref().unwrap().state,
+        OriginState::NeedsReview
+    );
+    assert!(
+        lapsed
+            .warnings
+            .iter()
+            .any(|w| w.starts_with(inventory::NEEDS_REVIEW))
+    );
+    // An observed session under the settings as they are now read it.
+    adopt::publish_candidate(&store, "seen", &ctx, vec![artifact.clone()]).unwrap();
+    assert_eq!(adopt::offers_in(&store, scope).unwrap().len(), 1);
+    adopt::adopt_in(&store, scope, "seen", &save, 5, &|_, _| Ok("b".into())).unwrap();
+    let confirmed = shown();
+    let origin = confirmed.sram_origin.as_ref().unwrap();
+    assert!(origin.adopted.is_some() && origin.state == OriginState::NeedsReview);
+    assert!(confirmed.warnings.is_empty(), "{:?}", confirmed.warnings);
+    // The next observed write under the same settings is an observation,
+    // selected over the lapsed record and the confirmation alike.
+    store.publish("new.json", &recorded("new", &ctx)).unwrap();
+    let observed = shown();
+    assert_eq!(
+        observed.sram_origin.as_ref().unwrap().state,
+        OriginState::Associated
+    );
+    assert_eq!(observed.sram_origin.as_ref().unwrap().session, "new");
+
+    // Another game's record for a save: never confirmable for this game.
+    let other_save = ctx.scope.saves.join("other.srm");
+    fs::write(&other_save, b"another game's").unwrap();
+    let mut other_game = old.clone();
+    other_game.cartridge.sha256 = "f".repeat(64);
+    let mut receipt = recorded("other-game", &other_game);
+    receipt.origins[0].artifact = object(&other_save).unwrap().0;
+    store.publish("other-game.json", &receipt).unwrap();
+    adopt::publish_candidate(
+        &store,
+        "seen-other",
+        &ctx,
+        vec![object(&other_save).unwrap().0],
+    )
+    .unwrap();
+    assert!(adopt::offers_in(&store, scope).unwrap().is_empty());
+    assert!(
+        adopt::adopt_in(&store, scope, "seen-other", &other_save, 6, &|_, _| Ok(
+            "b".into()
+        ))
+        .unwrap_err()
+        .contains("another game")
+    );
+}
