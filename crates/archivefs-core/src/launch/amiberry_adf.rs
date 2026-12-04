@@ -1,0 +1,619 @@
+//! Native Amiberry launch of one DAT-verified, single-disk Amiga ADF using the
+//! person's own `.uae` profile.
+//!
+//! Identity comes only from the catalogue (`Database::amiga_adf_launch_identity`,
+//! the same proof the FS-UAE ADF route uses); a filename, folder or local hash
+//! never authorises this route. The profile is reviewed against a narrow
+//! native UAE subset: an ordinary Amiga machine (`chipset_compatible`), an
+//! absolute Kickstart file, and no media other than the selected disk. A
+//! profile that names any other floppy, hard disk, CD or include is refused.
+//!
+//! Amiberry writes back to a floppy image the Amiga writes to, and its own
+//! settings live in the person's home. So the emulator never sees either: the
+//! existing safe-launch sandbox copies the disk into a private workspace,
+//! EmuWiz writes a scratch configuration holding only the reviewed settings
+//! (the profile itself is never rewritten), floppy write protection is on, and
+//! `HOME`/`XDG_*` point into the workspace. The disk is attached explicitly
+//! with Amiberry's documented `-0 <disk>` option and the GUI is skipped with
+//! `-G`. Changes the game makes to the disk are discarded with the session.
+//!
+//! Every click re-derives the DAT identity, re-reviews the profile, re-runs
+//! the existing [`preflight_amiberry_launch`] gate (executable, profile, disk,
+//! machine and Kickstart identities) and refuses anything that changed since
+//! the offer, before and again after the private copy is made.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::Database;
+use crate::dat::amiga_adf_identity::{AmigaAdfIdentityRefusal, AmigaAdfLaunchIdentity};
+use crate::dat::configured_catalogues::ConfiguredCatalogue;
+use crate::launch::amiberry_cd_profile::{binding, exact_path, executable, settings_with};
+use crate::launch::amiberry_command::{
+    AmiberryKickstartEvidence, AmiberryLaunchRequest, AmiberryMediaFormat,
+};
+use crate::launch::amiberry_execution::preflight_amiberry_launch;
+use crate::launch::fsuae_adf::adf_canonical_identity;
+use crate::launch::process_spawn::PreparedProcessCommand;
+use crate::launch::safe_launch_sandbox::{
+    ConfigIsolation, LaunchMediaSafety, LaunchMediaSafetyDeclaration, MediaKind, MediaMember,
+    MediaRole, PersistentStatePolicy, ProfileSeed, SafeLaunchSandboxError, SandboxManager,
+    SandboxedProcess, plan_sandbox,
+};
+use crate::patch_manager::{
+    AmigaEmulatorKind, AmigaInstallationType, AmigaKickstartState, AmigaMachineProfile,
+    AmigaProfile, AmigaProfileDiscoveryRoots, discover_amiga_profiles,
+};
+
+/// Planner adapter id. Shared with the Amiberry WHDLoad route, whose requests
+/// exist only for WHDLoad content.
+pub const AMIBERRY_ADF_ADAPTER: &str = "amiberry";
+/// Amiberry's documented drive-0 insert option.
+pub const AMIBERRY_DRIVE0_FLAG: &str = "-0";
+/// Amiberry's documented "start emulation directly" option.
+pub const AMIBERRY_NO_GUI_FLAG: &str = "-G";
+const SCRATCH_CONFIG: &str = "amiberry.uae";
+
+/// Shown wherever this route is offered as Play.
+pub const AMIBERRY_ADF_DISPOSABLE_WARNING: &str = "Amiberry plays a private copy of this disk in a temporary session. Anything the game writes to the disk (saves, high scores) is discarded when Amiberry closes; your original disk and Amiberry settings are never changed.";
+/// Shown wherever this route is offered as Play.
+pub const AMIBERRY_ADF_LIMITATION: &str = "Your Kickstart ROM is present, but EmuWiz cannot verify its contents. Amiberry is only started; EmuWiz cannot confirm the game runs.";
+
+/// Native `chipset_compatible` values for an ordinary floppy Amiga.
+const ORDINARY_MODELS: [&str; 10] = [
+    "A500", "A500+", "A600", "A1000", "A1200", "A2000", "A3000", "A3000T", "A4000", "A4000T",
+];
+
+const SAFETY: LaunchMediaSafetyDeclaration = LaunchMediaSafetyDeclaration {
+    safety: LaunchMediaSafety::ScratchCopyWithIsolatedConfig,
+    config_isolation: ConfigIsolation::Combined { flag: "--config" },
+    persistent_state: PersistentStatePolicy::DisposableSession,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AmiberryAdfRefusal {
+    NotAdf,
+    Database(String),
+    Identity(AmigaAdfIdentityRefusal),
+    /// The ADF now verifies as a different game than the one offered.
+    IdentityChanged,
+    ProfileNotFound,
+    /// The profile cannot be reviewed or uses settings outside the subset.
+    Profile(String),
+    /// The profile names media other than the selected disk.
+    OtherMedia(String),
+    WrongMachine(String),
+    KickstartNotReady(AmigaKickstartState),
+    /// Executable, profile, disk or Kickstart changed since the offer.
+    Changed,
+    Preflight(String),
+    Sandbox(String),
+}
+
+impl AmiberryAdfRefusal {
+    pub fn reason(&self) -> String {
+        match self {
+            Self::NotAdf => "Only ADF floppy images can be started this way.".into(),
+            Self::Database(detail) => format!("The library catalogue could not be read: {detail}"),
+            Self::Identity(refusal) => refusal.reason(),
+            Self::IdentityChanged => {
+                "The ADF no longer verifies as the game that was checked; check it again.".into()
+            }
+            Self::ProfileNotFound => {
+                "The Amiberry setup that was checked is no longer there.".into()
+            }
+            Self::Profile(reason) => reason.clone(),
+            Self::OtherMedia(reason) => reason.clone(),
+            Self::WrongMachine(model) => format!(
+                "Your Amiberry profile is set up as '{model}'; an Amiga floppy game needs an ordinary Amiga model (chipset_compatible=A500, A1200, ...)."
+            ),
+            Self::KickstartNotReady(state) => format!(
+                "Your Amiberry profile has no usable Kickstart ROM ({state:?}). Set kickstart_rom_file to your own ROM; EmuWiz never supplies one."
+            ),
+            Self::Changed => "Amiberry, its profile, the disk or the Kickstart ROM changed after the check. Check again.".into(),
+            Self::Preflight(detail) => format!("Amiberry launch was refused: {detail}"),
+            Self::Sandbox(detail) => format!("Amiberry was not started: {detail}"),
+        }
+    }
+}
+
+impl From<SafeLaunchSandboxError> for AmiberryAdfRefusal {
+    fn from(error: SafeLaunchSandboxError) -> Self {
+        Self::Sandbox(error.to_string())
+    }
+}
+
+/// The reviewed facts one launch is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewedAmiberryAdfProfile {
+    /// The existing Amiberry request: executable, the person's profile, the
+    /// original disk and Kickstart, each with its captured identity.
+    pub request: AmiberryLaunchRequest,
+    /// The machine the launch runs: the profile's own settings with the
+    /// selected disk in drive 0 (attached explicitly by this route).
+    pub machine: AmigaMachineProfile,
+    /// Whether the profile itself already named the selected disk.
+    pub profile_names_disk: bool,
+    seed: String,
+}
+
+impl ReviewedAmiberryAdfProfile {
+    /// The scratch configuration text: the reviewed settings without any
+    /// media line, plus floppy write protection.
+    pub fn scratch_config(&self) -> &str {
+        &self.seed
+    }
+}
+
+fn setting_allowed(key: &str) -> bool {
+    matches!(
+        key,
+        "chipset_compatible"
+            | "cpu_model"
+            | "cpu_speed"
+            | "cpu_compatible"
+            | "cpu_24bit_addressing"
+            | "cycle_exact"
+            | "fpu_model"
+            | "chipset"
+            | "ntsc"
+            | "chipmem_size"
+            | "bogomem_size"
+            | "fastmem_size"
+            | "z3mem_size"
+            | "immediate_blits"
+            | "collision_level"
+            | "kickstart_rom_file"
+            | "use_gui"
+            | "config_description"
+            | "config_version"
+            | "nr_floppies"
+            | "floppy_speed"
+            | "floppy0"
+            | "floppy1"
+            | "floppy2"
+            | "floppy3"
+            | "floppy0type"
+            | "floppy1type"
+            | "floppy2type"
+            | "floppy3type"
+            | "floppy0wp"
+            | "floppy1wp"
+            | "floppy2wp"
+            | "floppy3wp"
+            | "show_leds"
+            | "sound_output"
+            | "sound_channels"
+            | "sound_frequency"
+            | "sound_stereo_separation"
+            | "sound_interpol"
+            | "sound_filter"
+            | "gfx_width"
+            | "gfx_height"
+            | "gfx_width_windowed"
+            | "gfx_height_windowed"
+            | "gfx_fullscreen_amiga"
+            | "gfx_lores"
+            | "gfx_resolution"
+            | "gfx_linemode"
+            | "gfx_correct_aspect"
+            | "gfx_center_horizontal"
+            | "gfx_center_vertical"
+            | "joyport0"
+            | "joyport1"
+            | "joyport0mode"
+            | "joyport1mode"
+            | "joyport0autofire"
+            | "joyport1autofire"
+    )
+}
+
+/// Media slots and per-drive write protection never reach the scratch
+/// configuration; the route supplies drive 0 and its protection itself.
+fn is_media_key(key: &str) -> bool {
+    matches!(
+        key,
+        "floppy0"
+            | "floppy1"
+            | "floppy2"
+            | "floppy3"
+            | "floppy0wp"
+            | "floppy1wp"
+            | "floppy2wp"
+            | "floppy3wp"
+    )
+}
+
+fn is_adf(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("adf"))
+}
+
+fn kickstart(
+    settings: &BTreeMap<String, String>,
+) -> Result<AmiberryKickstartEvidence, AmiberryAdfRefusal> {
+    if settings
+        .get("kickstart_rom_file")
+        .is_none_or(|value| value.is_empty())
+    {
+        return Err(AmiberryAdfRefusal::KickstartNotReady(
+            AmigaKickstartState::NotConfigured,
+        ));
+    }
+    let path = exact_path(settings, "kickstart_rom_file").map_err(AmiberryAdfRefusal::Profile)?;
+    let bound = match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AmiberryAdfRefusal::KickstartNotReady(
+                AmigaKickstartState::Missing,
+            ));
+        }
+        _ => binding(&path)
+            .map_err(|_| AmiberryAdfRefusal::KickstartNotReady(AmigaKickstartState::Unreadable))?,
+    };
+    Ok(AmiberryKickstartEvidence {
+        path: Some(bound.path),
+        state: AmigaKickstartState::PresentUnverified,
+        hash_verified: false,
+        identity: Some(bound.identity),
+    })
+}
+
+/// Reviews one existing profile for one verified ADF. Reads only; never
+/// writes the profile, the disk or the Kickstart.
+pub fn review_amiberry_adf_profile(
+    executable_path: &Path,
+    profile: &Path,
+    selected: &Path,
+    identity: &AmigaAdfLaunchIdentity,
+) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
+    if !is_adf(selected) {
+        return Err(AmiberryAdfRefusal::NotAdf);
+    }
+    let exe = executable(executable_path).map_err(AmiberryAdfRefusal::Profile)?;
+    let config = binding(profile).map_err(AmiberryAdfRefusal::Profile)?;
+    let content = binding(selected).map_err(AmiberryAdfRefusal::Profile)?;
+    let settings = settings_with(profile, setting_allowed, |key| {
+        format!(
+            "Profile setting '{key}' is outside Blue's reviewed Amiberry floppy subset (hard disks, CDs, includes, save states and host folders are refused). Use a simpler profile; EmuWiz will not rewrite it."
+        )
+    })
+    .map_err(AmiberryAdfRefusal::Profile)?;
+    let model = settings
+        .get("chipset_compatible")
+        .cloned()
+        .ok_or_else(|| {
+            AmiberryAdfRefusal::Profile(
+                "Set chipset_compatible (for example A500) explicitly in your Amiberry profile, then check again.".into(),
+            )
+        })?;
+    if !ORDINARY_MODELS.contains(&model.as_str()) {
+        return Err(AmiberryAdfRefusal::WrongMachine(model));
+    }
+    let mut profile_names_disk = false;
+    for slot in ["floppy0", "floppy1", "floppy2", "floppy3"] {
+        if settings.get(slot).is_none_or(|value| value.is_empty()) {
+            continue;
+        }
+        let named = (slot == "floppy0")
+            .then(|| exact_path(&settings, slot).ok())
+            .flatten();
+        if named.as_deref() == Some(selected) {
+            profile_names_disk = true;
+            continue;
+        }
+        return Err(AmiberryAdfRefusal::OtherMedia(format!(
+            "Your Amiberry profile already puts other media in {slot}. Choose a profile with no disks, or one whose floppy0 is this game; EmuWiz does not change media slots."
+        )));
+    }
+    let kickstart = kickstart(&settings)?;
+    let request = AmiberryLaunchRequest {
+        executable: exe.path,
+        profile: config.path,
+        canonical_platform: "Amiga".into(),
+        machine_model: model.clone(),
+        selected_content: content.path.clone(),
+        media_format: AmiberryMediaFormat::Adf,
+        kickstart_evidence: kickstart.clone(),
+        identity_evidence: identity.game_key.clone(),
+        content_identity: content.identity,
+        profile_identity: config.identity,
+        executable_identity: exe.identity,
+        ipf_backend_available: false,
+    };
+    let machine = AmigaMachineProfile {
+        machine_model: Some(model),
+        kickstart_path: kickstart.path.clone(),
+        floppy_mounts: vec![content.path],
+        ..Default::default()
+    };
+    // The existing gate: identities captured above must still hold, and the
+    // command planner must accept the identity, machine and Kickstart.
+    let (status, _) = adf_canonical_identity(identity);
+    preflight_amiberry_launch(&request, &status, &machine, &kickstart, false)
+        .map_err(|error| AmiberryAdfRefusal::Preflight(error.detail))?;
+    let mut seed = String::new();
+    for (key, value) in settings.iter().filter(|(key, _)| !is_media_key(key)) {
+        seed.push_str(&format!("{key}={value}\n"));
+    }
+    seed.push_str("floppy0wp=true\n");
+    Ok(ReviewedAmiberryAdfProfile {
+        request,
+        machine,
+        profile_names_disk,
+        seed,
+    })
+}
+
+/// Everything a click needs; `reviewed` was built from the same identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmiberryAdfLaunchRequest {
+    pub reviewed: ReviewedAmiberryAdfProfile,
+    pub profile_id: String,
+    pub roots: AmigaProfileDiscoveryRoots,
+    pub database_path: PathBuf,
+    pub dat_sources_config: PathBuf,
+}
+
+/// The profile files a launch may use: per-game `configs/*.uae` and the
+/// root `amiberry.uae`/`amiberry.conf`.
+fn profile_configs(profile: &AmigaProfile) -> Vec<PathBuf> {
+    let mut configs = profile.profile_paths.clone();
+    configs.extend(profile.global_config_path.clone());
+    configs.sort();
+    configs.dedup();
+    configs
+}
+
+fn native_executable(profile: &AmigaProfile) -> Result<PathBuf, AmiberryAdfRefusal> {
+    let native: Vec<_> = profile
+        .executable_candidates
+        .iter()
+        .filter(|exe| exe.installation_type != AmigaInstallationType::FlatpakUser)
+        .collect();
+    match native.as_slice() {
+        [exe] => Ok(exe.path.clone()),
+        [] => Err(AmiberryAdfRefusal::Profile(
+            "No native Amiberry executable was found. EmuWiz does not install or download it."
+                .into(),
+        )),
+        _ => Err(AmiberryAdfRefusal::Profile(
+            "More than one Amiberry executable was found; Blue does not guess which one to use."
+                .into(),
+        )),
+    }
+}
+
+fn usable_profile(profile: &AmigaProfile) -> Result<(), AmiberryAdfRefusal> {
+    if profile.emulator != AmigaEmulatorKind::Amiberry
+        || !profile.eligible
+        || profile.installation_type == AmigaInstallationType::FlatpakUser
+    {
+        return Err(AmiberryAdfRefusal::ProfileNotFound);
+    }
+    Ok(())
+}
+
+/// Reviews every profile file of one discovered Amiberry installation and
+/// picks the one this disk uses: the single profile naming this disk, else
+/// the single reviewable profile. Several candidates are refused, never
+/// guessed between.
+pub fn select_amiberry_adf_profile(
+    identity: &AmigaAdfLaunchIdentity,
+    content: &Path,
+    profile: &AmigaProfile,
+) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
+    usable_profile(profile)?;
+    let exe = native_executable(profile)?;
+    let configs = profile_configs(profile);
+    if configs.is_empty() {
+        return Err(AmiberryAdfRefusal::Profile(
+            "No Amiberry .uae profile was found. Save one for an ordinary Amiga with your Kickstart, then check again.".into(),
+        ));
+    }
+    let mut reviewed = Vec::new();
+    let mut refusals = Vec::new();
+    for config in &configs {
+        match review_amiberry_adf_profile(&exe, config, content, identity) {
+            Ok(value) => reviewed.push(value),
+            Err(refusal) => refusals.push(refusal),
+        }
+    }
+    let naming: Vec<_> = reviewed.iter().filter(|r| r.profile_names_disk).collect();
+    if let [one] = naming.as_slice() {
+        return Ok((*one).clone());
+    }
+    if naming.is_empty() && reviewed.len() == 1 {
+        return Ok(reviewed.remove(0));
+    }
+    if !reviewed.is_empty() {
+        return Err(AmiberryAdfRefusal::Profile(
+            "Several Amiberry profiles could run this disk; keep one, or set floppy0 to this game in the one to use.".into(),
+        ));
+    }
+    // A Kickstart step is reported as such, so it shows as a firmware blocker.
+    Err(refusals
+        .iter()
+        .find(|r| matches!(r, AmiberryAdfRefusal::KickstartNotReady(_)))
+        .cloned()
+        .unwrap_or_else(|| refusals.remove(0)))
+}
+
+/// Builds the offer for one discovered Amiberry installation.
+pub fn build_amiberry_adf_request(
+    identity: &AmigaAdfLaunchIdentity,
+    content: &Path,
+    profile: &AmigaProfile,
+    roots: &AmigaProfileDiscoveryRoots,
+    database_path: PathBuf,
+    dat_sources_config: PathBuf,
+) -> Result<AmiberryAdfLaunchRequest, AmiberryAdfRefusal> {
+    Ok(AmiberryAdfLaunchRequest {
+        reviewed: select_amiberry_adf_profile(identity, content, profile)?,
+        profile_id: profile.profile_id.clone(),
+        roots: roots.clone(),
+        database_path,
+        dat_sources_config,
+    })
+}
+
+/// Fresh click-time validation against an open catalogue database: the same
+/// DAT identity, the same installation and an identical profile review.
+pub fn preflight_amiberry_adf(
+    request: &AmiberryAdfLaunchRequest,
+    database: &Database,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
+    let offered = &request.reviewed.request;
+    if !is_adf(&offered.selected_content) {
+        return Err(AmiberryAdfRefusal::NotAdf);
+    }
+    let identity = database
+        .amiga_adf_launch_identity(&offered.selected_content, catalogues)
+        .map_err(|error| AmiberryAdfRefusal::Database(error.to_string()))?
+        .map_err(AmiberryAdfRefusal::Identity)?;
+    if identity.game_key != offered.identity_evidence {
+        return Err(AmiberryAdfRefusal::IdentityChanged);
+    }
+    let discovery = discover_amiga_profiles(&request.roots);
+    let profile = discovery
+        .profiles
+        .iter()
+        .find(|profile| profile.profile_id == request.profile_id)
+        .ok_or(AmiberryAdfRefusal::ProfileNotFound)?;
+    usable_profile(profile)?;
+    if native_executable(profile)? != offered.executable
+        || !profile_configs(profile).contains(&offered.profile)
+    {
+        return Err(AmiberryAdfRefusal::Changed);
+    }
+    let current = review_amiberry_adf_profile(
+        &offered.executable,
+        &offered.profile,
+        &offered.selected_content,
+        &identity,
+    )
+    .map_err(|refusal| match refusal {
+        AmiberryAdfRefusal::Preflight(_) => AmiberryAdfRefusal::Changed,
+        other => other,
+    })?;
+    if current != request.reviewed {
+        return Err(AmiberryAdfRefusal::Changed);
+    }
+    Ok(current)
+}
+
+/// The running session. The sandbox removes the private workspace after a
+/// clean exit (a failed one is kept briefly for diagnosis).
+pub struct LaunchedAmiberryAdf {
+    pub process: SandboxedProcess,
+    pub workspace: PathBuf,
+}
+
+fn write_seed(directory: &Path, text: &str) -> Result<PathBuf, AmiberryAdfRefusal> {
+    let path = directory.join(SCRATCH_CONFIG);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|error| AmiberryAdfRefusal::Sandbox(error.to_string()))?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| AmiberryAdfRefusal::Sandbox(error.to_string()))?;
+    Ok(path)
+}
+
+/// The whole click-time path with an explicit sandbox root (tests use a
+/// private one). Nothing is trusted from the offer except as the expected
+/// value every fresh check must equal.
+pub fn launch_amiberry_adf_with(
+    request: &AmiberryAdfLaunchRequest,
+    database: &Database,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    open_manager: impl FnOnce() -> Result<
+        (
+            SandboxManager,
+            crate::launch::safe_launch_sandbox::CleanupReport,
+        ),
+        SafeLaunchSandboxError,
+    >,
+) -> Result<LaunchedAmiberryAdf, AmiberryAdfRefusal> {
+    let reviewed = preflight_amiberry_adf(request, database, catalogues)?;
+    // A private (0700) folder only this launch knows; the sandbox copies the
+    // seed into the workspace and binds its hash before anything runs.
+    let seed_directory = tempfile::Builder::new()
+        .prefix("emuwiz-amiberry-seed-")
+        .tempdir()
+        .map_err(|error| AmiberryAdfRefusal::Sandbox(error.to_string()))?;
+    let seed = write_seed(seed_directory.path(), reviewed.scratch_config())?;
+    let plan = plan_sandbox(
+        SAFETY,
+        &[MediaMember {
+            source: reviewed.request.selected_content.clone(),
+            role: MediaRole::PrimaryMedia,
+            kind: MediaKind::Floppy,
+            suffix: "adf".into(),
+        }],
+        ProfileSeed::KnownProfile {
+            source: seed,
+            scratch_relative: SCRATCH_CONFIG.into(),
+        },
+    )?;
+    let expected: [u8; 32] = Sha256::digest(reviewed.scratch_config().as_bytes()).into();
+    if plan.sources().last().map(|source| source.sha256) != Some(expected) {
+        return Err(AmiberryAdfRefusal::Changed);
+    }
+    let (manager, _cleanup) = open_manager()?;
+    let prepared = manager.prepare(&plan)?;
+    // Recheck after the copy: the disk copied must be the disk reviewed.
+    if preflight_amiberry_adf(request, database, catalogues)? != reviewed {
+        return Err(AmiberryAdfRefusal::Changed);
+    }
+    let disk = prepared
+        .mappings()
+        .iter()
+        .find(|mapping| mapping.role == MediaRole::PrimaryMedia)
+        .map(|mapping| mapping.scratch_path.clone())
+        .ok_or_else(|| AmiberryAdfRefusal::Sandbox("the private disk copy is missing".into()))?;
+    let mut arguments = prepared.config_arguments();
+    arguments.push(OsString::from(AMIBERRY_DRIVE0_FLAG));
+    arguments.push(disk.into_os_string());
+    arguments.push(OsString::from(AMIBERRY_NO_GUI_FLAG));
+    let workspace = prepared.workspace_path().to_path_buf();
+    let process = prepared.spawn(PreparedProcessCommand {
+        executable: reviewed.request.executable.clone(),
+        arguments,
+        working_directory: None,
+    })?;
+    // The sandbox revalidates the seed source until spawn; only now is the
+    // private seed folder no longer needed.
+    drop(seed_directory);
+    Ok(LaunchedAmiberryAdf { process, workspace })
+}
+
+/// Opens the catalogue read-only and the default sandbox root, then runs
+/// [`launch_amiberry_adf_with`].
+pub fn preflight_and_launch_amiberry_adf(
+    request: &AmiberryAdfLaunchRequest,
+) -> Result<LaunchedAmiberryAdf, AmiberryAdfRefusal> {
+    let database = Database::open_read_only(&request.database_path)
+        .map_err(|error| AmiberryAdfRefusal::Database(error.to_string()))?;
+    let catalogues =
+        crate::dat::configured_catalogues::load_configured_catalogues(&request.dat_sources_config);
+    launch_amiberry_adf_with(
+        request,
+        &database,
+        &catalogues,
+        SandboxManager::from_environment,
+    )
+}
+
+#[cfg(test)]
+#[path = "amiberry_adf_tests.rs"]
+mod tests;

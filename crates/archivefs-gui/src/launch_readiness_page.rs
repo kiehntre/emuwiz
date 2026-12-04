@@ -649,6 +649,11 @@ impl TypedLaunchRequest {
                 atari800::FIRMWARE_CAVEAT,
                 archivefs_core::launch::atari800::DISPOSABLE_SESSION_WARNING,
             ],
+            #[cfg(target_os = "linux")]
+            Self::Standalone(StandaloneLaunchRequest::AmiberryAdf(_)) => vec![
+                archivefs_core::launch::AMIBERRY_ADF_LIMITATION,
+                archivefs_core::launch::AMIBERRY_ADF_DISPOSABLE_WARNING,
+            ],
             _ => Vec::new(),
         }
     }
@@ -672,6 +677,10 @@ impl TypedLaunchRequest {
             ) => "Ready, local launch identity",
             #[cfg(target_os = "linux")]
             Self::Standalone(StandaloneLaunchRequest::Atari800(_)) => {
+                "Ready, temporary session, firmware unverified"
+            }
+            #[cfg(target_os = "linux")]
+            Self::Standalone(StandaloneLaunchRequest::AmiberryAdf(_)) => {
                 "Ready, temporary session, firmware unverified"
             }
             _ => "Ready, compatibility unverified",
@@ -1372,6 +1381,15 @@ pub(crate) struct AmigaWHDLoadLaunchContext {
         String,
         archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipLaunchRequest,
     )>,
+    /// Native Amiberry requests for a DAT-verified single-disk ADF, keyed
+    /// like `requests` (adapter `amiberry`, which WHDLoad also uses: its
+    /// requests exist only for WHDLoad content).
+    #[cfg(target_os = "linux")]
+    pub(crate) amiberry_adf: Vec<(
+        String,
+        String,
+        archivefs_core::launch::AmiberryAdfLaunchRequest,
+    )>,
 }
 
 enum AmigaWHDLoadProcess {
@@ -1499,6 +1517,9 @@ pub(crate) enum StandaloneProcess {
     SameBoy(archivefs_core::launch::LaunchedSameBoyProcess),
     Rmg(archivefs_core::launch::process_spawn::WatchedProcess),
     AmiberryCd(archivefs_core::launch::LaunchedAmiberryCdProcess),
+    /// Amiberry in its private scratch workspace; the sandbox owns cleanup.
+    #[cfg(target_os = "linux")]
+    AmiberryAdf(Box<archivefs_core::launch::LaunchedAmiberryAdf>),
     /// MAME started through the canonical per-launch cheat runtime; the session
     /// owns the temporary cheat workspace and removes it after MAME exits.
     MameCheats(
@@ -1793,6 +1814,8 @@ impl StandaloneLaunchState {
                     StandaloneProcess::SameBoy(p) => p.poll().is_some(),
                     StandaloneProcess::Rmg(p) => p.poll().is_some(),
                     StandaloneProcess::AmiberryCd(p) => p.poll().is_some(),
+                    #[cfg(target_os = "linux")]
+                    StandaloneProcess::AmiberryAdf(p) => p.process.process.poll().is_some(),
                     StandaloneProcess::MameCheats(session) => {
                         session.poll();
                         session.is_finished()
@@ -2066,6 +2089,10 @@ pub(crate) enum StandaloneLaunchRequest {
     SameBoy(sameboy::Request),
     Rmg(rmg::Request),
     AmiberryCd(amiberry_cd::Request),
+    /// One DAT-verified single-disk ADF in native Amiberry; core re-derives
+    /// the identity, re-reviews the profile and plays a private copy.
+    #[cfg(target_os = "linux")]
+    AmiberryAdf(Box<archivefs_core::launch::AmiberryAdfLaunchRequest>),
     DuckStation(
         DuckStationLaunchRequest,
         archivefs_core::patch_manager::DuckStationProfileDiscoveryRoots,
@@ -2128,6 +2155,8 @@ impl StandaloneLaunchRequest {
             Self::SameBoy(_) => "SameBoy",
             Self::Rmg(_) => "RMG",
             Self::AmiberryCd(_) => "Amiberry CD",
+            #[cfg(target_os = "linux")]
+            Self::AmiberryAdf(_) => "Amiberry",
             Self::DuckStation(..) => "DuckStation",
             Self::Ppsspp(_, _) => "PPSSPP",
             Self::MelonDs(_, _) => "melonDS",
@@ -2165,6 +2194,11 @@ impl StandaloneLaunchRequest {
             Self::SameBoy(r) => r.key(),
             Self::Rmg(r) => r.key(),
             Self::AmiberryCd(r) => r.key(),
+            #[cfg(target_os = "linux")]
+            Self::AmiberryAdf(r) => (
+                r.reviewed.request.selected_content.clone(),
+                "amiberry".into(),
+            ),
             Self::DuckStation(r, ..) => (r.selected_content_path.clone(), "duckstation".into()),
             Self::Ppsspp(r, _) => (r.selected_content_path.clone(), "ppsspp".into()),
             Self::MelonDs(r, _) => (r.selected_content_path.clone(), "melonds".into()),
@@ -2214,6 +2248,10 @@ impl StandaloneLaunchRequest {
             Self::SameBoy(r) => r.execute().map(StandaloneProcess::SameBoy),
             Self::Rmg(r) => r.execute().map(StandaloneProcess::Rmg),
             Self::AmiberryCd(r) => r.execute().map(StandaloneProcess::AmiberryCd),
+            #[cfg(target_os = "linux")]
+            Self::AmiberryAdf(r) => archivefs_core::launch::preflight_and_launch_amiberry_adf(&r)
+                .map(|launched| StandaloneProcess::AmiberryAdf(Box::new(launched)))
+                .map_err(|error| error.reason()),
             Self::Mame(r) => archivefs_core::launch::preflight_and_launch_mame(&r)
                 .map(StandaloneProcess::Mame)
                 .map_err(|error| format!("{error:?}")),
@@ -5904,6 +5942,25 @@ fn typed_launch_request(
             StandaloneLaunchRequest::FsUaeIpfZip(Box::new(request.clone())),
         ));
     }
+    #[cfg(target_os = "linux")]
+    if let Some(context) = amiga_whdload
+        && let LaunchTarget::Standalone {
+            adapter_id,
+            profile_id,
+            ..
+        } = &candidate.target
+        && let Some((_, _, request)) = context
+            .amiberry_adf
+            .iter()
+            .find(|(adapter, profile, _)| adapter == adapter_id && profile == profile_id)
+        && candidate.readiness == LaunchReadiness::Ready
+        && candidate.blockers.is_empty()
+        && candidate.warnings.is_empty()
+    {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::AmiberryAdf(Box::new(request.clone())),
+        ));
+    }
     standalone_launch_request(
         plan,
         candidate,
@@ -6518,10 +6575,7 @@ fn show_candidate(
             show_amiga_whdload_launch_action(ui, amiga_whdload_launch_state, request);
         }
         if let Some(context) = amiga_whdload
-            && let Some(TypedLaunchRequest::Standalone(
-                request @ (StandaloneLaunchRequest::FsUaeAdf(_)
-                | StandaloneLaunchRequest::FsUaeIpfZip(_)),
-            )) = typed_launch_request(
+            && let Some(TypedLaunchRequest::Standalone(request)) = typed_launch_request(
                 plan,
                 candidate,
                 None,
@@ -6535,12 +6589,23 @@ fn show_candidate(
                 None,
                 Some(context),
             )
+            && is_amiga_floppy_request(&request)
         {
             ui.add_space(6.0);
             show_standalone_launch_action(ui, standalone_launch_state, request);
         }
     });
     open_doctor
+}
+
+/// The standalone Amiga floppy routes offered from the Amiga launch context.
+fn is_amiga_floppy_request(request: &StandaloneLaunchRequest) -> bool {
+    match request {
+        StandaloneLaunchRequest::FsUaeAdf(_) | StandaloneLaunchRequest::FsUaeIpfZip(_) => true,
+        #[cfg(target_os = "linux")]
+        StandaloneLaunchRequest::AmiberryAdf(_) => true,
+        _ => false,
+    }
 }
 
 /// What EmuWiz can honestly say once melonDS has exited: the process result,

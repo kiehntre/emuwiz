@@ -1,0 +1,295 @@
+//! A DAT-verified ADF -> Amiberry ADF offer -> click-time recheck -> private
+//! sandbox -> a stand-in `amiberry` that records exactly what it was given.
+//! Synthetic disks and catalogue; nothing touches a real library, profile or
+//! emulator. One test runs a real Amiberry binary, only when
+//! `EMUWIZ_REAL_AMIBERRY` names one (disposable fixtures; run it with
+//! `/dev/input` hidden and a scratch HOME).
+use super::*;
+use crate::launch::amiberry_adf::{
+    AMIBERRY_DRIVE0_FLAG, AMIBERRY_NO_GUI_FLAG, AmiberryAdfLaunchRequest, AmiberryAdfRefusal,
+    build_amiberry_adf_request, launch_amiberry_adf_with,
+};
+use crate::launch::safe_launch_sandbox::{SandboxManager, SandboxedProcess};
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, Instant};
+
+struct Amiberry {
+    roots: AmigaProfileDiscoveryRoots,
+    executable: PathBuf,
+    profile: PathBuf,
+    log: PathBuf,
+    sandbox: tempfile::TempDir,
+}
+
+/// A stand-in that logs its argv, HOME and scratch config, then writes into
+/// the disk it was handed (as a game saving would).
+fn stand_in(log: &Path) -> String {
+    format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{log}'\nprintf 'HOME=%s\\n' \"$HOME\" >> '{log}'\ncat \"$2\" > '{log}.config'\nprintf 'saved' >> \"$4\"\nexit 0\n",
+        log = log.display()
+    )
+}
+
+fn amiberry(lab: &Lab, profile_body: &str, script: Option<String>) -> Amiberry {
+    let base = lab.root.join("amiberry-emu");
+    let config_root = base.join("amiberry-config");
+    fs::create_dir_all(config_root.join("configs")).unwrap();
+    let executable = base.join("bin").join("amiberry");
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    let log = base.join("launch.log");
+    fs::write(&executable, script.unwrap_or_else(|| stand_in(&log))).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let profile = config_root.join("configs").join("A500.uae");
+    fs::write(&profile, profile_body).unwrap();
+    Amiberry {
+        roots: AmigaProfileDiscoveryRoots {
+            home: base.join("home"),
+            xdg_config_home: base.join("xdg-config"),
+            xdg_data_home: base.join("xdg-data"),
+            explicit_configuration_roots: vec![(AmigaEmulatorKind::Amiberry, config_root)],
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: vec![(AmigaEmulatorKind::Amiberry, executable.clone())],
+            known_version_outputs: Default::default(),
+        },
+        executable,
+        profile,
+        log,
+        sandbox: tempfile::tempdir().unwrap(),
+    }
+}
+
+fn kickstart(lab: &Lab) -> PathBuf {
+    let rom = lab.root.join("kick13.rom");
+    fs::write(&rom, b"user-supplied kickstart stand-in").unwrap();
+    rom
+}
+
+fn plain(lab: &Lab) -> String {
+    format!(
+        "chipset_compatible=A500\nkickstart_rom_file={}\n",
+        kickstart(lab).display()
+    )
+}
+
+fn offer(
+    lab: &Lab,
+    emu: &Amiberry,
+) -> std::result::Result<AmiberryAdfLaunchRequest, AmiberryAdfRefusal> {
+    let identity = lab.identity("amiga", "speedball.adf").expect("verified");
+    let profile = crate::patch_manager::discover_amiga_profiles(&emu.roots)
+        .profiles
+        .into_iter()
+        .find(|p| p.emulator == AmigaEmulatorKind::Amiberry && p.eligible)
+        .expect("Amiberry installation");
+    build_amiberry_adf_request(
+        &identity,
+        &lab.path("amiga", "speedball.adf"),
+        &profile,
+        &emu.roots,
+        lab.root.join("library.sqlite3"),
+        lab.root.join("unused.toml"),
+    )
+}
+
+fn click(
+    lab: &Lab,
+    emu: &Amiberry,
+    request: &AmiberryAdfLaunchRequest,
+) -> std::result::Result<crate::launch::amiberry_adf::LaunchedAmiberryAdf, AmiberryAdfRefusal> {
+    launch_amiberry_adf_with(request, &lab.db, &lab.catalogues, || {
+        SandboxManager::open(emu.sandbox.path())
+    })
+}
+
+fn wait(process: &mut SandboxedProcess, limit: Duration) {
+    let until = Instant::now() + limit;
+    while process.process.poll().is_none() {
+        assert!(Instant::now() < until, "Amiberry did not exit in time");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_verified_adf_plays_a_private_copy_with_a_scratch_config_and_isolated_home() {
+    let lab = single();
+    let emu = amiberry(&lab, &plain(&lab), None);
+    let original = lab.path("amiga", "speedball.adf");
+    let disk_before = fs::read(&original).unwrap();
+    let profile_before = fs::read(&emu.profile).unwrap();
+    let request = offer(&lab, &emu).expect("offered");
+    assert_eq!(request.reviewed.request.profile, emu.profile);
+
+    let mut launched = click(&lab, &emu, &request).expect("launched");
+    wait(&mut launched.process, Duration::from_secs(10));
+    let workspace = launched.workspace.clone();
+    let log = fs::read_to_string(&emu.log).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(
+        lines[..5],
+        [
+            "--config",
+            workspace.join("config/amiberry.uae").to_str().unwrap(),
+            AMIBERRY_DRIVE0_FLAG,
+            workspace.join("media/primary-00.adf").to_str().unwrap(),
+            AMIBERRY_NO_GUI_FLAG,
+        ]
+    );
+    let home = lines[5].strip_prefix("HOME=").expect("HOME logged");
+    assert_eq!(Path::new(home), workspace.as_path());
+    let config = fs::read_to_string(emu.log.with_extension("log.config")).unwrap();
+    assert!(config.contains("chipset_compatible=A500\n"));
+    assert!(config.contains("floppy0wp=true\n"));
+    assert!(!config.contains(original.to_str().unwrap()));
+    // The stand-in wrote into its disk; the original and profile are untouched.
+    assert_eq!(fs::read(&original).unwrap(), disk_before);
+    assert_eq!(fs::read(&emu.profile).unwrap(), profile_before);
+}
+
+#[test]
+fn an_unverified_or_reidentified_adf_is_refused_at_click_time() {
+    let lab = single();
+    let emu = amiberry(&lab, &plain(&lab), None);
+    let request = offer(&lab, &emu).unwrap();
+    let mut stale = lab.catalogues.clone();
+    stale.clear();
+    assert!(matches!(
+        launch_amiberry_adf_with(&request, &lab.db, &stale, || SandboxManager::open(
+            emu.sandbox.path()
+        )),
+        Err(AmiberryAdfRefusal::Identity(R::CatalogueStale))
+    ));
+    let mut other = request.clone();
+    other.reviewed.request.identity_evidence = "adf-sha1:other".into();
+    assert!(matches!(
+        click(&lab, &emu, &other),
+        Err(AmiberryAdfRefusal::IdentityChanged)
+    ));
+    assert!(!emu.log.exists(), "nothing may start");
+}
+
+#[test]
+fn an_unproven_disk_never_gets_an_amiberry_offer() {
+    let lab = lab_in(
+        APPLICATIONS,
+        &[(
+            "Speedball (1988)(Image Works)",
+            &[("Speedball (1988)(Image Works).adf", "SPEEDBALL")],
+        )],
+        &[("amiga", "speedball.adf", "SPEEDBALL")],
+    );
+    assert!(lab.identity("amiga", "speedball.adf").is_err());
+}
+
+#[test]
+fn a_changed_disk_executable_or_profile_after_the_offer_is_refused() {
+    let lab = single();
+    let emu = amiberry(&lab, &plain(&lab), None);
+    let request = offer(&lab, &emu).unwrap();
+
+    fs::write(&emu.executable, stand_in(&emu.log) + "# replaced\n").unwrap();
+    assert!(matches!(
+        click(&lab, &emu, &request),
+        Err(AmiberryAdfRefusal::Changed)
+    ));
+
+    let emu = amiberry(&lab, &plain(&lab), None);
+    let request = offer(&lab, &emu).unwrap();
+    let other = lab.root.join("other.adf");
+    fs::write(&other, adf("OTHER")).unwrap();
+    fs::write(
+        &emu.profile,
+        format!("{}floppy1={}\n", plain(&lab), other.display()),
+    )
+    .unwrap();
+    assert!(matches!(
+        click(&lab, &emu, &request),
+        Err(AmiberryAdfRefusal::OtherMedia(_))
+    ));
+
+    let emu = amiberry(&lab, &plain(&lab), None);
+    let request = offer(&lab, &emu).unwrap();
+    let original = lab.path("amiga", "speedball.adf");
+    let mut bytes = fs::read(&original).unwrap();
+    bytes[100] ^= 1;
+    fs::write(&original, bytes).unwrap();
+    assert!(click(&lab, &emu, &request).is_err());
+    assert!(!emu.log.exists(), "nothing may start");
+}
+
+#[test]
+fn missing_kickstart_or_other_media_in_the_profile_blocks_the_offer() {
+    let lab = single();
+    let emu = amiberry(&lab, "chipset_compatible=A500\n", None);
+    assert_eq!(
+        offer(&lab, &emu).unwrap_err(),
+        AmiberryAdfRefusal::KickstartNotReady(
+            crate::patch_manager::AmigaKickstartState::NotConfigured
+        )
+    );
+    let other = lab.root.join("other.adf");
+    fs::write(&other, adf("OTHER")).unwrap();
+    let emu = amiberry(
+        &lab,
+        &format!("{}floppy0={}\n", plain(&lab), other.display()),
+        None,
+    );
+    assert!(matches!(
+        offer(&lab, &emu),
+        Err(AmiberryAdfRefusal::OtherMedia(_))
+    ));
+}
+
+/// Real Amiberry, gated: `EMUWIZ_REAL_AMIBERRY=/path/to/amiberry` (and, for
+/// an unpacked build, `EMUWIZ_REAL_AMIBERRY_LIBS` plus headless SDL drivers). A wrapper
+/// named `amiberry` bounds the run (the emulator does not exit by itself)
+/// and keeps its output; the real binary receives the route's exact argv and
+/// environment. Proves the disk and profile stay unchanged and that Amiberry
+/// loaded the scratch config with the private disk in drive 0.
+#[test]
+fn real_amiberry_runs_the_private_session_without_touching_originals() {
+    let Some(real) = std::env::var_os("EMUWIZ_REAL_AMIBERRY") else {
+        return;
+    };
+    let lab = single();
+    let output = lab.root.join("amiberry-real.log");
+    // The launch environment is the sandbox's own (the test harness also
+    // drops LD_LIBRARY_PATH); carry over only what this run names for an
+    // unpacked binary: its library folder and headless SDL drivers.
+    let carried: String = [
+        ("EMUWIZ_REAL_AMIBERRY_LIBS", "LD_LIBRARY_PATH"),
+        ("SDL_VIDEODRIVER", "SDL_VIDEODRIVER"),
+        ("SDL_AUDIODRIVER", "SDL_AUDIODRIVER"),
+    ]
+    .iter()
+    .filter_map(|(from, to)| {
+        std::env::var(from)
+            .ok()
+            .map(|value| format!("export {to}='{value}'\n"))
+    })
+    .collect();
+    let wrapper = format!(
+        "#!/bin/sh\n{carried}exec timeout -k 2 8 '{}' --log \"$@\" > '{}' 2>&1\n",
+        Path::new(&real).display(),
+        output.display()
+    );
+    let emu = amiberry(&lab, &plain(&lab), Some(wrapper));
+    let original = lab.path("amiga", "speedball.adf");
+    let disk_before = fs::read(&original).unwrap();
+    let profile_before = fs::read(&emu.profile).unwrap();
+    let request = offer(&lab, &emu).unwrap();
+    let mut launched = click(&lab, &emu, &request).expect("launched");
+    wait(&mut launched.process, Duration::from_secs(20));
+    let log = fs::read_to_string(&output).unwrap();
+    let workspace = launched.workspace.display().to_string();
+    assert!(
+        log.contains(&format!("loading file {workspace}/config/amiberry.uae")),
+        "scratch config not loaded"
+    );
+    assert!(
+        log.contains("primary-00_save.adf"),
+        "private disk not in drive 0"
+    );
+    assert!(!log.contains(original.to_str().unwrap()));
+    assert_eq!(fs::read(&original).unwrap(), disk_before);
+    assert_eq!(fs::read(&emu.profile).unwrap(), profile_before);
+}

@@ -921,6 +921,11 @@ impl ReadinessSources<'_> {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        let amiberry_adf_requests = amiga_adf
+            .as_ref()
+            .map(|inputs| inputs.amiberry.clone())
+            .unwrap_or_default();
         let (mut amiga_adf_profiles, amiga_adf_requests, mut amiga_adf_scanned) = match amiga_adf {
             Some(inputs) => (inputs.profiles, inputs.requests, true),
             None => (Vec::new(), Vec::new(), false),
@@ -942,14 +947,21 @@ impl ReadinessSources<'_> {
             inputs.requests
         })
         .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let has_amiberry_adf = !amiberry_adf_requests.is_empty();
+        #[cfg(not(target_os = "linux"))]
+        let has_amiberry_adf = false;
         let amiga_whdload_context = (!amiga_whdload_requests.is_empty()
             || !amiga_adf_requests.is_empty()
-            || !amiga_ipf_zip_requests.is_empty())
-        .then_some(launch_readiness_page::AmigaWHDLoadLaunchContext {
-            requests: amiga_whdload_requests,
-            adf: amiga_adf_requests,
-            ipf_zip: amiga_ipf_zip_requests,
-        });
+            || !amiga_ipf_zip_requests.is_empty()
+            || has_amiberry_adf)
+            .then_some(launch_readiness_page::AmigaWHDLoadLaunchContext {
+                requests: amiga_whdload_requests,
+                adf: amiga_adf_requests,
+                ipf_zip: amiga_ipf_zip_requests,
+                #[cfg(target_os = "linux")]
+                amiberry_adf: amiberry_adf_requests,
+            });
         if let Some(binding) = verified_whdload_content {
             content.kind = Some(archivefs_core::launch::LaunchContentKind::Whdload(binding));
         }
