@@ -11169,6 +11169,7 @@ fn scan_and_persist_folders_transaction(
         let discovery = match ArchiveScanner::new(&folder_config)
             .with_trusted_nested_areas(nested_scan::trusted_paths(&area_plans))
             .with_listed_discs(database.listed_disc_paths(folder)?)
+            .with_stop(control.cancel)
             .scan_archives_with_cache_excluding(&fingerprint_refs, &excluded_roots)
         {
             Ok(discovery) => discovery,
@@ -11234,6 +11235,10 @@ fn scan_and_persist_folders_transaction(
             .extend(settled_areas.excluded.iter().cloned());
         covered.excluded_roots.sort();
         covered.excluded_roots.dedup();
+        // Paused part-way: what was reached is saved below like any partial
+        // walk (nothing unreached is called missing), then the scan stops.
+        let paused_here = discovery.stopped;
+        let discovery_entries_seen = discovery.entries_seen;
         let discovery_complete = discovery.is_complete() && arcade_complete;
         covered.state = if discovery_complete {
             ScanCoverageState::Complete
@@ -11248,7 +11253,14 @@ fn scan_and_persist_folders_transaction(
                     .into(),
             ));
         }
-        if !discovery.is_complete() {
+        if paused_here {
+            covered.diagnostic = Some(
+                "the scan was paused part-way through this source; what it reached is saved, \
+                 the rest is kept as it was"
+                    .into(),
+            );
+        }
+        if discovery.scan_errors_total > 0 {
             counts.errors_count += discovery.scan_errors_total as i64;
             let detail = discovery
                 .scan_errors
@@ -11310,6 +11322,7 @@ fn scan_and_persist_folders_transaction(
         let mut ingestion_evidence = Vec::new();
         let ingestion_started = std::time::Instant::now();
         if !arcade_specialist
+            && !paused_here
             && let Ok(report) = crate::ingestion::whdload_dat::discover(
                 &folder.path,
                 &fingerprint_refs,
@@ -11428,7 +11441,10 @@ fn scan_and_persist_folders_transaction(
         // reconciled.
         let mut scummvm_incomplete = false;
         let scummvm_executable = crate::scummvm_detection::resolve_scummvm_executable();
-        if scummvm_executable.is_some()
+        if paused_here {
+            // Not searched: its rows are kept as they were.
+            scummvm_incomplete = true;
+        } else if scummvm_executable.is_some()
             && !folder
                 .path
                 .canonicalize()
@@ -11806,7 +11822,9 @@ fn scan_and_persist_folders_transaction(
                 counts.archives_unchanged += folder_counts.archives_unchanged;
                 counts.archives_updated += folder_counts.archives_updated;
                 counts.archives_missing += folder_counts.archives_missing;
-                if discovery_complete {
+                if paused_here {
+                    // Not a result: the source keeps its last scan status.
+                } else if discovery_complete {
                     database.record_source_scan_result(
                         folder.id,
                         SourceScanStatus::Success,
@@ -11853,6 +11871,18 @@ fn scan_and_persist_folders_transaction(
                 )?;
                 folder_errors.push((folder.path.clone(), message));
             }
+        }
+        if paused_here {
+            stopped = true;
+            control.stopped_at = Some(crate::ScanStoppedAt::WithinSource {
+                source: folder.path.clone(),
+                entries_checked: discovery_entries_seen as u64,
+                later: folders[index + 1..]
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .collect(),
+            });
+            break;
         }
     }
 
