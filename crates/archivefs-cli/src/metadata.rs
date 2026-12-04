@@ -36,7 +36,7 @@ use archivefs_core::metadata_engine::providers::romm::RommCacheProvider;
 use archivefs_core::metadata_engine::providers::steamgriddb::SteamGridDb;
 use archivefs_core::metadata_engine::providers::thegamesdb::TheGamesDb;
 use archivefs_core::metadata_engine::store::{
-    MetadataStore, Suggestion, resolve_game, suggestions,
+    GameRecord, MetadataStore, Reconciled, Suggestion, resolve_game, suggestions,
 };
 use archivefs_core::metadata_engine::{default_engine_root, now_unix};
 
@@ -672,8 +672,14 @@ fn show(context: &Context, mut args: Vec<String>) -> CliResult {
     let store = MetadataStore::new(&context.root);
     let assets = AssetCache::new(&context.root);
     let policy = load_policy(&context.root)?;
+    let reconciled = reconcile_for(&store, &evidence)?;
     let record = store.load(&evidence.key)?;
     println!("{}", file.display());
+    if reconciled.merged {
+        println!(
+            "  What was stored for this file before it was identified is now part of its record."
+        );
+    }
     match &evidence.verified {
         Some(verified) => println!("  Verified name: {} ({})", verified.name, verified.source),
         None => println!("  Not verified against a catalogue."),
@@ -681,8 +687,11 @@ fn show(context: &Context, mut args: Vec<String>) -> CliResult {
     let resolved = resolve_game(&record, &assets, AggregationInput::default(), &policy);
     for (field, value) in &resolved.fields {
         // A provider title is shown for comparison only when the game has a
-        // verified name.
-        if *field == MetadataField::Title && evidence.verified.is_some() {
+        // verified name; the user's own correction is always shown.
+        if *field == MetadataField::Title
+            && evidence.verified.is_some()
+            && value.provenance.provider != Provider::Manual
+        {
             continue;
         }
         println!(
@@ -701,6 +710,7 @@ fn show(context: &Context, mut args: Vec<String>) -> CliResult {
             artwork.provenance.provider.label()
         );
     }
+    print_conflicts(&record);
     for suggestion in suggestions(&record, evidence.verified.as_ref()) {
         match suggestion {
             Suggestion::UnconfirmedMatch {
@@ -727,12 +737,68 @@ fn show(context: &Context, mut args: Vec<String>) -> CliResult {
     Ok(())
 }
 
+/// Merges what a game had stored under its path into its hash record, for
+/// a game that has been identified since.
+fn reconcile_for(store: &MetadataStore, evidence: &GameEvidence) -> Result<Reconciled, String> {
+    match evidence.local_path.as_deref() {
+        Some(path) => store.reconcile(path, &evidence.key),
+        None => Ok(Reconciled::default()),
+    }
+}
+
+/// Choices the user made twice, differently: both are kept until the user
+/// picks one.
+fn print_conflicts(record: &GameRecord) {
+    for (field, others) in &record.manual_field_conflicts {
+        let in_use = record
+            .manual_fields
+            .get(field)
+            .map(|manual| manual.value.as_str())
+            .unwrap_or_default();
+        let others: Vec<String> = others
+            .iter()
+            .map(|other| format!("{:?}", other.value))
+            .collect();
+        println!(
+            "  Conflict: two corrections of {}: {in_use:?} (in use) and {}. Keep one with metadata set --file <game> {} <value>.",
+            field.label(),
+            others.join(", "),
+            field.slug()
+        );
+    }
+    for (kind, others) in &record.manual_asset_conflicts {
+        let in_use = record
+            .manual_assets
+            .get(kind)
+            .map(|manual| manual.path.display().to_string())
+            .unwrap_or_default();
+        let others: Vec<String> = others
+            .iter()
+            .map(|other| other.path.display().to_string())
+            .collect();
+        println!(
+            "  Conflict: two {} choices: {in_use} (in use) and {}. Keep one with metadata set-art --file <game> {} <picture>.",
+            kind.label(),
+            others.join(", "),
+            kind.slug()
+        );
+    }
+    for provider in record.review_conflicts.keys() {
+        println!(
+            "  Conflict: {} was reviewed twice with different answers. Decide again with metadata confirm|dismiss --file <game> {}.",
+            provider.label(),
+            provider.slug()
+        );
+    }
+}
+
 fn edit(context: &Context, command: &str, mut args: Vec<String>) -> CliResult {
     let file = take_value(&mut args, "--file")?
         .map(PathBuf::from)
         .ok_or_else(|| format!("metadata {command} requires --file <game>"))?;
     let evidence = evidence_for_file(context, &file)?;
     let store = MetadataStore::new(&context.root);
+    reconcile_for(&store, &evidence)?;
     let now = now_unix();
     let wrong = |expected: &str| format!("metadata {command} --file <game> {expected}");
     let field = |name: &str| {

@@ -298,6 +298,11 @@ impl<'a> Scraper<'a> {
         now_unix_seconds: u64,
         cancel: Option<&AtomicBool>,
     ) -> Result<ScrapeReport, String> {
+        // A game that has gained a content hash brings along what was stored
+        // under its path (corrections, chosen pictures, reviews).
+        if let Some(path) = evidence.local_path.as_deref() {
+            self.store.reconcile(path, &evidence.key)?;
+        }
         let mut record = self.store.load(&evidence.key)?;
         let pauses_before = self.paused_until.borrow().clone();
         let mut queue_state = match self.queue {

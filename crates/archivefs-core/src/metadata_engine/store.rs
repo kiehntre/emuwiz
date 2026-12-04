@@ -100,6 +100,66 @@ pub struct GameRecord {
     pub manual_fields: BTreeMap<MetadataField, ManualField>,
     #[serde(default)]
     pub manual_assets: BTreeMap<AssetKind, ManualAsset>,
+    /// Corrections that met a different correction of the same field when
+    /// two records of one game were reconciled ([`GameRecord::absorb`]).
+    /// Kept, never applied, and shown for the user to choose between.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub manual_field_conflicts: BTreeMap<MetadataField, Vec<ManualField>>,
+    /// Chosen pictures that met a different choice of the same kind.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub manual_asset_conflicts: BTreeMap<AssetKind, Vec<ManualAsset>>,
+    /// Confirmed or dismissed results that met a different review of the
+    /// same provider.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub review_conflicts: BTreeMap<Provider, Vec<ProviderRecord>>,
+}
+
+/// What reconciling a game's path record into its hash record did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reconciled {
+    /// A record stored under the game's path was merged in and retired.
+    pub merged: bool,
+    /// User choices now waiting to be resolved (fields, artwork kinds and
+    /// provider reviews that both records chose differently).
+    pub conflicts: usize,
+}
+
+fn is_reviewed(state: &RecordState) -> bool {
+    matches!(
+        state,
+        RecordState::Confirmed { .. } | RecordState::Dismissed { .. }
+    )
+}
+
+/// The same review: same provider game, and both confirmed or both
+/// dismissed (when it happened does not matter).
+fn same_review(a: &ProviderRecord, b: &ProviderRecord) -> bool {
+    a.provider_game_id == b.provider_game_id
+        && std::mem::discriminant(&a.state) == std::mem::discriminant(&b.state)
+}
+
+/// Adds `theirs` as the choice for `key` when there is none; otherwise keeps
+/// the current choice and, when `theirs` differs, keeps it as a conflict
+/// (once). Never overwrites either.
+fn merge_choice<K: Ord + Copy, V>(
+    active: &mut BTreeMap<K, V>,
+    conflicts: &mut BTreeMap<K, Vec<V>>,
+    key: K,
+    theirs: V,
+    same: impl Fn(&V, &V) -> bool,
+) {
+    match active.get(&key) {
+        None => {
+            active.insert(key, theirs);
+        }
+        Some(mine) if same(mine, &theirs) => {}
+        Some(_) => {
+            let list = conflicts.entry(key).or_default();
+            if !list.iter().any(|kept| same(kept, &theirs)) {
+                list.push(theirs);
+            }
+        }
+    }
 }
 
 impl GameRecord {
@@ -113,7 +173,122 @@ impl GameRecord {
             dismissed_provider_ids: BTreeMap::new(),
             manual_fields: BTreeMap::new(),
             manual_assets: BTreeMap::new(),
+            manual_field_conflicts: BTreeMap::new(),
+            manual_asset_conflicts: BTreeMap::new(),
+            review_conflicts: BTreeMap::new(),
         }
+    }
+
+    /// Choices waiting for the user: conflicting corrections, pictures and
+    /// reviews.
+    pub fn conflict_count(&self) -> usize {
+        self.manual_field_conflicts.len()
+            + self.manual_asset_conflicts.len()
+            + self.review_conflicts.len()
+    }
+
+    /// Merges another record of the same game into this one (the game's
+    /// record under its path, when the game has since gained a content
+    /// hash). Everything the user decided in either is kept: corrections,
+    /// chosen pictures, confirmed and dismissed results, rejected ids. Where
+    /// both chose differently for the same field, kind or provider, this
+    /// record's choice stays in use and the other is kept as a conflict for
+    /// the user to resolve; neither is lost. Provider answers and ids from
+    /// `other` only fill gaps. Merging the same record again changes
+    /// nothing.
+    pub fn absorb(&mut self, other: GameRecord) {
+        let GameRecord {
+            providers,
+            not_found,
+            provider_ids,
+            dismissed_provider_ids,
+            manual_fields,
+            manual_assets,
+            manual_field_conflicts,
+            manual_asset_conflicts,
+            review_conflicts,
+            ..
+        } = other;
+        let same_field = |a: &ManualField, b: &ManualField| a.value == b.value;
+        for (field, theirs) in manual_fields.into_iter().chain(
+            manual_field_conflicts
+                .into_iter()
+                .flat_map(|(field, list)| list.into_iter().map(move |value| (field, value))),
+        ) {
+            merge_choice(
+                &mut self.manual_fields,
+                &mut self.manual_field_conflicts,
+                field,
+                theirs,
+                same_field,
+            );
+        }
+        let same_asset = |a: &ManualAsset, b: &ManualAsset| a.path == b.path;
+        for (kind, theirs) in manual_assets.into_iter().chain(
+            manual_asset_conflicts
+                .into_iter()
+                .flat_map(|(kind, list)| list.into_iter().map(move |value| (kind, value))),
+        ) {
+            merge_choice(
+                &mut self.manual_assets,
+                &mut self.manual_asset_conflicts,
+                kind,
+                theirs,
+                same_asset,
+            );
+        }
+        for (provider, ids) in dismissed_provider_ids {
+            self.dismissed_provider_ids
+                .entry(provider)
+                .or_default()
+                .extend(ids);
+        }
+        for (provider, theirs) in
+            providers
+                .into_iter()
+                .chain(review_conflicts.into_iter().flat_map(|(provider, list)| {
+                    list.into_iter().map(move |record| (provider, record))
+                }))
+        {
+            match self.providers.get_mut(&provider) {
+                None => {
+                    self.not_found.remove(&provider);
+                    self.providers.insert(provider, theirs);
+                }
+                Some(mine) => match (is_reviewed(&mine.state), is_reviewed(&theirs.state)) {
+                    // The user's review outranks an automatic answer.
+                    (false, true) => {
+                        if mine.provider_game_id.is_some()
+                            && mine.provider_game_id == theirs.provider_game_id
+                        {
+                            mine.state = theirs.state;
+                        } else {
+                            *mine = theirs;
+                        }
+                    }
+                    (true, true) if !same_review(mine, &theirs) => {
+                        let list = self.review_conflicts.entry(provider).or_default();
+                        if !list.iter().any(|kept| same_review(kept, &theirs)) {
+                            list.push(theirs);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        for (provider, at) in not_found {
+            if !self.providers.contains_key(&provider) {
+                self.not_found.entry(provider).or_insert(at);
+            }
+        }
+        for (provider, id) in provider_ids {
+            if self.may_learn_provider_id(provider, &id) {
+                self.provider_ids.entry(provider).or_insert(id);
+            }
+        }
+        let dismissed = &self.dismissed_provider_ids;
+        self.provider_ids
+            .retain(|provider, id| !dismissed.get(provider).is_some_and(|ids| ids.contains(id)));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -123,6 +298,7 @@ impl GameRecord {
             && self.dismissed_provider_ids.is_empty()
             && self.manual_fields.is_empty()
             && self.manual_assets.is_empty()
+            && self.conflict_count() == 0
     }
 
     /// True when a provider has answered for this game (a result, a
@@ -190,6 +366,9 @@ impl GameRecord {
     pub fn keep_user_state_of(&mut self, newer: GameRecord) {
         self.manual_fields = newer.manual_fields;
         self.manual_assets = newer.manual_assets;
+        self.manual_field_conflicts = newer.manual_field_conflicts;
+        self.manual_asset_conflicts = newer.manual_asset_conflicts;
+        self.review_conflicts = newer.review_conflicts;
         self.dismissed_provider_ids = newer.dismissed_provider_ids;
         let dismissed = &self.dismissed_provider_ids;
         self.provider_ids
@@ -229,7 +408,10 @@ impl GameRecord {
         self.not_found.insert(provider, now_unix_seconds);
     }
 
+    /// Sets a correction. It also settles a conflict on that field: the
+    /// user has now chosen.
     pub fn set_manual_field(&mut self, field: MetadataField, value: &str, now_unix_seconds: u64) {
+        self.manual_field_conflicts.remove(&field);
         self.manual_fields.insert(
             field,
             ManualField {
@@ -239,11 +421,14 @@ impl GameRecord {
         );
     }
 
+    /// Removes the correction, and any conflicting one kept beside it.
     pub fn clear_manual_field(&mut self, field: MetadataField) -> bool {
-        self.manual_fields.remove(&field).is_some()
+        let conflicts = self.manual_field_conflicts.remove(&field).is_some();
+        self.manual_fields.remove(&field).is_some() || conflicts
     }
 
     pub fn set_manual_asset(&mut self, kind: AssetKind, path: &Path, now_unix_seconds: u64) {
+        self.manual_asset_conflicts.remove(&kind);
         self.manual_assets.insert(
             kind,
             ManualAsset {
@@ -254,11 +439,13 @@ impl GameRecord {
     }
 
     pub fn clear_manual_asset(&mut self, kind: AssetKind) -> bool {
-        self.manual_assets.remove(&kind).is_some()
+        let conflicts = self.manual_asset_conflicts.remove(&kind).is_some();
+        self.manual_assets.remove(&kind).is_some() || conflicts
     }
 
     /// Confirms a suggestion so its fields and artwork are used.
     pub fn confirm(&mut self, provider: Provider, now_unix_seconds: u64) -> Result<(), String> {
+        self.review_conflicts.remove(&provider);
         let record = self
             .providers
             .get_mut(&provider)
@@ -291,6 +478,7 @@ impl GameRecord {
     /// - dismissing the Hasheous result drops every id it supplied;
     /// - dismissing a result that was found by such an id drops that id.
     pub fn dismiss(&mut self, provider: Provider, now_unix_seconds: u64) -> Result<(), String> {
+        self.review_conflicts.remove(&provider);
         let record = self
             .providers
             .get_mut(&provider)
@@ -404,10 +592,21 @@ impl MetadataStore {
     /// The stored record for a game known by its content hash and/or its
     /// path: by hash, then by path, then through a path note left by
     /// [`Self::link_path`]. `None` when the game has no record.
+    ///
+    /// A record still under the path of a game that now has a hash record
+    /// (one [`Self::reconcile`] has not merged yet) is merged in for the
+    /// answer, without writing anything.
     pub fn find(&self, sha1: Option<&str>, path: &Path) -> Result<Option<GameRecord>, String> {
-        for key in super::evidence::candidate_keys(sha1, path) {
-            if self.record_path(&key).is_file() {
-                return self.load(&key).map(Some);
+        let keys = super::evidence::candidate_keys(sha1, path);
+        for (index, key) in keys.iter().enumerate() {
+            if self.record_path(key).is_file() {
+                let mut record = self.load(key)?;
+                for weaker in &keys[index + 1..] {
+                    if self.record_path(weaker).is_file() {
+                        record.absorb(self.load(weaker)?);
+                    }
+                }
+                return Ok(Some(record));
             }
         }
         let Some(key) = std::fs::read_to_string(self.alias_path(path))
@@ -449,6 +648,43 @@ impl MetadataStore {
         names
     }
 
+    /// Brings the record a game had under its path into its record under
+    /// `key`, once the game is known by its content hash. Corrections, chosen
+    /// pictures and reviews from both are kept; where both chose differently
+    /// the choice under `key` stays in use and the other is kept as a
+    /// conflict ([`GameRecord::absorb`]).
+    ///
+    /// The merged record is written in one atomic replace, then the path
+    /// record is retired: renamed (never overwriting anything) to
+    /// `<name>.reconciled-<n>`, so it is kept for recovery and no longer
+    /// read. Stopped at any point, the old records stay readable and
+    /// running it again finishes the job; once done, running it again
+    /// changes nothing.
+    pub fn reconcile(&self, path: &Path, key: &GameKey) -> Result<Reconciled, String> {
+        let path_key = GameKey::from_path(path);
+        if *key == path_key || !self.record_path(&path_key).is_file() {
+            return Ok(Reconciled::default());
+        }
+        let _lock = self.lock()?;
+        let source_path = self.record_path(&path_key);
+        if !source_path.is_file() {
+            return Ok(Reconciled::default());
+        }
+        let source = self.load(&path_key)?;
+        let mut record = self.load(key)?;
+        let before = record.clone();
+        record.absorb(source);
+        if record != before {
+            self.save(&record)?;
+        }
+        self.link_path(path, key)?;
+        retire_without_replacing(&source_path)?;
+        Ok(Reconciled {
+            merged: true,
+            conflicts: record.conflict_count(),
+        })
+    }
+
     /// Loads, changes and saves one record.
     pub fn update<T>(
         &self,
@@ -461,6 +697,38 @@ impl MetadataStore {
         self.save(&record)?;
         Ok(result)
     }
+}
+
+/// Moves `file` aside to `<name>.reconciled-<n>` without replacing any
+/// existing file: a hard link to the first free name, then the original name
+/// is removed. Where hard links are not available, a rename to a name that
+/// was checked to be free (the records lock is held).
+fn retire_without_replacing(file: &Path) -> Result<(), String> {
+    let name = file
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("{} has no usable name", file.display()))?;
+    for number in 1..=1000 {
+        let aside = file.with_file_name(format!("{name}.reconciled-{number}"));
+        match std::fs::hard_link(file, &aside) {
+            Ok(()) => {
+                return std::fs::remove_file(file)
+                    .map_err(|error| format!("could not retire {}: {error}", file.display()));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) if !aside.exists() => {
+                return std::fs::rename(file, &aside)
+                    .map_err(|error| format!("could not retire {}: {error}", file.display()));
+            }
+            Err(error) => {
+                return Err(format!("could not retire {}: {error}", file.display()));
+            }
+        }
+    }
+    Err(format!(
+        "could not retire {}: too many earlier copies beside it",
+        file.display()
+    ))
 }
 
 /// Something for the user to look at; never applied by itself.
@@ -619,6 +887,9 @@ pub fn resolve_game(
     add_candidates(record, assets, policy, &mut base);
     resolve_with_priority(base, &policy.enabled_order())
 }
+
+#[cfg(test)]
+mod reconcile_tests;
 
 #[cfg(test)]
 mod tests {
