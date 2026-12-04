@@ -2,11 +2,85 @@
 
 use super::super::ContinuityError;
 use super::super::session::{
-    SessionEnd, SessionGame, SessionJournal, SessionLaunch, SessionRecord, SessionState,
+    ExitObservation, ProcessTable, SaveMark, SessionEnd, SessionGame, SessionJournal,
+    SessionLaunch, SessionRecord, SessionState, preceding_session,
 };
+use super::super::status::PrecedingSession;
 use super::*;
+use std::cell::Cell;
 use std::fs;
 use std::path::Path;
+
+/// One emulator process, alive or not.
+struct Alive(Cell<bool>);
+
+impl ProcessTable for Alive {
+    fn start_ticks(&self, _: u32) -> Option<u64> {
+        self.0.get().then_some(7)
+    }
+}
+
+const DEVICE: &str = "device-a";
+
+fn mark(id: &str, content: &str) -> SaveMark {
+    SaveMark {
+        save_id: id.to_string(),
+        label: id.to_string(),
+        content_sha256: content.to_string(),
+        last_changed_unix: None,
+        before_launch: None,
+        folder: None,
+        path: None,
+    }
+}
+
+fn launch_of(emulator: &str, profile: &str) -> SessionLaunch {
+    SessionLaunch {
+        emulator: emulator.into(),
+        profile: profile.into(),
+        ..Default::default()
+    }
+}
+
+/// One whole launch through the journal, as Blue records it: requested,
+/// started, ended with `exit`, saves compared afterwards when `after` is
+/// given. The journal settles it (and play history trims) on its own.
+fn played(
+    journal: &SessionJournal,
+    launch: SessionLaunch,
+    before: &[SaveMark],
+    exit: ExitObservation,
+    after: Option<&[SaveMark]>,
+) -> SessionRecord {
+    let table = Alive(Cell::new(true));
+    let session = journal
+        .request(game(1, "Synthetic"), launch, before.to_vec())
+        .unwrap();
+    journal
+        .mark_started(&session.session_id, 100, &table)
+        .unwrap();
+    table.0.set(false);
+    journal
+        .mark_ended(&session.session_id, exit, after, &table)
+        .unwrap()
+}
+
+/// A launch that is running now.
+fn running(journal: &SessionJournal, launch: SessionLaunch, before: &[SaveMark]) -> SessionRecord {
+    let table = Alive(Cell::new(true));
+    let session = journal
+        .request(game(1, "Running"), launch, before.to_vec())
+        .unwrap();
+    journal
+        .mark_started(&session.session_id, 100, &table)
+        .unwrap()
+}
+
+/// What save safety says about `current` for that emulator and profile.
+fn status(root: &Path, emulator: &str, profile: &str, current: &[SaveMark]) -> PrecedingSession {
+    let journal = SessionJournal::open(root, DEVICE).unwrap();
+    preceding_session(&journal.all(), DEVICE, emulator, profile, current)
+}
 
 fn game(id: i64, title: &str) -> SessionGame {
     SessionGame {
@@ -105,30 +179,286 @@ fn recording_is_on_by_default_and_each_launch_becomes_an_entry() {
 }
 
 #[test]
-fn switched_off_nothing_new_is_recorded_and_what_is_stored_stays() {
+fn switched_off_launches_are_recorded_for_save_safety_and_not_kept_as_history() {
     let dir = tempfile::tempdir().unwrap();
     let history = PlayHistory::at(dir.path());
-    let journal = SessionJournal::open(dir.path(), "device-a").unwrap();
-    finished(&journal, dir.path(), 1);
+    let journal = SessionJournal::open(dir.path(), DEVICE).unwrap();
+    let before_off = finished(&journal, dir.path(), 1);
 
     history.set_enabled(false).unwrap();
     assert!(!history.is_enabled());
-    // Idempotent.
+    // Idempotent: the list of what came before is not rewritten.
     history.set_enabled(false).unwrap();
+    // Recording carries on: save safety reads these records.
+    let v1 = [mark("save-1", "v1")];
+    let mut last = None;
+    for _ in 0..4 {
+        // An emulator whose exit status is taken at its word.
+        last = Some(played(
+            &journal,
+            launch_of("ProbeEmu", "native"),
+            &v1,
+            ExitObservation::Code(0),
+            Some(&v1),
+        ));
+    }
+    let last = last.unwrap();
+    // Nothing is shown while off, and only the last session of the
+    // emulator was kept from the launches made while off; what was
+    // recorded before switching off stays until it is cleared.
+    assert!(history.recent(10).is_empty());
+    assert!(history.recently_played(10).is_empty());
     assert_eq!(
-        journal.request(game(2, "Other"), retroarch(), Vec::new()),
-        Err(ContinuityError::Refused(RECORDING_OFF.to_string()))
+        record_files(dir.path()),
+        vec![file_name(&before_off), file_name(&last)]
     );
-    assert_eq!(record_files(dir.path()).len(), 1);
-    assert_eq!(history.recent(10).len(), 1);
+    assert_eq!(history.summary().clearable, 1);
+    assert_eq!(
+        status(dir.path(), "ProbeEmu", "native", &v1),
+        PrecedingSession::CleanExit {
+            session_id: last.session_id.clone()
+        }
+    );
 
+    // Switched on again: what was kept while off is not shown.
     history.set_enabled(true).unwrap();
     assert!(history.is_enabled());
     history.set_enabled(true).unwrap();
-    journal
+    let shown: Vec<_> = history
+        .recent(10)
+        .into_iter()
+        .map(|e| e.session_id)
+        .collect();
+    assert_eq!(shown, vec![before_off.session_id.clone()]);
+    let next = journal
         .request(game(2, "Other"), retroarch(), Vec::new())
         .unwrap();
-    assert_eq!(record_files(dir.path()).len(), 2);
+    assert_eq!(history.recent(10)[0].session_id, next.session_id);
+    assert_eq!(history.recent(10).len(), 2);
+}
+
+#[test]
+fn switched_off_a_crash_and_a_clean_exit_are_detected_as_when_on() {
+    let outcomes = [true, false].map(|on| {
+        let dir = tempfile::tempdir().unwrap();
+        PlayHistory::at(dir.path()).set_enabled(on).unwrap();
+        let journal = SessionJournal::open(dir.path(), DEVICE).unwrap();
+        let v1 = [mark("save-1", "v1")];
+        let v2 = [mark("save-1", "v2")];
+        // A clean session, then other emulators in between.
+        let clean = played(
+            &journal,
+            launch_of("ProbeEmu", "native"),
+            &v1,
+            ExitObservation::Code(0),
+            Some(&v2),
+        );
+        played(
+            &journal,
+            launch_of("OtherEmu", "native"),
+            &[],
+            ExitObservation::Code(0),
+            Some(&[]),
+        );
+        let after_clean = status(dir.path(), "ProbeEmu", "native", &v2);
+        assert_eq!(
+            after_clean,
+            PrecedingSession::CleanExit {
+                session_id: clean.session_id.clone()
+            },
+            "history on: {on}"
+        );
+        // Then a crash half-way through a write.
+        let crashed = played(
+            &journal,
+            launch_of("ProbeEmu", "native"),
+            &v2,
+            ExitObservation::Signal {
+                signal: 11,
+                core_dumped: true,
+            },
+            None,
+        );
+        for _ in 0..3 {
+            played(
+                &journal,
+                launch_of("OtherEmu", "native"),
+                &[],
+                ExitObservation::Code(0),
+                Some(&[]),
+            );
+        }
+        let after_crash = status(dir.path(), "ProbeEmu", "native", &[mark("save-1", "torn")]);
+        assert_eq!(
+            after_crash,
+            PrecedingSession::FatalSignal {
+                session_id: crashed.session_id.clone(),
+                signal: 11
+            },
+            "history on: {on}"
+        );
+        // A session still running when EmuWiz looks is kept and reported
+        // as open, never as clean.
+        running(&journal, launch_of("ProbeEmu", "native"), &v2);
+        let while_running = status(dir.path(), "ProbeEmu", "native", &v2);
+        assert!(matches!(while_running, PrecedingSession::Unknown { .. }));
+        (record_files(dir.path()).len(), while_running)
+    });
+    // On, everything is kept (7 launches); off, only the save-safety records:
+    // the running session and the last finished one of each emulator.
+    assert_eq!(outcomes[0].0, 7);
+    assert_eq!(outcomes[1].0, 3);
+    assert_eq!(outcomes[0].1, outcomes[1].1);
+}
+
+#[test]
+fn switched_off_many_launches_leave_only_the_save_safety_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = PlayHistory::at(dir.path());
+    history.set_enabled(false).unwrap();
+    let journal = SessionJournal::open(dir.path(), DEVICE).unwrap();
+    let mut last_retroarch = None;
+    let mut last_pcsx2 = None;
+    for round in 0..15 {
+        let content = format!("v{round}");
+        let saves = [mark("save-1", &content)];
+        last_retroarch = Some(played(
+            &journal,
+            launch_of("RetroArch", "native"),
+            &saves,
+            ExitObservation::Code(0),
+            Some(&saves),
+        ));
+        // The same emulator under another spelling is the same scope.
+        last_pcsx2 = Some(played(
+            &journal,
+            launch_of(if round % 2 == 0 { "PCSX2" } else { "pcsx2" }, "Flatpak"),
+            &saves,
+            ExitObservation::Signal {
+                signal: 9,
+                core_dumped: false,
+            },
+            None,
+        ));
+        // A launch whose emulator never started is never kept.
+        let failed = journal
+            .request(game(3, "Failed"), launch_of("PCSX2", "flatpak"), Vec::new())
+            .unwrap();
+        journal
+            .mark_never_started(&failed.session_id, "missing BIOS")
+            .unwrap();
+    }
+    let open = running(&journal, launch_of("RetroArch", "native"), &[]);
+    let mut expected = vec![
+        file_name(&last_retroarch.unwrap()),
+        file_name(&last_pcsx2.unwrap()),
+        file_name(&open),
+    ];
+    expected.sort();
+    assert_eq!(record_files(dir.path()), expected);
+    assert!(history.recent(100).is_empty());
+    assert_eq!(history.summary(), HistorySummary::default());
+}
+
+#[test]
+fn clearing_keeps_the_save_safety_status_and_a_running_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = PlayHistory::at(dir.path());
+    let journal = SessionJournal::open(dir.path(), DEVICE).unwrap();
+    let v1 = [mark("save-1", "v1")];
+    let v2 = [mark("save-1", "v2")];
+    let card = [mark("card", "c1")];
+    for _ in 0..3 {
+        played(
+            &journal,
+            launch_of("ProbeEmu", "native"),
+            &v1,
+            ExitObservation::Code(0),
+            Some(&v1),
+        );
+    }
+    played(
+        &journal,
+        launch_of("ProbeEmu", "native"),
+        &v1,
+        ExitObservation::Code(0),
+        Some(&v2),
+    );
+    played(
+        &journal,
+        launch_of("PCSX2", "flatpak"),
+        &card,
+        ExitObservation::Signal {
+            signal: 11,
+            core_dumped: false,
+        },
+        None,
+    );
+    let open = running(&journal, launch_of("Dolphin", "native"), &v1);
+    let probe = status(dir.path(), "ProbeEmu", "native", &v2);
+    let pcsx2 = status(dir.path(), "PCSX2", "flatpak", &card);
+    assert!(matches!(probe, PrecedingSession::CleanExit { .. }));
+    assert!(matches!(pcsx2, PrecedingSession::FatalSignal { .. }));
+    assert_eq!(history.summary().clearable, 5);
+
+    let outcome = history.clear().unwrap();
+    assert_eq!(outcome.removed, 5);
+    assert_eq!(outcome.kept_for_save_safety, 2);
+    assert_eq!(outcome.kept_open, 1);
+    assert_eq!(outcome.failed, 0);
+    assert_eq!(record_files(dir.path()).len(), 3);
+    // The status is exactly what it was.
+    assert_eq!(status(dir.path(), "ProbeEmu", "native", &v2), probe);
+    assert_eq!(status(dir.path(), "PCSX2", "flatpak", &card), pcsx2);
+    // Play history shows only the game still running; nothing else counts.
+    let shown: Vec<_> = history
+        .recent(10)
+        .into_iter()
+        .map(|e| e.session_id)
+        .collect();
+    assert_eq!(shown, vec![open.session_id.clone()]);
+    assert_eq!(history.summary().clearable, 0);
+    assert_eq!(history.clear().unwrap().removed, 0);
+    // The running session carries on and ends as it would have.
+    assert_eq!(
+        journal.get(&open.session_id).unwrap().state,
+        SessionState::Started
+    );
+    let table = Alive(Cell::new(false));
+    journal
+        .mark_ended(
+            &open.session_id,
+            ExitObservation::Code(0),
+            Some(&v1),
+            &table,
+        )
+        .unwrap();
+    assert_eq!(
+        status(dir.path(), "Dolphin", "native", &v1),
+        PrecedingSession::CleanExit {
+            session_id: open.session_id.clone()
+        }
+    );
+    // A later launch is history again.
+    assert_eq!(history.recent(10).len(), 1);
+    // Switching off and on again never brings cleared entries back.
+    history.set_enabled(false).unwrap();
+    history.set_enabled(true).unwrap();
+    assert_eq!(history.recent(10).len(), 1);
+}
+
+#[test]
+fn an_unreadable_hidden_list_shows_nothing_rather_than_cleared_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = SessionJournal::open(dir.path(), DEVICE).unwrap();
+    finished(&journal, dir.path(), 1);
+    fs::create_dir(dir.path().join(HIDDEN_LIST)).unwrap();
+    let history = PlayHistory::at(dir.path());
+    assert!(history.recent(10).is_empty());
+    assert_eq!(history.summary(), HistorySummary::default());
+    // Clearing cannot record what it hides, so it removes nothing.
+    assert!(history.clear().is_err());
+    assert_eq!(record_files(dir.path()).len(), 1);
 }
 
 #[test]
@@ -152,9 +482,10 @@ fn clearing_removes_finished_records_only() {
     let outside = tempfile::tempdir().unwrap();
     let history = PlayHistory::at(dir.path());
     let journal = SessionJournal::open(dir.path(), "device-a").unwrap();
-    for id in 0..3 {
-        finished(&journal, dir.path(), id);
-    }
+    let last = (0..3)
+        .map(|id| finished(&journal, dir.path(), id))
+        .last()
+        .unwrap();
     let running = journal
         .request(game(9, "Running"), retroarch(), Vec::new())
         .unwrap();
@@ -177,12 +508,15 @@ fn clearing_removes_finished_records_only() {
     let outcome = history.clear().unwrap();
     assert_eq!(outcome.removed, 3);
     assert_eq!(outcome.kept_open, 1);
+    // The last finished session of the emulator stays, not shown.
+    assert_eq!(outcome.kept_for_save_safety, 1);
     assert_eq!(outcome.failed, 0);
     assert_eq!(
         record_files(dir.path()),
         vec![
             "000000000001-000000001-0123456789abcdef.json".to_string(),
             "000000000002-000000001-0123456789abcdef.json".to_string(),
+            file_name(&last),
             file_name(&running),
         ]
     );
@@ -245,17 +579,21 @@ fn the_bound_removes_the_oldest_finished_records_and_never_an_open_one() {
     // Within limits now: nothing more goes.
     assert_eq!(history.trim().unwrap(), 0);
 
-    // A byte limit is honoured the same way.
+    // A byte limit is honoured the same way, short of the last finished
+    // session of the emulator, which save safety decides from.
     let tight = PlayHistory::at(dir.path()).with_limits(PlayHistoryLimits {
         max_records: usize::MAX,
         max_bytes: 1,
     });
-    assert_eq!(tight.trim().unwrap(), 2);
-    assert_eq!(record_files(dir.path()), vec![file_name(&oldest_open)]);
+    assert_eq!(tight.trim().unwrap(), 1);
+    assert_eq!(
+        record_files(dir.path()),
+        vec![file_name(&oldest_open), file_name(&finished_records[4])]
+    );
 }
 
 #[test]
-fn a_new_record_brings_the_store_back_within_the_default_limit() {
+fn a_finished_session_brings_the_store_back_within_the_default_limit() {
     let dir = tempfile::tempdir().unwrap();
     let journal = SessionJournal::open(dir.path(), "device-a").unwrap();
     let max = PlayHistoryLimits::default().max_records;
@@ -283,6 +621,11 @@ fn a_new_record_brings_the_store_back_within_the_default_limit() {
     assert_eq!(record_files(dir.path()).len(), max);
     let newest = journal
         .request(game(2, "New"), retroarch(), Vec::new())
+        .unwrap();
+    // Over the limit while it is open; trimmed once it is over.
+    assert_eq!(record_files(dir.path()).len(), max + 1);
+    journal
+        .mark_never_started(&newest.session_id, "test")
         .unwrap();
     let left = record_files(dir.path());
     assert_eq!(left.len(), max);
@@ -351,7 +694,13 @@ fn a_record_in_a_state_this_build_does_not_know_is_kept_as_open() {
     let history = PlayHistory::at(dir.path());
     let outcome = history.clear().unwrap();
     assert_eq!(outcome.kept_open, 1);
-    history.trim().unwrap();
+    assert!(sessions.join(newer).exists());
+    // Nothing may be kept by the limits, and it still stays.
+    let nothing = history.with_limits(PlayHistoryLimits {
+        max_records: 0,
+        max_bytes: 0,
+    });
+    assert_eq!(nothing.trim().unwrap(), 0);
     assert!(sessions.join(newer).exists());
 }
 
@@ -364,6 +713,41 @@ fn a_staged_copy_left_by_an_interrupted_clear_is_not_listed() {
     let staged = format!("{STAGED_PREFIX}1-0-{}", file_name(&done));
     fs::rename(sessions.join(file_name(&done)), sessions.join(&staged)).unwrap();
     assert!(PlayHistory::at(dir.path()).recent(10).is_empty());
+}
+
+#[test]
+fn a_stale_staged_copy_is_never_read_as_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = SessionJournal::open(dir.path(), DEVICE).unwrap();
+    let requested = journal
+        .request(game(1, "Game"), retroarch(), Vec::new())
+        .unwrap();
+    let sessions = dir.path().join("sessions");
+    let name = file_name(&requested);
+    let old = fs::read(sessions.join(&name)).unwrap();
+    journal
+        .mark_never_started(&requested.session_id, "test")
+        .unwrap();
+    // A clear that stopped part-way left an older copy under a staging
+    // name, which sorts before every record and ends like one. The
+    // session is no longer listed as open, so its folder is searched.
+    fs::write(sessions.join(format!("{STAGED_PREFIX}1-0-{name}")), old).unwrap();
+    assert_eq!(
+        journal.get(&requested.session_id).unwrap().state,
+        SessionState::NeverStarted
+    );
+    // With the record itself gone, the staged copy is still not taken.
+    let done = finished(&journal, dir.path(), 2);
+    let done_name = file_name(&done);
+    fs::rename(
+        sessions.join(&done_name),
+        sessions.join(format!("{STAGED_PREFIX}1-1-{done_name}")),
+    )
+    .unwrap();
+    assert!(matches!(
+        journal.get(&done.session_id),
+        Err(ContinuityError::NotFound(_))
+    ));
 }
 
 #[test]

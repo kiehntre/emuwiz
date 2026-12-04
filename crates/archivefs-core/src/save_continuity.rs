@@ -27,7 +27,7 @@
 //! | [`status`] | Capture safety, structure, game integrity and last-exit context, kept separate |
 //! | [`crash_evidence`] | Read-only lookup of the system's own record that a process was ended by a fatal signal |
 //! | [`session`] | Play-session journal: attempt, started, ended, what changed |
-//! | [`play_history`] | Play history over that journal: on/off switch, clearing, bound, plain reader |
+//! | [`play_history`] | Play history over that journal: on/off switch, clearing, bound, plain reader; save-safety records always kept |
 //! | [`workflow`] | The steps the CLI and Blue share |
 //! | [`device`] | Offline two-device comparison and resumable transfer (no network code) |
 //!

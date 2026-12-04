@@ -12,11 +12,19 @@ pub const HELP: &str = "  play-history [list] [--limit N] [--json]
                              Show the games EmuWiz started, newest first (default 50): when, on
                              which emulator, for how long, and how each ended. Read-only.
                              Kept on this computer only.
-  play-history status        Say whether recording is on and how much is kept. Read-only.
+  play-history status        Say whether play history is on and how much is kept. Read-only.
   play-history clear [--yes] Say how many entries would be removed; with --yes, remove them.
-                             A game still running keeps its entry. The on/off switch is kept.
-  play-history off | on      Stop or resume recording. Switching off keeps what is stored.
+                             A game still running keeps its entry. The last session of each
+                             emulator is kept, not shown, for save protection and crash
+                             detection. The on/off switch is kept.
+  play-history off | on      Stop or resume play history. While off nothing is shown, and of
+                             the games started since, only what save protection needs is kept.
+                             What was kept before stays until it is cleared.
   play-history --help        Show this help.";
+
+/// Said wherever keeping or clearing is explained.
+const SAVE_SAFETY_KEPT: &str = "The last session of each emulator is always kept, not shown, \
+     so save protection and crash detection work whether play history is on or off.";
 
 const DEFAULT_LIMIT: usize = 50;
 
@@ -131,15 +139,17 @@ fn execute(request: Request, history: &PlayHistory) -> Result<String, String> {
         Request::Help => HELP.to_string(),
         Request::List { json: true, limit } => serde_json::to_string_pretty(&serde_json::json!({
             "recording": history.is_enabled(),
+            "save_safety_records_kept": true,
             "entries": history.recent(limit),
         }))
         .map_err(|error| error.to_string())?,
         Request::List { json: false, limit } => {
             let mut out = String::from("EmuWiz play history (kept on this computer only)\n");
             out.push_str(if history.is_enabled() {
-                "Recording is on.\n"
+                "Play history is on.\n"
             } else {
-                "Recording is off. Nothing new is kept.\n"
+                "Play history is off: nothing is shown, and of the games started since, only \
+                 what save protection needs is kept.\n"
             });
             let listed = history.recent(limit);
             if listed.is_empty() {
@@ -157,8 +167,9 @@ fn execute(request: Request, history: &PlayHistory) -> Result<String, String> {
             let summary = history.summary();
             let limits = history.limits();
             let mut out = format!(
-                "Recording is {}.\nKept: {} ({} for a game still running).\n\
-                 Limit: the newest {} entries, {} MiB in total; older finished ones are removed.",
+                "Play history is {}.\nKept: {} ({} for a game still running).\n\
+                 Limit: the newest {} entries, {} MiB in total; older finished ones are removed.\n\
+                 {SAVE_SAFETY_KEPT}",
                 if history.is_enabled() { "on" } else { "off" },
                 entries(summary.clearable + summary.open),
                 summary.open,
@@ -189,7 +200,8 @@ fn execute(request: Request, history: &PlayHistory) -> Result<String, String> {
                     String::new()
                 },
                 if summary.clearable == 1 { "it" } else { "them" }
-            )
+            ) + "\n"
+                + SAVE_SAFETY_KEPT
         }
         Request::Clear { yes: true } => {
             let outcome = history.clear().map_err(|error| error.to_string())?;
@@ -199,6 +211,11 @@ fn execute(request: Request, history: &PlayHistory) -> Result<String, String> {
                     " Kept {} for a game still running.",
                     entries(outcome.kept_open)
                 ));
+            }
+            if outcome.kept_for_save_safety > 0 {
+                out.push_str(
+                    " The last session of each emulator is kept, not shown, for save safety.",
+                );
             }
             if outcome.failed > 0 {
                 return Err(format!(
@@ -217,11 +234,12 @@ fn execute(request: Request, history: &PlayHistory) -> Result<String, String> {
         Request::Switch { on } => {
             history.set_enabled(on).map_err(|error| error.to_string())?;
             if on {
-                "Recording is on.".to_string()
+                "Play history is on.".to_string()
             } else {
-                "Recording is off. What is already stored is kept; `play-history clear --yes` \
-                 removes it."
-                    .to_string()
+                format!(
+                    "Play history is off. What is already stored is kept, not shown, until \
+                     `play-history clear --yes` removes it. {SAVE_SAFETY_KEPT}"
+                )
             }
         }
     })
@@ -314,7 +332,7 @@ mod tests {
             &history,
         )
         .unwrap();
-        assert!(listed.contains("Recording is on."), "{listed}");
+        assert!(listed.contains("Play history is on."), "{listed}");
         assert!(
             listed.contains("Beta [library #3] on RetroArch"),
             "{listed}"
@@ -333,6 +351,7 @@ mod tests {
         execute(Request::Switch { on: false }, &history).unwrap();
         assert!(!history.is_enabled());
         let status = execute(Request::Status, &history).unwrap();
-        assert!(status.starts_with("Recording is off."), "{status}");
+        assert!(status.starts_with("Play history is off."), "{status}");
+        assert!(status.contains("save protection"), "{status}");
     }
 }

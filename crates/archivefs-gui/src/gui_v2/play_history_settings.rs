@@ -5,7 +5,8 @@
 //! computer only, on by default. This section only switches it and clears
 //! it; listing it belongs to History and Home. Counting and clearing read
 //! the folder, so they run on a thread of their own, never during paint.
-//! Clearing asks first and says how many entries go.
+//! Clearing asks first and says how many entries go. Neither the switch nor
+//! clearing touches what save protection needs: the core always keeps it.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -107,6 +108,8 @@ impl State {
             Ok(now) => {
                 self.enabled = Some(now);
                 self.message = None;
+                // What counts as history can change with the switch.
+                self.summary = None;
             }
             Err(error) => {
                 self.enabled = None;
@@ -139,6 +142,9 @@ fn entries(count: usize) -> String {
     }
 }
 
+/// Said wherever switching and clearing are explained.
+const SAVE_SAFETY_KEPT: &str = "Save protection and crash detection keep working either way: the last session of each emulator is always kept, not shown.";
+
 fn cleared_words(outcome: &ClearOutcome) -> String {
     let mut words = format!("Removed {} of play history.", entries(outcome.removed));
     if outcome.kept_open > 0 {
@@ -146,6 +152,11 @@ fn cleared_words(outcome: &ClearOutcome) -> String {
             " Kept {} for a game that is still running.",
             entries(outcome.kept_open)
         ));
+    }
+    if outcome.kept_for_save_safety > 0 {
+        words.push_str(
+            " The last session of each emulator is kept, not shown, for save protection.",
+        );
     }
     if outcome.failed > 0 {
         words.push_str(&format!(
@@ -176,10 +187,11 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
         state.set_recording(on);
     }
     ui.weak(if state.enabled == Some(false) {
-        "Off: games you start are not recorded. What is already recorded stays until you clear it."
+        "Off: nothing is shown, and no history is kept of games you start now. What was recorded before stays until you clear it."
     } else {
         "Each game you start from EmuWiz is noted with its emulator, when it started and how it ended. Kept on this computer only."
     });
+    ui.weak(SAVE_SAFETY_KEPT);
     if state.summary.is_none() && state.pending.is_none() {
         state.run(ui.ctx(), |history| Reply::Summary(history.summary()));
     }
@@ -205,7 +217,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
         ui.colored_label(
             theme::warning(ui),
             format!(
-                "Remove {} of play history? Games, saves and settings are not touched. This cannot be undone.",
+                "Remove {} of play history? Games, saves and settings are not touched, and save protection keeps what it needs. This cannot be undone.",
                 entries(count)
             ),
         );
@@ -271,6 +283,14 @@ mod tests {
             Some("Removed 2 entries of play history.")
         );
         assert!(PlayHistory::at(dir.path()).recent(10).is_empty());
+        // While off, a launch is still recorded for save protection.
+        let record = journal
+            .request(SessionGame::default(), SessionLaunch::default(), Vec::new())
+            .unwrap();
+        assert_eq!(
+            journal.get(&record.session_id).unwrap().session_id,
+            record.session_id
+        );
         // Clearing keeps the switch as it was.
         assert!(!PlayHistory::at(dir.path()).is_enabled());
         state.set_recording(true);

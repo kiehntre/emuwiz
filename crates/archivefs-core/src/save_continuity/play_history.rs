@@ -1,41 +1,49 @@
 //! Play history: what EmuWiz itself started, when, on which emulator, and
 //! how it ended. Local only: nothing here talks to the network.
 //!
-//! There is no second recorder. Play history **is** the play-session journal
-//! ([`super::session`]): one record per launch Blue starts, kept in
-//! `<save-continuity>/sessions/`. This module adds what a person needs to own
-//! that record:
+//! There is no second recorder. Play history is a view of the play-session
+//! journal ([`super::session`]): one record per launch Blue starts, kept in
+//! `<save-continuity>/sessions/`. Save safety reads the same records (crash
+//! and clean-exit detection, recovery, [`super::session::preceding_session`]),
+//! so they are **always** written. This module decides what is kept once a
+//! session is over and what is shown:
 //!
+//! - **Save-safety records** ([`operational_keep`]) are never removed: every
+//!   session not over yet, and the newest finished one of each emulator and
+//!   profile on each device (what the next status is decided from). That is
+//!   at most one finished record per emulator, so it never grows into a
+//!   history.
 //! - **An on/off switch.** Recording is on unless the person switched it off.
-//!   Off is the presence of one empty file, [`RECORDING_OFF_MARKER`], in the
-//!   save-continuity folder, so switching is one atomic create or remove and
-//!   older EmuWiz builds, which do not know the file, are unaffected by it.
-//!   While it is off, [`super::session::SessionJournal::request`] refuses to
-//!   start a record, so nothing new is written by any caller.
-//! - **Clearing.** [`PlayHistory::clear`] removes the journal's own records
-//!   and nothing else: only regular files in `sessions/` with a record's
-//!   exact name, never a link, a folder or a file of another name, and never
-//!   a session whose record says it is still open (a game running now). Each file is first
-//!   renamed, without replacing anything, to a private staging name inside
-//!   the same folder and only removed if it is still the very file that was
-//!   examined. The switch is kept.
+//!   Off is the presence of one file, [`RECORDING_OFF_MARKER`], in the
+//!   save-continuity folder; it lists the records there when it was switched
+//!   off. While off, nothing is shown, and each time a session is over every
+//!   finished record made since goes except the save-safety ones: nothing
+//!   accumulates. What was recorded before switching off stays until it is
+//!   cleared. Switching on hides what was kept while it was off.
+//! - **Clearing.** [`PlayHistory::clear`] takes every finished record out of
+//!   play history: the record is removed, or, for a save-safety record, kept
+//!   and hidden (named in [`HIDDEN_LIST`]). A session still open is kept
+//!   and still shown. Only regular files in `sessions/` with a record's exact
+//!   name are removed, never a link, a folder or a file of another name. Each
+//!   is first renamed, without replacing anything, to a private staging name
+//!   inside the same folder and only removed if it is still the very file
+//!   that was examined. The switch is kept.
 //! - **A bound.** [`PlayHistory::trim`] keeps the newest
 //!   [`PlayHistoryLimits::max_records`] records within
 //!   [`PlayHistoryLimits::max_bytes`], removing the oldest finished ones
-//!   first by the same route. The journal calls it after each new record.
+//!   first by the same route, never a save-safety record. The journal calls
+//!   it whenever a session is over.
 //! - **A reader.** [`PlayHistory::recent`] and [`PlayHistory::recently_played`]
 //!   give a plain view of each launch for History, Home and the CLI. They
 //!   read only; a damaged or partly written file is skipped, never fatal.
-//!
-//! Clearing loses the facts the save-continuity status takes from the last
-//! session ([`super::session::preceding_session`]); that status then says
-//! "not known", never "clean".
 
-use super::session::{SessionRecord, SessionState, read_recorded_sessions};
+use super::session::{
+    SESSION_FORMAT_VERSION, SessionRecord, SessionState, read_recorded_sessions_named,
+};
 use super::{ContinuityError, io};
 use crate::patch_manager::anchored_fs::{DirectoryHandle, DirectoryIdentity, EntryKind};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -43,10 +51,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Present in the save-continuity folder when the person switched play
-/// history off. Its presence is the whole preference.
+/// history off. Its presence is the whole preference; it lists, one per
+/// line, the records there were when it was switched off.
 pub const RECORDING_OFF_MARKER: &str = "play-history-off";
-/// What [`super::session::SessionJournal::request`] says while it is off.
-pub const RECORDING_OFF: &str = "play history is switched off";
+/// In the save-continuity folder: records kept that play history does not
+/// show (cleared, or kept while it was off), one name per line.
+pub const HIDDEN_LIST: &str = "play-history-hidden";
+/// A list of record names larger than this is not read.
+const MAX_LIST_BYTES: u64 = 4 * 1024 * 1024;
 const SESSIONS: &str = "sessions";
 const OPEN_LIST: &str = "sessions-open";
 /// Private name a record is given in `sessions/` just before it is removed.
@@ -158,16 +170,20 @@ pub struct HistorySummary {
 /// What [`PlayHistory::clear`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct ClearOutcome {
+    /// Entries play history no longer shows.
     pub removed: usize,
-    /// Open sessions, kept.
+    /// Open sessions, kept (and still shown).
     pub kept_open: usize,
+    /// Finished save-safety records ([`operational_keep`]): kept, not shown.
+    pub kept_for_save_safety: usize,
     /// Records that could not be removed (each was left as it was).
     pub failed: usize,
 }
 
-/// Whether play history is being recorded under the save-continuity folder
-/// `root`. On unless switched off. If the switch cannot be examined, the
-/// answer is "off": nothing is recorded against a choice that cannot be read.
+/// Whether play history is kept under the save-continuity folder `root`.
+/// On unless switched off. If the switch cannot be examined, the answer is
+/// "off": no history is kept or shown against a choice that cannot be read.
+/// Sessions are recorded for save safety either way.
 pub fn recording_enabled(root: &Path) -> bool {
     match std::fs::symlink_metadata(root.join(RECORDING_OFF_MARKER)) {
         Ok(_) => false,
@@ -199,6 +215,11 @@ fn staged_original(name: &str) -> Option<&str> {
     .then_some(original)
 }
 
+/// Who a session's record answers for in save safety: what
+/// [`super::session::preceding_session`] looks the last session up by (the
+/// device, and the emulator and profile ignoring case), per record format.
+type Scope = (u32, String, String, String);
+
 /// What a record file's content says about removing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Content {
@@ -225,17 +246,140 @@ fn judge(bytes: &[u8]) -> Content {
     }
 }
 
+/// The scope of a finished record that save safety may take as the last
+/// session of its emulator. `None` for an open record, one that never
+/// started (save safety passes over those), or one this build's own reader
+/// would not read.
+fn scope_of(bytes: &[u8]) -> Option<Scope> {
+    let value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let format = u32::try_from(value.get("format_version")?.as_u64()?).ok()?;
+    if format == SESSION_FORMAT_VERSION {
+        // Exactly as the save-safety reader reads it.
+        let record: SessionRecord = serde_json::from_value(value).ok()?;
+        return matches!(record.state, SessionState::Ended | SessionState::EndNotSeen).then(|| {
+            (
+                format,
+                record.device_id,
+                record.launch.emulator.to_ascii_lowercase(),
+                record.launch.profile.to_ascii_lowercase(),
+            )
+        });
+    }
+    // Another build's format: by the same fields, so that build keeps its
+    // own last session too.
+    let text = |field: Option<&serde_json::Value>| {
+        field
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let state = value.get("state").and_then(serde_json::Value::as_str);
+    matches!(state, Some("ended" | "end_not_seen")).then(|| {
+        let launch = value.get("launch");
+        (
+            format,
+            value
+                .get("device_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            text(launch.and_then(|launch| launch.get("emulator"))),
+            text(launch.and_then(|launch| launch.get("profile"))),
+        )
+    })
+}
+
+/// One record file, as far as keeping or removing it goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Examined {
+    content: Content,
+    scope: Option<Scope>,
+}
+
 /// Reads a regular file by name, with its identity.
-fn read_entry(directory: &DirectoryHandle, name: &OsStr) -> std::io::Result<(Content, (u64, u64))> {
+fn read_entry(
+    directory: &DirectoryHandle,
+    name: &OsStr,
+) -> std::io::Result<(Examined, (u64, u64))> {
     let file = directory.open_file(name)?;
     let metadata = file.metadata()?;
     let identity = (metadata.dev(), metadata.ino());
     if metadata.len() > MAX_RECORD_BYTES {
-        return Ok((Content::Unreadable, identity));
+        let examined = Examined {
+            content: Content::Unreadable,
+            scope: None,
+        };
+        return Ok((examined, identity));
     }
     let mut bytes = Vec::new();
     file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
-    Ok((judge(&bytes), identity))
+    let examined = Examined {
+        content: judge(&bytes),
+        scope: scope_of(&bytes),
+    };
+    Ok((examined, identity))
+}
+
+/// The records save safety needs, by name: every session not over yet (or
+/// in a state this build does not know), and for each [`Scope`] the newest
+/// finished one, which is what [`super::session::preceding_session`] decides
+/// the next status from. Over those records it answers exactly as over the
+/// whole store: an older record of a scope is never looked at while a newer
+/// finished one exists, and records that never started are passed over.
+/// `records` is oldest first, as record names sort.
+fn operational_keep(records: &[(String, Examined)]) -> HashSet<String> {
+    let mut newest: HashMap<&Scope, &str> = HashMap::new();
+    let mut keep = HashSet::new();
+    for (name, examined) in records.iter().rev() {
+        if examined.content == Content::Open {
+            keep.insert(name.clone());
+        } else if let Some(scope) = &examined.scope {
+            newest.entry(scope).or_insert(name);
+        }
+    }
+    keep.extend(newest.into_values().map(str::to_string));
+    keep
+}
+
+/// Record names listed one per line in the file at `path`: empty when there
+/// is no such file, `None` when there is one that cannot be read as a list
+/// (a link, a folder, too large, unreadable).
+fn read_names(path: &Path) -> Option<HashSet<String>> {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
+        Err(_) => return None,
+    };
+    let metadata = file.metadata().ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_LIST_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_LIST_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(
+        text.lines()
+            .filter(|name| is_record_name(name))
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+fn names_text<'a>(names: impl IntoIterator<Item = &'a String>) -> Vec<u8> {
+    let mut names: Vec<&String> = names.into_iter().collect();
+    names.sort();
+    names.dedup();
+    let mut text = String::new();
+    for name in names {
+        text.push_str(name);
+        text.push('\n');
+    }
+    text.into_bytes()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,7 +399,7 @@ fn remove_record(directory: &DirectoryHandle, name: &str) -> std::io::Result<Rem
         Some(EntryKind::RegularFile { .. }) => {}
         _ => return Ok(Removal::Skipped),
     }
-    let (content, identity) = match read_entry(directory, os_name) {
+    let (Examined { content, .. }, identity) = match read_entry(directory, os_name) {
         Ok(read) => read,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Removal::Skipped),
         Err(error) => return Err(error),
@@ -274,7 +418,7 @@ fn remove_record(directory: &DirectoryHandle, name: &str) -> std::io::Result<Rem
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Removal::Skipped),
         Err(error) => return Err(error),
     }
-    let (now, staged_identity) = match read_entry(directory, os_staged) {
+    let (Examined { content: now, .. }, staged_identity) = match read_entry(directory, os_staged) {
         Ok(read) => read,
         // Another clear or trim settled the staged copy first (removed it,
         // or put an open record back): nothing is lost and nothing failed.
@@ -309,15 +453,13 @@ fn settle_staged(directory: &DirectoryHandle, staged: &str, original: &str) {
     ) {
         return;
     }
-    match read_entry(directory, os_staged) {
-        Ok((Content::Open, _)) => {
-            match directory.rename_no_replace(os_staged, OsStr::new(original)) {
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = directory.unlink(os_staged);
-                }
-                _ => {}
+    match read_entry(directory, os_staged).map(|(examined, _)| examined.content) {
+        Ok(Content::Open) => match directory.rename_no_replace(os_staged, OsStr::new(original)) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = directory.unlink(os_staged);
             }
-        }
+            _ => {}
+        },
         Ok(_) => {
             let _ = directory.unlink(os_staged);
         }
@@ -362,8 +504,9 @@ impl PlayHistory {
         recording_enabled(&self.root)
     }
 
-    /// Switches recording on or off. Off keeps what is stored; on removes
-    /// only the switch file (and refuses one that is not a regular file).
+    /// Switches recording on or off. Off keeps what is stored and notes
+    /// which records those are; on removes only the switch file (and refuses
+    /// one that is not a regular file), after hiding what was kept while off.
     pub fn set_enabled(&self, enabled: bool) -> Result<(), ContinuityError> {
         let marker = self.root.join(RECORDING_OFF_MARKER);
         if enabled {
@@ -371,6 +514,11 @@ impl PlayHistory {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(io("cannot examine", &marker, error)),
                 Ok(metadata) if metadata.file_type().is_file() => {
+                    // Kept while off for save safety only: never shown.
+                    let before = read_names(&marker).unwrap_or_default();
+                    let present = self.present_names();
+                    let made_while_off = present.iter().filter(|name| !before.contains(*name));
+                    self.hide(made_while_off.cloned().collect(), &present)?;
                     std::fs::remove_file(&marker)
                         .map_err(|error| io("cannot remove", &marker, error))?;
                     sync_folder(&self.root);
@@ -382,20 +530,43 @@ impl PlayHistory {
                 ))),
             };
         }
+        match std::fs::symlink_metadata(&marker) {
+            // Already off: the list of what came before stays as it was.
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io("cannot examine", &marker, error)),
+        }
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&self.root)
             .map_err(|error| io("cannot create", &self.root, error))?;
-        match std::fs::OpenOptions::new()
+        // Written whole under a private name, then published without
+        // replacing anything: the switch is never seen half-written.
+        let work = self.root.join(format!(
+            ".{RECORDING_OFF_MARKER}.{}-{}.part",
+            std::process::id(),
+            STAGE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&marker)
-        {
-            Ok(file) => {
-                let _ = file.sync_all();
+            .open(&work)
+            .and_then(|mut file| {
+                std::io::Write::write_all(&mut file, &names_text(&self.present_names()))?;
+                file.sync_all()
+            });
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&work);
+            return Err(io("cannot write", &work, error));
+        }
+        let published = std::fs::hard_link(&work, &marker);
+        // The work file was created by this call.
+        let _ = std::fs::remove_file(&work);
+        match published {
+            Ok(()) => {
                 sync_folder(&self.root);
                 Ok(())
             }
@@ -404,10 +575,65 @@ impl PlayHistory {
         }
     }
 
+    /// Records not shown: `None` when that cannot be read, so nothing is.
+    fn hidden(&self) -> Option<HashSet<String>> {
+        read_names(&self.root.join(HIDDEN_LIST))
+    }
+
+    /// Adds `names` to the records not shown. The list is rewritten whole
+    /// and keeps only names still in `present`.
+    fn hide(
+        &self,
+        names: HashSet<String>,
+        present: &HashSet<String>,
+    ) -> Result<(), ContinuityError> {
+        let mut hidden = self.hidden().unwrap_or_default();
+        hidden.extend(names);
+        hidden.retain(|name| present.contains(name));
+        let path = self.root.join(HIDDEN_LIST);
+        if hidden.is_empty() && std::fs::symlink_metadata(&path).is_err() {
+            return Ok(());
+        }
+        super::write_state_file(&path, &names_text(&hidden))
+    }
+
+    /// While switched off, the records there were when it was switched off.
+    /// `None` while on.
+    fn kept_from_before_off(&self) -> Option<HashSet<String>> {
+        (!self.is_enabled())
+            .then(|| read_names(&self.root.join(RECORDING_OFF_MARKER)).unwrap_or_default())
+    }
+
+    /// Which records count as play history now (for counting and clearing):
+    /// not hidden and, while off, recorded before it was switched off.
+    /// `None` when the hidden list cannot be read.
+    fn listed(&self) -> Option<impl Fn(&str) -> bool> {
+        let hidden = self.hidden()?;
+        let before_off = self.kept_from_before_off();
+        Some(move |name: &str| {
+            !hidden.contains(name)
+                && before_off
+                    .as_ref()
+                    .is_none_or(|before| before.contains(name))
+        })
+    }
+
+    /// What is shown: nothing while off, otherwise every record not hidden.
+    fn shown(&self) -> Option<HashSet<String>> {
+        if self.is_enabled() {
+            self.hidden()
+        } else {
+            None
+        }
+    }
+
     /// The newest `limit` launches, newest first. Reads only; never creates
-    /// a folder. Damaged files are skipped.
+    /// a folder. Damaged files are skipped. Nothing while recording is off.
     pub fn recent(&self, limit: usize) -> Vec<PlayEntry> {
-        read_recorded_sessions(&self.root, limit)
+        let Some(hidden) = self.shown() else {
+            return Vec::new();
+        };
+        read_recorded_sessions_named(&self.root, limit, &|name| !hidden.contains(name))
             .iter()
             .map(PlayEntry::from_record)
             .collect()
@@ -416,20 +642,26 @@ impl PlayHistory {
     /// The most recent launch of each Library game that got as far as
     /// starting an emulator, newest first, at most `limit` games. For
     /// "recently played". Launches with no Library game are left out.
+    /// Nothing while recording is off.
     pub fn recently_played(&self, limit: usize) -> Vec<PlayEntry> {
+        let Some(hidden) = self.shown() else {
+            return Vec::new();
+        };
         let mut seen = HashSet::new();
-        read_recorded_sessions(&self.root, self.limits.max_records)
-            .iter()
-            .map(PlayEntry::from_record)
-            .filter(|entry| {
-                !matches!(
-                    entry.outcome,
-                    PlayOutcome::FailedToStart | PlayOutcome::Starting
-                )
-            })
-            .filter(|entry| entry.library_id.is_some_and(|id| seen.insert(id)))
-            .take(limit)
-            .collect()
+        read_recorded_sessions_named(&self.root, self.limits.max_records, &|name| {
+            !hidden.contains(name)
+        })
+        .iter()
+        .map(PlayEntry::from_record)
+        .filter(|entry| {
+            !matches!(
+                entry.outcome,
+                PlayOutcome::FailedToStart | PlayOutcome::Starting
+            )
+        })
+        .filter(|entry| entry.library_id.is_some_and(|id| seen.insert(id)))
+        .take(limit)
+        .collect()
     }
 
     /// The `sessions/` folder, opened and checked to be a real directory.
@@ -464,6 +696,44 @@ impl PlayHistory {
         names
     }
 
+    /// Record names in `sessions/`, whatever the files are.
+    fn present_names(&self) -> HashSet<String> {
+        self.names()
+            .into_iter()
+            .filter(|name| is_record_name(name))
+            .collect()
+    }
+
+    /// The record files (regular files with a record's name) and their
+    /// sizes, oldest first.
+    fn record_files(&self, directory: &DirectoryHandle) -> Vec<(String, u64)> {
+        self.names()
+            .into_iter()
+            .filter(|name| is_record_name(name))
+            .filter_map(|name| match directory.lstat(OsStr::new(&name)) {
+                Ok(Some(EntryKind::RegularFile { len })) => Some((name, len)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Reads each record file once. One that cannot be read now is left out
+    /// (and so never removed on the strength of this reading).
+    fn examine(
+        &self,
+        directory: &DirectoryHandle,
+        files: &[(String, u64)],
+    ) -> Vec<(String, Examined)> {
+        files
+            .iter()
+            .filter_map(|(name, _)| {
+                read_entry(directory, OsStr::new(name))
+                    .ok()
+                    .map(|(examined, _)| (name.clone(), examined))
+            })
+            .collect()
+    }
+
     /// Drops the journal's "not over" mark for a record that was removed.
     /// Only an empty regular file of the record's own name is removed.
     fn unlist(&self, name: &str) {
@@ -480,43 +750,72 @@ impl PlayHistory {
         }
     }
 
-    /// Counts what is stored. Reads only.
+    /// Counts what clearing would take out of play history. Reads only.
+    /// Save-safety records already hidden are not counted.
     pub fn summary(&self) -> HistorySummary {
         let mut summary = HistorySummary::default();
+        let Some(listed) = self.listed() else {
+            return summary;
+        };
         let Ok(Some(directory)) = self.sessions() else {
             return summary;
         };
-        for name in self.names().iter().filter(|name| is_record_name(name)) {
-            if !matches!(
-                directory.lstat(OsStr::new(name)),
-                Ok(Some(EntryKind::RegularFile { .. }))
-            ) {
+        for (name, _) in self.record_files(&directory) {
+            if !listed(&name) {
                 continue;
             }
-            match read_entry(&directory, OsStr::new(name)) {
-                Ok((Content::Open, _)) => summary.open += 1,
-                Ok((Content::Finished, _)) => summary.clearable += 1,
-                Ok((Content::Unreadable, _)) => {
+            let Ok((examined, _)) = read_entry(&directory, OsStr::new(&name)) else {
+                continue;
+            };
+            match examined.content {
+                Content::Open => summary.open += 1,
+                Content::Finished => summary.clearable += 1,
+                Content::Unreadable => {
                     summary.clearable += 1;
                     summary.unreadable += 1;
                 }
-                Err(_) => {}
             }
         }
         summary
     }
 
-    /// Removes every finished record. Open sessions and the switch stay.
+    /// Takes every finished record out of play history. Save-safety records
+    /// ([`operational_keep`]) are kept and hidden, every other finished one
+    /// is removed. Open sessions and the switch stay as they are.
     pub fn clear(&self) -> Result<ClearOutcome, ContinuityError> {
         let mut outcome = ClearOutcome::default();
         let Some(directory) = self.sessions()? else {
             return Ok(outcome);
         };
         self.settle_staged_in(&directory);
-        for name in self.names().iter().filter(|name| is_record_name(name)) {
+        let listed_before = self.listed();
+        let was_listed = |name: &str| listed_before.as_ref().is_none_or(|listed| listed(name));
+        let examined = self.examine(&directory, &self.record_files(&directory));
+        let keep = operational_keep(&examined);
+        let finished: HashSet<String> = examined
+            .iter()
+            .filter(|(_, examined)| examined.content != Content::Open)
+            .map(|(name, _)| name.clone())
+            .collect();
+        outcome.kept_open = examined.len() - finished.len();
+        if finished.is_empty() {
+            return Ok(outcome);
+        }
+        // Hidden first: if clearing stops part-way, nothing it was asked to
+        // clear is shown again. Nothing is removed unless this is written.
+        self.hide(finished, &self.present_names())?;
+        for (name, examined) in &examined {
+            if examined.content == Content::Open {
+                continue;
+            }
+            if keep.contains(name) {
+                outcome.kept_for_save_safety += 1;
+                outcome.removed += usize::from(was_listed(name));
+                continue;
+            }
             match remove_record(&directory, name) {
                 Ok(Removal::Removed) => {
-                    outcome.removed += 1;
+                    outcome.removed += usize::from(was_listed(name));
                     self.unlist(name);
                 }
                 Ok(Removal::KeptOpen) => outcome.kept_open += 1,
@@ -528,35 +827,48 @@ impl PlayHistory {
             }
         }
         let _ = directory.sync();
+        // Only names still there need to stay hidden.
+        if let Err(error) = self.hide(HashSet::new(), &self.present_names()) {
+            log::warn!("play history: the hidden list could not be tidied: {error}");
+        }
         Ok(outcome)
     }
 
-    /// Brings the store back within its limits, oldest finished records
-    /// first. Returns how many were removed. Open sessions are never
-    /// removed, even if that leaves the store over its limits.
+    /// Removes what play history does not keep, oldest first, never a
+    /// save-safety record ([`operational_keep`]) or an open session. While
+    /// on, that is what brings the store back within its limits (even if
+    /// save-safety records alone exceed them). While off, it is every
+    /// finished record made since it was switched off, so nothing
+    /// accumulates. Returns how many were removed.
     pub fn trim(&self) -> Result<usize, ContinuityError> {
         let Some(directory) = self.sessions()? else {
             return Ok(0);
         };
         self.settle_staged_in(&directory);
-        let mut records: Vec<(String, u64)> = self
-            .names()
-            .into_iter()
-            .filter(|name| is_record_name(name))
-            .filter_map(|name| match directory.lstat(OsStr::new(&name)) {
-                Ok(Some(EntryKind::RegularFile { len })) => Some((name, len)),
-                _ => None,
-            })
-            .collect();
-        let mut count = records.len();
-        let mut bytes: u64 = records.iter().map(|(_, len)| *len).sum();
-        if count <= self.limits.max_records && bytes <= self.limits.max_bytes {
+        let files = self.record_files(&directory);
+        let before_off = self.kept_from_before_off();
+        let mut count = files.len();
+        let mut bytes: u64 = files.iter().map(|(_, len)| *len).sum();
+        let within = |count: usize, bytes: u64| {
+            before_off.is_none()
+                && count <= self.limits.max_records
+                && bytes <= self.limits.max_bytes
+        };
+        if within(count, bytes) {
             return Ok(0);
         }
+        let keep = operational_keep(&self.examine(&directory, &files));
         let mut removed = 0;
-        for (name, len) in records.drain(..) {
-            if count <= self.limits.max_records && bytes <= self.limits.max_bytes {
+        for (name, len) in files {
+            if within(count, bytes) {
                 break;
+            }
+            if keep.contains(&name)
+                || before_off
+                    .as_ref()
+                    .is_some_and(|before| before.contains(&name))
+            {
+                continue;
             }
             match remove_record(&directory, &name) {
                 Ok(Removal::Removed) => {
