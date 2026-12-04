@@ -289,6 +289,36 @@ fn a_match_in_another_systems_catalogue_is_refused() {
     assert!(!refusal.permits_local_media());
 }
 
+/// KNOWN LIMIT (owner decision via MERCURY, 2026-12-04; parity with the
+/// Amiga ADF identity): the foreign-catalogue refusal reads only recorded
+/// audit evidence. A file the library already assigns to Atari ST is not
+/// audited against another system's catalogue, so the same bytes also listed
+/// for another system (a dual-format disk) still verify from the Atari ST
+/// catalogue. A cross-catalogue hash lookup is a backlog follow-up. This test
+/// pins the current behaviour so a change to it is deliberate.
+#[test]
+fn known_limit_a_platform_assigned_disk_is_not_checked_against_other_systems() {
+    let lab = lab(
+        &[
+            st_games(vec![(XENON, format!("{XENON}.st"), st("XENON"))]),
+            Catalogue {
+                source: "tosec-pc",
+                header: "IBM PC Compatibles - Games - [IMG]",
+                entries: vec![(
+                    "Xenon (1988)(Melbourne House)",
+                    "Xenon.st".into(),
+                    st("XENON"),
+                )],
+            },
+        ],
+        &[("atarist", "xenon.st", st("XENON"))],
+    );
+    let identity = lab
+        .identity("atarist", "xenon.st", P::AtariSt)
+        .expect("known limit: verified from the Atari ST catalogue alone");
+    assert_eq!(identity.source_id, "tosec-st");
+}
+
 #[test]
 fn a_stale_or_unconfigured_catalogue_and_a_changed_file_are_refused() {
     let mut lab = xenon_lab();

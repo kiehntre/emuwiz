@@ -27,7 +27,10 @@ impl Database {
     /// configured with the same file bytes counts; the item must be unchanged
     /// since it was scanned and audited; all current content evidence must
     /// name the same entry and come only from TOSEC catalogues of exactly this
-    /// platform's system (a match in any other system's catalogue refuses);
+    /// platform's system (a RECORDED match in any other system's catalogue
+    /// refuses; known limit, as for Amiga ADF: a file assigned to this
+    /// platform is not audited against other systems' catalogues, so a
+    /// dual-format disk listed elsewhere is not detected);
     /// and that entry must be in the catalogue revision's saved list and prove
     /// a single-medium release. A library platform naming another system
     /// refuses; an unassigned one is settled by the match itself.
@@ -103,6 +106,11 @@ impl Database {
             weak = true;
             // Content evidence from a catalogue of another (or an
             // unclassifiable) system makes the shared container ambiguous.
+            // KNOWN LIMIT (as the Amiga ADF identity): only RECORDED evidence
+            // is consulted. The audit does not check a file the library
+            // assigns to this platform against other systems' catalogues, so
+            // a dual-format disk listed for another system can still verify.
+            // A cross-catalogue hash lookup is a backlog follow-up.
             if let Err(name) = catalogue_system_matches(platform, &summary.source.catalogue_names) {
                 foreign.get_or_insert(name);
                 continue;
