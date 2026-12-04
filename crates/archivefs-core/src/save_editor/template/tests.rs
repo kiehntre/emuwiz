@@ -1438,6 +1438,17 @@ fn checksums_with_a_constant_of_the_games_own_are_found_per_slot() {
             designed(&rule, stride, [Some(2), Some(6), None], filler),
             designed(&rule, stride, [Some(3), Some(6), Some(9)], filler),
         ];
+        // Found whatever order the copies are given in.
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let views: Vec<&[u8]> = order.iter().map(|&i| copies[i].as_slice()).collect();
+            let findings = checksum::find(&views).unwrap();
+            assert!(
+                findings.found.iter().any(|f| f.checksum.repeat.is_some()
+                    && !f.ambiguous
+                    && f.checksum.at == rule.at),
+                "{what}, order {order:?}: {findings:#?}"
+            );
+        }
         let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
         let findings = checksum::find(&views).unwrap();
         let found = findings
@@ -1627,6 +1638,23 @@ fn real_dragon_warrior_journals_are_found_as_one_seeded_sum() {
         .collect();
     assert!(changed.iter().all(|&i| i < 0x400), "{changed:?}");
     eprintln!("renamed copy changed {changed:?}");
+    // The order the copies are given in changes nothing.
+    let mut order: Vec<usize> = (0..copies.len()).collect();
+    for round in 0..copies.len() * 2 {
+        order.rotate_left(1);
+        if round == copies.len() {
+            order.reverse();
+        }
+        let views: Vec<&[u8]> = order.iter().map(|&i| copies[i].as_slice()).collect();
+        let again = checksum::find(&views).unwrap();
+        assert!(
+            again
+                .found
+                .iter()
+                .any(|f| !f.ambiguous && f.checksum == *checksum),
+            "order {order:?}: {again:#?}"
+        );
+    }
     if let Some(out) = std::env::var_os("EMUWIZ_REAL_DW_OUT") {
         fs::write(out, &renamed).unwrap();
     }

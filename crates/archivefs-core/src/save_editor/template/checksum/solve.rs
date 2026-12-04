@@ -181,6 +181,9 @@ pub(super) struct Shared<'a> {
     /// Positions (before each byte) of bytes differing in some copy, as a
     /// running count.
     differing: Vec<u32>,
+    /// How many bytes each two copies differ in.
+    apart: Vec<usize>,
+    ranked: std::cell::OnceCell<Vec<(usize, usize)>>,
     pub(super) follow_budget: usize,
     pub(super) follow_cut: bool,
 }
@@ -193,8 +196,23 @@ impl<'a> Shared<'a> {
             let differs = copies[1..].iter().any(|c| c[i] != copies[0][i]);
             differing.push(differing[i] + u32::from(differs));
         }
+        let n = copies.len();
+        let mut apart = vec![0usize; n * n];
+        for a in 0..n {
+            for b in a + 1..n {
+                let count = copies[a]
+                    .iter()
+                    .zip(copies[b].iter())
+                    .filter(|(x, y)| x != y)
+                    .count();
+                apart[a * n + b] = count;
+                apart[b * n + a] = count;
+            }
+        }
         Shared {
             copies,
+            apart,
+            ranked: std::cell::OnceCell::new(),
             slots: 1,
             per: copies.len(),
             differing,
@@ -218,6 +236,26 @@ impl<'a> Shared<'a> {
             })
             .map(|i| list[i])
             .collect()
+    }
+
+    /// Every two copies, those telling range edges apart best first: two
+    /// slots before two copies of one slot, then the most bytes differing.
+    fn ranked(&self) -> &[(usize, usize)] {
+        self.ranked.get_or_init(|| {
+            let n = self.copies.len();
+            let mut pairs: Vec<(usize, usize)> = (0..n)
+                .flat_map(|a| (a + 1..n).map(move |b| (a, b)))
+                .collect();
+            let slot = |i: usize| i / self.per;
+            pairs.sort_by_key(|&(a, b)| {
+                (
+                    std::cmp::Reverse((slot(a) != slot(b), self.apart[a * n + b])),
+                    a,
+                    b,
+                )
+            });
+            pairs
+        })
     }
 
     /// No copy differs anywhere between the two positions.
@@ -301,19 +339,44 @@ fn held_slots(shared: &Shared, checksum: &TemplateChecksum) -> usize {
     }
 }
 
-/// The two copies compared: the first two that use the place and differ
-/// there. Folded, two different slots when they can be: their bytes differ
-/// throughout, so only the true range edges fit both, where two copies of
-/// one slot (one small change apart) fit any edge in unchanged bytes.
-fn pair(shared: &Shared, users: &[(usize, u64)]) -> Option<(usize, usize, u64, u64)> {
-    let (a, va) = *users.first()?;
+/// The pairs of copies compared at a place, each two that use it and store
+/// different values there. Only where a pair differs can a range edge be
+/// told apart (where they agree every edge fits both, and the true one may
+/// be lost among them), so the pairs differing in the most bytes come first
+/// (folded, two different slots before one); this does not depend on the
+/// order the copies were given in. As a copy that only looks used (leftover
+/// bytes in an empty slot) may be among those, the first copy using the
+/// place is also compared with the next one, as given. Whatever any pair finds is
+/// checked against every copy.
+fn pairs(shared: &Shared, users: &[(usize, u64)]) -> Vec<(usize, usize, u64, u64)> {
+    let mut value = vec![None; shared.copies.len()];
+    for &(i, v) in users {
+        value[i] = Some(v);
+    }
+    let usable = |&(a, b): &(usize, usize)| match (value[a], value[b]) {
+        (Some(va), Some(vb)) if va != vb => Some((a, b, va, vb)),
+        _ => None,
+    };
+    let ranked = shared.ranked();
+    let mut out: Vec<(usize, usize, u64, u64)> =
+        ranked.iter().filter_map(usable).take(PAIRS - 1).collect();
+    // The first copy that uses the place, with the next one (in another
+    // slot if it can be) that stores a different value.
     let slot = |i: usize| i / shared.per;
-    let (b, vb) = *users
-        .iter()
-        .find(|(i, v)| *v != va && slot(*i) != slot(a))
-        .or_else(|| users.iter().find(|(_, v)| *v != va))?;
-    Some((a, b, va, vb))
+    if let Some(&(a, va)) = users.first()
+        && let Some(&(b, vb)) = users
+            .iter()
+            .find(|(i, v)| *v != va && slot(*i) != slot(a))
+            .or_else(|| users.iter().find(|(_, v)| *v != va))
+        && !out.iter().any(|p| (p.0, p.1) == (a.min(b), a.max(b)))
+    {
+        out.push((a, b, va, vb));
+    }
+    out
 }
+
+/// Pairs of copies compared at each place.
+const PAIRS: usize = 2;
 
 /// Hits of one form at one place, as (covered, gap); the free edge is the
 /// start for `before`, the end otherwise.
@@ -457,124 +520,123 @@ pub(super) fn find_sums(
             continue;
         }
         let users = shared.users(at, width, order);
-        let Some((a, b, va, vb)) = pair(shared, &users) else {
-            continue;
-        };
-        let (running, by_value) = tables.entry((a, b)).or_insert_with(|| {
-            let running: Vec<u64> = if xor {
-                totals[a]
-                    .mix
-                    .iter()
-                    .zip(&totals[b].mix)
-                    .map(|(x, y)| (x ^ y) & mask)
-                    .collect()
-            } else {
-                totals[a]
-                    .sum
-                    .iter()
-                    .zip(&totals[b].sum)
-                    .map(|(x, y)| y.wrapping_sub(*x) & mask)
-                    .collect()
-            };
-            let mut by_value: HashMap<u64, Vec<usize>> = HashMap::new();
-            for (index, value) in running.iter().enumerate() {
-                by_value.entry(*value).or_default().push(index * word_size);
-            }
-            for list in by_value.values_mut() {
-                *list = shared.edges_only(std::mem::take(list), word_size);
-            }
-            (running, by_value)
-        });
-        let lookup = |value: u64| by_value.get(&(value & mask)).map_or(&[][..], Vec::as_slice);
-        let at_value = |position: usize| running[position / word_size];
-        let after = at + width;
-        let place_value = if xor {
-            at_value(after) ^ at_value(at)
-        } else {
-            at_value(after).wrapping_sub(at_value(at))
-        };
-        let kinds: &[bool] = if xor { &[false] } else { &[false, true] };
-        for &total in kinds {
-            // What the covered bytes' difference must come to.
-            let need = if xor {
-                va ^ vb
-            } else if total {
-                va.wrapping_sub(vb) & mask
-            } else {
-                vb.wrapping_sub(va) & mask
-            };
-            let combine = |base: u64, more: u64| {
-                if xor {
-                    (base ^ more) & mask
+        for (a, b, va, vb) in pairs(shared, &users) {
+            let (running, by_value) = tables.entry((a, b)).or_insert_with(|| {
+                let running: Vec<u64> = if xor {
+                    totals[a]
+                        .mix
+                        .iter()
+                        .zip(&totals[b].mix)
+                        .map(|(x, y)| (x ^ y) & mask)
+                        .collect()
                 } else {
-                    base.wrapping_add(more) & mask
-                }
-            };
-            let undo = |base: u64, more: u64| {
-                if xor {
-                    (base ^ more) & mask
-                } else {
-                    base.wrapping_sub(more) & mask
-                }
-            };
-            let make = |covered: Range<usize>, gap: Option<Range<usize>>| {
-                let plain = shape(algorithm, order, Finish::None, at, covered, gap);
-                let value = plain.expected(copies[a]);
-                let finish = sum_finish(algorithm, total, va, value);
-                Some(TemplateChecksum { finish, ..plain })
-            };
-            // Before: [s, e), ending at the place or a little before it.
-            let earliest = at.saturating_sub(HEADER);
-            for e in (earliest - earliest % word_size..=at)
-                .rev()
-                .step_by(word_size)
-            {
-                if e < MIN_COVERED {
-                    break;
-                }
-                let list = lookup(undo(at_value(e), need))
-                    .iter()
-                    .filter(|&&s| s + MIN_COVERED <= e)
-                    .map(|&s| (s..e, None))
-                    .collect();
-                let hits = Hits { before: true, list };
-                out.extend(settle(shared, at, word_size, hits, &make));
-            }
-            // After: [s, e), starting just after the place or a little later.
-            for s in (after..=(after + HEADER).min(end)).step_by(word_size) {
-                if s + MIN_COVERED > end {
-                    break;
-                }
-                let list = lookup(combine(at_value(s), need))
-                    .iter()
-                    .filter(|&&e| e >= s + MIN_COVERED)
-                    .map(|&e| (s..e, None))
-                    .collect();
-                let hits = Hits {
-                    before: false,
-                    list,
+                    totals[a]
+                        .sum
+                        .iter()
+                        .zip(&totals[b].sum)
+                        .map(|(x, y)| y.wrapping_sub(*x) & mask)
+                        .collect()
                 };
-                out.extend(settle(shared, at, word_size, hits, &make));
-            }
-            // Around, counting itself as zero.
-            let lowest = at.saturating_sub(ENCLOSING_WINDOW);
-            for s in (lowest - lowest % word_size..at).step_by(word_size) {
-                let target = combine(combine(at_value(s), place_value), need);
-                let list = lookup(target)
-                    .iter()
-                    .filter(|&&e| e > after && e - s >= MIN_COVERED + width)
-                    .map(|&e| (s..e, Some(at..after)))
-                    .collect();
-                out.extend(settle(
-                    shared,
-                    at,
-                    word_size,
-                    Hits {
+                let mut by_value: HashMap<u64, Vec<usize>> = HashMap::new();
+                for (index, value) in running.iter().enumerate() {
+                    by_value.entry(*value).or_default().push(index * word_size);
+                }
+                for list in by_value.values_mut() {
+                    *list = shared.edges_only(std::mem::take(list), word_size);
+                }
+                (running, by_value)
+            });
+            let lookup = |value: u64| by_value.get(&(value & mask)).map_or(&[][..], Vec::as_slice);
+            let at_value = |position: usize| running[position / word_size];
+            let after = at + width;
+            let place_value = if xor {
+                at_value(after) ^ at_value(at)
+            } else {
+                at_value(after).wrapping_sub(at_value(at))
+            };
+            let kinds: &[bool] = if xor { &[false] } else { &[false, true] };
+            for &total in kinds {
+                // What the covered bytes' difference must come to.
+                let need = if xor {
+                    va ^ vb
+                } else if total {
+                    va.wrapping_sub(vb) & mask
+                } else {
+                    vb.wrapping_sub(va) & mask
+                };
+                let combine = |base: u64, more: u64| {
+                    if xor {
+                        (base ^ more) & mask
+                    } else {
+                        base.wrapping_add(more) & mask
+                    }
+                };
+                let undo = |base: u64, more: u64| {
+                    if xor {
+                        (base ^ more) & mask
+                    } else {
+                        base.wrapping_sub(more) & mask
+                    }
+                };
+                let make = |covered: Range<usize>, gap: Option<Range<usize>>| {
+                    let plain = shape(algorithm, order, Finish::None, at, covered, gap);
+                    let value = plain.expected(copies[a]);
+                    let finish = sum_finish(algorithm, total, va, value);
+                    Some(TemplateChecksum { finish, ..plain })
+                };
+                // Before: [s, e), ending at the place or a little before it.
+                let earliest = at.saturating_sub(HEADER);
+                for e in (earliest - earliest % word_size..=at)
+                    .rev()
+                    .step_by(word_size)
+                {
+                    if e < MIN_COVERED {
+                        break;
+                    }
+                    let list = lookup(undo(at_value(e), need))
+                        .iter()
+                        .filter(|&&s| s + MIN_COVERED <= e)
+                        .map(|&s| (s..e, None))
+                        .collect();
+                    let hits = Hits { before: true, list };
+                    out.extend(settle(shared, at, word_size, hits, &make));
+                }
+                // After: [s, e), starting just after the place or a little later.
+                for s in (after..=(after + HEADER).min(end)).step_by(word_size) {
+                    if s + MIN_COVERED > end {
+                        break;
+                    }
+                    let list = lookup(combine(at_value(s), need))
+                        .iter()
+                        .filter(|&&e| e >= s + MIN_COVERED)
+                        .map(|&e| (s..e, None))
+                        .collect();
+                    let hits = Hits {
                         before: false,
                         list,
-                    },
-                    &make,
-                ));
+                    };
+                    out.extend(settle(shared, at, word_size, hits, &make));
+                }
+                // Around, counting itself as zero.
+                let lowest = at.saturating_sub(ENCLOSING_WINDOW);
+                for s in (lowest - lowest % word_size..at).step_by(word_size) {
+                    let target = combine(combine(at_value(s), place_value), need);
+                    let list = lookup(target)
+                        .iter()
+                        .filter(|&&e| e > after && e - s >= MIN_COVERED + width)
+                        .map(|&e| (s..e, Some(at..after)))
+                        .collect();
+                    out.extend(settle(
+                        shared,
+                        at,
+                        word_size,
+                        Hits {
+                            before: false,
+                            list,
+                        },
+                        &make,
+                    ));
+                }
             }
         }
     }
@@ -610,105 +672,104 @@ pub(super) fn find_crcs(
     let mut out = Vec::new();
     for &at in places {
         let users = shared.users(at, width, order);
-        let Some((a, b, va, vb)) = pair(shared, &users) else {
-            continue;
-        };
-        let table = tables.entry((a, b)).or_insert_with(|| {
-            let mut running = Vec::with_capacity(size + 1);
-            running.push(0u64);
-            for i in 0..size {
-                let r = lin.feed(running[i], copies[a][i] ^ copies[b][i]);
-                running.push(r);
-            }
-            let mut to_end = vec![0u64; size + 1];
-            let mut power = 1u64;
-            for s in (0..=size).rev() {
-                to_end[s] = power;
-                power = lin.mul(power, x8);
-            }
-            let mut by_value: HashMap<u64, Vec<usize>> = HashMap::new();
-            for s in 0..=size {
-                by_value
-                    .entry(lin.mul(running[s], to_end[s]))
-                    .or_default()
-                    .push(s);
-            }
-            for list in by_value.values_mut() {
-                *list = shared.edges_only(std::mem::take(list), 1);
-            }
-            Pair {
-                running,
-                to_end,
-                by_value,
-            }
-        });
-        let need = lin.plain(va ^ vb);
-        let make = |covered: Range<usize>, _gap: Option<Range<usize>>| {
-            // The named variant that fits copy `a` with no finish, or one
-            // flipped by a constant.
-            let mut best: Option<TemplateChecksum> = None;
-            for &algorithm in named {
-                let plain = shape(algorithm, order, Finish::None, at, covered.clone(), None);
-                let k = (plain.expected(copies[a]) ^ va) & mask;
-                let finish = match k {
-                    0 => Finish::None,
-                    k if k == mask => Finish::Invert,
-                    k => Finish::Xor(k),
-                };
-                let candidate = TemplateChecksum { finish, ..plain };
-                let plainer = |c: &TemplateChecksum| !c.finish.solved();
-                if best
-                    .as_ref()
-                    .is_none_or(|b| plainer(&candidate) && !plainer(b))
-                {
-                    best = Some(candidate);
+        for (a, b, va, vb) in pairs(shared, &users) {
+            let table = tables.entry((a, b)).or_insert_with(|| {
+                let mut running = Vec::with_capacity(size + 1);
+                running.push(0u64);
+                for i in 0..size {
+                    let r = lin.feed(running[i], copies[a][i] ^ copies[b][i]);
+                    running.push(r);
                 }
-            }
-            best
-        };
-        // Before: [s, e), ending at the place or a little before it.
-        for e in (at.saturating_sub(HEADER)..=at).rev() {
-            if e < MIN_COVERED {
-                break;
-            }
-            let key = lin.mul(table.running[e] ^ need, table.to_end[e]);
-            let list = table
-                .by_value
-                .get(&key)
-                .map_or(&[][..], Vec::as_slice)
-                .iter()
-                .filter(|&&s| s + MIN_COVERED <= e)
-                .map(|&s| (s..e, None))
-                .collect();
-            let hits = Hits { before: true, list };
-            out.extend(settle(shared, at, 1, hits, &make));
-        }
-        // After: [at + width, e), followed byte by byte.
-        let after = at + width;
-        let last = size.min(after + MAX_FOLLOW);
-        if after + MIN_COVERED <= size {
-            if shared.follow_budget < last - after {
-                shared.follow_cut = true;
-            } else {
-                shared.follow_budget -= last - after;
-                let mut r = 0u64;
-                let mut list = Vec::new();
-                for e in after..last {
-                    r = lin.feed(r, copies[a][e] ^ copies[b][e]);
-                    if r == need && e + 1 >= after + MIN_COVERED {
-                        list.push((after..e + 1, None));
+                let mut to_end = vec![0u64; size + 1];
+                let mut power = 1u64;
+                for s in (0..=size).rev() {
+                    to_end[s] = power;
+                    power = lin.mul(power, x8);
+                }
+                let mut by_value: HashMap<u64, Vec<usize>> = HashMap::new();
+                for s in 0..=size {
+                    by_value
+                        .entry(lin.mul(running[s], to_end[s]))
+                        .or_default()
+                        .push(s);
+                }
+                for list in by_value.values_mut() {
+                    *list = shared.edges_only(std::mem::take(list), 1);
+                }
+                Pair {
+                    running,
+                    to_end,
+                    by_value,
+                }
+            });
+            let need = lin.plain(va ^ vb);
+            let make = |covered: Range<usize>, _gap: Option<Range<usize>>| {
+                // The named variant that fits copy `a` with no finish, or one
+                // flipped by a constant.
+                let mut best: Option<TemplateChecksum> = None;
+                for &algorithm in named {
+                    let plain = shape(algorithm, order, Finish::None, at, covered.clone(), None);
+                    let k = (plain.expected(copies[a]) ^ va) & mask;
+                    let finish = match k {
+                        0 => Finish::None,
+                        k if k == mask => Finish::Invert,
+                        k => Finish::Xor(k),
+                    };
+                    let candidate = TemplateChecksum { finish, ..plain };
+                    let plainer = |c: &TemplateChecksum| !c.finish.solved();
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| plainer(&candidate) && !plainer(b))
+                    {
+                        best = Some(candidate);
                     }
                 }
-                out.extend(settle(
-                    shared,
-                    at,
-                    1,
-                    Hits {
-                        before: false,
-                        list,
-                    },
-                    &make,
-                ));
+                best
+            };
+            // Before: [s, e), ending at the place or a little before it.
+            for e in (at.saturating_sub(HEADER)..=at).rev() {
+                if e < MIN_COVERED {
+                    break;
+                }
+                let key = lin.mul(table.running[e] ^ need, table.to_end[e]);
+                let list = table
+                    .by_value
+                    .get(&key)
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .filter(|&&s| s + MIN_COVERED <= e)
+                    .map(|&s| (s..e, None))
+                    .collect();
+                let hits = Hits { before: true, list };
+                out.extend(settle(shared, at, 1, hits, &make));
+            }
+            // After: [at + width, e), followed byte by byte.
+            let after = at + width;
+            let last = size.min(after + MAX_FOLLOW);
+            if after + MIN_COVERED <= size {
+                if shared.follow_budget < last - after {
+                    shared.follow_cut = true;
+                } else {
+                    shared.follow_budget -= last - after;
+                    let mut r = 0u64;
+                    let mut list = Vec::new();
+                    for e in after..last {
+                        r = lin.feed(r, copies[a][e] ^ copies[b][e]);
+                        if r == need && e + 1 >= after + MIN_COVERED {
+                            list.push((after..e + 1, None));
+                        }
+                    }
+                    out.extend(settle(
+                        shared,
+                        at,
+                        1,
+                        Hits {
+                            before: false,
+                            list,
+                        },
+                        &make,
+                    ));
+                }
             }
         }
     }
