@@ -1,0 +1,371 @@
+//! SteamGridDB artwork (cover, background, logo), with the user's own key.
+//!
+//! SteamGridDB knows games by name only and cannot tell platforms apart, so
+//! a name search is never more than a suggestion. The one proven route is a
+//! SteamGridDB game id that Hasheous mapped from the file's hash.
+//!
+//! Artwork is community-made. Only still images are requested, with the
+//! provider's own adult and humour filters set to exclude both.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+
+use super::super::assets::approved_hosts;
+use super::super::evidence::{MatchBasis, title_key};
+use super::super::http::{EngineTransport, HttpRequest, MAX_JSON_BYTES, approved_https_url};
+use super::super::keys::ProviderKey;
+use super::super::provider::{
+    AssetReference, Capabilities, ProviderCandidate, ScrapeOutcome, ScrapeProvider, ScrapeQuery,
+};
+use crate::metadata_aggregation::{AssetKind, Provider};
+
+pub const API_BASE: &str = "https://www.steamgriddb.com/api/v2";
+
+const ASSETS: &[AssetKind] = &[
+    AssetKind::CoverFront,
+    AssetKind::HeroBackground,
+    AssetKind::Logo,
+];
+
+#[derive(Debug, Default, Deserialize)]
+struct Envelope<T> {
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    data: Option<T>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Game {
+    id: u64,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Picture {
+    #[serde(default)]
+    url: Option<String>,
+}
+
+pub struct SteamGridDb<'a> {
+    transport: &'a dyn EngineTransport,
+    key: Result<ProviderKey, String>,
+    base: String,
+}
+
+impl<'a> SteamGridDb<'a> {
+    pub fn new(transport: &'a dyn EngineTransport, key: Result<ProviderKey, String>) -> Self {
+        Self {
+            transport,
+            key,
+            base: API_BASE.to_string(),
+        }
+    }
+
+    /// Tests only: talk to a local test server instead of the real API.
+    #[cfg(test)]
+    pub(crate) fn with_base(mut self, base: &str) -> Self {
+        self.base = base.to_string();
+        self
+    }
+
+    fn get<T: serde::de::DeserializeOwned + Default>(
+        &self,
+        key: &ProviderKey,
+        segments: &[&str],
+        parameters: &[(&str, &str)],
+    ) -> Result<Option<T>, ScrapeOutcome> {
+        let unavailable = |detail: String| ScrapeOutcome::Unavailable {
+            detail: format!("SteamGridDB: {detail}"),
+        };
+        let mut url = url::Url::parse(&self.base)
+            .map_err(|_| unavailable("the request could not be built".to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| unavailable("the request could not be built".to_string()))?
+            .extend(segments);
+        url.query_pairs_mut().extend_pairs(parameters);
+        let reply = key
+            .with_value(|value| {
+                self.transport.get(&HttpRequest {
+                    url: url.as_str(),
+                    bearer: Some(value),
+                    range_start: None,
+                })
+            })
+            .map_err(unavailable)?;
+        match reply.status {
+            200 => {}
+            404 => return Ok(None),
+            401 | 403 => {
+                return Err(ScrapeOutcome::NotConfigured {
+                    detail: "SteamGridDB did not accept the API key".to_string(),
+                });
+            }
+            429 => {
+                return Err(ScrapeOutcome::RateLimited {
+                    retry_after_seconds: reply.retry_after_seconds,
+                    detail: "SteamGridDB asked EmuWiz to slow down".to_string(),
+                });
+            }
+            status => return Err(unavailable(format!("the provider answered HTTP {status}"))),
+        }
+        let bytes = reply.read_limited(MAX_JSON_BYTES).map_err(unavailable)?;
+        let envelope: Envelope<T> = serde_json::from_slice(&bytes)
+            .map_err(|_| unavailable("the answer was not in the expected form".to_string()))?;
+        Ok(envelope.success.then_some(envelope.data).flatten())
+    }
+
+    fn pictures(
+        &self,
+        key: &ProviderKey,
+        game_id: &str,
+        wanted: &[AssetKind],
+    ) -> Result<Vec<AssetReference>, ScrapeOutcome> {
+        let mut assets = Vec::new();
+        for (kind, endpoint, extra) in [
+            (
+                AssetKind::CoverFront,
+                "grids",
+                Some(("dimensions", "600x900")),
+            ),
+            (AssetKind::HeroBackground, "heroes", None),
+            (AssetKind::Logo, "logos", None),
+        ] {
+            if !wanted.contains(&kind) {
+                continue;
+            }
+            let mut parameters = vec![("types", "static"), ("nsfw", "false"), ("humor", "false")];
+            parameters.extend(extra);
+            let pictures: Vec<Picture> = self
+                .get(key, &[endpoint, "game", game_id], &parameters)?
+                .unwrap_or_default();
+            // The provider lists its best-scored picture first.
+            if let Some(url) = pictures
+                .into_iter()
+                .filter_map(|picture| picture.url)
+                .find(|url| approved_https_url(url, approved_hosts(Provider::SteamGridDb)).is_ok())
+            {
+                assets.push(AssetReference { kind, url });
+            }
+        }
+        Ok(assets)
+    }
+}
+
+impl ScrapeProvider for SteamGridDb<'_> {
+    fn id(&self) -> Provider {
+        Provider::SteamGridDb
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            fields: &[],
+            assets: ASSETS,
+            provider_ids: false,
+        }
+    }
+
+    fn lookup(&self, query: &ScrapeQuery<'_>, _now_unix_seconds: u64) -> ScrapeOutcome {
+        let key = match &self.key {
+            Ok(key) => key,
+            Err(detail) => {
+                return ScrapeOutcome::NotConfigured {
+                    detail: detail.clone(),
+                };
+            }
+        };
+        let by_id = query
+            .provider_ids
+            .get(&Provider::SteamGridDb)
+            .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()));
+        let (game_id, title, basis) = if let Some(id) = by_id {
+            (id.clone(), None, MatchBasis::ProviderIdFromHash)
+        } else {
+            let Some(title) = query.evidence.search_title() else {
+                return ScrapeOutcome::NotApplicable {
+                    detail: "the game has no title to search for".to_string(),
+                };
+            };
+            let games: Vec<Game> = match self.get(key, &["search", "autocomplete", &title], &[]) {
+                Ok(games) => games.unwrap_or_default(),
+                Err(outcome) => return outcome,
+            };
+            // Prefer the result with the same title; else the provider's first.
+            let wanted = title_key(&title);
+            let Some(game) = games
+                .iter()
+                .find(|game| game.name.as_deref().map(title_key).as_deref() == Some(&wanted))
+                .or(games.first())
+            else {
+                return ScrapeOutcome::NotFound;
+            };
+            (
+                game.id.to_string(),
+                game.name.clone(),
+                MatchBasis::TitleOnly,
+            )
+        };
+        let assets = match self.pictures(key, &game_id, query.want_assets) {
+            Ok(assets) => assets,
+            Err(outcome) => return outcome,
+        };
+        if assets.is_empty() {
+            return ScrapeOutcome::NotFound;
+        }
+        ScrapeOutcome::Found(vec![ProviderCandidate {
+            provider_game_id: Some(game_id),
+            title,
+            platform: None,
+            basis: Some(basis),
+            fields: BTreeMap::new(),
+            assets,
+            provider_ids: BTreeMap::new(),
+        }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::evidence::{GameEvidence, GameKey};
+    use super::super::super::http::UreqEngineTransport;
+    use super::super::super::http::test_server::{Response, TestServer};
+    use super::*;
+    use std::path::Path;
+
+    // Not a real key: a plain test word.
+    const TEST_KEY: &str = "test-key-value";
+
+    fn server() -> TestServer {
+        TestServer::start(|request| {
+            if request.header("authorization") != Some("Bearer test-key-value") {
+                return Response::status(401);
+            }
+            let path = request.path.as_str();
+            if path.starts_with("/api/v2/search/autocomplete/") {
+                Response::ok(
+                    r#"{"success":true,"data":[
+                        {"id":11,"name":"Super Mario World 2"},
+                        {"id":5248889,"name":"Super Mario World"}]}"#,
+                )
+            } else if path.starts_with("/api/v2/grids/game/5248889") {
+                Response::ok(
+                    r#"{"success":true,"data":[
+                        {"id":1,"url":"https://evil.example.org/grid.png"},
+                        {"id":2,"url":"https://cdn2.steamgriddb.com/grid/abc.png"},
+                        {"id":3,"url":"https://cdn2.steamgriddb.com/grid/def.png"}]}"#,
+                )
+            } else if path.starts_with("/api/v2/heroes/game/5248889") {
+                Response::ok(r#"{"success":true,"data":[]}"#)
+            } else if path.starts_with("/api/v2/logos/game/5248889") {
+                Response::ok(
+                    r#"{"success":true,"data":[{"id":9,"url":"https://cdn2.steamgriddb.com/logo/x.png"}]}"#,
+                )
+            } else {
+                Response::status(404)
+            }
+        })
+    }
+
+    fn evidence() -> GameEvidence {
+        let mut evidence = GameEvidence::new(GameKey::from_path(Path::new("/games/smw.sfc")));
+        evidence.platform = Some("SNES".to_string());
+        evidence.title_hint = Some("Super Mario World (USA)".to_string());
+        evidence
+    }
+
+    fn ask(provider: &SteamGridDb<'_>, ids: &BTreeMap<Provider, String>) -> ScrapeOutcome {
+        provider.lookup(
+            &ScrapeQuery {
+                evidence: &evidence(),
+                provider_ids: ids,
+                want_fields: &[],
+                want_assets: ASSETS,
+            },
+            0,
+        )
+    }
+
+    #[test]
+    fn an_id_from_a_hash_lookup_is_proven_and_only_approved_pictures_are_offered() {
+        let server = server();
+        let transport = UreqEngineTransport::new();
+        let base = format!("{}/api/v2", server.origin);
+        let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
+        let ids = BTreeMap::from([(Provider::SteamGridDb, "5248889".to_string())]);
+        let ScrapeOutcome::Found(candidates) = ask(&provider, &ids) else {
+            panic!("expected artwork");
+        };
+        let game = &candidates[0];
+        assert_eq!(game.basis, Some(MatchBasis::ProviderIdFromHash));
+        assert_eq!(
+            game.assets,
+            vec![
+                AssetReference {
+                    kind: AssetKind::CoverFront,
+                    url: "https://cdn2.steamgriddb.com/grid/abc.png".to_string(),
+                },
+                AssetReference {
+                    kind: AssetKind::Logo,
+                    url: "https://cdn2.steamgriddb.com/logo/x.png".to_string(),
+                },
+            ]
+        );
+        let paths = server.paths();
+        assert_eq!(paths.len(), 3, "no search when the id is known: {paths:?}");
+        assert!(paths[0].contains("types=static&nsfw=false&humor=false&dimensions=600x900"));
+        assert!(paths.iter().all(|path| !path.contains(TEST_KEY)));
+    }
+
+    #[test]
+    fn a_name_search_picks_the_same_title_and_is_title_only() {
+        let server = server();
+        let transport = UreqEngineTransport::new();
+        let base = format!("{}/api/v2", server.origin);
+        let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
+        let ScrapeOutcome::Found(candidates) = ask(&provider, &BTreeMap::new()) else {
+            panic!("expected a candidate");
+        };
+        assert_eq!(candidates[0].basis, Some(MatchBasis::TitleOnly));
+        assert_eq!(candidates[0].provider_game_id.as_deref(), Some("5248889"));
+        assert_eq!(candidates[0].title.as_deref(), Some("Super Mario World"));
+        assert!(server.paths()[0].starts_with("/api/v2/search/autocomplete/Super%20Mario%20World"));
+    }
+
+    #[test]
+    fn a_missing_or_refused_key_and_a_rate_limit_are_reported_as_such() {
+        let server = server();
+        let transport = UreqEngineTransport::new();
+        let base = format!("{}/api/v2", server.origin);
+        let none =
+            SteamGridDb::new(&transport, ProviderKey::load("SteamGridDB", None)).with_base(&base);
+        assert!(matches!(
+            ask(&none, &BTreeMap::new()),
+            ScrapeOutcome::NotConfigured { .. }
+        ));
+        assert!(server.paths().is_empty());
+        let wrong =
+            SteamGridDb::new(&transport, ProviderKey::parse("another-test-word")).with_base(&base);
+        let outcome = ask(&wrong, &BTreeMap::new());
+        assert!(matches!(outcome, ScrapeOutcome::NotConfigured { .. }));
+        assert!(!format!("{outcome:?}").contains("another-test-word"));
+
+        let limited = TestServer::start(|_| Response::status(429));
+        let base = format!("{}/api/v2", limited.origin);
+        let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
+        assert!(matches!(
+            ask(&provider, &BTreeMap::new()),
+            ScrapeOutcome::RateLimited { .. }
+        ));
+    }
+
+    #[test]
+    fn a_game_the_provider_does_not_know_is_not_found() {
+        let server = TestServer::start(|_| Response::ok(r#"{"success":true,"data":[]}"#));
+        let transport = UreqEngineTransport::new();
+        let base = format!("{}/api/v2", server.origin);
+        let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
+        assert_eq!(ask(&provider, &BTreeMap::new()), ScrapeOutcome::NotFound);
+    }
+}
