@@ -338,7 +338,15 @@ fn registered_memory_must_be_exactly_plain() {
         }
         // Save RAM stays out of reach: past the work memory nothing is written.
         assert!(battery.write(0x80_0000, 1).is_err());
-        assert!(battery.write_bytes(0x7F_FFFE, &[1, 2, 3, 4]).is_err());
+        // A value is naturally aligned, so none can cross the end: the last
+        // 4-byte value fits, the first one past it is refused by the span.
+        let last = battery.write_bytes(0x7F_FFFC, &[1, 2, 3, 4]).unwrap();
+        assert!(last.offset + 4 <= 0x2_0000, "{len:#x}");
+        assert!(battery.write_bytes(0x80_0000, &[1, 2]).is_err());
+        assert!(
+            battery.write_bytes(0x7F_FFFE, &[1, 2, 3, 4]).is_err(),
+            "unaligned"
+        );
         assert!(battery.read(0x2_0000, 1).is_err());
     }
     for bad in [
