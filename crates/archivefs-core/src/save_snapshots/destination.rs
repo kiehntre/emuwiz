@@ -26,6 +26,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const AUTOMATIC: &str = "auto-";
 /// A backup is the whole save, not what changed in it.
 pub const DEFAULT_KEEP: usize = 3;
+/// Snes9x save-choice backups kept of one game unless the person says otherwise.
+pub const DEFAULT_SAVE_CHOICE_KEEP: usize = 10;
 /// Beside an automatic backup the person asked to have.
 const ASKED_FOR: &str = "asked-for";
 
@@ -38,6 +40,9 @@ pub struct Settings {
     pub automatic: bool,
     /// How many automatic backups of one save are kept in each place.
     pub keep: usize,
+    /// How many backups EmuWiz made before a Snes9x save choice are kept of
+    /// one game; `None` keeps them all.
+    pub save_choice_keep: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +63,7 @@ impl Default for Settings {
             destination: None,
             automatic: true,
             keep: DEFAULT_KEEP,
+            save_choice_keep: Some(DEFAULT_SAVE_CHOICE_KEEP),
         }
     }
 }
@@ -349,6 +355,7 @@ mod tests {
             }),
             automatic: false,
             keep: 3,
+            save_choice_keep: None,
         };
         store(&path, &settings).unwrap();
         assert_eq!(load(&path).unwrap(), settings);

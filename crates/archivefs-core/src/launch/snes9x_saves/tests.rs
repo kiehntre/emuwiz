@@ -21,6 +21,7 @@ impl Fixture {
         let roots = Snes9xSaveRoots {
             data_dir: root.join("data"),
             user_config_home: Some(root.join("user-config")),
+            backup_settings: root.join("emuwiz-config/save-backups.json"),
         };
         Self {
             _temp: temp,
@@ -1371,23 +1372,54 @@ fn a_kept_save_that_no_longer_verifies_is_not_offered() {
 }
 
 #[test]
-fn only_the_newest_save_choice_snapshots_of_a_save_are_kept() {
+fn only_the_newest_save_choice_backups_of_a_game_are_kept_as_the_person_chose() {
+    use crate::save_snapshots::destination::{self, DEFAULT_SAVE_CHOICE_KEEP};
     use crate::save_snapshots::history::list_snapshots;
     let f = Fixture::new();
     let (beside, inside) = seeded(&f);
+    let whole = || {
+        list_snapshots(&f.roots.data_dir.join("snapshots"))
+            .snapshots
+            .into_iter()
+            .filter(|s| crate::save_snapshots::verify_snapshot(s).is_ok())
+            .count()
+    };
     let damaged = kept_save_choice(&f, &beside, &inside);
     damage(&damaged, b"v1");
-    let mut newest = damaged.clone();
-    for n in 0..SAVE_CHOICE_SNAPSHOTS_KEPT + 2 {
+    // One a restore used: its receipt names it.
+    fs::write(&inside, b"restored one").unwrap();
+    let restored = kept_save_choice(&f, &beside, &inside);
+    let receipts = f.roots.data_dir.join("restore-receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    let id = restored.file_name().unwrap().to_str().unwrap();
+    fs::write(
+        receipts.join("t1.json"),
+        format!(r#"{{"snapshot_id": "{id}"}}"#),
+    )
+    .unwrap();
+    let mut newest = restored.clone();
+    for n in 0..DEFAULT_SAVE_CHOICE_KEEP + 2 {
         fs::write(&inside, format!("v{n}")).unwrap();
         newest = kept_save_choice(&f, &beside, &inside);
     }
-    let whole: Vec<_> = list_snapshots(&f.roots.data_dir.join("snapshots"))
-        .snapshots
-        .into_iter()
-        .filter(|s| crate::save_snapshots::verify_snapshot(s).is_ok())
-        .collect();
-    assert_eq!(whole.len(), SAVE_CHOICE_SNAPSHOTS_KEPT);
+    assert_eq!(
+        whole(),
+        DEFAULT_SAVE_CHOICE_KEEP + 1,
+        "the newest 10, and the one a restore used"
+    );
     assert!(newest.exists(), "the one just made stays");
+    assert!(restored.exists(), "one a restore used stays");
     assert!(damaged.exists(), "a damaged one is left alone");
+
+    // Unlimited: nothing more is removed.
+    let unlimited = destination::Settings {
+        save_choice_keep: None,
+        ..destination::Settings::default()
+    };
+    destination::store(&f.roots.backup_settings, &unlimited).unwrap();
+    for n in 0..3 {
+        fs::write(&inside, format!("more {n}")).unwrap();
+        kept_save_choice(&f, &beside, &inside);
+    }
+    assert_eq!(whole(), DEFAULT_SAVE_CHOICE_KEEP + 4);
 }
