@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::super::standalone::{SaveChoice, StandaloneEmulator};
-use super::super::xemu_backend::RETAIL_RAM;
+use super::super::xemu_backend::{FRAME_NOTE, RETAIL_RAM};
 use super::{
     DISK_LABEL, DiskFormat, DiskTool, NO_FRESH_START, NO_KEEPING, XemuEmulator, XemuFiles,
 };
@@ -164,7 +164,8 @@ fn without_qemu_img_the_session_says_nothing_can_be_kept() {
             SaveChoice::PlayersCopies,
         )
         .unwrap();
-    assert_eq!(emulator.notes(), [NO_KEEPING]);
+    assert_eq!(emulator.notes(), [FRAME_NOTE, NO_KEEPING]);
+    assert_eq!(emulator.save_choices(), [SaveChoice::PlayersCopies]);
     assert!(emulator.progress(world.scratch.path()).is_empty());
 }
 
@@ -185,7 +186,7 @@ fn with_qemu_img_the_session_plays_on_an_overlay_and_its_progress_can_be_kept() 
         settings.contains(&format!("hdd_path = '{}'", overlay.display())),
         "{settings}"
     );
-    assert!(emulator.notes().is_empty());
+    assert_eq!(emulator.notes(), [FRAME_NOTE]);
     // Nothing saved: nothing to keep.
     assert!(emulator.progress(scratch).is_empty());
     game_saves(scratch, " + level 3");
@@ -202,7 +203,7 @@ fn with_qemu_img_the_session_plays_on_an_overlay_and_its_progress_can_be_kept() 
         std::fs::read_to_string(world.theirs("xbox_hdd.qcow2")).unwrap(),
         "the player's saves"
     );
-    assert!(emulator.notes().is_empty());
+    assert_eq!(emulator.notes(), [FRAME_NOTE]);
 }
 
 #[test]
@@ -260,6 +261,10 @@ fn a_fresh_game_runs_over_the_blank_disk_and_reads_nothing_of_the_players() {
     std::fs::write(&blank, "blank formatted disk").unwrap();
     let mut emulator = world.with_tool();
     emulator.blank_hard_disk = Some(blank.clone());
+    assert_eq!(
+        emulator.save_choices(),
+        [SaveChoice::PlayersCopies, SaveChoice::Fresh]
+    );
     // The player's own disk is not even looked at.
     emulator.files.hard_disk = world.theirs("not-read.qcow2");
     emulator

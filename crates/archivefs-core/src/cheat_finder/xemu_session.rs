@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use archivefs_memscan::MemoryBackend;
 
 use super::standalone::{LaunchPlan, Progress, SaveChoice, StandaloneEmulator, bring_copy};
-use super::xemu_backend::{RETAIL_RAM, UPGRADED_RAM, XemuBackend};
+use super::xemu_backend::{FRAME_NOTE, RETAIL_RAM, UPGRADED_RAM, XemuBackend};
 use super::xemu_qmp::Qmp;
 
 /// Said when a fresh game is asked for and EmuWiz has no blank disk.
@@ -275,10 +275,23 @@ impl XemuEmulator {
         }
     }
 
-    /// What the person must be told about this session, in plain words
-    /// (why nothing can be kept, why a kept disk was not offered).
-    pub fn notes(&self) -> &[String] {
-        &self.notes
+    /// What the player must be told about this session, in plain words:
+    /// how searches work on xemu, why nothing can be kept, why a kept disk
+    /// was not offered. (Becomes the shared trait's method of this name.)
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = vec![FRAME_NOTE.to_string()];
+        notes.extend(self.notes.iter().cloned());
+        notes
+    }
+
+    /// The ways a session can start: a fresh game only when EmuWiz has the
+    /// blank disk. (Becomes the shared trait's method of this name.)
+    pub fn save_choices(&self) -> Vec<SaveChoice> {
+        let mut choices = vec![SaveChoice::PlayersCopies];
+        if self.blank_hard_disk.is_some() {
+            choices.push(SaveChoice::Fresh);
+        }
+        choices
     }
 }
 
