@@ -21,6 +21,10 @@ pub mod kept_copies;
 /// keeps the proof across the write.
 pub mod single_file_guard;
 
+/// One large file (an emulator's hard-disk image) replaced behind a verified
+/// backup, with the same receipt and Undo.
+pub mod large_file_swap;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
