@@ -934,16 +934,18 @@ pub(super) struct HistoryViewState {
 }
 
 pub(super) const ORGANISATION_UNDO_CONFIRM: &str = "Undo now";
-const RETRODECK_UNDO_INTRO: &str = "EmuWiz will undo this RetroDECK export as one operation: it checks each link and the game list it wrote again, puts the game list back from its backup and removes only the links it made. Anything that changed since is refused and reported; your original games are not touched.";
-
-/// A RetroDECK export is one combined operation (links and its game list),
-/// marked on its journal before anything is applied; it is undone only
-/// through that operation, never as plain links.
-fn is_retrodeck_export(transaction: &RenameTransaction) -> bool {
+/// A linked-library export History may undo as plain links: only one its
+/// own record marks as a plain export. Exports for a front end carry no such
+/// mark, and a game list published for one keeps no record to reverse it
+/// from, so undoing their links here could leave that list pointing at
+/// nothing. They keep their hand-off until that is recorded (open item
+/// 2026-12-04).
+fn undoes_here_as_plain_links(transaction: &RenameTransaction) -> bool {
     transaction
         .unknown
-        .keys()
-        .any(|key| key.starts_with("retrodeck_"))
+        .get("playing_library_profile")
+        .and_then(serde_json::Value::as_str)
+        == Some("generic")
 }
 
 /// A finished PBP export has no reversal engine: the only journalled
@@ -1603,14 +1605,13 @@ impl super::App {
                 .repair_history
                 .iter()
                 .position(|record| record.transaction.transaction_id == id);
-            // Every linked-library export, whichever front end it was for.
-            let library_index = self
-                .playing_library_history
-                .iter()
-                .position(|transaction| transaction.transaction_id == id);
-            let retrodeck = library_index
-                .and_then(|index| self.playing_library_history.get(index))
-                .is_some_and(is_retrodeck_export);
+            // Only an export marked as plain links is undone as plain links.
+            // An unmarked export may be for ES-DE or RomM, where a published
+            // game list could be left pointing at links that are gone
+            // (see `undoes_here_as_plain_links`).
+            let library_index = self.playing_library_history.iter().position(|transaction| {
+                transaction.transaction_id == id && undoes_here_as_plain_links(transaction)
+            });
             if repair_index.is_some() || library_index.is_some() {
                 let mut confirmed = false;
                 let mut cancelled = false;
@@ -1620,9 +1621,7 @@ impl super::App {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .default_width(560.0)
                 .show(ui.ctx(), |ui| {
-                    ui.label(if retrodeck {
-                        RETRODECK_UNDO_INTRO
-                    } else if library_index.is_some() {
+                    ui.label(if library_index.is_some() {
                         "EmuWiz will re-verify each recorded link object before moving it to a hidden Undo tombstone. Replaced or changed links will be refused; original ROMs remain untouched."
                     } else {
                         "EmuWiz will re-verify the quarantined files and restore them to their original locations. If anything changed unexpectedly it will refuse and tell you why."
@@ -1655,17 +1654,9 @@ impl super::App {
                     } else if let Some(index) = library_index
                         && let Some(transaction) = self.playing_library_history.get(index).cloned()
                     {
-                        if retrodeck {
-                            // One combined operation: links and its gamelist.
-                            self.playing_library.select_retrodeck_receipt(&id);
-                            self.start_playing_library_job(
-                                super::PlayingLibraryJobKind::RollbackRetroDeck,
-                            );
-                        } else {
-                            self.playing_library
-                                .load_generic_history_receipt(transaction);
-                            self.start_playing_library_job(super::PlayingLibraryJobKind::Rollback);
-                        }
+                        self.playing_library
+                            .load_generic_history_receipt(transaction);
+                        self.start_playing_library_job(super::PlayingLibraryJobKind::Rollback);
                         if let Some(job) = self.playing_library_job.as_ref() {
                             self.history_view.undo_attempts.insert(id.clone(), job.id);
                         }
@@ -2371,7 +2362,8 @@ fn show_preview(
                         || entry.handoff.selects_organisation
                         || (entry.family == Family::Mame
                             && super::mame_reconstruction::undo_actionable(&entry.transaction))
-                        || entry.source == Source::PlayingLibrary => {
+                        || (entry.source == Source::PlayingLibrary
+                            && undoes_here_as_plain_links(&entry.transaction)) => {
                     if crate::ui::components::action_button(
                         ui,
                         RichText::new("Undo").strong(),
