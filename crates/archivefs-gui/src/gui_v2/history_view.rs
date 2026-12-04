@@ -934,6 +934,8 @@ pub(super) struct HistoryViewState {
 }
 
 pub(super) const ORGANISATION_UNDO_CONFIRM: &str = "Undo now";
+const MAME_UNDO_INTRO: &str = "Undo puts back what this arcade rebuild or repair changed. Your source archives are not touched. Each file is checked again first; anything that changed since is left alone and reported.";
+const MAME_UNDO_NOT_NOW: &str = "Undo could not be opened: another arcade job is running, or nothing this rebuild made is left to reverse. Nothing was changed.";
 const ORGANISATION_UNDO_RECHECK: &str = "Each file is checked again before it is moved back; anything that changed since is left alone and reported.";
 const ORGANISATION_UNDO_BUSY: &str = "Another organise or rename job is still running. Undo can start when it has finished; nothing was changed.";
 
@@ -1464,32 +1466,32 @@ impl super::App {
                 let mut shown = view.shown;
                 // The conversion, import and trainer sections share this page, so
                 // the rows must keep enough height to stay readable.
-                egui::ScrollArea::vertical()
-                    .id_salt("v2_history_rows")
-                    .min_scrolled_height(ROWS_MIN_HEIGHT)
-                    .show(ui, |ui| {
-                        for entry in rows.iter().take(limit) {
-                            show_row(
-                                ui,
-                                entry,
-                                &view,
-                                &self.activity,
-                                self.playing_library_job.is_some(),
-                                HistoryRowRequests {
-                                    go: &mut go,
-                                    select_organisation: &mut select_organisation,
-                                    preview: &mut preview_request,
-                                    undo: &mut undo_request,
-                                },
-                            );
+                // Drawn straight into the page, which scrolls as a whole: a
+                // list with its own small scroll area hid each row's Undo
+                // (sandbox pass 2026-12-04).
+                ui.scope(|ui| {
+                    for entry in rows.iter().take(limit) {
+                        show_row(
+                            ui,
+                            entry,
+                            &view,
+                            &self.activity,
+                            self.playing_library_job.is_some(),
+                            HistoryRowRequests {
+                                go: &mut go,
+                                select_organisation: &mut select_organisation,
+                                preview: &mut preview_request,
+                                undo: &mut undo_request,
+                            },
+                        );
+                    }
+                    if total > limit {
+                        ui.label(format!("Showing {limit} of {total}."));
+                        if ui.button("Show more").clicked() {
+                            shown = limit + PAGE_SIZE;
                         }
-                        if total > limit {
-                            ui.label(format!("Showing {limit} of {total}."));
-                            if ui.button("Show more").clicked() {
-                                shown = limit + PAGE_SIZE;
-                            }
-                        }
-                    });
+                    }
+                });
                 view.shown = shown;
                 if let Some(id) = preview_request
                     && let Some(entry) = view.entries.iter().find(|e| e.transaction_id == id)
@@ -1501,7 +1503,15 @@ impl super::App {
                     view.confirm_undo = None;
                 }
                 if let Some(id) = undo_request {
-                    view.confirm_undo = Some(id);
+                    let mame = &mut self.organisation.mame_reconstruction;
+                    if mame.history.iter().any(|t| t.transaction_id == id)
+                        && !mame.begin_history_undo(&id)
+                    {
+                        view.notice = Some(MAME_UNDO_NOT_NOW.into());
+                    } else {
+                        view.notice = None;
+                        view.confirm_undo = Some(id);
+                    }
                 }
             }
         }
@@ -1587,6 +1597,8 @@ impl super::App {
                 egui::Window::new("Confirm undo")
                 .collapsible(false)
                 .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(560.0)
                 .show(ui.ctx(), |ui| {
                     ui.label(if library_index.is_some() {
                         "EmuWiz will re-verify each recorded link object before moving it to a hidden Undo tombstone. Replaced or changed links will be refused; original ROMs remain untouched."
@@ -1631,6 +1643,35 @@ impl super::App {
                     view.confirm_undo = None;
                 }
             }
+        }
+        if let Some(id) = view.confirm_undo.clone()
+            && let Some(transaction) = self
+                .organisation
+                .mame_reconstruction
+                .history
+                .iter()
+                .find(|transaction| transaction.transaction_id == id)
+                .cloned()
+        {
+            let mame = &mut self.organisation.mame_reconstruction;
+            let mut open = true;
+            egui::Window::new("Confirm undo")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(560.0)
+                .show(ui.ctx(), |ui| {
+                    ui.label(MAME_UNDO_INTRO);
+                    open = mame.show_history_undo(ui, &transaction);
+                });
+            if !open {
+                view.confirm_undo = None;
+                view.notice = mame.history_undo_result();
+                // The journal state behind the row may have changed.
+                view.built_for = None;
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
         }
         if let Some(id) = view.confirm_undo.clone()
             && let Some(transaction) = self
@@ -1883,8 +1924,6 @@ fn show_filters(ui: &mut egui::Ui, view: &mut HistoryViewState) {
         crate::gui_v2::shortcuts::register_search(&search);
     });
 }
-
-const ROWS_MIN_HEIGHT: f32 = 360.0;
 
 struct HistoryRowRequests<'a> {
     go: &'a mut Option<Route>,
@@ -2287,9 +2326,15 @@ fn show_preview(
         }
         if preview.safe() && matches!(entry.undo, UndoStatus::Available) {
             match entry.source {
-                Source::DuplicateQuarantine | Source::PlayingLibrary | Source::CanonicalOrganisation
+                Source::DuplicateQuarantine
+                | Source::PlayingLibrary
+                | Source::CanonicalOrganisation
+                | Source::MameReconstruction
+                | Source::MameInternalRepair
                     if entry.source == Source::DuplicateQuarantine
                         || entry.handoff.selects_organisation
+                        || (entry.family == Family::Mame
+                            && super::mame_reconstruction::undo_actionable(&entry.transaction))
                         || entry.transaction.unknown.get("playing_library_profile").and_then(serde_json::Value::as_str) == Some("generic") => {
                     if crate::ui::components::action_button(
                         ui,
