@@ -28,10 +28,7 @@ use archivefs_core::cheat_finder::script::{Command, parse_line, parse_script};
 use archivefs_core::cheat_finder::standalone::flatpak::Devices;
 use archivefs_core::cheat_finder::standalone::run::{StandaloneArgs, StandaloneRun};
 use archivefs_core::cheat_finder::standalone::{Environment, SaveChoice, Waits};
-use archivefs_core::cheat_finder::xemu_backend::RETAIL_RAM;
-use archivefs_core::cheat_finder::xemu_session::{
-    self, QemuImg, XemuEmulator, XemuFiles, XemuFlatpak,
-};
+use archivefs_core::cheat_finder::xemu_session;
 use archivefs_core::launch::cheat_runtime_pcsx2::{TESTED_DEPLOYMENT, players_pcsx2};
 
 const USAGE: &str = "\
@@ -468,7 +465,16 @@ pub fn run(args: Vec<String>) -> Outcome {
         }
         let parent = scratch_parent(parent, default_scratch_parent)?;
         catch_stop_signals();
-        let run = xemu_run(profile, content, parent, blind, &standalone);
+        let run = xemu_session::player::start_for_player(
+            content,
+            parent,
+            &xemu_session::player::XemuStart {
+                fresh: standalone.fresh,
+                blind,
+                test_display: standalone.test_display,
+                config: standalone.xemu_config.clone(),
+            },
+        );
         return match run {
             Ok(run) => drive(run, mode, commands, json),
             Err(f) => {
@@ -713,150 +719,6 @@ fn pcsx2_run(
             waits: Waits::default(),
             kept_logs: archivefs_core::cheat_finder::kept_log::default_kept_logs_dir(),
             store_root: StandaloneRun::<Pcsx2>::default_store(),
-            blind,
-        },
-    )
-}
-
-/// The installed deployment of a user Flatpak (64 hex digits), read from
-/// the installation's own `active` link; nothing is run.
-fn installed_flatpak_commit(user_dir: &Path, app_id: &str) -> Option<String> {
-    let active = user_dir
-        .join("app")
-        .join(app_id)
-        .join("current")
-        .join("active");
-    let commit = std::fs::read_link(active).ok()?;
-    let commit = commit.to_str()?.to_string();
-    (commit.len() == 64 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then_some(commit)
-}
-
-/// Starts a Cheat Finder session on the player's own xemu (the Flatpak when
-/// installed, else the program EmuWiz found), on copies of its firmware and
-/// over the player's hard disk without ever writing it.
-fn xemu_run(
-    profile: &'static Profile,
-    content: PathBuf,
-    parent: PathBuf,
-    blind: bool,
-    options: &Standalone,
-) -> Result<StandaloneRun<XemuEmulator>, StartFailure> {
-    use archivefs_core::patch_manager::{
-        XemuGameRequest, XemuInstallationType, XemuProfileDiscoveryRoots, XemuSystemFileKind,
-        discover_xemu_profiles, inspect_xemu_game,
-    };
-    let fail = |reason: String| StartFailure {
-        reason,
-        closing: None,
-        diagnostics: None,
-        kept_log: None,
-    };
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|h| h.is_absolute())
-        .ok_or_else(|| fail("HOME is not set".into()))?;
-    // The game must be a verified Xbox disc: xemu must then hold exactly
-    // this title before anything is searched or changed.
-    // Bounded: the disc's directory and executable header, never the
-    // whole image.
-    let identity =
-        archivefs_core::game_identity::inspect_catalogued_game_identity_in_roots_with_budget(
-            &content,
-            Some("xbox"),
-            &archivefs_core::safe_read::TrustedRoots::none(),
-            disc_key::BUDGET,
-        );
-    let title_id = identity
-        .verified_xbox_title_id()
-        .and_then(|id| u32::from_str_radix(id, 16).ok())
-        .ok_or_else(|| fail("this game has no verified Xbox title id".into()))?;
-    let roots = XemuProfileDiscoveryRoots::from_environment().map_err(|e| fail(e.to_string()))?;
-    let found = discover_xemu_profiles(&roots);
-    let chosen = found
-        .profiles
-        .iter()
-        .filter(|p| p.eligible)
-        .filter(|p| match &options.xemu_config {
-            Some(config) => &p.config_path == config,
-            None => true,
-        })
-        .min_by_key(|p| p.installation_type != XemuInstallationType::FlatpakUser)
-        .ok_or_else(|| fail("no usable xemu settings were found".into()))?;
-    let inspected = inspect_xemu_game(chosen, &XemuGameRequest::default());
-    let file = |kind: XemuSystemFileKind| {
-        inspected
-            .config
-            .system_files
-            .iter()
-            .find(|f| f.kind == kind)
-            .and_then(|f| f.configured_path.clone())
-            .ok_or_else(|| fail(format!("your xemu settings name no {kind:?} file")))
-    };
-    let files = XemuFiles {
-        bootrom: file(XemuSystemFileKind::McpxBootRom)?,
-        flashrom: file(XemuSystemFileKind::FlashBios)?,
-        eeprom: file(XemuSystemFileKind::Eeprom)?,
-        hard_disk: file(XemuSystemFileKind::HddImage)?,
-    };
-    let executable = chosen
-        .executable_candidates
-        .first()
-        .map(|e| e.path.clone())
-        .unwrap_or_else(|| PathBuf::from("/usr/bin/xemu"));
-    let mut emulator = XemuEmulator::new(executable, files, RETAIL_RAM, title_id);
-    // Flatpak's own variable first, as `flatpak` itself reads it.
-    let user_dir = std::env::var_os("FLATPAK_USER_DIR")
-        .map(PathBuf::from)
-        .filter(|d| d.is_absolute())
-        .unwrap_or_else(|| home.join(".local/share/flatpak"));
-    if chosen.installation_type == XemuInstallationType::FlatpakUser {
-        let commit = installed_flatpak_commit(&user_dir, xemu_session::APP_ID)
-            .ok_or_else(|| fail("the installed xemu Flatpak could not be named".into()))?;
-        let mut protect = vec![
-            home.join(".var/app").join(xemu_session::APP_ID),
-            home.join(".local/share/xemu"),
-        ];
-        if let Some(folder) = inspected.config.path.parent() {
-            protect.push(folder.to_path_buf());
-        }
-        emulator.flatpak = Some(XemuFlatpak {
-            flatpak: PathBuf::from("/usr/bin/flatpak"),
-            user_dir,
-            commit,
-            devices: if options.test_display {
-                Devices::GraphicsOnly
-            } else {
-                Devices::AsInstalled
-            },
-            protect,
-            extra_options: if options.test_display {
-                vec!["--env=LIBGL_ALWAYS_SOFTWARE=1".into()]
-            } else {
-                Vec::new()
-            },
-        });
-    }
-    emulator.keyboard = options.test_display;
-    let qemu_img = PathBuf::from("/usr/bin/qemu-img");
-    if std::fs::metadata(&qemu_img).is_ok_and(|m| m.is_file()) {
-        emulator.disk_tool = Some(Box::new(QemuImg { program: qemu_img }));
-    }
-    emulator.blank_hard_disk = archivefs_core::xemu_blank_hdd::stored_default();
-    StandaloneRun::start(
-        emulator,
-        StandaloneArgs {
-            profile,
-            scratch_parent: parent,
-            content,
-            saves: if options.fresh {
-                SaveChoice::Fresh
-            } else {
-                SaveChoice::PlayersCopies
-            },
-            environment: Environment::from_process(),
-            waits: Waits::default(),
-            kept_logs: archivefs_core::cheat_finder::kept_log::default_kept_logs_dir(),
-            store_root: StandaloneRun::<XemuEmulator>::default_store(),
             blind,
         },
     )

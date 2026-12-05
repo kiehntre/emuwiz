@@ -622,5 +622,6 @@ fn write_new(file: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", file.display()))
 }
 
+pub mod player;
 #[cfg(test)]
 mod tests;
