@@ -476,6 +476,25 @@ jobs:
             exit 1
           fi
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"
+      - name: Linked DOS games from EmuWiz's own copy must run on every runner, not skip
+        # A computer that cannot layer changes over a linked folder plays the
+        # game from a copy EmuWiz keeps. That needs only the sandbox, never an
+        # overlay, so these tests run here always, on both images.
+        timeout-minutes: 8
+        env:
+          EMUWIZ_REQUIRE_SANDBOX: "1"
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/dosbox-folder-copy.log"
+          for filter in launch::dosbox_folder_copy:: launch::dosbox_execution::tests::folder_copy::; do
+            xvfb-run -a cargo test -p archivefs-core --lib "$filter" \
+              -- --nocapture --test-threads=1 2>&1 | tee "$log"
+            if grep -n 'SKIPPED' "$log"; then
+              echo "::error::a kept-copy DOS game test was skipped"
+              exit 1
+            fi
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"
+          done
       - name: Linked DOS games on a private writable layer, where this runner can layer one
         timeout-minutes: 12
         # A linked DOS game is played over a private writable layer: bubblewrap's

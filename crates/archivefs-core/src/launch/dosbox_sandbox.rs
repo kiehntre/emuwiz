@@ -491,6 +491,11 @@ pub enum OverlayMechanism {
     /// ([`crate::launch::dosbox_overlay::wrap_in_overlay`]): needs
     /// unrestricted unprivileged user namespaces.
     Unshare,
+    /// No layer: EmuWiz's kept copy of the game folder
+    /// ([`crate::launch::dosbox_folder_copy`]) is the one writable bind, at
+    /// the game folder's path. Never chosen by probing: it is used for a
+    /// game that has such a copy. The mount's `merged` is the copy.
+    FolderCopy,
 }
 
 impl OverlayMechanism {
@@ -500,6 +505,7 @@ impl OverlayMechanism {
         match self {
             Self::Bubblewrap => "bubblewrap-overlay",
             Self::Unshare => "unshare-overlay",
+            Self::FolderCopy => crate::launch::dosbox_folder_copy::WORD,
         }
     }
 }
@@ -638,7 +644,7 @@ pub fn probe_overlay_sandbox(
     Err(unavailable(format!(
         "this computer could not put a private writable layer over the linked game folder {} \
          ({}): {}. A linked game's original is never changed, so without that layer the game \
-         is not started; nothing is copied instead",
+         is not started from it",
         overlay.real.display(),
         output.status,
         stderr.trim().chars().take(300).collect::<String>(),
@@ -764,7 +770,7 @@ fn sandboxed_command_over(
         Some((overlay, OverlayMechanism::Bubblewrap)) => {
             arguments.extend(bwrap_overlay_arguments(overlay, game));
         }
-        Some((overlay, OverlayMechanism::Unshare)) => {
+        Some((overlay, OverlayMechanism::Unshare | OverlayMechanism::FolderCopy)) => {
             arguments.push("--bind".into());
             arguments.push(overlay.merged.clone().into());
             arguments.push(game.into());
@@ -790,7 +796,9 @@ fn sandboxed_command_over(
         Some((overlay, OverlayMechanism::Unshare)) => {
             wrap_in_overlay(overlay, sandbox).map_err(DosBoxSandboxError::InvalidGrant)
         }
-        Some((_, OverlayMechanism::Bubblewrap)) | None => Ok(sandbox),
+        Some((_, OverlayMechanism::Bubblewrap | OverlayMechanism::FolderCopy)) | None => {
+            Ok(sandbox)
+        }
     }
 }
 

@@ -68,13 +68,29 @@ pub(crate) struct LinkedReady {
     /// Set when those changes replace the reviewed `dosbox.conf` or start
     /// program: the game is not started until they are reset.
     pub(crate) replaced: Option<String>,
+    /// How the game's changes are kept apart from the original.
+    pub(crate) kept_by: KeptBy,
+}
+
+/// How a linked game's changes are kept apart from its original folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeptBy {
+    /// A private layer over the original; nothing is copied.
+    Layer,
+    /// EmuWiz's own copy of the game folder, at this path.
+    Copy(PathBuf),
+    /// This computer cannot layer changes and there is no copy yet: the
+    /// player is asked once. The game is not started before the copy exists.
+    CopyOffered(archivefs_core::launch::dosbox_folder_copy::CopyOffer),
 }
 
 impl LinkedReady {
     pub(crate) fn has_changes(&self) -> bool {
-        self.changes
-            .as_ref()
-            .is_some_and(archivefs_core::launch::dosbox_overlay::GameOverlay::has_changes)
+        matches!(self.kept_by, KeptBy::Copy(_))
+            || self
+                .changes
+                .as_ref()
+                .is_some_and(archivefs_core::launch::dosbox_overlay::GameOverlay::has_changes)
     }
 }
 
@@ -229,11 +245,12 @@ pub(crate) fn check_dosbox_game_in(
     let mut linked_ready = None;
     if let Some(game) = linked {
         match linked_game_layer(&game, &review, bwrap, overlays) {
-            Ok((changes, replaced)) => {
+            Ok((changes, replaced, kept_by)) => {
                 linked_ready = Some(LinkedReady {
                     game,
                     changes,
                     replaced,
+                    kept_by,
                 });
             }
             Err(reason) => reasons.push(reason),
@@ -256,9 +273,12 @@ pub(crate) fn check_dosbox_game_in(
     }))
 }
 
-/// Proves this computer can keep a linked game's changes apart from the
-/// original (the whole chain, run once with `true` over throw-away folders),
-/// and finds the changes the game already has. `Err` is a sentence.
+/// Finds how this computer keeps a linked game's changes apart from the
+/// original, and the changes the game already has. A game that has EmuWiz's
+/// own copy of its folder stays on it. Otherwise the layer is proved (the
+/// whole chain, run once with `true` over throw-away folders); where that
+/// fails and the game has no layered changes, the copy is offered with its
+/// size and place. `Err` is a sentence.
 fn linked_game_layer(
     game: &archivefs_core::launch::LinkedDosBoxGame,
     review: &DosBoxGameReview,
@@ -268,9 +288,11 @@ fn linked_game_layer(
     (
         Option<archivefs_core::launch::dosbox_overlay::GameOverlay>,
         Option<String>,
+        KeptBy,
     ),
     String,
 > {
+    use archivefs_core::launch::dosbox_folder_copy;
     use archivefs_core::launch::dosbox_overlay::{RealFolder, changes_replace_reviewed_file};
     let sentence_of = |reason: String| {
         format!(
@@ -280,18 +302,39 @@ fn linked_game_layer(
         )
     };
     let overlays = overlays.map_err(sentence_of)?;
-    archivefs_core::launch::probe_linked_dosbox_in(game, &overlays, bwrap).map_err(sentence_of)?;
     let real = RealFolder::inspect(&game.folder.real).map_err(sentence_of)?;
     let changes = overlays.existing(&game.folder.row, &real, &review.config_sha256);
-    // Not a refusal of the whole check: the page must still be able to
-    // offer the reset that clears it.
-    let replaced = match (&changes, &review.start) {
-        (Some(changes), Some(start)) => {
-            changes_replace_reviewed_file(changes, &[&review.config_path, &start.program_file])
+    let mut reviewed = vec![review.config_path.as_path()];
+    if let Some(start) = &review.start {
+        reviewed.push(start.program_file.as_path());
+    }
+    if let Some(copy) = changes.as_ref().and_then(dosbox_folder_copy::kept_copy) {
+        // Not a refusal of the whole check: the page must still be able to
+        // offer the reset that clears it.
+        let replaced =
+            dosbox_folder_copy::copy_replaces_reviewed_file(&copy, &real.path, &reviewed);
+        return Ok((changes, replaced, KeptBy::Copy(copy)));
+    }
+    if let Err(reason) = archivefs_core::launch::probe_linked_dosbox_in(game, &overlays, bwrap) {
+        if changes
+            .as_ref()
+            .is_some_and(|changes| changes.has_changes())
+        {
+            return Err(sentence_of(reason));
         }
-        _ => None,
-    };
-    Ok((changes, replaced))
+        // Names and sizes of the original only; the folder for this game's
+        // kept changes is made (empty) so the place can be named.
+        let overlay = overlays
+            .open(&game.folder.row, &real, &review.config_sha256)
+            .map_err(sentence_of)?;
+        let offer = dosbox_folder_copy::offer(&overlay, &std::sync::atomic::AtomicBool::new(false))
+            .map_err(sentence_of)?;
+        return Ok((Some(overlay), None, KeptBy::CopyOffered(offer)));
+    }
+    let replaced = changes
+        .as_ref()
+        .and_then(|changes| changes_replace_reviewed_file(changes, &reviewed));
+    Ok((changes, replaced, KeptBy::Layer))
 }
 
 fn sentence(text: &str) -> String {
@@ -433,6 +476,8 @@ pub(crate) struct Panel {
     reset_note: Option<String>,
     /// The Reset confirmation is open.
     confirm_reset: bool,
+    /// The copy of a linked game's folder being made now.
+    copy_job: Option<copy::CopyJob>,
 }
 
 impl Panel {
@@ -445,6 +490,11 @@ impl Panel {
             self.job = None;
             self.reset_note = None;
             self.confirm_reset = false;
+            // A copy for the game that was on screen is not left running
+            // unseen: it is cancelled and keeps nothing.
+            if let Some(job) = self.copy_job.take() {
+                job.cancel();
+            }
         }
         self.focus = next;
     }
@@ -591,21 +641,46 @@ fn show_ready(ui: &mut egui::Ui, ready: &DosBoxReady, state: &mut StandaloneLaun
             );
         }
         Some(linked) => {
-            ui.label(LINKED_EXPLANATION);
-            if let Some(changes) = &linked.changes {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "This game's changes are kept in: {}",
-                        changes.mount.upper.display()
-                    ))
-                    .small()
-                    .color(theme::muted(ui)),
-                );
+            match &linked.kept_by {
+                KeptBy::Layer => {
+                    ui.label(LINKED_EXPLANATION);
+                    if let Some(changes) = &linked.changes {
+                        let how = match changes.mechanism().as_deref() {
+                            Some("bubblewrap-overlay") => " (layered by the sandbox itself)",
+                            Some("unshare-overlay") => {
+                                " (layered by a mount step before the sandbox)"
+                            }
+                            _ => "",
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "This game's changes are kept in: {}{how}",
+                                changes.mount.upper.display()
+                            ))
+                            .small()
+                            .color(theme::muted(ui)),
+                        );
+                    }
+                }
+                KeptBy::Copy(copy) => {
+                    ui.label(COPY_EXPLANATION);
+                    ui.label(
+                        egui::RichText::new(format!("EmuWiz's copy is in: {}", copy.display()))
+                            .small()
+                            .color(theme::muted(ui)),
+                    );
+                }
+                KeptBy::CopyOffered(_) => {}
             }
             if let Some(note) = &state.dosbox.reset_note {
                 ui.label(note);
             }
         }
+    }
+    if let Some(linked) = &ready.linked
+        && let KeptBy::CopyOffered(offer) = &linked.kept_by
+    {
+        return show_copy_offer(ui, ready, linked, offer, state);
     }
     ui.label(format!(
         "{}: {}",
@@ -741,7 +816,72 @@ fn show_ready(ui: &mut egui::Ui, ready: &DosBoxReady, state: &mut StandaloneLaun
     check_again
 }
 
+/// The one-time question on a computer that cannot layer changes over a
+/// linked folder, the running copy's progress with Cancel, and its outcome.
+/// Returns whether to check again (after a finished copy).
+fn show_copy_offer(
+    ui: &mut egui::Ui,
+    ready: &DosBoxReady,
+    linked: &LinkedReady,
+    offer: &archivefs_core::launch::dosbox_folder_copy::CopyOffer,
+    state: &mut StandaloneLaunchState,
+) -> bool {
+    if let Some(job) = &state.dosbox.copy_job {
+        if let Some(outcome) = job.finished() {
+            state.dosbox.copy_job = None;
+            state.dosbox.reset_note = Some(outcome);
+            return true;
+        }
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(job.progress_words());
+        });
+        ui.add(egui::ProgressBar::new(job.fraction()));
+        if ui
+            .button("Cancel")
+            .on_hover_text("Stops the copy. Nothing is kept and the original is not changed.")
+            .clicked()
+        {
+            job.cancel();
+        }
+        return false;
+    }
+    ui.label(offer.sentence());
+    ui.label(
+        "What the game saves or changes then goes into that copy and is there again next time.",
+    );
+    if let Some(refusal) = offer.space_refusal() {
+        widgets::banner(
+            ui,
+            "There is not enough free space for the copy",
+            &sentence(&refusal),
+            widgets::StatusTone::Blocked,
+        );
+        return ui.button("Check again").clicked();
+    }
+    let mut check_again = false;
+    ui.horizontal(|ui| {
+        if ui.button(copy::KEEP_LABEL).clicked()
+            && let Some(overlay) = &linked.changes
+        {
+            state.dosbox.reset_note = None;
+            state.dosbox.copy_job = Some(copy::CopyJob::start(
+                ui.ctx(),
+                overlay.clone(),
+                ready.review.config_path.clone(),
+                copy::live_availability(),
+            ));
+        }
+        check_again = ui.button("Check again").clicked();
+    });
+    check_again
+}
+
+mod copy;
+
 pub(crate) const RESET_LABEL: &str = "Reset this game's changes";
+
+pub(crate) const COPY_EXPLANATION: &str = "This game's folder is linked into your library, so EmuWiz never changes it. This computer cannot layer changes over a linked folder, so the game is played from EmuWiz's own copy of the folder: what the game saves or changes goes into that copy and is there again next time. DOSBox runs in a sandbox and can read and change that copy and nothing else of yours.";
 
 pub(crate) const LINKED_EXPLANATION: &str = "This game's folder is linked into your library, so EmuWiz never changes it. DOSBox runs in a sandbox and sees the folder with a private layer on top: what the game saves or changes is kept by EmuWiz and is there again next time. The game can read this folder and nothing else of yours.";
 

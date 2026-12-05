@@ -73,6 +73,8 @@ exec "$@"
 const RECORD_FILE: &str = "row.txt";
 const JOURNAL_FILE: &str = "journal.log";
 const MECHANISM_FILE: &str = "mechanism.txt";
+/// EmuWiz's kept copy of the game folder (see `dosbox_folder_copy`).
+const COPY_FOLDER: &str = super::dosbox_folder_copy::COPY_FOLDER;
 const STORE_FOLDER: &str = "dos-overlays";
 
 /// The four folders of one mounted layer.
@@ -553,6 +555,18 @@ impl GameOverlay {
     /// Nothing is deleted and the original is not involved. Returns where the
     /// changes went, or `None` when there were none.
     pub fn reset(&self) -> Result<Option<PathBuf>, String> {
+        // A game played from EmuWiz's kept copy of its folder: the copy is
+        // what holds the player's progress, and it is moved aside whole.
+        let copy = self.folder.join(COPY_FOLDER);
+        if std::fs::symlink_metadata(&copy).is_ok_and(|about| about.is_dir()) {
+            journal(&self.folder, "reset requested: moving the kept copy aside")?;
+            let kept = move_aside_for(&copy, COPY_FOLDER, SetAsideReason::Reset)?;
+            journal(
+                &self.folder,
+                &format!("reset: the kept copy was moved to {}", kept.display()),
+            )?;
+            return Ok(Some(kept));
+        }
         if !self.has_changes() {
             return Ok(None);
         }
@@ -569,12 +583,32 @@ impl GameOverlay {
     /// The changes earlier Resets moved aside, newest first.
     #[must_use]
     pub fn earlier(&self) -> Vec<SetAside> {
-        set_aside_in(&self.folder, "upper")
+        let mut found = set_aside_in(&self.folder, "upper");
+        found.extend(set_aside_in(&self.folder, COPY_FOLDER));
+        found.sort_by(|a, b| {
+            b.unix_seconds
+                .cmp(&a.unix_seconds)
+                .then_with(|| b.path.cmp(&a.path))
+        });
+        found
+    }
+
+    /// Whether `earlier` is a moved-aside kept copy of the game folder (not
+    /// a moved-aside layer of changes).
+    fn is_earlier_copy(&self, earlier: &Path) -> bool {
+        set_aside_in(&self.folder, COPY_FOLDER)
+            .iter()
+            .any(|kept| kept.path == earlier)
     }
 
     /// The "Keep" tick on one of [`Self::earlier`].
     pub fn set_kept_by_player(&self, earlier: &Path, kept: bool) -> Result<(), String> {
-        set_kept_by_player(&self.folder, "upper", earlier, kept)
+        let what = if self.is_earlier_copy(earlier) {
+            COPY_FOLDER
+        } else {
+            "upper"
+        };
+        set_kept_by_player(&self.folder, what, earlier, kept)
     }
 
     /// "Use this one again": the game's current changes are moved aside
@@ -588,6 +622,46 @@ impl GameOverlay {
             &self.folder,
             &format!("bringing back {}", earlier.display()),
         )?;
+        let copy = self.folder.join(COPY_FOLDER);
+        let has_copy = std::fs::symlink_metadata(&copy).is_ok();
+        if self.is_earlier_copy(earlier) {
+            // An earlier kept copy of the game folder takes the place of the
+            // current one, which is moved aside first. So is a layer of
+            // changes, should the game have one: one game, one current copy.
+            let aside = if has_copy {
+                Some(move_aside_for(
+                    &copy,
+                    COPY_FOLDER,
+                    SetAsideReason::ReplacedByEarlier,
+                )?)
+            } else if self.has_changes() {
+                let aside = move_aside_for(
+                    &self.mount.upper,
+                    "upper",
+                    SetAsideReason::ReplacedByEarlier,
+                )?;
+                private_folder(&self.mount.upper)?;
+                Some(aside)
+            } else {
+                None
+            };
+            rename_noreplace(earlier, &copy).map_err(|error| {
+                format!("{} could not be brought back: {error}", earlier.display())
+            })?;
+            self.note_mechanism(super::dosbox_folder_copy::WORD)?;
+            return Ok(aside);
+        }
+        // An earlier layer of changes for a game now played from a kept
+        // copy: the copy is moved aside, so the layer is what is played.
+        let copy_aside = if has_copy {
+            Some(move_aside_for(
+                &copy,
+                COPY_FOLDER,
+                SetAsideReason::ReplacedByEarlier,
+            )?)
+        } else {
+            None
+        };
         let aside = if self.has_changes() {
             Some(move_aside_for(
                 &self.mount.upper,
@@ -620,7 +694,7 @@ impl GameOverlay {
                     .map_or_else(|| "(there were none)".into(), |p| p.display().to_string())
             ),
         )?;
-        Ok(aside)
+        Ok(aside.or(copy_aside))
     }
 }
 

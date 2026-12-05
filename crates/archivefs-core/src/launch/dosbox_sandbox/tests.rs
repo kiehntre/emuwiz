@@ -1149,6 +1149,28 @@ fn a_linked_game_binds_the_merged_view_and_never_the_real_folder() {
     expected_own.splice(bind_at..bind_at + 3, layered);
     assert_eq!(own_arguments, expected_own);
 
+    // EmuWiz's kept copy of the game folder (a computer that cannot layer
+    // changes): the unlinked sandbox with the copy as the one writable bind
+    // at the game folder's path. No step before it; the real folder is not
+    // bound at all.
+    let copy = root.join("data/dos-overlays/k/copy");
+    let on_copy = sandboxed_overlay_command_by(
+        &command,
+        &DosBoxHostAccess::none(),
+        Path::new(BWRAP_PATH),
+        &OverlayMount {
+            merged: copy.clone(),
+            ..overlay.clone()
+        },
+        OverlayMechanism::FolderCopy,
+    )
+    .unwrap();
+    assert_eq!(on_copy.executable, PathBuf::from(BWRAP_PATH));
+    let mut expected_copy = plain_arguments.clone();
+    let bind_at = expected_copy.iter().position(|a| a == "--bind").unwrap();
+    expected_copy[bind_at + 1] = copy.to_string_lossy().into_owned();
+    assert_eq!(text(&on_copy.arguments), expected_copy);
+
     // A layer made for another folder is refused.
     let mut other = overlay.clone();
     other.real = root.join("store/Other");

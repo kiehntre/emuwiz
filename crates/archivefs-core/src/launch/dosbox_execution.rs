@@ -37,6 +37,7 @@ use crate::launch::dosbox_command::{
     DosBoxCommand, DosBoxConfigStatus, DosBoxVariant, build_dosbox_command_plan,
     discover_dosbox_config, resolve_dosbox_native_launch_binding_at,
 };
+use crate::launch::dosbox_folder_copy;
 use crate::launch::dosbox_overlay::{
     GameOverlay, OverlayStore, RealFolder, changes_replace_reviewed_file,
 };
@@ -493,26 +494,55 @@ pub(crate) fn launch_linked_dosbox_in(
     }
     let command = preflight_dosbox_launch(request)?;
     probe_sandbox(bwrap).map_err(DosBoxLaunchSpawnError::Sandbox)?;
-    let mechanism = linked_dosbox_mechanism_in(linked, store, bwrap).map_err(refused)?;
     let real = RealFolder::inspect(&now.real).map_err(refused)?;
+    // A game that already has EmuWiz's kept copy of its folder stays on it.
+    let existing = store.existing(&now.row, &real, &request.approval.config_sha256);
+    let kept_copy = existing.as_ref().and_then(dosbox_folder_copy::kept_copy);
+    let mechanism = match &kept_copy {
+        Some(_) => OverlayMechanism::FolderCopy,
+        None => linked_dosbox_mechanism_in(linked, store, bwrap).map_err(|reason| {
+            // Saves that are in a layer are never moved to a copy.
+            if existing.as_ref().is_some_and(GameOverlay::has_changes) {
+                refused(reason)
+            } else {
+                refused(format!(
+                    "{}. {}",
+                    reason.trim_end_matches('.'),
+                    dosbox_folder_copy::HOW_TO
+                ))
+            }
+        })?,
+    };
     let overlay = store
         .open(&now.row, &real, &request.approval.config_sha256)
         .map_err(refused)?;
-    if let Some(reason) = changes_replace_reviewed_file(
-        &overlay,
-        &[&request.approval.config_path, &request.approval.start_file],
-    ) {
-        return Err(refused(reason));
-    }
-    overlay.note_mechanism(mechanism.word()).map_err(refused)?;
-    let prepared = sandboxed_overlay_command_by(
-        &command,
-        &request.host_access,
-        bwrap,
-        &overlay.mount,
-        mechanism,
-    )
-    .map_err(DosBoxLaunchSpawnError::Sandbox)?;
+    let reviewed = [
+        request.approval.config_path.as_path(),
+        request.approval.start_file.as_path(),
+    ];
+    let mount = match kept_copy {
+        Some(copy) => {
+            if let Some(reason) =
+                dosbox_folder_copy::copy_replaces_reviewed_file(&copy, &real.path, &reviewed)
+            {
+                return Err(refused(reason));
+            }
+            crate::launch::dosbox_overlay::OverlayMount {
+                merged: copy,
+                ..overlay.mount.clone()
+            }
+        }
+        None => {
+            if let Some(reason) = changes_replace_reviewed_file(&overlay, &reviewed) {
+                return Err(refused(reason));
+            }
+            overlay.note_mechanism(mechanism.word()).map_err(refused)?;
+            overlay.mount.clone()
+        }
+    };
+    let prepared =
+        sandboxed_overlay_command_by(&command, &request.host_access, bwrap, &mount, mechanism)
+            .map_err(DosBoxLaunchSpawnError::Sandbox)?;
     let watched = process_spawn::spawn_watched_process_closing_fds(&prepared)
         .map_err(DosBoxLaunchSpawnError::Spawn)?;
     Ok(LaunchedDosBoxProcess {

@@ -101,6 +101,7 @@ pub mod dolphin_execution;
 pub mod dosbox_autoexec;
 pub mod dosbox_command;
 pub mod dosbox_execution;
+pub mod dosbox_folder_copy;
 pub mod dosbox_overlay;
 pub mod dosbox_sandbox;
 pub mod dosbox_target;
