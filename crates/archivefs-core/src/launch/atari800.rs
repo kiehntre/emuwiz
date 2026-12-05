@@ -315,14 +315,14 @@ fn atr_envelope_is_valid(h: &[u8], len: u64) -> bool {
     }
     // (declared sector count, data ends on a sector boundary)
     let (sectors, aligned) = match u16::from_le_bytes([h[4], h[5]]) {
-        128 if declared % 128 == 0 => (declared / 128, data % 128 == 0),
-        256 if declared % 256 == 0 => (declared / 256, data % 256 == 0),
+        128 if declared.is_multiple_of(128) => (declared / 128, data.is_multiple_of(128)),
+        256 if declared.is_multiple_of(256) => (declared / 256, data.is_multiple_of(256)),
         256 if declared % 256 == 128 && declared >= 3 * 128 => (
             3 + (declared - 3 * 128) / 256,
             if data <= 3 * 128 {
-                data % 128 == 0
+                data.is_multiple_of(128)
             } else {
-                (data - 3 * 128) % 256 == 0
+                (data - 3 * 128).is_multiple_of(256)
             },
         ),
         _ => return false,

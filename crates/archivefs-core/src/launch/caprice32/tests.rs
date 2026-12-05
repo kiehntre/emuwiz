@@ -724,7 +724,7 @@ fn dsk_signatures_follow_the_cpcemu_prefixes() {
 #[test]
 fn an_older_standard_dsk_plans_and_a_foreign_header_still_does_not() {
     let mut f = Fixture::new(Caprice32MediaFormat::Dsk);
-    let mut set = |f: &mut Fixture, bytes: Vec<u8>| {
+    let set = |f: &mut Fixture, bytes: Vec<u8>| {
         std::fs::write(&f.media.path, &bytes).unwrap();
         f.media.verified_source_sha256 = Sha256::digest(&bytes).into();
     };

@@ -589,7 +589,10 @@ fn real_mesen_acceptance() {
     let evidence = crate::launch::mesen_version::read_embedded_mesen_version(&exe).unwrap();
     let mut roots = MesenProfileDiscoveryRoots::from_environment().unwrap();
     roots.explicit_executables = vec![exe.clone()];
-    crate::launch::mesen_version::apply_version_evidence(&mut roots, &[evidence.clone()]);
+    crate::launch::mesen_version::apply_version_evidence(
+        &mut roots,
+        std::slice::from_ref(&evidence),
+    );
     let profile = crate::patch_manager::discover_mesen_profiles(&roots)
         .profiles
         .into_iter()
