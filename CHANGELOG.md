@@ -15,6 +15,17 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
+- Play history: EmuWiz's record of the games it started (when, on which emulator, how long, how it ended) is now
+  yours to control. It stays on this computer, is on by default, and Settings has a switch to stop recording and a
+  "Clear play history" button that asks first and says how many entries go. It is kept to the newest 1,000 entries.
+  `emuwiz-cli play-history` lists it, and `clear --yes`, `off` and `on` do the same from the command line. Switching
+  it off or clearing it never weakens save protection: the last session of each emulator, and any game still
+  running, are kept for crash detection and recovery. While it is off or after clearing, the Save Continuity page
+  and `continuity sessions` show those sessions by emulator and outcome only, without the game, unless the game is
+  still running or its session needs attention.
+- A library made by a newer EmuWiz can be opened read-only by this and later versions when the newer version
+  records that older ones can still read it (its "minimum reader"); it is never migrated, downgraded or written, and
+  every change is refused with a plain message. Versions installed before this one cannot do this and still refuse.
 - Saturn disc patches can be applied from a game's Disc & ROM evidence: choose an IPS, BPS, UPS or PPF3 patch
   for the data track of a complete CUE set, say which disc number it was made for, check the Preview and
   confirm. EmuWiz copies the whole disc folder to a new `<folder>.patched` folder beside it and patches only

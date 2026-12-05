@@ -22,7 +22,10 @@ use archivefs_core::save_continuity::{
         SAFE_POINT_NOT_VERIFIED, discover,
     },
     model::{DiscoveredSave, InUse},
-    session::{ProcFs, SessionJournal, preceding_session},
+    play_history::{
+        PlayHistory, TitleVisibility, held_snapshots, recovery_available, safety_outcome,
+    },
+    session::{ProcFs, SessionJournal, SessionRecord, preceding_session},
     store::{CaptureOutcome, CaptureReason, SnapshotStore},
     workflow::{capture_request, marks_of, status_lines, timelines, warning_of},
 };
@@ -887,26 +890,22 @@ pub fn run(args: Vec<String>) -> Outcome {
             );
             let settled = journal.reconcile(&ProcFs, continuity_now());
             let sessions = journal.recent(200);
+            let views = session_views(
+                &sessions,
+                &PlayHistory::at(store.root()).title_visibility(),
+                Some(&store),
+            );
+            let values: Vec<&Value> = views.iter().map(|(value, _)| value).collect();
             emit(
                 &options,
                 "sessions",
                 false,
-                json!({ "sessions": sessions, "settled_now": settled.len() }),
+                json!({ "sessions": values, "settled_now": settled.len() }),
                 || {
-                    for session in &sessions {
-                        println!(
-                            "{}  {}  {} ({})  {}",
-                            when(session.requested_unix),
-                            session.game.title,
-                            session.launch.emulator,
-                            session.launch.profile,
-                            session.status_line()
-                        );
-                        for change in &session.save_changes {
-                            println!("      {change:?}");
-                        }
+                    for (_, line) in &views {
+                        println!("{line}");
                     }
-                    println!("{} session(s).", sessions.len());
+                    println!("{} session(s).", views.len());
                 },
             )
         }
@@ -1196,5 +1195,147 @@ fn run_device(options: &Options, rest: &[String]) -> Outcome {
             )
         }
         other => Err(format!("unknown continuity device command {other:?}\n\n{USAGE}").into()),
+    }
+}
+
+/// `continuity sessions`: each session as JSON and as text, following play
+/// history's rule for games (`play_history::TitleVisibility`). A session
+/// whose game is not shown gives its emulator and what it means for save
+/// safety only: no game, content, save names, times or notes.
+fn session_views(
+    sessions: &[SessionRecord],
+    games: &TitleVisibility,
+    store: Option<&SnapshotStore>,
+) -> Vec<(Value, String)> {
+    let held = held_snapshots(store);
+    let shown = games.games_shown(sessions);
+    sessions
+        .iter()
+        .zip(shown)
+        .map(|(session, game_shown)| {
+            let recovery = recovery_available(session, &held);
+            if game_shown {
+                let mut value = json!(session);
+                value["game_shown"] = json!(true);
+                value["recovery_available"] = json!(recovery);
+                let mut line = format!(
+                    "{}  {}  {} ({})  {}",
+                    when(session.requested_unix),
+                    session.game.title,
+                    session.launch.emulator,
+                    session.launch.profile,
+                    session.status_line()
+                );
+                for change in &session.save_changes {
+                    line.push_str(&format!("\n      {change:?}"));
+                }
+                if recovery {
+                    line.push_str("\n      Recovery available");
+                }
+                (value, line)
+            } else {
+                let outcome = safety_outcome(session);
+                let value = json!({
+                    "session_id": session.session_id,
+                    "game_shown": false,
+                    "emulator": session.launch.emulator,
+                    "profile": session.launch.profile,
+                    "outcome": outcome,
+                    "recovery_available": recovery,
+                });
+                let line = format!(
+                    "(game not shown: play history is off or was cleared)  {} ({})  {outcome}{}",
+                    session.launch.emulator,
+                    session.launch.profile,
+                    if recovery { "; recovery available" } else { "" }
+                );
+                (value, line)
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod session_view_tests {
+    use super::*;
+    use archivefs_core::save_continuity::session::{
+        ExitObservation, ProcessTable, SaveMark, SessionGame, SessionLaunch,
+    };
+
+    struct Gone;
+    impl ProcessTable for Gone {
+        fn start_ticks(&self, _pid: u32) -> Option<u64> {
+            None
+        }
+    }
+
+    fn mark() -> SaveMark {
+        SaveMark {
+            save_id: "save-1".into(),
+            label: "Slot 1".into(),
+            content_sha256: "v1".into(),
+            last_changed_unix: None,
+            before_launch: None,
+            folder: None,
+            path: None,
+        }
+    }
+
+    #[test]
+    fn sessions_show_their_game_only_as_play_history_allows() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = SessionJournal::open(dir.path(), "dev").unwrap();
+        let record = journal
+            .request(
+                SessionGame {
+                    title: "Quiet Title".into(),
+                    ..Default::default()
+                },
+                SessionLaunch {
+                    emulator: "DuckStation".into(),
+                    profile: "native".into(),
+                    ..Default::default()
+                },
+                vec![mark()],
+            )
+            .unwrap();
+        journal.mark_started(&record.session_id, 71, &Gone).unwrap();
+        journal
+            .mark_ended(
+                &record.session_id,
+                ExitObservation::Code(0),
+                Some(&[mark()]),
+                &Gone,
+            )
+            .unwrap();
+        let history = PlayHistory::at(dir.path());
+        let view = || {
+            let views = session_views(&journal.recent(200), &history.title_visibility(), None);
+            assert_eq!(views.len(), 1);
+            views.into_iter().next().unwrap()
+        };
+        // On: as before.
+        let (value, line) = view();
+        assert!(line.contains("Quiet Title"), "{line}");
+        assert_eq!(value["game_shown"], json!(true));
+
+        // Off, and after clearing: the outcome, never the game.
+        for step in ["off", "cleared"] {
+            if step == "off" {
+                history.set_enabled(false).unwrap();
+            } else {
+                history.set_enabled(true).unwrap();
+                history.clear().unwrap();
+            }
+            let (value, line) = view();
+            let text = format!("{value} {line}");
+            assert!(!text.contains("Quiet Title"), "{step}: {text}");
+            assert!(
+                line.contains("DuckStation (native)  Shut down cleanly"),
+                "{line}"
+            );
+            assert_eq!(value["outcome"], json!("Shut down cleanly"));
+            assert_eq!(value["game_shown"], json!(false));
+        }
     }
 }

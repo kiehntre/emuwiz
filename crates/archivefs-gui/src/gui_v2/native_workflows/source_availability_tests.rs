@@ -25,7 +25,7 @@ fn selected(path: &Path, deadline: Duration) -> NativeWorkflows {
     let mut workflows = NativeWorkflows::new(egui::Context::default());
     workflows.selected_game = Some(7);
     workflows.selected = Some(path.to_path_buf());
-    workflows.source_check = SourceCheck::with_prober(real_prober(deadline)).into();
+    workflows.source_check = Box::new(SourceCheck::with_prober(real_prober(deadline)).into());
     workflows
 }
 
@@ -148,10 +148,13 @@ fn a_game_on_local_storage_is_never_held_back_by_the_storage_check() {
     let mut workflows = NativeWorkflows::new(egui::Context::default());
     workflows.selected_game = Some(7);
     workflows.selected = Some(path.clone());
-    workflows.source_check = SourceCheck::with_live_classifier(prober).into();
+    workflows.source_check = Box::new(SourceCheck::with_live_classifier(prober).into());
     assert_eq!(workflows.source_gate(Instant::now()), None);
     assert!(!workflows.waiting_for_source);
-    assert_eq!(workflows.launch_page_source(&path), LaunchPageSource::Open);
+    assert_eq!(
+        workflows.launch_page_source(&path, LaunchPress::None),
+        LaunchPageSource::Open
+    );
     assert_eq!(asked.load(Ordering::SeqCst), 0);
 }
 
@@ -217,7 +220,7 @@ fn the_launch_page_refuses_to_launch_from_storage_that_is_not_delivering() {
         });
     let context = egui::Context::default();
     let mut workflows = NativeWorkflows::new(context.clone());
-    workflows.source_check = SourceCheck::with_prober(prober).into();
+    workflows.source_check = Box::new(SourceCheck::with_prober(prober).into());
 
     // Asked when the page is drawn: the launch panel waits for the answer.
     let output = launch_frame(&context, &mut workflows, &path, Vec::new());
@@ -236,7 +239,7 @@ fn the_launch_page_refuses_to_launch_from_storage_that_is_not_delivering() {
     // Refused: every launch button on the page is off and nothing started.
     assert_eq!(workflows.launch_panel_enabled, Some(false));
     assert!(matches!(
-        workflows.launch_page_source(&path),
+        workflows.launch_page_source(&path, LaunchPress::None),
         LaunchPageSource::Refused(_)
     ));
     assert!(!workflows.launch_active());
@@ -375,7 +378,7 @@ fn nothing_of_a_game_is_read_or_checked_until_its_storage_has_answered() {
         });
     let context = egui::Context::default();
     let mut workflows = NativeWorkflows::new(context.clone());
-    workflows.source_check = SourceCheck::with_prober(prober).into();
+    workflows.source_check = Box::new(SourceCheck::with_prober(prober).into());
 
     // Frame after frame while the storage says nothing: the card says what
     // it is waiting for, and each frame returns at once.
@@ -426,7 +429,7 @@ fn storage_that_does_not_answer_says_not_available_with_recheck_and_recovers() {
         });
     let context = egui::Context::default();
     let mut workflows = NativeWorkflows::new(context.clone());
-    workflows.source_check = SourceCheck::with_prober(prober).into();
+    workflows.source_check = Box::new(SourceCheck::with_prober(prober).into());
     let settled = |workflows: &mut NativeWorkflows| {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
@@ -486,13 +489,15 @@ fn storage_that_stops_after_a_good_answer_closes_the_card_and_starts_no_reader()
     let context = egui::Context::default();
     let mut workflows = NativeWorkflows::new(context.clone());
     MOUNT_STOPPED.set(false);
-    workflows.source_check = SourceCheck::with_prober(prober)
-        .with_mount_answer(|_| {
-            MOUNT_STOPPED
-                .get()
-                .then(|| "A background read of this storage has not finished.".to_string())
-        })
-        .into();
+    workflows.source_check = Box::new(
+        SourceCheck::with_prober(prober)
+            .with_mount_answer(|_| {
+                MOUNT_STOPPED
+                    .get()
+                    .then(|| "A background read of this storage has not finished.".to_string())
+            })
+            .into(),
+    );
     let until = Instant::now() + Duration::from_secs(10);
     while project(&mut workflows, &context, &path).headline == "Checking the game's storage" {
         assert!(Instant::now() < until);
@@ -545,4 +550,156 @@ fn storage_that_stops_after_a_good_answer_closes_the_card_and_starts_no_reader()
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+/// A probe that counts its calls and answers as `delivering` says.
+fn switchable() -> (
+    launch_readiness_summary::source_availability::Prober,
+    Arc<AtomicUsize>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let delivering = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (seen, now) = (Arc::clone(&count), Arc::clone(&delivering));
+    let prober: launch_readiness_summary::source_availability::Prober =
+        Arc::new(move |_: &Path| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            archivefs_core::source_availability::ProbeResult {
+                availability: if now.load(Ordering::SeqCst) {
+                    archivefs_core::source_availability::Availability::Available
+                } else {
+                    archivefs_core::source_availability::Availability::AgedOut
+                },
+                storage: Storage::Remote,
+                elapsed: Duration::from_millis(1),
+                bytes_read: 0,
+                reader_ended: true,
+                detail: "synthetic answer".into(),
+            }
+        });
+    (prober, count, delivering)
+}
+
+/// A Launch page whose game has answered once, and whose answer is now
+/// older than Play would take.
+fn launch_page_with_an_expired_answer(
+    path: &Path,
+) -> (
+    egui::Context,
+    NativeWorkflows,
+    Arc<AtomicUsize>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (prober, count, delivering) = switchable();
+    let context = egui::Context::default();
+    let mut workflows = NativeWorkflows::new(context.clone());
+    workflows.launch_test_button = true;
+    workflows.source_check = Box::new(SourceCheck::with_prober(prober).into());
+    let until = Instant::now() + Duration::from_secs(8);
+    while workflows.launch_panel_enabled != Some(true) {
+        assert!(Instant::now() < until, "the first answer never came");
+        launch_frame(&context, &mut workflows, path, Vec::new());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let expired = archivefs_core::source_availability::ProbeResult {
+        availability: archivefs_core::source_availability::Availability::Available,
+        storage: Storage::Remote,
+        elapsed: Duration::from_millis(1),
+        bytes_read: 0,
+        reader_ended: true,
+        detail: "an answer from 30 s ago".into(),
+    };
+    let finished = Instant::now()
+        .checked_sub(Duration::from_secs(30))
+        .expect("a clock this far along");
+    workflows
+        .source_check
+        .borrow_mut()
+        .inject_finished(path, expired, finished);
+    (context, workflows, count, delivering)
+}
+
+fn press_at(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+#[test]
+fn an_open_launch_page_starts_no_probe_as_its_answer_ages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game.bin");
+    std::fs::write(&path, b"synthetic game").unwrap();
+    let (context, mut workflows, count, _) = launch_page_with_an_expired_answer(&path);
+    // Left open, drawn again and again with an answer 30 s old: nothing is
+    // asked, and the launch buttons stay on.
+    for _ in 0..50 {
+        launch_frame(&context, &mut workflows, &path, Vec::new());
+        assert_eq!(workflows.launch_panel_enabled, Some(true));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    launch_frame(&context, &mut workflows, &path, Vec::new());
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "the page asked again by itself"
+    );
+}
+
+#[test]
+fn a_launch_pressed_on_an_expired_answer_checks_first_then_launches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game.bin");
+    std::fs::write(&path, b"synthetic game").unwrap();
+    let (context, mut workflows, count, _) = launch_page_with_an_expired_answer(&path);
+    let output = launch_frame(&context, &mut workflows, &path, Vec::new());
+    let button = text_at(&output, TEST_LAUNCH).expect("the stand-in launch button");
+    // The press asks the storage; nothing is launched on a press.
+    launch_frame(&context, &mut workflows, &path, press_at(button, true));
+    assert_eq!(workflows.test_launches, 0);
+    let until = Instant::now() + Duration::from_secs(8);
+    while count.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < until, "the press did not ask");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    while !matches!(
+        workflows.source_check.borrow_mut().poll(&path, None),
+        launch_readiness_summary::source_availability::Answer::Known(_)
+    ) {
+        assert!(Instant::now() < until, "no answer");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Answered: the release launches.
+    launch_frame(&context, &mut workflows, &path, press_at(button, false));
+    assert_eq!(workflows.test_launches, 1);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_launch_pressed_on_an_expired_answer_is_refused_when_the_storage_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game.bin");
+    std::fs::write(&path, b"synthetic game").unwrap();
+    let (context, mut workflows, count, delivering) = launch_page_with_an_expired_answer(&path);
+    let output = launch_frame(&context, &mut workflows, &path, Vec::new());
+    let button = text_at(&output, TEST_LAUNCH).expect("the stand-in launch button");
+    delivering.store(false, Ordering::SeqCst);
+    launch_frame(&context, &mut workflows, &path, press_at(button, true));
+    let until = Instant::now() + Duration::from_secs(8);
+    while count.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < until, "the press did not ask");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let output = launch_frame(&context, &mut workflows, &path, press_at(button, false));
+    assert_eq!(workflows.test_launches, 0);
+    assert_eq!(workflows.launch_panel_enabled, Some(false));
+    assert!(text_at(&output, "Not available right now").is_some());
 }
