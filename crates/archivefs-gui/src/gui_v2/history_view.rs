@@ -942,7 +942,9 @@ pub(super) struct HistoryViewState {
     pub confirm_undo: Option<String>,
     /// For the export being confirmed: what Undo would do with ES-DE's game
     /// list, read once when the confirmation opens.
-    pub game_list_preview: Option<(String, Result<Option<String>, String>)>,
+    /// Library Undo previews already asked for while the confirm window is
+    /// open, so a refused or cancelled one is not asked for again each frame.
+    pub game_list_requested: std::collections::BTreeSet<String>,
     /// Session-only links to the existing Activity results, by receipt id.
     pub undo_attempts: BTreeMap<String, u64>,
     /// Why the last confirmed Undo did not start, until the next attempt.
@@ -982,7 +984,7 @@ fn is_retrodeck_export(transaction: &RenameTransaction) -> bool {
         .keys()
         .any(|key| key.starts_with("retrodeck_"))
 }
-const GAME_LIST_UNREADABLE: &str = "ES-DE's game list cannot be checked safely right now, so Undo is not offered: undoing the links alone could leave ES-DE pointing at nothing. Nothing has been changed; try again once the list below can be read.";
+use crate::playing_library_page::GAME_LIST_UNREADABLE;
 const MAME_UNDO_NOT_NOW: &str = "Undo could not be opened: another arcade job is running, or nothing this rebuild made is left to reverse. Nothing was changed.";
 const ORGANISATION_UNDO_RECHECK: &str = "Each file is checked again before it is moved back; anything that changed since is left alone and reported.";
 const ORGANISATION_UNDO_BUSY: &str = "Another organise or rename job is still running. Undo can start when it has finished; nothing was changed.";
@@ -1652,29 +1654,30 @@ impl super::App {
             let retrodeck = library_index
                 .and_then(|index| self.playing_library_history.get(index))
                 .is_some_and(is_retrodeck_export);
+            // The same plan the Undo carries out, read-only, prepared in the
+            // background so storage that stalls cannot freeze this window.
             if let Some(index) = library_index
-                && view
-                    .game_list_preview
-                    .as_ref()
-                    .is_none_or(|(previewed, _)| *previewed != id)
+                && self.playing_library.undo_review_for(&id).is_none()
+                && !view.game_list_requested.contains(&id)
             {
-                // The same plan the Undo carries out, read-only.
-                let preview = if retrodeck {
-                    self.playing_library.retrodeck_undo_preview(&id).map(Some)
-                } else {
-                    self.playing_library
-                        .esde_undo_preview(&self.playing_library_history[index])
-                };
-                view.game_list_preview = Some((id.clone(), preview));
+                view.game_list_requested.insert(id.clone());
+                let transaction = self.playing_library_history[index].clone();
+                self.request_undo_preview(
+                    if retrodeck {
+                        crate::playing_library_page::UndoTarget::RetroDeck
+                    } else {
+                        crate::playing_library_page::UndoTarget::Linked
+                    },
+                    Some(transaction),
+                );
             }
-            let game_list = view
-                .game_list_preview
-                .as_ref()
-                .filter(|(previewed, _)| *previewed == id && library_index.is_some())
-                .map(|(_, preview)| preview.clone());
+            let game_list = library_index
+                .and_then(|_| self.playing_library.undo_review_for(&id))
+                .cloned();
             if repair_index.is_some() || library_index.is_some() {
                 let mut confirmed = false;
                 let mut cancelled = false;
+                let mut recheck = false;
                 egui::Window::new("Confirm undo")
                 .collapsible(false)
                 .resizable(false)
@@ -1689,24 +1692,45 @@ impl super::App {
                         "EmuWiz will re-verify the quarantined files and restore them to their original locations. If anything changed unexpectedly it will refuse and tell you why."
                     });
                     // Preview of the game-list half: what goes, what stays.
+                    use crate::playing_library_page::UndoReviewState;
                     let game_list_blocked = match &game_list {
-                        Some(Ok(Some(preview))) => {
+                        Some(UndoReviewState::Ready { text: Ok(preview), not_checked, .. }) => {
                             ui.label(preview);
+                            if *not_checked {
+                                ui.colored_label(
+                                    ui.visuals().warn_fg_color,
+                                    crate::playing_library_page::UNDO_PREVIEW_NOT_CHECKED,
+                                );
+                                if ui.button("Recheck").clicked() {
+                                    recheck = true;
+                                }
+                            }
                             false
                         }
-                        Some(Err(error)) => {
-                            ui.colored_label(
-                                ui.visuals().warn_fg_color,
-                                // RetroDECK's own preview already says why.
-                                if retrodeck {
-                                    error.clone()
-                                } else {
-                                    format!("{GAME_LIST_UNREADABLE} ({error})")
-                                },
-                            );
+                        Some(UndoReviewState::Ready { text: Err(error), .. }) => {
+                            ui.colored_label(ui.visuals().warn_fg_color, error.clone());
+                            if ui.button("Recheck").clicked() {
+                                recheck = true;
+                            }
                             true
                         }
-                        _ => false,
+                        Some(UndoReviewState::Preparing) => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spinner();
+                                ui.label(crate::playing_library_page::UNDO_PREVIEW_PREPARING);
+                            });
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                            true
+                        }
+                        // A library Undo is offered only once its preview is
+                        // ready; if it was closed elsewhere, ask again here.
+                        None if library_index.is_some() => {
+                            if ui.button("Check again").clicked() {
+                                recheck = true;
+                            }
+                            true
+                        }
+                        None => false,
                     };
                     let undo_running = self.undo_job.is_some();
                     if undo_running {
@@ -1722,6 +1746,17 @@ impl super::App {
                         cancelled = true;
                     }
                 });
+                if recheck && let Some(index) = library_index {
+                    let transaction = self.playing_library_history[index].clone();
+                    self.request_undo_preview(
+                        if retrodeck {
+                            crate::playing_library_page::UndoTarget::RetroDeck
+                        } else {
+                            crate::playing_library_page::UndoTarget::Linked
+                        },
+                        Some(transaction),
+                    );
+                }
                 if confirmed {
                     if self.playing_library_job.is_some() {
                         view.confirm_undo = None;
@@ -1729,7 +1764,7 @@ impl super::App {
                         return;
                     }
                     view.confirm_undo = None;
-                    view.game_list_preview = None;
+                    view.game_list_requested.remove(&id);
                     self.undo_confirm = None;
                     self.history_view = view;
                     if repair_index.is_some() {
@@ -1755,7 +1790,10 @@ impl super::App {
                 }
                 if cancelled {
                     view.confirm_undo = None;
-                    view.game_list_preview = None;
+                    view.game_list_requested.remove(&id);
+                    if self.playing_library.undo_review_for(&id).is_some() {
+                        self.cancel_undo_preview();
+                    }
                 }
             }
         }

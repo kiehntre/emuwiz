@@ -94,21 +94,23 @@ impl PlayingLibraryPageState {
         self.esde_undo_summary = None;
     }
 
-    /// What Undo of this RetroDECK operation would remove and keep,
-    /// read-only (History's preview). `Err`: Undo is not offered.
-    pub(crate) fn retrodeck_undo_preview(&self, id: &str) -> Result<String, String> {
-        operation::restore_preview(&self.journal_dir, id)
-    }
-
     pub(crate) fn rollback_retrodeck(&mut self) {
         self.esde_undo_summary = None;
-        self.undo_review = None;
         let Some(id) = self.retrodeck_selected_id.clone() else {
             self.retrodeck_error =
                 Some("Recovery needs review: select the original combined RetroDECK receipt; legacy link-only evidence cannot authorize metadata rollback.".into());
             return;
         };
-        match operation::restore(&self.journal_dir, &id, &AtomicBool::new(false)) {
+        // Checked again now; whatever the preview kept is kept too.
+        let also_keep = self.preview_keep_for(&id);
+        self.undo_review = None;
+        match operation::restore_with(
+            &self.journal_dir,
+            &id,
+            &AtomicBool::new(false),
+            super::game_file_reader(),
+            &also_keep,
+        ) {
             Ok(outcome) => {
                 // Restored, or partly undone (Completed): its detail says
                 // what was removed and kept; it is a result, not an error.

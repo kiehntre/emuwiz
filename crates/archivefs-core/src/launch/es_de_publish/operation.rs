@@ -409,6 +409,8 @@ pub fn apply(
             &receipt.links.transaction_id,
             &AtomicBool::new(false),
             detail,
+            &DirectReader,
+            &Default::default(),
         );
     }
     checkpoint(
@@ -433,6 +435,8 @@ pub fn apply(
             &receipt.links.transaction_id,
             &AtomicBool::new(false),
             detail,
+            &DirectReader,
+            &Default::default(),
         );
     }
     Ok(OperationOutcome {
@@ -445,7 +449,21 @@ pub fn apply(
 /// Explicit Undo/recovery: metadata first, then confined link rollback. Never
 /// proceeds past a metadata conflict. Interrupted reverse stages are retryable.
 pub fn restore(dir: &Path, id: &str, cancel: &AtomicBool) -> Result<OperationOutcome, String> {
-    restore_inner(dir, id, cancel, None)
+    restore_inner(dir, id, cancel, None, &DirectReader, &Default::default())
+}
+
+/// [`restore`] reading game lists and sheets through `reader` (the GUI's
+/// bounded reader), and keeping `also_keep` too: the links the person's
+/// preview said would stay, so a preview that is out of date can never lead
+/// to removing more than it showed. Everything is checked again here.
+pub fn restore_with(
+    dir: &Path,
+    id: &str,
+    cancel: &AtomicBool,
+    reader: &dyn GameFileReader,
+    also_keep: &std::collections::BTreeSet<PathBuf>,
+) -> Result<OperationOutcome, String> {
+    restore_inner(dir, id, cancel, None, reader, also_keep)
 }
 
 fn restore_inner(
@@ -453,6 +471,8 @@ fn restore_inner(
     id: &str,
     cancel: &AtomicBool,
     failure_detail: Option<String>,
+    reader: &dyn GameFileReader,
+    also_keep: &std::collections::BTreeSet<PathBuf>,
 ) -> Result<OperationOutcome, String> {
     let (receipt, _, _) = load(dir, id)?;
     let (path, _, _) = paths(dir, id)?;
@@ -493,7 +513,7 @@ fn restore_inner(
     // whole list is put back, as before. Changed since, by ES-DE or by the
     // person: only the entries EmuWiz added and nobody changed are taken
     // out, and every link the list still points at stays (owner 2026-12-04).
-    let selective = match selective_metadata_undo(dir, &receipt, &transaction, true) {
+    let selective = match selective_metadata_undo(dir, &receipt, &transaction, true, reader) {
         Ok(selective) => selective,
         Err(error) => {
             let detail = Some(error.to_string());
@@ -557,9 +577,9 @@ fn restore_inner(
         ]
     }));
     operation_hook("before_link_rollback", &metadata.gamelist_path);
-    let keep = selective
+    let keep: std::collections::BTreeSet<PathBuf> = selective
         .as_ref()
-        .map(|selective| selective.keep.clone())
+        .map(|selective| selective.keep.union(also_keep).cloned().collect())
         .unwrap_or_default();
     let result = if keep.is_empty() {
         rollback_retrodeck_links(&mut transaction, dir, cancel, &trusted)
@@ -621,8 +641,12 @@ struct SelectiveUndo {
     removed: usize,
     changed: usize,
     keep: std::collections::BTreeSet<PathBuf>,
-    /// Kept sheets that could not be read: their whole folder was kept.
-    unreadable_sheets: Vec<PathBuf>,
+    /// Kept sheets that could not be read (and why): their whole folder was
+    /// kept.
+    unreadable_sheets: Vec<(PathBuf, String)>,
+    /// Other game lists that could not be checked: links they could point
+    /// at were kept.
+    unchecked: Vec<PathBuf>,
 }
 
 impl SelectiveUndo {
@@ -685,7 +709,7 @@ impl SelectiveUndo {
                 "; every link beside {} kept too, because it could not be read to see which files it needs",
                 self.unreadable_sheets
                     .iter()
-                    .map(|sheet| {
+                    .map(|(sheet, _)| {
                         sheet
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
@@ -693,6 +717,13 @@ impl SelectiveUndo {
                     })
                     .collect::<Vec<_>>()
                     .join(", ")
+            ));
+        }
+        for list in &self.unchecked {
+            text.push_str(&format!(
+                "; ES-DE's list {} could not be checked, so links it could point at {} kept",
+                list.display(),
+                if done { "were" } else { "will be" },
             ));
         }
         text.push_str(if done {
@@ -708,14 +739,42 @@ impl SelectiveUndo {
 /// read-only: the same plan the Undo carries out. `Err` when the list
 /// cannot be checked safely, in which case Undo is not offered.
 pub fn restore_preview(dir: &Path, id: &str) -> Result<String, String> {
+    restore_preview_with(dir, id, &DirectReader).map(|plan| plan.text)
+}
+
+/// What a RetroDECK Undo would do, from [`restore_preview_with`].
+#[derive(Debug, Clone)]
+pub struct RestorePlan {
+    pub text: String,
+    /// The links it would keep: passed back to [`restore_with`] so Undo
+    /// keeps at least these.
+    pub keep: std::collections::BTreeSet<PathBuf>,
+    /// Something could not be checked (its links are kept): a Recheck may
+    /// free more.
+    pub not_checked: bool,
+}
+
+/// [`restore_preview`] through `reader`.
+pub fn restore_preview_with(
+    dir: &Path,
+    id: &str,
+    reader: &dyn GameFileReader,
+) -> Result<RestorePlan, String> {
     let (receipt, _, _) = load(dir, id)?;
     let transaction = bound_transaction(dir, &receipt)?;
-    match selective_metadata_undo(dir, &receipt, &transaction, false) {
-        Ok(Some(selective)) => Ok(selective.describe(false)),
-        Ok(None) => Ok(
-            "ES-DE's game list has not been changed since this export, so it goes back to exactly how it was before, and the export's links are removed."
+    match selective_metadata_undo(dir, &receipt, &transaction, false, reader) {
+        Ok(Some(selective)) => Ok(RestorePlan {
+            text: selective.describe(false),
+            not_checked: !selective.unreadable_sheets.is_empty()
+                || !selective.unchecked.is_empty(),
+            keep: selective.keep,
+        }),
+        Ok(None) => Ok(RestorePlan {
+            text: "ES-DE's game list has not been changed since this export, so it goes back to exactly how it was before, and the export's links are removed."
                 .into(),
-        ),
+            keep: Default::default(),
+            not_checked: false,
+        }),
         Err(error) => Err(format!(
             "ES-DE's game list cannot be checked safely ({error}). Undo is not offered; nothing has been changed."
         )),
@@ -735,6 +794,7 @@ fn selective_metadata_undo(
     receipt: &Receipt,
     transaction: &RenameTransaction,
     apply: bool,
+    reader: &dyn GameFileReader,
 ) -> Result<Option<SelectiveUndo>, EsDePublicationError> {
     let metadata = &receipt.metadata;
     let path = &metadata.gamelist_path;
@@ -770,7 +830,7 @@ fn selective_metadata_undo(
     // The other system lists of the same ES-DE (RetroDECK's) can list the
     // same links; one that cannot be checked keeps what it could point at.
     for sibling in super::removal::sibling_gamelists(path)? {
-        references.extend(es_de_gamelist_references(&sibling, None)?);
+        references.extend(es_de_gamelist_references(&sibling, None, reader)?);
     }
     // Every link that may still exist, so a retried Undo (a link left
     // RollbackFailed) is checked against the list like any other.
@@ -794,12 +854,14 @@ fn selective_metadata_undo(
             .map(|link| link.to_path_buf())
             .collect(),
         &live,
+        reader,
     );
     Ok(Some(SelectiveUndo {
         removed: removal.removed.len(),
         changed: removal.changed_since.len(),
         keep,
         unreadable_sheets,
+        unchecked: references.unchecked_lists(),
     }))
 }
 

@@ -125,7 +125,7 @@ fn retrodeck_campaign_genuine_preview_block_confirmation_completion_uptodate_and
         action,
         Some(PlayingLibraryPageAction::RequestUndo(UndoTarget::RetroDeck))
     ));
-    restart.request_undo(UndoTarget::RetroDeck);
+    restart.preview_undo_now(UndoTarget::RetroDeck);
     let (_, action) = campaign_click(&ctx, &mut restart, "Undo now");
     assert!(matches!(
         action,
@@ -164,9 +164,13 @@ fn retrodeck_campaign_unreadable_list_keeps_links_and_recovery_available() {
         .gamelist_path
         .clone();
     std::fs::write(&gamelist, "<gameList><game>").unwrap();
-    state.request_undo(UndoTarget::RetroDeck);
+    state.preview_undo_now(UndoTarget::RetroDeck);
     assert!(
-        state.undo_review(UndoTarget::RetroDeck).unwrap().is_err(),
+        state
+            .undo_review(UndoTarget::RetroDeck)
+            .and_then(|review| review.ready_text())
+            .unwrap()
+            .is_err(),
         "no Undo offered"
     );
     state.rollback_retrodeck();

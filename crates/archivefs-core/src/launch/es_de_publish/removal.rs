@@ -411,57 +411,16 @@ pub struct EsDeGamelistReferences {
 #[derive(Debug, Clone)]
 struct UncheckedList {
     path: PathBuf,
-    /// Its raw text, lowercased, as written and with XML escapes decoded,
-    /// when it could be read.
-    text: Option<(String, String)>,
-    /// Its system's ROM folder, when known.
-    rom_root: Option<PathBuf>,
-    /// Its system's name: the folder the list is in.
-    system: Option<String>,
 }
 
 impl UncheckedList {
-    /// Whether this list could reference `link`. A name or stem match is a
-    /// reason to keep, never proof of independence; so is the link being in
-    /// this system's ROM folder (or, when that is unknown, in any folder
-    /// named after the system). Only a link elsewhere whose name and stem
-    /// the list does not contain is taken as independent of it.
-    fn could_reference(&self, link: &Path) -> bool {
-        let (Some(name), Some(stem)) = (
-            link.file_name().and_then(|name| name.to_str()),
-            link.file_stem().and_then(|stem| stem.to_str()),
-        ) else {
-            // A name that is not text cannot be searched for: keep it.
-            return true;
-        };
-        if let Some((raw, decoded)) = &self.text {
-            let spellings = [
-                name.to_lowercase(),
-                stem.to_lowercase(),
-                quick_xml::escape::escape(name).to_lowercase(),
-                quick_xml::escape::escape(stem).to_lowercase(),
-            ];
-            if spellings
-                .iter()
-                .filter(|spelling| !spelling.is_empty())
-                .any(|spelling| {
-                    raw.contains(spelling.as_str()) || decoded.contains(spelling.as_str())
-                })
-            {
-                return true;
-            }
-        }
-        match (&self.rom_root, &self.system) {
-            (Some(root), _) => link.starts_with(root),
-            (None, Some(system)) => link.ancestors().skip(1).any(|folder| {
-                folder
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.eq_ignore_ascii_case(system))
-            }),
-            // Nothing is known about where it points: keep everything.
-            (None, None) => true,
-        }
+    /// Whether this list could reference `link`: always. Owner (2026-12-04):
+    /// a list that cannot be read, or is not understood, may hold absolute
+    /// or relative paths leading anywhere; a different folder, or a name not
+    /// found in its text, is no proof of independence. Every link is kept
+    /// until the list can be checked again.
+    fn could_reference(&self, _link: &Path) -> bool {
+        true
     }
 }
 
@@ -554,6 +513,54 @@ fn references_in(
     Ok(references)
 }
 
+/// What a bounded read of one file gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedRead {
+    /// The whole file, no larger than the limit asked for.
+    Bytes(Vec<u8>),
+    /// It could not be read in time or at all (storage stalled or offline,
+    /// unreadable, larger than the limit). What it would show stays unknown,
+    /// so whatever it could concern is kept. The text says why, for the
+    /// person.
+    NotChecked(String),
+    /// Like `NotChecked`, but because too many earlier reads are still stuck
+    /// on storage that does not answer: worth a Recheck once they finish.
+    Busy(String),
+}
+
+/// How Undo reads game lists and sheets. The GUI passes the shared bounded
+/// reader (a stalled archive mount can never hold it up); tests and local
+/// callers read directly.
+pub trait GameFileReader: Sync {
+    fn read_bounded(&self, path: &Path, max_bytes: u64) -> BoundedRead;
+}
+
+/// Reads directly, for files known to be local and for tests.
+pub struct DirectReader;
+
+impl GameFileReader for DirectReader {
+    fn read_bounded(&self, path: &Path, max_bytes: u64) -> BoundedRead {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        match fs::File::open(path).and_then(|file| {
+            file.take(max_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+        }) {
+            Ok(_) if bytes.len() as u64 > max_bytes => {
+                BoundedRead::NotChecked("too large to check".into())
+            }
+            Ok(_) => BoundedRead::Bytes(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                BoundedRead::NotChecked("not found".into())
+            }
+            Err(error) => BoundedRead::NotChecked(format!("could not be read: {error}")),
+        }
+    }
+}
+
+/// The largest game list Undo reads (as when publishing).
+pub const GAMELIST_READ_MAX: u64 = 16 * 1024 * 1024;
+
 /// Sheets that name the other files of a game (tracks, discs).
 const SHEET_EXTENSIONS: [&str; 5] = ["cue", "gdi", "m3u", "ccd", "toc"];
 const SHEET_MAX_BYTES: u64 = 1024 * 1024;
@@ -571,8 +578,8 @@ const SHEET_MAX_BYTES: u64 = 1024 * 1024;
 pub fn with_companions(
     keep: std::collections::BTreeSet<PathBuf>,
     candidates: &[&Path],
-) -> (std::collections::BTreeSet<PathBuf>, Vec<PathBuf>) {
-    use std::io::Read;
+    reader: &dyn GameFileReader,
+) -> (std::collections::BTreeSet<PathBuf>, Vec<(PathBuf, String)>) {
     let mut keep = keep;
     let mut unreadable = Vec::new();
     let mut pending: Vec<PathBuf> = keep.iter().cloned().collect();
@@ -598,11 +605,14 @@ pub fn with_companions(
         if !is_sheet {
             continue;
         }
-        let mut bytes = Vec::new();
-        let read = fs::File::open(&sheet)
-            .and_then(|file| file.take(SHEET_MAX_BYTES + 1).read_to_end(&mut bytes));
-        if read.is_err() || bytes.len() as u64 > SHEET_MAX_BYTES {
-            unreadable.push(sheet.clone());
+        let bytes = match reader.read_bounded(&sheet, SHEET_MAX_BYTES) {
+            BoundedRead::Bytes(bytes) => Some(bytes),
+            BoundedRead::NotChecked(why) | BoundedRead::Busy(why) => {
+                unreadable.push((sheet.clone(), why));
+                None
+            }
+        };
+        let Some(bytes) = bytes else {
             for candidate in candidates {
                 if !keep.contains(*candidate) && candidate.parent() == sheet.parent() {
                     keep.insert(candidate.to_path_buf());
@@ -610,7 +620,7 @@ pub fn with_companions(
                 }
             }
             continue;
-        }
+        };
         let text = String::from_utf8_lossy(&bytes).to_lowercase();
         for candidate in candidates {
             if keep.contains(*candidate) || candidate.parent() != sheet.parent() {
@@ -655,34 +665,32 @@ pub(super) fn entries_added(
 pub fn es_de_gamelist_references(
     gamelist_path: &Path,
     rom_root: Option<&Path>,
+    reader: &dyn GameFileReader,
 ) -> Result<EsDeGamelistReferences, EsDePublicationError> {
-    let unchecked = |text: Option<String>| EsDeGamelistReferences {
+    let unchecked = || EsDeGamelistReferences {
         unchecked: vec![UncheckedList {
             path: gamelist_path.to_path_buf(),
-            text: text.map(|text| {
-                let decoded = quick_xml::escape::unescape(&text)
-                    .map(|decoded| decoded.to_lowercase())
-                    .unwrap_or_default();
-                (text.to_lowercase(), decoded)
-            }),
-            rom_root: rom_root.map(Path::to_path_buf),
-            system: gamelist_path
-                .parent()
-                .and_then(|folder| folder.file_name())
-                .and_then(|name| name.to_str())
-                .map(str::to_string),
         }],
         ..Default::default()
     };
-    // A list that cannot be read, or is not understood, does not stop the
-    // Undo: it keeps every link it could reference instead.
-    match read_current(gamelist_path) {
-        Ok(Some(text)) => {
-            Ok(references_in(&text, gamelist_path, rom_root)
-                .unwrap_or_else(|_| unchecked(Some(text))))
-        }
-        Ok(None) => Ok(EsDeGamelistReferences::default()),
-        Err(_) => Ok(unchecked(None)),
+    // A list that cannot be read in time, or is not understood, does not
+    // stop the Undo: every link it could reference (any) is kept instead,
+    // and the rest of the Undo goes on. A list that does not exist points
+    // at nothing.
+    if let Err(error) = fs::symlink_metadata(gamelist_path)
+        && error.kind() == std::io::ErrorKind::NotFound
+    {
+        return Ok(EsDeGamelistReferences::default());
+    }
+    match reader.read_bounded(gamelist_path, GAMELIST_READ_MAX) {
+        // Bytes that are not text cannot be searched faithfully: unread.
+        BoundedRead::Bytes(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => {
+                Ok(references_in(&text, gamelist_path, rom_root).unwrap_or_else(|_| unchecked()))
+            }
+            Err(_) => Ok(unchecked()),
+        },
+        BoundedRead::NotChecked(_) | BoundedRead::Busy(_) => Ok(unchecked()),
     }
 }
 
@@ -991,14 +999,14 @@ mod tests {
             "<gameList><game><path>./Mine.chd</path></game><game><path>/abs/Other.chd</path></game><game><path>~/x/Far.chd</path></game></gameList>",
         )
         .unwrap();
-        let references = es_de_gamelist_references(&list, Some(&roms)).unwrap();
+        let references = es_de_gamelist_references(&list, Some(&roms), &DirectReader).unwrap();
         assert!(references.references(&link));
         assert!(references.references(Path::new("/abs/Other.chd")));
         // Not resolvable: any link of that name counts as referenced.
         assert!(references.references(Path::new("/links/Far.chd")));
         assert!(!references.references(Path::new("/links/Free.chd")));
         // Without the ROM folder, a relative entry still protects by name.
-        let without_root = es_de_gamelist_references(&list, None).unwrap();
+        let without_root = es_de_gamelist_references(&list, None, &DirectReader).unwrap();
         assert!(without_root.references(&link));
         // The same link through another spelling of its folder.
         let alias = dir.path().join("alias");
@@ -1012,13 +1020,13 @@ mod tests {
         )
         .unwrap();
         assert!(
-            es_de_gamelist_references(&list, None)
+            es_de_gamelist_references(&list, None, &DirectReader)
                 .unwrap()
                 .references(&link)
         );
         // A missing list points at nothing.
         assert!(
-            !es_de_gamelist_references(&dir.path().join("none.xml"), None)
+            !es_de_gamelist_references(&dir.path().join("none.xml"), None, &DirectReader)
                 .unwrap()
                 .references(&link)
         );
@@ -1058,7 +1066,8 @@ mod tests {
             all.push(links.join(name));
         }
         let candidates: Vec<&Path> = all.iter().map(PathBuf::as_path).collect();
-        let (kept, unreadable) = with_companions([links.join("Game.m3u")].into(), &candidates);
+        let (kept, unreadable) =
+            with_companions([links.join("Game.m3u")].into(), &candidates, &DirectReader);
         assert!(unreadable.is_empty());
         let names: Vec<_> = kept
             .iter()
@@ -1075,7 +1084,8 @@ mod tests {
             ]
         );
         // A plain game file names nothing.
-        let (alone, _) = with_companions([links.join("Other.bin")].into(), &candidates);
+        let (alone, _) =
+            with_companions([links.join("Other.bin")].into(), &candidates, &DirectReader);
         assert_eq!(alone.len(), 1);
     }
 
@@ -1103,8 +1113,10 @@ mod tests {
             elsewhere.join("Unrelated.bin"),
         ];
         let candidates: Vec<&Path> = all.iter().map(PathBuf::as_path).collect();
-        let (kept, unreadable) = with_companions([links.join("Game.cue")].into(), &candidates);
-        assert_eq!(unreadable, [links.join("Game.cue")]);
+        let (kept, unreadable) =
+            with_companions([links.join("Game.cue")].into(), &candidates, &DirectReader);
+        assert_eq!(unreadable.len(), 1);
+        assert_eq!(unreadable[0].0, links.join("Game.cue"));
         assert_eq!(kept.len(), 3, "{kept:?}");
         assert!(!kept.contains(&elsewhere.join("Unrelated.bin")));
     }
@@ -1114,7 +1126,7 @@ mod tests {
     // stop, and never a reason to treat its links as free: any link whose
     // name appears in it, as written or XML-escaped, is referenced.
     #[test]
-    fn a_list_that_cannot_be_parsed_keeps_every_link_it_names() {
+    fn a_list_that_cannot_be_parsed_keeps_every_link() {
         let dir = tempfile::tempdir().unwrap();
         let list = dir.path().join("gamelist.xml");
         fs::write(
@@ -1122,48 +1134,63 @@ mod tests {
             "<?xml version=\"1.0\"?>\n<alternativeEmulator>\n\t<label>Beetle PSX</label>\n</alternativeEmulator>\n<gameList>\n\t<game>\n\t\t<path>./Tom &amp; Jerry.chd</path>\n\t\t<name>Tom</name>\n\t</game>\n</gameList>\n",
         )
         .unwrap();
-        let references = es_de_gamelist_references(&list, None).unwrap();
+        let references = es_de_gamelist_references(&list, None, &DirectReader).unwrap();
         assert_eq!(references.unchecked_lists(), [list.clone()]);
-        // Named in it (as written, escaped, or by stem): kept anywhere.
+        // Not understood: no link is taken as independent of it, wherever
+        // it is and whether or not its text names it.
         assert!(references.references(Path::new("/links/nes/Tom & Jerry.chd")));
-        assert!(references.references(Path::new("/links/nes/TOM & JERRY.CHD")));
-        assert!(references.references(Path::new("/links/nes/Tom & Jerry.cue")));
-        // In a folder named after its system (the list's folder): kept, as
-        // a relative path or alternative name could still point at it.
-        let system = list
-            .parent()
-            .unwrap()
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert!(references.references(&Path::new("/links").join(system).join("Other.chd")));
+        assert!(references.references(Path::new("/zz9/qq8/Other.chd")));
         assert_eq!(
-            references.unchecked_reason(Path::new("/links/nes/Tom & Jerry.chd")),
+            references.unchecked_reason(Path::new("/zz9/qq8/Other.chd")),
             Some(list.as_path())
         );
-        // Another system's folder, not named in it: provably independent.
-        assert!(!references.references(Path::new("/links/nes/Other.chd")));
         assert!(!references.checked_references(Path::new("/links/nes/Tom & Jerry.chd")));
     }
 
-    // Owner point 5 (2026-12-04): a list that cannot be read at all does not
-    // stop the Undo; it keeps every link in its system's ROM folder (when
-    // known) and nothing is taken from its name alone.
+    // Owner (2026-12-04): a list that cannot be read at all could point
+    // anywhere, by an absolute or relative path: a different system's folder
+    // proves nothing, so every link is kept.
     #[test]
-    fn a_list_that_cannot_be_read_keeps_every_link_in_its_system_folder() {
+    fn a_list_that_cannot_be_read_keeps_links_in_other_systems_folders() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("gamelists/psx");
         fs::create_dir_all(&folder).unwrap();
-        // A directory where the list should be: reading it fails.
         let list = folder.join("gamelist.xml");
-        fs::create_dir(&list).unwrap();
         let root = dir.path().join("roms/psx");
-        let references = es_de_gamelist_references(&list, Some(&root)).unwrap();
-        assert_eq!(references.unchecked_lists(), [list.clone()]);
-        assert!(references.references(&root.join("Any.chd")));
-        assert!(references.references(&root.join("multi/Disc 1.cue")));
-        assert!(!references.references(&dir.path().join("roms/nes/Any.nes")));
+        let elsewhere = dir.path().join("roms/nes/Any.nes");
+        fs::write(
+            &list,
+            format!(
+                "<gameList><game><path>{}</path></game></gameList>",
+                elsewhere.display()
+            ),
+        )
+        .unwrap();
+        // While it can be read, it names the link in another system's folder.
+        let readable = es_de_gamelist_references(&list, Some(&root), &DirectReader).unwrap();
+        assert!(readable.checked_references(&elsewhere));
+        // Then it cannot be read (storage stalled, offline, unreadable):
+        struct Stalled;
+        impl GameFileReader for Stalled {
+            fn read_bounded(&self, _: &Path, _: u64) -> BoundedRead {
+                BoundedRead::NotChecked("its storage did not answer in time".into())
+            }
+        }
+        let unread = es_de_gamelist_references(&list, Some(&root), &Stalled).unwrap();
+        assert_eq!(unread.unchecked_lists(), [list.clone()]);
+        assert!(unread.references(&elsewhere), "another system's folder");
+        assert_eq!(unread.unchecked_reason(&elsewhere), Some(list.as_path()));
+        assert!(unread.references(&root.join("multi/Disc 1.cue")));
+        assert!(unread.references(Path::new("/anywhere/else.chd")));
+        // So too a list that is a folder, or not text at all.
+        fs::remove_file(&list).unwrap();
+        fs::create_dir(&list).unwrap();
+        let folder_list = es_de_gamelist_references(&list, Some(&root), &DirectReader).unwrap();
+        assert!(folder_list.references(&elsewhere));
+        fs::remove_dir(&list).unwrap();
+        fs::write(&list, b"<gameList>\xff\xfe</gameList>").unwrap();
+        let binary = es_de_gamelist_references(&list, Some(&root), &DirectReader).unwrap();
+        assert!(binary.references(&elsewhere));
     }
 
     #[test]

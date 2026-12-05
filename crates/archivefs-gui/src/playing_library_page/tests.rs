@@ -1911,7 +1911,7 @@ mod esde {
     // Owner point 5: an unreadable list of another system, which does not
     // name the link, does not block an unrelated Undo.
     #[test]
-    fn an_unreadable_list_of_another_system_does_not_block_undo() {
+    fn a_list_that_is_not_understood_keeps_links_and_the_undo_still_finishes() {
         let (fixture, mut state) = library_and_esde_home("esde-unreadable-other-system");
         let link = state.applied().unwrap().entries[0].destination_path.clone();
         assert!(
@@ -1922,6 +1922,7 @@ mod esde {
             .path("es-de-home")
             .join("gamelists/nes/gamelist.xml");
         std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        // Not understood: its text proves nothing about where it points.
         std::fs::write(&list, "<gameList><game>").unwrap();
 
         let preview = state
@@ -1932,9 +1933,218 @@ mod esde {
 
         state.rollback_last();
 
+        // Not an error, and not a stop: a selective result with a reason.
         assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
-        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(
+            link.is_symlink(),
+            "kept: nothing proves the list does not use it"
+        );
         assert_eq!(std::fs::read(&list).unwrap(), b"<gameList><game>");
+        let summary = state.esde_undo_summary().unwrap_or_default().to_string();
+        assert!(summary.contains("Undo them later"), "{summary}");
+    }
+
+    /// Storage that does not answer, as the shared bounded reader reports
+    /// it: every read comes back "not checked" (or "busy" once too many
+    /// readers are stuck), and it counts how often it was asked.
+    struct StalledStorage {
+        busy: bool,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl archivefs_core::launch::es_de_publish::GameFileReader for StalledStorage {
+        fn read_bounded(
+            &self,
+            _: &std::path::Path,
+            _: u64,
+        ) -> archivefs_core::launch::es_de_publish::BoundedRead {
+            use archivefs_core::launch::es_de_publish::BoundedRead;
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.busy {
+                BoundedRead::Busy("too many reads are still stuck on its storage".into())
+            } else {
+                BoundedRead::NotChecked("its storage did not answer in time".into())
+            }
+        }
+    }
+
+    fn stalled(busy: bool) -> StalledStorage {
+        StalledStorage {
+            busy,
+            reads: Default::default(),
+        }
+    }
+
+    fn ready(
+        state: &PlayingLibraryPageState,
+    ) -> (
+        Result<String, String>,
+        std::collections::BTreeSet<PathBuf>,
+        bool,
+    ) {
+        match state.undo_review(UndoTarget::Linked) {
+            Some(UndoReviewState::Ready {
+                text,
+                keep,
+                not_checked,
+            }) => (text.clone(), keep.clone(), *not_checked),
+            _ => panic!("the preview is ready"),
+        }
+    }
+
+    // Owner (2026-12-04, release blocker): the preview is prepared away from
+    // the screen. Storage that stalls leaves the links it could concern kept
+    // and says so with Recheck; once the storage answers, Recheck frees them.
+    #[test]
+    fn a_stalled_list_keeps_its_links_and_recheck_frees_them_once_storage_answers() {
+        let ctx = egui::Context::default();
+        let (fixture, mut state) = library_and_esde_home("esde-undo-stalled");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        let list = fixture
+            .path("es-de-home")
+            .join("gamelists/nes/gamelist.xml");
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::fs::write(&list, "<gameList></gameList>\n").unwrap();
+
+        state.request_undo(UndoTarget::Linked);
+        let (output, _) = render(&ctx, &mut state, base_input());
+        assert!(rendered_text_contains(&output, UNDO_PREVIEW_PREPARING));
+        assert!(rendered_text_contains(&output, "Cancel"));
+        assert!(!rendered_text_contains(&output, "Undo now"));
+
+        for busy in [false, true] {
+            let storage = stalled(busy);
+            state.request_undo(UndoTarget::Linked);
+            state.prepare_undo_preview(&storage, &AtomicBool::new(false));
+            assert!(storage.reads.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+            let (text, keep, not_checked) = ready(&state);
+            let text = text.expect("Undo is still offered: nothing unsafe is removed");
+            assert!(not_checked, "{text}");
+            assert!(keep.contains(&link), "kept while its list cannot be read");
+            assert!(text.contains(&list.display().to_string()), "{text}");
+            let (output, _) = render(&ctx, &mut state, base_input());
+            assert!(rendered_text_contains(&output, UNDO_PREVIEW_NOT_CHECKED));
+            assert!(rendered_text_contains(&output, "Recheck"));
+        }
+        assert!(link.is_symlink(), "a preview changes nothing");
+
+        // The storage answers again: Recheck.
+        state.request_undo(UndoTarget::Linked);
+        state.prepare_undo_preview(
+            &archivefs_core::launch::es_de_publish::DirectReader,
+            &AtomicBool::new(false),
+        );
+        let (text, keep, not_checked) = ready(&state);
+        assert!(text.is_ok());
+        assert!(!not_checked);
+        assert!(!keep.contains(&link), "free once every list is checked");
+        let (output, _) = render(&ctx, &mut state, base_input());
+        assert!(!rendered_text_contains(&output, "Recheck"));
+    }
+
+    // Cancel stops the preparation between lists and shows nothing stale.
+    #[test]
+    fn a_cancelled_preview_shows_no_result_and_changes_nothing() {
+        let ctx = egui::Context::default();
+        let (fixture, mut state) = library_and_esde_home("esde-undo-cancelled");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        listed_by_es_de(&fixture, &link);
+        state.request_undo(UndoTarget::Linked);
+        let storage = stalled(false);
+        state.prepare_undo_preview(&storage, &AtomicBool::new(true));
+        assert_eq!(
+            storage.reads.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "nothing more is read once cancelled"
+        );
+        assert!(state.undo_preview_preparing(), "no result was taken");
+        state.cancel_undo();
+        let (output, _) = render(&ctx, &mut state, base_input());
+        assert!(!rendered_text_contains(&output, "Before you undo"));
+        assert!(!rendered_text_contains(&output, UNDO_PREVIEW_PREPARING));
+        assert!(link.is_symlink());
+    }
+
+    // Undo checks everything again, and keeps at least what the preview
+    // showed as kept: a preview out of date in either direction can never
+    // lead to removing a link that is still needed.
+    #[test]
+    fn undo_rechecks_and_never_removes_more_than_its_preview_showed() {
+        // The preview kept the link (storage stalled); by Undo it answers:
+        // the link is still kept, as the person was shown.
+        let (fixture, mut state) = library_and_esde_home("esde-undo-stale-keep");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        let list = fixture
+            .path("es-de-home")
+            .join("gamelists/nes/gamelist.xml");
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::fs::write(&list, "<gameList></gameList>\n").unwrap();
+        state.request_undo(UndoTarget::Linked);
+        state.prepare_undo_preview(&stalled(false), &AtomicBool::new(false));
+        assert!(ready(&state).1.contains(&link));
+        state.rollback_last();
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(link.is_symlink(), "the preview said it stays");
+
+        // The preview freed the link; before Undo, ES-DE starts listing it:
+        // the fresh check keeps it.
+        let (fixture, mut state) = library_and_esde_home("esde-undo-stale-free");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        state.preview_undo_now(UndoTarget::Linked);
+        assert!(!ready(&state).1.contains(&link));
+        listed_by_es_de(&fixture, &link);
+        state.rollback_last();
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(link.is_symlink(), "listed by the time Undo ran");
+    }
+
+    // Owner (2026-12-04): a different system's folder is no proof. A list
+    // that names a link in another system's folder, then cannot be read,
+    // keeps that link; Undo says why and can be tried again later.
+    #[test]
+    fn an_unreadable_list_keeps_a_link_it_named_in_another_systems_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let (fixture, mut state) = library_and_esde_home("esde-unreadable-elsewhere");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        assert!(
+            !link.components().any(|part| part.as_os_str() == "nes"),
+            "fixture: the link is in another system's folder"
+        );
+        let list = fixture
+            .path("es-de-home")
+            .join("gamelists/nes/gamelist.xml");
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        let text = format!(
+            "<gameList>\n\t<game>\n\t\t<path>{}</path>\n\t\t<name>Played</name>\n\t\t<playcount>3</playcount>\n\t</game>\n</gameList>\n",
+            link.display()
+        );
+        std::fs::write(&list, &text).unwrap();
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            std::fs::read(&list).is_err(),
+            "fixture: the list cannot be read"
+        );
+
+        let preview = state
+            .esde_undo_preview(state.applied().unwrap())
+            .unwrap()
+            .expect("the unchecked list is reported");
+        assert!(preview.contains(&list.display().to_string()), "{preview}");
+        assert!(preview.contains("could not be checked"), "{preview}");
+
+        state.rollback_last();
+
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(link.is_symlink(), "kept: the list may still point at it");
+        let summary = state.esde_undo_summary().unwrap_or_default().to_string();
+        assert!(summary.contains("Undo them later"), "{summary}");
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            text,
+            "list untouched"
+        );
     }
 
     // Review B1: a stock ES-DE home has no custom systems, but keeps a list
@@ -1996,7 +2206,7 @@ mod esde {
         let (output, action) = render(&ctx, &mut state, base_input());
         assert!(!rendered_text_contains(&output, "Before you undo"));
         let _ = action;
-        state.request_undo(UndoTarget::Linked);
+        state.preview_undo_now(UndoTarget::Linked);
         let (output, _) = render(&ctx, &mut state, base_input());
         assert!(rendered_text_contains(&output, "Before you undo"));
         assert!(rendered_text_contains(&output, "Undo now"));

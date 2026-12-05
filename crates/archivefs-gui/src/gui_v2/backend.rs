@@ -279,6 +279,7 @@ pub(super) enum Command {
         state: Box<PlayingLibraryPageState>,
         generation: u64,
         kind: super::PlayingLibraryJobKind,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
     },
     CanonicalOrganisation {
         state: Box<crate::rom_organisation_page::RomOrganisationPageState>,
@@ -1174,8 +1175,11 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             mut state,
             generation,
             kind,
+            cancel,
         } => {
             match kind {
+                super::PlayingLibraryJobKind::PrepareUndoPreview => state
+                    .prepare_undo_preview(crate::playing_library_page::game_file_reader(), &cancel),
                 super::PlayingLibraryJobKind::PreviewRomm => state.preview_romm(),
                 super::PlayingLibraryJobKind::ApplyRomm => state.confirm_romm_apply(),
                 super::PlayingLibraryJobKind::PreviewRetroDeck => state.preview_retrodeck(),

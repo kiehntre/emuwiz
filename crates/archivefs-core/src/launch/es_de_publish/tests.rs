@@ -2151,7 +2151,7 @@ fn undo_checks_the_game_list_of_every_system_not_only_custom_ones() {
             .any(|(path, _)| path.starts_with(home.join("gamelists/escape")))
     );
 
-    let references = es_de_gamelist_references(&nes, nes_root.as_deref()).unwrap();
+    let references = es_de_gamelist_references(&nes, nes_root.as_deref(), &DirectReader).unwrap();
     assert!(references.references(std::path::Path::new("/anywhere/nes/Played.nes")));
     assert!(!references.references(std::path::Path::new("/anywhere/nes/Other.nes")));
 }

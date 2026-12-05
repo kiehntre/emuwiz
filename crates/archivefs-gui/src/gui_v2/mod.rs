@@ -390,6 +390,8 @@ enum PlayingLibraryJobKind {
     Rollback,
     RollbackRomm,
     RollbackRetroDeck,
+    /// Read-only: the Undo preview of an export (game lists and sheets).
+    PrepareUndoPreview,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1933,11 +1935,15 @@ impl App {
                 PlayingLibraryJobKind::Rollback
                 | PlayingLibraryJobKind::RollbackRomm
                 | PlayingLibraryJobKind::RollbackRetroDeck => "Undoing linked-library changes",
+                PlayingLibraryJobKind::PrepareUndoPreview => "Preparing the Undo preview",
             },
             Route::Section(Section::Build),
             // A preview only reads files, so it can stop between files; every
             // other kind writes or undoes and must run to its own safe end.
-            if kind == PlayingLibraryJobKind::Preview {
+            if matches!(
+                kind,
+                PlayingLibraryJobKind::Preview | PlayingLibraryJobKind::PrepareUndoPreview
+            ) {
                 activity::CancelPolicy::SafeNow
             } else {
                 activity::CancelPolicy::NotCancellable
@@ -1961,11 +1967,55 @@ impl App {
                 state,
                 generation,
                 kind,
+                cancel: self.job_cancel_flag(id),
             },
         };
         if !self.send(id, command) {
             self.playing_library_job = None;
         }
+    }
+
+    /// Asks for an Undo preview and prepares it in the background. One
+    /// library job runs at a time, so repeated previews or Rechecks never
+    /// pile up: while one is still running, the request is refused.
+    fn request_undo_preview(
+        &mut self,
+        target: crate::playing_library_page::UndoTarget,
+        transaction: Option<archivefs_core::dat::rename_apply::RenameTransaction>,
+    ) {
+        if let Some(job) = &self.playing_library_job {
+            if job.kind == PlayingLibraryJobKind::PrepareUndoPreview
+                && self
+                    .playing_library
+                    .undo_preview_preparing_for(target, transaction.as_ref())
+            {
+                // Already being prepared: a second request starts no second
+                // reader; the running one answers both.
+                return;
+            }
+            self.playing_library.undo_preview_refused(
+                target,
+                transaction,
+                crate::playing_library_page::UNDO_PREVIEW_BUSY,
+            );
+            return;
+        }
+        self.playing_library.request_undo_for(target, transaction);
+        self.start_playing_library_job(PlayingLibraryJobKind::PrepareUndoPreview);
+        if self.playing_library_job.is_none() {
+            self.playing_library.cancel_undo();
+        }
+    }
+
+    /// Closes the Undo preview, stopping its preparation if it is running.
+    fn cancel_undo_preview(&mut self) {
+        if let Some(job) = &self.playing_library_job
+            && job.kind == PlayingLibraryJobKind::PrepareUndoPreview
+        {
+            self.job_cancel_flag(job.id)
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.playing_library.cancel_undo();
     }
 
     fn handle_playing_library_action(&mut self, action: PlayingLibraryPageAction) {
@@ -2022,8 +2072,8 @@ impl App {
                 };
                 self.start_playing_library_job(kind);
             }
-            RequestUndo(target) => self.playing_library.request_undo(target),
-            CancelUndo => self.playing_library.cancel_undo(),
+            RequestUndo(target) => self.request_undo_preview(target, None),
+            CancelUndo => self.cancel_undo_preview(),
             RollbackLast => {
                 self.start_playing_library_job(PlayingLibraryJobKind::Rollback);
             }
@@ -2083,6 +2133,26 @@ impl App {
             return;
         }
         match kind {
+            PlayingLibraryJobKind::PrepareUndoPreview => {
+                // Only the preview is taken: the page may have moved on
+                // while it was prepared, and nothing else changed.
+                self.playing_library.accept_undo_preview(&state);
+                if self.playing_library.undo_preview_preparing() {
+                    // Stopped before it finished (Cancel on its activity).
+                    self.playing_library.cancel_undo();
+                    self.activity.finish(
+                        job.id,
+                        "The Undo preview was stopped. Nothing was changed.".into(),
+                        None,
+                    );
+                } else {
+                    self.activity.finish(
+                        job.id,
+                        "Undo preview ready. Nothing has been changed.".into(),
+                        None,
+                    );
+                }
+            }
             PlayingLibraryJobKind::Preview => {
                 if generation != self.playing_library_generation
                     || job.input_fingerprint != self.playing_library.input_fingerprint()
@@ -2230,7 +2300,9 @@ impl App {
                         | PlayingLibraryJobKind::RollbackRetroDeck => {
                             "Linked-library changes were undone safely."
                         }
-                        PlayingLibraryJobKind::Preview | PlayingLibraryJobKind::Apply => {
+                        PlayingLibraryJobKind::Preview
+                        | PlayingLibraryJobKind::Apply
+                        | PlayingLibraryJobKind::PrepareUndoPreview => {
                             unreachable!()
                         }
                     };

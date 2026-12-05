@@ -195,7 +195,7 @@ pub(crate) struct PlayingLibraryPageState {
     esde_undo_summary: Option<String>,
     /// The Undo preview being shown (owner rule: a preview of what will be
     /// removed and kept comes before any Undo that changes a game list).
-    undo_review: Option<(UndoTarget, Result<String, String>)>,
+    undo_review: Option<UndoReview>,
     /// Test-only ES-DE discovery seam, exactly like `journal_dir`/
     /// `with_journal_dir` above: production always calls
     /// `discover_es_de_environment_default`, so a test never depends on the
@@ -1243,12 +1243,23 @@ impl PlayingLibraryPageState {
         // A RomM folder has no game list of EmuWiz's, but ES-DE may list the
         // same links: those stay, so ES-DE is not left pointing at nothing.
         self.esde_undo_summary = None;
-        self.undo_review = None;
         let lists = self.esde_gamelists();
+        let also_keep = self
+            .romm_applied
+            .as_ref()
+            .map(|t| self.preview_keep_for(&t.transaction_id))
+            .unwrap_or_default();
+        self.undo_review = None;
         let Some(transaction) = &mut self.romm_applied else {
             return;
         };
-        let (error, summary) = undo_linked_export(&self.journal_dir, transaction, lists);
+        let (error, summary) = undo_linked_export(
+            &self.journal_dir,
+            transaction,
+            lists,
+            game_file_reader(),
+            &also_keep,
+        );
         self.romm_error = error;
         self.esde_undo_summary = summary;
     }
@@ -1432,55 +1443,210 @@ impl PlayingLibraryPageState {
         // (a changed entry, or one EmuWiz did not add) stays. If a list
         // cannot be dealt with safely, no link is touched.
         self.esde_undo_summary = None;
-        self.undo_review = None;
         let lists = self.esde_gamelists();
+        let also_keep = self
+            .applied
+            .as_ref()
+            .map(|t| self.preview_keep_for(&t.transaction_id))
+            .unwrap_or_default();
+        self.undo_review = None;
         let Some(transaction) = &mut self.applied else {
             return;
         };
-        let (error, summary) = undo_linked_export(&self.journal_dir, transaction, lists);
+        let (error, summary) = undo_linked_export(
+            &self.journal_dir,
+            transaction,
+            lists,
+            game_file_reader(),
+            &also_keep,
+        );
         self.apply_error_is_undo = error.is_some();
         self.apply_error = error;
         self.esde_undo_summary = summary;
     }
 
-    /// Works out, read-only, what Undo of `target` would remove and keep, and
-    /// shows it; Undo itself runs only from the preview's own button.
+    /// Asks for the Undo preview of `target` (the page's own export). The
+    /// preview itself is prepared by [`Self::prepare_undo_preview`] in a
+    /// background job; Undo runs only from the preview's own button.
     pub(crate) fn request_undo(&mut self, target: UndoTarget) {
+        self.request_undo_for(target, None);
+    }
+
+    /// Asks for the Undo preview of `target`; `transaction` is History's row
+    /// when it is not the page's own export.
+    pub(crate) fn request_undo_for(
+        &mut self,
+        target: UndoTarget,
+        transaction: Option<RenameTransaction>,
+    ) {
+        let id = match (&transaction, target) {
+            (Some(transaction), _) => Some(transaction.transaction_id.clone()),
+            (None, UndoTarget::Linked) => self.applied.as_ref().map(|t| t.transaction_id.clone()),
+            (None, UndoTarget::Romm) => {
+                self.romm_applied.as_ref().map(|t| t.transaction_id.clone())
+            }
+            (None, UndoTarget::RetroDeck) => self.retrodeck_selected_id.clone(),
+        };
+        self.undo_review = Some(UndoReview {
+            target,
+            transaction_id: id.unwrap_or_default(),
+            transaction,
+            state: UndoReviewState::Preparing,
+        });
+    }
+
+    /// Prepares the requested preview (read-only), through `reader` (the
+    /// shared bounded reader, so storage that stalls cannot hold it up), and
+    /// stopping between lists if `cancel` is set. Runs in a background job.
+    pub(crate) fn prepare_undo_preview(
+        &mut self,
+        reader: &dyn archivefs_core::launch::es_de_publish::GameFileReader,
+        cancel: &AtomicBool,
+    ) {
         const LINKS_ONLY: &str = "Undo removes the links this export made. No ES-DE game list lists them, so no list is changed. Original games are never touched.";
-        let linked = |state: &Self, transaction: Option<&RenameTransaction>| {
-            let transaction = transaction.ok_or_else(|| "There is nothing to undo.".to_string())?;
-            match state.esde_undo_preview(transaction) {
-                Ok(Some(summary)) => Ok(summary),
-                Ok(None) => Ok(LINKS_ONLY.to_string()),
-                Err(error) => Err(format!(
-                    "ES-DE's game list cannot be checked safely right now, so Undo is not offered: undoing the links alone could leave ES-DE pointing at nothing. Nothing has been changed. ({error})"
-                )),
+        let Some(review) = self.undo_review.clone() else {
+            return;
+        };
+        if !matches!(review.state, UndoReviewState::Preparing) {
+            return;
+        }
+        let ready = match review.target {
+            UndoTarget::Linked | UndoTarget::Romm => {
+                let transaction = review.transaction.as_ref().or(match review.target {
+                    UndoTarget::Romm => self.romm_applied.as_ref(),
+                    _ => self.applied.as_ref(),
+                });
+                match transaction {
+                    None => UndoReviewState::ready(Err("There is nothing to undo.".into())),
+                    Some(transaction) => match self.esde_gamelists().and_then(|lists| {
+                        esde_gamelist_undo(
+                            &self.journal_dir,
+                            transaction,
+                            false,
+                            &lists,
+                            reader,
+                            cancel,
+                        )
+                        .map_err(|error| error.message)
+                    }) {
+                        Ok(Some(found)) => UndoReviewState::Ready {
+                            text: Ok(found.summary(UndoStage::Preview)),
+                            not_checked: found.not_checked(),
+                            keep: found.keep,
+                        },
+                        Ok(None) => UndoReviewState::ready(Ok(LINKS_ONLY.into())),
+                        Err(error) => {
+                            UndoReviewState::ready(Err(format!("{GAME_LIST_UNREADABLE} ({error})")))
+                        }
+                    },
+                }
+            }
+            UndoTarget::RetroDeck => {
+                match archivefs_core::launch::es_de_publish::operation::restore_preview_with(
+                    &self.journal_dir,
+                    &review.transaction_id,
+                    reader,
+                ) {
+                    Ok(plan) => UndoReviewState::Ready {
+                        text: Ok(plan.text),
+                        keep: plan.keep,
+                        not_checked: plan.not_checked,
+                    },
+                    Err(error) => UndoReviewState::ready(Err(error)),
+                }
             }
         };
-        let preview = match target {
-            UndoTarget::Linked => linked(self, self.applied.as_ref()),
-            UndoTarget::Romm => linked(self, self.romm_applied.as_ref()),
-            UndoTarget::RetroDeck => match self.retrodeck_selected_id.as_deref() {
-                Some(id) => archivefs_core::launch::es_de_publish::operation::restore_preview(
-                    &self.journal_dir,
-                    id,
-                ),
-                None => Err("Select the RetroDECK receipt to undo first.".into()),
-            },
-        };
-        self.undo_review = Some((target, preview));
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let Some(current) = &mut self.undo_review
+            && current.transaction_id == review.transaction_id
+        {
+            current.state = ready;
+        }
+    }
+
+    /// Requests and prepares at once, reading directly: for the legacy page
+    /// and tests, which have no background jobs.
+    pub(crate) fn preview_undo_now(&mut self, target: UndoTarget) {
+        self.request_undo(target);
+        self.prepare_undo_preview(game_file_reader(), &AtomicBool::new(false));
+    }
+
+    /// Takes a finished preview from the background job's copy of the page,
+    /// if it is still the one being waited for.
+    pub(crate) fn accept_undo_preview(&mut self, finished: &Self) {
+        if let (Some(current), Some(done)) = (&mut self.undo_review, &finished.undo_review)
+            && matches!(current.state, UndoReviewState::Preparing)
+            && current.transaction_id == done.transaction_id
+            && current.target == done.target
+        {
+            current.state = done.state.clone();
+        }
     }
 
     pub(crate) fn cancel_undo(&mut self) {
         self.undo_review = None;
     }
 
-    /// The Undo preview for `target`, if one is showing.
-    pub(crate) fn undo_review(&self, target: UndoTarget) -> Option<&Result<String, String>> {
+    /// Shows why a preview could not be started now (nothing was read).
+    pub(crate) fn undo_preview_refused(
+        &mut self,
+        target: UndoTarget,
+        transaction: Option<RenameTransaction>,
+        why: &str,
+    ) {
+        self.request_undo_for(target, transaction);
+        if let Some(review) = &mut self.undo_review {
+            review.state = UndoReviewState::ready(Err(why.into()));
+        }
+    }
+
+    /// Whether the preview of this very export (`transaction`: History's
+    /// row, or `None` for the page's own) is being prepared.
+    pub(crate) fn undo_preview_preparing_for(
+        &self,
+        target: UndoTarget,
+        transaction: Option<&RenameTransaction>,
+    ) -> bool {
+        self.undo_review.as_ref().is_some_and(|review| {
+            matches!(review.state, UndoReviewState::Preparing)
+                && review.target == target
+                && review.transaction.as_ref().map(|t| &t.transaction_id)
+                    == transaction.map(|t| &t.transaction_id)
+        })
+    }
+
+    /// Whether a preview is still waiting for its background job.
+    pub(crate) fn undo_preview_preparing(&self) -> bool {
         self.undo_review
             .as_ref()
-            .filter(|(shown, _)| *shown == target)
-            .map(|(_, preview)| preview)
+            .is_some_and(|review| matches!(review.state, UndoReviewState::Preparing))
+    }
+
+    /// The Undo preview for `target`, if one is showing.
+    pub(crate) fn undo_review(&self, target: UndoTarget) -> Option<&UndoReviewState> {
+        self.undo_review
+            .as_ref()
+            .filter(|review| review.target == target && review.transaction.is_none())
+            .map(|review| &review.state)
+    }
+
+    /// The Undo preview for one History row, if one is showing.
+    pub(crate) fn undo_review_for(&self, transaction_id: &str) -> Option<&UndoReviewState> {
+        self.undo_review
+            .as_ref()
+            .filter(|review| review.transaction_id == transaction_id)
+            .map(|review| &review.state)
+    }
+
+    /// The links the person's preview of `transaction_id` said would stay:
+    /// Undo keeps at least these, whatever its own fresh check finds.
+    fn preview_keep_for(&self, transaction_id: &str) -> std::collections::BTreeSet<PathBuf> {
+        match self.undo_review_for(transaction_id) {
+            Some(UndoReviewState::Ready { keep, .. }) => keep.clone(),
+            _ => Default::default(),
+        }
     }
 
     /// What the last Undo did with ES-DE's game list, if it had one.
@@ -1495,11 +1661,16 @@ impl PlayingLibraryPageState {
         transaction: &RenameTransaction,
     ) -> Result<Option<String>, String> {
         let lists = self.esde_gamelists()?;
-        Ok(
-            esde_gamelist_undo(&self.journal_dir, transaction, false, &lists)
-                .map_err(|error| error.message)?
-                .map(|review| review.summary(UndoStage::Preview)),
+        Ok(esde_gamelist_undo(
+            &self.journal_dir,
+            transaction,
+            false,
+            &lists,
+            game_file_reader(),
+            &AtomicBool::new(false),
         )
+        .map_err(|error| error.message)?
+        .map(|review| review.summary(UndoStage::Preview)))
     }
 
     /// ES-DE's game lists on this computer, with their ROM folders, for the
@@ -1855,6 +2026,58 @@ fn esde_platform_options() -> Vec<&'static str> {
         .iter()
         .map(|mapping| mapping.platform_id)
         .collect()
+}
+
+/// An Undo preview being prepared or shown.
+#[derive(Clone)]
+pub(crate) struct UndoReview {
+    target: UndoTarget,
+    transaction_id: String,
+    /// History's row, when the preview is for a receipt other than the
+    /// page's own export.
+    transaction: Option<RenameTransaction>,
+    state: UndoReviewState,
+}
+
+#[derive(Clone)]
+pub(crate) enum UndoReviewState {
+    /// Being prepared in the background.
+    Preparing,
+    Ready {
+        /// What will be removed and kept; `Err` when Undo is not offered.
+        text: Result<String, String>,
+        /// The links this preview keeps: Undo keeps at least these.
+        keep: std::collections::BTreeSet<PathBuf>,
+        /// Something could not be checked (its links are kept): Recheck.
+        not_checked: bool,
+    },
+}
+
+impl UndoReviewState {
+    /// The finished preview's text, once it is ready.
+    pub(crate) fn ready_text(&self) -> Option<&Result<String, String>> {
+        match self {
+            Self::Ready { text, .. } => Some(text),
+            Self::Preparing => None,
+        }
+    }
+
+    fn ready(text: Result<String, String>) -> Self {
+        Self::Ready {
+            text,
+            keep: Default::default(),
+            not_checked: false,
+        }
+    }
+}
+
+/// How Undo reads ES-DE's game lists and the games' sheets.
+/// The shared bounded reader of #760 (one stuck budget for the whole app)
+/// goes here when that lands; until then files are read directly, in a
+/// background job, never on the screen's thread.
+pub(crate) fn game_file_reader()
+-> &'static dyn archivefs_core::launch::es_de_publish::GameFileReader {
+    &archivefs_core::launch::es_de_publish::DirectReader
 }
 
 /// Which export an Undo preview is for.
@@ -3384,8 +3607,9 @@ pub(crate) struct EsdeUndoReview {
     /// Links some ES-DE game list still points at after the removal: kept,
     /// so ES-DE is never left pointing at nothing.
     keep: std::collections::BTreeSet<PathBuf>,
-    /// Kept sheets that could not be read: their whole folder was kept.
-    unreadable_sheets: Vec<PathBuf>,
+    /// Kept sheets that could not be read (and why): their whole folder
+    /// was kept.
+    unreadable_sheets: Vec<(PathBuf, String)>,
     /// Lists that could not be checked (unreadable or not understood): left
     /// exactly as they are, and every link they could reference kept.
     unchecked: Vec<PathBuf>,
@@ -3408,6 +3632,12 @@ enum UndoStage {
 }
 
 impl EsdeUndoReview {
+    /// Whether anything could not be checked (its links are kept), so a
+    /// Recheck may free more.
+    fn not_checked(&self) -> bool {
+        !self.unchecked.is_empty() || !self.unreadable_sheets.is_empty()
+    }
+
     fn summary(&self, stage: UndoStage) -> String {
         let count = |count: usize, one: &str, many: &str| {
             if count == 1 {
@@ -3506,7 +3736,7 @@ impl EsdeUndoReview {
                     String::new()
                 } else {
                     format!(
-                        "; retained: {} it could still point at (in its system's folder, or named in it) {} kept: {}. Undo them later once the list can be read",
+                        "; retained: {} it could still point at {} kept, because nothing proves it does not: {}. Undo them later once the list can be read",
                         count(links.len(), "link", "links"),
                         are(links.len()),
                         kept_names(&links),
@@ -3529,7 +3759,7 @@ impl EsdeUndoReview {
                 "Every link beside {} {} kept too, because {} could not be read to see which files {} needs.",
                 self.unreadable_sheets
                     .iter()
-                    .map(file)
+                    .map(|(sheet, _)| file(sheet))
                     .collect::<Vec<_>>()
                     .join(", "),
                 wills,
@@ -3563,6 +3793,8 @@ fn undo_linked_export(
     journal_dir: &std::path::Path,
     transaction: &mut RenameTransaction,
     lists: Result<Vec<(PathBuf, Option<PathBuf>)>, String>,
+    reader: &dyn archivefs_core::launch::es_de_publish::GameFileReader,
+    also_keep: &std::collections::BTreeSet<PathBuf>,
 ) -> (Option<String>, Option<String>) {
     let lists = match lists {
         Ok(lists) => lists,
@@ -3575,7 +3807,22 @@ fn undo_linked_export(
             );
         }
     };
-    let review = match esde_gamelist_undo(journal_dir, transaction, true, &lists) {
+    // Checked again now: the preview may be out of date. Whatever it kept is
+    // kept too, so it never shows less than Undo then keeps.
+    let review = match esde_gamelist_undo(
+        journal_dir,
+        transaction,
+        true,
+        &lists,
+        reader,
+        &AtomicBool::new(false),
+    )
+    .map(|review| {
+        review.map(|mut review| {
+            review.keep.extend(also_keep.iter().cloned());
+            review
+        })
+    }) {
         Ok(review) => review,
         Err(error) if error.written.is_empty() => {
             return (
@@ -3609,7 +3856,7 @@ fn undo_linked_export(
     let keep = review
         .as_ref()
         .map(|review| review.keep.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|| also_keep.clone());
     let error = incomplete_undo_error(
         archivefs_core::dat::rename_apply::rollback_transaction_keeping(
             transaction,
@@ -3693,7 +3940,14 @@ fn esde_gamelist_undo(
     transaction: &RenameTransaction,
     apply: bool,
     lists: &[(PathBuf, Option<PathBuf>)],
+    reader: &dyn archivefs_core::launch::es_de_publish::GameFileReader,
+    cancel: &AtomicBool,
 ) -> Result<Option<EsdeUndoReview>, EsdeUndoError> {
+    let cancelled = || {
+        cancel
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| EsdeUndoError::from("cancelled"))
+    };
     use archivefs_core::launch::es_de_publish as publish;
     let id = &transaction.transaction_id;
     let record = publish::read_es_de_publication_record(journal_dir, id)?;
@@ -3737,9 +3991,13 @@ fn esde_gamelist_undo(
         };
         // A list that can be read but not understood is left as it is, and
         // every link it names is kept.
+        if let Some(stop) = cancelled() {
+            return Err(stop);
+        }
         let current = publish::es_de_gamelist_references(
             &list.gamelist_path,
             root_of(&list.gamelist_path).as_deref(),
+            reader,
         )
         .map_err(fail)?;
         if !current.unchecked_lists().is_empty() {
@@ -3774,7 +4032,10 @@ fn esde_gamelist_undo(
         {
             continue;
         }
-        let found = publish::es_de_gamelist_references(gamelist, root.as_deref())
+        if let Some(stop) = cancelled() {
+            return Err(stop);
+        }
+        let found = publish::es_de_gamelist_references(gamelist, root.as_deref(), reader)
             .map_err(|error| format!("{}: {error}", gamelist.display()))?;
         review.unchecked.extend(found.unchecked_lists());
         references.extend(found);
@@ -3791,6 +4052,7 @@ fn esde_gamelist_undo(
             .map(|link| link.to_path_buf())
             .collect(),
         &live,
+        reader,
     );
     for link in &review.keep {
         if references.checked_references(link) {
@@ -3859,10 +4121,24 @@ pub(super) fn show_undo_step(
                 *action = Some(PlayingLibraryPageAction::RequestUndo(target));
             }
         }
-        Some(preview) => {
+        Some(UndoReviewState::Preparing) => {
+            widgets::card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(UNDO_PREVIEW_PREPARING);
+                });
+                if widgets::action_button(ui, "Cancel", widgets::ActionStyle::Quiet, true).clicked()
+                {
+                    *action = Some(PlayingLibraryPageAction::CancelUndo);
+                }
+            });
+        }
+        Some(UndoReviewState::Ready {
+            text, not_checked, ..
+        }) => {
             widgets::card(ui, |ui| {
                 ui.strong("Before you undo");
-                match preview {
+                match text {
                     Ok(text) => {
                         ui.label(text);
                     }
@@ -3870,16 +4146,25 @@ pub(super) fn show_undo_step(
                         ui.colored_label(theme::warning(ui), text);
                     }
                 }
+                if *not_checked {
+                    ui.colored_label(theme::warning(ui), UNDO_PREVIEW_NOT_CHECKED);
+                }
                 ui.horizontal_wrapped(|ui| {
                     if widgets::action_button(
                         ui,
                         "Undo now",
                         widgets::ActionStyle::Primary,
-                        preview.is_ok(),
+                        text.is_ok(),
                     )
                     .clicked()
                     {
                         *action = Some(confirm);
+                    }
+                    if *not_checked
+                        && widgets::action_button(ui, "Recheck", widgets::ActionStyle::Quiet, true)
+                            .clicked()
+                    {
+                        *action = Some(PlayingLibraryPageAction::RequestUndo(target));
                     }
                     if widgets::action_button(ui, "Cancel", widgets::ActionStyle::Quiet, true)
                         .clicked()
@@ -3891,6 +4176,11 @@ pub(super) fn show_undo_step(
         }
     }
 }
+
+pub(crate) const UNDO_PREVIEW_BUSY: &str = "Another library task is still running (perhaps an earlier preview still waiting on storage). Nothing has been changed; try again when it has finished.";
+pub(crate) const GAME_LIST_UNREADABLE: &str = "ES-DE's game list cannot be checked safely right now, so Undo is not offered: undoing the links alone could leave ES-DE pointing at nothing. Nothing has been changed; try again once the list below can be read.";
+pub(crate) const UNDO_PREVIEW_PREPARING: &str = "Preparing the Undo preview: reading ES-DE's game lists and the games' sheets. You can keep using EmuWiz.";
+pub(crate) const UNDO_PREVIEW_NOT_CHECKED: &str = "Some of these could not be checked (their storage did not answer in time, or earlier reads are still waiting on it), so the links they could concern are kept. Recheck once the storage answers to undo more.";
 
 fn journal_dir_refusal(journal_dir: &std::path::Path) -> Option<String> {
     (!journal_dir.is_absolute())
