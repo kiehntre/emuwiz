@@ -1019,7 +1019,7 @@ const PLAYED_FROM: &str = "emuwiz-played-from-";
 pub(crate) fn is_note(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with(PLAYED_FROM) && n.ends_with(".json"))
+        .is_some_and(|n| (n.starts_with(PLAYED_FROM) && n.ends_with(".json")) || n == ROW_NOTE)
 }
 
 fn note_played(folder: &Path, source: &Path) -> Result<(), String> {
@@ -1480,6 +1480,13 @@ fn redirect_vice_into(
     }
     Ok(())
 }
+
+#[path = "game_working_copy_rows.rs"]
+mod rows;
+pub use rows::{
+    KeptDisk, KeptRefusal, ROW_NOTE, RowKeptStatus, RowNote, keep_disk_for_row, keep_saved_for_row,
+    kept_status_for_row, read_row_note, single_disk, start_again_for_row,
+};
 
 #[cfg(test)]
 mod tests {
