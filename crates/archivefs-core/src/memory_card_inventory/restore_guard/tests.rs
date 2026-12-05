@@ -1033,7 +1033,9 @@ fn an_emulator_the_scan_does_not_know_is_never_called_closed() {
     };
     // The emulator runs, does not hold the file, and is not PCSX2.
     let running = fake_proc(&[("300", "cap32", "/usr/bin/cap32 disk.dsk", None)]);
-    for unknown in ["caprice32", "amiberry", "atari800", "something new", ""] {
+    // (Caprice32, Amiberry and Atari800 were in this list until they got
+    // measured identities of their own: see the test below.)
+    for unknown in ["fs-uae-not-listed-here", "something new", ""] {
         assert_eq!(
             ask(running.path(), unknown),
             EmulatorQuiescence::Unknown,
@@ -1046,6 +1048,104 @@ fn an_emulator_the_scan_does_not_know_is_never_called_closed() {
             ask(running.path(), known),
             EmulatorQuiescence::Closed,
             "{known}"
+        );
+    }
+}
+
+/// Owner instruction on process identity (2026-12-05): measured identities
+/// for the emulators that write a kept disk in place, on the same mechanism.
+/// Each name below was read from a running instance (`comm`, first argument
+/// and executable); the FUSE-mounted AppImage path is by reading, not
+/// measured.
+#[test]
+fn the_computer_emulators_are_recognised_by_their_measured_names_and_by_nothing_else() {
+    let world = World::new();
+    let ask = |root: &Path, emulator: &str| {
+        let mut binding = ps2_card_binding(&world.card, "SAVE");
+        binding.emulator = emulator.into();
+        ProcScanQuiescence::with_root(root.to_path_buf()).observe(&binding)
+    };
+    // Running without the kept disk open (the disk is not inserted): still
+    // "running", for the emulator asked about and for no other.
+    for (label, comm, cmdline) in [
+        ("Amiberry", "amiberry", "/usr/bin/amiberry"),
+        ("Amiberry", "amiberry", "amiberry"),
+        (
+            "Amiberry",
+            "Amiberry-8.5.0-",
+            "/home/p/Amiberry-8.5.0-x86_64.AppImage",
+        ),
+        ("Atari800", "atari800", "/usr/bin/atari800 disk.atr"),
+        (
+            "Atari800",
+            "Atari800-7.2.1-",
+            "/home/p/Atari800-7.2.1-x86_64.AppImage",
+        ),
+        ("Caprice32", "cap32", "/usr/bin/cap32 disk.dsk"),
+        ("DOSBox", "dosbox", "/usr/bin/dosbox -conf dosbox.conf"),
+    ] {
+        let running = fake_proc(&[("300", comm, cmdline, None)]);
+        assert_eq!(
+            ask(running.path(), label),
+            EmulatorQuiescence::Running,
+            "{label} as {comm}"
+        );
+        for other in ["Amiberry", "Atari800", "Caprice32", "DOSBox"] {
+            if other != label {
+                assert_eq!(
+                    ask(running.path(), other),
+                    EmulatorQuiescence::Closed,
+                    "{other} while {comm} runs"
+                );
+            }
+        }
+    }
+    // The Amiberry AppImage's emulator process: called `AppRun`, started as
+    // `…/AppRun`, executable `…/usr/bin/amiberry` (measured extracted; the
+    // mounted form `/tmp/.mount_*/usr/bin/amiberry` by reading).
+    for exe in [
+        "/home/p/tmp/appimage_extracted_5c32/usr/bin/amiberry",
+        "/tmp/.mount_AmiberXYZ/usr/bin/amiberry",
+    ] {
+        let app = fake_proc(&[("301", "AppRun", "/x/AppRun", None)]);
+        std::os::unix::fs::symlink(exe, app.path().join("301/exe")).unwrap();
+        assert_eq!(
+            ask(app.path(), "Amiberry"),
+            EmulatorQuiescence::Running,
+            "{exe}"
+        );
+        // Another AppImage's `AppRun` is not Amiberry, and `AppRun` alone
+        // is nobody.
+        assert_eq!(ask(app.path(), "Atari800"), EmulatorQuiescence::Closed);
+    }
+    let some_app = fake_proc(&[("302", "AppRun", "/x/AppRun", None)]);
+    std::os::unix::fs::symlink(
+        "/tmp/.mount_x/usr/bin/other",
+        some_app.path().join("302/exe"),
+    )
+    .unwrap();
+    assert_eq!(ask(some_app.path(), "Amiberry"), EmulatorQuiescence::Closed);
+    // The Flathub build of Amiberry, by its launcher's arguments.
+    let flatpak = fake_proc(&[(
+        "303",
+        "bwrap",
+        "flatpak run com.blitterstudio.amiberry",
+        None,
+    )]);
+    assert_eq!(ask(flatpak.path(), "Amiberry"), EmulatorQuiescence::Running);
+    // Atari800 and Caprice32 have no Flatpak: no id of theirs matches a
+    // launcher, an empty argument or anything else.
+    let unrelated = fake_proc(&[("304", "bwrap", "flatpak run org.example.Other", None)]);
+    for label in ["Atari800", "Caprice32"] {
+        assert_eq!(ask(unrelated.path(), label), EmulatorQuiescence::Closed);
+    }
+    // Nothing of theirs running at all: closed.
+    let quiet = fake_proc(&[("305", "bash", "bash -l", None)]);
+    for label in ["Amiberry", "Atari800", "Caprice32", "DOSBox"] {
+        assert_eq!(
+            ask(quiet.path(), label),
+            EmulatorQuiescence::Closed,
+            "{label}"
         );
     }
 }

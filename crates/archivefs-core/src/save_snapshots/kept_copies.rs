@@ -632,9 +632,26 @@ impl QuiescenceProvider for KeptCopyUse<'_> {
         let (Some(path), Some(lease)) = (paths.first(), leases.first()) else {
             return EmulatorQuiescence::Unknown;
         };
-        for emulator in [binding.emulator.as_str(), "VICE"] {
+        // Every emulator that has played this folder, from its row note,
+        // besides the two a kept copy has always been asked about: a disk
+        // that is not inserted is held open by nobody, so only the scan can
+        // see its emulator. One the scan has no identity for is "unknown",
+        // never "closed".
+        let mut emulators = vec![binding.emulator.clone(), "VICE".to_owned()];
+        for played in crate::launch::game_working_copy::read_row_note(folder)
+            .map(|note| note.emulators)
+            .unwrap_or_default()
+        {
+            if !emulators
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(&played))
+            {
+                emulators.push(played);
+            }
+        }
+        for emulator in &emulators {
             let scanned = DirectorySaveBinding {
-                emulator: emulator.into(),
+                emulator: emulator.clone(),
                 profile: path.to_string_lossy().into_owned(),
                 ..binding.clone()
             };

@@ -43,6 +43,7 @@ use sha2::{Digest, Sha256};
 
 use crate::dat::rename_apply::{NoClobberError, rename_noreplace};
 use crate::launch::process_spawn::PreparedProcessCommand;
+use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
 use crate::save_snapshots::tree_restore::safety::{
     DirectorySaveBinding, EmulatorQuiescence, QuiescenceProvider, ResolvedSaveGame,
 };
@@ -740,7 +741,41 @@ impl GameOverlay {
             profile: self.folder.to_string_lossy().into_owned(),
             artifact_type: crate::save_snapshots::SaveArtifactType::SaveDirectory,
         };
-        match observer.observe(&binding) {
+        // The scan is asked under file leases, as for a kept disk: a lease
+        // on the game's record and on what the game has saved (some of it,
+        // for a large game) shows whether anything has those open, which is
+        // what lets the scan pass over processes it may not inspect.
+        let mut files = vec![self.folder.join(RECORD_FILE)];
+        let mut pending = vec![self.mount.upper.clone(), self.folder.join(COPY_FOLDER)];
+        while let Some(next) = pending.pop() {
+            for entry in std::fs::read_dir(&next).into_iter().flatten().flatten() {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => pending.push(entry.path()),
+                    Ok(kind) if kind.is_file() && files.len() < MAX_LEASED_FILES => {
+                        files.push(entry.path());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut leases = Vec::with_capacity(files.len());
+        for file in &files {
+            match CardWriteLease::acquire(file, None) {
+                CardLeaseAttempt::Held(lease) => leases.push(lease),
+                CardLeaseAttempt::Writers => return Some(IN_USE.into()),
+                CardLeaseAttempt::Changed | CardLeaseAttempt::Unavailable => {
+                    return Some(CANNOT_TELL.into());
+                }
+            }
+        }
+        let Some(lease) = leases.first() else {
+            return Some(CANNOT_TELL.into());
+        };
+        let answer = observer.observe_under_card_lease(&binding, lease);
+        if answer == EmulatorQuiescence::Closed && !leases.iter().all(CardWriteLease::intact) {
+            return Some(IN_USE.into());
+        }
+        match answer {
             EmulatorQuiescence::Closed => None,
             EmulatorQuiescence::Running => Some(RUNNING.into()),
             EmulatorQuiescence::CardInUse => Some(IN_USE.into()),
@@ -862,6 +897,9 @@ impl GameOverlay {
 
 /// The emulator label the shared process scan is asked about.
 pub const DOS_EMULATOR: &str = "DOSBox";
+
+/// Most files of a game's kept changes a lease is taken on for that check.
+const MAX_LEASED_FILES: usize = 512;
 
 /// Where the layers are kept.
 #[derive(Debug, Clone, PartialEq, Eq)]

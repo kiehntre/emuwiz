@@ -1261,3 +1261,91 @@ fn nothing_is_copied_while_the_game_runs() {
     assert!(to_restore(&g.folders, &backup, &watch).is_err());
     assert_eq!(watch.copied_first.get(), Some(false));
 }
+
+/// Records which emulators the scan was asked about; `running` runs.
+struct Asked {
+    running: &'static str,
+    asked: std::cell::RefCell<Vec<String>>,
+}
+impl QuiescenceProvider for Asked {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        EmulatorQuiescence::Unknown
+    }
+    fn observe_under_card_lease(
+        &self,
+        binding: &DirectorySaveBinding,
+        _: &CardWriteLease,
+    ) -> EmulatorQuiescence {
+        self.asked.borrow_mut().push(binding.emulator.clone());
+        if binding.emulator == self.running {
+            EmulatorQuiescence::Running
+        } else {
+            EmulatorQuiescence::Closed
+        }
+    }
+}
+
+/// Owner instruction on process identity (2026-12-05): a kept disk that is
+/// not inserted is open in nobody, so only the process scan can tell that
+/// its emulator runs. Every emulator recorded for the folder is asked about.
+#[test]
+fn a_kept_disk_is_in_use_while_any_emulator_that_played_it_runs_even_with_the_disk_not_inserted() {
+    let _serial = crate::launch::execution::tests::staging_serial();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("game-working");
+    let row = dir.path().join("Game.atr");
+    fs::write(&row, [0x41; 2048]).unwrap();
+    let history: crate::launch::game_working_copy::History = &|_| Ok(Vec::new());
+    let keep = |emulator: &str| {
+        crate::launch::game_working_copy::keep_disk_for_row(&root, &row, &row, emulator, history)
+            .unwrap()
+    };
+    let kept = keep("Atari800");
+    keep("Amiberry");
+
+    // Nothing has the disk open. Atari800 runs: in use.
+    let scan = Asked {
+        running: "Atari800",
+        asked: Default::default(),
+    };
+    assert_eq!(
+        folder_in_use(&kept.folder, &scan),
+        EmulatorQuiescence::Running
+    );
+    // An emulator that never played this folder is not asked about; all
+    // that did are, when none of them runs.
+    let quiet = Asked {
+        running: "Caprice32",
+        asked: Default::default(),
+    };
+    assert_eq!(
+        folder_in_use(&kept.folder, &quiet),
+        EmulatorQuiescence::Closed
+    );
+    assert_eq!(
+        *quiet.asked.borrow(),
+        ["RetroArch", "VICE", "Atari800", "Amiberry"]
+    );
+    // An answer of "cannot tell" for one of them is never "closed".
+    struct CannotTellAmiberry;
+    impl QuiescenceProvider for CannotTellAmiberry {
+        fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+            EmulatorQuiescence::Unknown
+        }
+        fn observe_under_card_lease(
+            &self,
+            binding: &DirectorySaveBinding,
+            _: &CardWriteLease,
+        ) -> EmulatorQuiescence {
+            if binding.emulator == "Amiberry" {
+                EmulatorQuiescence::Unknown
+            } else {
+                EmulatorQuiescence::Closed
+            }
+        }
+    }
+    assert_eq!(
+        folder_in_use(&kept.folder, &CannotTellAmiberry),
+        EmulatorQuiescence::Unknown
+    );
+}

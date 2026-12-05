@@ -337,6 +337,10 @@ const SCRIPT_RUNNERS: &[&str] = &[
 
 const RETROARCH_PROCESS_NAMES: &[&str] = &["retroarch"];
 
+/// The Flatpak id of an emulator that has no Flatpak: no command-line token
+/// and no cgroup line can contain a NUL, so it matches nothing.
+const NO_FLATPAK: &str = "\0no Flatpak of this emulator exists";
+
 impl EmulatorIdentity {
     /// The identity to look for, or `None` for an emulator this scan does
     /// not know: never another emulator's identity in its place.
@@ -413,6 +417,22 @@ impl EmulatorIdentity {
                     "org.ppsspp.PPSSPP",
                     &["ppsspp"],
                 ),
+                // Computer emulators that write a kept disk in place. Names
+                // as measured on a running instance of each (2026-12-05,
+                // owner instruction on process identity): native packages of
+                // all four, the Flathub build and the official AppImage of
+                // Amiberry, the official AppImage of Atari800. An AppImage's
+                // emulator process is called `AppRun`, which is never listed:
+                // it is recognised by its executable (`…/usr/bin/amiberry`)
+                // and its runtime parent (`Amiberry-<version>-…`).
+                "amiberry" => (&["amiberry"], "com.blitterstudio.amiberry", &["amiberry"]),
+                // No Flatpak of Atari800 or Caprice32 exists (Flathub,
+                // upstream): nothing can match this id.
+                "atari800" => (&["atari800"], NO_FLATPAK, &["atari800"]),
+                "caprice32" => (&["cap32"], NO_FLATPAK, &["cap32"]),
+                // Measured: Ubuntu's `dosbox` 0.74-3. The Flathub id exists
+                // but that build was not installed or measured here.
+                "dosbox" => (&["dosbox"], "com.dosbox.DOSBox", &["dosbox"]),
                 _ => return None,
             };
         Some(Self {
