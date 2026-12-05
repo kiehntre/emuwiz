@@ -126,6 +126,8 @@ mod rename_scope;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod computer_play;
+#[cfg(test)]
+mod installed_game_guard_tests;
 mod kept_copies;
 mod play_history_settings;
 mod recently_played;
@@ -1498,7 +1500,8 @@ impl App {
         self.send(
             id,
             Command::ScanDuplicates {
-                games: self.library.games.clone(),
+                // Installed games are never compared, hashed or offered.
+                games: self.library.file_games(),
                 cancel,
             },
         );

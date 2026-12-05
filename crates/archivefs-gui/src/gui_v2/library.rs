@@ -307,6 +307,14 @@ impl Game {
             _ => self.known_missing().then_some("Missing file"),
         }
     }
+    /// These files belong to an emulator's installation; EmuWiz never plans
+    /// a change to them. The one check for "is this an installed game":
+    /// every tool that plans a change to files asks it (or takes its rows
+    /// from [`Library::file_games`]).
+    pub fn is_installed_game(&self) -> bool {
+        self.archive.is_installed_game()
+    }
+
     /// A preservation-only record (an RZX gameplay recording): shown and
     /// kept, never offered for play.
     pub fn is_preservation_only(&self) -> bool {
@@ -655,6 +663,16 @@ impl Library {
     }
     pub fn game(&self, id: i64) -> Option<&Game> {
         self.by_id.get(&id).and_then(|index| self.games.get(*index))
+    }
+    /// The games whose files are the player's own, for every tool that
+    /// plans a change to files (organise, rename, duplicates, clean-up,
+    /// checks that read or hash). Installed games are never among them.
+    pub fn file_games(&self) -> Vec<Game> {
+        self.games
+            .iter()
+            .filter(|game| !game.is_installed_game())
+            .cloned()
+            .collect()
     }
     pub(super) fn has_title_twin(&self, id: i64) -> bool {
         self.title_twins.contains(&id)
