@@ -45,7 +45,9 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.label("Preview is read-only; Apply and Undo require confirmation. Leaving this page does not cancel accepted work.");
     let workflows = app.native_workflows.get_or_insert_with(|| {
-        super::super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+        Box::new(super::super::native_workflows::NativeWorkflows::new(
+            ui.ctx().clone(),
+        ))
     });
     match app.organisation.view {
         OrganisationView::DatNameReview => workflows.show_dat_name_review(ui),

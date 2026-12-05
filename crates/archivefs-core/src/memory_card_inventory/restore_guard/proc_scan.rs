@@ -67,7 +67,7 @@ impl ProcScanQuiescence {
         binding: &DirectorySaveBinding,
         lease: Option<&CardWriteLease>,
     ) -> ProcScanReport {
-        let who = EmulatorIdentity::for_binding(binding);
+        let known = EmulatorIdentity::for_binding(binding);
         let mut report = ProcScanReport {
             state: EmulatorQuiescence::Unknown,
             card_holders: Vec::new(),
@@ -76,6 +76,14 @@ impl ProcScanQuiescence {
             listing_unavailable: false,
             card_open_for_writing: false,
             covered_by_lease: Vec::new(),
+        };
+        // An emulator this scan has no identity for cannot be looked for,
+        // so it can never be called closed (found by MERCURY 2026-12-05:
+        // such a label used to be scanned as PCSX2 and could read Closed
+        // while that emulator ran with the file loaded and shut).
+        let Some(who) = known else {
+            report.listing_unavailable = true;
+            return report;
         };
         let Ok(card) = fs::metadata(&binding.profile) else {
             report.listing_unavailable = true;
@@ -330,27 +338,31 @@ const SCRIPT_RUNNERS: &[&str] = &[
 const RETROARCH_PROCESS_NAMES: &[&str] = &["retroarch"];
 
 impl EmulatorIdentity {
-    fn for_binding(binding: &DirectorySaveBinding) -> Self {
+    /// The identity to look for, or `None` for an emulator this scan does
+    /// not know: never another emulator's identity in its place.
+    fn for_binding(binding: &DirectorySaveBinding) -> Option<Self> {
         if binding.emulator.eq_ignore_ascii_case("retroarch") {
-            Self {
+            Some(Self {
                 names: RETROARCH_PROCESS_NAMES,
                 flatpak_id: "org.libretro.RetroArch",
                 lease_waives_uninspectable: true,
                 loose_suffix: true,
                 libretro_core_argument: true,
                 markers: &["retroarch", "libretro", "retrodeck"],
-            }
+            })
         } else if let Some(identity) = Self::other_emulator(&binding.emulator) {
-            identity
-        } else {
-            Self {
+            Some(identity)
+        } else if binding.emulator.eq_ignore_ascii_case("pcsx2") {
+            Some(Self {
                 names: PS2_EMULATOR_PROCESS_NAMES,
                 flatpak_id: "net.pcsx2.PCSX2",
                 lease_waives_uninspectable: true,
                 loose_suffix: false,
                 libretro_core_argument: false,
                 markers: &[],
-            }
+            })
+        } else {
+            None
         }
     }
 

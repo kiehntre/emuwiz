@@ -962,9 +962,11 @@ impl App {
         state.notice = None;
         // The Launch page creates these on first draw; Play needs them now so
         // a game never checked before still has its Play waiting for it.
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(context.clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ))
+        });
         let _ = workflows.readiness_action_route(context, ReadinessAction::Play, id);
         state.enter_step(Step::Launch(id));
     }
@@ -1044,9 +1046,11 @@ impl App {
         if !activated {
             return;
         }
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         // Already on this game's Launch page: the fallback route is where we are.
         let _ = workflows.readiness_action_route(ui.ctx(), ReadinessAction::Play, id);
         let waiting = pending(self);
@@ -1467,9 +1471,11 @@ impl App {
     /// The same read-only compact projection as the Library's selected-game
     /// panel. The Game step was opened on purpose, so it needs no settle delay.
     fn big_picture_readiness(&mut self, ui: &egui::Ui, game: &Game) -> CompactReadiness {
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         workflows.note_catalogue_row(&game.archive);
         workflows.note_verified_system(game, game.dat_exact.is_some());
         let view = workflows.compact_readiness(
