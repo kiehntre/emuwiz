@@ -2216,15 +2216,11 @@ impl NativeWorkflows {
         &self,
         path: &Path,
     ) -> Option<crate::multidisc_launch_view::DiscGuidance> {
-        let snapshot = self.app.database_state.snapshot()?;
-        let sets =
-            crate::multidisc_launch_view::library_sets(snapshot, self.app.database_generation.0);
-        let context = crate::multidisc_launch_view::MultiDiscLaunchContext::for_content(
-            &sets,
+        let context = crate::multidisc_launch_view::launch_context(
+            self.app.database_state.snapshot(),
+            self.app.database_generation.0,
             path,
-            &snapshot.archives,
-        )?
-        .with_disc_members(&snapshot.disc_members);
+        )?;
         let set = context.sets.first()?;
         let input = self.shown_launch_input().input;
         let decision = match &*input {
@@ -2256,7 +2252,10 @@ impl NativeWorkflows {
         &self,
         path: &Path,
     ) -> Option<archivefs_core::media_set::MediaSet> {
-        let snapshot = self.app.database_state.snapshot()?;
+        let Some(snapshot) = self.app.database_state.snapshot() else {
+            // Until a library action loads the snapshot, Blue's own library answers.
+            return crate::multidisc_launch_view::blue_library_set_of(path);
+        };
         let sets =
             crate::multidisc_launch_view::library_sets(snapshot, self.app.database_generation.0);
         sets.iter()
@@ -5105,6 +5104,8 @@ impl NativeWorkflows {
             .snapshot()
             .map(std::ptr::from_ref)
             .hash(&mut hasher);
+        // Blue's own library, which answers multi-disc sets until then.
+        crate::multidisc_launch_view::blue_library_revision().hash(&mut hasher);
         match &self.app.state {
             LoadState::Ready(data) => Some(std::ptr::from_ref(data.as_ref())),
             LoadState::Loading { previous, .. } => previous.as_deref().map(std::ptr::from_ref),

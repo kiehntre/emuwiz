@@ -17,9 +17,151 @@ use std::sync::Arc;
 /// Catalogue size and modification time (seconds) of each disc, as last scanned.
 pub(crate) type CatalogueFingerprints = BTreeMap<PathBuf, (Option<u64>, Option<i64>)>;
 
+/// Which loaded snapshot a cached answer was worked out from: its generation
+/// and the snapshot itself. A reload keeps showing the previous snapshot
+/// under the new generation until it finishes, so the generation alone would
+/// keep the old sets for the new library.
+type LibrarySetsKey = (u64, usize);
+
 thread_local! {
-    static LIBRARY_SETS: std::cell::RefCell<Option<(u64, Arc<Vec<MediaSet>>)>> =
+    static LIBRARY_SETS: std::cell::RefCell<Option<(LibrarySetsKey, Arc<Vec<MediaSet>>)>> =
         const { std::cell::RefCell::new(None) };
+    /// What Blue's own loaded library knows about multi-disc games, for a
+    /// launch asked for while no library snapshot is loaded.
+    static BLUE_LIBRARY_MEDIA: std::cell::RefCell<Option<Arc<LibraryMedia>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Counts what Blue has handed over, so a remembered launch input can
+    /// tell that the library it was built from has been replaced.
+    static BLUE_LIBRARY_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The multi-disc facts of a loaded library that a launch needs: the sets
+/// that still count (verified, then confirmed by the player), what the last
+/// scan recorded of each of their discs, and the verified files of each CUE
+/// disc. Built where the library is loaded; nothing here reads a file.
+#[derive(Debug, Default)]
+pub(crate) struct LibraryMedia {
+    sets: Arc<Vec<MediaSet>>,
+    catalogue: CatalogueFingerprints,
+    disc_members: std::collections::HashMap<PathBuf, Vec<FileFingerprint>>,
+}
+
+impl LibraryMedia {
+    pub(crate) fn new<'a>(
+        sets: Arc<Vec<MediaSet>>,
+        archives: impl IntoIterator<Item = &'a archivefs_core::PersistedArchive>,
+        disc_members: &std::collections::HashMap<PathBuf, Vec<FileFingerprint>>,
+    ) -> Self {
+        let named = sets
+            .iter()
+            .flat_map(|set| &set.members)
+            .flat_map(|member| &member.representations)
+            .map(|representation| representation.record.source.path.as_path())
+            .collect::<std::collections::BTreeSet<_>>();
+        let catalogue = archives
+            .into_iter()
+            .filter(|archive| named.contains(archive.absolute_path.as_path()))
+            .map(|archive| {
+                (
+                    archive.absolute_path.clone(),
+                    (archive.size_bytes, archive.modified_time_unix_seconds),
+                )
+            })
+            .collect();
+        let disc_members = disc_members
+            .iter()
+            .filter(|(path, _)| named.contains(path.as_path()))
+            .map(|(path, members)| (path.clone(), members.clone()))
+            .collect();
+        Self {
+            sets,
+            catalogue,
+            disc_members,
+        }
+    }
+
+    /// The launch context of `content`, as a library snapshot would give it.
+    pub(crate) fn context_for(&self, content: &Path) -> Option<MultiDiscLaunchContext> {
+        let sets: Vec<MediaSet> = self
+            .sets
+            .iter()
+            .filter(|set| {
+                (set.members.len() > 1 || lone_member_of_larger_set(set)) && contains(set, content)
+            })
+            .cloned()
+            .collect();
+        if sets.is_empty() {
+            return None;
+        }
+        let catalogue = self
+            .catalogue
+            .iter()
+            .filter(|(path, _)| sets.iter().any(|set| contains(set, path)))
+            .map(|(path, recorded)| (path.clone(), *recorded))
+            .collect();
+        Some(
+            MultiDiscLaunchContext {
+                sets: Arc::new(sets),
+                playlist_root: playlist_root(),
+                catalogue: Arc::new(catalogue),
+                disc_members: Arc::default(),
+            }
+            .with_disc_members(&self.disc_members),
+        )
+    }
+}
+
+/// Blue hands over its loaded library's multi-disc facts each time that
+/// library changes (on the UI thread, which also builds every launch).
+pub(crate) fn publish_blue_library_media(media: LibraryMedia) {
+    BLUE_LIBRARY_MEDIA.with(|published| *published.borrow_mut() = Some(Arc::new(media)));
+    BLUE_LIBRARY_REVISION.with(|revision| revision.set(revision.get().wrapping_add(1)));
+}
+
+/// How many times Blue has handed over its library on this thread.
+pub(crate) fn blue_library_revision() -> u64 {
+    BLUE_LIBRARY_REVISION.with(std::cell::Cell::get)
+}
+
+fn blue_library_media() -> Option<Arc<LibraryMedia>> {
+    BLUE_LIBRARY_MEDIA.with(|published| published.borrow().clone())
+}
+
+/// The launch context of `content` from Blue's loaded library, when it has
+/// one. Only for a launch input that holds no library snapshot of its own.
+pub(crate) fn blue_library_context(content: &Path) -> Option<MultiDiscLaunchContext> {
+    blue_library_media().and_then(|media| media.context_for(content))
+}
+
+/// The set of several media `content` belongs to in Blue's loaded library.
+pub(crate) fn blue_library_set_of(content: &Path) -> Option<MediaSet> {
+    blue_library_media().and_then(|media| {
+        media
+            .sets
+            .iter()
+            .find(|set| contains(set, content))
+            .cloned()
+    })
+}
+
+/// The multi-disc launch context of `content`, for every launch route (the
+/// card, Game Details, the Launch page and disc guidance). Blue starts
+/// without loading the library snapshot, which only a scan or a library
+/// action loads; until then, and for a set the snapshot does not hold,
+/// Blue's own loaded library answers by the same rules. Without this, Play
+/// after a restart gave the emulator one disc instead of the playlist.
+pub(crate) fn launch_context(
+    snapshot: Option<&crate::database_load::CachedLibrarySnapshot>,
+    generation: u64,
+    content: &Path,
+) -> Option<MultiDiscLaunchContext> {
+    snapshot
+        .and_then(|snapshot| {
+            let sets = library_sets(snapshot, generation);
+            MultiDiscLaunchContext::for_content(&sets, content, &snapshot.archives)
+                .map(|context| context.with_disc_members(&snapshot.disc_members))
+        })
+        .or_else(|| blue_library_context(content))
 }
 
 /// Saved DAT identities per library item, as the snapshot loaded them.
@@ -99,11 +241,14 @@ pub(crate) fn dat_order_still_backed(
 }
 
 /// The saved sets that still count, for a reader that holds no library
-/// snapshot (Blue's own library load). The rule is [`dat_order_still_backed`],
-/// as in the snapshot load; only the images saved sets name are examined, and
-/// each through `gate` first, so storage that does not answer drops its set
-/// for now instead of holding the load up.
-pub(crate) fn saved_sets_within(
+/// snapshot (Blue's own library load), and with them the verified files of
+/// each CUE disc those sets name (a catalogue-ordered CUE disc gets no
+/// playlist without them). The rules are the snapshot load's own:
+/// [`dat_order_still_backed`] for the sets, a current verified identity for
+/// the files. Only the images saved sets name are examined, and each through
+/// `gate` first, so storage that does not answer drops its set for now
+/// instead of holding the load up.
+pub(crate) fn saved_sets_and_disc_files_within(
     database: &archivefs_core::Database,
     archives: &[archivefs_core::PersistedArchive],
     catalogues: &std::collections::HashMap<
@@ -111,10 +256,12 @@ pub(crate) fn saved_sets_within(
         archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
     >,
     gate: &archivefs_core::bounded_paths::PathGate,
-) -> archivefs_core::Result<Vec<MediaSet>> {
+) -> archivefs_core::Result<(Vec<MediaSet>, DiscFiles)> {
+    use archivefs_core::dat::library_identity_summary::DatProvenanceFreshness;
+    let mut disc_files = DiscFiles::new();
     let mut sets = database.load_media_topology_evidence(archives)?;
     if sets.is_empty() {
-        return Ok(sets);
+        return Ok((sets, disc_files));
     }
     let named = sets
         .iter()
@@ -134,12 +281,21 @@ pub(crate) fn saved_sets_within(
         if gate.ask(path, move || std::fs::symlink_metadata(asked).is_ok()) != Some(true) {
             continue;
         }
-        let summaries = archivefs_core::dat::current_dat_identity::current_dat_identities(
+        let mut summaries = Vec::new();
+        for item in archivefs_core::dat::current_dat_identity::current_dat_identities(
             database, archive.id, path, catalogues,
-        )?
-        .into_iter()
-        .filter_map(|item| item.summary)
-        .collect::<Vec<_>>();
+        )? {
+            let Some(summary) = item.summary else {
+                continue;
+            };
+            if summary.is_verified()
+                && summary.provenance_freshness == DatProvenanceFreshness::Current
+                && !item.persisted.disc_members.is_empty()
+            {
+                disc_files.insert(path.clone(), item.persisted.disc_members);
+            }
+            summaries.push(summary);
+        }
         if !summaries.is_empty() {
             identities.insert(archive.id, summaries);
         }
@@ -152,8 +308,11 @@ pub(crate) fn saved_sets_within(
         }
     }
     sets.retain(|set| dat_order_still_backed(set, &archive_ids, &identities, &inventory_revisions));
-    Ok(sets)
+    Ok((sets, disc_files))
 }
+
+/// The verified files of each CUE disc, by the disc's own path.
+pub(crate) type DiscFiles = std::collections::HashMap<PathBuf, Vec<FileFingerprint>>;
 
 /// The player's own confirmed disc orders that count right now, as sets, and
 /// the plain reason when the confirmations cannot be read at all. A
@@ -256,14 +415,15 @@ pub(crate) fn library_sets(
     snapshot: &crate::database_load::CachedLibrarySnapshot,
     generation: u64,
 ) -> Arc<Vec<MediaSet>> {
+    let key = (generation, std::ptr::from_ref(snapshot) as usize);
     LIBRARY_SETS.with(|cache| {
         if let Some((cached, sets)) = cache.borrow().as_ref()
-            && *cached == generation
+            && *cached == key
         {
             return sets.clone();
         }
         let sets = Arc::new(sets_from(&snapshot.media_topology, &snapshot.archives));
-        *cache.borrow_mut() = Some((generation, sets.clone()));
+        *cache.borrow_mut() = Some((key, sets.clone()));
         sets
     })
 }

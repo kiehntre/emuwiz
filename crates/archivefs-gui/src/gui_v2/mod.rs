@@ -81,7 +81,8 @@ mod manual_viewer;
 mod media_sets;
 #[cfg(test)]
 pub(crate) use media_sets::{
-    confirm_as_the_page_does, picker_rows, remove_as_the_page_does, shown_after_library_load,
+    confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
+    remove_as_the_page_does, shown_after_library_load,
 };
 mod media_sets_tool;
 mod media_sources;
@@ -930,6 +931,9 @@ impl App {
             None => self.activity.finish(id, loaded, None),
         }
         self.library = library;
+        // Play asks this library which discs make one game: the launch side
+        // holds no library snapshot of its own until a scan loads one.
+        self.library.publish_launch_media();
         // Checked against what the library said before.
         self.forget_duplicate_results();
         // A move still waiting was judged against that library too.

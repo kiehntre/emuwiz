@@ -491,6 +491,21 @@ fn library_of(
     Arc::new(super::backend::load_library_with_catalogues(database, catalogues).unwrap())
 }
 
+/// What a launch is told about `content` when Blue has just started: its own
+/// library, loaded from the database as at start-up, has been shown, and no
+/// scan or other action has loaded a library snapshot for the launch side.
+#[cfg(test)]
+pub(crate) fn launch_context_after_blue_start(
+    database: &std::path::Path,
+    catalogues: &HashMap<String, archivefs_core::dat::configured_catalogues::ConfiguredCatalogue>,
+    content: &std::path::Path,
+) -> Option<crate::multidisc_launch_view::MultiDiscLaunchContext> {
+    // What `App::library_loaded` hands over, then the lookup every launch
+    // route makes, with no snapshot loaded.
+    library_of(database, catalogues).publish_launch_media();
+    crate::multidisc_launch_view::launch_context(None, 0, content)
+}
+
 #[cfg(test)]
 pub(crate) fn shown_after_library_load(
     database: &std::path::Path,
@@ -1154,7 +1169,7 @@ impl App {
             });
         }
         let stale = self.ensure_media_sets_review();
-        ui.label("Read from your catalogue; no files were opened or changed. EmuWiz does not swap discs, build playlists or launch games from this page.");
+        ui.label("Read from your catalogue; no files were opened or changed. Play gives the emulator every disc of a verified or confirmed set.");
         if ui
             .link("Media Sets: every set by engine state, including Floppy and Tape ›")
             .clicked()
@@ -1327,7 +1342,7 @@ fn show_set(
             });
             if !set.swap.is_empty() {
                 ui.collapsing(format!("Disc swap order — {}", set.title), |ui| {
-                    ui.small("Inspection only — EmuWiz does not swap discs or build playlists here.");
+                    ui.small("Only a verified or confirmed set is played as one game with this order; you change discs in the emulator.");
                     for line in &set.swap {
                         ui.small(line);
                     }

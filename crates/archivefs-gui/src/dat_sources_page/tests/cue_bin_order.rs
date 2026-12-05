@@ -445,6 +445,110 @@ fn discs_grouped_by_hand_are_confirmed_by_you_get_a_playlist_and_can_be_removed(
     assert!(playlist(&first).is_none());
 }
 
+/// After a restart Blue has loaded only its own library: no scan, no
+/// confirmation and so no library snapshot on the launch side. Play must
+/// still be given the whole game, from whichever disc's page it is pressed
+/// (the card, Game Details, or the page "Go to Disc 2" opens), so EmuWiz
+/// never starts one disc alone and RetroArch never gets a second save name.
+#[test]
+fn after_a_restart_play_still_gets_the_playlist_of_a_verified_and_of_a_confirmed_set() {
+    // Catalogue-verified CUE/BIN set, local and managed catalogue.
+    for managed in [false, true] {
+        let (fixture, games, database_path) = audited_from(managed);
+        let catalogues = catalogues(&fixture);
+        let first = games.join("first.cue");
+        let second = games.join("second.cue");
+        let mut playlist_paths = Vec::new();
+        for start in [&first, &second] {
+            let context =
+                crate::gui_v2::launch_context_after_blue_start(&database_path, &catalogues, start)
+                    .expect("the verified set is known without a library snapshot");
+            let decision = context.decide(&duckstation_candidate(start), None, false);
+            let MultiDiscLaunch::Playlist(playlist) = &decision else {
+                panic!("{decision:?}")
+            };
+            assert_eq!(playlist.discs, [second.clone(), first.clone()]);
+            assert!(!playlist.player_confirmed);
+            playlist_paths.push(playlist.playlist_path.clone());
+            // The verified files of each CUE disc came along: Launch rechecks them.
+            assert!(!playlist.audited_members.is_empty());
+            // The same answer a loaded snapshot gives.
+            let loaded = load(&fixture, &database_path);
+            let sets = sets_from(&loaded.media_topology, &loaded.archives);
+            let with_snapshot = MultiDiscLaunchContext::for_content(&sets, start, &loaded.archives)
+                .unwrap()
+                .with_disc_members(&loaded.disc_members)
+                .decide(&duckstation_candidate(start), None, false);
+            assert_eq!(decision, with_snapshot);
+        }
+        // One playlist, so one save name, whichever disc Play is pressed on.
+        assert_eq!(playlist_paths[0], playlist_paths[1]);
+    }
+
+    // Discs grouped by hand, confirmed in an earlier session.
+    let (fixture, games, database_path) = scanned_only();
+    let catalogues = catalogues(&fixture);
+    let first = games.join("first.cue");
+    let second = games.join("second.cue");
+    let other = games.join("other.chd");
+    assert!(
+        crate::gui_v2::launch_context_after_blue_start(&database_path, &catalogues, &first)
+            .is_none()
+    );
+    let order = [second.clone(), first.clone()];
+    crate::gui_v2::confirm_as_the_page_does(&database_path, &catalogues, &order).unwrap();
+    let mut playlist_paths = Vec::new();
+    for start in [&first, &second] {
+        let context =
+            crate::gui_v2::launch_context_after_blue_start(&database_path, &catalogues, start)
+                .expect("the confirmed set is known without a library snapshot");
+        let decision = context.decide(&duckstation_candidate(start), None, false);
+        let MultiDiscLaunch::Playlist(playlist) = &decision else {
+            panic!("{decision:?}")
+        };
+        assert_eq!(playlist.discs, order);
+        assert!(playlist.player_confirmed);
+        playlist_paths.push(playlist.playlist_path.clone());
+    }
+    assert_eq!(playlist_paths[0], playlist_paths[1]);
+    // A game outside every set stays a plain single-file launch.
+    assert!(
+        crate::gui_v2::launch_context_after_blue_start(&database_path, &catalogues, &other)
+            .is_none()
+    );
+    // Removing the confirmation is seen by the next library load.
+    crate::gui_v2::remove_as_the_page_does(&database_path, &order).unwrap();
+    assert!(
+        crate::gui_v2::launch_context_after_blue_start(&database_path, &catalogues, &first)
+            .is_none()
+    );
+}
+
+/// A reload shows the previous snapshot under the new generation until it
+/// finishes. The sets worked out from it must not be kept for the snapshot
+/// that replaces it, or a confirmation just made stays unknown to Play.
+#[test]
+fn the_sets_of_a_replaced_snapshot_are_not_kept_for_the_new_one_of_the_same_generation() {
+    use archivefs_core::media_set::player_confirmed::is_player_confirmed_set;
+    let (fixture, games, database_path) = scanned_only();
+    let catalogues = catalogues(&fixture);
+    let before = load(&fixture, &database_path);
+    let old = crate::multidisc_launch_view::library_sets(&before, 7);
+    assert!(!old.iter().any(is_player_confirmed_set));
+    crate::gui_v2::confirm_as_the_page_does(
+        &database_path,
+        &catalogues,
+        &[games.join("second.cue"), games.join("first.cue")],
+    )
+    .unwrap();
+    let after = load(&fixture, &database_path);
+    let new = crate::multidisc_launch_view::library_sets(&after, 7);
+    assert!(new.iter().any(is_player_confirmed_set), "{new:?}");
+    // The same snapshot is still answered from the cache.
+    let again = crate::multidisc_launch_view::library_sets(&after, 7);
+    assert!(std::sync::Arc::ptr_eq(&new, &again));
+}
+
 /// A catalogue-verified set always wins: a confirmation for the same files
 /// is refused by the page, and one that already exists is kept but unused.
 #[test]

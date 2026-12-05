@@ -1591,12 +1591,14 @@ pub(super) fn load_library_with_catalogues(
     let gate = archivefs_core::bounded_paths::PathGate::new();
     // Saved sets are shown only while they still count. Reading them is
     // never a reason for the library not to load.
-    let mut saved_media_sets =
-        crate::multidisc_launch_view::saved_sets_within(&database, &archives, sources, &gate)
-            .unwrap_or_else(|error| {
-                log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
-                Vec::new()
-            });
+    let (mut saved_media_sets, saved_disc_files) =
+        crate::multidisc_launch_view::saved_sets_and_disc_files_within(
+            &database, &archives, sources, &gate,
+        )
+        .unwrap_or_else(|error| {
+            log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
+            Default::default()
+        });
     // The player's own confirmed orders follow; a verified set always wins.
     let (confirmed, confirmed_orders_problem) = crate::multidisc_launch_view::player_confirmed_sets(
         path,
@@ -1624,6 +1626,7 @@ pub(super) fn load_library_with_catalogues(
         ),
     );
     library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
+    library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
     library.confirmed_orders_problem = confirmed_orders_problem;
     library.identity_context = super::library::IdentityContext {
         inventory: crate::dat_catalogue_picker::reference_inventory(),
