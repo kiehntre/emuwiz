@@ -107,6 +107,8 @@ pub(crate) struct Controller {
     path: Option<PathBuf>,
     checked: Option<Checked>,
     flow: Flow,
+    /// RPCS3 started by Play for the installed game; only watched.
+    playing: Option<Box<WatchedProcess>>,
 }
 
 fn megabytes(bytes: u64) -> String {
@@ -165,6 +167,15 @@ impl Controller {
         };
         let mut next: Option<Flow> = None;
         let mut again = false;
+        let mut play = false;
+        if self
+            .playing
+            .as_mut()
+            .is_some_and(|process| process.poll().is_some())
+        {
+            self.playing = None;
+        }
+        let playing = self.playing.is_some();
         ui.group(|ui| {
             ui.strong("PS3 package game");
             let badge = egui::RichText::new(checked.status.badge()).strong();
@@ -188,6 +199,13 @@ impl Controller {
                         ui.label(line);
                     }
                     ui.horizontal(|ui| {
+                        if checked.status == Ps3PackageStatus::Installed
+                            && ui
+                                .add_enabled(!playing, egui::Button::new("Play"))
+                                .clicked()
+                        {
+                            play = true;
+                        }
                         if checked.status.can_install()
                             && ui.button(wording::INSTALL_GAME).clicked()
                             && let (Ok((fact, _)), Ok(emulator)) =
@@ -290,10 +308,40 @@ impl Controller {
         if let Some(flow) = next {
             self.flow = flow;
         }
+        if play {
+            match self.play() {
+                Ok(process) => self.playing = Some(Box::new(process)),
+                Err(reason) => {
+                    self.flow =
+                        Flow::Result(format!("{}{reason}", wording::RESULT_COULD_NOT_START));
+                }
+            }
+        }
         if again {
             self.flow = Flow::Idle;
             self.recheck();
         }
+    }
+
+    /// Starts the installed game in RPCS3. Everything is checked again
+    /// first; the title must be the one this package installs.
+    fn play(&mut self) -> Result<WatchedProcess, String> {
+        self.recheck();
+        let Some(Checked {
+            fact: Ok((fact, _)),
+            emulator: Ok(emulator),
+            ..
+        }) = &self.checked
+        else {
+            return Err("the package or RPCS3 can no longer be checked".into());
+        };
+        let title_id = fact
+            .title_id
+            .as_deref()
+            .ok_or("the package does not name its game")?;
+        let command =
+            installed_ps3_title_play_command(&emulator.binding, &emulator.dev_hdd0, title_id)?;
+        spawn_watched_process(&command).map_err(|error| error.to_string())
     }
 
     /// Starts RPCS3's own installer for the checked package. Everything is

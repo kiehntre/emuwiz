@@ -116,6 +116,66 @@ pub fn rpcs3_install_package_command(
     })
 }
 
+/// The title ID an installed title's own `PARAM.SFO` states. A bounded read
+/// of one real file inside the profile; `None` when it cannot be read.
+fn installed_title_id_from_sfo(folder: &Path) -> Option<String> {
+    use std::io::Read;
+    let file =
+        crate::launch::process_spawn::open_regular_file_nonblocking(&folder.join("PARAM.SFO"))
+            .ok()?;
+    let mut bytes = Vec::new();
+    file.take(crate::param_sfo::MAX_SFO_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    crate::param_sfo::parse_param_sfo(&bytes)?
+        .get_text("TITLE_ID")
+        .map(str::to_string)
+}
+
+/// The command that starts a title RPCS3 has installed, exactly as RPCS3
+/// itself accepts it: `rpcs3 --no-gui <dev_hdd0>/game/<TITLE_ID>/USRDIR/EBOOT.BIN`
+/// (measured with 0.0.42: "Booting application from command line").
+///
+/// Refused in plain words unless the title is installed in THIS profile
+/// ([`ps3_title_is_installed`]) and its own `PARAM.SFO` states the same
+/// title ID as its folder and as `expected_title_id` (the library entry's).
+/// Nothing outside the profile is shown to a Flatpak RPCS3. Whether the game
+/// then boots is RPCS3's matter (it needs the PS3 system software).
+pub fn installed_ps3_title_play_command(
+    binding: &Rpcs3LaunchBinding,
+    dev_hdd0: &Path,
+    expected_title_id: &str,
+) -> Result<PreparedProcessCommand, String> {
+    if !ps3_title_is_installed(dev_hdd0, expected_title_id) {
+        return Err(format!(
+            "{expected_title_id} is not installed in this RPCS3 profile"
+        ));
+    }
+    let folder = dev_hdd0.join("game").join(expected_title_id);
+    match installed_title_id_from_sfo(&folder) {
+        Some(stated) if stated == expected_title_id => {}
+        Some(stated) => {
+            return Err(format!(
+                "the installed game says it is {stated}, not {expected_title_id}"
+            ));
+        }
+        None => return Err("the installed game's PARAM.SFO could not be read".into()),
+    }
+    let boot = folder.join("USRDIR").join("EBOOT.BIN");
+    let arguments = binding
+        .installation
+        .wrap_arguments(
+            &VisibilityPlan::new(),
+            vec![OsString::from("--no-gui"), boot.into()],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(PreparedProcessCommand {
+        executable: binding.executable.clone(),
+        arguments,
+        working_directory: None,
+    })
+}
+
 /// What a PS3 package is to the player, in the words Blue shows. A package
 /// row is never "Playable" (that is an extracted game folder or disc image).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,9 +208,7 @@ impl Ps3PackageStatus {
     /// One sentence: what the status means and what to do next.
     pub fn sentence(&self) -> String {
         match self {
-            Self::Installed => {
-                "This game is installed in RPCS3. Start it from RPCS3's game list.".into()
-            }
+            Self::Installed => "This game is installed in RPCS3. Choose Play.".into(),
             Self::ReadyToInstall => {
                 "This game is a package: RPCS3 installs it before it can be played. \
                  Choose Install Game."
@@ -474,5 +532,59 @@ mod tests {
             ..preview
         };
         assert_eq!(unknown.shortfall(), Some(1000));
+    }
+    /// A minimal PARAM.SFO with one text entry, TITLE_ID.
+    fn sfo_with_title(title_id: &str) -> Vec<u8> {
+        let key = b"TITLE_ID\0";
+        let mut value = title_id.as_bytes().to_vec();
+        value.push(0);
+        let key_table = 20 + 16;
+        let data_table = key_table + key.len() as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\0PSF");
+        out.extend_from_slice(&0x0101_u32.to_le_bytes());
+        out.extend_from_slice(&key_table.to_le_bytes());
+        out.extend_from_slice(&data_table.to_le_bytes());
+        out.extend_from_slice(&1_u32.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0x0204_u16.to_le_bytes());
+        out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(key);
+        out.extend_from_slice(&value);
+        out
+    }
+
+    #[test]
+    fn an_installed_title_gets_a_play_command_and_a_mismatch_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let hdd = dir.path().join("dev_hdd0");
+        let native = Rpcs3LaunchBinding {
+            executable: PathBuf::from("/opt/rpcs3/rpcs3"),
+            installation: LaunchInstallation::Native,
+        };
+        install(&hdd, "NPEB00747", true);
+        let folder = hdd.join("game").join("NPEB00747");
+        fs::write(folder.join("PARAM.SFO"), sfo_with_title("NPEB00747")).unwrap();
+        let command = installed_ps3_title_play_command(&native, &hdd, "NPEB00747").unwrap();
+        assert_eq!(
+            command.arguments,
+            vec![
+                OsString::from("--no-gui"),
+                folder.join("USRDIR").join("EBOOT.BIN").into()
+            ]
+        );
+        // The folder is named for one game but holds another's PARAM.SFO.
+        fs::write(folder.join("PARAM.SFO"), sfo_with_title("NPUB30060")).unwrap();
+        let refusal = installed_ps3_title_play_command(&native, &hdd, "NPEB00747").unwrap_err();
+        assert!(refusal.contains("NPUB30060"), "{refusal}");
+        // An unreadable PARAM.SFO, a half-installed title and a title that is
+        // not there are all refused.
+        fs::write(folder.join("PARAM.SFO"), b"not an sfo").unwrap();
+        assert!(installed_ps3_title_play_command(&native, &hdd, "NPEB00747").is_err());
+        install(&hdd, "NPEA00004", false);
+        assert!(installed_ps3_title_play_command(&native, &hdd, "NPEA00004").is_err());
+        assert!(installed_ps3_title_play_command(&native, &hdd, "NPUA80012").is_err());
     }
 }
