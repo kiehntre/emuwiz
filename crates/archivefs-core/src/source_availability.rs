@@ -1844,7 +1844,16 @@ fn say_prefix(path: &Path, max: usize) -> Result<(), String> {
 ///   they describe ([`crate::identity_source::hashing::LocalHashes`], JSON).
 /// - `cheat-key`: SHA-256 (32 bytes), CRC32 and size (little-endian, 4 and
 ///   8 bytes) of the whole file.
-pub const JOBS: [&str; 5] = ["nkit", "ipf-zip", "zipped-disc", "hashes", "cheat-key"];
+/// - `adf-media`: an Amiga floppy image's SHA-256 and the facts of the file
+///   it was read from ([`crate::launch::fsuae_adf_local::LocalAdfMedia`]).
+pub const JOBS: [&str; 6] = [
+    "nkit",
+    "ipf-zip",
+    "zipped-disc",
+    "hashes",
+    "cheat-key",
+    "adf-media",
+];
 
 /// Runs the named job here. `None`: no such job, or wrong arguments.
 fn job(name: &str, arguments: &[&str], path: &Path) -> Option<Result<Vec<u8>, String>> {
@@ -1865,6 +1874,9 @@ fn job(name: &str, arguments: &[&str], path: &Path) -> Option<Result<Vec<u8>, St
                 .map_err(|refusal| refusal.detail())
                 .and_then(|hashes| serde_json::to_vec(&hashes).map_err(|error| error.to_string()))
         }
+        ("adf-media", []) => crate::launch::fsuae_adf_local::local_adf_media(path)
+            .map(|media| media.to_answer())
+            .map_err(|_| "The ADF could not be used.".to_string()),
         ("cheat-key", []) => crate::cheat_finder::cheat_store::GameKey::of_file(path).map(|key| {
             let mut answer = key.sha256.to_vec();
             answer.extend(key.crc32.to_le_bytes());

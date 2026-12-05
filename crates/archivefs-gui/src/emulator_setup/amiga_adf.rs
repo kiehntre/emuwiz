@@ -13,7 +13,7 @@ use archivefs_core::launch::{
     CanonicalIdentityStatus, FirmwareReadiness, FsUaeAdfLaunchError, FsUaeAdfLaunchRequest,
     LocalAdfMedia, StandaloneProfileInput, adf_canonical_identity, build_fsuae_adf_request,
     build_fsuae_local_adf_request, current_adf_launch_decision, default_adf_identity_paths,
-    fsuae_adf_profile_refusal, local_adf_media,
+    fsuae_adf_profile_refusal,
 };
 use archivefs_core::patch_manager::{
     AmigaEmulatorKind, AmigaProfileDiscoveryRoots, discover_amiga_profiles,
@@ -79,10 +79,10 @@ fn cached_decision(path: &Path) -> Option<Decision> {
 /// The ADF's own media facts (its checksum among them): read once for an
 /// unchanged ADF, as [`cached_decision`].
 fn cached_media(path: &Path) -> Option<LocalAdfMedia> {
-    (*crate::storage_gate::found("amiga-adf-media", path, 0, |path| {
-        local_adf_media(path).ok()
-    })?)
-    .clone()
+    // Read by the child reader, not this process, unless the ADF is on
+    // this computer's own disks.
+    let answer = crate::storage_gate::job("adf-media", &[], path)?;
+    LocalAdfMedia::from_answer(path, answer.as_ref().as_ref().ok()?)
 }
 
 /// `None` unless `focused` is an Amiga ADF that either has a verified
