@@ -28,6 +28,18 @@ pub const MAX_DECLARED_OUTPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Applying is deliberately more conservative than inspection: the first
 /// implementation keeps the selected base and staged result bounded in RAM.
 pub const MAX_APPLY_BYTES: u64 = 512 * 1024 * 1024;
+/// Ceiling for a caller that chooses its own apply limit: one track file of
+/// a CD image. The appliers hold the whole base and the whole result in RAM,
+/// so one apply at this limit needs about 1.6 GiB. Everything else keeps
+/// [`MAX_APPLY_BYTES`].
+pub const MAX_OPTICAL_APPLY_BYTES: u64 = 800 * 1024 * 1024;
+
+fn checked_apply_limit(limit: u64) -> Result<u64, StandalonePatchError> {
+    if limit == 0 || limit > MAX_OPTICAL_APPLY_BYTES {
+        return Err(StandalonePatchError::TooLarge);
+    }
+    Ok(limit)
+}
 
 /// Wall-clock ceiling for one supervised `xdelta3` decode. Decoding a patch
 /// bounded by [`MAX_APPLY_BYTES`] is a seconds-scale operation; a minute is
@@ -385,6 +397,28 @@ pub fn build_standalone_patch_apply_plan_with_header(
     approved_output_root: impl AsRef<Path>,
     header_adjustment: HeaderAdjustment,
 ) -> Result<StandalonePatchApplyPlan, StandalonePatchError> {
+    build_standalone_patch_apply_plan_within(
+        inspection,
+        base_path,
+        output_path,
+        approved_output_root,
+        header_adjustment,
+        MAX_APPLY_BYTES,
+    )
+}
+
+/// The same review with a caller-chosen base size limit, at most
+/// [`MAX_OPTICAL_APPLY_BYTES`]. Pass the same limit to
+/// [`prepare_standalone_patch_output_within`].
+pub fn build_standalone_patch_apply_plan_within(
+    inspection: &StandalonePatchInspection,
+    base_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    approved_output_root: impl AsRef<Path>,
+    header_adjustment: HeaderAdjustment,
+    limit: u64,
+) -> Result<StandalonePatchApplyPlan, StandalonePatchError> {
+    let limit = checked_apply_limit(limit)?;
     if !matches!(
         inspection.format,
         StandalonePatchFormat::Ips
@@ -398,7 +432,7 @@ pub fn build_standalone_patch_apply_plan_with_header(
         ));
     }
     let base = fs::read(base_path.as_ref()).map_err(|e| StandalonePatchError::Io(e.to_string()))?;
-    if base.len() as u64 > MAX_APPLY_BYTES {
+    if base.len() as u64 > limit {
         return Err(StandalonePatchError::TooLarge);
     }
     let base_sha256 = hex_digest(&base);
@@ -418,6 +452,17 @@ pub fn build_standalone_patch_apply_plan_with_header(
         return Err(StandalonePatchError::Malformed(
             "selected base does not match the reviewed patch source".into(),
         ));
+    }
+    if inspection.format == StandalonePatchFormat::Ppf {
+        // PPF3 names no source size or checksum, so its validation block and
+        // record bounds are checked against the base here, before any output.
+        let (current, patch) = inspect_standalone_patch_bytes(&inspection.path)?;
+        if current.patch_sha256 != inspection.patch_sha256 {
+            return Err(StandalonePatchError::Malformed(
+                "patch changed since inspection".into(),
+            ));
+        }
+        walk_ppf3(patch_input, &patch, |_, _| {})?;
     }
     let mut plan = build_derived_patch_plan(
         inspection,
@@ -640,9 +685,19 @@ pub fn apply_standalone_patch(
 pub fn prepare_standalone_patch_output(
     plan: &StandalonePatchApplyPlan,
 ) -> Result<PreparedPatchOutput, StandalonePatchError> {
+    prepare_standalone_patch_output_within(plan, MAX_APPLY_BYTES)
+}
+
+/// The same verified apply with a caller-chosen limit for the base and the
+/// result, at most [`MAX_OPTICAL_APPLY_BYTES`]. xdelta keeps its own bound.
+pub fn prepare_standalone_patch_output_within(
+    plan: &StandalonePatchApplyPlan,
+    limit: u64,
+) -> Result<PreparedPatchOutput, StandalonePatchError> {
+    let limit = checked_apply_limit(limit)?;
     let base =
         fs::read(&plan.reviewed.base_path).map_err(|e| StandalonePatchError::Io(e.to_string()))?;
-    if base.len() as u64 > MAX_APPLY_BYTES {
+    if base.len() as u64 > limit {
         return Err(StandalonePatchError::TooLarge);
     }
     let base_hash = hex_digest(&base);
@@ -672,9 +727,18 @@ pub fn prepare_standalone_patch_output(
         ));
     }
     let (output, application) = match inspection.format {
-        StandalonePatchFormat::Ips => (apply_ips(patch_input, &patch)?, "EmuWiz IPS applier"),
-        StandalonePatchFormat::Bps => (apply_bps(patch_input, &patch)?, "EmuWiz BPS applier"),
-        StandalonePatchFormat::Ups => (apply_ups(patch_input, &patch)?, "EmuWiz UPS applier"),
+        StandalonePatchFormat::Ips => (
+            apply_ips_within(patch_input, &patch, limit)?,
+            "EmuWiz IPS applier",
+        ),
+        StandalonePatchFormat::Bps => (
+            apply_bps_within(patch_input, &patch, limit)?,
+            "EmuWiz BPS applier",
+        ),
+        StandalonePatchFormat::Ups => (
+            apply_ups_within(patch_input, &patch, limit)?,
+            "EmuWiz UPS applier",
+        ),
         StandalonePatchFormat::Ppf => (apply_ppf3(patch_input, &patch)?, "EmuWiz PPF3 applier"),
         StandalonePatchFormat::XdeltaVcdiff => (
             apply_xdelta3(
@@ -693,7 +757,7 @@ pub fn prepare_standalone_patch_output(
             ));
         }
     };
-    if output.len() as u64 > MAX_APPLY_BYTES {
+    if output.len() as u64 > limit {
         return Err(StandalonePatchError::TooLarge);
     }
     if inspection
@@ -746,7 +810,15 @@ fn map_patch_recovery_error(error: PatchOutputRecoveryError) -> StandalonePatchE
 }
 
 pub(crate) fn apply_ips(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
-    if base.len() as u64 > MAX_APPLY_BYTES || patch.len() > MAX_PATCH_BYTES {
+    apply_ips_within(base, patch, MAX_APPLY_BYTES)
+}
+
+fn apply_ips_within(
+    base: &[u8],
+    patch: &[u8],
+    limit: u64,
+) -> Result<Vec<u8>, StandalonePatchError> {
+    if base.len() as u64 > limit || patch.len() > MAX_PATCH_BYTES {
         return Err(StandalonePatchError::TooLarge);
     }
     // Validate before copying the ROM or applying writes, including calls
@@ -766,7 +838,7 @@ pub(crate) fn apply_ips(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, Standalone
                 let n = ((patch[p] as usize) << 16)
                     | ((patch[p + 1] as usize) << 8)
                     | patch[p + 2] as usize;
-                if n as u64 > MAX_APPLY_BYTES {
+                if n as u64 > limit {
                     return Err(StandalonePatchError::TooLarge);
                 };
                 out.resize(n, 0)
@@ -801,7 +873,7 @@ pub(crate) fn apply_ips(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, Standalone
                 ));
             }
             let end = at + n;
-            if end as u64 > MAX_APPLY_BYTES {
+            if end as u64 > limit {
                 return Err(StandalonePatchError::TooLarge);
             };
             if end > out.len() {
@@ -821,7 +893,7 @@ pub(crate) fn apply_ips(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, Standalone
                 ));
             }
             let end = at + size;
-            if end as u64 > MAX_APPLY_BYTES {
+            if end as u64 > limit {
                 return Err(StandalonePatchError::TooLarge);
             };
             if end > out.len() {
@@ -836,15 +908,35 @@ pub(crate) fn apply_ips(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, Standalone
 }
 
 fn apply_ppf3(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
-    let (image_size, records_start, undo) =
-        parse_ppf3_header(patch).map_err(StandalonePatchError::Malformed)?;
-    if image_size != base.len() as u64 {
-        return Err(StandalonePatchError::Malformed(
-            "PPF3 source image size differs from the selected base".into(),
-        ));
-    }
+    // Validate every record before allocating the output.
+    walk_ppf3(base, patch, |_, _| {})?;
     let mut output = base.to_vec();
-    let mut cursor = records_start;
+    walk_ppf3(base, patch, |destination, bytes| {
+        output[destination..destination + bytes.len()].copy_from_slice(bytes);
+    })?;
+    Ok(output)
+}
+
+/// Checks the validation block and every record against `base`, handing each
+/// in-bounds record to `write`. Used for review (no output) and for apply.
+fn walk_ppf3(
+    base: &[u8],
+    patch: &[u8],
+    mut write: impl FnMut(usize, &[u8]),
+) -> Result<(), StandalonePatchError> {
+    let header = parse_ppf3_header(patch).map_err(StandalonePatchError::Malformed)?;
+    if let Some((image_offset, block)) = header.block_check {
+        // The patch carries 1024 bytes of the image it was made for.
+        let found = base.get(image_offset..image_offset + PPF3_BLOCK_BYTES);
+        if found != Some(block) {
+            return Err(StandalonePatchError::Malformed(
+                "PPF3 validation block does not match the selected base; the patch was made for a different image".into(),
+            ));
+        }
+    }
+    let image_size = base.len() as u64;
+    let mut cursor = header.records_start;
+    let patch = &patch[..header.records_end];
     let mut records = 0usize;
     while cursor < patch.len() {
         records += 1;
@@ -878,9 +970,9 @@ fn apply_ppf3(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError
         }
         let destination = usize::try_from(offset)
             .map_err(|_| StandalonePatchError::Malformed("PPF3 offset is too large".into()))?;
-        output[destination..destination + length].copy_from_slice(&patch[cursor..end]);
+        write(destination, &patch[cursor..end]);
         cursor = end;
-        if undo {
+        if header.undo {
             cursor = cursor.checked_add(length).ok_or_else(|| {
                 StandalonePatchError::Malformed("PPF3 undo length overflow".into())
             })?;
@@ -891,26 +983,81 @@ fn apply_ppf3(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError
             }
         }
     }
-    Ok(output)
+    Ok(())
 }
 
-fn parse_ppf3_header(patch: &[u8]) -> Result<(u64, usize, bool), String> {
-    if patch.len() < 61 || &patch[..5] != b"PPF30" {
+const PPF3_HEADER_BYTES: usize = 60;
+const PPF3_BLOCK_BYTES: usize = 1024;
+const PPF3_DIZ_BEGIN: &[u8] = b"@BEGIN_FILE_ID.DIZ";
+const PPF3_DIZ_END: &[u8] = b"@END_FILE_ID.DIZ";
+const PPF3_DIZ_MAX_BYTES: usize = 3072;
+
+/// The PPF 3.0 header as its own file-structure document lays it out: magic
+/// 0..5, encoding method 5 (2 = PPF3), description 6..56, image type 56,
+/// block check 57, undo 58, unused 59, then the optional 1024-byte validation
+/// block and the records. There is no image-size field.
+struct Ppf3Header<'a> {
+    records_start: usize,
+    /// Records stop here; an optional FILE_ID.DIZ note follows them.
+    records_end: usize,
+    undo: bool,
+    /// Where in the image the validation block was taken from, and the block.
+    block_check: Option<(usize, &'a [u8])>,
+}
+
+fn parse_ppf3_header(patch: &[u8]) -> Result<Ppf3Header<'_>, String> {
+    if patch.len() < PPF3_HEADER_BYTES || &patch[..5] != b"PPF30" {
         return Err("PPF3 header is truncated or unsupported".into());
     }
-    let image_size = u32::from_le_bytes(patch[55..59].try_into().unwrap()) as u64;
-    if image_size > MAX_DECLARED_OUTPUT_BYTES {
-        return Err("PPF3 image size exceeds the safe bound".into());
+    if patch[5] != 2 {
+        return Err("PPF3 header names a different encoding method".into());
     }
-    let block_check = patch[59] != 0;
-    let undo = patch[60] != 0;
-    let records_start = 61usize
-        .checked_add(if block_check { 1024 } else { 0 })
-        .ok_or_else(|| "PPF3 block-check offset overflow".to_string())?;
+    let (image_type, block_check, undo) = (patch[56], patch[57], patch[58]);
+    if image_type > 1 || block_check > 1 || undo > 1 {
+        return Err("PPF3 header flags are not ones this parser knows".into());
+    }
+    let records_start = PPF3_HEADER_BYTES
+        + if block_check == 1 {
+            PPF3_BLOCK_BYTES
+        } else {
+            0
+        };
     if records_start > patch.len() {
         return Err("PPF3 block-check data is truncated".into());
     }
-    Ok((image_size, records_start, undo))
+    let block_check = (block_check == 1).then(|| {
+        // BIN images are checked at 0x9320, PrimoDVD GI images at 0x80A0.
+        let image_offset = if image_type == 1 { 0x80A0 } else { 0x9320 };
+        (image_offset, &patch[PPF3_HEADER_BYTES..records_start])
+    });
+    let records_end = ppf3_records_end(patch, records_start)?;
+    Ok(Ppf3Header {
+        records_start,
+        records_end,
+        undo: undo == 1,
+        block_check,
+    })
+}
+
+/// A FILE_ID.DIZ note may follow the records: begin marker, at most 3072
+/// bytes of text, end marker, then the text length as a little-endian u16.
+/// A patch that ends with the end marker must carry the whole note exactly.
+fn ppf3_records_end(patch: &[u8], records_start: usize) -> Result<usize, String> {
+    let Some(before_length) = patch.len().checked_sub(2) else {
+        return Ok(patch.len());
+    };
+    if !patch[..before_length].ends_with(PPF3_DIZ_END) {
+        return Ok(patch.len());
+    }
+    let text = u16::from_le_bytes([patch[before_length], patch[before_length + 1]]) as usize;
+    let begin = before_length
+        .checked_sub(PPF3_DIZ_END.len() + text + PPF3_DIZ_BEGIN.len())
+        .filter(|begin| *begin >= records_start && text <= PPF3_DIZ_MAX_BYTES)
+        .ok_or_else(|| "PPF3 FILE_ID.DIZ note is malformed".to_string())?;
+    if &patch[begin..begin + PPF3_DIZ_BEGIN.len()] != PPF3_DIZ_BEGIN {
+        return Err("PPF3 FILE_ID.DIZ note is malformed".into());
+    }
+    Ok(begin)
 }
 
 fn apply_xdelta3(
@@ -1097,6 +1244,14 @@ fn find_xdelta3() -> Option<PathBuf> {
 }
 
 pub(crate) fn apply_bps(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
+    apply_bps_within(base, patch, MAX_APPLY_BYTES)
+}
+
+fn apply_bps_within(
+    base: &[u8],
+    patch: &[u8],
+    limit: u64,
+) -> Result<Vec<u8>, StandalonePatchError> {
     if patch.len() < 16 {
         return Err(StandalonePatchError::Malformed("BPS truncated".into()));
     }
@@ -1108,7 +1263,7 @@ pub(crate) fn apply_bps(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, Standalone
     let Some(remaining) = end.checked_sub(p) else {
         return Err(StandalonePatchError::Malformed("BPS truncated".into()));
     };
-    if source != base.len() as u64 || target > MAX_APPLY_BYTES || meta > remaining as u64 {
+    if source != base.len() as u64 || target > limit || meta > remaining as u64 {
         return Err(StandalonePatchError::Malformed("BPS size mismatch".into()));
     }
     // The patch's own checksum is checked before a single action is
@@ -1231,6 +1386,14 @@ pub(crate) fn apply_bps(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, Standalone
 }
 
 fn apply_ups(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError> {
+    apply_ups_within(base, patch, MAX_APPLY_BYTES)
+}
+
+fn apply_ups_within(
+    base: &[u8],
+    patch: &[u8],
+    limit: u64,
+) -> Result<Vec<u8>, StandalonePatchError> {
     if patch.len() < 16 {
         return Err(StandalonePatchError::Malformed("UPS truncated".into()));
     }
@@ -1238,7 +1401,7 @@ fn apply_ups(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, StandalonePatchError>
     let mut p = 4;
     let s = read_var(patch, &mut p).map_err(|e| StandalonePatchError::Malformed(e.into()))?;
     let t = read_var(patch, &mut p).map_err(|e| StandalonePatchError::Malformed(e.into()))?;
-    if s != base.len() as u64 || t > MAX_APPLY_BYTES {
+    if s != base.len() as u64 || t > limit {
         return Err(StandalonePatchError::Malformed("UPS size mismatch".into()));
     }
     if crc32(&patch[..end + 8]) != u32::from_le_bytes(patch[end + 8..].try_into().unwrap()) {
@@ -1315,15 +1478,15 @@ fn parse(b: &[u8]) -> (StandalonePatchFormat, PatchInspectionState, Fields) {
     if b.len() >= 4 && &b[..3] == b"PPF" && (b[3] == b'1' || b[3] == b'2' || b[3] == b'3') {
         if b.starts_with(b"PPF30") {
             return match parse_ppf3_header(b) {
-                Ok((image_size, _, _)) => (
+                Ok(header) => (
                     StandalonePatchFormat::Ppf,
                     PatchInspectionState::Valid,
                     Fields {
-                        source_size: Some(image_size),
-                        target_size: Some(image_size),
-                        warnings: vec![
-                            "PPF3 disc-image patch; source identity is size-only".into(),
-                        ],
+                        warnings: vec![if header.block_check.is_some() {
+                            "PPF3 disc-image patch; it carries a 1024-byte check of the image it was made for".into()
+                        } else {
+                            "PPF3 disc-image patch; it carries no check of the image it was made for".into()
+                        }],
                         ..Default::default()
                     },
                 ),
@@ -1843,6 +2006,33 @@ mod tests {
         assert_eq!(apply_bps(&base, &patch).unwrap(), base);
     }
 
+    /// A caller-chosen apply limit is enforced by the appliers themselves
+    /// and can never exceed the optical ceiling; the default stays 512 MiB.
+    #[test]
+    fn a_chosen_apply_limit_is_enforced_and_capped() {
+        let base = [7u8; 16];
+        let ips = b"PATCH\x00\x00\x04\x00\x01\x09EOF";
+        let mut patched = base;
+        patched[4] = 9;
+        assert_eq!(apply_ips_within(&base, ips, 16).unwrap(), patched);
+        assert_eq!(apply_ips(&base, ips).unwrap(), patched);
+        assert_eq!(
+            apply_ips_within(&base, ips, 15),
+            Err(StandalonePatchError::TooLarge)
+        );
+        let identity = bps(16, 16, &action(0, 16));
+        assert_eq!(apply_bps_within(&base, &identity, 16).unwrap(), base);
+        assert!(apply_bps_within(&base, &identity, 15).is_err());
+        assert_eq!(checked_apply_limit(MAX_OPTICAL_APPLY_BYTES), Ok(800 << 20));
+        for refused in [0, MAX_OPTICAL_APPLY_BYTES + 1, u64::MAX] {
+            assert_eq!(
+                checked_apply_limit(refused),
+                Err(StandalonePatchError::TooLarge)
+            );
+        }
+        assert_eq!(MAX_APPLY_BYTES, 512 << 20);
+    }
+
     #[test]
     fn target_copy_advances_its_relative_offset_between_records() {
         // Same rule for TargetCopy, reading from the output built so far.
@@ -1957,9 +2147,7 @@ mod tests {
         let output_path = temp.path().join("derived.bin");
         let base = vec![1u8, 2, 3, 4];
         fs::write(&base_path, &base).unwrap();
-        let mut patch = vec![0u8; 61];
-        patch[..5].copy_from_slice(b"PPF30");
-        patch[55..59].copy_from_slice(&(base.len() as u32).to_le_bytes());
+        let mut patch = ppf3_header(0, false, false);
         patch.extend_from_slice(&1u64.to_le_bytes());
         patch.push(2);
         patch.extend_from_slice(&[9, 8]);
@@ -2125,6 +2313,121 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(before, after, "staging residue was left behind");
+    }
+
+    /// A PPF 3.0 header built by hand to the format's own document: magic,
+    /// encoding method 2, 50 description bytes, image type, block check,
+    /// undo, one unused byte; 60 bytes, with no image-size field.
+    fn ppf3_header(image_type: u8, block_check: bool, undo: bool) -> Vec<u8> {
+        let mut header = b"PPF30".to_vec();
+        header.push(2);
+        header.extend_from_slice(&[b' '; 50]);
+        header.extend_from_slice(&[image_type, block_check as u8, undo as u8, 0]);
+        assert_eq!(header.len(), 60);
+        header
+    }
+
+    fn ppf3_record(offset: u64, data: &[u8], undo: Option<&[u8]>) -> Vec<u8> {
+        let mut record = offset.to_le_bytes().to_vec();
+        record.push(data.len() as u8);
+        record.extend_from_slice(data);
+        record.extend_from_slice(undo.unwrap_or_default());
+        record
+    }
+
+    #[test]
+    fn ppf3_follows_the_documented_header_layout() {
+        // The document's own example record: offset 0x15F9D0, three bytes.
+        let record = ppf3_record(0x15F9D0, &[1, 2, 3], None);
+        assert_eq!(
+            record,
+            [0xD0, 0xF9, 0x15, 0, 0, 0, 0, 0, 3, 1, 2, 3],
+            "64-bit little-endian offset, one length byte, then the data"
+        );
+        let mut base = vec![0u8; 0x9320 + 1024 + 16];
+        for (index, byte) in base.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        // Undo data follows each record's patch data and is skipped.
+        let mut patch = ppf3_header(0, true, true);
+        patch.extend_from_slice(&base[0x9320..0x9320 + 1024]);
+        assert_eq!(patch.len(), 1084, "records start at 1084 with validation");
+        patch.extend(ppf3_record(4, &[0xAA, 0xBB], Some(&[4, 5])));
+        patch.extend(ppf3_record(0x9320 + 1024, &[0xCC], Some(&[0])));
+        // The optional FILE_ID.DIZ note after the records is not patch data.
+        patch.extend_from_slice(b"@BEGIN_FILE_ID.DIZ");
+        patch.extend_from_slice(b"note");
+        patch.extend_from_slice(b"@END_FILE_ID.DIZ");
+        patch.extend_from_slice(&4u16.to_le_bytes());
+        let output = apply_ppf3(&base, &patch).unwrap();
+        assert_eq!(&output[4..6], [0xAA, 0xBB]);
+        assert_eq!(output[0x9320 + 1024], 0xCC);
+        let changed = (0..base.len()).filter(|i| base[*i] != output[*i]).count();
+        assert_eq!(changed, 3);
+
+        // A different image fails the 1024-byte validation block.
+        let mut other = base.clone();
+        other[0x9320 + 7] ^= 1;
+        assert!(apply_ppf3(&other, &patch).is_err());
+        // An image too short to hold the checked block is refused too.
+        assert!(apply_ppf3(&base[..0x9320 + 100], &patch).is_err());
+        // PrimoDVD GI images are checked at 0x80A0 instead.
+        let mut gi = ppf3_header(1, true, false);
+        gi.extend_from_slice(&base[0x80A0..0x80A0 + 1024]);
+        gi.extend(ppf3_record(0, &[9], None));
+        assert_eq!(apply_ppf3(&base, &gi).unwrap()[0], 9);
+        gi[56] = 0;
+        assert!(apply_ppf3(&base, &gi).is_err());
+    }
+
+    #[test]
+    fn ppf3_unknown_layouts_fail_closed() {
+        let base = [0u8; 64];
+        let good = [ppf3_header(0, false, false), ppf3_record(1, &[7], None)].concat();
+        assert_eq!(apply_ppf3(&base, &good).unwrap()[1], 7);
+        for (position, value) in [(5, 1u8), (56, 2), (57, 2), (58, 2)] {
+            let mut patch = good.clone();
+            patch[position] = value;
+            assert!(apply_ppf3(&base, &patch).is_err(), "byte {position}");
+        }
+        // The layout this parser used to assume (flags one byte later,
+        // records at 61) is not PPF3: its stray byte makes a broken record.
+        let mut shifted = ppf3_header(0, false, false);
+        shifted.push(0);
+        shifted.extend(ppf3_record(1, &[7], None));
+        assert!(apply_ppf3(&base, &shifted).is_err());
+        // Block check declared but its 1024 bytes are missing.
+        assert!(parse_ppf3_header(&ppf3_header(0, true, false)).is_err());
+        // A record past the end of the image, and a truncated record.
+        let past = [ppf3_header(0, false, false), ppf3_record(64, &[7], None)].concat();
+        assert!(apply_ppf3(&base, &past).is_err());
+        assert!(apply_ppf3(&base, &good[..good.len() - 1]).is_err());
+        // A FILE_ID.DIZ end marker whose length or begin marker is wrong.
+        for length in [3u16, 5, 4000] {
+            let mut patch = good.clone();
+            patch.extend_from_slice(b"@BEGIN_FILE_ID.DIZnote@END_FILE_ID.DIZ");
+            patch.extend_from_slice(&length.to_le_bytes());
+            assert!(apply_ppf3(&base, &patch).is_err(), "note length {length}");
+        }
+    }
+
+    #[test]
+    fn ppf3_is_checked_against_the_base_at_review() {
+        let temp = tempfile::tempdir().unwrap();
+        let base_path = temp.path().join("base.bin");
+        let patch_path = temp.path().join("patch.ppf");
+        fs::write(&base_path, [0u8; 8]).unwrap();
+        let patch = [ppf3_header(0, false, false), ppf3_record(8, &[1], None)].concat();
+        fs::write(&patch_path, patch).unwrap();
+        let inspection = inspect_standalone_patch(&patch_path).unwrap();
+        assert_eq!(inspection.state, PatchInspectionState::Valid);
+        assert_eq!(inspection.source_size, None, "PPF3 names no image size");
+        let output = temp.path().join("out.bin");
+        assert!(
+            build_standalone_patch_apply_plan(&inspection, &base_path, &output, temp.path())
+                .is_err()
+        );
+        assert!(!output.exists());
     }
 
     #[test]

@@ -366,7 +366,7 @@ fn same_filesystem(source: &Path, destination: &Path) -> Option<bool> {
     }
 }
 
-fn available_space(destination: &Path) -> Option<u64> {
+pub(crate) fn available_space(destination: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::ffi::CString;

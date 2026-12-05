@@ -108,6 +108,7 @@ pub mod homebrew_library;
 pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
+pub use http_agent::log_record_may_quote_addresses;
 pub mod identity_attention;
 pub mod job_progress;
 /// Typed library presentation visibility, separate from source ownership and
@@ -133,6 +134,7 @@ pub mod managed_appimage_bootstrap;
 pub mod managed_emulator_install;
 /// Provider-neutral, cache-first artwork and metadata evidence resolution.
 pub mod metadata_aggregation;
+pub mod metadata_engine;
 /// Bounded MSX standard cassette WAV evidence.
 pub mod msx_tape;
 /// Read-only comparison of explicitly supplied netplay observations.
@@ -812,6 +814,7 @@ pub mod emulator_environment;
 /// see [`archivefs_core::launch`]'s own doc comment for the exact
 /// boundary.
 pub mod launch;
+pub mod lossless_recompress;
 /// Recovered bounded, read-only Wii U structural content evidence.
 pub mod wiiu_content_readiness;
 /// Read-only verified WUD/WUX conversion planning.

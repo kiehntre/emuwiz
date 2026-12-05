@@ -67,6 +67,11 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
         "List, show and manage EmuWiz's own launch diagnostics.",
         crate::launch_history::HELP,
     ),
+    detailed(
+        "play-history",
+        "List, clear and switch EmuWiz's local record of the games it started.",
+        crate::play_history::HELP,
+    ),
     brief(
         "discovery",
         "Read-only native Discovery preparation: discovery preview-paths --request FILE --sha256 PIN [--database FILE] [--config FILE] --save FILE",
@@ -162,6 +167,10 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
     brief(
         "mame",
         "Manual MAME evidence refresh and staging inventory/cleanup.",
+    ),
+    brief(
+        "metadata",
+        "metadata <status|priority|scrape|downloads|show|set|confirm|dismiss|...>: game details and artwork from your chosen providers.",
     ),
     brief(
         "repair",

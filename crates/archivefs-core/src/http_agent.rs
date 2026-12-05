@@ -9,7 +9,7 @@
 //! transport-scoped and disabled by default, and must document its privacy
 //! implications. This module deliberately provides no proxy support.
 //!
-//! Reviewed production inventory (15 sites in 14 files):
+//! Reviewed production inventory (16 sites in 15 files):
 //! - `dat::updates::HttpsManagedDatTransport::new`
 //! - `emulator_download::HttpsEmulatorDownloadTransport::new`
 //! - `emulator_update::HttpsUpdateDownloader::download`
@@ -20,6 +20,7 @@
 //! - `identity_source::managed_snapshot::HttpsManagedSourceTransport::default`
 //! - `identity_source::romm::client::UreqTransport::new`
 //! - `identity_source::screenscraper::UreqTransport::new`
+//! - `metadata_engine::http::UreqEngineTransport::new`
 //! - `mod_download_transport::UreqModDownloadBackend::with_resolver`
 //! - `moddb::UreqModDbTransport::default`
 //! - `patch_manager::cheat_sources::HttpsCheatSourceTransport::new`
@@ -62,6 +63,41 @@ impl AgentConfig {
 impl From<AgentConfig> for ureq::Agent {
     fn from(config: AgentConfig) -> Self {
         config.0.into()
+    }
+}
+
+/// Whether a log record must be dropped because the network library may
+/// quote a request address in it, and an address can carry a credential
+/// (a provider key in the query, a temporary signed link).
+///
+/// Every EmuWiz logger asks this, so the rule does not depend on which level
+/// that library happens to redact at: its records below `Info` are never
+/// written.
+pub fn log_record_may_quote_addresses(metadata: &log::Metadata<'_>) -> bool {
+    metadata.level() > log::Level::Info && metadata.target().starts_with("ureq")
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::log_record_may_quote_addresses;
+
+    #[test]
+    fn network_library_records_below_info_are_dropped_and_nothing_else_is() {
+        let record = |level, target: &'static str| {
+            log_record_may_quote_addresses(
+                &log::Metadata::builder().level(level).target(target).build(),
+            )
+        };
+        assert!(record(log::Level::Debug, "ureq::run"));
+        assert!(record(log::Level::Trace, "ureq"));
+        assert!(record(log::Level::Trace, "ureq_proto::client"));
+        assert!(!record(log::Level::Info, "ureq::run"));
+        assert!(!record(log::Level::Warn, "ureq::run"));
+        assert!(!record(
+            log::Level::Debug,
+            "archivefs_core::metadata_engine"
+        ));
+        assert!(!record(log::Level::Trace, "archivefs_cli"));
     }
 }
 

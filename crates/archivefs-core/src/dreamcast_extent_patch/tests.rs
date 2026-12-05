@@ -681,3 +681,29 @@ fn crash_state_and_stale_inputs_share_existing_tree_recovery_contract() {
         fs::write(inputs[0].join("track02.raw"), b"stale audio").unwrap();
     });
 }
+
+#[test]
+fn low_space_in_the_destination_folder_is_refused_before_any_write() {
+    let f = Fixture::new(SectorFormat::Mode1Raw2352, ExtentCoordinates::DiscLba);
+    let plan = f.plan();
+    let staged = || {
+        fs::read_dir(f.temp.path())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".emuwiz-patch-tree-")
+            })
+            .count()
+    };
+    let error = plan.prepare_needing(u64::MAX / 2, None).unwrap_err();
+    assert!(error.to_string().contains("not enough free space"));
+    assert_eq!(staged(), 0);
+    assert!(!f.destination.exists());
+    // The same plan still applies once there is room: staging plus journal.
+    plan.prepare().unwrap();
+    assert_eq!(staged(), 2);
+}

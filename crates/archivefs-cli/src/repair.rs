@@ -701,6 +701,8 @@ fn run_rollback(mut args: Vec<String>) -> Result<(), Box<dyn std::error::Error>>
     //    optical core, which restores and proves the originals first.
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let chd_conversion = is_chd_conversion_output(&transaction);
+    let recompress =
+        archivefs_core::lossless_recompress::is_lossless_recompress_output(&transaction);
     let outcome = if chd_conversion {
         match chd_recovery::rollback_output(&journal_dir, &transaction_id, &transaction, &cancel) {
             Ok(outcome) => outcome,
@@ -721,6 +723,16 @@ fn run_rollback(mut args: Vec<String>) -> Result<(), Box<dyn std::error::Error>>
                 return Err(failure.text(&transaction_id).into());
             }
         }
+    } else if recompress {
+        // Same exception for a lossless recompression (ISO to RVZ): the core
+        // restores and proves the original before it withdraws the output,
+        // and keeps the verified output when it cannot.
+        archivefs_core::lossless_recompress::rollback_output_journal(
+            &journal_dir,
+            &transaction_id,
+            &cancel,
+        )
+        .map_err(|error| format!("rollback could not complete: {error}"))?
     } else {
         rollback_transaction(&mut transaction, &journal_dir, &cancel)
             .map_err(|error| format!("rollback could not complete: {error}"))?
@@ -753,6 +765,9 @@ fn run_rollback(mut args: Vec<String>) -> Result<(), Box<dyn std::error::Error>>
         if chd_conversion {
             report["chd_conversion"] = serde_json::Value::Bool(true);
         }
+        if recompress {
+            report["lossless_recompress"] = serde_json::Value::Bool(true);
+        }
         if let Some(recovery) = &chd_recovery {
             report["recovery"] = serde_json::to_value(recovery)?;
         }
@@ -765,6 +780,12 @@ fn run_rollback(mut args: Vec<String>) -> Result<(), Box<dyn std::error::Error>>
                 println!(
                     "  Conversion undone: the original CUE/BIN were verified at their \
                      reviewed paths before the CHD was removed."
+                );
+            }
+            RollbackResult::FullyRolledBack if recompress => {
+                println!(
+                    "  Conversion undone: the original was verified at its reviewed \
+                     path before the compressed copy was removed."
                 );
             }
             RollbackResult::FullyRolledBack => {
