@@ -219,6 +219,20 @@ fn installed_games_are_in_the_main_library_views_searches_and_the_ps3_filter() {
     assert_eq!(titles(&library, &filter), ["Alpha Quest", "Beta Run"]);
     filter.search = "beta".into();
     assert_eq!(titles(&library, &filter), ["Beta Run"]);
+    // The "Installed" view lists installed games, whatever the system.
+    let installed_only = super::library::Filter {
+        installed_only: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        titles(&library, &installed_only),
+        ["Alpha Quest", "Beta Run"]
+    );
+    let ordinary = Library::new(vec![archive(ORDINARY, "Ordinary Game", Some("PS3"))]);
+    assert!(titles(&ordinary, &installed_only).is_empty());
+    // It is a choice for this session and is never written to the saved view.
+    let saved = serde_json::to_string(&installed_only).unwrap();
+    assert!(!saved.contains("installed"), "{saved}");
     // Never kept back as an old location, although its folder is not one
     // of the configured ones (and here does not even exist).
     assert!(library.retired.is_empty() && library.historical.is_empty());

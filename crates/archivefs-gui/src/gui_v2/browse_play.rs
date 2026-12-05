@@ -377,6 +377,8 @@ fn status_text(game: &Game, blue: bool) -> (&'static str, Color32) {
 /// Shown under Play in Blue (board `D10-GP-SelectVsPlay`).
 pub(super) const SELECT_VS_PLAY: &str =
     "Clicking a cover only selects it. Press Play to start the game when it is ready.";
+/// The filter value that lists only installed games.
+pub(super) const INSTALLED_FILTER: &str = "Installed";
 /// An installed game is started from its Game details, by its installer.
 pub(super) const INSTALLED_GAME_SENTENCE: &str =
     "This game is installed in RPCS3. Open Game details to play it.";
@@ -558,7 +560,26 @@ impl App {
             ui.set_min_width(280.0);
             self.one_per_game_bar(ui);
             self.missing_games_bar(ui, &library);
+            self.installed_games_bar(ui, &library);
         });
+    }
+
+    /// The "Installed" view: only games an emulator already has installed.
+    /// Offered once the Library has such a game.
+    fn installed_games_bar(&mut self, ui: &mut egui::Ui, library: &super::library::Library) {
+        if library.installed.is_empty() && !self.filter.installed_only {
+            return;
+        }
+        if ui
+            .checkbox(&mut self.filter.installed_only, INSTALLED_FILTER)
+            .on_hover_text(
+                "Show only games an emulator already has installed (PlayStation 3 games in RPCS3).",
+            )
+            .changed()
+        {
+            self.browse_play_reset_scroll();
+            self.interacted = true;
+        }
     }
 
     /// Games whose files are known to be missing: hidden unless asked for.

@@ -1635,6 +1635,14 @@ impl App {
             changed |= ui
                 .checkbox(&mut self.filter.show_missing, "Show missing games")
                 .changed();
+            if !self.library.installed.is_empty() || self.filter.installed_only {
+                changed |= ui
+                    .checkbox(
+                        &mut self.filter.installed_only,
+                        super::browse_play::INSTALLED_FILTER,
+                    )
+                    .changed();
+            }
             if ui.checkbox(&mut attention, "Needs attention").changed() {
                 self.filter.readiness = if attention {
                     super::library::ReadinessFilter::NeedsAttention

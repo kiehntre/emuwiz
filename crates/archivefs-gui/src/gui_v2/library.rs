@@ -743,6 +743,7 @@ impl Library {
                 let game = &self.games[*index];
                 (filter.platform.is_empty() || game.platform == filter.platform)
                     && filter.admits_before_check(game)
+                    && (!filter.installed_only || game.is_installed_game())
                     && (!filter.unverified_only || !game.identified)
                     && words.iter().all(|word| game.search.contains(word))
             })
@@ -757,6 +758,7 @@ impl Library {
         let words: Vec<&str> = needle.split_whitespace().collect();
         let matches = |game: &Game| {
             filter.admits_before_check(game)
+                && (!filter.installed_only || game.is_installed_game())
                 && (filter.shows_missing() || !game.known_missing())
                 && (!filter.unverified_only || !game.identified)
                 && words.iter().all(|word| game.search.contains(word))
@@ -868,6 +870,11 @@ pub(super) struct Filter {
     /// then not written.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub show_missing: bool,
+    /// Only games an emulator already has installed. A choice for this
+    /// session: never written, so a saved view stays readable by every
+    /// EmuWiz version.
+    #[serde(skip)]
+    pub installed_only: bool,
     /// Browse order. Saved with the view, so the Library opens as it was
     /// left. The default is not written, so a first-start save is unchanged.
     #[serde(skip_serializing_if = "SortOrder::is_default")]
@@ -905,6 +912,7 @@ impl From<SavedFilter> for Filter {
             unverified_only: saved.unverified_only,
             list: saved.list,
             show_missing: saved.show_missing,
+            installed_only: false,
             sort: saved.sort,
         }
     }
