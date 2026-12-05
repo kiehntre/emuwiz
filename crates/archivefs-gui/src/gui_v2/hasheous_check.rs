@@ -490,7 +490,15 @@ impl Job {
             None => return Err(Message::Refused(UNAVAILABLE_FILE.into())),
         };
         let unchanged = || FileFingerprint::observe(&file.path).as_ref() == Some(&before);
-        let roots = (self.roots)();
+        let mut roots = (self.roots)();
+        // A linked game: nothing is fingerprinted for the lookup unless its
+        // real place is in a game folder or its link is authorised.
+        if archivefs_core::scan_links::runs_through_link(&file.path) {
+            if let Err(reason) = archivefs_core::scan_links::online_lookup_allowed(&file.path) {
+                return Err(Message::Refused(reason));
+            }
+            roots = archivefs_core::scan_links::library_link_roots(&file.path);
+        }
         if let Some(platform) = &file.zip_platform {
             let rom = zip_rom::sole_rom_sha1(&file.path, platform, &roots, &self.cancel);
             return match rom {

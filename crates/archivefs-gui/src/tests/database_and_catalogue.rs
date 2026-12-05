@@ -3544,3 +3544,70 @@ fn scan_refuses_an_unreconcilable_journal_instead_of_recovering_or_upgrading() {
     assert_eq!(after, before);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A library one schema newer than this build, as a newer EmuWiz would
+/// leave it: one added table, its ledger row (with `description`), the
+/// new version.
+fn newer_library(name: &str, description: &str) -> (PathBuf, PathBuf) {
+    let dir = database_test_dir(name);
+    let database_path = dir.join("library.sqlite3");
+    Database::open_or_create(&database_path)
+        .unwrap()
+        .close()
+        .unwrap();
+    let next = latest_schema_version() + 1;
+    let connection = rusqlite::Connection::open(&database_path).unwrap();
+    connection
+        .execute_batch("CREATE TABLE future_things (id INTEGER PRIMARY KEY);")
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![next, description, "2027-01-01T00:00:00Z"],
+        )
+        .unwrap();
+    connection
+        .pragma_update(None, "user_version", next)
+        .unwrap();
+    connection.close().unwrap();
+    (dir, database_path)
+}
+
+#[test]
+fn a_newer_library_that_allows_older_readers_is_shown_read_only_and_unchanged() {
+    let description = format!(
+        "add future things [min reader schema {}]",
+        latest_schema_version()
+    );
+    let (dir, database_path) = newer_library("newer-readable", &description);
+    let before = std::fs::read(&database_path).unwrap();
+    let result = load_database_snapshot_at(&database_path, &dir.join("config.toml"), None);
+    match result {
+        Ok(DatabaseOutcome::Loaded(snapshot)) => {
+            assert_eq!(snapshot.schema_version, latest_schema_version() + 1);
+        }
+        Ok(_) => panic!("expected a read-only load, got another outcome"),
+        Err(DatabaseLoadError::Failed { message }) => {
+            panic!("expected a read-only load: {message}")
+        }
+        Err(_) => panic!("expected a read-only load, got another error"),
+    }
+    assert_eq!(std::fs::read(&database_path).unwrap(), before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_newer_library_that_does_not_allow_it_is_refused_in_plain_words() {
+    let (dir, database_path) = newer_library("newer-unreadable", "rework archives");
+    let before = std::fs::read(&database_path).unwrap();
+    match load_database_snapshot_at(&database_path, &dir.join("config.toml"), None) {
+        Err(DatabaseLoadError::Failed { message }) => {
+            assert!(message.contains("newer EmuWiz"), "{message}");
+            assert!(message.contains("Nothing was changed"), "{message}");
+        }
+        Ok(_) => panic!("expected a refusal, got a load"),
+        Err(_) => panic!("expected a plain refusal, got another error"),
+    }
+    assert_eq!(std::fs::read(&database_path).unwrap(), before);
+    let _ = std::fs::remove_dir_all(dir);
+}

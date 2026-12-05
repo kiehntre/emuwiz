@@ -545,6 +545,11 @@ pub struct FirstMatchPlan {
     /// Games already checked against every catalogue of their system's
     /// current catalogue set and listed in none, unchanged since. Not read.
     pub not_listed: usize,
+    /// Rows the Library does not list as games: old locations another row
+    /// replaces, and absent rows of a source no longer configured (the same
+    /// rule as the Library's). Never planned and never "waiting"; the rows
+    /// are kept as they are.
+    pub old_locations: usize,
     /// The [`FirstMatchWait::RemoteStorage`] games, and the size of reading
     /// them. Not failed, not unmatched.
     pub remote_skipped: RemoteCount,
@@ -641,6 +646,40 @@ impl FirstMatchPlan {
     }
 }
 
+/// The rows the Library lists elsewhere than as games: superseded old
+/// locations and retired rows of sources no longer configured (see
+/// `Library::with_history_retiring` in the GUI, which applies the same two
+/// rules). Reads EmuWiz's own rename journals beside the database and, for
+/// rows of removed sources only, whether their old path still exists.
+fn old_location_rows(
+    db: &Database,
+    database_path: &Path,
+    archives: &[crate::PersistedArchive],
+) -> Result<std::collections::HashSet<i64>, String> {
+    use crate::catalogue_supersession as supersession;
+    let renames = database_path
+        .parent()
+        .map(|dir| {
+            supersession::applied_renames_from_journals(
+                &dir.join(crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
+            )
+        })
+        .unwrap_or_default();
+    let configured: std::collections::HashSet<i64> = db
+        .list_source_folders()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|source| source.id)
+        .collect();
+    let links = supersession::derive_supersessions(archives, &renames, Some(&configured));
+    let retired =
+        supersession::retire_absent_old_location_rows(archives, &links, &configured, |path| {
+            std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        });
+    Ok(links.into_keys().chain(retired.into_keys()).collect())
+}
+
 /// A planned group: catalogue name, catalogue set (if any) and games.
 type PlannedGroup = (String, Vec<PoolCatalogue>, Vec<ReauditItem>);
 
@@ -709,6 +748,14 @@ pub fn plan_first_matching_in(
     let mut archives = db.load_archives().map_err(|e| e.to_string())?;
     archives.sort_by_key(|archive| archive.id);
     let mut first = FirstMatchPlan::default();
+    let old_locations = old_location_rows(&db, database_path, &archives)?;
+    archives.retain(|archive| {
+        let old = old_locations.contains(&archive.id);
+        if old && scope.game.is_none_or(|only| only == archive.id) {
+            first.old_locations += 1;
+        }
+        !old
+    });
     let mut choice: BTreeMap<&'static str, Result<Choice, FirstMatchWait>> = BTreeMap::new();
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
     let mut waiting: BTreeMap<(Option<String>, FirstMatchWait), usize> = BTreeMap::new();

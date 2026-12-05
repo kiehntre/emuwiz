@@ -458,6 +458,53 @@ pub fn classify_rom_converto_route(
     }
 }
 
+/// The concrete, executable RVZ route: rom-converto compresses, the staged
+/// RVZ is decompressed again and the restored image must match the source's
+/// SHA-256 before anything is published. Execution and the round-trip proof
+/// live in [`crate::lossless_recompress`]; this only describes the plan.
+pub fn plan_iso_to_rvz(
+    request: &ConversionRequest,
+    tool_available: bool,
+) -> Result<ConversionPlan, ConversionPlanError> {
+    let route = crate::lossless_recompress::RecompressRoute::for_planner(
+        request.platform,
+        request.source_format,
+        request.target_format,
+    )
+    .ok_or_else(|| {
+        ConversionPlanError::Unsupported("RVZ planner requires a GameCube or Wii ISO".into())
+    })?;
+    let operation_class = classify_rom_converto_route(tool_available)?;
+    let source_size = validate_request(request)?;
+    let mut argv = vec!["rom-converto-cli".to_string()];
+    argv.extend(crate::lossless_recompress::compress_argv(
+        route,
+        &request.source,
+        &request.destination,
+    ));
+    Ok(base_plan(
+        request,
+        source_size,
+        PlanDetails {
+            backend: "rom-converto".into(),
+            argv,
+            operation_class,
+            verification: VerificationPlan {
+                expectation: ConversionVerificationExpectation::ByteExactRestoreExpected,
+                steps: vec![
+                    "decompress the staged RVZ to a temporary ISO".into(),
+                    "SHA-256 the restored ISO and compare with the source".into(),
+                    "publish with a journaled no-clobber move; the original stays".into(),
+                ],
+                restore_output_required: true,
+            },
+            content_changes: false,
+            data_discarded: false,
+            warnings: vec!["space is reclaimed only when the original is later moved aside".into()],
+        },
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversionReceipt {
     pub source: PathBuf,
@@ -634,6 +681,45 @@ mod tests {
             classify_rom_converto_route(false),
             Err(ConversionPlanError::ToolUnavailable(_))
         ));
+    }
+
+    #[test]
+    fn rvz_plan_is_lossless_only_with_the_tool_and_a_gamecube_or_wii_iso() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rvz = request(dir.path(), ConversionFormat::Rvz);
+        rvz.destination = dir.path().join("output.rvz");
+        let plan = plan_iso_to_rvz(&rvz, true).unwrap();
+        assert_eq!(
+            plan.operation_class,
+            ConversionOperationClass::LosslessRecompress
+        );
+        assert_eq!(
+            plan.verification.expectation,
+            ConversionVerificationExpectation::ByteExactRestoreExpected
+        );
+        assert!(plan.verification.restore_output_required && plan.source_immutable);
+        assert_eq!(
+            &plan.argv[..7],
+            [
+                "rom-converto-cli",
+                "--no-update-check",
+                "rvl",
+                "--no-cache",
+                "compress",
+                "--on-conflict",
+                "error"
+            ]
+        );
+        assert!(matches!(
+            plan_iso_to_rvz(&rvz, false),
+            Err(ConversionPlanError::ToolUnavailable(_))
+        ));
+        rvz.platform = ConversionPlatform::Psp;
+        assert!(matches!(
+            plan_iso_to_rvz(&rvz, true),
+            Err(ConversionPlanError::Unsupported(_))
+        ));
+        assert!(!rvz.destination.exists());
     }
 
     #[test]

@@ -1,0 +1,573 @@
+//! Blue Apply, History and Undo for the two optical tree patch backends:
+//! a Saturn IPS/BPS/UPS/PPF3 patch on a complete CUE set, and a same-length
+//! file replacement inside a Dreamcast GDI.
+//!
+//! Core owns review, staging, verification, the journal, publication and Undo
+//! (`patch_output_recovery::tree`). This module only collects the person's
+//! explicit choices, runs Core on a worker and shows what Core recorded. The
+//! original set is never written: every result is a new folder beside it,
+//! and Undo moves that folder back out of the library without deleting it.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use archivefs_core::patch_output_recovery::tree::{self, PreparedTreePatch, TreePatchState};
+use eframe::egui;
+
+mod gdi;
+mod saturn;
+
+pub(super) use gdi::show as show_gdi;
+pub(super) use saturn::show as show_saturn;
+
+const JOURNAL_PREFIX: &str = ".emuwiz-patch-tree-";
+const MAX_JOURNALS: usize = 256;
+const MAX_UNFINISHED_SHOWN: usize = 32;
+
+type Prepare = Arc<dyn Fn() -> std::io::Result<PreparedTreePatch> + Send + Sync>;
+
+/// A Core-reviewed plan and what to tell the person about it.
+#[derive(Clone)]
+struct Reviewed {
+    lines: Vec<String>,
+    destination: PathBuf,
+    prepare: Prepare,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Applied {
+    journal: PathBuf,
+    destination: PathBuf,
+    /// Set when publishing reported a problem after the copy had already
+    /// reached the library (for example the folder sync that follows it).
+    note: Option<String>,
+}
+
+/// Builds and verifies the new set at hidden staging, writes Core's journal,
+/// then publishes it. A failure after staging keeps the verified copy; it is
+/// then listed under "Patched copies" and can be published from there.
+fn apply(reviewed: &Reviewed) -> Result<Applied, String> {
+    let prepared = (reviewed.prepare)()
+        .map_err(|error| format!("Nothing was published and the original is unchanged. {error}"))?;
+    let note = match tree::publish(&prepared.journal_path) {
+        Ok(()) => None,
+        // Core can report an error after the rename that published the copy
+        // (the folder sync or the check after it): ask what is true now
+        // before saying anything about it.
+        // `prepare` left the copy staged, so only a publication can have
+        // moved it.
+        Err(error) => match after_error(
+            Action::Publish,
+            &error.to_string(),
+            Some(TreePatchState::Staged),
+            tree::inspect(&prepared.journal_path),
+        ) {
+            Ok(done) => Some(done),
+            Err(message) => {
+                return Err(if message.starts_with(NOTHING_CHANGED) {
+                    format!(
+                        "The patched copy was built and verified but could not be published: \
+                         {error}. It is kept, unpublished, and listed under Patched copies. The \
+                         original is unchanged."
+                    )
+                } else {
+                    message
+                });
+            }
+        },
+    };
+    Ok(Applied {
+        journal: prepared.journal_path,
+        destination: reviewed.destination.clone(),
+        note,
+    })
+}
+
+/// The first free "<folder>.patched" name beside the original set.
+fn sibling_destination(set_dir: &Path) -> Result<PathBuf, String> {
+    let parent = set_dir
+        .parent()
+        .ok_or("This disc's folder has no parent folder to hold a patched copy.")?;
+    let name = set_dir
+        .file_name()
+        .ok_or("This disc's folder has no name.")?
+        .to_string_lossy();
+    for n in 1..=9 {
+        let candidate = parent.join(if n == 1 {
+            format!("{name}.patched")
+        } else {
+            format!("{name}.patched-{n}")
+        });
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "Nine patched copies of \"{name}\" already exist beside it. Move or rename one first; \
+         EmuWiz never replaces an existing folder."
+    ))
+}
+
+#[derive(Clone, Debug)]
+struct Record {
+    journal: PathBuf,
+    destination: PathBuf,
+    staging: PathBuf,
+    state: Result<TreePatchState, String>,
+}
+
+/// What "Check patched copies" found beside one disc.
+#[derive(Clone, Debug, Default)]
+struct History {
+    found: Vec<Record>,
+    /// Journals that could not be read; left alone.
+    unreadable: usize,
+    /// Journals beyond `MAX_JOURNALS` that were not read at all.
+    unchecked: usize,
+    /// Hidden staging folders with no journal: copies that never finished.
+    /// They belong to no recorded disc, so they are listed for every disc.
+    unfinished: Vec<PathBuf>,
+}
+
+/// Core's tree journals in `parent` that bind `bound` (the Saturn set folder
+/// or the GDI descriptor) as an input. Read-only; hashing a large tree takes
+/// time, so call on a worker.
+fn records(parent: &Path, bound: &Path) -> History {
+    records_with(parent, bound, |journal| {
+        tree::inspect(journal).map_err(|error| error.to_string())
+    })
+}
+
+/// Reads every journal's bound paths first (cheap), and asks `state_of` to
+/// verify a tree only for the journals that bind `bound`: checking one disc
+/// never hashes another game's patched copy.
+fn records_with(
+    parent: &Path,
+    bound: &Path,
+    state_of: impl Fn(&Path) -> Result<TreePatchState, String>,
+) -> History {
+    let mut history = History::default();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return history;
+    };
+    let mut journals = Vec::new();
+    let mut staging = Vec::new();
+    for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+        let ours = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(JOURNAL_PREFIX));
+        if !ours {
+            continue;
+        }
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            journals.push(path);
+        } else if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            staging.push(path);
+        }
+    }
+    journals.sort();
+    staging.sort();
+    history.unfinished = staging
+        .into_iter()
+        .filter(|folder| !journals.contains(&folder.with_extension("json")))
+        .take(MAX_UNFINISHED_SHOWN)
+        .collect();
+    history.unchecked = journals.len().saturating_sub(MAX_JOURNALS);
+    journals.truncate(MAX_JOURNALS);
+    for journal in journals {
+        match tree::recorded(&journal) {
+            Ok(record) if record.inputs.iter().any(|input| input == bound) => {
+                history.found.push(Record {
+                    state: state_of(&journal),
+                    journal,
+                    destination: record.destination,
+                    staging: record.staging,
+                });
+            }
+            Ok(_) => {} // Another game's operation: not hashed.
+            Err(_) => history.unreadable += 1,
+        }
+    }
+    history
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    /// Move a published copy back out of the library (kept, not deleted).
+    Undo,
+    /// Publish a verified copy that is still unpublished.
+    Publish,
+}
+
+const UNDONE: &str = "Undone: the patched copy was moved back out of the library and kept \
+                      unpublished. Nothing was deleted and the original is unchanged.";
+const PUBLISHED: &str = "Published: the verified patched copy is in the library again.";
+const NOTHING_CHANGED: &str = "Nothing was changed.";
+
+fn run(action: Action, journal: &Path) -> Result<String, String> {
+    let before = tree::inspect(journal).ok();
+    let done = match action {
+        Action::Undo => tree::undo(journal),
+        Action::Publish => tree::publish(journal),
+    };
+    match done {
+        Ok(()) => Ok(match action {
+            Action::Undo => UNDONE,
+            Action::Publish => PUBLISHED,
+        }
+        .to_string()),
+        Err(error) => after_error(action, &error.to_string(), before, tree::inspect(journal)),
+    }
+}
+
+/// What to tell the person after Core reported `error` for `action`, from
+/// the state the journal showed `before` the attempt and shows `now`. Core
+/// can fail after its rename has taken effect (the folder sync or the check
+/// that follows it), so an error alone does not mean nothing changed; and a
+/// copy that was already in the target state was not moved by this attempt.
+fn after_error(
+    action: Action,
+    error: &str,
+    before: Option<TreePatchState>,
+    now: std::io::Result<TreePatchState>,
+) -> Result<String, String> {
+    let took_effect = match action {
+        Action::Undo => TreePatchState::Staged,
+        Action::Publish => TreePatchState::Published,
+    };
+    match now {
+        Ok(state) if state == took_effect && before != Some(took_effect) => Ok(format!(
+            "{} A final step afterwards reported a problem: {error}.",
+            match action {
+                Action::Undo => UNDONE,
+                Action::Publish => PUBLISHED,
+            }
+        )),
+        Ok(_) => Err(format!("{NOTHING_CHANGED} {error}")),
+        Err(check) => Err(format!(
+            "EmuWiz could not confirm what happened: the step reported a problem ({error}) and \
+             the copy's state cannot be read now ({check}). Check Patched copies before trying \
+             again. Nothing was deleted and the original is unchanged."
+        )),
+    }
+}
+
+/// One game's Preview → Apply → History state, shared with its workers.
+#[derive(Default)]
+struct Workflow {
+    busy: bool,
+    reviewed: Option<Reviewed>,
+    confirmed: bool,
+    error: Option<String>,
+    applied: Option<Applied>,
+    history: Option<History>,
+    pending: Option<(PathBuf, Action)>,
+    pending_confirmed: bool,
+    note: Option<String>,
+    /// Moves on every input change. A review that started under an older
+    /// value describes inputs the person has since changed.
+    generation: u64,
+}
+type Shared = Arc<Mutex<Workflow>>;
+
+impl Workflow {
+    /// The inputs changed: an earlier Preview authorises nothing, and neither
+    /// does one that is still being worked out.
+    fn clear_review(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.reviewed = None;
+        self.confirmed = false;
+        self.applied = None;
+        self.error = None;
+    }
+
+    /// Starts a review of the inputs as they are now, unless work is running.
+    fn begin_review(&mut self) -> Option<u64> {
+        if self.busy {
+            return None;
+        }
+        self.clear_review();
+        self.busy = true;
+        Some(self.generation)
+    }
+
+    /// A review worker finished. Its result is kept only if no input changed
+    /// since `begin_review` handed out `generation`; otherwise it is dropped,
+    /// so a Preview on screen always describes the inputs on screen.
+    fn finish_review(&mut self, generation: u64, result: Result<Reviewed, String>) {
+        self.busy = false;
+        if self.generation != generation {
+            return;
+        }
+        match result {
+            Ok(reviewed) => self.reviewed = Some(reviewed),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    /// An Apply worker finished. Either way the Preview is spent: its
+    /// destination now exists, or its staging is recorded or left unfinished.
+    /// Dropping it means a second click cannot build a second copy and
+    /// journal for the same destination; the person previews again.
+    fn finish_apply(&mut self, result: Result<Applied, String>, history: History) {
+        match result {
+            Ok(applied) => self.applied = Some(applied),
+            Err(error) => {
+                self.error = Some(error);
+                self.reviewed = None;
+            }
+        }
+        self.confirmed = false;
+        self.history = Some(history);
+        self.busy = false;
+    }
+}
+
+fn shared_for(ui: &egui::Ui, kind: &str, source: &Path) -> Shared {
+    let id = egui::Id::new(("optical_patch_apply", kind, source));
+    ui.ctx().data_mut(|data| {
+        data.get_temp::<Shared>(id).unwrap_or_else(|| {
+            let state = Shared::default();
+            data.insert_temp(id, state.clone());
+            state
+        })
+    })
+}
+
+fn start_review(
+    shared: &Shared,
+    ctx: &egui::Context,
+    work: impl FnOnce() -> Result<Reviewed, String> + Send + 'static,
+) {
+    let Some(generation) = shared.lock().unwrap().begin_review() else {
+        return;
+    };
+    let (shared, ctx) = (shared.clone(), ctx.clone());
+    crate::gui_v2::backend::spawn_worker(move || {
+        let result = work();
+        shared.lock().unwrap().finish_review(generation, result);
+        ctx.request_repaint();
+    });
+}
+
+fn start_history(shared: &Shared, ctx: &egui::Context, parent: PathBuf, bound: PathBuf) {
+    {
+        let mut state = shared.lock().unwrap();
+        if state.busy {
+            return;
+        }
+        state.busy = true;
+        state.pending = None;
+        state.pending_confirmed = false;
+    }
+    let (shared, ctx) = (shared.clone(), ctx.clone());
+    crate::gui_v2::backend::spawn_worker(move || {
+        let found = records(&parent, &bound);
+        let mut state = shared.lock().unwrap();
+        state.history = Some(found);
+        state.busy = false;
+        ctx.request_repaint();
+    });
+}
+
+/// Preview, confirmation, Apply and the list of patched copies. `confirm` is
+/// the sentence the person ticks; `parent`/`bound` locate this game's journals.
+fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Path, bound: &Path) {
+    let mut apply_now = None;
+    let mut refresh = false;
+    let mut act = None;
+    {
+        let mut guard = shared.lock().unwrap();
+        let state = &mut *guard;
+        if state.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Working… large discs take a while to copy and verify.");
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        if let Some(error) = &state.error {
+            ui.colored_label(ui.visuals().warn_fg_color, error);
+        }
+        if let Some(reviewed) = &state.reviewed {
+            ui.strong("Preview");
+            for line in &reviewed.lines {
+                ui.label(line);
+            }
+            ui.label(format!("New folder: {}", reviewed.destination.display()));
+            ui.label("Original modified: NO. The whole set is copied; only the copy is patched.");
+            if state.applied.is_none() {
+                ui.add_enabled(
+                    !state.busy,
+                    egui::Checkbox::new(&mut state.confirmed, confirm),
+                );
+                if ui
+                    .add_enabled(
+                        state.confirmed && !state.busy,
+                        egui::Button::new("Create patched copy"),
+                    )
+                    .clicked()
+                {
+                    apply_now = Some(reviewed.clone());
+                }
+            }
+        }
+        if let Some(applied) = &state.applied {
+            ui.colored_label(
+                crate::ui::theme::success(ui),
+                format!("Patched copy created: {}", applied.destination.display()),
+            );
+            ui.label(
+                "The original disc was not changed. Scan the library to see the copy; Undo is \
+                 under Patched copies below.",
+            );
+            if let Some(note) = &applied.note {
+                ui.label(note);
+            }
+            ui.weak(format!("Undo record: {}", applied.journal.display()));
+        }
+        ui.separator();
+        ui.strong("Patched copies of this disc");
+        if ui
+            .add_enabled(!state.busy, egui::Button::new("Check patched copies"))
+            .on_hover_text("Reads and verifies EmuWiz's patch journals beside this disc.")
+            .clicked()
+        {
+            refresh = true;
+        }
+        if let Some(note) = &state.note {
+            ui.label(note);
+        }
+        if let Some(history) = &state.history {
+            let (found, unreadable) = (&history.found, &history.unreadable);
+            if found.is_empty() {
+                ui.label("No patched copies are recorded for this disc.");
+            }
+            for record in found {
+                ui.group(|ui| {
+                    ui.label(record.destination.display().to_string());
+                    let offer = match &record.state {
+                        Ok(TreePatchState::Published) => {
+                            ui.label("Published and verified unchanged.");
+                            Some((Action::Undo, "Undo (move out of the library, keep it)"))
+                        }
+                        Ok(TreePatchState::Staged) => {
+                            ui.label(format!(
+                                "Not published. The verified copy is kept at {}.",
+                                record.staging.display()
+                            ));
+                            Some((Action::Publish, "Publish this copy"))
+                        }
+                        Err(why) => {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                format!(
+                                    "Changed since it was made, so EmuWiz will not move it: {why}"
+                                ),
+                            );
+                            None
+                        }
+                    };
+                    let Some((action, label)) = offer else { return };
+                    let chosen = state.pending.as_ref() == Some(&(record.journal.clone(), action));
+                    if !chosen {
+                        if ui
+                            .add_enabled(!state.busy, egui::Button::new(label))
+                            .clicked()
+                        {
+                            state.pending = Some((record.journal.clone(), action));
+                            state.pending_confirmed = false;
+                        }
+                        return;
+                    }
+                    ui.checkbox(
+                        &mut state.pending_confirmed,
+                        match action {
+                            Action::Undo => "Yes, take this patched copy out of the library",
+                            Action::Publish => "Yes, put this patched copy in the library",
+                        },
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                state.pending_confirmed && !state.busy,
+                                egui::Button::new(label),
+                            )
+                            .clicked()
+                        {
+                            act = Some((record.journal.clone(), action));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            state.pending = None;
+                        }
+                    });
+                });
+            }
+            if *unreadable > 0 {
+                ui.weak(format!(
+                    "{unreadable} patch journal(s) in this folder could not be read and were left alone."
+                ));
+            }
+            if history.unchecked > 0 {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "This folder holds more than {MAX_JOURNALS} patch journals. {} were not \
+                         checked, so a patched copy of this disc may be missing from this list.",
+                        history.unchecked
+                    ),
+                );
+            }
+            if !history.unfinished.is_empty() {
+                ui.label(
+                    "Unfinished copies in this folder (a patch that failed or was interrupted, \
+                     for this or another disc). EmuWiz does not use them and never deletes \
+                     them; each is safe to remove yourself once no patch is running:",
+                );
+                for folder in &history.unfinished {
+                    ui.weak(folder.display().to_string());
+                }
+            }
+        }
+        if apply_now.is_some() || act.is_some() {
+            state.busy = true;
+            state.note = None;
+            state.error = None;
+        }
+    }
+    let ctx = ui.ctx().clone();
+    if let Some(reviewed) = apply_now {
+        let (shared, parent, bound) = (shared.clone(), parent.to_owned(), bound.to_owned());
+        crate::gui_v2::backend::spawn_worker(move || {
+            let result = apply(&reviewed);
+            let found = records(&parent, &bound);
+            shared.lock().unwrap().finish_apply(result, found);
+            ctx.request_repaint();
+        });
+    } else if let Some((journal, action)) = act {
+        let (shared, parent, bound) = (shared.clone(), parent.to_owned(), bound.to_owned());
+        crate::gui_v2::backend::spawn_worker(move || {
+            let result = run(action, &journal);
+            let found = records(&parent, &bound);
+            let mut state = shared.lock().unwrap();
+            state.note = Some(result.unwrap_or_else(|error| error));
+            state.pending = None;
+            state.pending_confirmed = false;
+            state.applied = None;
+            state.reviewed = None;
+            state.history = Some(found);
+            state.busy = false;
+            ctx.request_repaint();
+        });
+    } else if refresh {
+        start_history(shared, &ctx, parent.to_owned(), bound.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests;

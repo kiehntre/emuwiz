@@ -106,6 +106,8 @@ pub fn standalone_display_name(adapter_id: &str) -> &str {
         "desmume" => "DeSmuME",
         "mgba" => "mGBA",
         "mame" => "MAME",
+        "scummvm" => "ScummVM",
+        "amiga_whdload" => "Amiga WHDLoad",
         // Never confused with RetroArch's fbneo core.
         "fbneo" => "FBNeo (standalone)",
         other => other,

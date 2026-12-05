@@ -101,7 +101,9 @@ mod mame_normalise;
 mod mame_staging;
 mod media_set;
 mod memory_cards;
+mod metadata;
 mod platform_artwork;
+mod play_history;
 mod read_only_status;
 mod recovery;
 mod repair;
@@ -122,7 +124,10 @@ struct StderrLogger;
 
 impl log::Log for StderrLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        // The same rule as the GUI's logger: `--debug` must never print a
+        // request address, which can carry a provider key.
         metadata.level() <= log::max_level()
+            && !archivefs_core::log_record_may_quote_addresses(metadata)
     }
 
     fn log(&self, record: &log::Record<'_>) {
@@ -181,6 +186,8 @@ fn startup_registration(cli: &CliArgs) -> StartupRegistration {
 /// asked to do: deleting, clearing and switching change only its own
 /// `launch-diagnostics` folder, so starting it never opens the Undo seal
 /// store, the writer registry in the data directory or the library database.
+/// `play-history` likewise: clearing and switching change only its records
+/// and switch in EmuWiz's own save-continuity folder.
 /// `cheat-finder` likewise: it reads a running game's memory in its own
 /// scratch session (a copy of the game, settings and saves) and writes only
 /// that session folder, which it removes again; it never opens the library
@@ -191,7 +198,8 @@ fn startup_registration(cli: &CliArgs) -> StartupRegistration {
 /// `continuity` is the same: it reads saves and writes only new files in its
 /// own snapshot folder or a new folder the person names.
 /// `collection` reads the library database read-only and lists folders; it
-/// writes nothing. `transform` is read-only except `apply` and `recover`,
+/// writes nothing. `metadata` reads the library database read-only and writes
+/// only inside its own `metadata-engine` folder. `transform` is read-only except `apply` and `recover`,
 /// which move files and write the library database.
 fn is_read_only_invocation(cli: &CliArgs) -> bool {
     // Asking for help runs nothing (see `subcommand_help`), whatever the
@@ -212,8 +220,10 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
             | "inspect"
             | "diagnose-launch"
             | "launch-history"
+            | "play-history"
             | "saves"
             | "memory-cards"
+            | "metadata"
             | "cheat-finder"
             | "recovery"
             | "continuity"
@@ -404,6 +414,7 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         "inspect" => inspect::run(args.collect())?,
         "diagnose-launch" => diagnose_launch::run(args.collect())?,
         "launch-history" => launch_history::run(args.collect())?,
+        "play-history" => play_history::run(args.collect())?,
         "discovery" => discovery::run(args)?,
         "saves" => saves::run(args.collect())?,
         "memory-cards" => memory_cards::run(args.collect())?,
@@ -611,6 +622,7 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         "platform-artwork" => {
             platform_artwork::run(args.collect())?;
         }
+        "metadata" => metadata::run(args.collect())?,
         "cheat-source" => {
             let input_args = args.collect::<Vec<_>>();
             cheat_source::run(input_args)?;
@@ -6456,6 +6468,7 @@ fn print_help() {
     println!("{}", read_only_status::HELP);
     println!("{}", diagnose_launch::HELP);
     println!("{}", launch_history::HELP);
+    println!("{}", play_history::HELP);
     println!(
         "  recovery <capabilities|diagnose|prepare|list|verify|remove|clean>  Why a game cannot start, and verified preparation of a playable copy (new files only; the game file is only read). See `emuwiz-cli recovery help`."
     );
@@ -6785,6 +6798,19 @@ mod tests {
         GameMatch, HypotheticalDestination, InstallationCandidate, MatchConfidence,
         PatchMetadataRecord, SourceSnapshot, VerificationLevel,
     };
+
+    /// `--debug` must never print a request address: a provider key can be
+    /// part of it. The refusal does not depend on the level in force.
+    #[test]
+    fn the_network_library_never_logs_a_request_address() {
+        use log::Log;
+        let allowed = |level, target| {
+            LOGGER.enabled(&log::Metadata::builder().level(level).target(target).build())
+        };
+        assert!(!allowed(log::Level::Debug, "ureq::run"));
+        assert!(!allowed(log::Level::Trace, "ureq::util"));
+        assert!(!allowed(log::Level::Trace, "ureq_proto::client"));
+    }
 
     /// Before this fix, every one of `scan`, `mount`, `status`, and a dozen
     /// other commands surfaced only the bare OS error
@@ -7886,6 +7912,9 @@ mod tests {
             &["launch-history", "clear"],
             &["launch-history", "off"],
             &["launch-history", "delete", "20270115T080000Z-0123abcd"],
+            &["play-history"],
+            &["play-history", "clear", "--yes"],
+            &["play-history", "off"],
         ] {
             assert!(invocation(read_only), "{read_only:?}");
         }

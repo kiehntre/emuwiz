@@ -827,7 +827,16 @@ pub(crate) fn compute_selected_evidence_enrichment_from_sources(
     cancel: Option<&AtomicBool>,
 ) -> Result<SelectedEvidenceEnrichment, String> {
     let trusted_root = path.parent().unwrap_or(path).to_path_buf();
-    let trusted = TrustedRoots::from_paths([trusted_root.as_path()]);
+    // The fingerprint can be offered to an online lookup, so a linked game
+    // is read only when that is allowed for it (real place in a game folder,
+    // or its link authorised); otherwise the strict read refuses the link.
+    let trusted = if archivefs_core::scan_links::runs_through_link(path)
+        && archivefs_core::scan_links::online_lookup_allowed(path).is_ok()
+    {
+        archivefs_core::scan_links::library_link_roots(path)
+    } else {
+        TrustedRoots::from_paths([trusted_root.as_path()])
+    };
     let hashes = hash_file(path, &trusted, cancel)
         .map_err(|refusal| format!("could not hash {}: {}", path.display(), refusal.detail()))?;
     Ok(enrichment_from_hashes(hashes, sources))
@@ -974,7 +983,16 @@ pub(crate) fn gather_selected_evidence_with_platform(
     let explanation = fuse_platform_evidence(structural_facts.clone());
 
     let trusted_root = path.parent().unwrap_or(path).to_path_buf();
-    let trusted = TrustedRoots::from_paths([trusted_root.as_path()]);
+    // The fingerprint can be offered to an online lookup, so a linked game
+    // is read only when that is allowed for it (real place in a game folder,
+    // or its link authorised); otherwise the strict read refuses the link.
+    let trusted = if archivefs_core::scan_links::runs_through_link(path)
+        && archivefs_core::scan_links::online_lookup_allowed(path).is_ok()
+    {
+        archivefs_core::scan_links::library_link_roots(path)
+    } else {
+        TrustedRoots::from_paths([trusted_root.as_path()])
+    };
     let (hashes, enrichment) = match hash_file(path, &trusted, None) {
         Ok(hashes) => (Some(hashes), SelectedEvidenceEnrichmentStatus::Complete),
         Err(refusal) => (

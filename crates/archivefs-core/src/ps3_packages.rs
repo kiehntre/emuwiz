@@ -211,6 +211,29 @@ pub fn observe_package(
     })
 }
 
+/// The content ID and title ID a PlayStation 4 package states in its own
+/// header (`\x7FCNT`, content ID at 0x40). One small read; `None` for
+/// anything that is not such a package or does not state a title ID. Never
+/// taken from the file name.
+pub fn observe_ps4_package_title(path: &Path, trusted: &TrustedRoots) -> Option<(String, String)> {
+    let mut file = open_bounded_read(path, trusted).ok()?;
+    let header = file.read_exact_at(0, 0x64, 0x64)?;
+    if header.get(..4)? != [0x7F, b'C', b'N', b'T'] {
+        return None;
+    }
+    let content_id: String = header
+        .get(0x40..0x64)?
+        .iter()
+        .take_while(|byte| **byte != 0)
+        .map(|byte| *byte as char)
+        .collect();
+    if !content_id.is_ascii() {
+        return None;
+    }
+    let title_id = derive_title_id_from_content_id(&content_id)?;
+    Some((content_id, title_id))
+}
+
 /// Why a folder that has a `PS3_GAME` folder is not a playable game: the
 /// items an extracted PlayStation 3 game must have and this one lacks.
 /// `None` when `folder` has no `PS3_GAME` folder at all (it is then not an
