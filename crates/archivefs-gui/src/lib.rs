@@ -457,11 +457,10 @@ struct StderrLogger;
 
 impl log::Log for StderrLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        // At trace level the network library writes whole addresses, and some
-        // are temporary credentials.
-        let quotes_addresses =
-            metadata.level() == log::Level::Trace && metadata.target().starts_with("ureq");
-        metadata.level() <= log::max_level() && !quotes_addresses
+        // The network library can write whole addresses, and some carry
+        // credentials: one shared rule drops those records.
+        metadata.level() <= log::max_level()
+            && !archivefs_core::log_record_may_quote_addresses(metadata)
     }
 
     fn log(&self, record: &log::Record<'_>) {
