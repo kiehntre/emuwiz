@@ -122,3 +122,5 @@ The builder uses both `appimagetool` and its type-2 runtime as explicit host
 build dependencies; it never downloads or vendors executable packaging inputs
 itself. It may use the documented cache, explicitly supplied paths, or files
 fetched by `fetch-tooling.sh`, but never a different or unpinned tool.
+
+<!-- CodeQL required-check verification 2026-12-05 (test PR, not for merge) -->
