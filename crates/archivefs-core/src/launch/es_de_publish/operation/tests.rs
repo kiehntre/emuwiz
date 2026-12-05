@@ -526,6 +526,65 @@ fn retrodeck_direct_incomplete_list_keeps_every_link_until_it_is_whole_again() {
     f.unchanged();
 }
 
+// Review of #779: Undo keeps at least what its preview kept, also when the
+// check at Undo time finds nothing to keep (the other list stopped naming
+// the link between the preview and the Undo).
+#[test]
+fn retrodeck_direct_undo_never_removes_what_its_preview_kept() {
+    let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
+    let out = f.apply().unwrap();
+    let id = out.transaction.transaction_id.clone();
+    let metadata = f.projection.es_de_publication.gamelist_path.clone();
+    let launcher = f.projection.games[0].launcher.destination_path.clone();
+    let other = metadata
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .join("snes/gamelist.xml");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(
+        &other,
+        format!(
+            "<gameList>\n<game><path>{}</path></game>\n</gameList>\n",
+            quick_xml::escape::escape(launcher.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    let plan = restore_preview_with(&f.journal, &id, &DirectReader).unwrap();
+    assert!(plan.keep.contains(&launcher), "{}", plan.text);
+
+    // The other list drops the game after the preview was shown.
+    fs::write(&other, "<gameList>\n</gameList>\n").unwrap();
+    let result = restore_with(
+        &f.journal,
+        &id,
+        &AtomicBool::new(false),
+        &DirectReader,
+        &plan.keep,
+    )
+    .unwrap();
+    assert_eq!(result.phase, Phase::Completed, "{:?}", result.detail);
+    assert!(launcher.is_symlink(), "the preview showed it as kept");
+    let detail = result.detail.unwrap();
+    assert!(detail.contains("the preview showed it as kept"), "{detail}");
+    assert_eq!(fs::read_to_string(&metadata).unwrap(), XML);
+
+    // A fresh Undo, with a fresh preview that keeps nothing, finishes.
+    let plan = restore_preview_with(&f.journal, &id, &DirectReader).unwrap();
+    assert!(plan.keep.is_empty(), "{}", plan.text);
+    let result = restore_with(
+        &f.journal,
+        &id,
+        &AtomicBool::new(false),
+        &DirectReader,
+        &plan.keep,
+    )
+    .unwrap();
+    assert_eq!(result.phase, Phase::Restored, "{:?}", result.detail);
+    f.no_links();
+    f.unchanged();
+}
+
 // Owner 2026-12-04/05: another system's list can name this export's link by
 // an absolute path, so it is consulted even when the export's own list is
 // exactly as published. Listed there: the link stays. That list cut off

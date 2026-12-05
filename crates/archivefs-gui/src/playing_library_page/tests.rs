@@ -1948,7 +1948,9 @@ mod esde {
             "{summary}"
         );
         assert!(
-            summary.contains("Nothing needs repairing or deleting"),
+            summary.contains(
+                "A list that stays damaged keeps these links until it is repaired or removed."
+            ),
             "{summary}"
         );
 
@@ -1986,6 +1988,33 @@ mod esde {
             es_de,
             "never edited"
         );
+    }
+
+    // Review of #779: an ES-DE that keeps its game lists inside the game
+    // folders cannot be checked, but an export EmuWiz never published to
+    // ES-DE was undone before that check existed and still is.
+    #[test]
+    fn an_unpublished_export_is_undone_when_es_des_lists_cannot_be_enumerated() {
+        let (fixture, mut state) = library_and_esde_home("esde-legacy-location-unpublished");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        let settings = fixture.path("es-de-home").join("settings/es_settings.xml");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &settings,
+            "<?xml version=\"1.0\"?>\n<bool name=\"LegacyGamelistFileLocation\" value=\"true\" />\n",
+        )
+        .unwrap();
+        let refusal = state
+            .esde_gamelists()
+            .expect_err("fixture: the lists cannot be enumerated");
+        assert!(refusal.contains("LegacyGamelistFileLocation"), "{refusal}");
+
+        let preview = state.esde_undo_preview(state.applied().unwrap());
+        assert!(matches!(preview, Ok(None)), "{preview:?}");
+        state.rollback_last();
+
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(!link.is_symlink() && !link.exists(), "the link is removed");
     }
 
     // A list cut off cleanly between two games looks tidy but is not an

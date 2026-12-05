@@ -580,16 +580,32 @@ fn restore_inner(
         ]
     }));
     operation_hook("before_link_rollback", &metadata.gamelist_path);
-    let keep: std::collections::BTreeSet<PathBuf> = selective
-        .as_ref()
-        .map(|selective| selective.keep.union(also_keep).cloned().collect())
-        .unwrap_or_default();
+    // Whatever the preview kept is kept, whatever this check now finds
+    // (review of #779: an Undo never removes more than its preview showed).
+    let mut keep = also_keep.clone();
+    if let Some(selective) = &selective {
+        keep.extend(selective.keep.iter().cloned());
+    }
     let result = if keep.is_empty() {
         rollback_retrodeck_links(&mut transaction, dir, cancel, &trusted)
     } else {
         rollback_retrodeck_links_keeping(&mut transaction, dir, cancel, &trusted, &keep)
     };
-    let partial = selective.as_ref().map(|selective| selective.describe(true));
+    let partial = match &selective {
+        Some(selective) => Some(selective.describe(true)),
+        // Only the preview's own answer kept them: say so, and that Undo
+        // again checks afresh.
+        None if !keep.is_empty() => Some(format!(
+            "ES-DE's game list was put back exactly as it was before this export; {} kept because the preview showed {} as kept. Undo again checks afresh",
+            if keep.len() == 1 {
+                "1 link was".to_string()
+            } else {
+                format!("{} links were", keep.len())
+            },
+            if keep.len() == 1 { "it" } else { "them" },
+        )),
+        None => None,
+    };
     let (phase, detail) = match result {
         Ok(outcome)
             if matches!(outcome.result, RollbackResult::FullyRolledBack)
@@ -909,6 +925,10 @@ fn selective_metadata_undo(
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis());
+    // Everything that can fail by reading comes before the list is
+    // written (review of #779): a failure after the write would report
+    // recovery without saying the list had already changed.
+    let references = with_siblings(removal.references_after(None)?)?;
     if apply && removal.changes_the_list() {
         apply_es_de_gamelist_removal(
             &removal,
@@ -916,7 +936,7 @@ fn selective_metadata_undo(
         )?;
     }
     Ok(Some(finish(
-        with_siblings(removal.references_after(None)?)?,
+        references,
         removal.removed.len(),
         removal.changed_since.len(),
         OwnList::EntriesRemoved,

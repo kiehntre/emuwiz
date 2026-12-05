@@ -2280,7 +2280,7 @@ fn show_row(
                     ui.strong(status.label());
                     if let Outcome::PartlyUndone { kept, .. } = entry.outcome {
                         ui.label(format!(
-                            "{} kept by the last Undo: a game list still used {}, or could not be checked. Undo again checks afresh and removes whatever no list needs; nothing has to be repaired or deleted first.",
+                            "{} kept by the last Undo: a game list still used {}, or could not be checked. Undo again checks afresh and removes whatever no list needs. A list that stays damaged keeps its links until it is repaired or removed.",
                             plural(kept, "link was", "links were"),
                             if kept == 1 { "it" } else { "them" },
                         ));
