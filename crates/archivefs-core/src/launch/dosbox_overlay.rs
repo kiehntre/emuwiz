@@ -101,7 +101,7 @@ fn option_refusal(path: &Path) -> Option<String> {
         })
 }
 
-fn absolute_and_plain(path: &Path, what: &str) -> Result<(), String> {
+pub(super) fn absolute_and_plain(path: &Path, what: &str) -> Result<(), String> {
     if !path.is_absolute()
         || path
             .components()
@@ -269,13 +269,13 @@ impl Record {
     }
 }
 
-fn unix_seconds() -> u64 {
+pub(super) fn unix_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-fn journal(folder: &Path, line: &str) -> Result<(), String> {
+pub(super) fn journal(folder: &Path, line: &str) -> Result<(), String> {
     let path = folder.join(JOURNAL_FILE);
     let failed =
         |error: std::io::Error| format!("{} could not be written: {error}", path.display());
@@ -315,7 +315,7 @@ fn write_record(folder: &Path, rendered: &str) -> Result<(), String> {
     std::fs::rename(&staged, folder.join(RECORD_FILE)).map_err(failed)
 }
 
-fn private_folder(path: &Path) -> Result<(), String> {
+pub(super) fn private_folder(path: &Path) -> Result<(), String> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -332,7 +332,7 @@ fn private_folder(path: &Path) -> Result<(), String> {
 
 /// Moves `from` to a new name beside it that starts with `stem`, never onto
 /// anything that exists. Returns the new path.
-fn move_aside(from: &Path, stem: &str) -> Result<PathBuf, String> {
+pub(super) fn move_aside(from: &Path, stem: &str) -> Result<PathBuf, String> {
     let parent = from
         .parent()
         .ok_or_else(|| format!("{} has no parent folder", from.display()))?;
