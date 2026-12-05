@@ -39,6 +39,23 @@ pub(crate) fn plain(raw: &str, saved: Saved) -> Option<String> {
     })
 }
 
+/// The feedback for a failed action: the plain message with the error's
+/// own words as its details when the library was busy, the error otherwise.
+pub(crate) fn failed(raw: String, saved: Saved) -> crate::app::ActionFeedback {
+    let plain = plain(&raw, saved);
+    let (message, more_information) = match plain {
+        Some(plain) => (plain, Some(raw)),
+        None => (raw, None),
+    };
+    crate::app::ActionFeedback {
+        succeeded: false,
+        message,
+        cleanup: None,
+        warning: None,
+        more_information,
+    }
+}
+
 /// Whether this text is already the plain message.
 pub(crate) fn is_plain(message: &str) -> bool {
     message.starts_with(BUSY)
@@ -73,6 +90,28 @@ mod tests {
         assert!(shown.contains("What was saved before this stays; the rest was not saved."));
         assert!(!shown.contains("Nothing was changed"));
         assert!(is_plain(&shown));
+    }
+
+    #[test]
+    fn a_failed_action_keeps_the_errors_own_words_as_details_only_when_busy() {
+        let busy = failed(RAW.to_string(), Saved::Nothing);
+        assert!(!busy.succeeded);
+        assert!(is_plain(&busy.message));
+        assert!(busy.message.contains("Nothing was changed"));
+        assert_eq!(busy.more_information.as_deref(), Some(RAW));
+
+        let stepped = failed(RAW.to_string(), Saved::Earlier);
+        assert!(stepped.message.contains("What was saved before this stays"));
+
+        let other = failed(
+            "database error: no platform alias matches 'x'".into(),
+            Saved::Nothing,
+        );
+        assert_eq!(
+            other.message,
+            "database error: no platform alias matches 'x'"
+        );
+        assert_eq!(other.more_information, None);
     }
 
     #[test]

@@ -112,13 +112,11 @@ impl ArchiveFsApp {
                     ActivityOutcome::Failed,
                     message.clone(),
                 ));
-                self.feedback = Some(ActionFeedback {
-                    succeeded: false,
+                // One transaction: a busy library saved none of it.
+                self.feedback = Some(crate::library_busy::failed(
                     message,
-                    cleanup: None,
-                    warning: None,
-                    more_information: None,
-                });
+                    crate::library_busy::Saved::Nothing,
+                ));
             }
         }
     }
@@ -233,13 +231,11 @@ impl ArchiveFsApp {
                     ActivityOutcome::Failed,
                     message.clone(),
                 ));
-                self.feedback = Some(ActionFeedback {
-                    succeeded: false,
+                // One transaction: a busy library saved none of it.
+                self.feedback = Some(crate::library_busy::failed(
                     message,
-                    cleanup: None,
-                    warning: None,
-                    more_information: None,
-                });
+                    crate::library_busy::Saved::Nothing,
+                ));
                 // Deliberately does not touch database_state or
                 // selected_archives - requirement 8: a failed bulk action
                 // must preserve both the prior cached rows and the
@@ -354,13 +350,11 @@ impl ArchiveFsApp {
                     ActivityOutcome::Failed,
                     format!("{action_label}: {message}"),
                 ));
-                self.feedback = Some(ActionFeedback {
-                    succeeded: false,
+                // One transaction: a busy library saved none of it.
+                self.feedback = Some(crate::library_busy::failed(
                     message,
-                    cleanup: None,
-                    warning: None,
-                    more_information: None,
-                });
+                    crate::library_busy::Saved::Nothing,
+                ));
             }
         }
     }
@@ -633,19 +627,11 @@ impl ArchiveFsApp {
                     ActivityOutcome::Failed,
                     message.clone(),
                 ));
-                // A scan saves each source as it goes, so one that found the
-                // library busy may have saved earlier sources. The other source
-                // actions are not known to save in one step, and keep their
-                // own text.
-                let busy = matches!(
-                    action,
-                    SourceAction::ScanOne(_)
-                        | SourceAction::ScanAll
-                        | SourceAction::SetEnabled { enabled: true, .. }
-                        | SourceAction::AssignPlatform { .. }
-                )
-                .then(|| crate::library_busy::plain(&message, crate::library_busy::Saved::Earlier))
-                .flatten();
+                // A scan saves each source as it goes, and the other source
+                // actions write the configuration and then the library, so a
+                // busy library may have left an earlier step saved.
+                let busy =
+                    crate::library_busy::plain(&message, crate::library_busy::Saved::Earlier);
                 self.feedback = Some(ActionFeedback {
                     succeeded: false,
                     message: if gamer_add_failed {
@@ -815,13 +801,11 @@ impl ArchiveFsApp {
                         if requested_paths == 1 { "y" } else { "ies" }
                     ),
                 ));
-                self.feedback = Some(ActionFeedback {
-                    succeeded: false,
+                // One transaction: a busy library saved none of it.
+                self.feedback = Some(crate::library_busy::failed(
                     message,
-                    cleanup: None,
-                    warning: None,
-                    more_information: None,
-                });
+                    crate::library_busy::Saved::Nothing,
+                ));
             }
         }
     }
