@@ -297,10 +297,12 @@ fn appimage_discovered_but_identity_requires_explicit_selection_and_direct_execu
 fn extracted_root_and_eboot_share_verified_identity_and_provenance() {
     let f = Fixture::new();
     let game = f.game();
-    assert_eq!(
-        game,
-        inspect_shadps4_game(&f.root.join("eboot.bin")).unwrap()
-    );
+    // Selecting the folder or its eboot.bin gives the same game; only the
+    // remembered selection differs.
+    let mut by_boot = inspect_shadps4_game(&f.root.join("eboot.bin")).unwrap();
+    assert_eq!(by_boot.selected, f.root.join("eboot.bin"));
+    by_boot.selected = game.selected.clone();
+    assert_eq!(game, by_boot);
     assert_eq!(game.title_id(), "CUSA00001");
     assert_eq!(
         game.content_id(),
@@ -684,7 +686,7 @@ fn a_game_below_a_linked_system_folder_launches_like_the_unlinked_game() {
         assert_eq!(game.title_id(), unlinked.game().title_id());
         assert_eq!(game.content_id(), unlinked.game().content_id());
         let identity = canonical_identity_from_game_report(
-            &crate::game_identity::inspect_catalogued_game_identity(&row, Some("PS4")),
+            &crate::game_identity::inspect_library_game_identity(&row, Some("PS4")),
         )
         .0;
         assert_eq!(identity, f.identity());
