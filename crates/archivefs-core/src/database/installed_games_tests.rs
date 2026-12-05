@@ -578,3 +578,130 @@ fn the_migration_adds_both_tables_and_an_older_build_refuses_the_database() {
     assert!(write.contains("needs at least schema 31"), "{write}");
     assert!(!write.contains("can show it"), "{write}");
 }
+
+fn count(connection: &rusqlite::Connection, table: &str) -> i64 {
+    connection
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn upgrading_from_30_to_31_first_makes_a_verified_backup_that_the_older_build_can_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let path = dir.path().join("library.sqlite3");
+    fs::write(
+        &config_path,
+        format!(
+            "mount_root = \"{}\"\nratarmount_bin = \"ratarmount\"\n",
+            dir.path().join("mounts").display()
+        ),
+    )
+    .unwrap();
+    let games = dir.path().join("games");
+    fs::create_dir_all(&games).unwrap();
+    fs::write(games.join("a.zip"), b"a").unwrap();
+    fs::write(games.join("b.zip"), b"b").unwrap();
+    crate::add_source_folder_at(&config_path, &path, &games).unwrap();
+    crate::scan_all_enabled_sources_at(&config_path, &path, "test").unwrap();
+    // Take the library back to exactly what a schema-30 build leaves.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE installed_games; DROP TABLE installed_game_hidden; \
+             DELETE FROM schema_migrations WHERE version=31; PRAGMA user_version=30;",
+        )
+        .unwrap();
+    let before = {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        (
+            count(&connection, "archives"),
+            count(&connection, "source_folders"),
+            count(&connection, "scan_runs"),
+        )
+    };
+    assert_eq!(before.0, 2);
+    // This build does not open it until it is upgraded.
+    assert!(Database::open_or_create(&path).is_err());
+
+    let report = super::super::upgrade_library_database(&path).unwrap();
+    assert_eq!((report.from_version, report.to_version), (30, 31));
+    assert_eq!(report.applied_versions, vec![31]);
+    // Where the backup is and what it is called: beside the library, named
+    // after it, with its ownership receipt next to it.
+    assert_eq!(
+        report.backup_path,
+        dir.path()
+            .join("library.sqlite3.schema-30-before-31.backup")
+    );
+    assert!(super::super::backup_ownership::receipt_path_for(&report.backup_path).is_file());
+    // The backup was made and verified before the migration ran.
+    assert!(matches!(
+        super::super::inspect_upgrade_backups(&path).unwrap()[0].state,
+        crate::UpgradeBackupState::Verified {
+            from_version: 30,
+            to_version: 31,
+            ..
+        }
+    ));
+    // The build installed before this one knows the migrations up to 30.
+    let older: Vec<Migration> = MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= 30)
+        .map(|migration| Migration {
+            version: migration.version,
+            description: migration.description,
+            sql: migration.sql,
+        })
+        .collect();
+    // The backup is a whole schema-30 library of that build's own lineage,
+    // with the same rows and neither new table: the older build opens it.
+    let backup = rusqlite::Connection::open(&report.backup_path).unwrap();
+    let version: i64 = backup
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, latest_known_version(&older));
+    super::super::verify_migration_lineage(&backup, &older).unwrap();
+    let check: String = backup
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+    assert_eq!(
+        (
+            count(&backup, "archives"),
+            count(&backup, "source_folders"),
+            count(&backup, "scan_runs"),
+        ),
+        before
+    );
+    let new_tables: i64 = backup
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'installed_game%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(new_tables, 0);
+    drop(backup);
+    // The upgraded library keeps every row, and the older build refuses it
+    // in plain words, changing nothing.
+    let upgraded = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(count(&upgraded, "archives"), before.0);
+    let refusal = super::super::newer_schema::check_readable(&upgraded, 31, &older)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains("this library database was made by a newer EmuWiz (schema 31"),
+        "{refusal}"
+    );
+    assert!(refusal.contains("needs at least schema 31"), "{refusal}");
+    assert!(
+        refusal.contains("Nothing was changed; open it with the newer EmuWiz."),
+        "{refusal}"
+    );
+    drop(upgraded);
+    // And this build opens the upgraded library as usual.
+    assert_eq!(open(&path).schema_version().unwrap(), 31);
+}
