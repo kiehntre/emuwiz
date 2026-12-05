@@ -51,11 +51,16 @@ pub(super) struct SavesStatesState {
     pub(super) kept: Box<super::kept_copies::State>,
     pub(super) play: Box<super::computer_play::State>,
     pub(super) compatibility: super::save_compatibility::Panel,
+    /// The person's own game choices for existing RetroArch states matched
+    /// by file name (owner 2026-12-02); loaded with the inventory.
+    pub(super) state_names: archivefs_core::save_library::state_names::Associations,
     /// Play with cheats sessions whose tracking could not be verified, from
     /// the last inventory.
     pub(super) cheat_failures: Vec<archivefs_core::sram_provenance::CheatTrackingFailure>,
     /// Sessions whose notice was dismissed (kept in the preferences).
     pub(super) cheat_tracking_dismissed: std::collections::BTreeSet<String>,
+    /// Saves the person may confirm as a game's, and those confirmed.
+    pub(super) tracking: super::save_tracking::State,
 }
 
 impl SavesStatesState {
@@ -120,6 +125,15 @@ pub(super) fn emuwiz_snes9x_roots(games: &[Game]) -> Vec<PersistentStateRoot> {
 fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
     // The same roots Cheat Finder's pre-cheat protection looks in.
     let mut roots = archivefs_core::save_library::pre_cheat::remembered_state_roots();
+    // RetroArch's own save-state folder, as its settings say: numbered slots,
+    // automatic states and per-core folders inside it are found too.
+    let native = archivefs_core::emulator_environment::retroarch::ProfileRef {
+        profile_kind: archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
+        scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
+    };
+    if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_state_folder(native) {
+        add_state_folder(&mut roots, folder);
+    }
     if let Some(card) = crate::pcsx2_page::load_saved_ps2_card_path() {
         roots.push(PersistentStateRoot::configured(
             StateEmulator::Pcsx2,
@@ -128,6 +142,24 @@ fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
         ));
     }
     roots
+}
+
+/// Adds RetroArch's save-state folder unless it and a root already listed
+/// contain one another (compared as real paths), so nothing is listed twice.
+pub(super) fn add_state_folder(roots: &mut Vec<PersistentStateRoot>, folder: std::path::PathBuf) {
+    let real = |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
+    let new = real(&folder);
+    if roots.iter().any(|root| {
+        let old = real(&root.path);
+        new.starts_with(&old) || old.starts_with(&new)
+    }) {
+        return;
+    }
+    roots.push(PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        folder,
+        Some(PersistentStateType::SaveState),
+    ));
 }
 
 /// What the embedded, explicitly confirmed restore workflow supports.
@@ -149,7 +181,13 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 .iter()
                 .filter(|record| {
                     selected_game.as_ref().is_none_or(|game| {
-                        game_association(record, game, &app.library.games).is_some()
+                        game_association(
+                            record,
+                            game,
+                            &app.library.games,
+                            &app.saves_states.state_names,
+                        )
+                        .is_some()
                     })
                 })
                 .filter(|record| record.state_type == PersistentStateType::NativeSave)
@@ -159,7 +197,13 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 .iter()
                 .filter(|record| {
                     selected_game.as_ref().is_none_or(|game| {
-                        game_association(record, game, &app.library.games).is_some()
+                        game_association(
+                            record,
+                            game,
+                            &app.library.games,
+                            &app.saves_states.state_names,
+                        )
+                        .is_some()
                     })
                 })
                 .filter(|record| record.state_type == PersistentStateType::MemoryCard)
@@ -169,7 +213,13 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 .iter()
                 .filter(|record| {
                     selected_game.as_ref().is_none_or(|game| {
-                        game_association(record, game, &app.library.games).is_some()
+                        game_association(
+                            record,
+                            game,
+                            &app.library.games,
+                            &app.saves_states.state_names,
+                        )
+                        .is_some()
                     })
                 })
                 .filter(|record| record.state_type == PersistentStateType::SaveState)
@@ -358,9 +408,15 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         .records
         .iter()
         .filter(|record| {
-            selected_game
-                .as_ref()
-                .is_none_or(|game| game_association(record, game, &app.library.games).is_some())
+            selected_game.as_ref().is_none_or(|game| {
+                game_association(
+                    record,
+                    game,
+                    &app.library.games,
+                    &app.saves_states.state_names,
+                )
+                .is_some()
+            })
         })
         .collect();
     summary(ui, &records);
@@ -381,6 +437,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     // in view, above the list (before the inventory is borrowed), until dismissed: its saves are neither
     // labelled made with cheats nor treated as cheat-free.
     cheat_tracking_notices(ui, app, selected_game.as_ref());
+    super::save_tracking::show(ui, app, selected_game.as_ref());
     let Some(inventory) = app.saves_states.inventory.as_ref() else {
         return;
     };
@@ -388,9 +445,15 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         .records
         .iter()
         .filter(|record| {
-            selected_game
-                .as_ref()
-                .is_none_or(|game| game_association(record, game, &app.library.games).is_some())
+            selected_game.as_ref().is_none_or(|game| {
+                game_association(
+                    record,
+                    game,
+                    &app.library.games,
+                    &app.saves_states.state_names,
+                )
+                .is_some()
+            })
         })
         .collect();
     ui.separator();
@@ -421,10 +484,15 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     let records: Vec<_> = records
         .into_iter()
         .filter(|record| {
-            selected_game
-                .as_ref()
-                .is_none_or(|game| game_association(record, game, &app.library.games).is_some())
-                && filter_matches(record, app.saves_states.filter)
+            selected_game.as_ref().is_none_or(|game| {
+                game_association(
+                    record,
+                    game,
+                    &app.library.games,
+                    &app.saves_states.state_names,
+                )
+                .is_some()
+            }) && filter_matches(record, app.saves_states.filter)
                 && (search.is_empty() || record_matches(record, &search))
         })
         .collect();
@@ -507,11 +575,22 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 ui.push_id(&record.path, |ui| {
                     record_card(ui, record, &mut app.imagery);
                     super::save_state_guidance::show(ui, record, state_target.as_ref());
-                    if let Some(game) = &selected_game
-                        && game_association(record, game, &app.library.games)
-                            == Some(GameAssociation::MatchedBySaveSerial)
-                    {
+                    let association = selected_game.as_ref().and_then(|game| {
+                        game_association(
+                            record,
+                            game,
+                            &app.library.games,
+                            &app.saves_states.state_names,
+                        )
+                    });
+                    if association == Some(GameAssociation::MatchedBySaveSerial) {
                         serial_match_note(ui);
+                    } else if let (Some(game), Some(GameAssociation::MatchedByFilename)) =
+                        (&selected_game, association)
+                    {
+                        filename_match_note(ui, app, record);
+                        let target = super::save_snapshots::filename_target(record, game);
+                        super::save_snapshots::show(ui, app, record, Ok(&target));
                     } else if let Some(game) = &selected_game {
                         let target = super::save_snapshots::snapshot_target(record, game);
                         super::save_snapshots::show(
@@ -521,6 +600,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             target.as_ref().map_err(|reason| *reason),
                         );
                     } else {
+                        choose_game_for_state(ui, app, record);
                         super::card_restore::show(
                             ui,
                             app,
@@ -538,6 +618,103 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 ui.label(warning);
             }
         });
+    }
+}
+
+/// A state listed by its file name: says so, and lets the person correct it.
+fn filename_match_note(ui: &mut egui::Ui, app: &mut super::App, record: &PersistentStateRecord) {
+    ui.colored_label(theme::warning(ui), MATCHED_BY_FILENAME).on_hover_text(
+        "From the state's file name only (or the game you chose for it). Not verified: its restore is Try restore, with your current state backed up first and Undo.",
+    );
+    choose_game_for_state(ui, app, record);
+}
+
+/// "Choose game…" for an existing RetroArch state matched by file name to
+/// several games (or to correct a match): the choice is remembered.
+fn choose_game_for_state(ui: &mut egui::Ui, app: &mut super::App, record: &PersistentStateRecord) {
+    use archivefs_core::save_library::state_names::{self, FilenameMatch};
+    let Some(found) = state_name_match(record, &app.library.games, &app.saves_states.state_names)
+    else {
+        return;
+    };
+    let options: Vec<(i64, String)> = match &found {
+        FilenameMatch::Ambiguous(ids) => ids.clone(),
+        FilenameMatch::Unique(_) | FilenameMatch::Unmatched => {
+            // Correcting: every game whose file name could be this state's.
+            let stem = record
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(state_names::retroarch_state_stem)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            app.library
+                .games
+                .iter()
+                .filter(|g| {
+                    g.archive
+                        .absolute_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.to_ascii_lowercase() == stem)
+                })
+                .map(|g| g.archive.id)
+                .collect()
+        }
+    }
+    .into_iter()
+    .filter_map(|id| {
+        app.library
+            .games
+            .iter()
+            .find(|g| g.archive.id == id)
+            .map(|g| (id, format!("{} · {}", g.title, g.platform)))
+    })
+    .collect();
+    let remembered = app
+        .saves_states
+        .state_names
+        .states
+        .contains_key(&record.path);
+    if options.len() < 2 && !remembered && !matches!(found, FilenameMatch::Ambiguous(_)) {
+        return;
+    }
+    if matches!(found, FilenameMatch::Ambiguous(_)) {
+        ui.colored_label(
+            theme::warning(ui),
+            "This state's file name matches more than one game. Choose its game to list it there; you can change this later.",
+        );
+    }
+    let mut chosen = None;
+    let mut forget = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.menu_button("Choose game…", |ui| {
+            for (id, label) in &options {
+                if ui.button(label).clicked() {
+                    chosen = Some(*id);
+                    ui.close_menu();
+                }
+            }
+        });
+        if remembered && ui.button("Forget my choice").clicked() {
+            forget = true;
+        }
+    });
+    if chosen.is_none() && !forget {
+        return;
+    }
+    let names = &mut app.saves_states.state_names;
+    if let Some(id) = chosen {
+        names.choose(&record.path, id);
+    }
+    if forget {
+        names.forget(&record.path);
+    }
+    let saved = state_names::default_path()
+        .map_err(|e| e.to_string())
+        .and_then(|path| names.save(&path));
+    if let Err(error) = saved {
+        app.saves_states.error = Some(format!("Your choice could not be remembered: {error}"));
     }
 }
 
@@ -573,8 +750,16 @@ pub(super) fn cheat_notices<'a>(
 /// SHA-256, or its own file when no recorded hash disagrees. No title or
 /// file name is used.
 pub(super) fn failure_belongs_to_game(failure: &CheatTrackingFailure, game: &Game) -> bool {
+    content_belongs_to_game(&failure.game_sha256, &failure.cartridge_path, game)
+}
+
+/// A session's cartridge (its SHA-256 and the file it ran) is this game.
+pub(super) fn content_belongs_to_game(
+    digest: &str,
+    cartridge_path: &std::path::Path,
+    game: &Game,
+) -> bool {
     use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
-    let digest = failure.game_sha256.as_str();
     let cached: Vec<&str> = game
         .dat_exact_hashes
         .as_ref()
@@ -595,7 +780,7 @@ pub(super) fn failure_belongs_to_game(failure: &CheatTrackingFailure, game: &Gam
     if cached.iter().any(|v| !v.eq_ignore_ascii_case(digest)) {
         return false;
     }
-    !cached.is_empty() || failure.cartridge_path == game.archive.absolute_path
+    !cached.is_empty() || cartridge_path == game.archive.absolute_path
 }
 
 /// "zelda · RetroArch · gambatte · 2026-12-03 11:46 UTC".
@@ -777,20 +962,56 @@ pub(super) enum GameAssociation {
     /// save's identity stays a candidate, and it never authorises snapshots,
     /// restores, overwrites or deletions (those stay on the card).
     MatchedBySaveSerial,
+    /// An existing RetroArch save state whose file name is this game's, and
+    /// no other game's (or the person chose this game for it). A hint, never
+    /// identity: backups and restores of it are always Try restore.
+    MatchedByFilename,
 }
 
 pub(super) const MATCHED_BY_SAVE_SERIAL: &str = "Matched by save serial";
+pub(super) const MATCHED_BY_FILENAME: &str = "Matched by filename";
+
+fn name_candidates(library: &[Game]) -> Vec<archivefs_core::save_library::state_names::Candidate> {
+    library
+        .iter()
+        .map(
+            |game| archivefs_core::save_library::state_names::Candidate {
+                id: game.archive.id,
+                content: game.archive.absolute_path.clone(),
+            },
+        )
+        .collect()
+}
+
+/// For an existing RetroArch save state with no recorded identity: the game
+/// its file name (or the person's remembered choice) points to.
+pub(super) fn state_name_match(
+    record: &PersistentStateRecord,
+    library: &[Game],
+    names: &archivefs_core::save_library::state_names::Associations,
+) -> Option<archivefs_core::save_library::state_names::FilenameMatch> {
+    (record.emulator == StateEmulator::RetroArch
+        && record.state_type == PersistentStateType::SaveState
+        && record.game_identity.is_empty())
+    .then(|| names.game_for(&record.path, &name_candidates(library)))
+}
 
 /// The association, if any, that lists `record` on `game`'s page.
 pub(super) fn game_association(
     record: &PersistentStateRecord,
     game: &Game,
     library: &[Game],
+    names: &archivefs_core::save_library::state_names::Associations,
 ) -> Option<GameAssociation> {
+    use archivefs_core::save_library::state_names::FilenameMatch;
     if record_belongs_to_game(record, game) {
         Some(GameAssociation::Confirmed)
     } else if ps1_card_save_serial_matches(record, game, library) {
         Some(GameAssociation::MatchedBySaveSerial)
+    } else if state_name_match(record, library, names)
+        == Some(FilenameMatch::Unique(game.archive.id))
+    {
+        Some(GameAssociation::MatchedByFilename)
     } else {
         None
     }
@@ -1019,7 +1240,10 @@ fn record_card(
             PersistentStateType::Unknown => "EmuWiz could not safely classify this state.",
         });
         if let Some(origin)=record.sram_origin.as_ref(){
+            let confirmed = origin.adopted.is_some();
             let label=match origin.state{
+                _ if confirmed=>"You confirmed · not observed by EmuWiz",
+                archivefs_core::sram_provenance::OriginState::Associated if origin.continues_adopted.is_some()=>"Associated · observed SRAM write, continuing a save you confirmed",
                 archivefs_core::sram_provenance::OriginState::Associated=>"Associated · observed SRAM write",
                 archivefs_core::sram_provenance::OriginState::NeedsReview=>"Needs review · origin evidence changed",
             };
@@ -1028,7 +1252,7 @@ fn record_card(
                 ui.colored_label(theme::warning(ui), label).on_hover_text(hover);
             }
             ui.label(&origin.explanation);
-            ui.small(format!("Verified cartridge SHA-256: {}",origin.context.cartridge.sha256));
+            ui.small(format!("{}: {}",if confirmed{"Game you confirmed it for, SHA-256"}else{"Verified cartridge SHA-256"},origin.context.cartridge.sha256));
         } else if !record.game_identity.is_empty() {
             ui.add_space(theme::SPACE_XS);
             ui.label(egui::RichText::new("Game identity").strong());
@@ -1076,8 +1300,9 @@ fn record_card(
             ui.label(format!("Size: {} bytes", record.size_bytes));
             ui.label(&record.provenance);
             if let Some(origin)=&record.sram_origin{
-                ui.label(format!("Observed installation: {}",origin.context.executable.path.display()));
-                ui.label(format!("Observed core: {} · SHA-256 {}",origin.context.core.path.display(),origin.context.core.sha256));
+                let seen=if origin.adopted.is_some(){"When you confirmed"}else{"Observed"};
+                ui.label(format!("{seen}, installation: {}",origin.context.executable.path.display()));
+                ui.label(format!("{seen}, core: {} · SHA-256 {}",origin.context.core.path.display(),origin.context.core.sha256));
                 ui.label(format!("Settings scope: {} · session {}",origin.context.scope.configuration.path.display(),origin.session));
             }
             for warning in &record.warnings { ui.label(warning); }
@@ -1279,6 +1504,7 @@ mod tests {
             session: "session".into(),
             context: Context {
                 cartridge: object.clone(),
+                container: None,
                 cartridge_identity: identity,
                 core: object.clone(),
                 executable: object.clone(),
@@ -1292,11 +1518,15 @@ mod tests {
                         inode: 3,
                     },
                     profile: "Native/User".into(),
+                    effective_settings: None,
+                    also_installed: Vec::new(),
                 },
             },
             artifact: object,
             explanation: "witness".into(),
             made_with_cheats: false,
+            adopted: None,
+            continues_adopted: None,
         });
         assert!(record_belongs_to_game(&record, &game));
         game.dat_exact_hashes = None;
@@ -1356,6 +1586,31 @@ mod tests {
         record.sram_origin.as_mut().unwrap().made_with_cheats = false;
         record.state_type = PersistentStateType::SaveState;
         assert!(!record_belongs_to_game(&record, &game));
+    }
+
+    #[test]
+    fn retroarchs_state_folder_is_added_once_whichever_root_holds_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let states = dir.path().join("states");
+        let inner = states.join("Gambatte");
+        std::fs::create_dir_all(&inner).unwrap();
+        let root = |path: &std::path::Path| {
+            PersistentStateRoot::configured(StateEmulator::RetroArch, path, None)
+        };
+        // A listed root inside the state folder.
+        let mut roots = vec![root(&inner)];
+        add_state_folder(&mut roots, states.clone());
+        assert_eq!(roots.len(), 1);
+        // The state folder inside a listed root, reached through a link.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&states, &link).unwrap();
+        let mut roots = vec![root(dir.path())];
+        add_state_folder(&mut roots, link.join("Gambatte"));
+        assert_eq!(roots.len(), 1);
+        // Unrelated: added.
+        let mut roots = vec![root(&dir.path().join("saves"))];
+        add_state_folder(&mut roots, states);
+        assert_eq!(roots.len(), 2);
     }
 
     #[test]
@@ -1787,10 +2042,13 @@ mod tests {
         let record = ps1_card_save("SLUS-00067");
 
         assert_eq!(
-            game_association(&record, &game, &library),
+            game_association(&record, &game, &library, &Default::default()),
             Some(GameAssociation::MatchedBySaveSerial)
         );
-        assert_eq!(game_association(&record, &other, &library), None);
+        assert_eq!(
+            game_association(&record, &other, &library, &Default::default()),
+            None
+        );
         // Never upgraded: the verified join and everything gated on it
         // (snapshots, restores) still refuse the save.
         assert!(!record_belongs_to_game(&record, &game));
@@ -1803,7 +2061,12 @@ mod tests {
         assert!(super::super::save_snapshots::snapshot_target(&record, &game).is_err());
         // Case differences in the code are not a different game.
         assert_eq!(
-            game_association(&ps1_card_save("slus-00067"), &game, &library),
+            game_association(
+                &ps1_card_save("slus-00067"),
+                &game,
+                &library,
+                &Default::default()
+            ),
             Some(GameAssociation::MatchedBySaveSerial)
         );
         // A multi-disc game matches a save made with any of its discs.
@@ -1812,7 +2075,8 @@ mod tests {
             game_association(
                 &ps1_card_save("SLUS-00908"),
                 &multi,
-                std::slice::from_ref(&multi)
+                std::slice::from_ref(&multi),
+                &Default::default()
             ),
             Some(GameAssociation::MatchedBySaveSerial)
         );
@@ -1826,33 +2090,54 @@ mod tests {
 
         let mut missing = ps1_card_save("SLUS-00067");
         missing.game_identity.clear();
-        assert_eq!(game_association(&missing, &game, &library), None);
+        assert_eq!(
+            game_association(&missing, &game, &library, &Default::default()),
+            None
+        );
 
         let mut unknown = ps1_card_save("SLUS-00067");
         unknown.game_identity[0].status = IdentityStatus::Missing;
-        assert_eq!(game_association(&unknown, &game, &library), None);
+        assert_eq!(
+            game_association(&unknown, &game, &library, &Default::default()),
+            None
+        );
 
         let mut conflicting = ps1_card_save("SLUS-00067");
         conflicting
             .game_identity
             .push(ps1_identity("SCES-00344", IdentityStatus::Candidate));
-        assert_eq!(game_association(&conflicting, &game, &library), None);
+        assert_eq!(
+            game_association(&conflicting, &game, &library, &Default::default()),
+            None
+        );
 
         // Two library games share the serial: no guess between them.
         let twin = ps1_game(2, &["SLUS-00067"]);
         let shared = vec![game.clone(), twin.clone()];
         let record = ps1_card_save("SLUS-00067");
-        assert_eq!(game_association(&record, &game, &shared), None);
-        assert_eq!(game_association(&record, &twin, &shared), None);
+        assert_eq!(
+            game_association(&record, &game, &shared, &Default::default()),
+            None
+        );
+        assert_eq!(
+            game_association(&record, &twin, &shared, &Default::default()),
+            None
+        );
 
         // Only saves inside a card qualify: not the card itself, and not a
         // loose save file that merely carries a serial.
         let mut card = ps1_card_save("SLUS-00067");
         card.state_type = PersistentStateType::MemoryCard;
-        assert_eq!(game_association(&card, &game, &library), None);
+        assert_eq!(
+            game_association(&card, &game, &library, &Default::default()),
+            None
+        );
         let mut loose = ps1_card_save("SLUS-00067");
         loose.container_path = None;
-        assert_eq!(game_association(&loose, &game, &library), None);
+        assert_eq!(
+            game_association(&loose, &game, &library, &Default::default()),
+            None
+        );
 
         // A game whose serial is not verified offers nothing to match.
         let mut unverified = ps1_game(4, &["SLUS-00067"]);
@@ -1860,7 +2145,12 @@ mod tests {
             report.evidence[0].status = IdentityStatus::Candidate;
         }
         assert_eq!(
-            game_association(&record, &unverified, std::slice::from_ref(&unverified)),
+            game_association(
+                &record,
+                &unverified,
+                std::slice::from_ref(&unverified),
+                &Default::default()
+            ),
             None
         );
     }

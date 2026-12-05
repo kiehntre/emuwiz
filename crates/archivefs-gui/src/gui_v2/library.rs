@@ -512,6 +512,12 @@ pub(super) struct Library {
     pub identity_context: IdentityContext,
     /// What One per Game reads. Absent until a library is loaded.
     pub edition_sources: Option<std::sync::Arc<super::one_per_game::Sources>>,
+    /// Saved multi-disc sets that still rest on current evidence, as the
+    /// launch side checks them. Empty until a library is loaded.
+    pub saved_media_sets: std::sync::Arc<Vec<archivefs_core::media_set::MediaSet>>,
+    /// Why the player's confirmed disc orders could not be read, if so.
+    /// While set, none is shown and none can be saved.
+    pub confirmed_orders_problem: Option<String>,
 }
 
 /// Reference-data facts used to explain unconfirmed identities. Filled when the

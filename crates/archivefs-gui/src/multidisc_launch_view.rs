@@ -6,7 +6,7 @@
 use archivefs_core::launch::multidisc_launch::{
     MultiDiscLaunch, MultiDiscPlaylist, plan_multidisc_launch,
 };
-use archivefs_core::launch::{LaunchCandidate, LaunchTarget, project_media_set_for_launch};
+use archivefs_core::launch::{LaunchCandidate, project_media_set_for_launch};
 use archivefs_core::media_set::{MediaFamily, MediaRole, MediaSet, MediaSetState, OrdinalUnit};
 use eframe::egui;
 use std::collections::BTreeMap;
@@ -96,6 +96,131 @@ pub(crate) fn dat_order_still_backed(
             });
             backed && !contested
         })
+}
+
+/// The saved sets that still count, for a reader that holds no library
+/// snapshot (Blue's own library load). The rule is [`dat_order_still_backed`],
+/// as in the snapshot load; only the images saved sets name are examined, and
+/// each through `gate` first, so storage that does not answer drops its set
+/// for now instead of holding the load up.
+pub(crate) fn saved_sets_within(
+    database: &archivefs_core::Database,
+    archives: &[archivefs_core::PersistedArchive],
+    catalogues: &std::collections::HashMap<
+        String,
+        archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
+    >,
+    gate: &archivefs_core::bounded_paths::PathGate,
+) -> archivefs_core::Result<Vec<MediaSet>> {
+    let mut sets = database.load_media_topology_evidence(archives)?;
+    if sets.is_empty() {
+        return Ok(sets);
+    }
+    let named = sets
+        .iter()
+        .flat_map(|set| &set.members)
+        .flat_map(|member| &member.representations)
+        .map(|representation| representation.record.source.path.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut archive_ids = std::collections::HashMap::new();
+    let mut identities = DatIdentities::new();
+    for archive in archives {
+        let path = &archive.absolute_path;
+        if !named.contains(path) {
+            continue;
+        }
+        archive_ids.insert(path.as_path(), archive.id);
+        let asked = path.clone();
+        if gate.ask(path, move || std::fs::symlink_metadata(asked).is_ok()) != Some(true) {
+            continue;
+        }
+        let summaries = archivefs_core::dat::current_dat_identity::current_dat_identities(
+            database, archive.id, path, catalogues,
+        )?
+        .into_iter()
+        .filter_map(|item| item.summary)
+        .collect::<Vec<_>>();
+        if !summaries.is_empty() {
+            identities.insert(archive.id, summaries);
+        }
+    }
+    let mut inventory_revisions = std::collections::HashMap::new();
+    for source_id in catalogues.keys() {
+        if let Some(meta) = database.expected_dat_inventory_meta(source_id)? {
+            let inventory_sha = database.expected_dat_inventory_sha256(source_id)?;
+            inventory_revisions.insert(source_id.clone(), (meta.source_revision, inventory_sha));
+        }
+    }
+    sets.retain(|set| dat_order_still_backed(set, &archive_ids, &identities, &inventory_revisions));
+    Ok(sets)
+}
+
+/// The player's own confirmed disc orders that count right now, as sets, and
+/// the plain reason when the confirmations cannot be read at all. A
+/// confirmation counts while every file it names is in the library and is
+/// still the file that was confirmed, and no set in `taken` (the catalogue-
+/// verified ones) names one of its discs: a verified set always wins, and the
+/// confirmation is kept, unused. Reads the store and looks at files, each
+/// group through `gate`: call it from a background load only.
+pub(crate) fn player_confirmed_sets(
+    database_path: &Path,
+    archives: &[archivefs_core::PersistedArchive],
+    taken: &[MediaSet],
+    gate: &archivefs_core::bounded_paths::PathGate,
+) -> (Vec<MediaSet>, Option<String>) {
+    use archivefs_core::media_set::player_confirmed::{PlayerConfirmedStore, player_confirmed_set};
+    let orders = match PlayerConfirmedStore::beside_database(database_path).load() {
+        Ok(orders) => orders,
+        Err(reason) => return (Vec::new(), Some(reason)),
+    };
+    if orders.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut covered = taken
+        .iter()
+        .flat_map(|set| &set.members)
+        .flat_map(|member| &member.representations)
+        .map(|representation| representation.record.source.path.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let wanted = orders
+        .iter()
+        .flat_map(|order| &order.discs)
+        .map(|disc| disc.path.as_path())
+        .collect::<std::collections::BTreeSet<_>>();
+    let known = archives
+        .iter()
+        .filter(|archive| archive.last_verified_missing_at.is_none())
+        .filter(|archive| wanted.contains(archive.absolute_path.as_path()))
+        .map(|archive| (archive.absolute_path.as_path(), archive))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut sets = Vec::new();
+    for order in orders {
+        if order.discs.iter().any(|disc| covered.contains(&disc.path)) {
+            continue;
+        }
+        let Some(records) = order
+            .discs
+            .iter()
+            .map(|disc| {
+                known
+                    .get(disc.path.as_path())
+                    .and_then(|archive| crate::media_sets_page::record_from_catalogue(archive))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let Some(set) = player_confirmed_set(&order, &records) else {
+            continue;
+        };
+        let asked = order.clone();
+        if gate.ask(&order.discs[0].path, move || asked.changed_file().is_none()) != Some(true) {
+            continue;
+        }
+        covered.extend(order.discs.iter().map(|disc| disc.path.clone()));
+        sets.push(set);
+    }
+    (sets, None)
 }
 
 /// The library's media sets: saved topology evidence (already checked by
@@ -302,16 +427,10 @@ impl MultiDiscLaunchContext {
         let Some(content) = candidate.content.resolved_path.as_deref() else {
             return MultiDiscLaunch::NotMultiDisc;
         };
-        // A validated CUE/BIN release goes to DuckStation only; RetroArch is
-        // never given one, so it must never be shown a playlist either.
-        if candidate.content.container == Some(archivefs_core::launch::LaunchContainerKind::CueBin)
-            && matches!(candidate.target, LaunchTarget::RetroArchCore { .. })
-            && self.sets.iter().any(|set| set.members.len() > 1)
-        {
-            return MultiDiscLaunch::SingleDisc {
-                reason: "EmuWiz launches CUE/BIN discs with DuckStation only, so RetroArch gets no playlist".into(),
-            };
-        }
+        // A validated PlayStation CUE/BIN release is playlist content for a
+        // RetroArch core too (owner 2026-12-05): the composer below still
+        // requires the core to list `cue` and `m3u` and every sheet's tracks
+        // to be in place.
         let decision = plan_multidisc_launch(
             &self.sets,
             content,
@@ -388,9 +507,14 @@ pub(crate) fn launch_note(decision: &MultiDiscLaunch) -> Option<String> {
     match decision {
         MultiDiscLaunch::NotMultiDisc => None,
         MultiDiscLaunch::Playlist(playlist) => Some(format!(
-            "{} receives an EmuWiz playlist of all {} discs in verified order. Change discs with {}'s own disc controls; EmuWiz does not change discs while you play.",
+            "{} receives an EmuWiz playlist of all {} discs in {}. Change discs with {}'s own disc controls; EmuWiz does not change discs while you play.",
             playlist.emulator,
             playlist.discs.len(),
+            if playlist.player_confirmed {
+                "the order you confirmed (confirmed by you, not verified)"
+            } else {
+                "verified order"
+            },
             playlist.emulator
         )),
         MultiDiscLaunch::SingleDisc { reason } => Some(format!(
@@ -416,6 +540,9 @@ pub(crate) struct DiscRow {
 pub(crate) struct DiscGuidance {
     pub(crate) headline: String,
     pub(crate) order_verified: bool,
+    /// The order is the player's own confirmation: usable for a playlist,
+    /// never called verified.
+    pub(crate) order_confirmed: bool,
     pub(crate) discs: Vec<DiscRow>,
     pub(crate) next_discs: Vec<String>,
     pub(crate) missing_media: Vec<String>,
@@ -469,6 +596,12 @@ pub(crate) fn guidance(
         && projection.start_media.is_some()
         && trusted_ordinals
         && duplicate.is_none();
+    let order_confirmed = !order_verified
+        && archivefs_core::media_set::player_confirmed::player_confirmed_launchable(set)
+        && projection.conflicts.is_empty()
+        && projection.start_media.is_some()
+        && duplicate.is_none();
+    let order_usable = order_verified || order_confirmed;
     let unit = set
         .expected_count
         .as_ref()
@@ -488,7 +621,7 @@ pub(crate) fn guidance(
     let mut discs = Vec::new();
     let mut this_index = None;
     for (index, step) in projection.media_sequence.iter().enumerate() {
-        let label = match (&step.ordinal, order_verified) {
+        let label = match (&step.ordinal, order_usable) {
             (Some(ordinal), true) => format!("{noun} {}", ordinal.number),
             (Some(ordinal), false) => format!("{noun} {} (order not verified)", ordinal.number),
             (None, _) => format!("{noun} with unknown number"),
@@ -505,7 +638,7 @@ pub(crate) fn guidance(
         if this_entry {
             this_index = Some(index);
         }
-        let start = order_verified
+        let start = order_usable
             && projection
                 .start_media
                 .as_ref()
@@ -517,7 +650,7 @@ pub(crate) fn guidance(
             start,
         });
     }
-    let next_discs = match (order_verified, this_index) {
+    let next_discs = match (order_usable, this_index) {
         (true, Some(index)) => discs[index + 1..]
             .iter()
             .filter(|disc| disc.path.is_some())
@@ -564,7 +697,7 @@ pub(crate) fn guidance(
         gap[..1].make_ascii_uppercase();
         conflicts.insert(0, gap);
     }
-    if !order_verified && conflicts.is_empty() && projection.missing_media.is_empty() {
+    if !order_usable && conflicts.is_empty() && projection.missing_media.is_empty() {
         conflicts.push(projection.explanation.clone());
     }
     conflicts.sort();
@@ -585,6 +718,8 @@ pub(crate) fn guidance(
     let noun = noun.to_ascii_lowercase();
     let headline = if order_verified {
         format!("{count}-{noun} game · order verified")
+    } else if order_confirmed {
+        format!("{count}-{noun} game · order confirmed by you")
     } else {
         format!("{count}-{noun} game · order not verified")
     };
@@ -624,6 +759,7 @@ pub(crate) fn guidance(
     DiscGuidance {
         headline,
         order_verified,
+        order_confirmed,
         discs,
         next_discs,
         missing_media,

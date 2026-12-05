@@ -47,6 +47,8 @@ pub struct MultiDiscPlaylist {
     /// until [`stage_multidisc_playlist`].
     pub playlist_path: PathBuf,
     pub playlist_root: PathBuf,
+    /// The order is the player's own confirmation, not a verified one.
+    pub player_confirmed: bool,
     profile: MediaProfile,
 }
 
@@ -80,17 +82,19 @@ fn member_of<'a>(sets: &'a [MediaSet], selected: &Path) -> Option<&'a MediaSet> 
 
 /// Verified playlist capability of the selected launch target. `Err` is the
 /// user-facing reason the ordinary single-disc launch is kept. `sandboxed` is
-/// true for a Flatpak installation: its sandbox is granted only the selected
+/// true for a Flatpak DuckStation: its sandbox is granted only the selected
 /// disc's folder, so it could read neither the managed playlist nor discs kept
 /// elsewhere, and no wider grant is made here.
+///
+/// A Flatpak RetroArch is not `sandboxed` in this sense: its `flatpak run`
+/// command is shown the managed playlist file and every disc's folder,
+/// read-only, for that one launch ([`flatpak_playlist_grants`]).
 pub fn playlist_capability(
     target: &LaunchTarget,
     retroarch_core_extensions: Option<&[String]>,
     sandboxed: bool,
 ) -> Result<(MediaLaunchAdapter, MediaProfile, String), String> {
-    let flatpak_retroarch = matches!(target, LaunchTarget::RetroArchCore { profile, .. }
-        if profile.profile_kind == crate::emulator_environment::retroarch::ProfileKind::Flatpak);
-    if sandboxed || flatpak_retroarch {
+    if sandboxed {
         return Err(
             "this emulator runs in a Flatpak sandbox that can only see the selected disc's folder, so no playlist is handed over"
                 .into(),
@@ -153,7 +157,9 @@ pub fn plan_multidisc_launch(
             // set rests on file names; other refusals keep the composer's reason.
             let reason = if let Some(gap) = crate::media_set::dat_disc_order::dat_order_gap(set) {
                 gap
-            } else if set.state == crate::media_set::MediaSetState::UnverifiedSet {
+            } else if set.state == crate::media_set::MediaSetState::UnverifiedSet
+                && !crate::media_set::player_confirmed::is_player_confirmed_set(set)
+            {
                 "the disc order is not verified: it rests only on file names, not on verified disc evidence"
                     .to_string()
             } else {
@@ -223,7 +229,7 @@ pub fn plan_multidisc_launch(
             };
         }
     };
-    MultiDiscLaunch::Playlist(MultiDiscPlaylist {
+    let playlist = MultiDiscPlaylist {
         set_id: set.identity.key.value.clone(),
         emulator,
         discs,
@@ -232,8 +238,70 @@ pub fn plan_multidisc_launch(
         audited_members: Vec::new(),
         playlist_path,
         playlist_root: playlist_root.to_path_buf(),
+        player_confirmed: crate::media_set::player_confirmed::is_player_confirmed_set(set),
         profile,
-    })
+    };
+    // A Flatpak RetroArch sees only what its command shows it. Preview says
+    // now, not at Launch, when that cannot be done narrowly.
+    if is_flatpak_retroarch(target) {
+        let mut visibility = super::installation::VisibilityPlan::new();
+        for grant in flatpak_playlist_grants(&playlist) {
+            visibility.read_only(&grant.path, grant.reason);
+        }
+        if let Err(error) = visibility.flatpak_options() {
+            return MultiDiscLaunch::SingleDisc {
+                reason: format!(
+                    "the Flatpak RetroArch's sandbox cannot be shown the playlist and every disc safely ({error}); keep all discs of the game in one folder of their own, or use a native RetroArch to change discs"
+                ),
+            };
+        }
+    }
+    MultiDiscLaunch::Playlist(playlist)
+}
+
+fn is_flatpak_retroarch(target: &LaunchTarget) -> bool {
+    matches!(target, LaunchTarget::RetroArchCore { profile, .. }
+        if profile.profile_kind == crate::emulator_environment::retroarch::ProfileKind::Flatpak)
+}
+
+/// What a Flatpak RetroArch must additionally be shown to play `playlist`,
+/// all read-only: the managed playlist file itself (not its folder, which
+/// holds other games' playlists), and the folder of every disc and of every
+/// file a CUE disc names that is not already inside one of those folders.
+///
+/// The playlist names each disc by its absolute host path. Flatpak shows a
+/// granted host path at the same path inside the sandbox, so those entries
+/// resolve unchanged there; nothing is rewritten.
+pub fn flatpak_playlist_grants(
+    playlist: &MultiDiscPlaylist,
+) -> Vec<super::installation::VisibilityGrant> {
+    use super::installation::{Access, VisibilityGrant};
+    let mut grants = vec![VisibilityGrant {
+        path: playlist.playlist_path.clone(),
+        access: Access::ReadOnly,
+        reason: "EmuWiz's playlist of this game's discs",
+    }];
+    let mut folders: Vec<PathBuf> = Vec::new();
+    let files = playlist
+        .discs
+        .iter()
+        .chain(playlist.companion_identities.iter().map(|(path, _)| path));
+    for file in files {
+        let Some(folder) = file.parent() else {
+            continue;
+        };
+        if folders.iter().any(|shown| folder.starts_with(shown)) {
+            continue;
+        }
+        folders.retain(|shown| !shown.starts_with(folder));
+        folders.push(folder.to_path_buf());
+    }
+    grants.extend(folders.into_iter().map(|path| VisibilityGrant {
+        path,
+        access: Access::ReadOnly,
+        reason: "this game's discs",
+    }));
+    grants
 }
 
 pub(crate) fn cue_companions_ok(discs: &[PathBuf]) -> Result<(), String> {

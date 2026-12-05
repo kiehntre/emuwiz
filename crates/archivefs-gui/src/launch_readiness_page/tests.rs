@@ -1704,6 +1704,170 @@ fn ineligible_candidates_never_yield_a_launch_request() {
     assert!(retroarch_launch_request(&plan, &flatpak, None).is_none());
 }
 
+// --- Flatpak RetroArch: plain Play is offered, every refusal is named ---------
+
+const FLATPAK_DATA: &str = "/home/player/.var/app/org.libretro.RetroArch";
+
+/// An installed user-scope Flatpak RetroArch as discovery reports one. The
+/// `flatpak` program is this test binary: a real file, so its identity can be
+/// bound, and never this machine's own `flatpak`.
+fn flatpak_environment() -> RetroArchEnvironmentReport {
+    use archivefs_core::emulator_environment::EncodedPath;
+    let mut environment = multidisc::environment(&["bin"]);
+    let profile = &mut environment.profiles[0];
+    profile.profile_kind = ProfileKind::Flatpak;
+    profile.evidence.executables.clear();
+    profile.evidence.flatpak_metadata_found = true;
+    profile.evidence.flatpak_program =
+        Some(EncodedPath::from_path(&std::env::current_exe().unwrap()));
+    profile.config_directory.path =
+        EncodedPath::from_path(&PathBuf::from(format!("{FLATPAK_DATA}/config/retroarch")));
+    profile.config_file.path = EncodedPath::from_path(&PathBuf::from(format!(
+        "{FLATPAK_DATA}/config/retroarch/retroarch.cfg"
+    )));
+    profile.cores[0].full_path = EncodedPath::from_path(&PathBuf::from(format!(
+        "{FLATPAK_DATA}/config/retroarch/cores/mednafen_psx_hw_libretro.so"
+    )));
+    environment
+}
+
+fn flatpak_candidate(content: &str) -> LaunchCandidate {
+    let mut candidate = ready_candidate();
+    candidate.target = LaunchTarget::RetroArchCore {
+        profile: ProfileRef {
+            profile_kind: ProfileKind::Flatpak,
+            scope: ProfileScope::User,
+        },
+        core_stem: "mednafen_psx_hw".to_string(),
+        platform_id: "PSX",
+    };
+    candidate.content = resolved_content(content);
+    candidate
+}
+
+#[test]
+fn flatpak_candidate_gets_a_plain_play_request_bound_to_the_flatpak_program() {
+    let flatpak = std::env::current_exe().unwrap();
+    let candidate = flatpak_candidate("/library/PlayStation/Game.bin");
+    let plan = plan_with(vec![candidate.clone()]);
+    let context = retroarch_launch_context(&flatpak_environment());
+
+    let request = retroarch_launch_request_unexplained(&plan, &candidate, Some(&context))
+        .unwrap_or_else(|refusal| panic!("{}", refusal.message()));
+    assert_eq!(request.profile.profile_kind, ProfileKind::Flatpak);
+    assert_eq!(request.expected_appimage_executable, None);
+    assert_eq!(
+        request.expected_executable_binding.as_ref().unwrap().path,
+        flatpak
+    );
+    assert_eq!(
+        request.expected_configuration_file,
+        Some(PathBuf::from(format!(
+            "{FLATPAK_DATA}/config/retroarch/retroarch.cfg"
+        )))
+    );
+    // Cheats turned on in the library never turn this Play into a cheat
+    // launch, which a Flatpak RetroArch cannot run.
+    assert!(!library_cheats::has_cheats_on(&request));
+    // With no cheat turned on there is nothing to say either.
+    assert_eq!(library_cheats::flatpak_cheats_note(&request), None);
+    // When there is, Play says so for the launch it started, and only that.
+    let mut state = RetroArchLaunchState::default();
+    let note = library_cheats::FLATPAK_CHEATS_NOT_APPLIED;
+    assert!(note.contains("cheats were not applied") && note.contains("native or AppImage"));
+    state.note_cheats_not_applied(&request, note);
+    assert_eq!(state.cheats_left_out_for(&request), None, "nothing started");
+    let (_keep, receiver) = mpsc::channel();
+    state.tracked = Some((
+        RetroArchLaunchKey::from_request(&request),
+        RetroArchLaunchStage::Starting { receiver },
+    ));
+    let mut other = request.clone();
+    other.selected_content_path = PathBuf::from("/games/other.gb");
+    state.note_cheats_not_applied(&other, note);
+    assert_eq!(state.cheats_left_out_for(&request), None, "another game");
+    state.note_cheats_not_applied(&request, note);
+    assert_eq!(state.cheats_left_out_for(&request).as_deref(), Some(note));
+
+    // Preview shows the command Play starts: `flatpak run`, the game's own
+    // folder read-only, and RetroArch's arguments.
+    let spec = launch_command_preview(
+        &plan,
+        &candidate,
+        Some(&context),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("a Flatpak RetroArch candidate previews a command");
+    assert_eq!(spec.executable, flatpak);
+    let arguments: Vec<_> = spec
+        .arguments
+        .iter()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        arguments,
+        [
+            "run".to_string(),
+            "--filesystem=/library/PlayStation:ro".to_string(),
+            "org.libretro.RetroArch".to_string(),
+            "-L".to_string(),
+            format!("{FLATPAK_DATA}/config/retroarch/cores/mednafen_psx_hw_libretro.so"),
+            "/library/PlayStation/Game.bin".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn flatpak_candidate_that_cannot_start_is_refused_with_its_reason() {
+    let candidate = flatpak_candidate("/library/PlayStation/Game.bin");
+    let plan = plan_with(vec![candidate.clone()]);
+    let refusal = |environment: &RetroArchEnvironmentReport, candidate: &LaunchCandidate| {
+        let context = retroarch_launch_context(environment);
+        let Err(refusal) = retroarch_launch_request_unexplained(&plan, candidate, Some(&context))
+        else {
+            panic!("Play must be withheld");
+        };
+        // An installation problem: the card says Needs attention, not Ready.
+        assert!(refusal.installation_problem());
+        let message = refusal.message();
+        assert!(
+            message.starts_with("The Flatpak RetroArch can't start this game: "),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("Nothing was started or changed.")
+                && message.contains("does not switch to another RetroArch")
+                && message.contains("choose it in Emulator Setup"),
+            "{message}"
+        );
+        message
+    };
+
+    // Installed, but no `flatpak` program on PATH. A launcher script listed
+    // as evidence is never what gets started.
+    let mut no_program = flatpak_environment();
+    no_program.profiles[0].evidence.flatpak_program = None;
+    no_program.profiles[0].evidence.executables = vec![
+        archivefs_core::emulator_environment::EncodedPath::from_path(
+            &std::env::current_exe().unwrap(),
+        ),
+    ];
+    assert!(refusal(&no_program, &candidate).contains("no `flatpak` program was found on PATH"));
+
+    // A game sitting directly in a broad location would expose all of it.
+    let broad = flatpak_candidate("/mnt/Game.bin");
+    assert!(refusal(&flatpak_environment(), &broad).contains("broad host location"));
+
+    // Without a RetroArch scan there is nothing to decide from: no request.
+    assert!(retroarch_launch_request(&plan, &candidate, None).is_none());
+}
+
 // --- Starting disables a duplicate click -------------------------------------
 
 #[test]
@@ -3307,6 +3471,7 @@ mod multidisc {
                 evidence: Evidence {
                     executables: vec![EncodedPath::from_path(&std::env::current_exe().unwrap())],
                     flatpak_metadata_found: false,
+                    flatpak_program: None,
                     config_directory_found: true,
                     config_file_found: true,
                 },
@@ -3449,6 +3614,103 @@ mod multidisc {
         assert!(retroarch_launch_request(&plan, &plan.candidates[0], Some(&context)).is_none());
     }
 
+    /// The same three verified discs for an installed Flatpak RetroArch
+    /// whose core lists m3u.
+    fn flatpak_fixture(
+        playlist_root: Option<PathBuf>,
+    ) -> (LaunchPlan, RetroArchLaunchContext, Vec<PathBuf>, PathBuf) {
+        let root = temp_root("flatpak-page");
+        let (set, paths) = verified_set(&root, 3);
+        let mut environment = super::flatpak_environment();
+        if let CoreInfoFinding::Found {
+            supported_extensions,
+            ..
+        } = &mut environment.profiles[0].cores[0].info
+        {
+            *supported_extensions = vec!["cue".into(), "m3u".into()];
+        }
+        let candidate = super::flatpak_candidate(paths[0].to_str().unwrap());
+        let lists = playlist_root.unwrap_or_else(|| root.join("lists"));
+        let context = retroarch_launch_context(&environment).with_multidisc(Some(
+            crate::multidisc_launch_view::tests::context_for(set, &paths, lists.clone()),
+        ));
+        (plan_with(vec![candidate]), context, paths, lists)
+    }
+
+    fn read_only(path: &Path) -> std::ffi::OsString {
+        let mut grant = std::ffi::OsString::from("--filesystem=");
+        grant.push(path);
+        grant.push(":ro");
+        grant
+    }
+
+    #[test]
+    fn a_flatpak_retroarch_previews_and_plays_the_playlist_shown_with_only_the_discs() {
+        let (plan, context, paths, lists) = flatpak_fixture(None);
+        let Some(TypedLaunchRequest::RetroArch(request, Some((_, playlist)))) =
+            typed(&plan, &context)
+        else {
+            panic!("a Flatpak RetroArch whose core lists m3u launches with the playlist");
+        };
+        assert_eq!(request.profile.profile_kind, ProfileKind::Flatpak);
+        assert_eq!(playlist.discs, paths);
+        assert!(playlist.playlist_path.starts_with(&lists));
+        // Preview shows the command Play starts: the discs' folder and the
+        // playlist, both read-only, and nothing else of the host.
+        let spec = preview(&plan, &context);
+        assert_eq!(spec.executable, std::env::current_exe().unwrap());
+        assert_eq!(
+            spec.arguments,
+            vec![
+                "run".into(),
+                read_only(paths[0].parent().unwrap()),
+                read_only(&playlist.playlist_path),
+                "org.libretro.RetroArch".into(),
+                "-L".into(),
+                format!(
+                    "{}/config/retroarch/cores/mednafen_psx_hw_libretro.so",
+                    super::FLATPAK_DATA
+                )
+                .into(),
+                playlist.playlist_path.clone().into_os_string(),
+            ]
+        );
+        assert!(!playlist.playlist_path.exists(), "Preview writes nothing");
+        let note = crate::multidisc_launch_view::launch_note(&multidisc_decision(
+            &plan.candidates[0],
+            Some(&context),
+            None,
+        ))
+        .unwrap();
+        assert!(note.contains("all 3 discs"), "{note}");
+    }
+
+    #[test]
+    fn a_flatpak_retroarch_that_cannot_be_shown_the_playlist_plays_one_disc_and_says_what_works() {
+        // A folder name the sandbox's own option syntax cannot carry.
+        let root = temp_root("flatpak-colon");
+        let (plan, context, paths, _) = flatpak_fixture(Some(root.join("lists:odd")));
+        let Some(TypedLaunchRequest::RetroArch(_, None)) = typed(&plan, &context) else {
+            panic!("the first disc still plays, without a playlist");
+        };
+        assert_eq!(
+            preview(&plan, &context).arguments.last().unwrap(),
+            paths[0].as_os_str()
+        );
+        let note = crate::multidisc_launch_view::launch_note(&multidisc_decision(
+            &plan.candidates[0],
+            Some(&context),
+            None,
+        ))
+        .unwrap();
+        assert!(
+            note.contains("Only this disc is launched")
+                && note.contains("Flatpak")
+                && note.contains("native RetroArch"),
+            "{note}"
+        );
+    }
+
     #[test]
     fn gamer_blocks_a_refused_multidisc_launch_instead_of_choosing_another_emulator() {
         let (plan, context, _, _) = fixture(&["cue", "m3u"], Some(PathBuf::from("relative/lists")));
@@ -3584,6 +3846,71 @@ fn dolphin_profile_guidance_render_retains_unknown_version_and_disables_apply() 
     ));
     assert_eq!(std::fs::read(path).unwrap(), b"[]");
     assert_eq!(report.plan.status,archivefs_core::launch::dolphin_profile_composition::DolphinProfileLaunchStatus::NeedsReview);
+}
+
+// --- PlayStation through RetroArch (owner 2026-12-05) -----------------------
+
+#[test]
+fn a_validated_psx_cue_bin_release_gets_a_retroarch_request() {
+    use archivefs_core::launch::LaunchContainerKind;
+    let mut candidate = ready_candidate();
+    candidate.content = resolved_content("/library/PlayStation/Game.cue");
+    candidate.content.container = Some(LaunchContainerKind::CueBin);
+    let plan = plan_with(vec![candidate.clone()]);
+    let request = retroarch_launch_request_unexplained(&plan, &candidate, None)
+        .unwrap_or_else(|refusal| panic!("{}", refusal.message()));
+    assert_eq!(
+        request.selected_content_path,
+        PathBuf::from("/library/PlayStation/Game.cue")
+    );
+    // Content that is not handed over as one file is still refused.
+    candidate.content.container = Some(LaunchContainerKind::Archive);
+    assert_eq!(
+        retroarch_launch_request_unexplained(&plan, &candidate, None).err(),
+        Some(RetroArchRequestRefusal::NotPlainFile)
+    );
+}
+
+#[test]
+fn a_refused_ready_retroarch_route_shows_its_own_reason_not_a_missing_duckstation() {
+    // The Flatpak RetroArch is ready for this game but cannot be shown a game
+    // lying in a broad location; DuckStation is not installed.
+    let retroarch = flatpak_candidate("/mnt/Game.bin");
+    let mut duckstation = ready_candidate();
+    duckstation.target = LaunchTarget::Standalone {
+        adapter_id: "duckstation",
+        profile_id: "missing".to_string(),
+        profile_path: None,
+    };
+    duckstation.readiness = LaunchReadiness::Blocked;
+    duckstation.preference = CandidatePreference::Undetermined;
+    duckstation.blockers.push(LaunchBlocker::new(
+        LaunchBlockerKind::NoInstallationCandidate,
+        "No DuckStation installation was found",
+    ));
+    let mut input = plan_input(plan_with(vec![retroarch, duckstation]));
+    let LaunchReadinessInput::Plan { retroarch, .. } = &mut input else {
+        unreachable!()
+    };
+    *retroarch = Some(retroarch_launch_context(&flatpak_environment()));
+    let GamerPlayAction::BlockedTyped(blocker) = gamer_play_action(&input) else {
+        panic!("Play must be withheld");
+    };
+    assert_eq!(blocker.emulator.as_deref(), Some("RetroArch"));
+    assert_eq!(blocker.kind, GamerBlockerKind::EmulatorSetupIncomplete);
+    assert!(
+        blocker
+            .detail
+            .starts_with("The Flatpak RetroArch can't start this game: ")
+            && blocker.detail.contains("broad host location"),
+        "{}",
+        blocker.detail
+    );
+    assert!(
+        !blocker.detail.contains("DuckStation"),
+        "{}",
+        blocker.detail
+    );
 }
 
 #[test]

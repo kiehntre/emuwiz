@@ -240,6 +240,15 @@ pub(super) enum Command {
         library: SharedLibrary,
         game: i64,
     },
+    /// Save "these files are discs 1..N of one game", as the player said.
+    ConfirmDiscOrder {
+        discs: Vec<PathBuf>,
+        records: Vec<archivefs_core::media_set::MediaRecord>,
+    },
+    /// Remove the player's confirmation naming these discs.
+    RemoveDiscOrder {
+        discs: Vec<PathBuf>,
+    },
     MissingPreview,
     MissingApply {
         token: String,
@@ -305,6 +314,7 @@ pub(super) enum Command {
         target: super::save_snapshots::SnapshotTarget,
     },
     CardRestore(Box<super::card_restore::Job>),
+    SaveTracking(super::save_tracking::Job),
     SingleFileRestore(Box<super::single_file_restore::Job>),
     /// Test only: holds the worker until `gate` is released, so queue order
     /// can be observed deterministically.
@@ -394,6 +404,8 @@ pub(super) enum Payload {
     ReconciliationSupportCheck(Box<super::library_reconciliation::SupportCheckRun>),
     MediaSetReview(Box<super::media_sets::MediaSetReview>),
     DiscLookup(Option<Box<super::game_detail_facts::DiscLookup>>),
+    /// A player's disc order was saved or removed; what to say.
+    DiscOrderChanged(String),
     MissingPreview(Box<archivefs_core::catalogue_health::ForgetMissingPlan>),
     MissingApplied(Box<archivefs_core::catalogue_health::ForgetMissingResult>),
     MissingUndone(usize),
@@ -421,8 +433,11 @@ pub(super) enum Payload {
     PersistentStateInventory {
         inventory: archivefs_core::persistent_state_inventory::PersistentStateInventory,
         cheat_failures: Vec<archivefs_core::sram_provenance::CheatTrackingFailure>,
+        adoption_offers: Vec<archivefs_core::sram_provenance::AdoptionOffer>,
+        adopted: Vec<archivefs_core::sram_provenance::AdoptedSave>,
         generation: u64,
     },
+    SaveTracking(Result<String, String>),
     SaveSnapshotHistory {
         report: super::save_snapshots::SnapshotReport,
         generation: u64,
@@ -756,6 +771,18 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::DiscLookup { library, game } => Ok(Payload::DiscLookup(
             super::game_detail_facts::look_up(&library, game).map(Box::new),
         )),
+        Command::ConfirmDiscOrder { discs, records } => {
+            let database = default_database_path().map_err(|error| error.to_string())?;
+            Ok(Payload::DiscOrderChanged(
+                super::media_sets::confirm_disc_order(&database, &discs, &records)?,
+            ))
+        }
+        Command::RemoveDiscOrder { discs } => {
+            let database = default_database_path().map_err(|error| error.to_string())?;
+            Ok(Payload::DiscOrderChanged(
+                super::media_sets::remove_disc_order(&database, &discs)?,
+            ))
+        }
         Command::ReconcileLibrary {
             library,
             hashes,
@@ -1238,12 +1265,26 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             })
         }
         Command::PersistentStateInventory { roots, generation } => {
+            #[allow(unused_mut)]
+            let mut inventory =
+                archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
+            // States EmuWiz saw written while it ran a game are tied to it.
+            #[cfg(not(test))]
+            if let Ok(records) = archivefs_core::save_library::state_origin::default_record_root() {
+                archivefs_core::save_library::state_origin::attach_recorded_games(
+                    &records,
+                    &mut inventory,
+                );
+            }
             Ok(Payload::PersistentStateInventory {
-                inventory: archivefs_core::sram_provenance::inventory_with_sram_origins(&roots),
+                inventory,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
+                adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
+                adopted: archivefs_core::sram_provenance::adopted_saves(),
                 generation,
             })
         }
+        Command::SaveTracking(job) => Ok(Payload::SaveTracking(super::save_tracking::run(job))),
         Command::SaveSnapshotHistory {
             root,
             targets,
@@ -1548,6 +1589,22 @@ pub(super) fn load_library_with_catalogues(
     // any other error (permission, I/O) keeps it listed.
     // Storage that does not answer is given up, never waited for.
     let gate = archivefs_core::bounded_paths::PathGate::new();
+    // Saved sets are shown only while they still count. Reading them is
+    // never a reason for the library not to load.
+    let mut saved_media_sets =
+        crate::multidisc_launch_view::saved_sets_within(&database, &archives, sources, &gate)
+            .unwrap_or_else(|error| {
+                log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
+                Vec::new()
+            });
+    // The player's own confirmed orders follow; a verified set always wins.
+    let (confirmed, confirmed_orders_problem) = crate::multidisc_launch_view::player_confirmed_sets(
+        path,
+        &archives,
+        &saved_media_sets,
+        &gate,
+    );
+    saved_media_sets.extend(confirmed);
     let mut library =
         Library::with_history_retiring(archives, &renames, Some(&configured), |path| {
             let file = path.to_path_buf();
@@ -1566,6 +1623,8 @@ pub(super) fn load_library_with_catalogues(
             },
         ),
     );
+    library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
+    library.confirmed_orders_problem = confirmed_orders_problem;
     library.identity_context = super::library::IdentityContext {
         inventory: crate::dat_catalogue_picker::reference_inventory(),
         matched,

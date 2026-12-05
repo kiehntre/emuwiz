@@ -34,6 +34,7 @@ fn context(t: &Path) -> Context {
     let s = Stamp::from_metadata(&m);
     Context {
         cartridge: object(&t.join("rom.gb")).unwrap().0,
+        container: None,
         cartridge_identity: crate::game_identity::IdentityEvidence {
             kind: crate::game_identity::IdentityKind::LooseRomSha256,
             status: crate::game_identity::IdentityStatus::Verified,
@@ -59,6 +60,8 @@ fn context(t: &Path) -> Context {
                 inode: s.inode,
             },
             profile: "Native/User".into(),
+            effective_settings: None,
+            also_installed: Vec::new(),
         },
     }
 }
@@ -265,6 +268,8 @@ fn two_native_witnesses_survive_sealed_refresh_and_one_stale_artifact_is_refused
                 artifact,
                 explanation: "isolated native witness".into(),
                 made_with_cheats: false,
+                adopted: None,
+                continues_adopted: None,
             }],
             reason: None,
         });
@@ -339,6 +344,8 @@ fn association_persists_and_changed_or_conflicting_evidence_needs_review() {
         artifact: artifact.clone(),
         explanation: "witness".into(),
         made_with_cheats: false,
+        adopted: None,
+        continues_adopted: None,
     };
     let receipt = Receipt {
         version: 1,
@@ -689,6 +696,8 @@ fn cheat_launch(t: &Path, real: &str, generated_saves: &Path) -> (Scope, CheatRu
             inode: s.inode,
         },
         profile: "Native/User".into(),
+        effective_settings: None,
+        also_installed: Vec::new(),
     };
     let approved = crate::launch::retroarch_resource_projection::approved_retroarch_launch_root();
     fs::create_dir_all(&approved).unwrap();
@@ -942,13 +951,35 @@ fn the_configured_save_folder_is_found_without_a_gambatte_core() {
     let saves = fs::canonicalize(root.join("saves")).unwrap();
     assert_eq!(discover_save_root_in(&env, profile).unwrap(), saves);
     assert!(
-        discover_scope_in(&env, profile)
+        discover_scope_in(&env, profile, Some("gambatte"), |_| None)
             .unwrap_err()
-            .contains("Gambatte")
+            .contains("core is unavailable")
     );
-    // With exactly one Gambatte core, observation agrees on the same folder.
+    // The Saves page's own scope needs no core, and names none.
+    let page = discover_scope_in(&env, profile, None, |_| None).unwrap();
+    assert!(page.selected_core.as_os_str().is_empty());
+    assert!(
+        !page
+            .also_installed
+            .iter()
+            .any(|core| core.ends_with("gambatte_libretro.so"))
+    );
+    // With exactly one Gambatte core, observation agrees on the same folder,
+    // and the Saves page's scope is the same scope as that launch's (S6).
     fs::write(root.join("cores/gambatte_libretro.so"), b"stub").unwrap();
-    assert_eq!(discover_scope_in(&env, profile).unwrap().saves, saves);
+    let launch = discover_scope_in(&env, profile, Some("gambatte"), |_| None).unwrap();
+    assert_eq!(launch.saves, saves);
+    let page = discover_scope_in(&env, profile, None, |_| None).unwrap();
+    assert!(page.also_installed.contains(&launch.selected_core));
+    assert_eq!(page, launch);
+    // A core that is not tracked is never part of the page's scope.
+    fs::write(root.join("cores/untracked_libretro.so"), b"stub").unwrap();
+    let other = discover_scope_in(&env, profile, Some("untracked"), |_| None).unwrap();
+    assert_ne!(
+        discover_scope_in(&env, profile, None, |_| None).unwrap(),
+        other
+    );
+    assert_ne!(launch, other);
     // No explicit save folder: nothing is guessed.
     fs::write(
         root.join(".config/retroarch/retroarch.cfg"),
@@ -1262,20 +1293,20 @@ fn only_the_proved_composed_settings_are_watched_and_rechecked() {
         .unwrap();
     let launch = capture::read_held(&file2, &held).unwrap();
     fs::remove_dir_all(&a.launch_root).unwrap();
-    capture::unchanged_since_launch(&file2, &held, &launch, None).unwrap();
+    capture::unchanged_since_launch(&file2, &held, &launch, None, None).unwrap();
     drop(file);
     let edited = t.path().join("edited.cfg");
     fs::write(&edited, b"one\n").unwrap();
     let (proved, f) = object(&edited).unwrap();
-    capture::unchanged_since_launch(&f, &proved, b"one\n", None).unwrap();
+    capture::unchanged_since_launch(&f, &proved, b"one\n", None, None).unwrap();
     fs::write(&edited, b"two\n").unwrap();
     assert!(
-        capture::unchanged_since_launch(&f, &proved, b"one\n", None)
+        capture::unchanged_since_launch(&f, &proved, b"one\n", None, None)
             .unwrap_err()
             .contains("changed during the session")
     );
     fs::write(&edited, b"one\nmore\n").unwrap();
-    assert!(capture::unchanged_since_launch(&f, &proved, b"one\n", None).is_err());
+    assert!(capture::unchanged_since_launch(&f, &proved, b"one\n", None, None).is_err());
     // RetroArch's own save-on-exit rewrite of a proved file: sorted, marker
     // dropped, paths under HOME as "~/", other settings changed. It passes
     // through the held descriptor; a changed save folder does not.
@@ -1292,14 +1323,14 @@ fn only_the_proved_composed_settings_are_watched_and_rechecked() {
         "config_save_on_exit = \"true\"\nsavefile_directory = \"~/ra/saves\"\nvideo_scale = \"4\"\n",
     )
     .unwrap();
-    capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home)).unwrap();
+    capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home), None).unwrap();
     fs::write(
         &edited,
         "config_save_on_exit = \"true\"\nsavefile_directory = \"~/elsewhere\"\n",
     )
     .unwrap();
     assert!(
-        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home), None)
             .unwrap_err()
             .contains("savefile_directory changed")
     );
@@ -1312,14 +1343,14 @@ fn only_the_proved_composed_settings_are_watched_and_rechecked() {
         format!("config_save_on_exit = \"true\"\n{padding}savefile_directory = \"~/ra/saves\"\n");
     assert!(grown.len() > launch.len() * 10);
     fs::write(&edited, &grown).unwrap();
-    capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home)).unwrap();
+    capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home), None).unwrap();
     for late in [
         "savefile_directory = \"~/ra/saves\"\n",
         "savefile_directory = \"/elsewhere\"\n",
     ] {
         fs::write(&edited, format!("{grown}{late}")).unwrap();
         assert!(
-            capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+            capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home), None)
                 .unwrap_err()
                 .contains("savefile_directory is given more than once")
         );
@@ -1328,14 +1359,14 @@ fn only_the_proved_composed_settings_are_watched_and_rechecked() {
         format!("config_save_on_exit = \"true\"\n{padding}savefile_directory = \"~/elsewhere\"\n");
     fs::write(&edited, changed_late).unwrap();
     assert!(
-        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home), None)
             .unwrap_err()
             .contains("savefile_directory changed")
     );
     let oversize = fs::File::create(&edited).unwrap();
     oversize.set_len(MAX_FILE + 1).unwrap();
     assert!(
-        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home), None)
             .unwrap_err()
             .contains("size limit")
     );
@@ -1422,4 +1453,602 @@ fn failed_cheat_sessions_name_their_game_core_and_time_newest_first() {
     assert_eq!(newest.core, ctx.core.path);
     assert_eq!(newest.when, 200);
     assert_eq!(newest.reason, "Launch settings changed during the session");
+}
+
+/// S4 (owner 2026-12-04): tracking depends on what the settings file says
+/// about save provenance, not on the whole file.
+#[test]
+fn an_unrelated_settings_change_keeps_the_same_scope_and_a_relevant_one_does_not() {
+    let home = Path::new("/home/p");
+    let base = "video_scale = \"3\"\nconfig_save_on_exit = \"true\"\nsavefile_directory = \"/home/p/ra/saves\"\nsort_savefiles_enable = \"false\"\n";
+    let defaults = settings_check::measured(settings_check::MEASURED_NATIVE_1_21_0);
+    let effective =
+        |text: &str| settings_check::effective(text.as_bytes(), Some(home), Some(&defaults));
+    let same = effective(base).unwrap();
+    // Unrelated settings, order, comments, `~/` paths and whether RetroArch
+    // saves its settings on exit do not change it.
+    for other in [
+        "savefile_directory = \"~/ra/saves\"\nvideo_scale = \"2\"\naudio_volume = \"1.0\"\nsort_savefiles_enable = \"false\"\nconfig_save_on_exit = \"true\"\n",
+        "# mine\nsort_savefiles_enable = false\nsavefile_directory = \"/home/p/ra/saves/\"\nconfig_save_on_exit = \"false\"\n",
+        // A left-out setting written out with RetroArch's own value for it
+        // (owner 2026-12-04: RetroArch's first save on exit).
+        "video_scale = \"3\"\nconfig_save_on_exit = \"true\"\nsavefile_directory = \"/home/p/ra/saves\"\nsort_savefiles_enable = \"false\"\nsavestate_auto_load = \"false\"\nblock_sram_overwrite = \"false\"\n",
+    ] {
+        assert_eq!(effective(other).as_ref(), Some(&same), "{other}");
+    }
+    // Where saves go, how they are named, or a critical setting appearing or
+    // going: another value.
+    for other in [
+        "savefile_directory = \"/home/p/elsewhere\"\nsort_savefiles_enable = \"false\"\n",
+        "savefile_directory = \"/home/p/ra/saves\"\nsort_savefiles_enable = \"true\"\n",
+        "savefile_directory = \"/home/p/ra/saves\"\n",
+        "savefile_directory = \"/home/p/ra/saves\"\nsort_savefiles_enable = \"false\"\nsavefiles_in_content_dir = \"true\"\n",
+    ] {
+        assert!(effective(other).is_some_and(|v| v != same), "{other}");
+    }
+    // A file that cannot be read with certainty has no value at all.
+    for unreadable in [
+        "#include \"other.cfg\"\nsavefile_directory = \"/a\"\n",
+        "savefile_directory = \"/a\"\nsavefile_directory = \"/b\"\n",
+        "savefile_directory = \"relative\"\n",
+    ] {
+        assert!(effective(unreadable).is_none(), "{unreadable}");
+    }
+    assert!(settings_check::effective(b"savefile_directory = \"~/s\"\n", None, None).is_none());
+
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let recorded = context(t.path());
+    fs::write(t.path().join("retroarch.cfg"), b"test=true\nvideo=2\n").unwrap();
+    let rewritten = object(&t.path().join("retroarch.cfg")).unwrap().0;
+    assert_ne!(rewritten, recorded.scope.configuration);
+    let with = |configuration: &Object, effective: Option<&str>| Scope {
+        configuration: configuration.clone(),
+        effective_settings: effective.map(str::to_string),
+        ..recorded.scope.clone()
+    };
+    let before = &recorded.scope.configuration;
+    // The same file saying the same: the same scope, whatever else changed.
+    assert_eq!(with(before, Some("a")), with(&rewritten, Some("a")));
+    // Saying something else, or one side without a value (an older record,
+    // an unreadable file): only the exact same file counts.
+    assert_ne!(with(before, Some("a")), with(&rewritten, Some("b")));
+    assert_ne!(with(before, None), with(&rewritten, Some("a")));
+    assert_ne!(with(before, None), with(&rewritten, None));
+    assert_eq!(with(before, None), with(before, None));
+    assert_eq!(with(before, None), with(before, Some("a")));
+    // Another settings file, save folder, core or executable is another
+    // scope even with the same value.
+    let moved = Object {
+        path: t.path().join("other.cfg"),
+        ..rewritten.clone()
+    };
+    assert_ne!(with(before, Some("a")), with(&moved, Some("a")));
+    for changed in [
+        Scope {
+            saves: t.path().join("elsewhere"),
+            ..with(&rewritten, Some("a"))
+        },
+        Scope {
+            selected_core: t.path().join("other.so"),
+            ..with(&rewritten, Some("a"))
+        },
+        Scope {
+            selected_executable: t.path().join("other"),
+            ..with(&rewritten, Some("a"))
+        },
+    ] {
+        assert_ne!(with(before, Some("a")), changed);
+    }
+}
+
+/// S1: the person confirms a save an observed session read; it is never an
+/// observation, needs a backup first, and can be taken back.
+#[test]
+fn an_existing_save_is_confirmed_only_as_sealed_backed_up_first_and_can_be_taken_back() {
+    use crate::persistent_state_inventory::*;
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let ctx = context(t.path());
+    let save = ctx.scope.saves.join("game.srm");
+    fs::write(&save, b"made before tracking").unwrap();
+    let store_path = t.path().join("origins");
+    let store = store::Store::open(&store_path, true).unwrap();
+    let scope = Some(&ctx.scope);
+    adopt::publish_candidate(&store, "seen", &ctx, vec![object(&save).unwrap().0]).unwrap();
+    // The new kinds of record are not session receipts.
+    assert!(store.receipts().unwrap().is_empty());
+    let offers = adopt::offers_in(&store, scope).unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].save, save);
+    assert_eq!(offers[0].game_sha256, ctx.cartridge.sha256);
+    let backed_up = std::cell::Cell::new(0);
+    let backup = |path: &Path, game: &str| {
+        assert_eq!(
+            (path, game),
+            (save.as_path(), ctx.cartridge.sha256.as_str())
+        );
+        backed_up.set(backed_up.get() + 1);
+        Ok("backup-1".to_string())
+    };
+    // No backup, no record. A session that did not read it, or a save it
+    // did not read: refused.
+    let refused = adopt::adopt_in(&store, scope, "seen", &save, 7, &|_, _| {
+        Err("closed?".into())
+    });
+    assert!(refused.unwrap_err().contains("not backed up first"));
+    assert!(adopt::live(&store).unwrap().is_empty());
+    assert!(adopt::adopt_in(&store, scope, "other", &save, 7, &backup).is_err());
+    assert!(
+        adopt::adopt_in(
+            &store,
+            scope,
+            "seen",
+            &ctx.scope.saves.join("x.srm"),
+            7,
+            &backup
+        )
+        .is_err()
+    );
+    assert_eq!(backed_up.get(), 0);
+    // A backup that changes the save: nothing recorded.
+    let spoiling = |path: &Path, _: &str| {
+        fs::write(path, b"changed by the backup step").unwrap();
+        Ok("backup-0".to_string())
+    };
+    assert!(adopt::adopt_in(&store, scope, "seen", &save, 7, &spoiling).is_err());
+    assert!(adopt::live(&store).unwrap().is_empty());
+    // A changed save is no longer offered until a session sees it again.
+    assert!(adopt::offers_in(&store, scope).unwrap().is_empty());
+    adopt::publish_candidate(&store, "seen-again", &ctx, vec![object(&save).unwrap().0]).unwrap();
+    let done = adopt::adopt_in(&store, scope, "seen-again", &save, 7, &backup).unwrap();
+    assert_eq!(backed_up.get(), 1);
+    assert_eq!(
+        (done.save.as_path(), done.confirmed_at),
+        (save.as_path(), 7)
+    );
+    assert_eq!(done.backup_snapshot, "backup-1");
+    // In force: not offered or confirmed twice; listed as the person's.
+    assert!(adopt::offers_in(&store, scope).unwrap().is_empty());
+    assert!(
+        adopt::adopt_in(&store, scope, "seen-again", &save, 8, &backup)
+            .unwrap_err()
+            .contains("already tracked")
+    );
+    assert_eq!(adopt::adopted_in(&store).unwrap().len(), 1);
+    // Shown as confirmed by the person: never Associated, never a warning.
+    let roots = [PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        ctx.scope.saves.clone(),
+        Some(PersistentStateType::NativeSave),
+    )];
+    let shown = |scope: Option<&Scope>| {
+        let mut inventory = inventory_persistent_state(&roots);
+        inventory::project(&mut inventory, store.receipts().unwrap(), scope);
+        inventory::project_adopted(&mut inventory, adopt::live(&store).unwrap(), scope);
+        inventory
+            .records
+            .into_iter()
+            .find(|r| r.path == save)
+            .unwrap()
+    };
+    let record = shown(scope);
+    let origin = record.sram_origin.as_ref().unwrap();
+    assert_eq!(origin.state, OriginState::NeedsReview);
+    assert_eq!(origin.adopted.as_ref().unwrap().confirmed_at, 7);
+    assert_eq!(origin.explanation, adopt::ADOPTED_EXPLANATION);
+    assert!(origin.continues_adopted.is_none() && !origin.made_with_cheats);
+    assert!(record.warnings.is_empty(), "{:?}", record.warnings);
+    assert!(record.game_identity.is_empty());
+    // An observed session may read it now, exactly as sealed.
+    let live = adopt::live(&store).unwrap();
+    assert!(live[0].context == ctx && current(&live[0].artifact).is_ok());
+    // Taken back: a second sealed record, nothing deleted, not in force.
+    let files = |ext: &str| {
+        fs::read_dir(&store_path)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == ext)
+            })
+            .count()
+    };
+    assert!(adopt::withdraw_in(&store, "no-such", 9).is_err());
+    adopt::withdraw_in(&store, &done.id, 9).unwrap();
+    assert!(adopt::withdraw_in(&store, &done.id, 9).is_err());
+    assert_eq!((files("adoption"), files("withdrawn")), (1, 1));
+    assert!(adopt::live(&store).unwrap().is_empty());
+    assert!(shown(scope).sram_origin.is_none());
+    assert_eq!(fs::read(&save).unwrap(), b"changed by the backup step");
+    // A forged record of any of the new kinds refuses them all.
+    fs::write(store_path.join("forged.adoption"), b"{}").unwrap();
+    assert!(adopt::live(&store).is_err());
+    assert!(adopt::offers_in(&store, scope).is_err());
+}
+
+/// S1 + S4: a save recorded for another game is never confirmable; one
+/// recorded for this same game whose records are no longer current can be
+/// confirmed again, and then shows as confirmed without the lapsed warning.
+#[test]
+fn a_lapsed_save_of_the_same_game_can_be_confirmed_again_but_never_another_games() {
+    use crate::persistent_state_inventory::*;
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let mut ctx = context(t.path());
+    ctx.scope.effective_settings = Some("now".into());
+    let save = ctx.scope.saves.join("game.srm");
+    fs::write(&save, b"tracked under the old settings").unwrap();
+    let artifact = object(&save).unwrap().0;
+    let store_path = t.path().join("origins");
+    let store = store::Store::open(&store_path, true).unwrap();
+    let recorded = |session: &str, context: &Context| Receipt {
+        version: 1,
+        session: session.into(),
+        context: context.clone(),
+        origins: vec![SramOrigin {
+            state: OriginState::Associated,
+            session: session.into(),
+            context: context.clone(),
+            artifact: artifact.clone(),
+            explanation: "witness".into(),
+            made_with_cheats: false,
+            adopted: None,
+            continues_adopted: None,
+        }],
+        reason: None,
+    };
+    // Recorded when the settings said something else about saves.
+    let mut old = ctx.clone();
+    old.scope.effective_settings = Some("before".into());
+    old.scope.configuration.sha256 = "0".repeat(64);
+    assert_ne!(old, ctx);
+    store.publish("old.json", &recorded("old", &old)).unwrap();
+    let scope = Some(&ctx.scope);
+    let roots = [PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        ctx.scope.saves.clone(),
+        Some(PersistentStateType::NativeSave),
+    )];
+    let shown = || {
+        let mut inventory = inventory_persistent_state(&roots);
+        inventory::project(&mut inventory, store.receipts().unwrap(), scope);
+        inventory::project_adopted(&mut inventory, adopt::live(&store).unwrap(), scope);
+        inventory
+            .records
+            .into_iter()
+            .find(|r| r.path == save)
+            .unwrap()
+    };
+    let lapsed = shown();
+    assert_eq!(
+        lapsed.sram_origin.as_ref().unwrap().state,
+        OriginState::NeedsReview
+    );
+    assert!(
+        lapsed
+            .warnings
+            .iter()
+            .any(|w| w.starts_with(inventory::NEEDS_REVIEW))
+    );
+    // An observed session under the settings as they are now read it.
+    adopt::publish_candidate(&store, "seen", &ctx, vec![artifact.clone()]).unwrap();
+    assert_eq!(adopt::offers_in(&store, scope).unwrap().len(), 1);
+    adopt::adopt_in(&store, scope, "seen", &save, 5, &|_, _| Ok("b".into())).unwrap();
+    let confirmed = shown();
+    let origin = confirmed.sram_origin.as_ref().unwrap();
+    assert!(origin.adopted.is_some() && origin.state == OriginState::NeedsReview);
+    assert!(confirmed.warnings.is_empty(), "{:?}", confirmed.warnings);
+    // The next observed write under the same settings is an observation,
+    // selected over the lapsed record and the confirmation alike.
+    store.publish("new.json", &recorded("new", &ctx)).unwrap();
+    let observed = shown();
+    assert_eq!(
+        observed.sram_origin.as_ref().unwrap().state,
+        OriginState::Associated
+    );
+    assert_eq!(observed.sram_origin.as_ref().unwrap().session, "new");
+
+    // Another game's record for a save: never confirmable for this game.
+    let other_save = ctx.scope.saves.join("other.srm");
+    fs::write(&other_save, b"another game's").unwrap();
+    let mut other_game = old.clone();
+    other_game.cartridge.sha256 = "f".repeat(64);
+    let mut receipt = recorded("other-game", &other_game);
+    receipt.origins[0].artifact = object(&other_save).unwrap().0;
+    store.publish("other-game.json", &receipt).unwrap();
+    adopt::publish_candidate(
+        &store,
+        "seen-other",
+        &ctx,
+        vec![object(&other_save).unwrap().0],
+    )
+    .unwrap();
+    assert!(adopt::offers_in(&store, scope).unwrap().is_empty());
+    assert!(
+        adopt::adopt_in(&store, scope, "seen-other", &other_save, 6, &|_, _| Ok(
+            "b".into()
+        ))
+        .unwrap_err()
+        .contains("another game")
+    );
+}
+
+/// S4 migration (owner 2026-12-04): a record made before this change is
+/// upgraded once EmuWiz has seen its exact settings file, without the game
+/// being played and without rewriting the receipt; a record whose settings
+/// file was never seen stays exact-file only.
+#[test]
+fn an_existing_record_is_upgraded_when_its_exact_settings_file_was_seen() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let old = context(t.path());
+    assert!(old.scope.effective_settings.is_none());
+    let save = old.scope.saves.join("game.srm");
+    fs::write(&save, b"tracked before the upgrade").unwrap();
+    let receipt = Receipt {
+        version: 1,
+        session: "old".into(),
+        context: old.clone(),
+        origins: vec![SramOrigin {
+            state: OriginState::Associated,
+            session: "old".into(),
+            context: old.clone(),
+            artifact: object(&save).unwrap().0,
+            explanation: "witness".into(),
+            made_with_cheats: false,
+            adopted: None,
+            continues_adopted: None,
+        }],
+        reason: None,
+    };
+    let store_path = t.path().join("origins");
+    let store = store::Store::open(&store_path, true).unwrap();
+    store.publish("old.json", &receipt).unwrap();
+    let stored = fs::read(store_path.join("old.json")).unwrap();
+    // After the upgrade EmuWiz sees the same settings file (same bytes).
+    let seen = Scope {
+        effective_settings: Some("says-a".into()),
+        ..old.scope.clone()
+    };
+    // Before it is sealed, a later unrelated change would have lapsed it.
+    let later = |effective: &str| {
+        fs::write(t.path().join("retroarch.cfg"), b"test=true\nvideo=2\n").unwrap();
+        Scope {
+            configuration: object(&t.path().join("retroarch.cfg")).unwrap().0,
+            effective_settings: Some(effective.into()),
+            ..old.scope.clone()
+        }
+    };
+    let unrelated = later("says-a");
+    assert_ne!(store.receipts().unwrap()[0].context.scope, unrelated);
+    store.remember_settings(&seen).unwrap();
+    store.remember_settings(&seen).unwrap();
+    let upgraded = store.receipts().unwrap().remove(0);
+    assert_eq!(
+        upgraded.context.scope.effective_settings.as_deref(),
+        Some("says-a")
+    );
+    assert_eq!(
+        upgraded.origins[0]
+            .context
+            .scope
+            .effective_settings
+            .as_deref(),
+        Some("says-a")
+    );
+    // The record now survives the unrelated change, and still lapses on a
+    // relevant one.
+    assert_eq!(upgraded.context.scope, unrelated);
+    assert_eq!(upgraded.origins[0].context.scope, unrelated);
+    assert_ne!(upgraded.context.scope, later("says-b"));
+    // The receipt itself is untouched (history, and an older EmuWiz).
+    assert_eq!(fs::read(store_path.join("old.json")).unwrap(), stored);
+    // A record whose settings file content was never seen is not upgraded.
+    let mut unseen = receipt.clone();
+    unseen.session = "unseen".into();
+    unseen.context.scope.configuration.sha256 = "1".repeat(64);
+    unseen.origins.clear();
+    store.publish("unseen.json", &unseen).unwrap();
+    assert!(
+        store
+            .receipts()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.session == "unseen")
+            .unwrap()
+            .context
+            .scope
+            .effective_settings
+            .is_none()
+    );
+    // A settings record that cannot be read upgrades nothing, and takes no
+    // receipt away (review C6): those keep the exact-file comparison.
+    fs::write(store_path.join("forged.settings"), b"{}").unwrap();
+    let unfilled = store.receipts().unwrap();
+    assert_eq!(unfilled.len(), 2);
+    assert!(
+        unfilled
+            .iter()
+            .all(|r| r.context.scope.effective_settings.is_none())
+    );
+}
+
+/// Review C6: a settings record is kept only for a receipt that needs it,
+/// so they cannot pile up with every later settings change.
+#[test]
+fn a_settings_record_is_kept_only_for_a_receipt_recorded_without_the_value() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let mut ctx = context(t.path());
+    ctx.scope.effective_settings = Some("says-a".into());
+    let store_path = t.path().join("origins");
+    let store = store::Store::open(&store_path, true).unwrap();
+    let count = || {
+        fs::read_dir(&store_path)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    == Some("settings")
+            })
+            .count()
+    };
+    // No receipt at all, then one that already has the value: nothing kept.
+    store.remember_settings(&ctx.scope).unwrap();
+    assert_eq!(count(), 0);
+    let receipt = Receipt {
+        version: 1,
+        session: "new".into(),
+        context: ctx.clone(),
+        origins: Vec::new(),
+        reason: None,
+    };
+    store.publish("new.json", &receipt).unwrap();
+    store.remember_settings(&ctx.scope).unwrap();
+    assert_eq!(count(), 0);
+}
+
+/// Review B1 and C1: a receipt of the later kind is read like any other,
+/// and an observed save that continues a confirmation stands only while
+/// that confirmation does.
+#[test]
+fn a_later_receipt_is_read_and_a_save_continuing_a_withdrawn_confirmation_is_not_tracked() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let ctx = context(t.path());
+    let save = ctx.scope.saves.join("game.srm");
+    fs::write(&save, b"continued").unwrap();
+    let store_path = t.path().join("origins");
+    let store = store::Store::open(&store_path, true).unwrap();
+    let receipt = Receipt {
+        version: 1,
+        session: "later".into(),
+        context: ctx.clone(),
+        origins: vec![SramOrigin {
+            state: OriginState::Associated,
+            session: "later".into(),
+            context: ctx.clone(),
+            artifact: object(&save).unwrap().0,
+            explanation: "witness".into(),
+            made_with_cheats: false,
+            adopted: None,
+            continues_adopted: Some("no-such-confirmation".into()),
+        }],
+        reason: None,
+    };
+    store
+        .publish(&format!("later.{}", store::LATER), &receipt)
+        .unwrap();
+    // An EmuWiz from before S4 lists only `*.json`: it never sees this one.
+    assert!(!store_path.join("later.json").exists());
+    let read = store.receipts().unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].origins[0].state, OriginState::NeedsReview);
+    assert_eq!(read[0].origins[0].explanation, CONFIRMATION_WITHDRAWN);
+    let mut inventory = crate::persistent_state_inventory::inventory_persistent_state(&[
+        crate::persistent_state_inventory::PersistentStateRoot::configured(
+            crate::persistent_state_inventory::StateEmulator::RetroArch,
+            ctx.scope.saves.clone(),
+            Some(crate::persistent_state_inventory::PersistentStateType::NativeSave),
+        ),
+    ]);
+    inventory::project(&mut inventory, read, Some(&ctx.scope));
+    let shown = inventory.records[0].sram_origin.as_ref().unwrap();
+    assert_eq!(shown.state, OriginState::NeedsReview);
+    assert_eq!(shown.explanation, CONFIRMATION_WITHDRAWN);
+}
+
+/// S6: a game kept as the one ROM inside a ZIP is recorded by the ROM's own
+/// verified bytes, and stays current only while that ZIP is unchanged.
+#[test]
+fn a_zipped_games_record_is_current_only_while_the_zip_is_unchanged() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let mut ctx = context(t.path());
+    let zip = ctx.cartridge.clone();
+    let rom = sha(b"the rom inside the zip");
+    ctx.cartridge.sha256 = rom.clone();
+    ctx.cartridge_identity.value = Some(rom);
+    // Without the ZIP on record the file's own bytes are not the game's.
+    assert!(inventory::context_current(&ctx, Some(&ctx.scope)).is_err());
+    ctx.container = Some(zip.clone());
+    inventory::context_current(&ctx, Some(&ctx.scope)).unwrap();
+    // An older record has no such field and reads back without one.
+    let stored = serde_json::to_string(&context(t.path())).unwrap();
+    assert!(!stored.contains("container"));
+    assert!(
+        serde_json::from_str::<Context>(&stored)
+            .unwrap()
+            .container
+            .is_none()
+    );
+    fs::write(&zip.path, b"another zip").unwrap();
+    assert!(
+        inventory::context_current(&ctx, Some(&ctx.scope))
+            .unwrap_err()
+            .contains("Evidence changed")
+    );
+}
+
+/// Owner 2026-12-04 (to AUTODAT, save tracking through valid links): a game
+/// whose library row is a file link is proved by the bytes it leads to and
+/// recorded under the link's own path. Folders on the way, and every other
+/// kind of evidence, still refuse links; a link that now leads elsewhere,
+/// nowhere, or round in a circle is a changed or missing game.
+#[test]
+fn a_game_reached_through_a_file_link_is_proved_by_its_bytes_under_the_link_path() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let elsewhere = t.path().join("elsewhere");
+    let source = t.path().join("source").join("Game Boy");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::create_dir_all(&source).unwrap();
+    let target = elsewhere.join("Game.gb");
+    fs::write(&target, b"cartridge").unwrap();
+    let link = source.join("Game.gb");
+    symlink(&target, &link).unwrap();
+
+    let (game, _) = game_object(&link).unwrap();
+    assert_eq!(game.path, link, "the link's own path, never the target");
+    assert_eq!(game.sha256, sha(b"cartridge"));
+    current_game(&game).unwrap();
+    // Two hops lead to the same bytes.
+    let hop = source.join("Hop.gb");
+    symlink(&link, &hop).unwrap();
+    assert_eq!(game_object(&hop).unwrap().0.sha256, game.sha256);
+    // Cores, settings and saves are never followed through a link.
+    assert!(object(&link).is_err());
+    // Nor is a folder on the way to the game.
+    let linked_folder = t.path().join("linked");
+    symlink(&source, &linked_folder).unwrap();
+    assert!(game_object(&linked_folder.join("Game.gb")).is_err());
+
+    // The link now leads to other bytes: the game changed.
+    let other = elsewhere.join("Other.gb");
+    fs::write(&other, b"another cartridge").unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink(&other, &link).unwrap();
+    assert!(current_game(&game).is_err());
+    // It leads nowhere: the game is missing.
+    fs::remove_file(&other).unwrap();
+    assert!(current_game(&game).is_err());
+    assert!(game_object(&link).is_err());
+    // Round in a circle: refused.
+    let (a, b) = (source.join("a.gb"), source.join("b.gb"));
+    symlink(&b, &a).unwrap();
+    symlink(&a, &b).unwrap();
+    assert!(game_object(&a).is_err());
 }

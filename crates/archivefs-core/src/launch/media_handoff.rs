@@ -179,7 +179,11 @@ pub(crate) fn verified_media(
     set: &MediaSet,
     profile: &MediaProfile,
 ) -> Result<(MediaSwapPlan, Vec<PathBuf>, MediaFamily), MediaLaunchHandoffError> {
-    if set.state != MediaSetState::CompleteSet {
+    // The player's own confirmed order is accepted in place of a verified
+    // complete set; every other check below applies to it unchanged.
+    if set.state != MediaSetState::CompleteSet
+        && !crate::media_set::player_confirmed::player_confirmed_launchable(set)
+    {
         return Err(refusal(match set.state {
             MediaSetState::IncompleteSet => match set.family {
                 Some(MediaFamily::Floppy) => "One of the game disks is missing",

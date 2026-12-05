@@ -7,6 +7,7 @@ mod inspect;
 mod model;
 mod naming;
 mod plan;
+pub mod player_confirmed;
 pub use adapters::*;
 pub use engine::{MediaIndex, index_media, resolve_index};
 pub use inspect::{InspectionLimits, inspect_paths};

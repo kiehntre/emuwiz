@@ -1797,6 +1797,16 @@ impl NativeWorkflows {
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
                 }
+                // The Flatpak RetroArch cannot apply cheats yet. The game
+                // still starts, and Play says plainly that its turned-on
+                // cheats were left out; never after "Play without cheats".
+                let cheats_not_applied = match &*request {
+                    launch_readiness_page::TypedLaunchRequest::RetroArch(r, _) if !plain => {
+                        launch_readiness_page::library_cheats::flatpak_cheats_note(r)
+                            .map(|note| (r.clone(), note))
+                    }
+                    _ => None,
+                };
                 request.start(
                     &mut self.app.launch_retroarch,
                     &mut self.app.launch_dolphin,
@@ -1804,6 +1814,11 @@ impl NativeWorkflows {
                     &mut self.app.launch_standalone,
                     &mut self.app.launch_amiga_whdload,
                 );
+                if let Some((request, note)) = cheats_not_applied {
+                    self.app
+                        .launch_retroarch
+                        .note_cheats_not_applied(&request, note);
+                }
                 // A one-time "Try anyway" is consumed by this attempt.
                 self.app.launch_system_trial = None;
                 PlayOutcome::Started
@@ -2180,13 +2195,18 @@ impl NativeWorkflows {
         if launch_readiness_page::retroarch_playlist(candidate, retroarch.as_ref()).is_some() {
             return Err("This game launches as a multi-disc playlist, so a per-game bezel can't be named for one file.".into());
         }
-        launch_readiness_page::retroarch_launch_request_checked(&plan, candidate, retroarch.as_ref())
+        let request = launch_readiness_page::retroarch_launch_request_checked(&plan, candidate, retroarch.as_ref())
             .map_err(|refusal| {
                 format!(
                     "{} A per-game bezel can only be named for the exact file and core a normal launch uses.",
                     refusal.message()
                 )
-            })
+            })?;
+        // A Flatpak RetroArch gets bezels too: the bezel and the per-game
+        // override naming it go into its own data folder, which its sandbox
+        // sees (see `flatpak_overlay_root`). The Cheat Finder, which also
+        // starts from this request, still refuses a Flatpak at its own check.
+        Ok(request)
     }
 
     /// Multi-disc guidance for the focused game: its verified disc set, this

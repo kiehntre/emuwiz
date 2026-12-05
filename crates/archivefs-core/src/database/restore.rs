@@ -196,6 +196,11 @@ pub struct DatabaseRestoreReceipt {
     /// the whole operation (always, for receipts written by this build).
     #[serde(default)]
     pub exclusion_held: bool,
+    /// Fingerprints of the player-confirmed disc orders this restore put
+    /// back from beside the selected backup, each exactly as it was added.
+    /// A rollback removes only entries that still match one of them.
+    #[serde(default)]
+    pub confirmations_added: Vec<String>,
     /// Rollback of a completed restore: where the emergency backup's copy is
     /// staged, its hash and its inode, recorded before the rollback exchange.
     #[serde(default)]
@@ -640,6 +645,13 @@ pub fn restore_database(
         receipt.emergency_backup_sha256 = None;
         return Err(refuse(&mut receipt, error));
     }
+    // The player's confirmed disc orders travel with the safety backup.
+    if let Err(reason) = crate::media_set::player_confirmed::back_up_confirmations(
+        &plan.live_database_path,
+        &emergency,
+    ) {
+        log::warn!("safety backup {}: {reason}", emergency.display());
+    }
 
     let staging = stage_replacement(plan, &staged)
         .and_then(|schema| {
@@ -752,6 +764,19 @@ pub fn restore_database(
             " The superseded original is still at {}.",
             staged.display()
         ));
+    }
+    // Confirmed disc orders kept beside the selected backup are put back,
+    // additively: the current file always wins.
+    let (confirmations, added) = crate::media_set::player_confirmed::restore_confirmations(
+        &plan.live_database_path,
+        &plan.selected_backup_path,
+    );
+    // Recorded so that rolling this restore back removes exactly these.
+    receipt.confirmations_added = added;
+    let confirmations = confirmations.sentence();
+    if !confirmations.is_empty() {
+        receipt.message.push(' ');
+        receipt.message.push_str(&confirmations);
     }
     log.publish(&receipt);
     receipt.message.push_str(&log.suffix());
@@ -974,6 +999,22 @@ pub fn rollback_database_restore(
     updated.superseded_database_path = None;
     updated.updated_at_unix = unix_now();
     updated.message = "Database rollback completed from the verified emergency backup; catalogue reload/restart is required.".into();
+    // Confirmed disc orders the restore added go again, unless changed since.
+    let confirmations = crate::media_set::player_confirmed::undo_restored_confirmations(
+        &live,
+        &receipt.confirmations_added,
+    );
+    if !matches!(
+        confirmations,
+        crate::media_set::player_confirmed::UndoneConfirmations::NotApplied { .. }
+    ) {
+        updated.confirmations_added.clear();
+    }
+    let confirmations = confirmations.sentence();
+    if !confirmations.is_empty() {
+        updated.message.push(' ');
+        updated.message.push_str(&confirmations);
+    }
     log.publish(&updated);
     updated.message.push_str(&log.suffix());
     drop(exclusion);
@@ -2007,6 +2048,7 @@ fn receipt_for(
         superseded_database_removed: false,
         original_intact: None,
         exclusion_held: false,
+        confirmations_added: Vec::new(),
         rollback_staging_path: None,
         rollback_staging_sha256: None,
         rollback_identity: None,

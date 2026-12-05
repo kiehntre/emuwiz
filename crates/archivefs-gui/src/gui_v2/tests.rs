@@ -7463,6 +7463,7 @@ fn multidisc_review_buckets_follow_the_engine_and_never_overclaim() {
             (8, "Delta (Disc 2 of 2)"),
             (9, "Solo Game"),
         ]),
+        &[],
         7,
     );
     let by = |t: &str| {
@@ -7511,6 +7512,7 @@ fn multidisc_swap_order_lists_discs_in_order() {
     use super::media_sets::analyse_rows;
     let review = analyse_rows(
         &multidisc_rows(&[(1, "Alpha (Disc 2)"), (2, "Alpha (Disc 1)")]),
+        &[],
         1,
     );
     let swap = &review.sets[0].swap;
@@ -7539,9 +7541,9 @@ fn multidisc_page_renders_navigates_and_discards_stale_results() {
     app.library = Arc::new(Library::new(rows.iter().map(|r| r.2.clone()).collect()));
     let key = Arc::as_ptr(&app.library) as usize;
     // A result computed for some other library is dropped, never shown.
-    app.media_sets_done(analyse_rows(&rows, key.wrapping_add(8)));
+    app.media_sets_done(analyse_rows(&rows, &[], key.wrapping_add(8)));
     assert!(app.multi.review.is_none());
-    app.media_sets_done(analyse_rows(&rows, key));
+    app.media_sets_done(analyse_rows(&rows, &[], key));
     for size in [[1280.0, 800.0], [700.0, 520.0]] {
         let strings = text(&frame(&context, &mut app, size));
         assert!(

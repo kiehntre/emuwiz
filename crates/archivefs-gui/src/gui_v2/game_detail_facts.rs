@@ -84,7 +84,7 @@ impl State {
         }
         self.asked = Some(key);
         self.found = None;
-        names_a_disc(game)
+        names_a_disc(game) || saved_set_of(library, &game.archive.absolute_path).is_some()
     }
 
     /// A late answer for a game or library no longer on screen is dropped.
@@ -118,13 +118,49 @@ fn carries_disc_number(record: &MediaRecord) -> bool {
         .any(|evidence| evidence.ordinal.is_some() || evidence.expected_count.is_some())
 }
 
-/// The set around one entry, resolved by the core engine from that entry's
-/// folder alone. Runs on the background worker: it checks disc files, which
-/// can stall on a slow or disconnected drive.
+/// The saved set of several media this file belongs to, if one still counts.
+fn saved_set_of<'a>(
+    library: &'a SharedLibrary,
+    path: &std::path::Path,
+) -> Option<&'a archivefs_core::media_set::MediaSet> {
+    library.saved_media_sets.iter().find(|set| {
+        set.members.len() > 1
+            && set
+                .members
+                .iter()
+                .flat_map(|member| &member.representations)
+                .any(|representation| representation.record.source.path == path)
+    })
+}
+
+/// The set around one entry: its saved set when one still counts, otherwise
+/// resolved by the core engine from that entry's folder alone. Runs on the
+/// background worker: it checks disc files, which can stall on a slow or
+/// disconnected drive.
 pub(super) fn look_up(library: &SharedLibrary, id: i64) -> Option<DiscLookup> {
     let started = std::time::Instant::now();
     let game = library.game(id)?;
     let path = &game.archive.absolute_path;
+    if let Some(set) = saved_set_of(library, path) {
+        let guidance = crate::multidisc_launch_view::guidance(set, path, None);
+        let members: Vec<&Game> = library
+            .games
+            .iter()
+            .filter(|other| {
+                guidance
+                    .discs
+                    .iter()
+                    .any(|disc| disc.path.as_deref() == Some(other.archive.absolute_path.as_path()))
+            })
+            .collect();
+        let links = disc_links(&members, id, &guidance);
+        return Some(DiscLookup {
+            game: id,
+            library: library_key(library),
+            guidance,
+            links,
+        });
+    }
     let folder = path.parent()?;
     let neighbours: Vec<&Game> = library
         .games

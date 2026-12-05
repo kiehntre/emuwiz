@@ -798,6 +798,7 @@ mod core_tie_review {
                 evidence: Evidence {
                     executables: vec![EncodedPath::from_path(&PathBuf::from("/usr/bin/retroarch"))],
                     flatpak_metadata_found: false,
+                    flatpak_program: None,
                     config_directory_found: true,
                     config_file_found: true,
                 },

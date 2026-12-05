@@ -335,13 +335,101 @@ fn only_verified_playlist_emulators_receive_a_playlist() {
         ))
         .contains("Flatpak")
     );
-    single(plan_multidisc_launch(
+    // A Flatpak RetroArch gets the playlist too: its command is shown the
+    // playlist file and the discs' folder (see the test below).
+    playlist(plan_multidisc_launch(
         &sets,
         &disc(&r, 1),
         &retroarch(ProfileKind::Flatpak),
         Some(&with),
         false,
         &c,
+    ));
+}
+
+#[test]
+fn a_flatpak_retroarch_is_shown_the_playlist_file_and_each_disc_folder_read_only() {
+    use crate::launch::installation::Access;
+    let with: Vec<String> = ["cue", "m3u"].map(String::from).to_vec();
+    // Three discs in one folder: the playlist file itself and that one folder.
+    let r = root("flatpak-grants");
+    let sets = vec![set(&r, 3)];
+    let p = playlist(plan_multidisc_launch(
+        &sets,
+        &disc(&r, 2),
+        &retroarch(ProfileKind::Flatpak),
+        Some(&with),
+        false,
+        &r.join("playlists"),
+    ));
+    assert_eq!(p.discs.len(), 3);
+    let grants = flatpak_playlist_grants(&p);
+    let shown: Vec<(&Path, Access)> = grants
+        .iter()
+        .map(|grant| (grant.path.as_path(), grant.access))
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            (p.playlist_path.as_path(), Access::ReadOnly),
+            (r.as_path(), Access::ReadOnly),
+        ],
+        "only the playlist file (never its folder of other playlists) and the discs' folder, read-only"
+    );
+    // The playlist names each disc by its absolute host path, which Flatpak
+    // shows at the same path inside the sandbox.
+    let staged = stage_multidisc_playlist(&sets, &p).unwrap();
+    let body = fs::read_to_string(staged).unwrap();
+    for n in 1..=3 {
+        assert!(body.contains(&disc(&r, n).display().to_string()), "{body}");
+    }
+
+    // Discs in two folders: both folders, still read-only, nothing wider.
+    let r = root("flatpak-two-folders");
+    fs::create_dir_all(r.join("a")).unwrap();
+    fs::create_dir_all(r.join("b")).unwrap();
+    let paths = vec![r.join("a/Game (Disc 1).cue"), r.join("b/Game (Disc 2).cue")];
+    write_disc(&paths[0], 1);
+    write_disc(&paths[1], 2);
+    let sets = vec![verified_set_with(&paths)];
+    let p = playlist(plan_multidisc_launch(
+        &sets,
+        &paths[0],
+        &retroarch(ProfileKind::Flatpak),
+        Some(&with),
+        false,
+        &r.join("playlists"),
+    ));
+    let grants = flatpak_playlist_grants(&p);
+    assert_eq!(grants.len(), 3);
+    assert_eq!(grants[1].path, r.join("a"));
+    assert_eq!(grants[2].path, r.join("b"));
+    assert!(grants.iter().all(|grant| grant.access == Access::ReadOnly));
+
+    // A playlist folder Flatpak would misparse is refused at Preview with
+    // the reason and what works instead, never handed over at Launch.
+    let r = root("flatpak-unsafe");
+    let sets = vec![set(&r, 2)];
+    let reason = single(plan_multidisc_launch(
+        &sets,
+        &disc(&r, 1),
+        &retroarch(ProfileKind::Flatpak),
+        Some(&with),
+        false,
+        &r.join("play:lists"),
+    ));
+    assert!(
+        reason.contains("Flatpak") && reason.contains("native RetroArch"),
+        "{reason}"
+    );
+    // The same folder is fine for a native RetroArch, which sees the host.
+    playlist(plan_multidisc_launch(
+        &sets,
+        &disc(&r, 1),
+        &retroarch(ProfileKind::Native),
+        Some(&with),
+        false,
+        &r.join("play:lists"),
     ));
 }
 
@@ -548,4 +636,117 @@ fn filename_only_sets_are_explained_as_such() {
     ));
     assert!(reason.contains("rests only on file names"), "{reason}");
     assert!(!reason.contains("out of date"), "{reason}");
+}
+
+/// The discs of `paths` as the player confirmed them, in that order.
+fn confirmed_set_with(paths: &[PathBuf]) -> MediaSet {
+    use crate::media_set::player_confirmed::{PlayerConfirmedOrder, player_confirmed_set};
+    let order = PlayerConfirmedOrder::capture(paths).unwrap();
+    let records: Vec<MediaRecord> = paths
+        .iter()
+        .map(|path| MediaRecord {
+            source: MediaSource {
+                path: path.clone(),
+                archive_member: None,
+            },
+            platform: Some("PSX".into()),
+            family: Some(MediaFamily::Optical),
+            format: "cue".into(),
+            availability: MediaAvailability::Observed,
+            evidence: Vec::new(),
+            warnings: Vec::new(),
+        })
+        .collect();
+    player_confirmed_set(&order, &records).unwrap()
+}
+
+#[test]
+fn a_player_confirmed_order_gets_the_same_playlist_without_being_verified() {
+    let r = root("confirmed");
+    // Named so that nothing in the names gives the order the player chose.
+    let paths: Vec<PathBuf> = ["zeta.cue", "alpha.cue", "midway.cue"]
+        .iter()
+        .zip(1u16..)
+        .map(|(name, number)| {
+            let path = r.join(name);
+            write_disc(&path, number);
+            path
+        })
+        .collect();
+    let sets = vec![confirmed_set_with(&paths)];
+    assert_eq!(sets[0].state, MediaSetState::UnverifiedSet);
+    assert!(!sets[0].identity.verified);
+    let cache = r.join("playlists");
+    let extensions = ["cue".to_string(), "m3u".to_string()];
+    for (target, listed) in [
+        (duckstation(), None),
+        (retroarch(ProfileKind::Native), Some(&extensions[..])),
+        (retroarch(ProfileKind::Flatpak), Some(&extensions[..])),
+    ] {
+        // Whichever disc is selected, the playlist is the player's order.
+        let p = playlist(plan_multidisc_launch(
+            &sets, &paths[1], &target, listed, false, &cache,
+        ));
+        assert!(p.player_confirmed);
+        assert_eq!(p.discs, paths);
+        let staged = stage_multidisc_playlist(&sets, &p).unwrap();
+        let body = fs::read_to_string(&staged).unwrap();
+        let listed_discs: Vec<_> = body.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(
+            listed_discs,
+            paths
+                .iter()
+                .map(|d| d.to_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+        recheck_multidisc_playlist(&sets, &p).unwrap();
+    }
+    // A verified set says so; a confirmed one never does.
+    let v = root("confirmed-vs-verified");
+    let verified = vec![set(&v, 2)];
+    let p = playlist(plan_multidisc_launch(
+        &verified,
+        &disc(&v, 1),
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    assert!(!p.player_confirmed);
+
+    // A disc changed after Preview is refused at Launch, as for any set.
+    let p = playlist(plan_multidisc_launch(
+        &sets,
+        &paths[0],
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    fs::write(paths[2].with_extension("bin"), vec![9u8; 4704]).unwrap();
+    let error = stage_multidisc_playlist(&sets, &p).unwrap_err();
+    assert!(error.contains("changed or disappeared"), "{error}");
+}
+
+#[test]
+fn an_unconfirmed_set_of_the_same_files_still_gets_no_playlist() {
+    let r = root("unconfirmed");
+    let paths: Vec<PathBuf> = (1..=2u16)
+        .map(|number| {
+            let path = disc(&r, number);
+            write_disc(&path, number);
+            path
+        })
+        .collect();
+    let mut plain = confirmed_set_with(&paths);
+    plain.identity.key.namespace = "provisional-title".into();
+    let reason = single(plan_multidisc_launch(
+        &[plain],
+        &paths[0],
+        &duckstation(),
+        None,
+        false,
+        &r.join("playlists"),
+    ));
+    assert!(reason.contains("not verified"), "{reason}");
 }

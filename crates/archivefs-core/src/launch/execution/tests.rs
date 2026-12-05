@@ -674,6 +674,635 @@ fn flatpak_profile_kind_is_rejected() {
     assert_eq!(error.kind, LaunchPreflightErrorKind::UnsupportedProfileKind);
 }
 
+// --- Flatpak: plain Play only --------------------------------------------------------------
+
+const FLATPAK_SANDBOX: &str = ".var/app/org.libretro.RetroArch";
+
+/// An installed user-scope Flatpak RetroArch, as real discovery sees one: the
+/// app's folder under the user Flatpak root, a compiled stand-in `flatpak`
+/// program on the injected `PATH` (never this machine's), and the Flatpak's
+/// own data folder holding its settings, core and core info.
+fn build_ready_flatpak_fixture(label: &str) -> ReadyFixture {
+    let fixture = Fixture::new(label);
+    install_flatpak_retroarch(&fixture);
+    let content = fixture.write("content/game.md", b"synthetic mega drive rom bytes");
+    let expected_game_key = inspect_catalogued_game_identity(&content, Some("MegaDrive"))
+        .verified_loose_rom_sha256()
+        .expect("fixture content must be a verifiable loose Mega Drive ROM")
+        .to_string();
+    let request = RetroArchLaunchRequest {
+        launch_choice: None,
+        selected_content_path: content,
+        expected_platform_id: "MegaDrive".to_string(),
+        expected_game_key,
+        profile: ProfileRef {
+            profile_kind: ProfileKind::Flatpak,
+            scope: ProfileScope::User,
+        },
+        core_stem: "genesis_plus_gx".to_string(),
+        saturn_core_selection: None,
+        expected_snapshot_evidence: None,
+        expected_appimage_executable: None,
+        expected_executable_binding: None,
+        expected_configuration_file: None,
+    };
+    let environment = fixture.env();
+    ReadyFixture {
+        fixture,
+        request,
+        environment,
+    }
+}
+
+/// An installed user-scope Flatpak RetroArch with one Mega Drive core, and a
+/// stand-in `flatpak` program on `PATH`.
+fn install_flatpak_retroarch(fixture: &Fixture) {
+    fixture.write_executable("bin/flatpak", b"#!/bin/sh\nexit 0\n");
+    fs::create_dir_all(fixture.path("user-flatpak/app/org.libretro.RetroArch")).unwrap();
+    let retroarch = format!("{FLATPAK_SANDBOX}/config/retroarch");
+    fixture.write(
+        &format!("{retroarch}/retroarch.cfg"),
+        format!(
+            "libretro_directory = \"{}\"\nlibretro_info_path = \"{}\"\n",
+            fixture.path(&format!("{retroarch}/cores")).display(),
+            fixture.path(&format!("{retroarch}/info")).display()
+        )
+        .as_bytes(),
+    );
+    fixture.write(
+        &format!("{retroarch}/cores/genesis_plus_gx_libretro.so"),
+        b"stub core",
+    );
+    fixture.write(
+        &format!("{retroarch}/info/genesis_plus_gx.info"),
+        b"systemname = \"megadrive\"\ncorename = \"Genesis Plus GX\"\n",
+    );
+}
+
+fn plain_play_preflight(ready: &ReadyFixture) -> Result<RetroArchCommand, LaunchPreflightError> {
+    preflight_retroarch_launch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        None,
+    )
+}
+
+#[test]
+fn flatpak_plain_play_preflights_to_the_exact_flatpak_run_command() {
+    let mut ready = build_ready_flatpak_fixture("flatpak-plain-play");
+    let flatpak = ready.fixture.path("bin/flatpak");
+    let content = ready.request.selected_content_path.clone();
+    let core = ready.fixture.path(&format!(
+        "{FLATPAK_SANDBOX}/config/retroarch/cores/genesis_plus_gx_libretro.so"
+    ));
+    let mut grant = std::ffi::OsString::from("--filesystem=");
+    grant.push(ready.fixture.path("content"));
+    grant.push(":ro");
+    let expected = vec![
+        "run".into(),
+        grant,
+        "org.libretro.RetroArch".into(),
+        "-L".into(),
+        core.clone().into_os_string(),
+        content.clone().into_os_string(),
+    ];
+
+    let command = plain_play_preflight(&ready).expect("Flatpak plain Play preflights");
+    assert_eq!(command.executable, flatpak);
+    assert_eq!(command.arguments, expected);
+    assert_eq!(command.selection.profile, ready.request.profile);
+    assert_eq!(command.selection.core_library, core);
+    assert_eq!(command.selection.content_path, content);
+
+    // The program and settings shown at readiness are bound like any other.
+    ready.request.expected_executable_binding =
+        Some(RetroArchExecutableBinding::capture(flatpak.clone()).unwrap());
+    ready.request.expected_configuration_file = Some(
+        ready
+            .fixture
+            .path(&format!("{FLATPAK_SANDBOX}/config/retroarch/retroarch.cfg")),
+    );
+    assert_eq!(plain_play_preflight(&ready).unwrap().arguments, expected);
+
+    // Every route that would treat the command's program as RetroArch itself
+    // (cheats, trainers, the Cheat Finder, bezels) still refuses a Flatpak.
+    let error = preflight(&ready).unwrap_err();
+    assert_eq!(error.kind, LaunchPreflightErrorKind::UnsupportedProfileKind);
+    assert!(error.detail.contains("plain Play only"), "{}", error.detail);
+    assert!(matches!(
+        preflight_and_launch_retroarch(&ready.request, &HostReadOnlyFilesystem, &ready.environment),
+        Err(LaunchExecutionError::Preflight(LaunchPreflightError {
+            kind: LaunchPreflightErrorKind::UnsupportedProfileKind,
+            ..
+        }))
+    ));
+
+    // The stand-in `flatpak` is started with exactly the planned command.
+    let mut process = preflight_and_launch_retroarch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        None,
+    )
+    .expect("the stand-in flatpak program must spawn");
+    assert_eq!(process.command_facts.executable, flatpak);
+    assert_eq!(process.command_facts.arguments, expected);
+    // Not RetroArch's own process: a stop request must never be sent to it.
+    assert_ne!(
+        process.stop_target(),
+        process_spawn::OwnedExecutable::Matches
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while process.poll().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stand-in did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A replaced `flatpak` program is not the one that was shown.
+    ready
+        .fixture
+        .write_executable("bin/flatpak", b"#!/bin/sh\nexit 1\n");
+    assert_eq!(
+        plain_play_preflight(&ready).unwrap_err().kind,
+        LaunchPreflightErrorKind::ExecutableSelectionStale
+    );
+}
+
+#[test]
+fn flatpak_plain_play_refuses_when_nothing_can_start_it() {
+    // No `flatpak` program on PATH: installed, but nothing to start it with.
+    let ready = build_ready_flatpak_fixture("flatpak-no-program");
+    fs::remove_file(ready.fixture.path("bin/flatpak")).unwrap();
+    let error = plain_play_preflight(&ready).unwrap_err();
+    assert_eq!(error.kind, LaunchPreflightErrorKind::CommandBlocked);
+    assert!(
+        error
+            .detail
+            .contains("no `flatpak` program was found on PATH"),
+        "{}",
+        error.detail
+    );
+
+    // A script named `flatpak` is never run.
+    fs::write(
+        ready.fixture.path("bin/flatpak"),
+        "#!/bin/sh\nexec /usr/bin/flatpak \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(
+        ready.fixture.path("bin/flatpak"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert_eq!(
+        plain_play_preflight(&ready).unwrap_err().kind,
+        LaunchPreflightErrorKind::CommandBlocked
+    );
+
+    // Settings and cores left by an uninstalled Flatpak are not a way to play.
+    let ready = build_ready_flatpak_fixture("flatpak-uninstalled");
+    fs::remove_dir_all(ready.fixture.path("user-flatpak")).unwrap();
+    assert_eq!(
+        plain_play_preflight(&ready).unwrap_err().kind,
+        LaunchPreflightErrorKind::RequestedCandidateNotFound
+    );
+
+    // The system scope shares the user's settings folder but is not
+    // installed here, so it is never offered or started.
+    let mut ready = build_ready_flatpak_fixture("flatpak-other-scope");
+    ready.request.profile.scope = ProfileScope::System;
+    assert_eq!(
+        plain_play_preflight(&ready).unwrap_err().kind,
+        LaunchPreflightErrorKind::RequestedCandidateNotFound
+    );
+}
+
+/// The `--filesystem=` option a Flatpak command shows the fixture's game
+/// folder with.
+fn game_folder_option(ready: &ReadyFixture, read_only: bool) -> OsString {
+    let mut option = OsString::from("--filesystem=");
+    option.push(ready.fixture.path("content"));
+    if read_only {
+        option.push(":ro");
+    }
+    option
+}
+
+#[test]
+fn flatpak_shows_the_game_folder_read_write_only_when_retroarch_keeps_saves_beside_the_game() {
+    let config = format!("{FLATPAK_SANDBOX}/config/retroarch/retroarch.cfg");
+    for (key, what) in [
+        ("savefiles_in_content_dir", "save files"),
+        ("savestates_in_content_dir", "save states"),
+    ] {
+        let ready = build_ready_flatpak_fixture("flatpak-saves-beside");
+        let mut text = fs::read_to_string(ready.fixture.path(&config)).unwrap();
+        // Explicitly off: the folder stays read-only.
+        fs::write(
+            ready.fixture.path(&config),
+            format!("{text}{key} = \"false\"\n"),
+        )
+        .unwrap();
+        let command = plain_play_preflight(&ready).expect("explicitly off");
+        assert_eq!(command.arguments[1], game_folder_option(&ready, true));
+        // On: RetroArch must be able to write there, as a native one can, and
+        // nothing else is added to the command.
+        text.push_str(&format!("{key} = \"true\"\n"));
+        fs::write(ready.fixture.path(&config), &text).unwrap();
+        let writable = plain_play_preflight(&ready).expect("saves beside a loose game");
+        assert_eq!(writable.arguments[1], game_folder_option(&ready, false));
+        assert_eq!(writable.arguments.len(), command.arguments.len());
+        assert_eq!(writable.arguments[2..], command.arguments[2..]);
+        // A folder the saves could not be written to is refused, with the
+        // reason and what to do instead.
+        let folder = ready.fixture.path("content");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        let refused = plain_play_preflight(&ready);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: no arguments, no side effects.
+        if unsafe { libc::geteuid() } != 0 {
+            let error = refused.unwrap_err();
+            assert_eq!(error.kind, LaunchPreflightErrorKind::CandidateNotReady);
+            for expected in [
+                what,
+                "permission to write to the game's folder",
+                "Set a save folder in RetroArch",
+                "use a native RetroArch",
+            ] {
+                assert!(error.detail.contains(expected), "{}", error.detail);
+            }
+        }
+    }
+
+    // The core's own override file (named after the core) counts too, and so
+    // does one for this game; another core's does not.
+    let ready = build_ready_flatpak_fixture("flatpak-saves-override");
+    let overrides = format!("{FLATPAK_SANDBOX}/config/retroarch/config");
+    ready.fixture.write(
+        &format!("{overrides}/Some Other Core/Some Other Core.cfg"),
+        b"savefiles_in_content_dir = \"true\"\n",
+    );
+    assert_eq!(
+        plain_play_preflight(&ready).unwrap().arguments[1],
+        game_folder_option(&ready, true),
+        "another core's override is irrelevant"
+    );
+    let game = ready.fixture.write(
+        &format!("{overrides}/Genesis Plus GX/game.cfg"),
+        b"savestates_in_content_dir = \"true\"\n",
+    );
+    assert_eq!(
+        plain_play_preflight(&ready).unwrap().arguments[1],
+        game_folder_option(&ready, false)
+    );
+    fs::remove_file(game).unwrap();
+    ready.fixture.write(
+        &format!("{overrides}/Genesis Plus GX/Genesis Plus GX.cfg"),
+        b"savefiles_in_content_dir = \"true\"\n",
+    );
+    assert_eq!(
+        plain_play_preflight(&ready).unwrap().arguments[1],
+        game_folder_option(&ready, false)
+    );
+
+    // Settings that include other files cannot be proved.
+    let ready = build_ready_flatpak_fixture("flatpak-saves-include");
+    let mut text = fs::read_to_string(ready.fixture.path(&config)).unwrap();
+    text.push_str("#include \"more.cfg\"\n");
+    fs::write(ready.fixture.path(&config), text).unwrap();
+    assert!(plain_play_preflight(&ready).is_err());
+}
+
+#[test]
+fn saves_are_never_sent_into_an_archive_a_remote_mount_or_a_read_only_folder() {
+    use std::path::Path;
+    let mountinfo = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n\
+40 22 0:35 / /mnt/archives/Mega\\040Drive rw,nosuid,nodev - fuse.ratarmount ratarmount rw\n\
+41 22 0:36 / /mnt/remote rw,nosuid,nodev - fuse.rclone remote: rw\n\
+42 22 0:37 / /mnt/pool rw,relatime - fuse.mergerfs a:b rw\n\
+43 22 8:17 / /mnt/usb rw,relatime - fuseblk /dev/sdb1 rw\n\
+44 22 0:38 / /mnt/plain rw - fuse something rw\n";
+    assert_eq!(
+        mount_type_of(mountinfo, Path::new("/mnt/archives/Mega Drive/Games")).as_deref(),
+        Some("fuse.ratarmount")
+    );
+    assert_eq!(
+        mount_type_of(mountinfo, Path::new("/mnt/archives")).as_deref(),
+        Some("ext4")
+    );
+    assert_eq!(mount_type_of("", Path::new("/games")), None);
+    for (folder, expected) in [
+        ("/mnt/archives/Mega Drive/Games", "fuse.ratarmount"),
+        ("/mnt/remote/roms", "fuse.rclone"),
+        ("/mnt/plain/roms", "(fuse)"),
+    ] {
+        let why = game_folder_cannot_take_saves(Path::new(folder), mountinfo).expect(folder);
+        assert!(
+            why.contains("archive or remote mount") && why.contains(expected),
+            "{why}"
+        );
+    }
+    // What kind of drive it is must be known.
+    assert!(game_folder_cannot_take_saves(Path::new("/games"), "").is_some());
+    // A game EmuWiz took out of an archive, or opened one for, this launch.
+    for prefix in [
+        crate::zip_cartridge_stage::STAGE_PREFIX,
+        crate::archive_mount_stage::MOUNT_PREFIX,
+    ] {
+        let folder = std::env::temp_dir().join(format!("{prefix}abc123"));
+        let why = game_folder_cannot_take_saves(&folder.join("inner"), mountinfo).unwrap();
+        assert!(why.contains("inside an archive"), "{why}");
+        assert!(game_folder_cannot_take_saves(&folder, mountinfo).is_some());
+    }
+    // An ordinary folder on a disk, a union of disks or a block device is the
+    // person's own: writable is accepted, not writable is refused.
+    let fixture = Fixture::new("flatpak-save-folder");
+    let folder = fixture.path("games");
+    fs::create_dir_all(&folder).unwrap();
+    for kind in ["ext4", "fuse.mergerfs", "fuseblk"] {
+        let mountinfo = format!("22 1 8:2 / / rw - {kind} source rw\n");
+        assert_eq!(
+            game_folder_cannot_take_saves(&folder, &mountinfo),
+            None,
+            "{kind}"
+        );
+    }
+    assert!(
+        game_folder_cannot_take_saves(&fixture.path("missing"), "22 1 8:2 / / rw - ext4 s rw\n")
+            .is_some()
+    );
+}
+
+#[test]
+fn a_chosen_installation_is_the_only_one_play_uses_and_is_never_switched() {
+    use crate::emulator_environment::retroarch::installation_selection::flatpak_installation_path;
+    // A native RetroArch and the Flatpak one, each with the same core.
+    let mut ready = build_ready_fixture("both-installed");
+    install_flatpak_retroarch(&ready.fixture);
+    let native_request = ready.request.clone();
+    let mut flatpak_request = ready.request.clone();
+    flatpak_request.profile = ProfileRef {
+        profile_kind: ProfileKind::Flatpak,
+        scope: ProfileScope::User,
+    };
+    let native_program = ready.fixture.path("bin/retroarch");
+    let flatpak_program = ready.fixture.path("bin/flatpak");
+    let play = |environment: &DiscoveryEnvironment, request: &RetroArchLaunchRequest| {
+        preflight_retroarch_launch_with_playlist(
+            request,
+            &HostReadOnlyFilesystem,
+            environment,
+            None,
+        )
+    };
+
+    // Automatic detection: both can play the game, so neither is picked for
+    // the person. Play asks which to use, as it always has for a tie.
+    for request in [&native_request, &flatpak_request] {
+        assert_eq!(
+            play(&ready.environment, request).unwrap_err().kind,
+            LaunchPreflightErrorKind::CandidateNotReady
+        );
+    }
+
+    // The Flatpak chosen: Play uses it, its own core and its own settings,
+    // and the native RetroArch is not a way to play at all.
+    ready.environment.explicit_executables = vec![flatpak_installation_path(
+        &ready.environment.user_flatpak_root,
+    )];
+    let command = play(&ready.environment, &flatpak_request).expect("the chosen Flatpak plays");
+    assert_eq!(command.executable, flatpak_program);
+    assert!(
+        command
+            .selection
+            .core_library
+            .starts_with(ready.fixture.path(FLATPAK_SANDBOX))
+    );
+    assert_eq!(
+        play(&ready.environment, &native_request).unwrap_err().kind,
+        LaunchPreflightErrorKind::RequestedCandidateNotFound
+    );
+
+    // The chosen Flatpak cannot play the game (its core is gone): refused,
+    // and still nothing is started with the native RetroArch instead.
+    let core = ready.fixture.path(&format!(
+        "{FLATPAK_SANDBOX}/config/retroarch/cores/genesis_plus_gx_libretro.so"
+    ));
+    let core_bytes = fs::read(&core).unwrap();
+    fs::remove_file(&core).unwrap();
+    assert!(play(&ready.environment, &flatpak_request).is_err());
+    assert_eq!(
+        play(&ready.environment, &native_request).unwrap_err().kind,
+        LaunchPreflightErrorKind::RequestedCandidateNotFound
+    );
+    fs::write(&core, core_bytes).unwrap();
+
+    // The native program chosen: the same, the other way round.
+    ready.environment.explicit_executables = vec![native_program.clone()];
+    assert_eq!(
+        play(&ready.environment, &native_request)
+            .unwrap()
+            .executable,
+        native_program
+    );
+    assert_eq!(
+        play(&ready.environment, &flatpak_request).unwrap_err().kind,
+        LaunchPreflightErrorKind::RequestedCandidateNotFound
+    );
+}
+
+#[test]
+fn a_flatpak_retroarch_gets_a_three_disc_playlist_shown_read_only() {
+    let ready = build_ready_flatpak_fixture("flatpak-playlist");
+    let (sets, playlist) = playlist_of(
+        &ready,
+        &["content/game-disc-2.md", "content/game-disc-3.md"],
+    );
+    assert_eq!(playlist.discs.len(), 3);
+    let command = preflight_retroarch_launch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        Some((&sets, &playlist)),
+    )
+    .expect("a Flatpak RetroArch is handed the verified playlist");
+    let read_only = |path: &std::path::Path| {
+        let mut option = std::ffi::OsString::from("--filesystem=");
+        option.push(path);
+        option.push(":ro");
+        option
+    };
+    let core = ready.fixture.path(&format!(
+        "{FLATPAK_SANDBOX}/config/retroarch/cores/genesis_plus_gx_libretro.so"
+    ));
+    // Exactly: the discs' folder and the playlist file, both read-only, and
+    // the playlist in place of the selected disc. Nothing read-write.
+    assert_eq!(
+        command.arguments,
+        vec![
+            "run".into(),
+            read_only(&ready.fixture.path("content")),
+            read_only(&playlist.playlist_path),
+            "org.libretro.RetroArch".into(),
+            "-L".into(),
+            core.into_os_string(),
+            playlist.playlist_path.clone().into_os_string(),
+        ]
+    );
+    assert_eq!(command.executable, ready.fixture.path("bin/flatpak"));
+    assert!(
+        playlist.playlist_path.is_file(),
+        "staged before the command is returned"
+    );
+    // The selection still names the verified disc the checks held.
+    assert_eq!(
+        command.selection.content_path,
+        ready.request.selected_content_path
+    );
+}
+
+#[test]
+fn a_flatpak_playlist_is_refused_when_saves_would_go_beside_the_read_only_playlist() {
+    let ready = build_ready_flatpak_fixture("flatpak-playlist-saves");
+    let settings = ready
+        .fixture
+        .path(&format!("{FLATPAK_SANDBOX}/config/retroarch/retroarch.cfg"));
+    let mut text = fs::read_to_string(&settings).unwrap();
+    text.push_str("savefiles_in_content_dir = \"true\"\n");
+    fs::write(&settings, text).unwrap();
+    let (sets, playlist) = playlist_for(&ready);
+    let error = preflight_retroarch_launch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        Some((&sets, &playlist)),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.kind,
+        LaunchPreflightErrorKind::MultiDiscPlaylistRefused
+    );
+    assert!(
+        error.detail.contains("beside EmuWiz's playlist")
+            && error.detail.contains("Set a save folder")
+            && error.detail.contains("native RetroArch"),
+        "{}",
+        error.detail
+    );
+    assert!(
+        !playlist.playlist_path.exists(),
+        "nothing staged for a refusal"
+    );
+}
+
+#[test]
+fn a_flatpak_command_is_shown_the_private_copy_it_was_pointed_at_and_nothing_else() {
+    use std::path::Path;
+    let fixture = Fixture::new("flatpak-private-copy");
+    let store = fixture.path("data/game-working");
+    let copy = fixture.write(
+        "data/game-working/0123456789abcdef01234567/Game.d64",
+        b"disk one",
+    );
+    let second = fixture.write(
+        "data/game-working/89abcdef0123456789abcdef/Game B.d64",
+        b"disk two",
+    );
+    let content = PathBuf::from("/games/C64/Game.d64");
+    let option = |folder: &Path| {
+        let mut option = OsString::from("--filesystem=");
+        option.push(folder);
+        option
+    };
+    let planned: Vec<OsString> = vec![
+        "run".into(),
+        "--filesystem=/games/C64:ro".into(),
+        "org.libretro.RetroArch".into(),
+        "-L".into(),
+        "/cores/vice_x64sc_libretro.so".into(),
+        content.clone().into_os_string(),
+    ];
+    let pointed_at = |started: &Path| {
+        let mut redirected = planned.clone();
+        *redirected.last_mut().unwrap() = started.as_os_str().to_owned();
+        flatpak_private_copy_arguments(&planned, &redirected, &content, Some(&store))
+    };
+
+    // The copy itself: its own folder read-write, the library folder still
+    // read-only, the copy as the game.
+    assert_eq!(
+        pointed_at(&copy).unwrap(),
+        vec![
+            "run".into(),
+            "--filesystem=/games/C64:ro".into(),
+            option(copy.parent().unwrap()),
+            "org.libretro.RetroArch".into(),
+            "-L".into(),
+            "/cores/vice_x64sc_libretro.so".into(),
+            copy.clone().into_os_string(),
+        ]
+    );
+
+    // A name that links to the copy: the link's folder and the copy's.
+    let link = fixture.path("data/game-working/by-name/aaaa/Renamed.d64");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&copy, &link).unwrap();
+    let linked = pointed_at(&link).unwrap();
+    assert_eq!(
+        linked[2..4],
+        [
+            option(link.parent().unwrap()),
+            option(copy.parent().unwrap())
+        ]
+    );
+    assert_eq!(linked.last().unwrap(), link.as_os_str());
+
+    // A disk list: its folder and the folder of every disk it names.
+    let list = fixture.write(
+        "data/game-working/by-name/bbbb/Game.m3u",
+        format!("{}\n{}\n", copy.display(), second.display()).as_bytes(),
+    );
+    let listed = pointed_at(&list).unwrap();
+    assert_eq!(
+        listed[2..5],
+        [
+            option(list.parent().unwrap()),
+            option(copy.parent().unwrap()),
+            option(second.parent().unwrap())
+        ]
+    );
+    assert_eq!(listed[5], OsString::from("org.libretro.RetroArch"));
+
+    // A list or link that names anything outside the private copies.
+    let outside = fixture.write("elsewhere/Other.d64", b"not a copy");
+    let bad_list = fixture.write(
+        "data/game-working/by-name/cccc/Game.m3u",
+        format!("{}\n", outside.display()).as_bytes(),
+    );
+    assert!(pointed_at(&bad_list).unwrap_err().contains("outside"));
+    let bad_link = fixture.path("data/game-working/by-name/dddd/Game.d64");
+    fs::create_dir_all(bad_link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &bad_link).unwrap();
+    assert!(pointed_at(&bad_link).unwrap_err().contains("outside"));
+
+    // Anything but the game file changing is refused.
+    let mut more = planned.clone();
+    *more.last_mut().unwrap() = copy.clone().into_os_string();
+    more[4] = "/cores/other.so".into();
+    assert!(flatpak_private_copy_arguments(&planned, &more, &content, Some(&store)).is_err());
+    let mut longer = planned.clone();
+    longer.push("--fullscreen".into());
+    assert!(flatpak_private_copy_arguments(&planned, &longer, &content, Some(&store)).is_err());
+    let mut other = planned.clone();
+    other[4] = copy.clone().into_os_string();
+    assert!(flatpak_private_copy_arguments(&planned, &other, &content, Some(&store)).is_err());
+}
+
 // --- verified AppImage profile ----------------------------------------------------------
 
 #[test]
@@ -981,13 +1610,29 @@ fn playlist_for(
     Vec<crate::media_set::MediaSet>,
     crate::launch::multidisc_launch::MultiDiscPlaylist,
 ) {
+    playlist_of(ready, &["content/game-disc-2.md"])
+}
+
+/// The request's game as disc 1 of a verified set, followed by `more` discs.
+fn playlist_of(
+    ready: &ReadyFixture,
+    more: &[&str],
+) -> (
+    Vec<crate::media_set::MediaSet>,
+    crate::launch::multidisc_launch::MultiDiscPlaylist,
+) {
     use crate::launch::multidisc_launch::{MultiDiscLaunch, plan_multidisc_launch};
     let first = ready.request.selected_content_path.clone();
-    let second = ready
-        .fixture
-        .write("content/game-disc-2.md", b"second disc bytes");
+    let mut discs = vec![first.clone()];
+    for (index, relative) in more.iter().enumerate() {
+        discs.push(
+            ready
+                .fixture
+                .write(relative, format!("disc {} bytes", index + 2).as_bytes()),
+        );
+    }
     let sets = vec![crate::launch::multidisc_launch::tests::verified_set_with(
-        &[first.clone(), second],
+        &discs,
     )];
     let target = crate::launch::planning::LaunchTarget::RetroArchCore {
         profile: ready.request.profile,
@@ -1274,6 +1919,106 @@ static STAGING_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Held by every test that stages an archive: some count the staged folders.
 pub(crate) fn staging_serial() -> std::sync::MutexGuard<'static, ()> {
     STAGING_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[test]
+fn flatpak_plays_a_zipped_cartridge_from_its_private_copy_shown_read_only() {
+    let _serial = STAGING_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rom = b"synthetic mega drive rom bytes";
+    let mut ready = build_ready_flatpak_fixture("flatpak-zip");
+    let zip = ready.fixture.path("content/game.zip");
+    write_rom_zip(&zip, &[("Game (USA).md", rom)]);
+    let saves = PathBuf::from("/var/tmp/emuwiz-zip-test-saves");
+    let states = PathBuf::from("/var/tmp/emuwiz-zip-test-states");
+    fs::create_dir_all(&saves).unwrap();
+    fs::create_dir_all(&states).unwrap();
+    let retroarch = format!("{FLATPAK_SANDBOX}/config/retroarch");
+    let core = ready
+        .fixture
+        .path(&format!("{retroarch}/cores/genesis_plus_gx_libretro.so"));
+    let settings = |extra: &str| {
+        ready.fixture.write(
+            &format!("{retroarch}/retroarch.cfg"),
+            format!(
+                "libretro_directory = \"{}\"\nlibretro_info_path = \"{}\"\nsavefile_directory = \"{}\"\nsavestate_directory = \"{}\"\n{extra}",
+                ready.fixture.path(&format!("{retroarch}/cores")).display(),
+                ready.fixture.path(&format!("{retroarch}/info")).display(),
+                saves.display(),
+                states.display(),
+            )
+            .as_bytes(),
+        );
+    };
+    settings("");
+    ready.request.selected_content_path = zip.clone();
+    let zip_before = fs::read(&zip).unwrap();
+    let before = staged_dirs();
+
+    let mut process = preflight_and_launch_retroarch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        None,
+    )
+    .expect("a zipped cartridge launches with the Flatpak RetroArch");
+    let staged = process
+        .staged_cartridge
+        .as_ref()
+        .expect("guard travels with the process")
+        .path()
+        .to_path_buf();
+    let folder = staged.parent().unwrap().to_path_buf();
+    assert_eq!(fs::read(&staged).unwrap(), rom);
+    let option = |path: &std::path::Path, read_only: bool| {
+        let mut option = OsString::from("--filesystem=");
+        option.push(path);
+        if read_only {
+            option.push(":ro");
+        }
+        option
+    };
+    // Only the temporary copy's own folder, read-only, and the two save
+    // folders RetroArch's settings name: never the ZIP's folder.
+    assert_eq!(
+        process.command_facts.arguments,
+        vec![
+            "run".into(),
+            option(&folder, true),
+            option(&saves, false),
+            option(&states, false),
+            "org.libretro.RetroArch".into(),
+            "-L".into(),
+            core.into_os_string(),
+            staged.clone().into_os_string(),
+        ]
+    );
+    assert_eq!(
+        process.command_facts.executable,
+        ready.fixture.path("bin/flatpak")
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while process.poll().is_none() {
+        assert!(std::time::Instant::now() < deadline, "stand-in exits");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!folder.exists(), "the copy is removed after exit");
+    assert_eq!(fs::read(&zip).unwrap(), zip_before, "ZIP never modified");
+
+    // The same save-safety rules as a native RetroArch: saves kept beside a
+    // copy that is deleted would be lost, so that is refused, and nothing is
+    // left behind.
+    settings("savefiles_in_content_dir = \"true\"\n");
+    let Err(LaunchExecutionError::Preflight(error)) = preflight_and_launch_retroarch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        None,
+    ) else {
+        panic!("saves beside a temporary copy must be refused");
+    };
+    assert_eq!(error.kind, LaunchPreflightErrorKind::ContentRequiresMount);
+    assert!(error.detail.contains("beside the game"), "{}", error.detail);
+    assert_eq!(staged_dirs(), before);
 }
 
 #[test]
@@ -2704,4 +3449,185 @@ fn a_7z_game_of_a_system_its_rom_check_cannot_name_still_launches() {
     } else if let Ok(mut process) = prepared {
         wait_for_exit(&mut process);
     }
+}
+
+/// Real-Flatpak acceptance helper: plans, with EmuWiz's own discovery,
+/// command builder, Saturn choice and playlist staging, the `flatpak run`
+/// commands for a multi-disc game and a Saturn game kept in a scratch
+/// profile, and writes each argv (NUL-separated, program first) for a person
+/// to start in an isolated session. Starts nothing and writes only into
+/// `$EMUWIZ_FLATPAK_ACCEPTANCE_OUT`. The game identity is given, not
+/// DAT-verified, so this covers everything after the identity check.
+///
+/// `EMUWIZ_FLATPAK_ACCEPTANCE_HOME` (scratch home holding the Flatpak's
+/// `.var/app` data), `EMUWIZ_FLATPAK_ACCEPTANCE_FLATPAK_ROOT` (the Flatpak
+/// installation, read only), `EMUWIZ_FLATPAK_ACCEPTANCE_DISCS` (one disc path
+/// per line, in order), `EMUWIZ_FLATPAK_ACCEPTANCE_SATURN` (a Saturn disc).
+#[test]
+#[ignore = "plans real Flatpak RetroArch launches from a scratch profile; see the doc comment"]
+fn flatpak_acceptance_plans_real_multidisc_and_saturn_commands() {
+    use crate::launch::multidisc_launch::{MultiDiscLaunch, plan_multidisc_launch};
+    use std::io::Write as _;
+    let var = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+    let home = var("EMUWIZ_FLATPAK_ACCEPTANCE_HOME");
+    let out = var("EMUWIZ_FLATPAK_ACCEPTANCE_OUT");
+    let discs: Vec<PathBuf> = std::env::var("EMUWIZ_FLATPAK_ACCEPTANCE_DISCS")
+        .unwrap()
+        .lines()
+        .map(PathBuf::from)
+        .collect();
+    let saturn = var("EMUWIZ_FLATPAK_ACCEPTANCE_SATURN");
+    let environment = DiscoveryEnvironment {
+        home: Some(home.clone().into_os_string()),
+        xdg_config_home: Some(home.join(".config").into_os_string()),
+        path: Some("/usr/bin".into()),
+        explicit_executables: Vec::new(),
+        user_flatpak_root: var("EMUWIZ_FLATPAK_ACCEPTANCE_FLATPAK_ROOT"),
+        system_flatpak_root: PathBuf::from("/var/lib/flatpak"),
+        app_image_search_roots: Vec::new(),
+        desktop_file_roots: Vec::new(),
+    };
+    let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &environment).unwrap();
+    let flatpak = ProfileRef {
+        profile_kind: ProfileKind::Flatpak,
+        scope: ProfileScope::User,
+    };
+    let profile = report
+        .profiles
+        .iter()
+        .find(|p| p.profile_kind == ProfileKind::Flatpak && p.scope == ProfileScope::User)
+        .unwrap();
+    let mut log = fs::File::create(out.join("plan.txt")).unwrap();
+    for core in &profile.cores {
+        writeln!(
+            log,
+            "flatpak core {} saturn={} psx={}",
+            core.core_stem,
+            crate::launch::platform_map::retroarch_platform_matches(&core.info, "Saturn"),
+            crate::launch::platform_map::retroarch_platform_matches(&core.info, "PSX"),
+        )
+        .unwrap();
+    }
+    let candidate_for = |platform: &'static str, content: &PathBuf, core: &str| {
+        let identity = CanonicalIdentityStatus::Resolved(crate::launch::ResolvedIdentity {
+            platform_id: platform.into(),
+            game_key: "acceptance".into(),
+        });
+        let content_ref = LaunchContentRef {
+            kind: None,
+            container: Some(LaunchContainerKind::PlainFile),
+            resolved_path: Some(content.clone()),
+            requires_mount: false,
+            provenance: "flatpak acceptance".into(),
+        };
+        let plan = build_launch_plan(&identity, &content_ref, &[], &report, &[]);
+        (identity, plan, core.to_string())
+    };
+    let write_argv = |name: &str, command: &RetroArchCommand| {
+        let mut bytes = command.executable.as_os_str().as_encoded_bytes().to_vec();
+        for argument in &command.arguments {
+            bytes.push(0);
+            bytes.extend_from_slice(argument.as_encoded_bytes());
+        }
+        fs::write(out.join(name), bytes).unwrap();
+    };
+
+    // Multi-disc: verified order, the playlist and every disc shown read-only.
+    let sets = vec![crate::launch::multidisc_launch::tests::verified_set_with(
+        &discs,
+    )];
+    let (identity, plan, core) = candidate_for("PSX", &discs[0], "pcsx_rearmed");
+    let candidate = plan
+        .candidates
+        .iter()
+        .find(|c| matches!(&c.target, LaunchTarget::RetroArchCore { profile, core_stem, .. } if *profile == flatpak && *core_stem == core))
+        .expect("a Flatpak pcsx_rearmed candidate");
+    writeln!(
+        log,
+        "psx candidate readiness {:?} blockers {:?} warnings {:?}",
+        candidate.readiness, candidate.blockers, candidate.warnings
+    )
+    .unwrap();
+    let extensions = match &profile
+        .cores
+        .iter()
+        .find(|c| c.core_stem == core)
+        .unwrap()
+        .info
+    {
+        crate::emulator_environment::retroarch::CoreInfoFinding::Found {
+            supported_extensions,
+            ..
+        } => supported_extensions.clone(),
+        other => panic!("{other:?}"),
+    };
+    let MultiDiscLaunch::Playlist(playlist) = plan_multidisc_launch(
+        &sets,
+        &discs[0],
+        &candidate.target,
+        Some(&extensions),
+        false,
+        &out.join("playlists"),
+    ) else {
+        panic!("no playlist planned");
+    };
+    let mut grants = flatpak_playlist_save_access(profile, &core, &discs[0])
+        .map(|()| crate::launch::multidisc_launch::flatpak_playlist_grants(&playlist))
+        .unwrap();
+    let mut ready = candidate.clone();
+    ready.blockers.clear();
+    ready.readiness = crate::launch::readiness::LaunchReadiness::Ready;
+    let mut command = build_retroarch_command_plan_with_grants(&identity, &ready, &report, &grants)
+        .command
+        .expect("multi-disc command");
+    crate::launch::multidisc_launch::hand_over_playlist(
+        &mut command.arguments,
+        &discs[0],
+        &sets,
+        &playlist,
+    )
+    .unwrap();
+    writeln!(
+        log,
+        "multidisc argv {:?} {:?}",
+        command.executable, command.arguments
+    )
+    .unwrap();
+    write_argv("multidisc.argv", &command);
+
+    // Saturn: the Flatpak's own core, chosen explicitly, bound to the command.
+    let (identity, mut plan, core) = candidate_for("Saturn", &saturn, "yabause");
+    let selection = crate::launch::saturn_core_selection::SaturnCoreSelection::capture(
+        profile,
+        profile.cores.iter().find(|c| c.core_stem == core).unwrap(),
+    )
+    .unwrap();
+    crate::launch::saturn_core_selection::apply(&mut plan, &report, Ok(Some(&selection)));
+    let candidate = plan
+        .candidates
+        .iter()
+        .find(|c| matches!(&c.target, LaunchTarget::RetroArchCore { profile, core_stem, .. } if *profile == flatpak && *core_stem == core))
+        .expect("a Flatpak yabause candidate");
+    writeln!(
+        log,
+        "saturn candidate readiness {:?} blockers {:?} warnings {:?}",
+        candidate.readiness, candidate.blockers, candidate.warnings
+    )
+    .unwrap();
+    grants = flatpak_save_access(profile, &core, "Saturn", &saturn).unwrap();
+    let mut ready = candidate.clone();
+    ready.blockers.clear();
+    ready.readiness = crate::launch::readiness::LaunchReadiness::Ready;
+    let command = build_retroarch_command_plan_with_grants(&identity, &ready, &report, &grants)
+        .command
+        .expect("Saturn command");
+    assert!(selection.matches_command(&command));
+    selection.validate(&report).unwrap();
+    writeln!(
+        log,
+        "saturn argv {:?} {:?}",
+        command.executable, command.arguments
+    )
+    .unwrap();
+    write_argv("saturn.argv", &command);
 }
