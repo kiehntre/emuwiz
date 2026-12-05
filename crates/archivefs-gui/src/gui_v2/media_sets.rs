@@ -560,16 +560,17 @@ pub(crate) fn confirm_as_the_page_does(
     confirm_disc_order(database, &paths, &records)
 }
 
-/// The picker's rows for `platform`: (path, why it cannot be added).
+/// The picker's rows for the system of the game at `like`: (path, why it
+/// cannot be added).
 #[cfg(test)]
 pub(crate) fn picker_rows(
     database: &std::path::Path,
     catalogues: &HashMap<String, archivefs_core::dat::configured_catalogues::ConfiguredCatalogue>,
-    platform: &str,
+    like: &std::path::Path,
 ) -> Vec<(PathBuf, Option<&'static str>)> {
     let library = library_of(database, catalogues);
     let mut draft = ConfirmDraft {
-        platform: platform.to_string(),
+        platform: ConfirmDraft::of_paths(&library, &[like.to_path_buf()]).platform,
         ..Default::default()
     };
     draft.refresh_found(&library);

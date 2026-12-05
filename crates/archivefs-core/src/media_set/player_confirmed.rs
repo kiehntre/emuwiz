@@ -523,6 +523,7 @@ impl PlayerConfirmedStore {
             orders.push(order);
             Ok(true)
         })
+        .map(|_| ())
     }
 
     /// Removes the confirmation(s) naming any of `discs`: the undo of
