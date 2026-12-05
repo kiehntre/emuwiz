@@ -626,7 +626,11 @@ if [ "$ra_mode" -eq 0 ] && [ "$max_builds" -gt 0 ] && [ -z "${EMUWIZ_CARGO_SLOT:
         if ! { exec 9>>"$slot_dir/slot-$i.lock"; } 2>/dev/null; then slot_broken="$slot_dir/slot-$i.lock"; break 2; fi
         if flock -n 9; then slot=$i; break; fi
       done
-      [ -n "$slot" ] && break
+      if [ -n "$slot" ]; then
+        # A priority build may have registered while the slots were being tried: the slot is its.
+        if prio_waiting; then { exec 9>&-; } 2>/dev/null || true; slot=""; sleep 1; continue; fi
+        break
+      fi
       # A priority build marks itself as waiting from here until it has its slot.
       if [ "$prio_me" -eq 1 ] && [ "$prio_said" -eq 0 ]; then
         if { exec 7>>"$prio_lock"; } 2>/dev/null; then flock -s 7 || true; fi
