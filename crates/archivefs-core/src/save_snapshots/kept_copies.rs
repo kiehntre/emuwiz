@@ -1025,6 +1025,11 @@ fn make(
     id: Option<String>,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Made, String> {
+    // Said with the emulator's name; the checked snapshot below still
+    // refuses by itself if one starts meanwhile.
+    if let Some(why) = in_use_why(folder, observer) {
+        return Err(why);
+    }
     let automatic = id.is_some();
     let mut instead = None;
     let mut root = folders.snapshots.clone();
@@ -1082,11 +1087,6 @@ fn make_in(
         });
     }
     let provider = KeptCopyUse::new(observer, None);
-    // Said with the emulator's name; the checked snapshot below still
-    // refuses by itself if one starts meanwhile.
-    if let Some(why) = explain(provider.check(&binding(folder))) {
-        return Err(why);
-    }
     let closed = || provider.observe(&binding(folder)) == EmulatorQuiescence::Closed;
     let snapshot = create_snapshot_checked(
         &SaveSnapshotRequest {
