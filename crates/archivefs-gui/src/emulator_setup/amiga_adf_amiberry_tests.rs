@@ -268,7 +268,12 @@ fn a_refused_amiberry_try_shows_its_own_reason() {
         unverified_amiberry_offers(&lab.adf, &key.game_key, &lab.roots).expect("listed");
     assert!(requests.is_empty());
     assert_eq!(refusals.len(), 1);
-    assert!(refusals[0].1.contains("multi-disk"), "{}", refusals[0].1);
+    assert!(
+        refusals[0].reason.contains("multi-disk"),
+        "{}",
+        refusals[0].reason
+    );
+    assert!(refusals[0].about_game_file);
     let mut plan = build_launch_plan(
         &CanonicalIdentityStatus::Resolved(key),
         &LaunchContentRef {
@@ -287,12 +292,77 @@ fn a_refused_amiberry_try_shows_its_own_reason() {
         &[],
     );
     warn_unidentified_tries(&mut plan, &requests, &refusals);
-    let blocker = plan.candidates[0]
-        .blockers
+    // Said as a refusal of the game file, not as an emulator still to be
+    // set up: Amiberry itself is installed and its profile is fine.
+    let blockers = &plan.candidates[0].blockers;
+    assert!(
+        !blockers
+            .iter()
+            .any(|b| b.kind == archivefs_core::launch::LaunchBlockerKind::ProfileIneligible),
+        "{blockers:?}"
+    );
+    let blocker = blockers
         .iter()
-        .find(|b| b.kind == archivefs_core::launch::LaunchBlockerKind::ProfileIneligible)
+        .find(|b| {
+            b.kind == archivefs_core::launch::LaunchBlockerKind::AmiberryContentFormatUnsupported
+        })
         .expect("refused");
     assert!(blocker.detail.contains("multi-disk"), "{}", blocker.detail);
+}
+
+/// A refusal about the installation or its profile keeps the setup blocker
+/// (Emulator Setup is where it is fixed), with its own reason.
+#[test]
+fn a_profile_refusal_stays_a_setup_problem_with_its_own_reason() {
+    use archivefs_core::launch::{LaunchBlocker, LaunchBlockerKind};
+    for (about_game_file, kind) in [
+        (false, LaunchBlockerKind::ProfileIneligible),
+        (true, LaunchBlockerKind::AmiberryContentFormatUnsupported),
+    ] {
+        let mut plan = archivefs_core::launch::LaunchPlan {
+            platform_id: Some("Amiga".into()),
+            game_key: None,
+            summary: archivefs_core::launch::LaunchPlanSummary {
+                candidates: 1,
+                ready: 0,
+                ready_with_warnings: 0,
+                blocked: 1,
+            },
+            candidates: vec![archivefs_core::launch::LaunchCandidate {
+                target: archivefs_core::launch::LaunchTarget::Standalone {
+                    adapter_id: "amiberry",
+                    profile_id: "p".into(),
+                    profile_path: None,
+                },
+                content: LaunchContentRef {
+                    kind: None,
+                    container: None,
+                    resolved_path: None,
+                    requires_mount: false,
+                    provenance: "test".into(),
+                },
+                firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
+                blockers: vec![LaunchBlocker::new(
+                    LaunchBlockerKind::ProfileIneligible,
+                    "the discovered profile is not eligible",
+                )],
+                warnings: vec![],
+                readiness: archivefs_core::launch::LaunchReadiness::Blocked,
+                preference: archivefs_core::launch::CandidatePreference::Undetermined,
+            }],
+            media_topology: None,
+        };
+        let refused = AmiberryRefused {
+            profile_id: "p".into(),
+            reason: "its own reason".into(),
+            about_game_file,
+        };
+        warn_unidentified_tries(&mut plan, &[], &[refused]);
+        let blockers = &plan.candidates[0].blockers;
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].kind, kind);
+        assert_eq!(blockers[0].detail, "its own reason");
+    }
 }
 
 /// The trial plan for an unidentified ADF the person confirmed as Amiga

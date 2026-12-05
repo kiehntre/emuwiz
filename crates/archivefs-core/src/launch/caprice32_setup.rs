@@ -375,6 +375,11 @@ pub struct Caprice32Resolution {
     pub roms: Vec<Caprice32RomPresence>,
     /// The ROM bytes as captured now; what "accept" records.
     pub current_roms: Vec<AcceptedRom>,
+    /// The models that can run disk games with the ROM files already in the
+    /// rom folder (every file the model loads is there, the disc ROM
+    /// included), best first. What a CPC 464 choice is offered instead; empty
+    /// when no program is known or no such model has its files.
+    pub disc_ready_machines: Vec<Caprice32Machine>,
     pub blockers: Vec<Caprice32SetupBlocker>,
     /// The user has stored at least one choice.
     pub configured: bool,
@@ -553,7 +558,27 @@ pub fn resolve_setup(setup: &Caprice32Setup, path_env: Option<&OsStr>) -> Capric
     if !setup.disposable_session_acknowledged {
         blockers.push(Caprice32SetupBlocker::DisposableSessionNotAcknowledged);
     }
+    let rom_file_present = |folder: &Path, name: &str| {
+        std::fs::symlink_metadata(folder.join(name))
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    };
+    let disc_ready_machines = rom_folder
+        .as_deref()
+        .map(|folder| {
+            [Caprice32Machine::Cpc6128, Caprice32Machine::Cpc664]
+                .into_iter()
+                .filter(|machine| {
+                    machine.has_disc_rom()
+                        && machine
+                            .required_roms()
+                            .iter()
+                            .all(|name| rom_file_present(folder, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Caprice32Resolution {
+        disc_ready_machines,
         executable,
         executable_identity: bound_identity,
         discovered,

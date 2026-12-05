@@ -279,6 +279,35 @@ fn selection_prefers_the_profile_naming_the_disk_and_never_guesses() {
     assert_eq!(chosen.request.profile, naming);
 }
 
+/// What a stock Amiberry 8.5 leaves after Configurations > Save and Quit
+/// (measured 2026-12-05): its settings file `amiberry.conf` in the settings
+/// folder and the saved profile, which carries Amiberry's debugger port.
+#[test]
+fn a_profile_saved_from_amiberrys_own_window_is_chosen_beside_its_settings_file() {
+    let lab = lab();
+    let settings = lab.base.join("amiberry/amiberry.conf");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, "Quickstart=1\nread_config_descriptions=yes\n").unwrap();
+    let saved = lab.profile("MyA500.uae", &format!("{}gdb_port=2345\n", lab.plain()));
+
+    let mut installation = lab.installation(vec![saved.clone()]);
+    installation.global_config_path = Some(settings.clone());
+    let chosen = select_amiberry_adf_profile(&identity(), &lab.adf, &installation).unwrap();
+    assert_eq!(chosen.request.profile, saved);
+
+    // The settings file alone is no profile, and is not refused as one.
+    let mut none = lab.installation(Vec::new());
+    none.global_config_path = Some(settings);
+    let refusal = select_amiberry_adf_profile(&identity(), &lab.adf, &none).unwrap_err();
+    assert!(
+        refusal
+            .reason()
+            .starts_with("No Amiberry .uae profile was found"),
+        "{}",
+        refusal.reason()
+    );
+}
+
 #[test]
 fn a_kickstart_step_is_reported_when_no_profile_can_run() {
     let lab = lab();
@@ -777,4 +806,34 @@ fn a_flatpak_is_shown_only_the_four_things_the_session_needs() {
         handed,
     );
     assert!(installation.wrap_arguments(&odd, Vec::new()).is_err());
+}
+
+/// Owner instruction 15 (#753): a refused game file must not read as an
+/// emulator that still needs setting up. One row per refusal reason.
+#[test]
+fn each_refusal_says_whether_it_is_about_the_game_file_or_the_setup() {
+    use crate::dat::amiga_adf_identity::AmigaAdfIdentityRefusal as Identity;
+    use AmiberryAdfRefusal as R;
+    for (refusal, about_file) in [
+        (R::NotAdf, true),
+        (R::IdentityChanged, true),
+        (R::ContentMismatch, true),
+        (R::NotSingleFloppy("may be one disk of a set".into()), true),
+        (R::Identity(Identity::NotAdf), true),
+        (R::Identity(Identity::NotAmiga), true),
+        (R::Identity(Identity::FileChanged), true),
+        // Not the file: the catalogue, the installation, its profile.
+        (R::Identity(Identity::NoCurrentMatch), false),
+        (R::Identity(Identity::CatalogueStale), false),
+        (R::Database("locked".into()), false),
+        (R::ProfileNotFound, false),
+        (R::Profile("outside the reviewed subset".into()), false),
+        (R::OtherMedia("names another disk".into()), false),
+        (R::WrongMachine("CD32".into()), false),
+        (R::Changed, false),
+        (R::Preflight("refused".into()), false),
+        (R::Sandbox("no bwrap".into()), false),
+    ] {
+        assert_eq!(refusal.is_about_the_game_file(), about_file, "{refusal:?}");
+    }
 }

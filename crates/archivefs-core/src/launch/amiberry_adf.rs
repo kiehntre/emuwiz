@@ -142,6 +142,32 @@ pub enum AmiberryAdfRefusal {
 }
 
 impl AmiberryAdfRefusal {
+    /// Whether this is about the game file itself (not a floppy image, not
+    /// one plausible single disk, changed, or not the disk it was identified
+    /// as) rather than about the Amiberry installation, its profile or its
+    /// Kickstart. Emulator Setup cannot fix a refusal of the file, so it is
+    /// never shown as an emulator that still needs setting up.
+    pub fn is_about_the_game_file(&self) -> bool {
+        use crate::dat::amiga_adf_identity::AmigaAdfIdentityRefusal as Identity;
+        match self {
+            Self::NotAdf
+            | Self::IdentityChanged
+            | Self::ContentMismatch
+            | Self::NotSingleFloppy(_)
+            | Self::Identity(Identity::NotAdf | Identity::NotAmiga | Identity::FileChanged) => true,
+            Self::Database(_)
+            | Self::Identity(_)
+            | Self::ProfileNotFound
+            | Self::Profile(_)
+            | Self::OtherMedia(_)
+            | Self::WrongMachine(_)
+            | Self::KickstartNotReady(_)
+            | Self::Changed
+            | Self::Preflight(_)
+            | Self::Sandbox(_) => false,
+        }
+    }
+
     pub fn reason(&self) -> String {
         match self {
             Self::NotAdf => "Only ADF floppy images can be started this way.".into(),
@@ -425,11 +451,21 @@ pub struct AmiberryAdfLaunchRequest {
     pub unverified: bool,
 }
 
-/// The profile files a launch may use: per-game `configs/*.uae` and the
-/// root `amiberry.uae`/`amiberry.conf`.
+/// Amiberry's own settings file. It holds Amiberry's preferences (window,
+/// keys, folders), never an Amiga: it is not a profile to play a disk with.
+const AMIBERRY_SETTINGS_FILE: &str = "amiberry.conf";
+
+/// The profile files a launch may use: per-game `configs/*.uae`, the
+/// profiles saved from Amiberry's own window, and a root `amiberry.uae`.
+/// Not `amiberry.conf`: reviewed as a profile it was always refused, and its
+/// refusal ("setting names must use their exact lowercase spelling") was shown
+/// in place of the real profile's (#753 acceptance at 3e641d7c).
 fn profile_configs(profile: &AmigaProfile) -> Vec<PathBuf> {
     let mut configs = profile.profile_paths.clone();
-    configs.extend(profile.global_config_path.clone());
+    configs.extend(profile.global_config_path.clone().filter(|path| {
+        path.file_name()
+            .is_none_or(|name| name != AMIBERRY_SETTINGS_FILE)
+    }));
     configs.sort();
     configs.dedup();
     configs

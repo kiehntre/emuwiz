@@ -1072,8 +1072,17 @@ fn unchecked_program_can_be_used_after_one_confirmation(
         panic!("nothing is checked again for the agreed program file")
     };
     assert!(resolve(&never).eligible());
-    assert!(fixture.launch_checked(never).unwrap().workspace.exists());
-    assert!(fixture.launch_checked(never).unwrap().workspace.exists());
+    // Both launches start. The stand-in program exits at once and its exit
+    // watcher then removes the workspace, so "exists right now" raced that
+    // designed cleanup (it failed on CI's second launch). The same facts,
+    // without the race: where the workspace was made, and that the watcher
+    // of this very launch removed it after the exit.
+    for _ in 0..2 {
+        let launched = fixture.launch_checked(never).unwrap();
+        assert!(launched.workspace.starts_with(fixture.root().join("run")));
+        wait_for_outcome(&launched, |outcome| *outcome == CleanupOutcome::Removed);
+        assert!(!launched.workspace.exists());
+    }
     // The setup file was never touched and the installed reader still loads
     // it; the agreement lives only in the sidecar.
     assert_eq!(

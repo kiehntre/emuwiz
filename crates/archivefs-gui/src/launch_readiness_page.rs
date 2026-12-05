@@ -168,6 +168,19 @@ pub(crate) enum IdentityUnknownReason {
     /// system's display name). The person must confirm the system first;
     /// a folder guess never becomes trusted platform identity by itself.
     FolderOnly(&'static str),
+    /// [`Self::FolderOnly`], and no emulator installed here can try a game
+    /// that is not identified as one for that system (payload: its display
+    /// name): a native emulator that starts catalogue-verified files only,
+    /// and no RetroArch core for the system. No try is offered, so none is
+    /// promised (#753 acceptance at 3e641d7c: an uncatalogued Amstrad CPC
+    /// disk with Caprice32 alone); changing the system stays open.
+    FolderOnlyNoRoute(&'static str),
+    /// The file was verified as a game for this system (payload: its display
+    /// name) and has been changed since, so it is no longer that verified
+    /// file and nothing else says what it is. Refused exactly as
+    /// [`Self::FolderOnly`] would be; this only says what happened. No try is
+    /// offered: the file is restored, or scanned again as what it now is.
+    ChangedSinceVerified(&'static str),
     /// No system is recorded for this game at all, but its format is one that
     /// at least one system with an installed launch route lists, and its own
     /// bytes rule none of those out. The person may try it once as one of
@@ -200,6 +213,7 @@ impl IdentityUnknownReason {
             Self::SystemNotChosen
                 | Self::NotConfirmed
                 | Self::FolderOnly(_)
+                | Self::FolderOnlyNoRoute(_)
                 | Self::SystemUnknown
                 | Self::MediaConflict { .. }
         )
@@ -239,14 +253,18 @@ impl IdentityUnknownReason {
             Self::AmigaHardDisk => format!("Amiga hard-disk image. {AMIGA_HDF_NOTE}"),
             Self::AmigaIpf => format!("Amiga IPF image. {AMIGA_IPF_NOTE}"),
             Self::FolderOnly(system) => format!(
-                "Only the folder name says this is a {system} game, and this file format is used by other systems too. Confirm the system on the identity screen to try launching it."
+                "Only the folder name says this is {a_system} game, and this file format is used by other systems too. Review identity shows what EmuWiz knows and lets you choose the system yourself.", a_system = archivefs_core::platform::with_article(system)),
+            Self::FolderOnlyNoRoute(system) => format!(
+                "Only the folder name says this is {a_system} game, and no emulator installed here can try a game it cannot identify. Review identity shows what EmuWiz knows and lets you choose the system yourself.",
+                a_system = archivefs_core::platform::with_article(system)
             ),
+            Self::ChangedSinceVerified(system) => format!(
+                "This file has changed since EmuWiz verified it as {a_system} game. It is no longer that verified file and may not be a valid {system} game file, so EmuWiz will not start it. Put the original file back, or rescan its folder so it is checked again.", a_system = archivefs_core::platform::with_article(system)),
             Self::SystemUnknown => {
                 "No system is recorded for this game. Try it once as a compatible system, or choose the system on the identity screen.".into()
             }
             Self::NoLaunchRoute(system) => format!(
-                "The file's own header says this is a {system} game. No emulator installed here starts {system} games, and EmuWiz will not start it as another system. Install one that does (for {system}, the PicoDrive core in RetroArch), then press Retry readiness check."
-            ),
+                "The file's own header says this is {a_system} game. No emulator installed here starts {system} games, and EmuWiz will not start it as another system. Install one that does (for {system}, the PicoDrive core in RetroArch), then press Retry readiness check.", a_system = archivefs_core::platform::with_article(system)),
             Self::MediaConflict { recorded, content } => format!(
                 "This game is recorded as {recorded}, but the file's own header says {content}. EmuWiz will not start it as {recorded}. Change the system on the identity screen."
             ),
@@ -266,6 +284,8 @@ impl IdentityUnknownReason {
             Self::AmigaHardDisk => "Amiga hard-disk image",
             Self::AmigaIpf => "Amiga IPF image",
             Self::FolderOnly(_) => "System taken from the folder name",
+            Self::FolderOnlyNoRoute(_) => "Nothing installed here can try this game",
+            Self::ChangedSinceVerified(_) => "This file has changed since it was verified",
             Self::SystemUnknown => "System not known",
             Self::NoLaunchRoute(_) => "No emulator installed for this system",
             Self::MediaConflict { .. } => "The file says it is for another system",
@@ -307,12 +327,30 @@ impl IdentityUnknownReason {
                  cannot start it from here. This is not caused by missing DAT verification."
             ),
             Self::FolderOnly(system) => format!(
-                "EmuWiz only knows this is a {system} game from the folder it is in, and this \
+                "EmuWiz only knows this is {a_system} game from the folder it is in, and this \
                  file format is shared with other systems, so it will not trust the folder on its \
-                 own. If it really is a {system} game, confirm the system and it can be started \
-                 with a \"game not identified\" warning. Your choice does not identify the game \
-                 or count as catalogue (DAT) verification."
+                 own. Where an emulator installed here can try it as {a_system} game, that \
+                 choice is listed below and starts it once with a \"game not identified\" \
+                 warning; when nothing is listed, no installed emulator can try it. Your choice \
+                 does not identify the game or count as catalogue (DAT) verification.", a_system = archivefs_core::platform::with_article(system)),
+            Self::FolderOnlyNoRoute(system) => format!(
+                "EmuWiz only knows this is {a_system} game from the folder it is in: the file \
+                 matches no catalogue entry, and this file format is shared with other systems. \
+                 No emulator installed here can try {system} games that are not identified, so \
+                 no try is offered and nothing was started. An emulator that plays other \
+                 {system} games here may start only files a catalogue confirms; a RetroArch \
+                 core for {system} can try this one. If the file is damaged or is not \
+                 {a_system} game, no emulator will start it. This is not caused by missing DAT \
+                 verification of a working game: EmuWiz cannot tell what this file is.",
+                a_system = archivefs_core::platform::with_article(system)
             ),
+            Self::ChangedSinceVerified(system) => format!(
+                "EmuWiz verified this file as {a_system} game, and the file has been changed \
+                 since then. It is no longer that verified file, and it may not be a valid \
+                 {system} game file at all, so EmuWiz will not start it. If you did not mean \
+                 to change it, put the original file back. Otherwise rescan its folder so \
+                 EmuWiz checks the file as it is now. Nothing was started, and EmuWiz did \
+                 not change the file.", a_system = archivefs_core::platform::with_article(system)),
             Self::SystemUnknown => {
                 "EmuWiz has no system recorded for this game and the file does not say which \
                  system it is for. You can try it once as one of the compatible systems listed \
@@ -323,15 +361,16 @@ impl IdentityUnknownReason {
             }
             Self::FileNotChecked(_) => self.blocker_text(),
             Self::NoLaunchRoute(system) => format!(
-                "The file's own header says this is a {system} game. No installed emulator \
+                "The file's own header says this is {a_system} game. No installed emulator \
                  starts {system} games, and the header rules out every other system, so nothing \
                  is offered to try and nothing is remembered. Nothing is wrong with the file. \
-                 This is not caused by missing DAT verification."
-            ),
+                 This is not caused by missing DAT verification.", a_system = archivefs_core::platform::with_article(system)),
             Self::MediaConflict { recorded, content } => format!(
-                "This game is recorded as {recorded}, but the file's own header says it is a \
-                 {content} game. EmuWiz will not start it with a {recorded} emulator. Change the \
-                 system to match the file, or check whether the file was put in the wrong folder."
+                "This game is recorded as {recorded}, but the file's own header says it is \
+                 {a_content} game. EmuWiz will not start it with {a_recorded} emulator. Change the \
+                 system to match the file, or check whether the file was put in the wrong folder.",
+                a_content = archivefs_core::platform::with_article(content),
+                a_recorded = archivefs_core::platform::with_article(recorded)
             ),
         }
     }

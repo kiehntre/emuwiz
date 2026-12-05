@@ -672,9 +672,11 @@ impl App {
                     // strip follows the page rather than preceding it.
                     // Organisation's one primary action must not sit under a
                     // multi-line strip on a short window; the strip follows it.
+                    // Museum's title cards need that height for their buttons.
                     let guidance_last =
                         matches!(route, Route::Section(Section::Settings | Section::Build))
-                            || (matches!(route, Route::Game(_)) && short_window(ui.ctx()));
+                            || (matches!(route, Route::Game(_) | Route::Section(Section::Museum))
+                                && short_window(ui.ctx()));
                     if !guidance_last && let Some(guidance) = pinned_guidance.clone() {
                         super::guidance::show(ui, &mut self.guidance, guidance);
                         ui.add_space(theme::SPACE_SM);
@@ -2042,9 +2044,14 @@ impl App {
             / columns as f32)
             .max(160.0);
         let rows = games.len().div_ceil(columns);
+        // The grid has whatever height the page above it leaves. A card that
+        // is taller than that hides its Details and Play buttons below the
+        // grid's edge, so the cover is sized to keep a whole card in view.
+        let cover_height = super::museum_card::cover_height(ui, ui.available_height());
+        let row_height = cover_height + super::museum_card::height_around_cover(ui);
         egui::ScrollArea::vertical()
             .id_salt(("v2_museum_titles", &selected_platform))
-            .show_rows(ui, 300.0, rows, |ui, visible| {
+            .show_rows(ui, row_height, rows, |ui, visible| {
                 for row in visible {
                     ui.horizontal(|ui| {
                         for column in 0..columns {
@@ -2062,12 +2069,13 @@ impl App {
                                     &game.title,
                                     status,
                                     !game.is_preservation_only(),
+                                    cover_height < super::museum_card::COVER_HEIGHT,
                                     |ui| {
                                         self.picture(
                                             ui,
                                             game,
                                             Kind::Cover,
-                                            egui::vec2(card_width, 180.0),
+                                            egui::vec2(card_width, cover_height),
                                         );
                                     },
                                 );

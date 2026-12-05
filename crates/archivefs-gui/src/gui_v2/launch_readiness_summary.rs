@@ -500,7 +500,10 @@ fn identity_unknown_summary(reason: IdentityUnknownReason) -> GameReadinessSumma
                     format!("EmuWiz has no identity check for {system} yet")
                 }
                 IdentityUnknownReason::NoLaunchRoute(system) => {
-                    format!("This is a {system} game; no installed emulator starts it")
+                    format!(
+                        "This is {a_system} game; no installed emulator starts it",
+                        a_system = archivefs_core::platform::with_article(system)
+                    )
                 }
                 IdentityUnknownReason::UnsupportedFormat(_) => {
                     "EmuWiz does not read this file format yet".to_string()
@@ -526,6 +529,27 @@ fn identity_unknown_summary(reason: IdentityUnknownReason) -> GameReadinessSumma
             None,
             Some(ReadinessAction::TryAnyway),
         ),
+        // No "Try anyway": nothing installed could honour it.
+        IdentityUnknownReason::FolderOnlyNoRoute(system) => base(
+            ReadinessPresentationState::Blocked,
+            &format!("Nothing installed here can try this as {system}"),
+            &reason.banner_body(),
+            IdentitySummary::NeedsReview,
+            SourceSummary::RecheckNeeded,
+            FirmwareSummary::Unknown,
+            None,
+            Some(ReadinessAction::ReviewIdentity),
+        ),
+        IdentityUnknownReason::ChangedSinceVerified(_) => base(
+            ReadinessPresentationState::Blocked,
+            reason.banner_title(),
+            &reason.banner_body(),
+            IdentitySummary::NeedsReview,
+            SourceSummary::RecheckNeeded,
+            FirmwareSummary::Unknown,
+            None,
+            Some(ReadinessAction::CheckGamesFolder),
+        ),
         IdentityUnknownReason::SystemUnknown => base(
             ReadinessPresentationState::NeedsSystem,
             "The system for this game is not known",
@@ -538,9 +562,13 @@ fn identity_unknown_summary(reason: IdentityUnknownReason) -> GameReadinessSumma
         ),
         IdentityUnknownReason::MediaConflict { recorded, content } => base(
             ReadinessPresentationState::Blocked,
-            &format!("This file is a {content} game, not {recorded}"),
             &format!(
-                "The file's own header says {content}, but the game is recorded as {recorded}. EmuWiz will not start it with a {recorded} emulator. Review identity lets you change the system."
+                "This file is {a_content} game, not {recorded}",
+                a_content = archivefs_core::platform::with_article(content)
+            ),
+            &format!(
+                "The file's own header says {content}, but the game is recorded as {recorded}. EmuWiz will not start it with {a_recorded} emulator. Review identity lets you change the system.",
+                a_recorded = archivefs_core::platform::with_article(recorded)
             ),
             IdentitySummary::NeedsReview,
             SourceSummary::RecheckNeeded,
@@ -1231,6 +1259,54 @@ fn setup_action_for(candidate: &LaunchCandidate) -> ReadinessAction {
     }
 }
 
+/// The native emulators of the #753 collection. Each has its own card on the
+/// Emulator Setup page, where its program is chosen.
+const NATIVE_SETUP_CARDS: [&str; 5] = ["atari800", "caprice32", "mesen", "hatari", "amiberry"];
+
+/// The Emulator Setup card "Set up emulator" should open at for this game,
+/// when one of the #753 native emulators is the emulator in question: no
+/// program was found or chosen for the game's system (no option at all), or
+/// the game's only option is that emulator. `None` leaves the page at its
+/// top, as before (#753 acceptance: the card was 27 wheel notches down).
+pub(crate) fn setup_card_for(input: &LaunchReadinessInput) -> Option<&'static str> {
+    let LaunchReadinessInput::Plan { plan, .. } = input else {
+        return None;
+    };
+    // The planner never leaves the list empty: with nothing installed for
+    // the system it holds one placeholder (adapter "none", blocked by
+    // NoInstallationCandidate). Taken as the game's only option, that
+    // placeholder matched no card, so the page opened at its top (#753
+    // acceptance at 3e641d7c, Atari800 A-a and Caprice32 C-a). It is no
+    // option: the system's own native emulator is the one to set up.
+    let options: Vec<&LaunchCandidate> = plan
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            !candidate
+                .blockers
+                .iter()
+                .any(|blocker| blocker.kind == LaunchBlockerKind::NoInstallationCandidate)
+        })
+        .collect();
+    match options.as_slice() {
+        [] => {
+            archivefs_core::launch::launch_compatibility_for_platform(plan.platform_id.as_deref()?)?
+                .standalone_adapters
+                .iter()
+                .copied()
+                .find(|adapter| NATIVE_SETUP_CARDS.contains(adapter))
+        }
+        [only] => match &only.target {
+            LaunchTarget::Standalone { adapter_id, .. } => NATIVE_SETUP_CARDS
+                .iter()
+                .copied()
+                .find(|card| card == adapter_id),
+            LaunchTarget::RetroArchCore { .. } => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
     match action {
         ReadinessAction::Play => "Play",
@@ -1446,12 +1522,22 @@ pub(crate) struct CompactReadiness {
 /// identity answer is not final yet.
 pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) -> CompactReadiness {
     use ReadinessPresentationState as State;
-    let reason = match summary.findings.first() {
-        Some(finding) => match &finding.missing {
+    let refused = summary
+        .attempt
+        .as_ref()
+        .is_some_and(|attempt| attempt.refused_before_start());
+    let reason = match (&summary.attempt, summary.findings.first()) {
+        // A game refused when Play was pressed (Atari800's irregular or
+        // oversized ATR, a disk Caprice32's launch check turns down) says
+        // why here too, not only under Activity (#753 acceptance).
+        (Some(attempt), _) if refused => {
+            format!("{} {}", attempt.title(), attempt.why())
+        }
+        (_, Some(finding)) => match &finding.missing {
             Some(missing) => format!("{}. {missing}. {}", finding.title, finding.why),
             None => format!("{}. {}", finding.title, finding.why),
         },
-        None => summary.explanation.clone(),
+        (_, None) => summary.explanation.clone(),
     };
     let fix = summary
         .primary_action
@@ -1498,10 +1584,21 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
             // A launchable-with-warning game states the warning itself (for
             // example which firmware files are unverified), not only a
             // generic note, while Play stays enabled.
-            let reason = if status == State::ReadyWithWarnings && ready {
+            // Not when the last Play was refused: the readiness check still
+            // says "ready" (the refusal comes from the launch itself), and the
+            // warning replaced the refusal, so the card of a game that had
+            // just been turned down looked exactly like a playable one (#753
+            // acceptance at 3e641d7c, Atari800's irregular ATR). The refusal
+            // leads and the badge says so; Play stays, to try again.
+            let reason = if status == State::ReadyWithWarnings && ready && !refused {
                 summary.warnings.first().cloned().unwrap_or(reason)
             } else {
                 reason
+            };
+            let status = if refused && ready {
+                State::Blocked
+            } else {
+                status
             };
             CompactReadiness {
                 badge: status_label(status),
@@ -2619,6 +2716,150 @@ pub(crate) mod tests {
         assert_eq!(summary.primary_action, Some(ReadinessAction::SetUpEmulator));
     }
 
+    /// #753 acceptance (05ca84d5, Caprice32 C8): a verified DSK whose header
+    /// was overwritten was refused as "System taken from the folder name",
+    /// with "confirm the system and it can be started" and nothing to
+    /// confirm. It now says the file changed since it was verified, and
+    /// neither message promises a confirmation the page may not have.
+    #[test]
+    fn a_file_changed_since_it_was_verified_says_so_and_promises_no_confirmation() {
+        use crate::launch_readiness_page::IdentityUnknownReason as R;
+        let changed = R::ChangedSinceVerified("Amstrad CPC");
+        for text in [changed.banner_body(), changed.blocker_text()] {
+            assert!(text.contains("changed since"), "{text}");
+            assert!(
+                text.contains("may not be a valid Amstrad CPC game file"),
+                "{text}"
+            );
+            assert!(text.contains("will not start it"), "{text}");
+        }
+        assert_eq!(
+            changed.banner_title(),
+            "This file has changed since it was verified"
+        );
+        // It is refused outright: no identity screen, no try.
+        assert!(!changed.has_identity_screen());
+        let summary = project(
+            &LaunchReadinessInput::IdentityUnknown(changed),
+            ReadinessFreshness::Current,
+        );
+        assert_eq!(summary.status, ReadinessPresentationState::Blocked);
+        assert_eq!(
+            summary.primary_action,
+            Some(ReadinessAction::CheckGamesFolder)
+        );
+        let card = compact(&summary, false);
+        assert!(!card.play_enabled);
+        assert!(card.reason.contains("changed"), "{}", card.reason);
+        for reason in [changed, R::FolderOnly("Amstrad CPC")] {
+            for text in [reason.banner_body(), reason.blocker_text()] {
+                let text = text.to_lowercase();
+                assert!(!text.contains("confirm the system"), "{text}");
+            }
+        }
+    }
+
+    /// #753 acceptance at 3e641d7c (Caprice32 alone, an uncatalogued DSK):
+    /// the card promised "Try anyway starts it once as Amstrad CPC" and
+    /// nothing installed could try it.
+    #[test]
+    fn a_folder_guess_nothing_installed_can_try_promises_no_try() {
+        use crate::launch_readiness_page::IdentityUnknownReason as R;
+        let reason = R::FolderOnlyNoRoute("Amstrad CPC");
+        // Changing the system stays open.
+        assert!(reason.has_identity_screen());
+        let summary = project(
+            &LaunchReadinessInput::IdentityUnknown(reason),
+            ReadinessFreshness::Current,
+        );
+        assert_eq!(summary.status, ReadinessPresentationState::Blocked);
+        assert_eq!(
+            summary.primary_action,
+            Some(ReadinessAction::ReviewIdentity)
+        );
+        let card = compact(&summary, false);
+        assert!(!card.play_enabled);
+        for text in [
+            card.reason.clone(),
+            reason.banner_body(),
+            reason.blocker_text(),
+        ] {
+            assert!(text.contains("an Amstrad CPC game"), "{text}");
+            assert!(!text.contains("a Amstrad"), "{text}");
+            assert!(!text.contains("Try anyway"), "{text}");
+            assert!(!text.contains("starts it once"), "{text}");
+        }
+        // Where a try exists the wording is unchanged but for the article.
+        let tryable = R::FolderOnly("Amstrad CPC").banner_body();
+        assert!(tryable.contains("this is an Amstrad CPC game"), "{tryable}");
+        assert!(tryable.contains("as an Amstrad CPC game"), "{tryable}");
+    }
+
+    /// #753 acceptance (05ca84d5): with no program found or chosen, "Set up
+    /// emulator" opened Emulator Setup at the top of its long page instead
+    /// of at the emulator's own card.
+    #[test]
+    fn set_up_emulator_names_the_native_emulators_card_when_no_program_is_set_up() {
+        for (platform, card) in [
+            ("Atari 8-bit", "atari800"),
+            ("Amstrad CPC", "caprice32"),
+            ("NES", "mesen"),
+            ("AtariST", "hatari"),
+            ("Amiga", "amiberry"),
+        ] {
+            let mut input = plan(vec![]);
+            if let LaunchReadinessInput::Plan { plan, .. } = &mut input {
+                plan.platform_id = Some(platform.into());
+            }
+            let summary = project(&input, ReadinessFreshness::Current);
+            assert_eq!(
+                summary.primary_action,
+                Some(ReadinessAction::SetUpEmulator),
+                "{platform}"
+            );
+            assert_eq!(setup_card_for(&input), Some(card), "{platform}");
+        }
+        // What the planner really builds with nothing installed for the
+        // system: one placeholder option, adapter "none", blocked by
+        // NoInstallationCandidate. It is no option, so the card is the same
+        // (#753 acceptance at 3e641d7c: the page stayed at its top).
+        let mut placeholder = candidate(
+            LaunchReadiness::Blocked,
+            FirmwareReadiness::Unknown,
+            vec![LaunchBlocker {
+                kind: LaunchBlockerKind::NoInstallationCandidate,
+                detail: "no discovered standalone profile or installed RetroArch core targets this platform".into(),
+            }],
+            vec![],
+            CandidatePreference::Undetermined,
+            Some("/game.atr"),
+        );
+        placeholder.target = LaunchTarget::Standalone {
+            adapter_id: "none",
+            profile_id: String::new(),
+            profile_path: None,
+        };
+        for (platform, card) in [("Atari 8-bit", "atari800"), ("Amstrad CPC", "caprice32")] {
+            let mut input = plan(vec![placeholder.clone()]);
+            if let LaunchReadinessInput::Plan { plan, .. } = &mut input {
+                plan.platform_id = Some(platform.into());
+            }
+            assert_eq!(
+                project(&input, ReadinessFreshness::Current).primary_action,
+                Some(ReadinessAction::SetUpEmulator),
+                "{platform}"
+            );
+            assert_eq!(setup_card_for(&input), Some(card), "{platform}");
+        }
+        // A system none of them plays, or a game with other options, keeps
+        // the page at its top.
+        assert_eq!(setup_card_for(&plan(vec![])), None);
+        assert_eq!(
+            setup_card_for(&LaunchReadinessInput::IdentityConflicting),
+            None
+        );
+    }
+
     /// #753 acceptance: "Set up emulator" for a blocked native Atari800 or
     /// Caprice32 candidate opened the Emulators section, which has no setup
     /// for them; their setup panel is on the game's Launch page.
@@ -3124,6 +3365,48 @@ pub(crate) mod tests {
         assert_eq!(labels.iter().filter(|label| *label == "Play").count(), 1);
         assert!(labels.iter().any(|label| label.ends_with("Ready to play")));
         assert_eq!(action, Some(ReadinessAction::Play));
+    }
+
+    /// #753 acceptance at 3e641d7c: Atari800 turned an irregular ATR down
+    /// when Play was pressed, and the Library card went on saying "Ready
+    /// with warning" with the firmware note, as for a playable disk.
+    #[test]
+    fn compact_card_of_a_game_refused_at_play_leads_with_the_refusal() {
+        let warning = LaunchWarning::new(
+            LaunchWarningKind::FirmwarePresentUnverified,
+            "required firmware is present but its contents were not verified",
+        );
+        let mut summary = project(
+            &plan(vec![candidate(
+                LaunchReadiness::ReadyWithWarnings,
+                FirmwareReadiness::PresentUnverified,
+                vec![],
+                vec![warning],
+                CandidatePreference::SoleEligible,
+                Some("/game.atr"),
+            )]),
+            ReadinessFreshness::Current,
+        );
+        let before = compact(&summary, false);
+        assert_eq!(before.badge, "Ready with warning");
+        summary.attempt = Some(Attempt::CouldNotStart {
+            cause: diagnosis::StartFailure::Refused,
+            reason: "Atari800 was not started: Not a supported small ATR/XFD floppy envelope."
+                .into(),
+            technical: String::new(),
+        });
+        let view = compact(&summary, false);
+        assert!(
+            view.reason
+                .starts_with("The emulator could not be started. Atari800 was not started"),
+            "{}",
+            view.reason
+        );
+        assert!(!view.reason.contains("firmware"), "{}", view.reason);
+        assert_eq!(view.badge, "Needs attention");
+        assert_eq!(view.tone, ReadinessPresentationState::Blocked);
+        // Trying again is harmless: nothing starts unless the check passes.
+        assert!(view.play_enabled);
     }
 
     #[test]

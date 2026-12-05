@@ -238,6 +238,9 @@ pub(super) fn classify(key: &str) -> Option<KeyClass> {
         | "rtg_modes"
         | "rtg_noautomodes"
         | "debug_mem"
+        // Written by a profile saved from Amiberry 8.5's own window (its
+        // debugger port); the headless saves the list was built from lack it.
+        | "gdb_port"
         | "debugmem_start"
         | "debugmem_size"
         | "log_illegal_mem"

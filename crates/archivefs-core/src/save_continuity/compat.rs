@@ -88,7 +88,7 @@ fn same(a: &str, b: &str) -> bool {
 
 fn card_conversion(platform: &str, single: &str, save: &DiscoveredSave) -> ConversionPlan {
     ConversionPlan {
-        source_format: format!("one save on a {platform} memory card ({})", save.source_path.display()),
+        source_format: format!("one save on {a_platform} memory card ({})", save.source_path.display(), a_platform = crate::platform::with_article(platform)),
         destination_format: format!("the same save on a copy of the destination {platform} card"),
         steps: vec![
             format!("export the save from the source card to a new {single} file"),

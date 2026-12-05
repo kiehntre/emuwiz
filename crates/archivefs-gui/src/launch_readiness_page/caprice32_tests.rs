@@ -652,3 +652,49 @@ fn a_program_off_path_chosen_in_emulator_setup_makes_caprice32_a_candidate() {
     assert!(!input.eligible);
     TEST_PATHS.with(|slot| *slot.borrow_mut() = None);
 }
+
+/// Owner instruction 15 (#753): choosing CPC 464 for a disk game was a
+/// silent dead end (cassette prompt). The Model row explains it and offers
+/// a model that has its disc ROM files, best first.
+#[test]
+fn the_cpc_464_choice_says_it_cannot_run_disk_games_and_offers_a_model_that_can() {
+    use Caprice32Machine::{Cpc464, Cpc664, Cpc6128};
+    let note = no_disc_rom_note(Some(Cpc464), &[Cpc6128, Cpc664]).expect("a note");
+    assert!(
+        note.text
+            .starts_with("CPC 464 cannot run disk games: it has no disc ROM."),
+        "{}",
+        note.text
+    );
+    assert!(note.text.contains("cpc464.rom alone"), "{}", note.text);
+    assert!(
+        note.text.contains("Tape (.cdt) games work"),
+        "{}",
+        note.text
+    );
+    assert!(
+        note.text.contains("For disk games use CPC 6128"),
+        "{}",
+        note.text
+    );
+    assert_eq!(note.offer, Some(Cpc6128));
+    // Only the 664's files are there: that is the one offered.
+    let note = no_disc_rom_note(Some(Cpc464), &[Cpc664]).unwrap();
+    assert_eq!(note.offer, Some(Cpc664));
+    assert!(note.text.contains("use CPC 664"), "{}", note.text);
+    // No model with a disc ROM has its files: say what is needed, add nothing.
+    let note = no_disc_rom_note(Some(Cpc464), &[]).unwrap();
+    assert_eq!(note.offer, None);
+    for needed in [
+        "cpc6128.rom",
+        "cpc664.rom",
+        "amsdos.rom",
+        "EmuWiz never supplies ROMs",
+    ] {
+        assert!(note.text.contains(needed), "{needed}: {}", note.text);
+    }
+    // A model with the disc ROM, or no choice yet, needs no note.
+    for machine in [Some(Cpc6128), Some(Cpc664), None] {
+        assert_eq!(no_disc_rom_note(machine, &[Cpc6128]), None);
+    }
+}
