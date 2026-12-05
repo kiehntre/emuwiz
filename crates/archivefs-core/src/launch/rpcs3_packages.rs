@@ -303,7 +303,7 @@ pub fn free_bytes_at(path: &Path) -> Option<u64> {
     }
     // SAFETY: statvfs returned 0, so the structure is initialised.
     let stats = unsafe { stats.assume_init() };
-    Some((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
+    Some(stats.f_bavail.saturating_mul(stats.f_frsize))
 }
 
 /// What "Before you install" shows, all measured before anything is started.
