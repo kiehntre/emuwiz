@@ -129,6 +129,12 @@ impl ScreenScraperEnrichmentState {
             return;
         };
         let path = record.mount_plan.archive.path.clone();
+        // Nothing about a linked game outside the game folders is sent
+        // unless its link is authorised for online lookups.
+        if let Err(reason) = archivefs_core::scan_links::online_lookup_allowed(&path) {
+            self.view = WorkflowView::Error(reason);
+            return;
+        }
         let title = record
             .metadata
             .title
