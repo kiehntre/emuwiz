@@ -576,3 +576,40 @@ fn game_folders_are_saved_once_and_survive_their_drive_going_away() {
     scan_and_persist(&mut db, &config, "fixture").unwrap();
     assert_eq!(listed(&db), first);
 }
+
+/// A folder laid out as a PlayStation 3 game with required files missing is
+/// reported as incomplete, with what is missing; it is not a game, nothing
+/// inside it is listed as one, and nothing is created to "repair" it.
+#[test]
+fn an_incomplete_ps3_game_folder_is_reported_and_not_listed() {
+    let f = Fixture::new();
+    for folder in ["source/ps3/Broken Game", "nvme/ps3x/Linked Broken"] {
+        fs::create_dir_all(f.p(folder).join("PS3_GAME/USRDIR")).unwrap();
+        f.file(&format!("{folder}/PS3_GAME/USRDIR/inside.gb"), 3);
+    }
+    f.file("source/ps3/Loose.gb", 1);
+    f.link("source/ps3-linked", f.p("nvme/ps3x"));
+
+    let discovery = scan(&f.config(&["source"]));
+    let rows = names(&discovery);
+    assert!(
+        rows.iter()
+            .all(|row| !row.to_string_lossy().contains("inside")),
+        "{rows:?}"
+    );
+    assert!(rows.contains(&f.p("source/ps3/Loose.gb")), "{rows:?}");
+    let mut reported: Vec<_> = discovery
+        .incomplete_game_folders
+        .iter()
+        .map(|folder| (folder.path.clone(), folder.platform, folder.missing.len()))
+        .collect();
+    reported.sort();
+    assert_eq!(
+        reported,
+        vec![
+            (f.p("source/ps3-linked/Linked Broken"), "PS3", 2),
+            (f.p("source/ps3/Broken Game"), "PS3", 2),
+        ]
+    );
+    assert!(!f.p("source/ps3/Broken Game/PS3_GAME/PARAM.SFO").exists());
+}

@@ -6644,6 +6644,22 @@ pub struct ArchiveScanDiscovery {
     /// Extracted game folders recognised in this scan, by row path: one
     /// library row each (kind `game_directory`), never walked into.
     pub game_folders: Vec<(PathBuf, GameFolder)>,
+    /// Folders laid out as an extracted game that cannot be played because
+    /// required items are absent. Never a library row and never walked into
+    /// (their insides are not games); reported so the folder does not just
+    /// vanish. Nothing is repaired or created.
+    pub incomplete_game_folders: Vec<IncompleteGameFolder>,
+}
+
+/// An extracted game folder with required items missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompleteGameFolder {
+    /// Where the library would have shown it (under a link when reached
+    /// through one).
+    pub path: PathBuf,
+    pub platform: &'static str,
+    /// What is missing, in plain words.
+    pub missing: Vec<&'static str>,
 }
 
 /// One nested filesystem found inside a source during discovery.
@@ -7414,6 +7430,28 @@ impl<'a> ArchiveScanner<'a> {
                     discovery.archives.push(archive);
                     continue;
                 }
+            }
+            if game_marker == Some("PS3")
+                && let Some(missing) = ps3_packages::missing_ps3_game_items(&directory)
+                && !missing.is_empty()
+            {
+                // Laid out as a game but not playable: reported, and its
+                // insides are not listed as games.
+                discovery.archives.truncate(rows_before);
+                discovery.linked_rows.truncate(linked_rows_before);
+                if let (Some(index), Some(before)) = (area, area_rows_before) {
+                    discovery.nested_areas[index].archives = before;
+                }
+                discovery
+                    .incomplete_game_folders
+                    .push(IncompleteGameFolder {
+                        path: walk
+                            .as_ref()
+                            .map_or_else(|| directory.clone(), |walk| walk.alias(&directory)),
+                        platform: "PS3",
+                        missing,
+                    });
+                continue;
             }
             child_directories.reverse();
             directories.extend(child_directories);
