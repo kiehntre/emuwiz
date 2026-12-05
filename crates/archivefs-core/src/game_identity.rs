@@ -3982,12 +3982,14 @@ fn ps3_directory_paths_are_regular(root: &Path) -> bool {
     } else {
         root.join("PS3_GAME")
     };
+    // (path, must be a file). Decided by what each item is, never by whether
+    // its name holds a dot: "Game (USA) (v02.00)" is a folder.
     let paths = [
-        root.to_path_buf(),
-        game_dir.clone(),
-        game_dir.join("USRDIR"),
-        game_dir.join("PARAM.SFO"),
-        game_dir.join("USRDIR").join("EBOOT.BIN"),
+        (root.to_path_buf(), false),
+        (game_dir.clone(), false),
+        (game_dir.join("USRDIR"), false),
+        (game_dir.join("PARAM.SFO"), true),
+        (game_dir.join("USRDIR").join("EBOOT.BIN"), true),
     ];
     let mut component_path = PathBuf::new();
     let components_safe = root.components().all(|component| {
@@ -3996,11 +3998,14 @@ fn ps3_directory_paths_are_regular(root: &Path) -> bool {
             .is_ok_and(|metadata| !metadata.file_type().is_symlink())
     });
     components_safe
-        && paths.iter().all(|path| {
+        && paths.iter().all(|(path, file)| {
             std::fs::symlink_metadata(path).is_ok_and(|metadata| {
                 !metadata.file_type().is_symlink()
-                    && ((path.extension().is_some() && metadata.is_file())
-                        || (path.extension().is_none() && metadata.is_dir()))
+                    && if *file {
+                        metadata.is_file()
+                    } else {
+                        metadata.is_dir()
+                    }
             })
         })
 }
@@ -8212,7 +8217,8 @@ mod tests {
         use std::os::unix::fs::symlink;
         let drive = FixtureDir::new("linked-nvme");
         let library = FixtureDir::new("linked-library");
-        let ps3_real = drive.0.join("ps3").join("Game Three");
+        // A dot in the folder's name (a version) must not matter.
+        let ps3_real = drive.0.join("ps3").join("Game Three (USA) (v02.00)");
         fs::create_dir_all(&ps3_real).unwrap();
         ps3_folder(&ps3_real, "BLUS30000", true);
         let ps4_real = drive.0.join("ps4").join("Game Four").join("CUSA00001");
@@ -8221,7 +8227,7 @@ mod tests {
         symlink(drive.0.join("ps3"), library.0.join("ps3")).unwrap();
         symlink(drive.0.join("ps4"), library.0.join("ps4")).unwrap();
 
-        let ps3_row = library.0.join("ps3").join("Game Three");
+        let ps3_row = library.0.join("ps3").join("Game Three (USA) (v02.00)");
         let report = inspect_library_game_identity(&ps3_row, Some("PS3"));
         assert_eq!(report.verified_ps3_title_id(), Some("BLUS30000"));
         assert_eq!(report.archive_path, ps3_row);
