@@ -185,6 +185,23 @@ fn folders_of_row(root: &Path, row: &Path, real: &Path, history: History) -> Vec
         .collect()
 }
 
+/// The other library games that play the kept folder `folder`, for the page
+/// of the game at `row` (whose file is `real`): every path the folder's
+/// notes name except this row and its file. A kept disk belongs to the
+/// content of the file it was made from, so two library games that lead to
+/// the same file (two links, or a link and the file itself) share one, and
+/// each game's page says so. Reads the folder's small notes only.
+#[must_use]
+pub fn shared_with_rows(folder: &Path, row: &Path, real: &Path) -> Vec<PathBuf> {
+    let mut others: Vec<PathBuf> = super::played_from(folder)
+        .into_iter()
+        .filter(|played| played != row && played != real)
+        .collect();
+    others.sort();
+    others.dedup();
+    others
+}
+
 /// Which kept folder the row plays now.
 enum Resolved {
     /// The folder named by the original as it is now (it may not exist yet).

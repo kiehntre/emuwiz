@@ -210,3 +210,20 @@ fn reset_is_refused_while_the_emulator_runs_and_the_saved_disk_is_as_it_was() {
     assert!(shown.earlier.is_empty());
     assert_eq!(std::fs::read(&disk).unwrap(), b"disk + save");
 }
+
+#[test]
+fn a_saved_disk_shared_by_two_library_games_is_named_on_the_page() {
+    assert_eq!(shared_sentence(&[]), None);
+    let sentence = shared_sentence(&[PathBuf::from("/library/Game (alternate name).adf")]).unwrap();
+    assert!(
+        sentence.starts_with(
+            "This saved disk is shared with: /library/Game (alternate name).adf. These library \
+             games are the same file, so they have one saved disk"
+        ),
+        "{sentence}"
+    );
+    assert!(
+        sentence.contains("Reset here resets it for all of them"),
+        "{sentence}"
+    );
+}

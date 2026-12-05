@@ -123,7 +123,56 @@ fn a_linked_games_save_is_kept_and_neither_the_link_nor_its_target_is_written() 
     assert_eq!(note.row, game.row);
     assert_eq!(note.original, game.real);
     assert_eq!(note.size, 4096);
-    assert!(crate::launch::game_working_copy::played_from(&first.folder).contains(&game.row));
+    // The folder's notes name the library row the player sees as well as the
+    // file it leads to, so the Saves page shows the kept disk and its
+    // backups under the library game.
+    let played = crate::launch::game_working_copy::played_from(&first.folder);
+    assert!(played.contains(&game.row), "{played:?}");
+    assert!(played.contains(&game.real), "{played:?}");
+    // One game, one file: nobody to share with.
+    assert_eq!(
+        shared_with_rows(&first.folder, &game.row, &game.real),
+        Vec::<PathBuf>::new()
+    );
+}
+
+#[test]
+fn two_library_games_that_lead_to_the_same_file_share_one_saved_disk_and_each_page_names_the_other()
+{
+    let _serial = staging_serial();
+    let game = linked("Game.adf", &[0x42; 4096]);
+    // A second library game linked to the same file.
+    let other_row = game.row.with_file_name("Game (alternate name).adf");
+    std::os::unix::fs::symlink(&game.real, &other_row).unwrap();
+    let keep_other =
+        || keep_disk_for_row(&game.root, &other_row, &game.real, "Amiberry", &no_history).unwrap();
+
+    let first = game.keep("Amiberry").unwrap();
+    fs::write(&first.handed, b"saved in the first game").unwrap();
+    let second = keep_other();
+
+    // One kept disk: what was saved in one game is there in the other.
+    assert_eq!(second.folder, first.folder);
+    assert_eq!(second.disk, first.disk);
+    assert_eq!(
+        fs::read(&second.handed).unwrap(),
+        b"saved in the first game"
+    );
+    // Each game's page names the other, and the Saves page finds the folder
+    // under either library game.
+    assert_eq!(
+        shared_with_rows(&first.folder, &game.row, &game.real),
+        vec![other_row.clone()]
+    );
+    assert_eq!(
+        shared_with_rows(&first.folder, &other_row, &game.real),
+        vec![game.row.clone()]
+    );
+    let played = crate::launch::game_working_copy::played_from(&first.folder);
+    assert!(played.contains(&game.row) && played.contains(&other_row));
+    // Playing the first game again still finds the shared disk.
+    assert_eq!(game.keep("Amiberry").unwrap().disk, first.disk);
+    assert_eq!(fs::read(&game.real).unwrap(), [0x42; 4096]);
 }
 
 #[test]

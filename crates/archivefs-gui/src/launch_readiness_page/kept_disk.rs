@@ -92,6 +92,27 @@ impl From<&dosbox_overlay::SetAside> for EarlierRow {
 pub(crate) struct Shown {
     pub(crate) status: RowKeptStatus,
     pub(crate) earlier: Vec<Earlier>,
+    /// The file the row links to, when it is a link.
+    pub(crate) linked_to: Option<PathBuf>,
+    /// Other library games that play the same saved disk.
+    pub(crate) shared_with: Vec<PathBuf>,
+}
+
+/// What the page says when other library games play the same saved disk.
+pub(crate) fn shared_sentence(others: &[PathBuf]) -> Option<String> {
+    if others.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = others
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    Some(format!(
+        "This saved disk is shared with: {}. These library games are the same file, so they \
+         have one saved disk: progress made in one is there in the others, and Reset here \
+         resets it for all of them.",
+        names.join(", ")
+    ))
 }
 
 /// What the player asked for.
@@ -183,6 +204,8 @@ pub(crate) fn perform(
                 Shown {
                     status: RowKeptStatus::Unavailable(reason),
                     earlier: earlier::earlier_of_row(disks.root, row),
+                    linked_to: None,
+                    shared_with: Vec::new(),
                 },
             );
         }
@@ -195,9 +218,35 @@ pub(crate) fn perform(
             )
         })
     });
+    let status = kept_status_for_row(disks.root, row, &real, disks.history);
+    let folder = match &status {
+        RowKeptStatus::Kept { folder, .. } | RowKeptStatus::OriginalChanged { folder, .. } => {
+            Some(folder.as_path())
+        }
+        _ => None,
+    };
+    // A shared saved disk's earlier ones are listed for every game that
+    // plays it, whichever game moved them aside.
+    let mut earlier = earlier::earlier_of_row(disks.root, row);
+    if let Some(key) = folder.and_then(|f| f.file_name()).and_then(|n| n.to_str()) {
+        for other in earlier::earlier(disks.root, key) {
+            if !earlier.iter().any(|known| known.entry == other.entry) {
+                earlier.push(other);
+            }
+        }
+        earlier.sort_by(|a, b| {
+            b.record
+                .moved_unix_seconds
+                .cmp(&a.record.moved_unix_seconds)
+        });
+    }
     let shown = Shown {
-        status: kept_status_for_row(disks.root, row, &real, disks.history),
-        earlier: earlier::earlier_of_row(disks.root, row),
+        shared_with: folder
+            .map(|folder| kept::shared_with_rows(folder, row, &real))
+            .unwrap_or_default(),
+        linked_to: (real.as_path() != row).then(|| real.clone()),
+        status,
+        earlier,
     };
     (note, shown)
 }
@@ -235,6 +284,8 @@ impl Panel {
                     Shown {
                         status: RowKeptStatus::Unavailable(reason),
                         earlier: Vec::new(),
+                        linked_to: None,
+                        shared_with: Vec::new(),
                     },
                 ),
             };
@@ -259,6 +310,8 @@ impl Panel {
                 self.shown = Some(Shown {
                     status: RowKeptStatus::Unavailable("the check stopped unexpectedly".into()),
                     earlier: Vec::new(),
+                    linked_to: None,
+                    shared_with: Vec::new(),
                 });
             }
         }
@@ -384,6 +437,18 @@ pub(crate) fn show(
         .as_ref()
         .map(|shown| shown.earlier.iter().map(EarlierRow::from).collect())
         .unwrap_or_default();
+    if let Some(shown) = &panel.shown {
+        if let Some(real) = &shown.linked_to {
+            ui.small(format!(
+                "This game is a link to {}. The saved disk is kept for that file, which is \
+                 never changed.",
+                real.display()
+            ));
+        }
+        if let Some(shared) = shared_sentence(&shown.shared_with) {
+            ui.label(shared);
+        }
+    }
     let mut action = None;
     match status {
         None => {

@@ -1380,6 +1380,15 @@ mod tests {
                 .is_symlink()
         );
 
+        // A second library game linked to the same file plays the same
+        // working copy: the copy belongs to the file's content, so what was
+        // saved in one game is there in the other, and no second copy is made.
+        let other = library.path().join("Game (alternate name).hdf");
+        std::os::unix::fs::symlink(&real, &other).unwrap();
+        let shared = working_copy_for(&real_image(&other).unwrap(), data.path()).unwrap();
+        assert_eq!(shared, copy);
+        assert_eq!(std::fs::read(&shared).unwrap(), b"hard disk bytes + save");
+
         // A link that leads nowhere is refused with a reason; nothing is made.
         let broken = library.path().join("Broken.hdf");
         std::os::unix::fs::symlink(src.path().join("gone.hdf"), &broken).unwrap();

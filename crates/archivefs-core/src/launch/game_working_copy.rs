@@ -1485,7 +1485,8 @@ fn redirect_vice_into(
 mod rows;
 pub use rows::{
     KeptDisk, KeptRefusal, ROW_NOTE, RowKeptStatus, RowNote, keep_disk_for_row, keep_saved_for_row,
-    kept_status_for_row, play_folder_for_row, read_row_note, single_disk, start_again_for_row,
+    kept_status_for_row, play_folder_for_row, read_row_note, shared_with_rows, single_disk,
+    start_again_for_row,
 };
 
 #[cfg(test)]
