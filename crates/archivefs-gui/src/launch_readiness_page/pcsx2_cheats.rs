@@ -27,11 +27,20 @@ pub(super) struct State {
     checking: Option<Receiver<Result<Pcsx2CheatPreview, String>>>,
     message: Option<String>,
     launch: Option<(Pcsx2LaunchRequest, Launch)>,
+    /// What Play left out of the cheats turned on in Game Details.
+    library_note: Option<Receiver<String>>,
 }
 
 impl State {
     pub(super) fn poll(&mut self) -> bool {
         let mut changed = false;
+        if let Some(note) = &self.library_note
+            && let Ok(note) = note.try_recv()
+        {
+            self.message = Some(note);
+            self.library_note = None;
+            changed = true;
+        }
         if let Some(checking) = self.checking.take() {
             match checking.try_recv() {
                 Ok(Ok(preview)) => {
@@ -101,6 +110,70 @@ impl State {
             }),
             _ => None,
         }
+    }
+
+    /// Play with the cheats turned on for this disc in Game Details: they
+    /// are written as this game's PNACH and go through the same checked,
+    /// temporary-profile launch as a chosen PNACH file. Pressing Play with
+    /// cheats ticked is the choice, as for a cartridge's library cheats.
+    pub(super) fn start_library(
+        &mut self,
+        request: &Pcsx2LaunchRequest,
+        firmware: &[FirmwareIdentityRecord],
+    ) {
+        use archivefs_core::cheat_finder::cheat_store::CheatStore;
+        use archivefs_core::cheat_finder::play_cheats::prepare_ps2;
+        if self.is_active() {
+            return;
+        }
+        self.clear_approval();
+        self.choice = None;
+        self.selected = false;
+        self.message = None;
+        let selected = request.clone();
+        let firmware = firmware.to_vec();
+        let (sender, receiver) = mpsc::channel();
+        let (note_sender, note_receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result = (|| {
+                let root = CheatStore::default_root()?;
+                let store = CheatStore::open(&root)?;
+                let play = prepare_ps2(&store, &root, &selected.selected_content_path)?
+                    .ok_or("No cheats are on for this game any more. Press Play again.")?;
+                let reasons = play
+                    .left_out
+                    .iter()
+                    .map(|(c, why)| format!("{} ({why})", c.name))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let Some(source) = play.source.clone() else {
+                    return Err(format!(
+                        "{} Left out: {reasons}. Turn them off or use Play without cheats.",
+                        play.summary()
+                    ));
+                };
+                if !play.left_out.is_empty() {
+                    let _ = note_sender.send(format!("{} Left out: {reasons}.", play.summary()));
+                }
+                let roots =
+                    Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|e| e.to_string())?;
+                let id = format!(
+                    "pcsx2-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                );
+                let runtime = CheatRuntimeRoots::default();
+                let preview =
+                    preview_pcsx2_cheats(&selected, &roots, &firmware, &source, &id, &runtime)?;
+                launch_pcsx2_cheats(preview, &roots, &firmware, &runtime)
+            })();
+            let _ = sender.send(result);
+        });
+        self.library_note = Some(note_receiver);
+        self.launch = Some((request.clone(), Launch::Starting(receiver)));
     }
 
     pub(super) fn plain_start(&mut self) {

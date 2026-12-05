@@ -19,6 +19,9 @@ use archivefs_core::cheat_finder::finder::{
 };
 use archivefs_core::cheat_finder::lane::LaneSession;
 use archivefs_core::cheat_finder::leftovers::{list_leftovers, remove_leftover};
+use archivefs_core::cheat_finder::pine::keep::{
+    self as keep, Baseline, Keeping, describe_kept, keep_progress,
+};
 use archivefs_core::cheat_finder::pine::session::{self as pcsx2_session, Card, Expected, Pcsx2};
 use archivefs_core::cheat_finder::profiles::{self, Basis, Measured, Profile};
 use archivefs_core::cheat_finder::retroarch_stdin::FinderEnvironment;
@@ -28,8 +31,15 @@ use archivefs_core::cheat_finder::script::{Command, parse_line, parse_script};
 use archivefs_core::cheat_finder::standalone::flatpak::Devices;
 use archivefs_core::cheat_finder::standalone::run::{StandaloneArgs, StandaloneRun};
 use archivefs_core::cheat_finder::standalone::{Environment, SaveChoice, Waits};
+use archivefs_core::cheat_finder::verified_builds::{
+    VerifiedBuilds, installed_flatpak_commit, unchecked_message,
+};
 use archivefs_core::cheat_finder::xemu_session;
 use archivefs_core::launch::cheat_runtime_pcsx2::{TESTED_DEPLOYMENT, players_pcsx2};
+use archivefs_core::memory_card_inventory::restore_guard::{ProcScanQuiescence, unix_now};
+use archivefs_core::memory_card_manager::restore::Places;
+use archivefs_core::save_library::storage::Guard;
+use archivefs_core::save_snapshots::tree_restore::safety::FilesystemSpace;
 
 const USAGE: &str = "\
 emuwiz-cli cheat-finder <command>
@@ -66,6 +76,27 @@ and this game's save states; your own files are only read:
   --pcsx2-config <dir>   your PCSX2 settings folder (default ~/.config/PCSX2)
   --firmware <file>      the BIOS image to copy in (default: the one your settings name)
   --test-display         hide every device from PCSX2 and render in software
+  --keep-progress        when you quit, keep the progress made in the session: this game's
+                         saves (named with its product code) are merged into your own cards
+                         as they are then, each card backed up and verified first, with
+                         Undo; saves made elsewhere since the session began stay. Any other
+                         changed save, or one your card also changed, waits for your choice
+                         (keep-saves) in a recovery copy. Without it nothing is kept
+
+emuwiz-cli cheat-finder keep-saves [--record <file>] [choice]
+  Saves a Keep Progress session left waiting. Without --record, lists the
+  recoveries; with it, lists their saves. Choices:
+  --save <name>          merge this save into your card as it is now (repeatable)
+  --all                  merge every waiting save
+  --use-session-copy <name>  for a save that changed on your card too: take the
+                         session's copy (yours stays in the backup made first)
+  --discard              close the recovery and remove its recovery copy (your card is
+                         not changed; a copy something else still needs stays)
+  --whole-card           last resort: replace your ENTIRE card with the session's;
+                         shows what would be lost and needs --replace-entire-card
+  --check-version        with probe: after a PCSX2 update, check that Cheat Finder works
+                         with the installed version, in a fresh session that reads none
+                         of your saves; a pass is remembered for that exact version
 
 Xbox (--profile xbox-xemu) runs your own xemu (the Flatpak when installed) on
 a session folder of its own, with copies of your firmware; your hard disk is
@@ -84,6 +115,33 @@ by themselves. Type help at finder> for the commands.";
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
 
+/// `keep-saves`: the player's choices for saves a Keep Progress session left
+/// waiting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct KeepSaves {
+    record: Option<PathBuf>,
+    saves: Vec<String>,
+    all: bool,
+    use_session_copy: Vec<String>,
+    discard: bool,
+    whole_card: bool,
+    /// The saves the player agrees to lose from the card, as listed in the
+    /// warning ("none" when there are none).
+    replace_entire_card: Option<String>,
+}
+
+/// Recovery records, under the cheat store.
+const KEPT_PROGRESS: &str = keep::RECORDS;
+
+fn make_private_dir(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Parsed {
     Help,
@@ -95,6 +153,7 @@ pub(crate) enum Parsed {
         scratch_parent: Option<PathBuf>,
         remove: Option<(String, String)>,
     },
+    KeepSaves(KeepSaves),
     Run {
         mode: Mode,
         profile: &'static Profile,
@@ -124,6 +183,13 @@ pub(crate) struct Standalone {
     test_display: bool,
     /// The player's xemu settings file (default: the one EmuWiz finds).
     xemu_config: Option<PathBuf>,
+    /// Run the compatibility check for the installed emulator build, in a
+    /// fresh session, and remember a pass.
+    check_version: bool,
+    /// Keep the session's progress: at quit, this game's saves on the
+    /// session's card copies go onto the player's cards (backed up first,
+    /// journalled, undoable).
+    keep_progress: bool,
 }
 
 /// Parses without touching anything. Any `--help`, `-h` or `help` anywhere
@@ -152,6 +218,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut remove = None;
     let mut token = None;
     let mut command = None;
+    let mut keep_saves = KeepSaves::default();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| {
@@ -164,6 +231,19 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
             "--blind" => blind = true,
             "--fresh" => standalone.fresh = true,
             "--test-display" => standalone.test_display = true,
+            "--check-version" => standalone.check_version = true,
+            "--keep-progress" => standalone.keep_progress = true,
+            "--record" => keep_saves.record = Some(absolute(&value("--record")?)),
+            "--save" => keep_saves.saves.push(value("--save")?),
+            "--all" => keep_saves.all = true,
+            "--use-session-copy" => keep_saves
+                .use_session_copy
+                .push(value("--use-session-copy")?),
+            "--discard" => keep_saves.discard = true,
+            "--whole-card" => keep_saves.whole_card = true,
+            "--replace-entire-card" => {
+                keep_saves.replace_entire_card = Some(value("--replace-entire-card")?);
+            }
             "--pcsx2-config" => standalone.pcsx2_config = Some(absolute(&value("--pcsx2-config")?)),
             "--xemu-config" => standalone.xemu_config = Some(absolute(&value("--xemu-config")?)),
             "--profile" => {
@@ -196,6 +276,32 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
             other if command.is_none() => command = Some(other.to_string()),
             other => return Err(format!("unexpected {other:?}")),
         }
+    }
+    if command.as_deref() == Some("keep-saves") {
+        let k = &keep_saves;
+        let choices = usize::from(!k.saves.is_empty() || k.all)
+            + usize::from(k.discard)
+            + usize::from(k.whole_card);
+        if choices > 1 {
+            return Err("choose one of --save/--all, --discard or --whole-card".into());
+        }
+        if k.record.is_none() && choices > 0 {
+            return Err("--record names the recovery to act on".into());
+        }
+        if k.replace_entire_card.is_some() && !k.whole_card {
+            return Err("--replace-entire-card goes with --whole-card".into());
+        }
+        if !k.use_session_copy.is_empty() && k.saves.is_empty() && !k.all {
+            return Err("--use-session-copy goes with --save or --all".into());
+        }
+        return Ok(Parsed::KeepSaves(keep_saves));
+    }
+    if keep_saves != KeepSaves::default() {
+        return Err(
+            "--record, --save, --all, --use-session-copy, --discard, --whole-card and \
+                    --replace-entire-card are for keep-saves"
+                .into(),
+        );
     }
     if command.as_deref() == Some("leftovers") {
         let remove = match (remove, token) {
@@ -414,6 +520,7 @@ pub fn run(args: Vec<String>) -> Outcome {
             scratch_parent,
             remove,
         } => return leftovers_out(scratch_parent, remove, json),
+        Parsed::KeepSaves(choice) => return keep_saves_out(choice),
         Parsed::Run {
             mode,
             profile,
@@ -463,6 +570,11 @@ pub fn run(args: Vec<String>) -> Outcome {
         if !firmware.is_empty() || standalone.pcsx2_config.is_some() {
             return Err("xemu takes its firmware from your own xemu settings".into());
         }
+        if standalone.check_version || standalone.keep_progress {
+            return Err(
+                "--check-version and --keep-progress are not available for xemu yet".into(),
+            );
+        }
         let parent = scratch_parent(parent, default_scratch_parent)?;
         catch_stop_signals();
         let run = xemu_session::player::start_for_player(
@@ -507,7 +619,9 @@ pub fn run(args: Vec<String>) -> Outcome {
     }
     if standalone != Standalone::default() {
         return Err(
-            "--fresh, --pcsx2-config and --test-display are for PCSX2 and xemu sessions".into(),
+            "--fresh, --pcsx2-config, --test-display and --check-version are for PCSX2 and \
+             xemu sessions"
+                .into(),
         );
     }
     let retroarch = retroarch.unwrap_or_else(|| PathBuf::from("/usr/games/retroarch"));
@@ -672,10 +786,40 @@ fn pcsx2_run(
     let key = disc_key::identify(&content, "ps2").map_err(fail)?;
     let expected = Expected::from_disc_key(&key.canonical)
         .ok_or_else(|| fail("this game has no PlayStation 2 serial and executable CRC".into()))?;
+    // Flatpak's own variable for the per-user installation, when set.
+    let user_dir = std::env::var_os("FLATPAK_USER_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share/flatpak"));
+    // PCSX2 updates by itself. The installed build is used when Cheat
+    // Finder shipped tested on it or this machine's check passed on it;
+    // otherwise only the check may run.
+    let installed = installed_flatpak_commit(&user_dir, pcsx2_session::APP_ID).map_err(fail)?;
+    let store_root = StandaloneRun::<Pcsx2>::default_store();
+    let builds = store_root.clone().map(|root| VerifiedBuilds::at(&root));
+    let verified = builds.as_ref().is_ok_and(|builds| {
+        builds.is_verified(profiles::PCSX2_PROFILE_ID, &installed, &[TESTED_DEPLOYMENT])
+    });
+    if !verified && !options.check_version {
+        return Err(fail(unchecked_message(
+            "PCSX2",
+            &installed,
+            "emuwiz-cli cheat-finder probe --profile playstation-2-pcsx2 --content <game> \
+             --check-version",
+        )));
+    }
+    if options.keep_progress && (options.fresh || options.check_version) {
+        return Err(fail(
+            "--keep-progress keeps progress made on copies of your saves: not with --fresh or \
+             --check-version"
+                .into(),
+        ));
+    }
+    let serial = expected.serial.clone();
     let mut emulator = Pcsx2::new(
         PathBuf::from("/usr/bin/flatpak"),
-        home.join(".local/share/flatpak"),
-        TESTED_DEPLOYMENT.into(),
+        user_dir,
+        installed.clone(),
         bios,
         expected,
     );
@@ -688,6 +832,7 @@ fn pcsx2_run(
         })
         .collect();
     emulator.states = Some(players.states.clone());
+    emulator.verified = verified;
     emulator.protect = players.folders.clone();
     emulator.protect.push(config);
     emulator
@@ -704,13 +849,26 @@ fn pcsx2_run(
             .extra_options
             .push("--env=LIBGL_ALWAYS_SOFTWARE=1".into());
     }
-    StandaloneRun::start(
+    // The player's cards as they are before the session: what the session's
+    // copies are compared with at close.
+    let baselines: Vec<Baseline> = if options.keep_progress {
+        emulator
+            .cards
+            .iter()
+            .map(|card| Baseline::of(&card.file))
+            .collect::<Result<_, _>>()
+            .map_err(|e| fail(format!("your memory card cannot be read: {e}")))?
+    } else {
+        Vec::new()
+    };
+    let records = store_root.clone().map(|root| root.join(KEPT_PROGRESS));
+    let mut run = StandaloneRun::start(
         emulator,
         StandaloneArgs {
             profile,
             scratch_parent: parent,
             content,
-            saves: if options.fresh {
+            saves: if options.fresh || options.check_version {
                 SaveChoice::Fresh
             } else {
                 SaveChoice::PlayersCopies
@@ -718,10 +876,228 @@ fn pcsx2_run(
             environment: Environment::from_process(),
             waits: Waits::default(),
             kept_logs: archivefs_core::cheat_finder::kept_log::default_kept_logs_dir(),
-            store_root: StandaloneRun::<Pcsx2>::default_store(),
+            store_root,
             blind,
         },
-    )
+    )?;
+    if options.check_version {
+        let short: String = installed.chars().take(12).collect();
+        let checked = run
+            .session()
+            .backend()
+            .self_check()
+            .and_then(|()| builds?.record(profiles::PCSX2_PROFILE_ID, &installed));
+        match checked {
+            Ok(()) => say(&format!(
+                "Cheat Finder works with this version of PCSX2 (build {short}). This is \
+                 remembered: the check is not needed again until PCSX2 changes."
+            )),
+            Err(why) => {
+                return Err(fail(format!(
+                    "Cheat Finder is not available for this version of PCSX2 (build {short}): \
+                     the check did not pass ({why}). Playing the game normally is not affected."
+                )));
+            }
+        }
+    }
+    if options.keep_progress {
+        let places = Places::standard()
+            .map_err(|e| fail(format!("no folder for memory card backups: {e}")))?;
+        let records = records.map_err(fail)?;
+        make_private_dir(&records).map_err(fail)?;
+        let work = run.session().scratch_root();
+        run.keep_progress_at_close(Box::new(move |progress| {
+            let baseline = baselines
+                .iter()
+                .find(|b| b.card == progress.original)
+                .ok_or("this card was not read before the session; nothing was written")?;
+            let guard = Guard::default();
+            let observer = ProcScanQuiescence::new();
+            keep_progress(
+                progress,
+                baseline,
+                &Keeping {
+                    serial: serial.clone(),
+                    work: work.clone(),
+                    card_backups: places.backups.clone(),
+                    journals: places.journals.clone(),
+                    records: records.clone(),
+                    guard: &guard,
+                    quiescence: &observer,
+                    space: &FilesystemSpace,
+                    keep_automatic: keep::keep_setting(),
+                    unix_seconds: unix_now(),
+                },
+            )
+        }));
+        say(
+            "Keeping progress: when you quit, this game's saves made in the session are merged \
+             into your own memory cards as they are then (each card backed up and checked first, \
+             with Undo). Any other changed save waits for your choice; nothing is thrown away.",
+        );
+    }
+    Ok(run)
+}
+
+/// A recovery record named on the command line: a plain file directly in
+/// the recovery folder.
+fn recovery_record(records: &Path, given: &Path) -> Result<PathBuf, String> {
+    let meta = std::fs::symlink_metadata(given).map_err(|e| format!("{}: {e}", given.display()))?;
+    let records =
+        std::fs::canonicalize(records).map_err(|e| format!("{}: {e}", records.display()))?;
+    let parent = given
+        .parent()
+        .map(std::fs::canonicalize)
+        .transpose()
+        .ok()
+        .flatten();
+    if !meta.is_file() || parent.as_deref() != Some(records.as_path()) {
+        return Err(format!(
+            "{} is not a recovery record in {}",
+            given.display(),
+            records.display()
+        ));
+    }
+    Ok(given.to_path_buf())
+}
+
+fn keep_saves_out(choice: KeepSaves) -> Outcome {
+    let records = StandaloneRun::<Pcsx2>::default_store()?.join(KEPT_PROGRESS);
+    let Some(given) = &choice.record else {
+        let mut found = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&records) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "json")
+                    && let Ok(recovery) = keep::load_recovery(&path)
+                    && !recovery.remaining().is_empty()
+                {
+                    found.push(format!(
+                        "  {}: {} save(s) for {} waiting, from {}",
+                        path.display(),
+                        recovery.remaining().len(),
+                        recovery.card.display(),
+                        recovery.serial
+                    ));
+                }
+            }
+        }
+        found.sort();
+        say(&if found.is_empty() {
+            "No Keep Progress saves are waiting.".to_string()
+        } else {
+            format!("Saves waiting for your choice:\n{}", found.join("\n"))
+        });
+        return Ok(());
+    };
+    let record = recovery_record(&records, given)?;
+    let guard = Guard::default();
+    let observer = ProcScanQuiescence::new();
+    let places = Places::standard()?;
+    let now = unix_now();
+    let space = FilesystemSpace;
+    let keep_automatic = keep::keep_setting();
+    let keeping = |work: &Path| Keeping {
+        serial: String::new(),
+        work: work.to_path_buf(),
+        card_backups: places.backups.clone(),
+        journals: places.journals.clone(),
+        records: records.clone(),
+        guard: &guard,
+        quiescence: &observer,
+        space: &space,
+        keep_automatic,
+        unix_seconds: now,
+    };
+    if choice.discard {
+        // The command is the confirmation; it says what it removed.
+        say(&keep::discard(&record, &keeping(&records))?);
+        return Ok(());
+    }
+    if choice.whole_card {
+        let losses = keep::whole_card_losses(&record)?;
+        let listed = if losses.is_empty() {
+            "none".to_string()
+        } else {
+            losses.join(",")
+        };
+        if choice.replace_entire_card.as_deref() != Some(listed.as_str()) {
+            let lost = if losses.is_empty() {
+                "No save on it now would be lost.".to_string()
+            } else {
+                format!(
+                    "These saves on it now would be taken off (kept only in the backup made \
+                     first): {}.",
+                    losses.join(", ")
+                )
+            };
+            return Err(format!(
+                "Last resort, not done: this replaces your ENTIRE memory card with the session's \
+                 card. {lost} Recovering single saves (--save) keeps everything else. To replace \
+                 the whole card anyway, add --replace-entire-card {listed}"
+            )
+            .into());
+        }
+        let kept = keep::with_work_folder(&records, now, |work| {
+            keep::replace_whole_card(&record, &losses, &keeping(work))
+        });
+        let kept = kept?;
+        say(&format!(
+            "The whole card was replaced. {} {}",
+            describe_kept(&kept),
+            kept.note.unwrap_or_default()
+        ));
+        return Ok(());
+    }
+    let (recovery, list) = keep::recoverable(&record)?;
+    let names: Vec<String> = if choice.all {
+        list.iter()
+            .filter(|r| !r.already_there)
+            .map(|r| r.save.name.clone())
+            .collect()
+    } else {
+        choice.saves.clone()
+    };
+    if names.is_empty() {
+        if list.is_empty() {
+            say("Nothing is waiting in this recovery.");
+            return Ok(());
+        }
+        let lines: Vec<String> = list
+            .iter()
+            .map(|r| {
+                let mut line = format!("  {}", r.save.words(&recovery.serial, r.conflict));
+                if r.already_there {
+                    line.push_str(" [already on your card]");
+                }
+                line
+            })
+            .collect();
+        say(&format!(
+            "Saves from the session that can be merged into {} as it is now (nothing else on \
+             it changes):\n{}\nRecover with --save <name> (repeatable) or --all. A save that \
+             changed on your card too needs --use-session-copy <name> to replace your card's \
+             copy. --discard closes this recovery; --whole-card is the last resort.",
+            recovery.card.display(),
+            lines.join("\n")
+        ));
+        return Ok(());
+    }
+    let kept = keep::with_work_folder(&records, now, |work| {
+        keep::recover_saves(&record, &names, &choice.use_session_copy, &keeping(work))
+    });
+    let kept = kept?;
+    say(&describe_kept(&kept));
+    let left = keep::load_recovery(&record)?.remaining().len();
+    say(&if left == 0 {
+        format!(
+            "Every waiting save is recovered. {}",
+            kept.note.unwrap_or_default()
+        )
+    } else {
+        format!("{left} save(s) still wait in this recovery.")
+    });
+    Ok(())
 }
 
 /// The scratch parent: a given one exactly as given (never resolved through
@@ -1009,6 +1385,56 @@ mod tests {
         assert!(p(&["leftovers", "--remove", "session-0123456789abcdef"]).is_err());
         assert!(p(&["leftovers", "--token", &t]).is_err());
         assert!(p(&["profiles", "--remove", "x", "--token", &t]).is_err());
+    }
+
+    #[test]
+    fn keep_saves_takes_one_choice_and_the_whole_card_only_with_its_confirmation() {
+        assert_eq!(
+            p(&["keep-saves"]),
+            Ok(Parsed::KeepSaves(KeepSaves::default()))
+        );
+        let Ok(Parsed::KeepSaves(k)) = p(&[
+            "keep-saves",
+            "--record",
+            "/r/1.json",
+            "--save",
+            "A",
+            "--save",
+            "B",
+            "--use-session-copy",
+            "B",
+        ]) else {
+            panic!("keep-saves with saves");
+        };
+        assert_eq!(k.saves, ["A", "B"]);
+        assert_eq!(k.use_session_copy, ["B"]);
+        assert_eq!(k.record, Some(PathBuf::from("/r/1.json")));
+        for refused in [
+            &["keep-saves", "--save", "A"][..],
+            &["keep-saves", "--record", "/r", "--all", "--discard"],
+            &[
+                "keep-saves",
+                "--record",
+                "/r",
+                "--replace-entire-card",
+                "none",
+            ],
+            &["keep-saves", "--record", "/r", "--use-session-copy", "A"],
+            &["find", "--save", "A"],
+        ] {
+            assert!(p(refused).is_err(), "{refused:?}");
+        }
+        assert!(
+            p(&[
+                "keep-saves",
+                "--record",
+                "/r",
+                "--whole-card",
+                "--replace-entire-card",
+                "none"
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

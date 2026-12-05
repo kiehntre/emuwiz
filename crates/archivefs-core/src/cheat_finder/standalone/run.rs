@@ -44,10 +44,16 @@ pub struct StandaloneArgs {
     pub blind: bool,
 }
 
+/// Keeps one save the session played on, through an existing verified
+/// save mechanism, and says what it did.
+pub type KeepProgress = Box<dyn FnMut(&super::Progress) -> Result<String, String>>;
+
 pub struct StandaloneRun<E: StandaloneEmulator>
 where
     E::Backend: WorkSession,
 {
+    /// The player chose to keep the session's progress: used at close.
+    keeper: Option<KeepProgress>,
     session: StandaloneSession<E>,
     regions: Vec<Region>,
     search: Search,
@@ -152,12 +158,20 @@ where
             );
         }
         Ok(Self {
+            keeper: None,
             session,
             regions,
             search,
             started,
             workshop,
         })
+    }
+
+    /// The player's explicit choice to keep this session's progress: at
+    /// close, after the emulator has stopped, every save it played on goes
+    /// to `keeper`; if any cannot be kept, the session folder is kept too.
+    pub fn keep_progress_at_close(&mut self, keeper: KeepProgress) {
+        self.keeper = Some(keeper);
     }
 
     pub fn session(&mut self) -> &mut StandaloneSession<E> {
@@ -197,7 +211,20 @@ where
     fn close(mut self) -> Reply {
         // Stop holding first; nothing is written back (as a RetroArch run).
         let restored = self.workshop.release_at_close(self.session.backend());
-        let mut reply = closing(&self.session.close());
+        let mut kept = Vec::new();
+        let closed = match self.keeper.take() {
+            Some(mut keep) => self
+                .session
+                .close_keeping(&mut |progress| keep(progress).map(|said| kept.push(said))),
+            None => self.session.close(),
+        };
+        let mut reply = closing(&closed);
+        if !kept.is_empty() {
+            reply.text = format!("{} {}", kept.join(" "), reply.text);
+            if let Some(map) = reply.json.as_object_mut() {
+                map.insert("kept".into(), json!(kept));
+            }
+        }
         if let Some(r) = restored {
             reply.text = format!("{r} {}", reply.text);
             if let Some(map) = reply.json.as_object_mut() {

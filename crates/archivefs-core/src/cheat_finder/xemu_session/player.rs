@@ -6,7 +6,7 @@
 //! and starts the session on copies and over the hard disk without ever
 //! writing it. Refusals are worded for a player: no terminal commands.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::super::disc_key;
 use super::super::finder::StartFailure;
@@ -15,6 +15,7 @@ use super::super::profiles::{self, XEMU_PROFILE_ID};
 use super::super::standalone::flatpak::Devices;
 use super::super::standalone::run::{StandaloneArgs, StandaloneRun};
 use super::super::standalone::{Environment, SaveChoice, Waits};
+use super::super::verified_builds::installed_flatpak_commit;
 use super::super::xemu_backend::RETAIL_RAM;
 use super::{APP_ID, QemuImg, XemuEmulator, XemuFiles, XemuFlatpak};
 use crate::patch_manager::{
@@ -34,19 +35,6 @@ pub struct XemuStart {
     pub test_display: bool,
     /// The player's xemu settings file, when not the one EmuWiz finds.
     pub config: Option<PathBuf>,
-}
-
-/// The installed deployment of a user Flatpak (64 hex digits), read from
-/// the installation's own `active` link; nothing is run.
-pub fn installed_flatpak_commit(user_dir: &Path, app_id: &str) -> Option<String> {
-    let active = user_dir
-        .join("app")
-        .join(app_id)
-        .join("current")
-        .join("active");
-    let commit = std::fs::read_link(active).ok()?;
-    let commit = commit.to_str()?.to_string();
-    (commit.len() == 64 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then_some(commit)
 }
 
 fn refusal(reason: impl Into<String>) -> StartFailure {
@@ -152,7 +140,7 @@ pub fn start_for_player(
             .map(PathBuf::from)
             .filter(|d| d.is_absolute())
             .unwrap_or_else(|| home.join(".local/share/flatpak"));
-        let commit = installed_flatpak_commit(&user_dir, APP_ID).ok_or_else(|| {
+        let commit = installed_flatpak_commit(&user_dir, APP_ID).map_err(|_| {
             refusal(
                 "EmuWiz could not tell which version of the xemu Flatpak is installed, so it \
                  was not started",
@@ -217,22 +205,5 @@ mod tests {
     fn a_session_can_be_handed_to_another_thread() {
         fn is_send<T: Send>() {}
         is_send::<StandaloneRun<XemuEmulator>>();
-    }
-
-    #[test]
-    fn the_installed_flatpak_is_named_only_by_a_full_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        let current = dir.path().join("app/app.xemu.xemu/current");
-        std::fs::create_dir_all(&current).unwrap();
-        assert_eq!(installed_flatpak_commit(dir.path(), "app.xemu.xemu"), None);
-        std::os::unix::fs::symlink("abc", current.join("active")).unwrap();
-        assert_eq!(installed_flatpak_commit(dir.path(), "app.xemu.xemu"), None);
-        std::fs::remove_file(current.join("active")).unwrap();
-        let commit = "2f".repeat(32);
-        std::os::unix::fs::symlink(&commit, current.join("active")).unwrap();
-        assert_eq!(
-            installed_flatpak_commit(dir.path(), "app.xemu.xemu"),
-            Some(commit)
-        );
     }
 }

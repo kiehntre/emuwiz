@@ -595,6 +595,8 @@ fn record_previous(preview: &RestorePreview, previous: &Path, now: u64) -> Resul
         card_kind: report.format.label().to_string(),
         save_names: report.saves.iter().map(|save| save.name.clone()).collect(),
         source_storage: SourceStorage::of(&preview.card),
+        // Made by the restore itself; Undo keeps it while it can use it.
+        kind: super::backup::BackupKind::Automatic,
     };
     let record = serde_json::to_vec_pretty(&record)
         .map_err(|error| CardError::Io(format!("cannot write the backup record: {error}")))?;

@@ -706,11 +706,16 @@ fn strip_spare(bytes: &[u8]) -> Result<Vec<u8>, CardError> {
 /// private data-only working copy. For a card with ECC, pages whose data did
 /// not change are carried over exactly as they were, and changed pages get a
 /// freshly computed code.
+///
+/// With `replace`, a save of the same name already on the card is replaced
+/// by the incoming one (and only that save may differ); without it such a
+/// card is refused.
 pub(super) fn import_into_copy(
     card: &Path,
     card_bytes: &[u8],
     save_file: &Path,
     new_card: &Path,
+    replace: bool,
 ) -> Result<ImportOutcome, CardError> {
     let save_bytes = super::read_card_bytes(save_file)?;
     let (standard, older) = (
@@ -765,7 +770,7 @@ pub(super) fn import_into_copy(
         &working,
         &working_save,
         &work.path().join("unused-backup"),
-        false,
+        replace,
     )
     .map_err(|error| CardError::Refused(error.to_string()))?;
     let restored = build_restored_card(&plan, &data_only)
@@ -839,7 +844,8 @@ pub(super) fn import_into_copy(
     let library_after = ps2_memcard::MemoryCard::parse(&image)
         .and_then(|card| card.saves())
         .map_err(|error| CardError::VerificationFailed(error.to_string()))?;
-    for save in &library_before {
+    let name = plan.save_display_name.clone();
+    for save in library_before.iter().filter(|save| save.name != name) {
         let survived = library_after.iter().any(|candidate| {
             candidate.name == save.name
                 && candidate.files.len() == save.files.len()
@@ -856,7 +862,6 @@ pub(super) fn import_into_copy(
             )));
         }
     }
-    let name = plan.save_display_name.clone();
     // The second reader must find the imported files with exactly the bytes
     // the .psu holds.
     let mut landed: Vec<(Vec<u8>, Vec<u8>)> = library_after
@@ -870,7 +875,8 @@ pub(super) fn import_into_copy(
         })
         .unwrap_or_default();
     landed.sort();
-    if library_after.len() != library_before.len() + 1 || landed != psu_contents(&incoming) {
+    let added = usize::from(!plan.existing_save);
+    if library_after.len() != library_before.len() + added || landed != psu_contents(&incoming) {
         return Err(CardError::VerificationFailed(
             "the imported save does not read back identical to the file".into(),
         ));

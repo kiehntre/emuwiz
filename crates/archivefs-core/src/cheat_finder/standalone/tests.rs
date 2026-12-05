@@ -307,7 +307,27 @@ fn an_emulator_that_closes_by_itself_is_reported() {
     emulator.ready_file = "never";
     let why = start(tmp.path(), emulator).err().unwrap();
     assert!(why.contains("closed by itself"), "{why}");
+    assert!(!why.contains("last output"), "{why}");
     assert!(empty(tmp.path()));
+}
+
+#[test]
+fn an_emulator_that_closes_by_itself_says_why_in_its_own_words() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Built-ins only: the script gets no search path.
+    let mut emulator = Script::new(
+        "i=0; while [ $i -lt 30 ]; do echo noise $i; i=$((i+1)); done; \
+         echo 'password=hunter2'; echo 'Path must be less than 108 bytes' >&2; exit 1",
+    );
+    emulator.ready_file = "never";
+    let why = start(tmp.path(), emulator).err().unwrap();
+    assert!(why.contains("closed by itself"), "{why}");
+    assert!(why.contains("Path must be less than 108 bytes"), "{why}");
+    // Only the end of the output, and never a credential.
+    assert!(!why.contains("noise 5\n"), "{why}");
+    assert!(why.contains("noise 29"), "{why}");
+    assert!(!why.contains("hunter2"), "{why}");
+    assert!(empty(tmp.path()), "the session folder still goes");
 }
 
 #[test]
