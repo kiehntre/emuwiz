@@ -140,7 +140,7 @@ fn reset_keeps_the_saved_disk_beside_the_kept_copies_and_the_game_starts_from_th
 
     // The record says what was moved, exactly.
     let record = &aside.record;
-    assert_eq!(record.reason, Reason::Reset, &NoEmulator);
+    assert_eq!(record.reason, Reason::Reset);
     assert_eq!(
         record.key,
         kept.folder.file_name().unwrap().to_str().unwrap()
@@ -298,7 +298,7 @@ fn the_keep_tick_is_recorded_and_the_copy_is_not_touched() {
     set_kept_by_player(&aside.entry, true).unwrap();
     let listed = earlier(&game.root, &aside.record.key);
     assert!(listed[0].record.kept_by_player);
-    assert_eq!(listed[0].record.reason, Reason::StartAgain, &NoEmulator);
+    assert_eq!(listed[0].record.reason, Reason::StartAgain);
     assert_eq!(listed[0].record.files, aside.record.files);
     assert_eq!(everything(&aside.copy), copy_before);
 
