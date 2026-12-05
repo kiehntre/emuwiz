@@ -29,6 +29,7 @@ use std::{
 
 mod adopt;
 mod capture;
+mod defaults_probe;
 mod inventory;
 mod protocol;
 mod settings_check;
@@ -395,6 +396,29 @@ fn check_components(path: &Path) -> Result<(), String> {
 // Walk each component through a retained directory descriptor. A parent path
 // replaced by a link cannot redirect a hash to a different tree.
 fn open_object(path: &Path) -> Result<File, String> {
+    open_object_with(path, false)
+}
+/// The game file, which may itself be a link (owner 2026-12-04: save tracking
+/// through valid links). Every folder on the way is still walked without
+/// following links; only the file's own name may be a link, and it is
+/// followed to read the bytes, which is all tracking is bound to (the game's
+/// content SHA-256). The recorded path stays the link's own path, never its
+/// target: a library row for a link names the link.
+fn game_object(path: &Path) -> Result<(Object, File), String> {
+    object_file(path, open_object_with(path, true)?)
+}
+/// [`current`] for the game file (see [`game_object`]).
+fn current_game(object_expected: &Object) -> Result<(), String> {
+    let (now, _) = game_object(&object_expected.path)?;
+    if &now != object_expected {
+        return Err(format!(
+            "Evidence changed: {}",
+            object_expected.path.display()
+        ));
+    }
+    Ok(())
+}
+fn open_object_with(path: &Path, follow_last: bool) -> Result<File, String> {
     use std::os::{
         fd::{AsRawFd, FromRawFd},
         unix::ffi::OsStrExt,
@@ -413,14 +437,15 @@ fn open_object(path: &Path) -> Result<File, String> {
             return Err("Non-normal evidence path refused".into());
         };
         let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+        let last = i + 1 == parts.len();
         let flags = libc::O_RDONLY
-            | libc::O_NOFOLLOW
             | libc::O_CLOEXEC
             | libc::O_NONBLOCK
-            | if i + 1 < parts.len() {
-                libc::O_DIRECTORY
-            } else {
+            | if last { 0 } else { libc::O_DIRECTORY }
+            | if last && follow_last {
                 0
+            } else {
+                libc::O_NOFOLLOW
             };
         let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
@@ -569,21 +594,59 @@ fn explicit_saves(
 /// file, exactly one native executable and, for a launch, exactly one core
 /// of the launch's own kind (`core`). Without `core` (the Saves page) it has
 /// no core of its own and names every tracked core installed exactly once.
+/// `measure`: whether the selected installation's own settings values
+/// (`defaults_probe`) may be measured now if none are sealed yet. A launch
+/// measures; the Saves page and the end of a session read only what is
+/// sealed. Also returns those values, if known.
 fn discover_scope(
     profile: crate::emulator_environment::retroarch::ProfileRef,
     core: Option<&str>,
-) -> Result<Scope, String> {
+    measure: bool,
+) -> Result<(Scope, Option<settings_check::Defaults>), String> {
     use crate::emulator_environment::retroarch::DiscoveryEnvironment;
-    discover_scope_in(
+    let mut found = None;
+    let scope = discover_scope_in(
         &DiscoveryEnvironment::from_process_environment(),
         profile,
         core,
-    )
+        |executable| {
+            found = native_defaults(executable, measure);
+            found.clone()
+        },
+    )?;
+    Ok((scope, found))
 }
+/// The sealed (or, with `measure`, newly measured) own settings values of
+/// the native RetroArch program at `executable`. Its folder defaults hold
+/// only where RetroArch keeps its folders as measured, under HOME's
+/// `.config`: not under another `XDG_CONFIG_HOME`.
+fn native_defaults(executable: &Path, measure: bool) -> Option<settings_check::Defaults> {
+    let (program, _) = object(executable).ok()?;
+    let store = store::Store::open(&catalogue_root().ok()?, measure).ok()?;
+    let installation = defaults_probe::Installation::Native { executable };
+    let defaults = defaults_probe::installation_defaults(
+        &store,
+        &defaults_probe::native_installation(&program.sha256),
+        measure.then_some(&installation),
+    )?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let as_measured = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        None => true,
+        Some(config) => home.is_some_and(|home| Path::new(&config) == home.join(".config")),
+    };
+    Some(if as_measured {
+        defaults
+    } else {
+        defaults.without_folders()
+    })
+}
+/// `defaults` gives the selected installation's own settings values for its
+/// program path, if known.
 fn discover_scope_in(
     env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
     profile: crate::emulator_environment::retroarch::ProfileRef,
     core: Option<&str>,
+    defaults: impl FnOnce(&Path) -> Option<settings_check::Defaults>,
 ) -> Result<Scope, String> {
     let p = selected_profile(env, profile)?;
     let configuration = &p.config_file.path;
@@ -623,6 +686,7 @@ fn discover_scope_in(
         ),
     };
     let (configuration_object, configuration_file) = object(Path::new(&configuration.display))?;
+    let defaults = defaults(Path::new(&exe.display));
     // RetroArch reads `~/` against the HOME it is started with: this one.
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -630,7 +694,7 @@ fn discover_scope_in(
     let effective_settings = capture::read_up_to(&configuration_file, MAX_FILE)
         .ok()
         .filter(|bytes| sha(bytes) == configuration_object.sha256)
-        .and_then(|bytes| settings_check::effective(&bytes, home.as_deref()));
+        .and_then(|bytes| settings_check::effective(&bytes, home.as_deref(), defaults.as_ref()));
     let scope = Scope {
         selected_executable: exe.display.clone().into(),
         selected_core,

@@ -951,12 +951,12 @@ fn the_configured_save_folder_is_found_without_a_gambatte_core() {
     let saves = fs::canonicalize(root.join("saves")).unwrap();
     assert_eq!(discover_save_root_in(&env, profile).unwrap(), saves);
     assert!(
-        discover_scope_in(&env, profile, Some("gambatte"))
+        discover_scope_in(&env, profile, Some("gambatte"), |_| None)
             .unwrap_err()
             .contains("core is unavailable")
     );
     // The Saves page's own scope needs no core, and names none.
-    let page = discover_scope_in(&env, profile, None).unwrap();
+    let page = discover_scope_in(&env, profile, None, |_| None).unwrap();
     assert!(page.selected_core.as_os_str().is_empty());
     assert!(
         !page
@@ -967,15 +967,18 @@ fn the_configured_save_folder_is_found_without_a_gambatte_core() {
     // With exactly one Gambatte core, observation agrees on the same folder,
     // and the Saves page's scope is the same scope as that launch's (S6).
     fs::write(root.join("cores/gambatte_libretro.so"), b"stub").unwrap();
-    let launch = discover_scope_in(&env, profile, Some("gambatte")).unwrap();
+    let launch = discover_scope_in(&env, profile, Some("gambatte"), |_| None).unwrap();
     assert_eq!(launch.saves, saves);
-    let page = discover_scope_in(&env, profile, None).unwrap();
+    let page = discover_scope_in(&env, profile, None, |_| None).unwrap();
     assert!(page.also_installed.contains(&launch.selected_core));
     assert_eq!(page, launch);
     // A core that is not tracked is never part of the page's scope.
     fs::write(root.join("cores/untracked_libretro.so"), b"stub").unwrap();
-    let other = discover_scope_in(&env, profile, Some("untracked")).unwrap();
-    assert_ne!(discover_scope_in(&env, profile, None).unwrap(), other);
+    let other = discover_scope_in(&env, profile, Some("untracked"), |_| None).unwrap();
+    assert_ne!(
+        discover_scope_in(&env, profile, None, |_| None).unwrap(),
+        other
+    );
     assert_ne!(launch, other);
     // No explicit save folder: nothing is guessed.
     fs::write(
@@ -1290,20 +1293,20 @@ fn only_the_proved_composed_settings_are_watched_and_rechecked() {
         .unwrap();
     let launch = capture::read_held(&file2, &held).unwrap();
     fs::remove_dir_all(&a.launch_root).unwrap();
-    capture::unchanged_since_launch(&file2, &held, &launch, None).unwrap();
+    capture::unchanged_since_launch(&file2, &held, &launch, None, None).unwrap();
     drop(file);
     let edited = t.path().join("edited.cfg");
     fs::write(&edited, b"one\n").unwrap();
     let (proved, f) = object(&edited).unwrap();
-    capture::unchanged_since_launch(&f, &proved, b"one\n", None).unwrap();
+    capture::unchanged_since_launch(&f, &proved, b"one\n", None, None).unwrap();
     fs::write(&edited, b"two\n").unwrap();
     assert!(
-        capture::unchanged_since_launch(&f, &proved, b"one\n", None)
+        capture::unchanged_since_launch(&f, &proved, b"one\n", None, None)
             .unwrap_err()
             .contains("changed during the session")
     );
     fs::write(&edited, b"one\nmore\n").unwrap();
-    assert!(capture::unchanged_since_launch(&f, &proved, b"one\n", None).is_err());
+    assert!(capture::unchanged_since_launch(&f, &proved, b"one\n", None, None).is_err());
     // RetroArch's own save-on-exit rewrite of a proved file: sorted, marker
     // dropped, paths under HOME as "~/", other settings changed. It passes
     // through the held descriptor; a changed save folder does not.
@@ -1320,14 +1323,14 @@ fn only_the_proved_composed_settings_are_watched_and_rechecked() {
         "config_save_on_exit = \"true\"\nsavefile_directory = \"~/ra/saves\"\nvideo_scale = \"4\"\n",
     )
     .unwrap();
-    capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home)).unwrap();
+    capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home), None).unwrap();
     fs::write(
         &edited,
         "config_save_on_exit = \"true\"\nsavefile_directory = \"~/elsewhere\"\n",
     )
     .unwrap();
     assert!(
-        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home), None)
             .unwrap_err()
             .contains("savefile_directory changed")
     );
@@ -1340,14 +1343,14 @@ fn only_the_proved_composed_settings_are_watched_and_rechecked() {
         format!("config_save_on_exit = \"true\"\n{padding}savefile_directory = \"~/ra/saves\"\n");
     assert!(grown.len() > launch.len() * 10);
     fs::write(&edited, &grown).unwrap();
-    capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home)).unwrap();
+    capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home), None).unwrap();
     for late in [
         "savefile_directory = \"~/ra/saves\"\n",
         "savefile_directory = \"/elsewhere\"\n",
     ] {
         fs::write(&edited, format!("{grown}{late}")).unwrap();
         assert!(
-            capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+            capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home), None)
                 .unwrap_err()
                 .contains("savefile_directory is given more than once")
         );
@@ -1356,14 +1359,14 @@ fn only_the_proved_composed_settings_are_watched_and_rechecked() {
         format!("config_save_on_exit = \"true\"\n{padding}savefile_directory = \"~/elsewhere\"\n");
     fs::write(&edited, changed_late).unwrap();
     assert!(
-        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home), None)
             .unwrap_err()
             .contains("savefile_directory changed")
     );
     let oversize = fs::File::create(&edited).unwrap();
     oversize.set_len(MAX_FILE + 1).unwrap();
     assert!(
-        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home))
+        capture::unchanged_since_launch(&f, &proved, launch.as_bytes(), Some(&home), None)
             .unwrap_err()
             .contains("size limit")
     );
@@ -1458,13 +1461,18 @@ fn failed_cheat_sessions_name_their_game_core_and_time_newest_first() {
 fn an_unrelated_settings_change_keeps_the_same_scope_and_a_relevant_one_does_not() {
     let home = Path::new("/home/p");
     let base = "video_scale = \"3\"\nconfig_save_on_exit = \"true\"\nsavefile_directory = \"/home/p/ra/saves\"\nsort_savefiles_enable = \"false\"\n";
-    let effective = |text: &str| settings_check::effective(text.as_bytes(), Some(home));
+    let defaults = settings_check::measured(settings_check::MEASURED_NATIVE_1_21_0);
+    let effective =
+        |text: &str| settings_check::effective(text.as_bytes(), Some(home), Some(&defaults));
     let same = effective(base).unwrap();
     // Unrelated settings, order, comments, `~/` paths and whether RetroArch
     // saves its settings on exit do not change it.
     for other in [
         "savefile_directory = \"~/ra/saves\"\nvideo_scale = \"2\"\naudio_volume = \"1.0\"\nsort_savefiles_enable = \"false\"\nconfig_save_on_exit = \"true\"\n",
         "# mine\nsort_savefiles_enable = false\nsavefile_directory = \"/home/p/ra/saves/\"\nconfig_save_on_exit = \"false\"\n",
+        // A left-out setting written out with RetroArch's own value for it
+        // (owner 2026-12-04: RetroArch's first save on exit).
+        "video_scale = \"3\"\nconfig_save_on_exit = \"true\"\nsavefile_directory = \"/home/p/ra/saves\"\nsort_savefiles_enable = \"false\"\nsavestate_auto_load = \"false\"\nblock_sram_overwrite = \"false\"\n",
     ] {
         assert_eq!(effective(other).as_ref(), Some(&same), "{other}");
     }
@@ -1486,7 +1494,7 @@ fn an_unrelated_settings_change_keeps_the_same_scope_and_a_relevant_one_does_not
     ] {
         assert!(effective(unreadable).is_none(), "{unreadable}");
     }
-    assert!(settings_check::effective(b"savefile_directory = \"~/s\"\n", None).is_none());
+    assert!(settings_check::effective(b"savefile_directory = \"~/s\"\n", None, None).is_none());
 
     let t = tempfile::tempdir().unwrap();
     fs::write(t.path().join("host"), b"host").unwrap();
@@ -1993,4 +2001,54 @@ fn a_zipped_games_record_is_current_only_while_the_zip_is_unchanged() {
             .unwrap_err()
             .contains("Evidence changed")
     );
+}
+
+/// Owner 2026-12-04 (to AUTODAT, save tracking through valid links): a game
+/// whose library row is a file link is proved by the bytes it leads to and
+/// recorded under the link's own path. Folders on the way, and every other
+/// kind of evidence, still refuse links; a link that now leads elsewhere,
+/// nowhere, or round in a circle is a changed or missing game.
+#[test]
+fn a_game_reached_through_a_file_link_is_proved_by_its_bytes_under_the_link_path() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let elsewhere = t.path().join("elsewhere");
+    let source = t.path().join("source").join("Game Boy");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::create_dir_all(&source).unwrap();
+    let target = elsewhere.join("Game.gb");
+    fs::write(&target, b"cartridge").unwrap();
+    let link = source.join("Game.gb");
+    symlink(&target, &link).unwrap();
+
+    let (game, _) = game_object(&link).unwrap();
+    assert_eq!(game.path, link, "the link's own path, never the target");
+    assert_eq!(game.sha256, sha(b"cartridge"));
+    current_game(&game).unwrap();
+    // Two hops lead to the same bytes.
+    let hop = source.join("Hop.gb");
+    symlink(&link, &hop).unwrap();
+    assert_eq!(game_object(&hop).unwrap().0.sha256, game.sha256);
+    // Cores, settings and saves are never followed through a link.
+    assert!(object(&link).is_err());
+    // Nor is a folder on the way to the game.
+    let linked_folder = t.path().join("linked");
+    symlink(&source, &linked_folder).unwrap();
+    assert!(game_object(&linked_folder.join("Game.gb")).is_err());
+
+    // The link now leads to other bytes: the game changed.
+    let other = elsewhere.join("Other.gb");
+    fs::write(&other, b"another cartridge").unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink(&other, &link).unwrap();
+    assert!(current_game(&game).is_err());
+    // It leads nowhere: the game is missing.
+    fs::remove_file(&other).unwrap();
+    assert!(current_game(&game).is_err());
+    assert!(game_object(&link).is_err());
+    // Round in a circle: refused.
+    let (a, b) = (source.join("a.gb"), source.join("b.gb"));
+    symlink(&b, &a).unwrap();
+    symlink(&a, &b).unwrap();
+    assert!(game_object(&a).is_err());
 }

@@ -213,6 +213,9 @@ struct Prepared {
     /// The HOME the launched RetroArch inherits, against which RetroArch
     /// writes `~/` paths when it saves its settings on exit.
     launch_home: Option<PathBuf>,
+    /// The selected installation's own settings values, measured or sealed
+    /// at launch, which the end-of-session comparison uses unchanged.
+    defaults: Option<super::settings_check::Defaults>,
     /// The launch's own kind of core, which the scope is found for again
     /// at the end.
     core_stem: String,
@@ -231,11 +234,21 @@ impl Prepared {
                 "Existing dynamic-loader overrides prevent trusted SRAM observation".into(),
             );
         }
-        let scope = discover_scope(
+        // A launch may measure the installation's own settings values.
+        let (scope, defaults) = discover_scope(
             command.selection.profile,
             Some(&command.selection.core_stem),
+            true,
         )?;
         let launch_config = launch_settings(&command.arguments, &scope, cheats)?;
+        // A game reached through a library link is identified through the
+        // library's own link roots (AUTODAT's scan_links), which this build
+        // does not have yet: until then it is not tracked, and says so.
+        if fs::symlink_metadata(&command.selection.content_path)
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err("Games reached through a library link are not tracked yet".into());
+        }
         let report = crate::game_identity::inspect_catalogued_game_identity(
             &command.selection.content_path,
             Some(&command.selection.platform_id),
@@ -249,7 +262,7 @@ impl Prepared {
             })
             .ok_or("Fresh verified cartridge bytes unavailable")?
             .clone();
-        let (file, rom) = object(&command.selection.content_path)?;
+        let (file, rom) = game_object(&command.selection.content_path)?;
         // The verified bytes are the file's own, or (S6) those of the one
         // ROM inside a ZIP, which RetroArch unpacks and hands to the core.
         let (cartridge, container) = match game.value.as_ref() {
@@ -396,6 +409,7 @@ impl Prepared {
             launch_file,
             launch_bytes,
             launch_home,
+            defaults,
             core_stem: command.selection.core_stem.clone(),
             store,
             session,
@@ -436,7 +450,7 @@ impl Prepared {
             if !self.lease.untainted() {
                 return Err("Concurrent Blue emulator sessions; no new provenance".into());
             }
-            current(self.ctx.game_file())?;
+            current_game(self.ctx.game_file())?;
             current(&self.ctx.core)?;
             current(&self.ctx.executable)?;
             // A cheat session reads a composed file, and the person's own
@@ -452,6 +466,7 @@ impl Prepared {
                 &self.launch_config,
                 &self.launch_bytes,
                 self.launch_home.as_deref(),
+                self.defaults.as_ref(),
             )?;
             if discover_scope(
                 crate::emulator_environment::retroarch::ProfileRef {
@@ -459,7 +474,9 @@ impl Prepared {
                     scope: crate::emulator_environment::retroarch::ProfileScope::User,
                 },
                 Some(&self.core_stem),
-            )? != self.ctx.scope
+                false,
+            )?
+            .0 != self.ctx.scope
             {
                 return Err("Selected save configuration scope changed".into());
             }
@@ -680,11 +697,14 @@ pub(super) fn read_up_to(file: &File, limit: u64) -> Result<Vec<u8>, String> {
 /// proof, still have exactly the proved bytes, or (owner 2026-12-03, Option
 /// B) RetroArch's own save-on-exit rewrite left every provenance-critical
 /// setting with the same meaning (see `settings_check`).
+/// `defaults` are the selected installation's own settings values, as
+/// known at launch (see `defaults_probe`).
 pub(super) fn unchanged_since_launch(
     file: &File,
     proved: &Object,
     launch: &[u8],
     home: Option<&Path>,
+    defaults: Option<&super::settings_check::Defaults>,
 ) -> Result<(), String> {
     // The whole file as it is now, not just the proved length: RetroArch's
     // rewrite may be longer, and nothing past the old length may go unread.
@@ -697,7 +717,7 @@ pub(super) fn unchanged_since_launch(
     if sha(&now) == proved.sha256 {
         return Ok(());
     }
-    super::settings_check::equivalent(launch, &now, home).map_err(|why| {
+    super::settings_check::equivalent(launch, &now, home, defaults).map_err(|why| {
         format!("Launch settings changed during the session ({why}); no new provenance")
     })
 }

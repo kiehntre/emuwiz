@@ -16,7 +16,7 @@ pub fn discovered_native_save_root() -> Option<PersistentStateRoot> {
 }
 
 pub(super) fn native_user_scope() -> Result<Scope, String> {
-    discover_scope(native_user_profile(), None)
+    discover_scope(native_user_profile(), None, false).map(|(scope, _)| scope)
 }
 
 fn native_user_profile() -> ProfileRef {
@@ -125,7 +125,7 @@ pub(super) fn context_current(ctx: &Context, scope: Option<&Scope>) -> Result<()
     // The settings file is covered by the scope comparison above: the same
     // file saying the same about save provenance (S4), or, for a record
     // without that value, exactly the same file.
-    current(ctx.game_file())?;
+    current_game(ctx.game_file())?;
     current(&ctx.core)?;
     current(&ctx.executable)
 }

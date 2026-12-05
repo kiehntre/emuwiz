@@ -242,7 +242,7 @@ pub(super) fn offers_in(
     let mut offers: Vec<AdoptionOffer> = Vec::new();
     let mut candidates = store.sealed::<Candidate>(CANDIDATE)?;
     // Newest first: an older session's view of the same file is stale.
-    candidates.sort_by(|a, b| b.1.cmp(&a.1));
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.1));
     for (candidate, _) in candidates {
         for save in &candidate.saves {
             if offers.iter().any(|o| o.save == save.path)
