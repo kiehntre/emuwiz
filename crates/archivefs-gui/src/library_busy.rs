@@ -61,7 +61,7 @@ pub(crate) fn failed(raw: String, saved: Saved) -> crate::app::ActionFeedback {
 /// Why that EmuWiz is taking long is not known here, so the drive is named
 /// only as something that can be the reason.
 pub(crate) const LOAD_HELD_HEADING: &str = "Another EmuWiz is still updating your library";
-pub(crate) const LOAD_HELD: &str = "An EmuWiz that is still running on this computer is saving a library update, so the game list cannot be read yet. If you closed EmuWiz during a scan, it is still finishing that scan in the background, and a drive that is not responding can keep it waiting. The library will open once it has finished: press Retry. Nothing is lost and your game files were not changed.";
+pub(crate) const LOAD_HELD: &str = "An EmuWiz that is still running on this computer is saving a library update, so the game list cannot be read yet. If you closed EmuWiz during a scan, it is finishing that scan in the background, and it waits for any drive that is not responding. If a drive was unplugged or switched off, reconnecting it lets the scan finish. When it has finished, press Retry. Your game files were not changed.";
 /// The same page when the library is busy and who holds it is not known.
 pub(crate) const LOAD_BUSY_HEADING: &str = "Your game library is busy";
 const LOAD_BUSY: &str = "EmuWiz could not read its saved game list because the library is busy with another task. This does not mean you have no games. Your game files were not changed.";

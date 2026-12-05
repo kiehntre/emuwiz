@@ -226,9 +226,13 @@ mod busy_tests {
         );
         let said = held.explanation();
         assert!(said.contains("press Retry"));
-        assert!(said.contains("Nothing is lost and your game files were not changed."));
-        // The drive is named as a possible reason, never as the reason.
-        assert!(said.contains("a drive that is not responding can keep it waiting"));
+        assert!(said.contains("Your game files were not changed."));
+        // Nothing this screen cannot know is claimed: no "nothing is lost".
+        assert!(!said.contains("Nothing is lost"));
+        // The drive is named as a possible reason, never as the reason,
+        // and the player is told what frees it.
+        assert!(said.contains("it waits for any drive that is not responding"));
+        assert!(said.contains("reconnecting it lets the scan finish"));
 
         let unknown = LibraryLoadFailure::from_parts(BUSY, false);
         assert_eq!(unknown.kind, LibraryLoadFailureKind::Busy);
