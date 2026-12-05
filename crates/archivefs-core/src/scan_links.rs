@@ -672,6 +672,21 @@ pub fn library_link_roots(path: &Path) -> crate::safe_read::TrustedRoots {
     crate::safe_read::TrustedRoots::from_paths(path.parent()).with_library_links()
 }
 
+/// For the scanner's own content checks (a header, a cartridge's size and
+/// bytes): opens a library row for reading. A plain file keeps the strict
+/// rule; a row reached through a link is read at its real file by the same
+/// rules as every other library read ([`game_file_target`]: refused places
+/// and unchecked remote storage stay unread).
+pub(crate) fn open_scanned_row(
+    path: &Path,
+) -> Result<crate::safe_read::SafeFile, crate::safe_read::SafeReadRefusal> {
+    if runs_through_link(path) {
+        game_file_target(path, &library_link_roots(path)).map(|target| target.file)
+    } else {
+        crate::safe_read::open_bounded_read(path, &crate::safe_read::TrustedRoots::none())
+    }
+}
+
 /// For launchers and click-time checks: opens a linked game file through
 /// [`game_file_target`] and returns what to bind to. Capture it at preview
 /// and compare [`TargetBinding::captured_identity`] again just before start;
