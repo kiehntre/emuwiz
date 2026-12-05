@@ -2322,12 +2322,16 @@ impl App {
                     };
                     let summary = match (&undo_summary, kind) {
                         // Say what the Undo kept, not just that it ran.
+                        // It leads with what happened (complete, partly
+                        // undone, or nothing removed yet), so no opening
+                        // "undone safely" that could contradict it.
                         (
                             Some(game_lists),
-                            PlayingLibraryJobKind::Rollback
-                            | PlayingLibraryJobKind::RollbackRomm
-                            | PlayingLibraryJobKind::RollbackRetroDeck,
-                        ) => format!("Linked-library changes were undone safely. {game_lists}"),
+                            PlayingLibraryJobKind::Rollback | PlayingLibraryJobKind::RollbackRomm,
+                        ) => game_lists.clone(),
+                        (Some(game_lists), PlayingLibraryJobKind::RollbackRetroDeck) => {
+                            format!("RetroDECK Undo finished. {game_lists}")
+                        }
                         _ => summary.to_string(),
                     };
                     self.activity.finish(job.id, summary, None);

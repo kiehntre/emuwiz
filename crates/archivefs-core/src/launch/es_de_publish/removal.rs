@@ -891,6 +891,12 @@ pub fn es_de_profile_gamelists(
         ));
     }
     let folder = PathBuf::from(&folder.display);
+    if !mounted_as_configured(&folder) {
+        return Err(conflict(
+            &folder,
+            "is on storage that is configured to be mounted but is not mounted now",
+        ));
+    }
     match fs::read_dir(&folder) {
         Ok(entries) => {
             for (count, entry) in entries.enumerate() {
@@ -900,11 +906,20 @@ pub fn es_de_profile_gamelists(
                 let entry = entry
                     .map_err(|error| conflict(&folder, format!("cannot be listed: {error}")))?;
                 let system = entry.path();
-                // Never follow a link out of the profile.
-                let is_folder = fs::symlink_metadata(&system)
+                let kind = fs::symlink_metadata(&system)
                     .map_err(|error| conflict(&system, format!("cannot be checked: {error}")))?
-                    .is_dir();
-                if !is_folder {
+                    .file_type();
+                // ES-DE follows a linked system folder and reads the list
+                // in it; EmuWiz never follows a link out of the profile, so
+                // that list cannot be inspected and links are kept (review
+                // of #779, owner ruling "cannot be located or inspected").
+                if kind.is_symlink() {
+                    return Err(conflict(
+                        &system,
+                        "is a link to another folder, so its game list cannot be checked",
+                    ));
+                }
+                if !kind.is_dir() {
                     continue;
                 }
                 let root = entry
@@ -999,6 +1014,15 @@ pub fn es_de_profile_gamelists(
                     _ => return Err(unknown("cannot be opened as a folder".to_string())),
                 },
             };
+            // A game folder that is a mount point (or below one) that is not
+            // mounted is an empty or stale folder: a missing or leftover
+            // list there proves nothing (review of #779).
+            if !mounted_as_configured(&written) || !mounted_as_configured(&root) {
+                return Err(unknown(
+                    "is on storage that is configured to be mounted but is not mounted now"
+                        .to_string(),
+                ));
+            }
             push(root.join("gamelist.xml"), Some(root));
         }
     }
@@ -1008,8 +1032,133 @@ pub fn es_de_profile_gamelists(
 /// Whether the folder that should hold a missing folder is itself there: it
 /// can be listed and holds something. An empty or missing parent is what an
 /// unmounted drive looks like, so it does not count.
+///
+/// A folder that is a configured mount point, or lies below one, that is not
+/// mounted now does not count either, even if leftover files are in it.
 fn storage_is_there(parent: &Path) -> bool {
-    fs::read_dir(parent).is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
+    mounted_as_configured(parent)
+        && fs::read_dir(parent).is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
+}
+
+/// False when `path` is, or lies below, a mount point configured in
+/// `/etc/fstab` or an `/etc/systemd/system/*.mount` unit that is not in the
+/// current mount table, or when the mount table cannot be read. Local reads
+/// of small system files only; nothing is mounted, listed or waited for.
+#[cfg(target_os = "linux")]
+fn mounted_as_configured(path: &Path) -> bool {
+    #[cfg(test)]
+    if let Some((mountinfo, configured)) = MOUNT_TABLES_FOR_TEST.with(|t| t.borrow().clone()) {
+        return mounted_as_configured_in(path, Some(&mountinfo), &configured);
+    }
+    let read = |path: &str| {
+        use std::io::Read;
+        let mut text = String::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(MOUNT_TABLE_MAX_BYTES).read_to_string(&mut text))
+            .map(|_| text)
+    };
+    let mountinfo = read("/proc/self/mountinfo").ok();
+    let mut configured = match read("/etc/fstab") {
+        Ok(text) => fstab_targets(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return false,
+    };
+    if let Ok(units) = fs::read_dir("/etc/systemd/system") {
+        for unit in units.flatten().take(MOUNT_UNITS_MAX) {
+            let name = unit.file_name();
+            if !name.to_str().is_some_and(|name| name.ends_with(".mount")) {
+                continue;
+            }
+            let Some(text) = unit.path().to_str().and_then(|p| read(p).ok()) else {
+                return false;
+            };
+            configured.extend(unit_target(&text));
+        }
+    }
+    mounted_as_configured_in(path, mountinfo.as_deref(), &configured)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mounted_as_configured(_path: &Path) -> bool {
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: a fake mount table (mountinfo text, configured targets).
+    pub(super) static MOUNT_TABLES_FOR_TEST: std::cell::RefCell<Option<(String, Vec<PathBuf>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+const MOUNT_TABLE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const MOUNT_UNITS_MAX: usize = 4096;
+
+/// [`mounted_as_configured`] on given tables. `None` mountinfo: unreadable.
+pub(super) fn mounted_as_configured_in(
+    path: &Path,
+    mountinfo: Option<&str>,
+    configured: &[PathBuf],
+) -> bool {
+    let Some(mountinfo) = mountinfo else {
+        return false;
+    };
+    let mounted: std::collections::BTreeSet<PathBuf> = mountinfo
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .map(|field| PathBuf::from(unescape_mount_field(field)))
+        .collect();
+    configured
+        .iter()
+        .filter(|target| target.as_path() != Path::new("/") && path.starts_with(target))
+        .all(|target| mounted.contains(target))
+}
+
+/// Mount points named in fstab text (absolute, not swap or `none`).
+fn fstab_targets(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let _spec = fields.next()?;
+            let target = unescape_mount_field(fields.next()?);
+            let kind = fields.next().unwrap_or_default();
+            (target.starts_with('/') && kind != "swap").then(|| PathBuf::from(target))
+        })
+        .collect()
+}
+
+/// `Where=` of a systemd mount unit.
+fn unit_target(text: &str) -> Option<PathBuf> {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("Where="))
+        .map(str::trim)
+        .find(|target| target.starts_with('/'))
+        .map(PathBuf::from)
+}
+
+/// fstab and mountinfo write space, tab, newline and backslash as `\ooo`.
+fn unescape_mount_field(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let value =
+                (bytes[i + 1] - b'0') * 64 + (bytes[i + 2] - b'0') * 8 + (bytes[i + 3] - b'0');
+            out.push(value);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A system's game folder when ES-DE's `ROMDirectory` is its home-based
