@@ -725,21 +725,35 @@ fn packages_of_one_game_are_one_entry_with_its_game_folder() {
         ps4_package("EP0001-CUSA00009_00-PATCH00000000001"),
     );
 
+    // A package behind a folder link is read at its real file, under the
+    // row's own path.
+    let linked_fact =
+        archivefs_core::ps3_packages::observe_package_row(&f.p("source/ps3-linked/d.pkg"))
+            .expect("a linked PS3 package is read");
+    assert_eq!(linked_fact.title_id.as_deref(), Some("NPUB00007"));
+    assert_eq!(linked_fact.path, f.p("source/ps3-linked/d.pkg"));
+    assert_eq!(
+        archivefs_core::ps3_packages::observe_ps4_package_title(
+            &f.p("source/ps4-linked/[tag]-Linked.Title-v1.00.pkg")
+        )
+        .map(|(_, title)| title)
+        .as_deref(),
+        Some("CUSA00005")
+    );
     let discovery = scan(&f.config(&["source"]));
     let rows = names(&discovery);
-    assert_eq!(
-        rows,
-        vec![
-            f.p("source/ps3-linked/e.pkg"),
-            f.p("source/ps3-linked/packages/p.pkg"),
-            f.p("source/ps3/b.pkg"),
-            f.p("source/ps3/c.pkg"),
-            linked_folder_row.clone(),
-            folder.clone(),
-            f.p("source/ps4/y.pkg"),
-        ],
-        "{rows:?}"
-    );
+    let mut expected = vec![
+        f.p("source/ps3-linked/e.pkg"),
+        f.p("source/ps3-linked/packages/p.pkg"),
+        f.p("source/ps3/b.pkg"),
+        f.p("source/ps3/c.pkg"),
+        linked_folder_row.clone(),
+        folder.clone(),
+        f.p("source/ps4/y.pkg"),
+    ];
+    // In the same (path) order `names` gives.
+    expected.sort();
+    assert_eq!(rows, expected, "{rows:?}");
     let group = |title: &str| {
         discovery
             .package_groups

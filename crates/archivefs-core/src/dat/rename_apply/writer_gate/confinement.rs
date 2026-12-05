@@ -246,24 +246,41 @@ pub(super) struct Inspector<'a> {
 impl Inspector<'_> {
     /// `Some` only when the kernel shows `pid` cannot write any place of ours.
     pub(super) fn confined(&self, pid: u32, between: impl FnOnce()) -> Option<()> {
+        self.examine(pid, between).ok()
+    }
+
+    /// As [`Self::confined`], naming the first thing that kept the gate
+    /// closed (for a diagnostic; the decision is the same).
+    fn examine(&self, pid: u32, between: impl FnOnce()) -> Result<(), &'static str> {
         let own_process = self.table.join(self.own_pid.to_string());
-        let own = parse(&read_bounded_text(&own_process.join("mountinfo"))?)?;
-        let own_namespace = std::fs::read_link(own_process.join("ns/mnt")).ok()?;
-        let own_root = std::fs::metadata(own_process.join("root")).ok()?;
-        let before = evidence(self.table, pid)?;
+        let own_table = || parse(&read_bounded_text(&own_process.join("mountinfo"))?);
+        let own = own_table().ok_or("this process's own mount table could not be read")?;
+        let own_namespace = std::fs::read_link(own_process.join("ns/mnt"))
+            .map_err(|_| "this process's own mount namespace could not be read")?;
+        let own_root = std::fs::metadata(own_process.join("root"))
+            .map_err(|_| "this process's own root could not be read")?;
+        let before = evidence(self.table, pid)
+            .ok_or("its mounts, open files or privileges could not be read, or it can remount")?;
         // The same namespace proves nothing here (the profile proof covers
         // that case); another root would make paths incomparable.
-        if before.namespace == own_namespace || before.root != (own_root.dev(), own_root.ino()) {
-            return None;
+        if before.namespace == own_namespace {
+            return Err("it shares this process's mount namespace");
+        }
+        if before.root != (own_root.dev(), own_root.ino()) {
+            return Err("its root folder is not this process's root");
         }
         let mut places = Vec::new();
-        for host in roots(self.environment)?.iter().chain(self.working) {
-            places.push(place(host, &own, self.mount_of)?);
+        let roots = roots(self.environment).ok_or("this process's profile folders are not set")?;
+        for host in roots.iter().chain(self.working) {
+            places.push(
+                place(host, &own, self.mount_of)
+                    .ok_or("a folder of this process could not be placed on a mount")?,
+            );
         }
         for mount in &before.mounts {
             for place in &places {
-                if exposes(mount, place)? {
-                    return None;
+                if exposes(mount, place).ok_or("one of its mounts could not be understood")? {
+                    return Err("one of its writable mounts reaches a folder of this process");
                 }
             }
         }
@@ -271,13 +288,18 @@ impl Inspector<'_> {
             // Pipes, sockets and anonymous objects are not files of ours;
             // "/memfd:name (deleted)" and the like never lie under a place.
             if handle.is_absolute() && places.iter().any(|place| handle.starts_with(&place.host)) {
-                return None;
+                return Err("it has a file or folder of this process open");
             }
         }
         between();
-        (evidence(self.table, pid)? == before
-            && parse(&read_bounded_text(&own_process.join("mountinfo"))?)? == own)
-            .then_some(())
+        let after = evidence(self.table, pid).ok_or("it could not be read a second time")?;
+        if after != before {
+            return Err("its mounts or open files changed while they were read");
+        }
+        if own_table().ok_or("this process's own mount table could not be read")? != own {
+            return Err("this process's own mounts changed while they were read");
+        }
+        Ok(())
     }
 }
 
@@ -313,6 +335,24 @@ pub(super) fn verified_confined(table: &Path, pid: u32, environment: &Environmen
     }
     .confined(pid, || {})
     .is_some()
+}
+
+/// Why the EmuWiz with this PID is not shown to be unable to write here
+/// (`None` when it is shown so). A diagnostic only; it decides nothing.
+pub(in crate::dat::rename_apply) fn why_not_confined(pid: u32) -> Option<&'static str> {
+    let Ok(working) = working().lock().map(|guard| guard.clone()) else {
+        return Some("the list of folders in hand could not be read");
+    };
+    let environment: Environment = std::env::vars_os().collect();
+    Inspector {
+        table: Path::new("/proc"),
+        own_pid: std::process::id(),
+        environment: &environment,
+        working: &working,
+        mount_of: &mount_id_of,
+    }
+    .examine(pid, || {})
+    .err()
 }
 
 #[cfg(test)]

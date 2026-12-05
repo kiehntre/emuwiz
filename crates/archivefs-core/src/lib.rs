@@ -5283,7 +5283,7 @@ fn detect_game_boy_header_platform(path: &Path) -> Option<&'static str> {
     if !matches!(extension.as_str(), "gb" | "gbc") {
         return None;
     }
-    let safe = safe_read::open_bounded_read(path, &safe_read::TrustedRoots::none()).ok()?;
+    let safe = scan_links::open_scanned_row(path).ok()?;
     if safe.len() < gb_header_evidence::GB_MIN_ROM_BYTES {
         return None;
     }
@@ -6969,27 +6969,27 @@ impl<'a> ArchiveScanner<'a> {
             if !scan_links::runs_through_link(path) && resolver.is_remote(path) {
                 continue;
             }
-            match archive.identity.platform.as_deref() {
-                Some("PS3") => {
-                    if let Ok(fact) = ps3_packages::observe_package_row(path) {
-                        if let Some(title_id) = fact.title_id.clone() {
-                            packages
-                                .entry(("PS3", title_id))
-                                .or_default()
-                                .push(path.clone());
-                        }
-                        ps3_facts.push(fact);
-                    }
+            // The package's own header says what it is. A folder that names
+            // another platform is respected; a folder that names none (a
+            // linked collection under any name) leaves it to the header.
+            let platform = archive.identity.platform.as_deref();
+            if matches!(platform, Some("PS3") | None)
+                && let Ok(fact) = ps3_packages::observe_package_row(path)
+            {
+                if let Some(title_id) = fact.title_id.clone() {
+                    packages
+                        .entry(("PS3", title_id))
+                        .or_default()
+                        .push(path.clone());
                 }
-                Some("PS4") => {
-                    if let Some((_, title_id)) = ps3_packages::observe_ps4_package_title(path) {
-                        packages
-                            .entry(("PS4", title_id))
-                            .or_default()
-                            .push(path.clone());
-                    }
-                }
-                _ => {}
+                ps3_facts.push(fact);
+            } else if matches!(platform, Some("PS4") | None)
+                && let Some((_, title_id)) = ps3_packages::observe_ps4_package_title(path)
+            {
+                packages
+                    .entry(("PS4", title_id))
+                    .or_default()
+                    .push(path.clone());
             }
         }
         let (ps3_groups, _) = ps3_packages::group_packages(ps3_facts);
