@@ -2105,3 +2105,78 @@ fn gamelist_republication_after_links_were_undone_is_not_stale() {
     std::os::unix::fs::symlink(&source, &destination).unwrap();
     apply_es_de_gamelist_publication(&publication).unwrap();
 }
+
+// Review B1: a stock ES-DE home defines no custom systems, but keeps a game
+// list per system under gamelists/. Every one of them is checked: a bundled
+// system's list protects links by file name (its ROM folder is not known);
+// a custom system's list resolves `./` against its ROM folder.
+#[test]
+fn undo_checks_the_game_list_of_every_system_not_only_custom_ones() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("ES-DE");
+    let profile = profile_with_psx_system(&home);
+    for system in ["psx", "nes"] {
+        std::fs::create_dir_all(home.join("gamelists").join(system)).unwrap();
+    }
+    std::fs::write(
+        home.join("gamelists/nes/gamelist.xml"),
+        "<gameList><game><path>./Played.nes</path><name>Played</name><playcount>3</playcount></game></gameList>",
+    )
+    .unwrap();
+    // A link out of the profile is never followed.
+    std::os::unix::fs::symlink(dir.path(), home.join("gamelists/escape")).unwrap();
+
+    let lists = es_de_profile_gamelists(&profile).unwrap();
+    let nes = home.join("gamelists/nes/gamelist.xml");
+    let (_, nes_root) = lists
+        .iter()
+        .find(|(path, _)| *path == nes)
+        .expect("bundled system checked");
+    assert!(
+        nes_root.is_none(),
+        "an unknown ROM folder protects by file name"
+    );
+    // The custom system's list is checked once (with its ROM folder when
+    // ES-DE's settings make it known; this fixture sets none).
+    assert_eq!(
+        lists
+            .iter()
+            .filter(|(path, _)| *path == home.join("gamelists/psx/gamelist.xml"))
+            .count(),
+        1
+    );
+    assert!(
+        !lists
+            .iter()
+            .any(|(path, _)| path.starts_with(home.join("gamelists/escape")))
+    );
+
+    let references = es_de_gamelist_references(&nes, nes_root.as_deref(), &DirectReader).unwrap();
+    assert!(references.references(std::path::Path::new("/anywhere/nes/Played.nes")));
+    assert!(!references.references(std::path::Path::new("/anywhere/nes/Other.nes")));
+}
+
+// Review B1: lists kept inside the ROM folders are not checked by EmuWiz,
+// so Undo must not trust the gamelists folder alone.
+#[test]
+fn undo_refuses_to_trust_lists_when_es_de_keeps_them_in_the_game_folders() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("ES-DE");
+    let profile = profile_with_psx_system(&home);
+    let settings = std::path::PathBuf::from(&profile.settings_file.path.display);
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings,
+        "<?xml version=\"1.0\"?>\n<bool name=\"LegacyGamelistFileLocation\" value=\"true\" />\n",
+    )
+    .unwrap();
+    let error = es_de_profile_gamelists(&profile).unwrap_err().to_string();
+    assert!(error.contains("LegacyGamelistFileLocation"), "{error}");
+
+    std::fs::write(
+        &settings,
+        "<bool name=\"LegacyGamelistFileLocation\" value=\"false\" />\n",
+    )
+    .unwrap();
+    assert!(es_de_profile_gamelists(&profile).is_ok());
+}

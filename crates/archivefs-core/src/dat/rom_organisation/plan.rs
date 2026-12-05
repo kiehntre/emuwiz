@@ -59,6 +59,41 @@ pub struct OrganisationPlanRequest<'a> {
     /// enabled, registered source folders) that a link's game file must be
     /// inside. `None` refuses every existing link (fail closed).
     pub link_target_roots: Option<&'a [PathBuf]>,
+    /// The person's own choice of folder for a platform (platform id to a
+    /// folder name directly under `master_root`), for example `nes` because
+    /// that is where ES-DE reads those games. Used in place of
+    /// [`layout_folder_in`] for that platform only, and only when the name
+    /// is one the scanner reads as that platform; anything else blocks the
+    /// entry. `None` changes nothing.
+    pub preferred_folders: Option<&'a std::collections::BTreeMap<String, String>>,
+}
+
+/// [`layout_folder_in`], unless the person chose a folder for this platform.
+/// A chosen name must be a single plain folder name that the scanner reads
+/// as exactly this platform, so a choice can never send games out of the
+/// library folder or into another system's folder.
+pub fn layout_folder_with(
+    master_root: &Path,
+    platform_id: &str,
+    preferred: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<String, String> {
+    let Some(chosen) = preferred.and_then(|folders| folders.get(platform_id)) else {
+        return layout_folder_in(master_root, platform_id);
+    };
+    let mut parts = Path::new(chosen).components();
+    let plain = matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    let reads_as_this_platform = crate::platform::detect::platform_for_folder_name(chosen)
+        .is_some_and(|platform| platform.id == platform_id);
+    if plain && reads_as_this_platform {
+        Ok(chosen.clone())
+    } else {
+        Err(format!(
+            "the chosen folder ({chosen}) is not one EmuWiz reads as this system; choose another"
+        ))
+    }
 }
 
 /// The folder under `master_root` that holds `platform_id` games: an existing
@@ -187,7 +222,12 @@ fn plan_reporting_with(
     if stop() {
         return None;
     }
-    super::disc_sets::settle(&sets, request.master_root, &mut entries);
+    super::disc_sets::settle(
+        &sets,
+        request.master_root,
+        request.preferred_folders,
+        &mut entries,
+    );
     progress.phase("Checking destination conflicts", "files", None);
     detect_collisions(request.master_root, &mut entries);
     super::disc_sets::hold_disc_sets_together(&mut entries);
@@ -476,7 +516,7 @@ fn plan_entry_from(
     // platform folder at all.
     let layout_folder = match mode {
         OrganisationMode::RenameInPlace => None,
-        _ => match layout_folder_in(request.master_root, &platform) {
+        _ => match layout_folder_with(request.master_root, &platform, request.preferred_folders) {
             Ok(folder) => Some(folder),
             Err(reason) => return blocked(&reason),
         },

@@ -16,6 +16,10 @@ use super::RommTitles;
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ExternalListing {
     by_game: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// ES-DE's own folder for a platform whose proposed folder ES-DE does
+    /// not read: platform id to (ES-DE's name for the system, folder name).
+    /// Offered as a one-click choice in the preview; never applied here.
+    pub(crate) es_de_choices: BTreeMap<String, (String, String)>,
 }
 
 impl ExternalListing {
@@ -115,6 +119,18 @@ impl ExternalListing {
                 continue;
             }
             if let Some((fullname, alternative)) = es_de::es_de_alternative(&systems, folder) {
+                // A choice is offered only for a folder beside the proposed
+                // one whose name EmuWiz reads as one platform.
+                if alternative.parent() == folder.parent()
+                    && let Some(name) = alternative.file_name().and_then(|name| name.to_str())
+                    && let Some(platform) =
+                        archivefs_core::platform::detect::platform_for_folder_name(name)
+                {
+                    self.es_de_choices.insert(
+                        platform.id.to_string(),
+                        (fullname.to_string(), name.to_string()),
+                    );
+                }
                 self.add(
                     game,
                     format!(
@@ -208,7 +224,7 @@ const ES_DE_FOLLOWS: &str = "updated to the new names unless ES-DE may be open, 
 const ES_DE_ARTWORK: &str = "ES-DE artwork ";
 /// A proposed folder ES-DE does not read, with the one it reads instead.
 const ES_DE_FOLDER: &str = "ES-DE does not read ";
-const ES_DE_FOLDER_CHOICE: &str = "Your folder is kept; ES-DE will not show these games there, and their ES-DE entries and artwork stay where they are. To use ES-DE's folder instead, create it before you preview again: Organise uses an existing folder it recognises for the platform. ES-DE's settings are not changed.";
+const ES_DE_FOLDER_CHOICE: &str = "Your folder is kept; ES-DE will not show these games there, and their ES-DE entries and artwork stay where they are. To use ES-DE's folder instead, press the button below; the preview is made again and nothing moves until you apply. ES-DE's settings are not changed.";
 const ARTWORK_FOLLOWS: &str = "renamed with the game, and moved with it to another system ES-DE has, unless ES-DE may be open; never overwritten";
 
 /// The heading above [`ExternalListing::lines`]: each line says whether

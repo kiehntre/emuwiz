@@ -2825,6 +2825,53 @@ impl MameReconstructionPanel {
         });
     }
 
+    /// History's Undo for one arcade rebuild or repair: opens this page's own
+    /// typed confirmation for it. False when Undo cannot be offered.
+    pub(super) fn begin_history_undo(&mut self, transaction_id: &str) -> bool {
+        let actionable = self
+            .history
+            .iter()
+            .find(|transaction| transaction.transaction_id == transaction_id)
+            .is_some_and(undo_actionable);
+        if !actionable || self.is_busy() {
+            return false;
+        }
+        self.undo_pending = Some(transaction_id.to_string());
+        self.confirmation.clear();
+        self.notice = None;
+        true
+    }
+
+    /// Draws this page's own Undo confirmation (the typed phrase and the same
+    /// Undo start) on History. Returns false once it was cancelled or the
+    /// Undo has ended; the outcome is then in [`Self::history_undo_result`].
+    pub(super) fn show_history_undo(
+        &mut self,
+        ui: &mut egui::Ui,
+        transaction: &RenameTransaction,
+    ) -> bool {
+        self.poll();
+        if self.undo_pending.as_deref() != Some(transaction.transaction_id.as_str()) {
+            return false;
+        }
+        let busy = self.is_busy();
+        if busy {
+            ui.label("Undoing… this window closes when it has finished.");
+        }
+        self.show_undo_controls(ui, transaction, busy);
+        true
+    }
+
+    /// What the last Undo did, in this page's own words.
+    pub(super) fn history_undo_result(&self) -> Option<String> {
+        self.notice.as_ref().map(|notice| {
+            std::iter::once(notice.headline.clone())
+                .chain(notice.lines.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(". ")
+        })
+    }
+
     fn show_undo_controls(
         &mut self,
         ui: &mut egui::Ui,

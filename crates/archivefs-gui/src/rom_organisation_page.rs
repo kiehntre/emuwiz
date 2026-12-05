@@ -154,6 +154,9 @@ pub(crate) struct RomOrganisationPageState {
     /// Which RetroArch playlists, ES-DE gamelists and RomM records list the
     /// previewed games (read at Preview; display only).
     external_listing: external::ExternalListing,
+    /// The person's own folder choice per platform (platform id to a folder
+    /// name in the library folder), from the preview's one-click choice.
+    preferred_folders: std::collections::BTreeMap<String, String>,
 }
 
 /// Result rows drawn per page. The rest of a large preview is never laid out.
@@ -303,6 +306,7 @@ impl RomOrganisationPageState {
             plan_page: 0,
             include_hidden_rows: false,
             external_listing: Default::default(),
+            preferred_folders: Default::default(),
         }
     }
 }
@@ -806,6 +810,8 @@ impl RomOrganisationPageState {
                 candidates: &candidates,
                 generation: self.plan_generation,
                 unknown_folder: None,
+                preferred_folders: (!self.preferred_folders.is_empty())
+                    .then_some(&self.preferred_folders),
                 link_target_roots: link_roots.as_deref(),
             },
             cancel,
@@ -874,6 +880,7 @@ impl RomOrganisationPageState {
                 candidates: &evidence.candidates,
                 generation: self.plan_generation,
                 unknown_folder: None,
+                preferred_folders: None,
                 link_target_roots: None,
             },
             &evidence.raw_sha1,
@@ -1442,11 +1449,25 @@ impl RomOrganisationPageState {
         };
         let before = transaction.clone();
         let journal = self.applied_journal.clone();
-        let Some(master_root) = self.effective_root() else {
-            self.applied = Some(transaction);
-            self.error =
-                Some("The organisation folder is not available. Nothing was undone.".into());
-            return;
+        // With no folder configured (a fresh profile, or Undo opened from
+        // History), the folder this transaction recorded when it was applied
+        // may be used, but only after it is verified (owner 2026-12-04):
+        // see `recorded_organisation_root`. Otherwise Undo refuses as before.
+        let master_root = match self.effective_root() {
+            Some(root) => root,
+            None => match recorded_organisation_root(&transaction) {
+                Ok(root) => root,
+                Err(reason) => {
+                    self.applied = Some(transaction);
+                    self.error = Some(format!(
+                        "The organisation folder is not available. Nothing was undone. \
+                         No Game library folder is set, and the folder recorded with this \
+                         change could not be used: {reason}. Set your Game library folder \
+                         on this page, then press Undo again."
+                    ));
+                    return;
+                }
+            },
         };
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         match archivefs_core::dat::rom_organisation::rollback_organisation_transaction(
@@ -2299,6 +2320,93 @@ impl NameChoice {
 
 /// Whether a preview row can be undone. Only rows that change a file are
 /// journalled; every other row leaves the file exactly as it is.
+#[cfg(test)]
+thread_local! {
+    /// Test seam: a real Organisation record needs a catalogue binding the
+    /// journalled test fixtures do not have. With this set, only the
+    /// "is an Organisation record" gate is assumed; every folder, link and
+    /// file-identity check still runs. The gate itself is tested unset.
+    pub(crate) static ASSUME_ORGANISATION_RECORD_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The folder an organisation transaction recorded when it was applied, for
+/// Undo when no folder is configured. Fails closed: the caller refuses the
+/// Undo with the returned reason. The folder is used only when
+///
+/// * the record is an organisation transaction with an absolute, plain path;
+/// * that path is a real directory reached through no symbolic link;
+/// * every path the transaction moved lies inside it, both as written and
+///   after resolving the folders that exist now (no symlink escape);
+/// * every file the transaction moved is still the very same file (device
+///   and inode as journalled), so a different drive mounted at the same
+///   place, or a replaced folder, is refused.
+pub(crate) fn recorded_organisation_root(
+    transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
+) -> Result<PathBuf, &'static str> {
+    use archivefs_core::dat::rename_apply::EntryState;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Component, Path};
+
+    fn plain(path: &Path) -> bool {
+        path.is_absolute()
+            && path
+                .components()
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+    }
+    /// The nearest folder above `path` that exists, with links resolved.
+    fn resolved_parent(path: &Path) -> Option<PathBuf> {
+        path.ancestors()
+            .skip(1)
+            .find_map(|folder| std::fs::canonicalize(folder).ok())
+    }
+
+    #[cfg(test)]
+    let assumed = ASSUME_ORGANISATION_RECORD_FOR_TEST.with(|flag| flag.get());
+    #[cfg(not(test))]
+    let assumed = false;
+    if !assumed && !archivefs_core::dat::rom_organisation::is_organisation_transaction(transaction)
+    {
+        return Err("this change did not record an organisation folder");
+    }
+    let root = PathBuf::from(&transaction.source_scan_root);
+    if !plain(&root) {
+        return Err("the recorded folder is not a full, plain path");
+    }
+    let is_real_folder = std::fs::symlink_metadata(&root).is_ok_and(|found| found.is_dir());
+    if !is_real_folder || std::fs::canonicalize(&root).ok().as_deref() != Some(root.as_path()) {
+        return Err("the recorded folder is missing or is now reached through a link");
+    }
+    let mut proven = 0;
+    for entry in &transaction.entries {
+        for path in [&entry.source_path, &entry.destination_path] {
+            if !plain(path) || !path.starts_with(&root) || path == &root {
+                return Err("a file in this change lies outside the recorded folder");
+            }
+            if !resolved_parent(path).is_some_and(|folder| folder.starts_with(&root)) {
+                return Err("a folder in this change now leads outside the recorded folder");
+            }
+        }
+        if entry.state == EntryState::Applied {
+            let same_file = std::fs::symlink_metadata(&entry.destination_path).is_ok_and(|now| {
+                entry.identity.ino != 0
+                    && now.ino() == entry.identity.ino
+                    && now.dev() == entry.identity.dev
+            });
+            if !same_file {
+                return Err(
+                    "a moved file is no longer the same file (the drive or folder has changed)",
+                );
+            }
+            proven += 1;
+        }
+    }
+    if proven == 0 {
+        return Err("no moved file could be checked against the record");
+    }
+    Ok(root)
+}
+
 pub(crate) fn undo_availability(status: OrganisationStatus) -> &'static str {
     match status {
         OrganisationStatus::Suggested => "Undo: yes, from History after Apply",
@@ -2693,6 +2801,8 @@ fn apply_playing_library_action(
                 state.confirm_apply()
             }
         },
+        PlayingLibraryPageAction::RequestUndo(target) => state.preview_undo_now(target),
+        PlayingLibraryPageAction::CancelUndo => state.cancel_undo(),
         PlayingLibraryPageAction::RollbackLast => state.rollback_last(),
         PlayingLibraryPageAction::SelectEsdePlatform(platform_id) => {
             state.select_esde_platform(Some(platform_id))
@@ -4245,6 +4355,41 @@ fn show_plan(
                 ui.label(format!("• {line}"));
             }
         }
+        let mut chosen = None;
+        for (platform, (fullname, folder)) in &state.external_listing.es_de_choices {
+            if state.preferred_folders.get(platform) != Some(folder)
+                && ui
+                    .button(format!("Use ES-DE's folder ({folder}) for {fullname} games"))
+                    .on_hover_text(
+                        "Makes the preview again with these games going to that folder. Nothing moves until you apply. ES-DE's settings are not changed.",
+                    )
+                    .clicked()
+            {
+                chosen = Some((platform.clone(), folder.clone()));
+            }
+        }
+        if let Some((platform, folder)) = chosen {
+            state.preferred_folders.insert(platform, folder);
+            *page_action = Some(RomOrganisationPageAction::Preview);
+        }
+    }
+    // A choice made above stays visible, with the way back, because the
+    // new preview no longer has anything to say about ES-DE's folder.
+    let mut dropped = None;
+    for (platform, folder) in &state.preferred_folders {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "{} games go to the folder you chose: {folder}.",
+                archivefs_core::platform::display_name_for(platform)
+            ));
+            if ui.button("Use EmuWiz's folder instead").clicked() {
+                dropped = Some(platform.clone());
+            }
+        });
+    }
+    if let Some(platform) = dropped {
+        state.preferred_folders.remove(&platform);
+        *page_action = Some(RomOrganisationPageAction::Preview);
     }
     let applyable = suggested > 0 && approved > 0 && state.sources_complete();
     if widgets::action_button(
