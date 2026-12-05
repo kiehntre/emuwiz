@@ -51,12 +51,6 @@ const DEFAULTS: &str = "defaults";
 pub(super) enum Installation<'a> {
     /// A native RetroArch program.
     Native { executable: &'a Path },
-    /// Flatpak RetroArch, started by `flatpak` from the user installation in
-    /// `user_dir` (`None`: the system installation).
-    Flatpak {
-        flatpak: &'a Path,
-        user_dir: Option<&'a Path>,
-    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,7 +130,7 @@ pub(super) fn measure(installation: &Installation) -> Result<Defaults, String> {
     let text = home
         .to_str()
         .filter(|t| !t.contains([':', ',', '=', '\n']))
-        .ok_or("the disposable folder has a name Flatpak cannot be given")?
+        .ok_or("the disposable folder has a name that cannot be used")?
         .to_string();
     let settings = home.join("probe.cfg");
     fs::OpenOptions::new()
@@ -157,37 +151,6 @@ pub(super) fn measure(installation: &Installation) -> Result<Defaults, String> {
             command.env_clear().args(&retroarch_arguments);
             command
         }
-        Installation::Flatpak { flatpak, user_dir } => {
-            let mut command = Command::new(flatpak);
-            command
-                .env_clear()
-                .arg("run")
-                .arg(if user_dir.is_some() {
-                    "--user"
-                } else {
-                    "--system"
-                })
-                .args([
-                    "--nofilesystem=host:reset",
-                    &format!("--filesystem={text}"),
-                    "--nodevice=all",
-                    "--unshare=network",
-                    "--nosocket=wayland",
-                    "--nosocket=x11",
-                    "--nosocket=pulseaudio",
-                    "--nosocket=session-bus",
-                    // Its Qt companion needs a display unless told otherwise.
-                    "--env=QT_QPA_PLATFORM=offscreen",
-                    crate::emulator_environment::retroarch::FLATPAK_APP_ID,
-                ])
-                .args(&retroarch_arguments);
-            if let Some(user_dir) = user_dir {
-                // HOME is the disposable folder, so the person's own Flatpak
-                // installation is named explicitly.
-                command.env("FLATPAK_USER_DIR", user_dir);
-            }
-            command
-        }
     };
     command
         .env("HOME", &home)
@@ -197,13 +160,12 @@ pub(super) fn measure(installation: &Installation) -> Result<Defaults, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // Only what starting RetroArch needs: the session bus (its GameMode
-    // client stops RetroArch without one) and, for Flatpak, the runtime
-    // folder. No display, no XDG folders: those all follow HOME.
+    // client stops RetroArch without one) and the runtime folder. No
+    // display, no XDG folders: those all follow HOME.
     if let Some(value) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
         command.env("DBUS_SESSION_BUS_ADDRESS", value);
     }
-    // The account's own runtime folder where the system keeps one; Flatpak
-    // cannot start with a folder that is not a real runtime folder.
+    // The account's own runtime folder where the system keeps one.
     let own = PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }));
     if own.is_dir() {
         command.env("XDG_RUNTIME_DIR", own);
@@ -252,7 +214,6 @@ pub(super) fn measure(installation: &Installation) -> Result<Defaults, String> {
 mod tests {
     use super::super::settings_check::{MEASURED_NATIVE_1_21_0, measured};
     use super::*;
-    use std::os::unix::ffi::OsStrExt;
 
     /// A stand-in for a RetroArch program: a shell script.
     fn program(dir: &Path, body: &str) -> PathBuf {
@@ -289,34 +250,16 @@ mod tests {
     }
 
     /// Acceptance on the test machine (owner 2026-12-04: native RetroArch
-    /// 1.21.0 and Flatpak RetroArch 1.22.2): each installed RetroArch,
-    /// measured by this code, gives the values recorded for it. Run by name
-    /// with `--ignored`; it starts both installations.
+    /// 1.21.0): the installed RetroArch, measured by this code, gives the
+    /// values recorded for it. Run by name with `--ignored`; it starts it.
     #[test]
-    #[ignore = "starts the RetroArch installations on the test machine"]
-    fn the_installed_retroarchs_measure_as_recorded() {
-        use super::super::settings_check::MEASURED_FLATPAK_1_22_2;
+    #[ignore = "starts the RetroArch installation on the test machine"]
+    fn the_installed_retroarch_measures_as_recorded() {
         let native = measure(&Installation::Native {
             executable: Path::new("/usr/games/retroarch"),
         })
         .unwrap();
         assert_eq!(native, measured(MEASURED_NATIVE_1_21_0));
-        // Tests run with an isolated HOME; the person's own Flatpak
-        // installation is under their account's home folder.
-        let account_home = unsafe {
-            let entry = libc::getpwuid(libc::geteuid());
-            assert!(!entry.is_null());
-            PathBuf::from(std::ffi::OsStr::from_bytes(
-                std::ffi::CStr::from_ptr((*entry).pw_dir).to_bytes(),
-            ))
-        };
-        let user = account_home.join(".local/share/flatpak");
-        let flatpak = measure(&Installation::Flatpak {
-            flatpak: Path::new("/usr/bin/flatpak"),
-            user_dir: Some(&user),
-        })
-        .unwrap();
-        assert_eq!(flatpak, measured(MEASURED_FLATPAK_1_22_2));
     }
 
     /// No values from a RetroArch that failed or did not save its settings.
