@@ -114,6 +114,12 @@ impl<S: Read + Write> XemuWork<S> {
         }
     }
 
+    /// What names the running xemu build (a Flatpak deployment, or the
+    /// program file's SHA-256).
+    pub fn build(&self) -> &str {
+        &self.build
+    }
+
     /// Whether writes are known to work on this build.
     pub fn verified(&self) -> bool {
         self.verified

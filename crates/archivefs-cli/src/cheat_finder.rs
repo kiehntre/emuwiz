@@ -570,10 +570,8 @@ pub fn run(args: Vec<String>) -> Outcome {
         if !firmware.is_empty() || standalone.pcsx2_config.is_some() {
             return Err("xemu takes its firmware from your own xemu settings".into());
         }
-        if standalone.check_version || standalone.keep_progress {
-            return Err(
-                "--check-version and --keep-progress are not available for xemu yet".into(),
-            );
+        if standalone.keep_progress {
+            return Err("--keep-progress is not available for xemu yet".into());
         }
         let parent = scratch_parent(parent, default_scratch_parent)?;
         catch_stop_signals();
@@ -588,7 +586,15 @@ pub fn run(args: Vec<String>) -> Outcome {
             },
         );
         return match run {
-            Ok(run) => drive(run, mode, commands, json),
+            Ok(mut run) => {
+                if standalone.check_version {
+                    match xemu_session::player::check_build(&mut run) {
+                        Ok(passed) => say(&passed),
+                        Err(why) => say(&why),
+                    }
+                }
+                drive(run, mode, commands, json)
+            }
             Err(f) => {
                 if let Some(closing) = &f.closing {
                     print(closing, json);
