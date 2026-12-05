@@ -1,6 +1,10 @@
 use super::*;
 
 const HOME: &str = "/home/player";
+/// Native RetroArch 1.21.0's own values, as measured.
+fn native() -> Defaults {
+    measured(MEASURED_NATIVE_1_21_0)
+}
 
 /// A composed launch copy as EmuWiz writes it: the person's settings, then
 /// the generated section (save on exit kept on, as their own settings ask).
@@ -54,7 +58,12 @@ video_scale = \"4\"
 }
 
 fn check(end: &str) -> Result<(), String> {
-    equivalent(launch().as_bytes(), end.as_bytes(), Some(Path::new(HOME)))
+    equivalent(
+        launch().as_bytes(),
+        end.as_bytes(),
+        Some(Path::new(HOME)),
+        Some(&native()),
+    )
 }
 
 fn replace(from: &str, to: &str) -> String {
@@ -82,6 +91,7 @@ fn retroarchs_own_rewrite_on_exit_is_accepted() {
         )
         .as_bytes(),
         Some(Path::new(HOME)),
+        Some(&native()),
     )
     .unwrap();
 }
@@ -125,11 +135,13 @@ fn a_changed_critical_setting_is_refused() {
 #[test]
 fn a_missing_or_added_critical_setting_is_refused() {
     let error = check(&replace("savestate_directory = \"~/ra/states\"\n", "")).unwrap_err();
-    assert!(error.contains("savestate_directory is missing"), "{error}");
-    // One the launch did not name may not appear either: its value then was
-    // RetroArch's default, which is not assumed.
+    // A setting the launch named and RetroArch dropped means RetroArch's own
+    // value from then on: here not the launch's folder.
+    assert!(error.contains("savestate_directory changed"), "{error}");
+    // One the launch did not name may come back only as RetroArch's own
+    // measured value for it (owner 2026-12-04); any other value is refused.
     let error = check(&format!("{}savestate_auto_load = \"true\"\n", rewritten())).unwrap_err();
-    assert!(error.contains("savestate_auto_load is missing"), "{error}");
+    assert!(error.contains("savestate_auto_load changed"), "{error}");
 }
 
 #[test]
@@ -187,12 +199,18 @@ fn ambiguous_files_and_values_are_refused() {
         assert!(error.contains(why), "{why}: {error}");
     }
     // "~" cannot be resolved without the launched HOME.
-    let error = equivalent(launch().as_bytes(), rewritten().as_bytes(), None).unwrap_err();
+    let error = equivalent(launch().as_bytes(), rewritten().as_bytes(), None, None).unwrap_err();
     assert!(error.contains("home folder that is not known"), "{error}");
     // Bytes that are not text in a critical setting.
     let mut bytes = rewritten().into_bytes();
     bytes.extend_from_slice(b"savestate_auto_save = \"\xff\"\n");
-    let error = equivalent(launch().as_bytes(), &bytes, Some(Path::new(HOME))).unwrap_err();
+    let error = equivalent(
+        launch().as_bytes(),
+        &bytes,
+        Some(Path::new(HOME)),
+        Some(&native()),
+    )
+    .unwrap_err();
     assert!(
         error.contains("savestate_auto_save is not readable text"),
         "{error}"
@@ -209,7 +227,13 @@ fn without_save_on_exit_no_rewrite_is_expected() {
         "config_save_on_exit = \"true\"",
         "config_save_on_exit = \"false\"",
     );
-    let error = equivalent(launch.as_bytes(), end.as_bytes(), Some(Path::new(HOME))).unwrap_err();
+    let error = equivalent(
+        launch.as_bytes(),
+        end.as_bytes(),
+        Some(Path::new(HOME)),
+        Some(&native()),
+    )
+    .unwrap_err();
     assert!(
         error.contains("did not ask RetroArch to save them on exit"),
         "{error}"
@@ -252,15 +276,329 @@ fn a_bank_1_launch_with_its_own_core_options_copy_is_unchanged_since_launch() {
         "{}core_options_path = \"/tmp/emuwiz-launch-1/retroarch/gambatte-gb-options.cfg\"\nglobal_core_options = \"true\"\nstdin_cmd_enable = \"true\"\n",
         rewritten()
     );
-    equivalent(composed.as_bytes(), end.as_bytes(), Some(Path::new(HOME))).unwrap();
+    equivalent(
+        composed.as_bytes(),
+        end.as_bytes(),
+        Some(Path::new(HOME)),
+        Some(&native()),
+    )
+    .unwrap();
     // RetroArch pointing the core options anywhere else is a change.
     let moved = end.replace(
         "/tmp/emuwiz-launch-1/retroarch/gambatte-gb-options.cfg",
         "/home/player/o.cfg",
     );
     assert!(
-        equivalent(composed.as_bytes(), moved.as_bytes(), Some(Path::new(HOME)))
-            .unwrap_err()
-            .contains("core_options_path")
+        equivalent(
+            composed.as_bytes(),
+            moved.as_bytes(),
+            Some(Path::new(HOME)),
+            Some(&native())
+        )
+        .unwrap_err()
+        .contains("core_options_path")
+    );
+}
+
+/// A settings file that leaves most settings out, as a person may write one.
+fn trimmed() -> String {
+    "\
+video_driver = \"gl\"
+audio_driver = \"null\"
+savefile_directory = \"/home/player/ra/saves\"
+"
+    .into()
+}
+
+/// RetroArch 1.21.0's first rewrite of [`trimmed`] on exit, critical settings
+/// only, as measured on 2026-12-04 (a disposable profile, HOME /home/player,
+/// settings folder ~/.config/retroarch): every left-out setting written with
+/// RetroArch's own value.
+fn trimmed_rewritten() -> String {
+    "\
+apply_cheats_after_load = \"false\"
+apply_cheats_after_toggle = \"false\"
+audio_driver = \"null\"
+auto_overrides_enable = \"true\"
+auto_remaps_enable = \"true\"
+block_sram_overwrite = \"false\"
+cheat_database_path = \"~/.config/retroarch/cheats\"
+config_save_on_exit = \"true\"
+core_options_path = \"\"
+game_specific_options = \"true\"
+global_core_options = \"false\"
+input_remapping_directory = \"~/.config/retroarch/config/remaps\"
+libretro_directory = \"~/.config/retroarch/cores\"
+libretro_info_path = \"~/.config/retroarch/cores\"
+rgui_config_directory = \"~/.config/retroarch/config\"
+save_file_compression = \"false\"
+savefile_directory = \"~/ra/saves\"
+savefiles_in_content_dir = \"false\"
+savestate_auto_load = \"false\"
+savestate_auto_save = \"false\"
+savestate_directory = \"~/.config/retroarch/states\"
+savestate_file_compression = \"true\"
+savestates_in_content_dir = \"false\"
+sort_savefiles_by_content_enable = \"false\"
+sort_savefiles_enable = \"true\"
+sort_savestates_by_content_enable = \"false\"
+sort_savestates_enable = \"true\"
+system_directory = \"~/.config/retroarch/system\"
+systemfiles_in_content_dir = \"false\"
+video_driver = \"gl\"
+"
+    .into()
+}
+
+fn check_trimmed(end: &str, defaults: Option<&Defaults>) -> Result<(), String> {
+    equivalent(
+        trimmed().as_bytes(),
+        end.as_bytes(),
+        Some(Path::new(HOME)),
+        defaults,
+    )
+}
+
+/// Owner 2026-12-04: RetroArch's normal save-on-exit behaviour keeps save
+/// tracking working. A file that does not mention `config_save_on_exit` is
+/// saved on exit (RetroArch's default), and its first rewrite, which writes
+/// every left-out setting with RetroArch's own value, means the same, also
+/// for the S4 value.
+#[test]
+fn a_trimmed_settings_file_and_retroarchs_own_first_rewrite_of_it_mean_the_same() {
+    check_trimmed(&trimmed_rewritten(), Some(&native())).unwrap();
+    let home = Some(Path::new(HOME));
+    let native = native();
+    let defaults = Some(&native);
+    assert_eq!(
+        effective(trimmed().as_bytes(), home, defaults),
+        effective(trimmed_rewritten().as_bytes(), home, defaults)
+    );
+    assert!(effective(trimmed().as_bytes(), home, defaults).is_some());
+    // Every critical setting has a measured value, and the measured rewrite
+    // names each of them.
+    for key in CRITICAL {
+        assert!(native.0.contains_key(*key), "{key}");
+        assert!(
+            trimmed_rewritten()
+                .lines()
+                .any(|line| line.starts_with(&format!("{key} = "))),
+            "{key}"
+        );
+    }
+}
+
+/// The same, where something meaningful changed: still refused.
+#[test]
+fn a_trimmed_settings_file_still_refuses_a_meaningful_change() {
+    for (from, to, key) in [
+        // Where saves go.
+        (
+            "savefile_directory = \"~/ra/saves\"",
+            "savefile_directory = \"~/elsewhere\"",
+            "savefile_directory",
+        ),
+        (
+            "savefiles_in_content_dir = \"false\"",
+            "savefiles_in_content_dir = \"true\"",
+            "savefiles_in_content_dir",
+        ),
+        (
+            "sort_savefiles_by_content_enable = \"false\"",
+            "sort_savefiles_by_content_enable = \"true\"",
+            "sort_savefiles_by_content_enable",
+        ),
+        // A left-out folder setting written with anything but this
+        // installation's measured folder.
+        (
+            "libretro_directory = \"~/.config/retroarch/cores\"",
+            "libretro_directory = \"/usr/lib/x86_64-linux-gnu/libretro\"",
+            "libretro_directory",
+        ),
+        (
+            "cheat_database_path = \"~/.config/retroarch/cheats\"",
+            "cheat_database_path = \"/tmp/cheats\"",
+            "cheat_database_path",
+        ),
+        // Turned off saving on exit during the session.
+        (
+            "config_save_on_exit = \"true\"",
+            "config_save_on_exit = \"false\"",
+            "config_save_on_exit",
+        ),
+    ] {
+        let end = trimmed_rewritten();
+        assert!(end.contains(from), "{from}");
+        let error = check_trimmed(&end.replace(from, to), Some(&native())).unwrap_err();
+        assert!(error.contains(&format!("{key} changed")), "{key}: {error}");
+    }
+    // A setting the launch named and RetroArch's rewrite dropped.
+    let error = check_trimmed(
+        &trimmed_rewritten().replace("savefile_directory = \"~/ra/saves\"\n", ""),
+        Some(&native()),
+    )
+    .unwrap_err();
+    assert!(error.contains("savefile_directory changed"), "{error}");
+    // Without a measurement RetroArch's own values are not known, nothing is
+    // assumed: not even that it saves its settings on exit when the file
+    // leaves that out, and, when the file says so, no left-out setting can
+    // be matched.
+    let error = check_trimmed(&trimmed_rewritten(), None).unwrap_err();
+    assert!(
+        error.contains("did not ask RetroArch to save them on exit"),
+        "{error}"
+    );
+    let saving = format!("{}config_save_on_exit = \"true\"\n", trimmed());
+    let error = equivalent(
+        saving.as_bytes(),
+        trimmed_rewritten().as_bytes(),
+        Some(Path::new(HOME)),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("RetroArch's own value for it is not known"),
+        "{error}"
+    );
+    // Saving on exit turned off in the file itself: no rewrite is expected.
+    let off = format!("{}config_save_on_exit = \"false\"\n", trimmed());
+    let error = equivalent(
+        off.as_bytes(),
+        trimmed_rewritten().as_bytes(),
+        Some(Path::new(HOME)),
+        Some(&native()),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("did not ask RetroArch to save them on exit"),
+        "{error}"
+    );
+}
+
+/// The same trimmed file as Flatpak RetroArch 1.22.2 writes it back: its own
+/// folders are under its sandbox's settings folder.
+fn flatpak_trimmed_rewritten() -> String {
+    trimmed_rewritten().replace(
+        "~/.config/retroarch/",
+        "~/.var/app/org.libretro.RetroArch/config/retroarch/",
+    )
+}
+
+/// Owner 2026-12-04: the defaults come from the selected installation, not
+/// one built-in version. Each installation's own rewrite matches its own
+/// measured values, and only those: another installation's values refuse it,
+/// which a single built-in table would have done for one of the two.
+#[test]
+fn each_installation_is_compared_with_its_own_measured_values() {
+    let flatpak = measured(MEASURED_FLATPAK_1_22_2);
+    check_trimmed(&flatpak_trimmed_rewritten(), Some(&flatpak)).unwrap();
+    check_trimmed(&trimmed_rewritten(), Some(&native())).unwrap();
+    let error = check_trimmed(&flatpak_trimmed_rewritten(), Some(&native())).unwrap_err();
+    assert!(error.contains("changed"), "{error}");
+    let error = check_trimmed(&trimmed_rewritten(), Some(&flatpak)).unwrap_err();
+    assert!(error.contains("changed"), "{error}");
+    let home = Some(Path::new(HOME));
+    assert_eq!(
+        effective(trimmed().as_bytes(), home, Some(&flatpak)),
+        effective(flatpak_trimmed_rewritten().as_bytes(), home, Some(&flatpak))
+    );
+    // A meaningful change is still refused under the Flatpak values.
+    let moved = flatpak_trimmed_rewritten().replace(
+        "savefiles_in_content_dir = \"false\"",
+        "savefiles_in_content_dir = \"true\"",
+    );
+    let error = check_trimmed(&moved, Some(&flatpak)).unwrap_err();
+    assert!(
+        error.contains("savefiles_in_content_dir changed"),
+        "{error}"
+    );
+}
+
+/// Found by real acceptance 2026-12-05: with `XDG_CONFIG_HOME` set, RetroArch
+/// keeps its own folder, and so every default folder, there, and its normal
+/// rewrite on exit made tracking lapse ("cheat_database_path was left out
+/// and this RetroArch's own value for it is not known").
+#[test]
+fn measured_folders_move_with_retroarchs_own_folder() {
+    let elsewhere = "/somewhere/config/retroarch";
+    let rewritten = trimmed_rewritten().replace("~/.config/retroarch", elsewhere);
+    assert_ne!(rewritten, trimmed_rewritten());
+    let moved = native().in_config_folder(Path::new(elsewhere));
+    check_trimmed(&rewritten, Some(&moved)).unwrap();
+    // The values as measured are not this launch's: a real difference.
+    let error = check_trimmed(&rewritten, Some(&native())).unwrap_err();
+    assert!(error.contains("changed"), "{error}");
+    // A folder moved by the person, not by RetroArch, is still a change.
+    let cheats = rewritten.replace(
+        &format!("cheat_database_path = \"{elsewhere}/cheats\""),
+        "cheat_database_path = \"/other/cheats\"",
+    );
+    assert_ne!(cheats, rewritten);
+    let error = check_trimmed(&cheats, Some(&moved)).unwrap_err();
+    assert!(error.contains("cheat_database_path changed"), "{error}");
+    // A folder that is not a full path gives no folder values at all.
+    let unknown = native().in_config_folder(Path::new("relative/retroarch"));
+    let error = check_trimmed(&trimmed_rewritten(), Some(&unknown)).unwrap_err();
+    assert!(error.contains("own value for it is not known"), "{error}");
+}
+
+/// A measurement is used only when it is certainly RetroArch's own rewrite.
+#[test]
+fn a_measurement_is_refused_unless_it_is_certainly_retroarchs_own_rewrite() {
+    let home = Path::new("/tmp/emuwiz-retroarch-defaults-x");
+    // The measuring folder written in full is HOME-relative like `~/`.
+    let full = MEASURED_NATIVE_1_21_0.replace("~/", "/tmp/emuwiz-retroarch-defaults-x/");
+    assert_eq!(
+        Defaults::from_rewrite(full.as_bytes(), home).unwrap(),
+        native()
+    );
+    // RetroArch did not save its settings: nothing was measured.
+    let unsaved = MEASURED_NATIVE_1_21_0.replace("config_save_on_exit = \"true\"\n", "");
+    assert!(Defaults::from_rewrite(unsaved.as_bytes(), home).is_err());
+    for (from, to) in [
+        // A relative folder.
+        (
+            "savefile_directory = \"~/.config/retroarch/saves\"",
+            "savefile_directory = \"saves\"",
+        ),
+        // The measuring folder anywhere but at the start.
+        (
+            "system_directory = \"~/.config/retroarch/system\"",
+            "system_directory = \"/x/tmp/emuwiz-retroarch-defaults-x/system\"",
+        ),
+        // A critical setting given twice, or unreadable.
+        (
+            "block_sram_overwrite = \"false\"",
+            "block_sram_overwrite = \"false\"\nblock_sram_overwrite = \"true\"",
+        ),
+        (
+            "auto_remaps_enable = \"true\"",
+            "auto_remaps_enable = \"tr\"ue\"",
+        ),
+        ("video_driver = \"null\"", "#include \"other.cfg\""),
+    ] {
+        assert!(MEASURED_NATIVE_1_21_0.contains(from), "{from}");
+        let text = MEASURED_NATIVE_1_21_0.replace(from, to);
+        assert!(
+            Defaults::from_rewrite(text.as_bytes(), home).is_err(),
+            "{to}"
+        );
+    }
+    // A critical setting the rewrite leaves out is its empty value.
+    let left_out = MEASURED_NATIVE_1_21_0.replace("core_options_path = \"\"\n", "");
+    assert_eq!(
+        Defaults::from_rewrite(left_out.as_bytes(), home).unwrap(),
+        native()
+    );
+}
+
+/// The measuring settings name no critical setting, so the rewrite holds
+/// RetroArch's own value for every one of them.
+#[test]
+fn the_measuring_settings_name_no_critical_setting() {
+    assert!(
+        values(super::super::defaults_probe::PROBE_SETTINGS.as_bytes())
+            .unwrap()
+            .is_empty()
     );
 }

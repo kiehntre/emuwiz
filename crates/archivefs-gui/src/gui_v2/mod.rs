@@ -140,6 +140,7 @@ mod save_continuity_page;
 mod save_manager;
 mod save_snapshots;
 mod save_state_guidance;
+mod save_tracking;
 mod saves_states;
 mod scan_history;
 #[cfg(test)]
@@ -1093,6 +1094,22 @@ impl App {
             self.saves_states.snapshots.create_job = None;
         }
     }
+    fn start_save_tracking(&mut self, job: save_tracking::Job) {
+        if self.saves_states.tracking.job.is_some() {
+            return;
+        }
+        let label = match job {
+            save_tracking::Job::Confirm { .. } => "Tracking an existing save",
+            save_tracking::Job::Withdraw { .. } => "Taking back a save confirmation",
+        };
+        let id = self
+            .activity
+            .queue(label, Route::Section(Section::Saves), false);
+        self.saves_states.tracking.job = Some(id);
+        if !self.send(id, Command::SaveTracking(job)) {
+            self.saves_states.tracking.job = None;
+        }
+    }
     fn start_card_restore(&mut self, label: &'static str, job: card_restore::Job) {
         if self.saves_states.card_restore.job.is_some() {
             return;
@@ -1141,6 +1158,11 @@ impl App {
         );
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
+        // The person's game choices for states matched by file name: a small
+        // private file, never identity.
+        self.saves_states.state_names = archivefs_core::save_library::state_names::default_path()
+            .map(|path| archivefs_core::save_library::state_names::Associations::load(&path))
+            .unwrap_or_default();
         self.saves_states.error = None;
         if !self.send(
             id,
@@ -2326,6 +2348,8 @@ impl App {
                                 Payload::PersistentStateInventory {
                                     inventory,
                                     cheat_failures,
+                                    adoption_offers,
+                                    adopted,
                                     generation,
                                 } => {
                                     if self.saves_states.job == Some(id) {
@@ -2335,6 +2359,8 @@ impl App {
                                     if generation == self.saves_states.generation {
                                         self.saves_states.inventory = Some(inventory);
                                         self.saves_states.cheat_failures = cheat_failures;
+                                        self.saves_states.tracking.offers = adoption_offers;
+                                        self.saves_states.tracking.adopted = adopted;
                                         self.activity.finish(
                                             id,
                                             "Save locations checked. No files were changed.".into(),
@@ -2363,6 +2389,16 @@ impl App {
                                 Payload::SingleFileRestore(outcome) => {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
+                                    self.settle_save_step(id, message, ok);
+                                }
+                                Payload::SaveTracking(result) => {
+                                    let tracking = &mut self.saves_states.tracking;
+                                    if tracking.job == Some(id) {
+                                        tracking.job = None;
+                                    }
+                                    tracking.message = Some(result.clone());
+                                    let ok = result.is_ok();
+                                    let message = result.unwrap_or_else(|why| why);
                                     self.settle_save_step(id, message, ok);
                                 }
                                 Payload::CardRestore(outcome) => {

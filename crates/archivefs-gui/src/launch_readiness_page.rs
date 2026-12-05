@@ -2637,10 +2637,74 @@ pub(crate) struct RetroArchLaunchState {
     /// dialog result.
     #[cfg(test)]
     pub(crate) pending_cheat_file: Option<PathBuf>,
+    /// The game key and start time of the run being tracked, so the save
+    /// states it writes can be recorded when it ends.
+    run_note: Option<(String, u64)>,
+    /// Records an ended run's save states; `None` is EmuWiz's own record
+    /// folder (and, in tests, nothing).
+    state_recorder: Option<StateRecorder>,
+}
+
+/// Called once with each ended RetroArch run EmuWiz launched.
+pub(crate) type StateRecorder =
+    std::sync::Arc<dyn Fn(archivefs_core::save_library::state_origin::RetroArchRun) + Send + Sync>;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl RetroArchLaunchState {
+    /// The run that just ended: the build, core and game that made any save
+    /// state it wrote are recorded (off this thread), so those states can be
+    /// restored as Verified later. Never fails the launch; with nothing
+    /// recorded a state is simply Unknown.
+    fn record_run(
+        &mut self,
+        facts: &archivefs_core::launch::execution::LaunchCommandFacts,
+        cheats: bool,
+    ) {
+        let Some((game_key, launched)) = self.run_note.take() else {
+            return;
+        };
+        let run = archivefs_core::save_library::state_origin::RetroArchRun {
+            executable: facts.executable.clone(),
+            arguments: facts.arguments.clone(),
+            content: facts.content_path.clone(),
+            game_key: Some(game_key),
+            made_with_cheats: cheats,
+            launched_unix_seconds: launched,
+        };
+        match &self.state_recorder {
+            Some(record) => record(run),
+            #[cfg(not(test))]
+            None => {
+                let profile = facts.profile;
+                std::thread::spawn(move || {
+                    use archivefs_core::save_library::state_origin;
+                    if let (Ok(root), Ok(folder)) = (
+                        state_origin::default_record_root(),
+                        state_origin::retroarch_state_folder(profile),
+                    ) {
+                        let _ =
+                            state_origin::record_retroarch_run(&root, &run, &folder, unix_now());
+                    }
+                });
+            }
+            #[cfg(test)]
+            None => {}
+        }
+    }
 }
 
 #[cfg(test)]
 impl RetroArchLaunchState {
+    /// Hands each ended run to `recorder` instead of recording nothing.
+    pub(crate) fn record_states_with(&mut self, recorder: StateRecorder) {
+        self.state_recorder = Some(recorder);
+    }
+
     /// Run the core-name probe through `probe` instead of re-executing the
     /// current binary (a test binary cannot serve the production probe).
     /// Read cheat sets from `root` instead of EmuWiz's default cheat cache.
@@ -2722,6 +2786,7 @@ impl RetroArchLaunchState {
             },
             RetroArchLaunchStage::Running { mut process, stop } => {
                 if process.poll().is_some() {
+                    self.record_run(&process.command_facts, false);
                     self.tracked = Some((key, RetroArchLaunchStage::exited(process, stop)));
                     true
                 } else {
@@ -2775,6 +2840,10 @@ impl RetroArchLaunchState {
                     let report = session.process_mut().and_then(|p| p.poll());
                     let saves = SaveCheck::of_exit(report);
                     let failure = failure_notice::FailureNotice::of_exit(report);
+                    if let Some(facts) = session.process_mut().map(|p| p.command_facts.clone()) {
+                        // Only a launch that started with cheats gets here.
+                        self.record_run(&facts, true);
+                    }
                     self.tracked = Some((
                         key,
                         RetroArchLaunchStage::ExitedCheats {
@@ -2856,6 +2925,7 @@ impl RetroArchLaunchState {
         }
         self.cheats_left_out = None;
         let key = RetroArchLaunchKey::from_request(&request);
+        self.run_note = Some((request.expected_game_key.clone(), unix_now()));
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let filesystem = HostReadOnlyFilesystem;
@@ -2923,6 +2993,7 @@ impl RetroArchLaunchState {
             return;
         };
         let key = RetroArchLaunchKey::from_request(&request);
+        self.run_note = Some((request.expected_game_key.clone(), unix_now()));
         let probe = self
             .probe
             .clone()
@@ -2948,6 +3019,7 @@ impl RetroArchLaunchState {
         }
         self.cheats_left_out = None;
         let key = RetroArchLaunchKey::from_request(&request);
+        self.run_note = Some((request.expected_game_key.clone(), unix_now()));
         let probe = self
             .probe
             .clone()

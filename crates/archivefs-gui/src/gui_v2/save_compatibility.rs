@@ -846,8 +846,11 @@ mod tests {
             artifact: artifact.clone(),
             explanation: "isolated refreshed witness".into(),
             made_with_cheats: false,
+            adopted: None,
+            continues_adopted: None,
             context: Context {
                 cartridge,
+                container: None,
                 cartridge_identity,
                 executable: artifact.clone(),
                 core: artifact.clone(),
@@ -861,6 +864,8 @@ mod tests {
                         inode: 0,
                     },
                     profile: "Native/User".into(),
+                    effective_settings: None,
+                    also_installed: Vec::new(),
                 },
             },
         });
@@ -1122,8 +1127,11 @@ mod tests {
             artifact: artifact.clone(),
             explanation: "trusted-observation projection fixture only".into(),
             made_with_cheats: false,
+            adopted: None,
+            continues_adopted: None,
             context: Context {
                 cartridge,
+                container: None,
                 cartridge_identity: gold,
                 executable: artifact.clone(),
                 core: artifact.clone(),
@@ -1137,6 +1145,8 @@ mod tests {
                         inode: 0,
                     },
                     profile: "fixture".into(),
+                    effective_settings: None,
+                    also_installed: Vec::new(),
                 },
             },
         });

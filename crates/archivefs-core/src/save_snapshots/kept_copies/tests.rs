@@ -1261,3 +1261,79 @@ fn nothing_is_copied_while_the_game_runs() {
     assert!(to_restore(&g.folders, &backup, &watch).is_err());
     assert_eq!(watch.copied_first.get(), Some(false));
 }
+
+/// Acceptance with the installed FS-UAE (owner 2026-12-05, process identity):
+/// while a real FS-UAE runs, with the kept disk in a drive or not, Backup and
+/// Restore of that kept disk are refused and the disk is unchanged; once
+/// FS-UAE has closed, Restore and Undo work normally. Uses the production
+/// process scan. Run by name with `--ignored` inside a scratch sandbox with
+/// a display; it starts FS-UAE.
+#[test]
+#[ignore = "starts the installed FS-UAE; run by hand in a scratch sandbox"]
+fn kept_disk_restore_waits_for_a_real_fs_uae_to_close() {
+    use crate::memory_card_inventory::restore_guard::ProcScanQuiescence;
+    let real = ProcScanQuiescence::new();
+    for inserted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let folders = Folders {
+            copies: data.join("game-working"),
+            snapshots: data.join("snapshots"),
+            journals: data.join("kept-copy-restores"),
+            status: data.join("kept-copy-backups"),
+            destination: None,
+            automatic: true,
+            keep: 3,
+        };
+        fs::create_dir_all(&data).unwrap();
+        let game = dir.path().join("Game.adf");
+        fs::write(&game, vec![0_u8; 901_120]).unwrap();
+        let copy = play(&folders, &game).unwrap();
+        let mut good = vec![0_u8; 901_120];
+        good[..13].copy_from_slice(b"good progress");
+        fs::write(&copy, &good).unwrap();
+        let folder = copy.parent().unwrap().to_path_buf();
+        let backup = back_up(&folders, &folder, &real).unwrap().snapshot;
+        let mut later = good.clone();
+        later[..14].copy_from_slice(b"later progress");
+        fs::write(&copy, &later).unwrap();
+
+        let mut command = std::process::Command::new("fs-uae");
+        command
+            .arg("--fullscreen=0")
+            .arg("--writable_floppy_images=1");
+        if inserted {
+            command.arg(format!("--floppy_drive_0={}", copy.display()));
+        }
+        let log = fs::File::create(dir.path().join("fs-uae.log")).unwrap();
+        let mut emulator = command
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("fs-uae starts");
+        std::thread::sleep(Duration::from_secs(10));
+        assert!(emulator.try_wait().unwrap().is_none(), "FS-UAE is running");
+        let while_running = back_up(&folders, &folder, &real).map(|_| ());
+        let offered = preview(&folders, &backup, &real).is_ok_and(|p| p.ready());
+        println!(
+            "inserted={inserted}: while FS-UAE runs: backup {while_running:?}, restore offered={offered}"
+        );
+        let unchanged = fs::read(&copy).unwrap() == later;
+        emulator.kill().unwrap();
+        emulator.wait().unwrap();
+        assert!(
+            while_running.is_err(),
+            "inserted={inserted}: backup refused"
+        );
+        assert!(!offered, "inserted={inserted}: restore refused");
+        assert!(unchanged, "inserted={inserted}: the kept disk is unchanged");
+
+        let ready = preview(&folders, &backup, &real).unwrap();
+        assert!(ready.ready(), "inserted={inserted}: {:?}", ready.refusals);
+        let journal = restore(&folders, &backup, &ready, &real).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), good, "inserted={inserted}");
+        undo(&journal, &real).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), later, "inserted={inserted}");
+        println!("inserted={inserted}: after FS-UAE closed: restore and Undo applied");
+    }
+}

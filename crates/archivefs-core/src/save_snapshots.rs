@@ -12,6 +12,8 @@ pub mod tree_restore;
 /// Read-only snapshot history and fail-closed emulator process observation
 /// used by the Blue Saves page.
 pub mod history;
+/// Reading a kept file's bytes for viewing, verified.
+pub mod read;
 
 /// Backup and restore of the private copies games save into.
 pub mod destination;
@@ -251,6 +253,12 @@ pub enum SaveRestoreRefusal {
     MultiFileRestoreNotSupported,
     SharedContainerRestoreNotSupported,
     SaveStateRestoreNotSupported,
+    /// A save state EmuWiz cannot prove compatible either way. It goes back
+    /// only when the person explicitly chose Try restore.
+    SaveStateCompatibilityUnknown(String),
+    /// A save state recorded as made by another emulator build or core. It is
+    /// kept; nothing is written over the current state.
+    SaveStateIncompatible(String),
     EmulatorRunning,
     SaveInUse,
     EmulatorStateUnknown,
@@ -267,6 +275,21 @@ pub enum SaveRestoreRefusal {
 
 impl std::fmt::Display for SaveRestoreRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SaveStateCompatibilityUnknown(reason) => {
+                return write!(
+                    f,
+                    "EmuWiz cannot confirm this save state will load ({reason}); choose Try restore to put it back anyway. Your current state is backed up first, and Undo puts it back"
+                );
+            }
+            Self::SaveStateIncompatible(reason) => {
+                return write!(
+                    f,
+                    "this save state is kept, but it is not put back: {reason}"
+                );
+            }
+            _ => {}
+        }
         let message = match self {
             Self::SnapshotIncomplete => "the snapshot is incomplete",
             Self::SnapshotUnreadable => "the snapshot could not be verified",
@@ -286,6 +309,9 @@ impl std::fmt::Display for SaveRestoreRefusal {
             }
             Self::SaveStateRestoreNotSupported => {
                 "save states require emulator-specific compatibility checks"
+            }
+            Self::SaveStateCompatibilityUnknown(_) | Self::SaveStateIncompatible(_) => {
+                unreachable!("written above")
             }
             Self::EmulatorRunning => "close the emulator before restoring this save",
             Self::SaveInUse => {
@@ -715,6 +741,67 @@ pub fn build_single_file_restore_preflight(
     binding: &SaveTargetBinding,
     quiescence: SaveQuiescenceRequirement,
 ) -> SaveRestorePreflight {
+    single_file_preflight(snapshot, binding, quiescence, None)
+}
+
+/// Whether a save state will load in the emulator that would load it now:
+/// decided by the caller from the state's recorded origin (see
+/// `save_library::state_origin`). Never guessed as compatible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateCompatibility {
+    /// Recorded game state made by the same emulator, the same exact build,
+    /// and for a libretro core the same exact core file.
+    Verified,
+    /// Not proved either way (no record, or not enough recorded), with the
+    /// reason shown to the person.
+    Unknown(String),
+    /// Recorded as made by another emulator, build or core, with the reason.
+    Incompatible(String),
+}
+
+/// What a save-state restore may do: its compatibility, decided now, and
+/// whether the person explicitly chose Try restore for a state of unknown
+/// compatibility. An incompatible state never goes back over the original.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateRestoreGate {
+    pub compatibility: StateCompatibility,
+    pub try_unknown: bool,
+}
+
+impl StateRestoreGate {
+    fn refusal(&self) -> Option<SaveRestoreRefusal> {
+        match &self.compatibility {
+            StateCompatibility::Verified => None,
+            StateCompatibility::Unknown(_) if self.try_unknown => None,
+            StateCompatibility::Unknown(reason) => Some(
+                SaveRestoreRefusal::SaveStateCompatibilityUnknown(reason.clone()),
+            ),
+            StateCompatibility::Incompatible(reason) => {
+                Some(SaveRestoreRefusal::SaveStateIncompatible(reason.clone()))
+            }
+        }
+    }
+}
+
+/// The single-file preflight for a save state. Every check of
+/// [`build_single_file_restore_preflight`] applies unchanged; the save-state
+/// refusal alone is lifted, only as `gate` allows. Anything that is not a
+/// save state is decided exactly as by the generic preflight.
+pub fn build_state_restore_preflight(
+    snapshot: &SaveSnapshot,
+    binding: &SaveTargetBinding,
+    quiescence: SaveQuiescenceRequirement,
+    gate: &StateRestoreGate,
+) -> SaveRestorePreflight {
+    single_file_preflight(snapshot, binding, quiescence, Some(gate))
+}
+
+fn single_file_preflight(
+    snapshot: &SaveSnapshot,
+    binding: &SaveTargetBinding,
+    quiescence: SaveQuiescenceRequirement,
+    state: Option<&StateRestoreGate>,
+) -> SaveRestorePreflight {
     let mut refusals = Vec::new();
     let snapshot_sha256 = snapshot
         .manifest
@@ -753,12 +840,17 @@ pub fn build_single_file_restore_preflight(
             SaveArtifactType::MemoryCard
             | SaveArtifactType::PsMemoryCard
             | SaveArtifactType::DolphinMemoryCard
-            | SaveArtifactType::Vmu => SaveRestoreRefusal::SharedContainerRestoreNotSupported,
-            SaveArtifactType::SaveState => SaveRestoreRefusal::SaveStateRestoreNotSupported,
-            SaveArtifactType::SaveDirectory => SaveRestoreRefusal::MultiFileRestoreNotSupported,
-            artifact_type => SaveRestoreRefusal::UnsupportedArtifactType(artifact_type),
+            | SaveArtifactType::Vmu => Some(SaveRestoreRefusal::SharedContainerRestoreNotSupported),
+            SaveArtifactType::SaveState => match state {
+                None => Some(SaveRestoreRefusal::SaveStateRestoreNotSupported),
+                Some(gate) => gate.refusal(),
+            },
+            SaveArtifactType::SaveDirectory => {
+                Some(SaveRestoreRefusal::MultiFileRestoreNotSupported)
+            }
+            artifact_type => Some(SaveRestoreRefusal::UnsupportedArtifactType(artifact_type)),
         };
-        refusals.push(refusal);
+        refusals.extend(refusal);
     }
     if binding.snapshot_id != snapshot.manifest.snapshot_id
         || binding.target_path != snapshot.manifest.original_save_path
@@ -848,6 +940,29 @@ pub fn apply_single_file_restore_gated(
     options: &SaveRestoreApplyOptions,
     still_safe: &dyn Fn() -> bool,
 ) -> Result<SaveRestoreResult, SaveRestoreError> {
+    apply_single_file(snapshot, preflight, None, options, still_safe)
+}
+
+/// [`apply_single_file_restore_gated`] for a save state: the preflight is
+/// rebuilt with `gate`, whose compatibility the caller decides again now, so
+/// a build that changed since the preview refuses.
+pub fn apply_state_restore_gated(
+    snapshot: &SaveSnapshot,
+    preflight: &SaveRestorePreflight,
+    gate: &StateRestoreGate,
+    options: &SaveRestoreApplyOptions,
+    still_safe: &dyn Fn() -> bool,
+) -> Result<SaveRestoreResult, SaveRestoreError> {
+    apply_single_file(snapshot, preflight, Some(gate), options, still_safe)
+}
+
+fn apply_single_file(
+    snapshot: &SaveSnapshot,
+    preflight: &SaveRestorePreflight,
+    state: Option<&StateRestoreGate>,
+    options: &SaveRestoreApplyOptions,
+    still_safe: &dyn Fn() -> bool,
+) -> Result<SaveRestoreResult, SaveRestoreError> {
     if !preflight.ready() {
         return Err(SaveRestoreError::Refused(
             preflight
@@ -857,10 +972,11 @@ pub fn apply_single_file_restore_gated(
                 .unwrap_or(SaveRestoreRefusal::TargetBindingMismatch),
         ));
     }
-    let current = build_single_file_restore_preflight(
+    let current = single_file_preflight(
         snapshot,
         &preflight.target_binding,
         preflight.quiescence,
+        state,
     );
     if current.snapshot_sha256 != preflight.snapshot_sha256
         || current.target_fingerprint != preflight.target_fingerprint
@@ -1093,15 +1209,19 @@ pub fn list_single_file_restore_receipts(
             };
             let binding = &receipt.target_binding;
             let emulator = binding.emulator.as_deref().unwrap_or_default();
-            // RetroArch SRAM, or Snes9x SRAM or a Snes9x state slot.
+            // The emulators whose closure the guard can prove, and the save
+            // kinds restored for each: RetroArch SRAM and states, Snes9x SRAM
+            // and state slots, FS-UAE states.
             let supported = match binding.artifact_type {
                 SaveArtifactType::Sram => {
                     emulator.eq_ignore_ascii_case("retroarch")
                         || emulator.eq_ignore_ascii_case("snes9x")
                 }
                 SaveArtifactType::SaveState => {
-                    emulator.eq_ignore_ascii_case("snes9x")
-                        && crate::launch::snes9x_saves::is_state_slot(&binding.target_path)
+                    emulator.eq_ignore_ascii_case("retroarch")
+                        || emulator.eq_ignore_ascii_case("fs-uae")
+                        || (emulator.eq_ignore_ascii_case("snes9x")
+                            && crate::launch::snes9x_saves::is_state_slot(&binding.target_path))
                 }
                 _ => false,
             };
