@@ -307,6 +307,8 @@ fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessIn
         blocker.kind == LaunchBlockerKind::RetroArchZippedSaveLocationUnsafe
             && blocker.detail == summary.explanation
     }));
+    // The option whose findings speak for the game (see below).
+    let mut speaking: Option<&LaunchCandidate> = None;
     let mut findings = match input {
         LaunchReadinessInput::IdentityConflicting => diagnosis::single(Cause::IdentityNotConfirmed),
         // Each reason already carries its own wording and next action.
@@ -339,7 +341,10 @@ fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessIn
                         })
                     })
                     .or_else(|| plan.candidates.iter().find(|c| !c.blockers.is_empty()))
-                    .map(findings_for)
+                    .map(|candidate| {
+                        speaking = Some(candidate);
+                        findings_for(candidate)
+                    })
                     .unwrap_or_default()
             }
         }
@@ -363,7 +368,12 @@ fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessIn
         && !zipped_save_refusal
         && let Some(fix) = findings[0].fix
     {
-        summary.primary_action = Some(fix);
+        // "Set up emulator" goes where that emulator's setup is: the
+        // Launch page for Atari800 and Caprice32 (#753 defect 4).
+        summary.primary_action = Some(match (fix, speaking) {
+            (ReadinessAction::SetUpEmulator, Some(candidate)) => setup_action_for(candidate),
+            _ => fix,
+        });
     }
     summary.findings = findings;
 }
