@@ -1146,6 +1146,30 @@ fn a_cheat_session_that_fails_its_closing_check_stays_visible_and_unlabelled() {
     );
 }
 
+/// Real-RetroArch regression (acceptance 2026-12-05): a save made before
+/// tracking, read by the game and written back when it closes, ended the
+/// observed session as "Historical SRAM lacked a complete verified read", so
+/// it was never offered for confirmation. Through the real observer the
+/// session is made before tracking: never complete, no failure, and what
+/// the game wrote is kept as observed.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn an_older_save_read_and_written_back_is_made_before_tracking_not_a_failure() {
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let save = ctx.scope.saves.join("older.srm");
+    fs::write(&save, b"progress from before EmuWiz tracked this game").unwrap();
+    let transcript = observe_named(t.path(), ctx, "historical", Default::default(), "older.srm");
+    assert!(!transcript.complete());
+    assert_eq!(transcript.reason, None);
+    assert!(transcript.unrecorded().contains(&save));
+    assert!(super::capture::made_before_tracking(
+        &transcript,
+        &Default::default()
+    ));
+    current(&transcript.artifacts[&save]).unwrap();
+}
 /// Real-RetroArch regression (stock `~/.config/retroarch`, 2026-12-05): on a
 /// first run RetroArch 1.21.0 fills its settings file in as it starts and
 /// reads it again as it closes. That second read was refused as "differs
