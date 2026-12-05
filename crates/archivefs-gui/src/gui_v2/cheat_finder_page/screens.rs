@@ -517,7 +517,7 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
 const KEPT_PROGRESS_NEXT: &str = "Saves that are waiting for your choice, Undo for the saves \
     that were merged, and the memory card backups are in Save Manager, under Keep Progress.";
 
-fn is_playstation_2(platform: &str) -> bool {
+pub(in crate::gui_v2) fn is_playstation_2(platform: &str) -> bool {
     let platform = platform.to_ascii_lowercase();
     platform == "ps2" || platform.contains("playstation 2") || platform.contains("playstation2")
 }
