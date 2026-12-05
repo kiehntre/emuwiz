@@ -50,7 +50,12 @@ The job waits up to three minutes for the `gitlab/codeql-accel` status to appear
 because the outside scan can only be started once the push exists. With no status
 after that, the native scan runs.
 
-Shown on a throwaway pull request (#771, closed unmerged): a deliberate
-`rust/cleartext-logging` finding, scanned on GitLab and uploaded, turned the
-required `CodeQL` check red about half an hour before the native scan of the same
-commit finished and reported the same alert.
+Not yet proven (#771, closed unmerged): a deliberate `rust/cleartext-logging`
+finding, scanned on GitLab and uploaded, was accepted by GitHub for the pull
+request's merge ref and the alert was open there. The required `CodeQL` check was
+red when first looked at after the upload, but its state before the upload was not
+recorded, its check run is stamped half an hour before the upload, and the native
+scan also ran on that pull request. That an uploaded finding alone blocks the merge
+through this route is therefore unproven. This route must not be merged without a
+controlled test that records the check and the merge state before and after the
+upload, with no native scan involved.
