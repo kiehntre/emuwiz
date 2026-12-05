@@ -552,15 +552,22 @@ fn retroarch_chd_support_unconfirmed(
 ) -> bool {
     platform_id == "PSX"
         && psx_chd_content(content)
-        && !PSX_CHD_CAPABLE_RETROARCH_CORES.contains(&core_stem)
+        && !PSX_CHD_BOOTED_RETROARCH_CORES.contains(&core_stem)
 }
 
-/// RetroArch PlayStation cores known to read CHD: SwanStation is built on
-/// DuckStation and booted CHD discs in a sandboxed smoke test. Every other
-/// RetroArch PSX core (Beetle PSX and its aliased copies) is not on this list
-/// because some distribution builds predate CHD support while their `.info`
-/// still lists `chd`.
+/// The RetroArch PlayStation core preferred for CHD over DuckStation and the
+/// other cores (see `apply_preference`): SwanStation is built on DuckStation
+/// and booted CHD discs in a sandboxed smoke test.
 pub(crate) const PSX_CHD_CAPABLE_RETROARCH_CORES: &[&str] = &["swanstation"];
+
+/// RetroArch PlayStation cores seen to boot a CHD disc, so Play is offered
+/// for one. PCSX ReARMed and SwanStation each booted a CHD disc and a CHD
+/// playlist in the stock Flatpak RetroArch with no BIOS installed (libretro
+/// builds of 2026-12-04). Beetle PSX read the same CHD but stopped at its
+/// missing BIOS, so a boot was not seen and it keeps the warning: some
+/// distribution builds predate CHD support while their `.info` lists `chd`.
+/// This list never changes which route is preferred.
+pub(crate) const PSX_CHD_BOOTED_RETROARCH_CORES: &[&str] = &["swanstation", "pcsx_rearmed"];
 
 fn psx_chd_content(content: &LaunchContentRef) -> bool {
     content.container == Some(LaunchContainerKind::Chd)
@@ -687,8 +694,123 @@ fn retroarch_save_directory_warnings(
     warnings
 }
 
+/// RetroArch PlayStation cores that start a disc only with the BIOS of the
+/// disc's own region. Measured in a stock Flatpak RetroArch with libretro's
+/// builds of 2026-12-04: Beetle PSX and Beetle PSX HW opened a European disc
+/// and stopped at "Firmware is missing: scph5502.bin". PCSX ReARMed and
+/// SwanStation started the same disc with no BIOS at all.
+pub(crate) const PSX_OWN_REGION_BIOS_CORES: &[&str] = &["mednafen_psx", "mednafen_psx_hw"];
+
+/// (region as file names spell it, as shown, its BIOS file).
+const PSX_REGION_BIOS: [(&str, &str, &str); 3] = [
+    ("japan", "Japan", "scph5500.bin"),
+    ("usa", "USA", "scph5501.bin"),
+    ("europe", "Europe", "scph5502.bin"),
+];
+
+/// Index into [`PSX_REGION_BIOS`] of the region a PlayStation serial names.
+fn psx_serial_region(text: &str) -> Option<usize> {
+    let text = text.trim().as_bytes();
+    if text.len() < 5
+        || !text[..4].iter().all(u8::is_ascii_alphabetic)
+        || !(text[4] == b'-' || text[4] == b'_' || text[4].is_ascii_digit())
+    {
+        return None;
+    }
+    match text[..4].to_ascii_uppercase().as_slice() {
+        b"SLPS" | b"SLPM" | b"SCPS" | b"SCPM" | b"SIPS" | b"PAPX" => Some(0),
+        b"SLUS" | b"SCUS" => Some(1),
+        b"SLES" | b"SCES" | b"SLED" | b"SCED" => Some(2),
+        _ => None,
+    }
+}
+
+/// The game's region: from its serial when the identity is one, otherwise
+/// from the region its own file name states. `None` when neither says.
+fn psx_game_region(game_key: &str, content: &LaunchContentRef) -> Option<usize> {
+    psx_serial_region(game_key).or_else(|| {
+        let stem = content.resolved_path.as_deref()?.file_stem()?.to_str()?;
+        let region = crate::media_set::filename_evidence(stem, None)
+            .variant
+            .region?;
+        PSX_REGION_BIOS
+            .iter()
+            .position(|(spelled, ..)| *spelled == region)
+    })
+}
+
+/// A Beetle PSX core is ready only with the BIOS of the game's own region:
+/// another region's BIOS does not start the game. No blocker when every
+/// regional BIOS is installed, when the core's information does not list
+/// them, or when a file's presence could not be judged.
+fn psx_region_bios_blocker(
+    platform_id: &str,
+    core_stem: &str,
+    info: &crate::emulator_environment::retroarch::CoreInfoFinding,
+    game_key: &str,
+    content: &LaunchContentRef,
+) -> Option<LaunchBlocker> {
+    use crate::emulator_environment::retroarch::{CoreInfoFinding, FirmwarePresence};
+    if platform_id != "PSX" || !PSX_OWN_REGION_BIOS_CORES.contains(&core_stem) {
+        return None;
+    }
+    let CoreInfoFinding::Found { firmware, .. } = info else {
+        return None;
+    };
+    let presence = |file: &str| {
+        firmware
+            .iter()
+            .filter(|entry| !entry.optional)
+            .find(|entry| {
+                entry
+                    .path
+                    .as_deref()
+                    .and_then(|path| path.rsplit('/').next())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(file))
+            })
+            .map(|entry| entry.presence)
+    };
+    let found: Vec<Option<FirmwarePresence>> = PSX_REGION_BIOS
+        .iter()
+        .map(|(_, _, file)| presence(file))
+        .collect();
+    if found
+        .iter()
+        .any(|presence| matches!(presence, None | Some(FirmwarePresence::Unknown)))
+        || found
+            .iter()
+            .all(|presence| *presence == Some(FirmwarePresence::PresentUnverified))
+    {
+        return None;
+    }
+    let installed = PSX_REGION_BIOS
+        .iter()
+        .zip(&found)
+        .filter(|(_, presence)| **presence == Some(FirmwarePresence::PresentUnverified))
+        .map(|((_, shown, file), _)| format!("{file} ({shown})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let detail = match psx_game_region(game_key, content) {
+        Some(region) if found[region] == Some(FirmwarePresence::PresentUnverified) => return None,
+        Some(region) => {
+            let (_, shown, file) = PSX_REGION_BIOS[region];
+            format!(
+                "this is a {shown} game and RetroArch core {core_stem} needs the {shown} BIOS for it: {file} is missing. Installed: {installed}, which this core does not use for a {shown} game. Add {file}, or use the PCSX ReARMed or SwanStation core, or DuckStation"
+            )
+        }
+        None => format!(
+            "EmuWiz cannot tell which region this game is from, and RetroArch core {core_stem} needs the BIOS of the game's own region. Installed: {installed}. To play it, add scph5500.bin if it is a Japanese game, scph5501.bin if it is a USA game or scph5502.bin if it is a European game (with all three, every game is ready), or use the PCSX ReARMed or SwanStation core, or DuckStation"
+        ),
+    };
+    Some(LaunchBlocker::new(
+        LaunchBlockerKind::RequiredFirmwareMissing,
+        detail,
+    ))
+}
+
 fn build_retroarch_candidates(
     platform_id: &'static str,
+    game_key: &str,
     content: &LaunchContentRef,
     environment: &RetroArchEnvironmentReport,
     core_hints: &[&'static str],
@@ -735,6 +857,15 @@ fn build_retroarch_candidates(
                 blocker.detail = missing_firmware_detail(&found.info);
                 blocker
             });
+            if firmware_blocker.is_none() {
+                blockers.extend(psx_region_bios_blocker(
+                    platform_id,
+                    &found.core_stem,
+                    &found.info,
+                    game_key,
+                    content,
+                ));
+            }
             blockers.extend(firmware_blocker);
             warnings.extend(firmware_warning);
             if ambiguous {
@@ -1023,6 +1154,7 @@ pub fn build_launch_plan(
     if let Some(platform) = crate::platform::platform_by_id(&resolved.platform_id) {
         candidates.extend(build_retroarch_candidates(
             platform.id,
+            &resolved.game_key,
             content,
             retroarch,
             crate::launch::platform_map::retroarch_launch_core_hints(&resolved.platform_id),

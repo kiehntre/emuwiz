@@ -1279,6 +1279,31 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
             "More than one safe emulator choice is available; choose one explicitly.",
         ));
     }
+    // A RetroArch route that is ready but whose launch request was refused:
+    // the player is told RetroArch's own reason, never that some other
+    // emulator is not installed.
+    if let Some(refusal) = plan
+        .candidates
+        .iter()
+        .filter(preferred)
+        .filter(|candidate| {
+            matches!(candidate.target, LaunchTarget::RetroArchCore { .. })
+                && candidate.retroarch_play_eligible()
+        })
+        .find_map(|candidate| {
+            retroarch_launch_request_checked(plan, candidate, retroarch.as_ref()).err()
+        })
+    {
+        return GamerPlayAction::BlockedTyped(if refusal.installation_problem() {
+            GamerBlocker::for_emulator(
+                GamerBlockerKind::EmulatorSetupIncomplete,
+                "RetroArch",
+                refusal.message(),
+            )
+        } else {
+            GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, refusal.message())
+        });
+    }
     let mut blocker = gamer_blocker_for_plan(plan, *retroarch_scanned, *standalone_scans_complete);
     // The generic plan blocker only says "ineligible". When the shared
     // resolver refused DuckStation, Gamer shows the resolver's own reason and
@@ -4209,7 +4234,13 @@ fn retroarch_launch_request_unexplained(
     if candidate.content.requires_mount {
         return Err(R::NeedsMount);
     }
-    if candidate.content.container != Some(LaunchContainerKind::PlainFile) {
+    // One plain file, or a validated PlayStation CUE/BIN release, which is
+    // handed over as its sheet (owner 2026-12-05). Preflight inspects the
+    // sheet and its tracks again before anything starts.
+    if !matches!(
+        candidate.content.container,
+        Some(LaunchContainerKind::PlainFile | LaunchContainerKind::CueBin)
+    ) {
         return Err(R::NotPlainFile);
     }
     let content_path = candidate
@@ -6175,7 +6206,7 @@ fn gamer_blocker_for_plan(
     }) {
         return GamerBlocker::new(
             GamerBlockerKind::NoSafeEmulator,
-            "The installed RetroArch PlayStation core may not be able to read CHD files, so Play is not offered. Install or set up the SwanStation RetroArch core or DuckStation to play this game.",
+            "The installed RetroArch PlayStation core may not be able to read CHD files, so Play is not offered. Install the PCSX ReARMed or SwanStation RetroArch core, or set up DuckStation, to play this game.",
         );
     }
 

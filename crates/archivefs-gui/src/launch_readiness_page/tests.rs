@@ -3848,6 +3848,71 @@ fn dolphin_profile_guidance_render_retains_unknown_version_and_disables_apply() 
     assert_eq!(report.plan.status,archivefs_core::launch::dolphin_profile_composition::DolphinProfileLaunchStatus::NeedsReview);
 }
 
+// --- PlayStation through RetroArch (owner 2026-12-05) -----------------------
+
+#[test]
+fn a_validated_psx_cue_bin_release_gets_a_retroarch_request() {
+    use archivefs_core::launch::LaunchContainerKind;
+    let mut candidate = ready_candidate();
+    candidate.content = resolved_content("/library/PlayStation/Game.cue");
+    candidate.content.container = Some(LaunchContainerKind::CueBin);
+    let plan = plan_with(vec![candidate.clone()]);
+    let request = retroarch_launch_request_unexplained(&plan, &candidate, None)
+        .unwrap_or_else(|refusal| panic!("{}", refusal.message()));
+    assert_eq!(
+        request.selected_content_path,
+        PathBuf::from("/library/PlayStation/Game.cue")
+    );
+    // Content that is not handed over as one file is still refused.
+    candidate.content.container = Some(LaunchContainerKind::Archive);
+    assert_eq!(
+        retroarch_launch_request_unexplained(&plan, &candidate, None).err(),
+        Some(RetroArchRequestRefusal::NotPlainFile)
+    );
+}
+
+#[test]
+fn a_refused_ready_retroarch_route_shows_its_own_reason_not_a_missing_duckstation() {
+    // The Flatpak RetroArch is ready for this game but cannot be shown a game
+    // lying in a broad location; DuckStation is not installed.
+    let retroarch = flatpak_candidate("/mnt/Game.bin");
+    let mut duckstation = ready_candidate();
+    duckstation.target = LaunchTarget::Standalone {
+        adapter_id: "duckstation",
+        profile_id: "missing".to_string(),
+        profile_path: None,
+    };
+    duckstation.readiness = LaunchReadiness::Blocked;
+    duckstation.preference = CandidatePreference::Undetermined;
+    duckstation.blockers.push(LaunchBlocker::new(
+        LaunchBlockerKind::NoInstallationCandidate,
+        "No DuckStation installation was found",
+    ));
+    let mut input = plan_input(plan_with(vec![retroarch, duckstation]));
+    let LaunchReadinessInput::Plan { retroarch, .. } = &mut input else {
+        unreachable!()
+    };
+    *retroarch = Some(retroarch_launch_context(&flatpak_environment()));
+    let GamerPlayAction::BlockedTyped(blocker) = gamer_play_action(&input) else {
+        panic!("Play must be withheld");
+    };
+    assert_eq!(blocker.emulator.as_deref(), Some("RetroArch"));
+    assert_eq!(blocker.kind, GamerBlockerKind::EmulatorSetupIncomplete);
+    assert!(
+        blocker
+            .detail
+            .starts_with("The Flatpak RetroArch can't start this game: ")
+            && blocker.detail.contains("broad host location"),
+        "{}",
+        blocker.detail
+    );
+    assert!(
+        !blocker.detail.contains("DuckStation"),
+        "{}",
+        blocker.detail
+    );
+}
+
 #[test]
 fn cue_bin_content_goes_only_to_duckstation() {
     use archivefs_core::launch::LaunchContainerKind;
