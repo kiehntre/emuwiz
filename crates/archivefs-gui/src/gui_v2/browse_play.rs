@@ -867,11 +867,12 @@ impl App {
         let Some((_, env)) = &state.env else {
             return;
         };
-        let jobs = state.background.pick(
+        let candidates = state.background.candidates(
             state.visible.iter().filter_map(|id| self.library.game(*id)),
             |game| state.readiness.get(game).is_some(),
         );
-        for mut job in jobs {
+        let mut startable = Vec::with_capacity(candidates.len());
+        for mut job in candidates {
             // Fail closed: with no workflows or no library snapshot the disc
             // set context is unknown, so the game is not answered (yet).
             job.multidisc = self
@@ -882,12 +883,16 @@ impl App {
                 state.background.settle(job.id);
                 continue;
             }
-            // A game whose storage is not answering (or is still being
-            // asked, or already holds as many readers as it may) is left
-            // undecided and picked again later: nothing is read from it.
-            let Some(permit) = crate::storage_gate::permit(&job.archive.absolute_path) else {
-                continue;
-            };
+            startable.push(job);
+        }
+        // A game whose storage is not answering (or is still being asked,
+        // or already holds as many readers as it may) is passed by and
+        // offered again later: nothing is read from it, and the games after
+        // it still get their turn.
+        let admitted = state.background.admit(startable, |job| {
+            crate::storage_gate::permit(&job.archive.absolute_path)
+        });
+        for (job, permit) in admitted {
             state.background.spawn(env, job, context.clone(), permit);
         }
     }
