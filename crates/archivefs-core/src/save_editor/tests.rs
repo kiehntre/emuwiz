@@ -13,7 +13,7 @@ fn number(value: u64) -> Value {
     Value::Number(value)
 }
 
-fn red() -> Vec<u8> {
+pub(super) fn red() -> Vec<u8> {
     let mut save = vec![0u8; 0x8000];
     put(&mut save, 0x2598, &[0x80, 0x92, 0x87, 0x50]);
     put(&mut save, 0x25F6, &[0x81, 0x50]);
@@ -1788,7 +1788,9 @@ fn values_not_seen_in_a_game_are_marked_and_need_acceptance() {
     for (id, bytes, ..) in all() {
         let document = open(bytes).unwrap();
         let fields = document.fields();
-        for pattern in (document.format.unseen().iter()).chain(document.format.partly().0) {
+        for pattern in
+            (document.format.get().unseen().iter()).chain(document.format.get().partly().0)
+        {
             let one = |id: &str| !seen_in(&[*pattern], id);
             assert!(
                 pattern.starts_with("bag.")
