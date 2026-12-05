@@ -3495,7 +3495,6 @@ const XBOX360_DISC_XEX_PREFIX_BYTES: usize = 1024 * 1024;
 /// offsets), then reuses [`inspect_xex_header`] unchanged on a bounded
 /// prefix. Nothing is extracted and the file name is never consulted.
 fn inspect_direct_xbox360_disc(report: &mut GameIdentityReport, trusted: &TrustedRoots) {
-    report.format = IdentityImageFormat::XboxDiscImage;
     let mut file = match open_read_only_regular(&report.archive_path, trusted) {
         Ok(file) => file,
         Err(message) => {
@@ -3523,6 +3522,9 @@ fn inspect_direct_xbox360_disc(report: &mut GameIdentityReport, trusted: &Truste
             return;
         }
     };
+    // Only now is this known to be an Xbox 360 disc image: a foreign image
+    // that merely carries the `.iso` name stays `Unsupported`.
+    report.format = IdentityImageFormat::XboxDiscImage;
     let prefix = match crate::xdvdfs_traversal::read_file_prefix_in_disc_image(
         &mut file,
         "default.xex",
@@ -13404,9 +13406,7 @@ mod tests {
         let as_xbox360 = inspect_catalogued_game_identity(&path, Some("Xbox 360"));
         assert_eq!(as_xbox360.verified_xbox_title_id(), None);
         assert_eq!(as_xbox360.verified_xex_title_id(), None);
-        // An Xbox 360 disc image is read for /default.xex; this original-Xbox
-        // disc has none, so nothing is verified.
-        assert_eq!(as_xbox360.format, IdentityImageFormat::XboxDiscImage);
+        assert_eq!(as_xbox360.format, IdentityImageFormat::Unsupported);
     }
 
     // Xbox 360 disc images and Arcade / Games on Demand content packages.
