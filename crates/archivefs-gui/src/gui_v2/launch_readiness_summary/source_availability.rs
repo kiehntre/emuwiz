@@ -303,8 +303,10 @@ impl SourceCheck {
     }
 
     /// The answer a Play pressed at `asked` may start on: one taken no
-    /// earlier than shortly before the press. An older one is asked again,
-    /// and the card says Checking meanwhile.
+    /// earlier than shortly before the press. An older one is asked again.
+    /// The older answer stays on the card meanwhile, so the button that was
+    /// pressed stays as it is (and keeps the focus), the one press is
+    /// enough, and pressing again while it waits asks nothing more.
     pub(crate) fn fresh_for_play(
         &mut self,
         path: &Path,
@@ -324,7 +326,14 @@ impl SourceCheck {
         {
             return Answer::Known(result.clone());
         }
-        self.result = None;
+        if self
+            .result
+            .as_ref()
+            .is_some_and(|(result, _)| !result.availability.playable())
+        {
+            // A refusal from before is not kept on the card while asking.
+            self.result = None;
+        }
         self.start(repaint);
         Answer::Pending
     }
@@ -542,6 +551,63 @@ pub(crate) mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 3);
     }
 
+    /// One press is enough: while Play's own check is out, the card keeps
+    /// its answer (so its button stays on and focused), pressing again
+    /// asks nothing more, and the new answer is the one Play starts on.
+    #[test]
+    fn a_play_press_on_an_aged_answer_keeps_the_card_and_asks_once() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        let prober: Prober = Arc::new(move |_: &Path| {
+            if seen.fetch_add(1, Ordering::SeqCst) > 0 {
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            }
+            result(Availability::Available)
+        });
+        let mut check = SourceCheck::with_prober(prober);
+        let path = Path::new("/remote/a.zip");
+        assert!(matches!(settle(&mut check, path), Answer::Known(_)));
+        let context = egui::Context::default();
+        // Pressed well after that answer.
+        let pressed = Instant::now() + FRESH_FOR_PLAY + Duration::from_secs(1);
+        assert_eq!(
+            check.fresh_for_play(path, pressed, &context),
+            Answer::Pending
+        );
+        // Pressed again and again while it waits; the card is drawn too.
+        for _ in 0..20 {
+            assert_eq!(
+                check.fresh_for_play(path, pressed, &context),
+                Answer::Pending
+            );
+            assert!(
+                matches!(check.poll(path, Some(&context)), Answer::Known(r) if r.availability.playable()),
+                "the card lost its answer while Play was checking"
+            );
+        }
+        let until = Instant::now() + Duration::from_secs(10);
+        while count.load(Ordering::SeqCst) < 2 {
+            assert!(Instant::now() < until, "the press did not ask");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        release.send(()).unwrap();
+        // The new answer is taken (its time is past the press's allowance
+        // only in this test's shifted clock, so it is read through poll).
+        let until = Instant::now() + Duration::from_secs(10);
+        while check.in_flight.is_some() {
+            assert!(Instant::now() < until, "no answer");
+            check.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            2,
+            "pressing again asked again"
+        );
+    }
+
     #[test]
     fn play_takes_an_answer_from_the_press_not_an_old_one() {
         let (prober, count) = counted(Availability::Available);
@@ -555,10 +621,9 @@ pub(crate) mod tests {
             Answer::Known(_)
         ));
         assert_eq!(count.load(Ordering::SeqCst), 1);
-        // Pressed long after the look: asked again, Checking meanwhile.
+        // Pressed long after the look: asked again; Play waits for it.
         let later = Instant::now() + FRESH_FOR_PLAY + Duration::from_secs(1);
         assert_eq!(check.fresh_for_play(path, later, &context), Answer::Pending);
-        assert_eq!(check.poll(path, None), Answer::Pending);
         let until = Instant::now() + Duration::from_secs(10);
         while count.load(Ordering::SeqCst) < 2 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
