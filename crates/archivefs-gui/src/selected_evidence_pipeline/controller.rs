@@ -70,10 +70,25 @@ impl ArchiveFsApp {
             // terminate after bounded member evidence, so neither path can
             // hold back the visible identity.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                selected_evidence_page::gather_selected_evidence_fast(
-                    &path,
-                    platform_hint.as_deref(),
-                )
+                // Read once for an unchanged file: selecting the same game
+                // again reads nothing of it (held against its size, time
+                // and, on local disks, inode). A failure is not held.
+                crate::storage_gate::watch()
+                    .found_waiting_ok(
+                        "selected-evidence-fast",
+                        &path,
+                        crate::storage_gate::also(&platform_hint),
+                        |path| {
+                            selected_evidence_page::gather_selected_evidence_fast(
+                                path,
+                                platform_hint.as_deref(),
+                            )
+                        },
+                    )
+                    .map(|report| (*report).clone())
+                    .map_err(|error| {
+                        error.unwrap_or_else(|| "its storage did not answer".to_string())
+                    })
             }))
             .unwrap_or_else(|_| {
                 Err(
