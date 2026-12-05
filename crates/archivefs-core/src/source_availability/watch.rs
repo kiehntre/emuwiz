@@ -130,6 +130,13 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 type Work = Box<dyn FnOnce() + Send>;
 type Remembered = Arc<dyn Any + Send + Sync>;
 
+/// What a job found: its answer, or why the file could not be used.
+pub type JobAnswer = Arc<Result<Vec<u8>, String>>;
+
+/// One remembered answer: the other evidence it was found with, the file's
+/// change evidence, the answer, and when it was found.
+type Found = (u64, ChangeEvidence, Remembered, Instant);
+
 /// Read in place, as before: on this computer's own disks, or on no mount
 /// that is not (a name missing from a local folder, a path that is not
 /// absolute). Looking such a path up was already answered by local storage.
@@ -165,7 +172,7 @@ struct State {
     checking: HashSet<Option<u64>>,
     /// What a job found, by its kind and file, against the evidence it was
     /// found under.
-    found: HashMap<(&'static str, PathBuf), (u64, ChangeEvidence, Remembered, Instant)>,
+    found: HashMap<(&'static str, PathBuf), Found>,
     working: HashSet<(&'static str, PathBuf)>,
     /// Each file's own last probe, and when it finished.
     probes: HashMap<PathBuf, (ProbeResult, Instant)>,
@@ -634,7 +641,7 @@ impl StorageWatch {
         name: &'static str,
         arguments: &[&str],
         path: &Path,
-    ) -> Held<Bounded<Arc<Result<Vec<u8>, String>>>> {
+    ) -> Held<Bounded<JobAnswer>> {
         let place = self.place(path);
         let facts = match self.stat(path, true) {
             Held::Pending => return Held::Pending,
@@ -699,14 +706,32 @@ impl StorageWatch {
         arguments: &[&str],
         path: &Path,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Bounded<Arc<Result<Vec<u8>, String>>> {
+    ) -> Bounded<JobAnswer> {
+        self.job_waiting_if(name, arguments, path, cancel, |_, _, _| true)
+    }
+
+    /// [`job_waiting`](Self::job_waiting) for an answer that must not be
+    /// handed over on unchanged size and times alone. A held answer is used
+    /// only when `still` agrees: it is given the held answer, the file's
+    /// facts as asked just now, and whether the file is on this computer's
+    /// own disks. Otherwise the job runs again and its new answer is held.
+    pub fn job_waiting_if(
+        &self,
+        name: &'static str,
+        arguments: &[&str],
+        path: &Path,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        still: impl FnOnce(&Result<Vec<u8>, String>, &FileFacts, bool) -> bool,
+    ) -> Bounded<JobAnswer> {
         let place = self.place(path);
         let facts = match self.stat_waiting(path, true) {
             Bounded::Answered(facts) => facts,
             other => return other.map(|_| unreachable!()),
         };
         let (key, also, evidence) = self.job_key(name, arguments, path, &place, &facts);
-        if let Some(found) = self.job_held(&key, also, &evidence) {
+        if let Some(found) = self.job_held(&key, also, &evidence)
+            && still(&found, &facts, in_place(&place))
+        {
             return Bounded::Answered(found);
         }
         let place = if in_place(&place) { LOCAL } else { place };
@@ -737,7 +762,7 @@ impl StorageWatch {
         key: &(&'static str, PathBuf),
         also: u64,
         evidence: &ChangeEvidence,
-    ) -> Option<Arc<Result<Vec<u8>, String>>> {
+    ) -> Option<JobAnswer> {
         let state = self.state();
         let (held_also, held_evidence, found, _) = state.found.get(key)?;
         (*held_also == also && held_evidence == evidence)
@@ -758,7 +783,7 @@ impl StorageWatch {
         key: (&'static str, PathBuf),
         also: u64,
         evidence: ChangeEvidence,
-    ) -> Bounded<Arc<Result<Vec<u8>, String>>> {
+    ) -> Bounded<JobAnswer> {
         let answer = self
             .0
             .prober

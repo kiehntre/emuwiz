@@ -189,6 +189,10 @@ fn stop_reader(child: &mut Child) {
 /// Readers started and not yet ended, per mount (its mount-table id; `None`
 /// for a path on no listed non-local mount). One for the whole process, so
 /// every prober counts against the same caps.
+/// One reader inside this process: its mount, when it is overdue, and
+/// whether it has been counted as overdue.
+type Watched = (Option<u64>, Instant, bool);
+
 #[derive(Debug, Default)]
 struct Ledger {
     mounts: Mutex<HashMap<Option<u64>, Count>>,
@@ -196,7 +200,7 @@ struct Ledger {
     health: Mutex<HashMap<Option<u64>, Health>>,
     /// Readers inside this process, by permit: their mount and when each
     /// is overdue.
-    watched: Mutex<HashMap<u64, (Option<u64>, Instant, bool)>>,
+    watched: Mutex<HashMap<u64, Watched>>,
     next_permit: std::sync::atomic::AtomicU64,
 }
 
@@ -382,6 +386,9 @@ pub struct FileFacts {
     pub size: u64,
     /// Seconds and nanoseconds since the epoch, when the storage says.
     pub modified: Option<(i64, u32)>,
+    /// When the file's content or attributes last changed (ctime), which a
+    /// tool cannot set back the way it can the modification time.
+    pub changed: Option<(i64, u32)>,
     pub inode: u64,
     pub device: u64,
 }
@@ -419,15 +426,18 @@ impl FileFacts {
     }
 
     /// What a remembered answer about the file's content is held against:
-    /// a file whose evidence is unchanged is not read again. Size and
-    /// modification time everywhere; inode and device too on this
-    /// computer's own disks (a FUSE mount may hand out a new inode number
-    /// for an unchanged file).
+    /// a file whose evidence is unchanged is not read again. Size,
+    /// modification time and change time everywhere; inode and device too
+    /// on this computer's own disks (a FUSE mount may hand out a new inode
+    /// number for an unchanged file). Storage that makes its change time up
+    /// from the modification time cannot show a same-length rewrite with
+    /// the modification time put back.
     pub fn change_evidence(&self, storage: Storage) -> ChangeEvidence {
         let stable = storage == Storage::Local;
         ChangeEvidence {
             size: self.size,
             modified: self.modified,
+            changed: self.changed,
             inode: stable.then_some((self.inode, self.device)),
         }
     }
@@ -447,6 +457,7 @@ impl FileFacts {
             },
             size: metadata.len(),
             modified: Some((metadata.mtime(), metadata.mtime_nsec() as u32)),
+            changed: Some((metadata.ctime(), metadata.ctime_nsec() as u32)),
             inode: metadata.ino(),
             device: metadata.dev(),
         }
@@ -457,6 +468,7 @@ impl FileFacts {
 pub struct ChangeEvidence {
     pub size: u64,
     pub modified: Option<(i64, u32)>,
+    pub changed: Option<(i64, u32)>,
     pub inode: Option<(u64, u64)>,
 }
 
@@ -1663,7 +1675,8 @@ fn said(bytes: &[u8]) -> Said {
     said
 }
 
-/// `<kind> <size> <seconds> <nanoseconds> <inode> <device>`.
+/// `<kind> <size> <seconds> <nanoseconds> <inode> <device> <changed seconds>
+/// <changed nanoseconds>`.
 fn parse_facts(text: &str) -> Option<FileFacts> {
     let mut words = text.split(' ');
     let kind = match words.next()? {
@@ -1677,8 +1690,13 @@ fn parse_facts(text: &str) -> Option<FileFacts> {
         kind,
         size: words.next()?.parse().ok()?,
         modified: Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?)),
+        changed: None,
         inode: words.next()?.parse().ok()?,
         device: words.next()?.parse().ok()?,
+    };
+    let facts = FileFacts {
+        changed: Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?)),
+        ..facts
     };
     words.next().is_none().then_some(facts)
 }
@@ -1880,8 +1898,9 @@ fn say_facts(path: &Path, follow: bool) -> Result<(), String> {
         FileKind::Other => "other",
     };
     let (seconds, nanos) = facts.modified.unwrap_or_default();
+    let (changed, changed_nanos) = facts.changed.unwrap_or_default();
     say(&format!(
-        "stat {kind} {} {seconds} {nanos} {} {}",
+        "stat {kind} {} {seconds} {nanos} {} {} {changed} {changed_nanos}",
         facts.size, facts.inode, facts.device
     ))
 }
@@ -1895,9 +1914,8 @@ fn say_names(path: &Path, max: usize) -> Result<(), String> {
         Err(_) => return say("unreadable"),
     };
     let mut names = Vec::new();
-    let mut count = 0;
     let budget = max * LIST_BYTES_PER_NAME;
-    for entry in entries {
+    for (count, entry) in entries.enumerate() {
         let Ok(entry) = entry else {
             return say("unreadable");
         };
@@ -1908,7 +1926,6 @@ fn say_names(path: &Path, max: usize) -> Result<(), String> {
         }
         names.extend_from_slice(name.as_bytes());
         names.push(0);
-        count += 1;
     }
     say_content(&names)
 }

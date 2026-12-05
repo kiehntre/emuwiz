@@ -33,6 +33,8 @@ type Classifier = fn(&Path) -> Storage;
 /// answering (by any reader, on any page); asks nothing.
 type MountAnswer = fn(&Path) -> Option<String>;
 
+/// Unit tests ask nothing of the shared watch (see `SourceCheck::default`).
+#[cfg(not(test))]
 fn shared_mount_answer(path: &Path) -> Option<String> {
     crate::storage_gate::watch().unavailable(path)
 }

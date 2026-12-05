@@ -91,15 +91,13 @@ fn facts_and_content_come_off_the_calling_thread_and_an_unchanged_file_is_read_o
         );
     }
     assert_eq!(watch.jobs_run(), 1);
-    // A changed file is.
-    fs::write(&file, b"second, longer").unwrap();
+    // A changed file is, though its length is the same: the answer is
+    // counted by reads here, since the length cannot show it.
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&file, b"again").unwrap();
     let until = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Held::Known(Bounded::Answered(size)) = watch.found("size", &file, 0, size_of)
-            && *size == 14
-        {
-            break;
-        }
+    while watch.jobs_run() < 2 {
+        let _ = watch.found("size", &file, 0, size_of);
         assert!(
             Instant::now() < until,
             "the changed file was not read again"
@@ -112,7 +110,71 @@ fn facts_and_content_come_off_the_calling_thread_and_an_unchanged_file_is_read_o
         settle(|| watch.found("size", &file, 1, size_of))
             .answered()
             .as_deref(),
-        Some(&14)
+        Some(&5)
+    );
+    assert_eq!(watch.jobs_run(), 3);
+    assert_eq!(watch.readers(), 0);
+}
+
+fn first_byte(path: &Path) -> u8 {
+    fs::read(path).unwrap()[0]
+}
+
+/// Waits until the watch hands over `want` as the file's first byte.
+fn until_first_byte(watch: &StorageWatch, file: &Path, want: u8, why: &str) {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Held::Known(Bounded::Answered(byte)) = watch.found("first", file, 0, first_byte)
+            && *byte == want
+        {
+            return;
+        }
+        assert!(Instant::now() < until, "{why}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The length never changes here, so a remembered answer held against the
+/// length alone would be handed over for the rewritten file each time.
+#[test]
+fn a_same_length_rewrite_is_read_again_even_with_its_modification_time_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("disk.adf");
+    fs::write(&file, b"first").unwrap();
+    let written = fs::metadata(&file).unwrap().modified().unwrap();
+    let watch = watch(Path::new("/nowhere"), Duration::from_secs(30));
+    until_first_byte(&watch, &file, b'f', "the file was not read");
+    assert_eq!(watch.jobs_run(), 1);
+
+    // Rewritten in place to the same length: a new modification time.
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&file, b"other").unwrap();
+    until_first_byte(
+        &watch,
+        &file,
+        b'o',
+        "a same-length rewrite was not read again",
+    );
+    assert_eq!(watch.jobs_run(), 2);
+
+    // Rewritten again and its modification time put back, as a patcher or a
+    // copy that keeps timestamps does. Only the change time tells.
+    std::thread::sleep(Duration::from_millis(50));
+    let before = fs::metadata(&file).unwrap().modified().unwrap();
+    fs::write(&file, b"third").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(before)
+        .unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), before);
+    assert_ne!(before, written);
+    until_first_byte(
+        &watch,
+        &file,
+        b't',
+        "a rewrite with its modification time put back was not read again",
     );
     assert_eq!(watch.jobs_run(), 3);
     assert_eq!(watch.readers(), 0);
