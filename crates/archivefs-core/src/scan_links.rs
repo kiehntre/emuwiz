@@ -807,6 +807,201 @@ pub fn may_go_online(row_path: &Path, configured_sources: &[PathBuf]) -> bool {
     LinkResolver::live(None)
         .resolve_path(row_path)
         .is_some_and(|real| !runs_through_link(&real) && inside(&real))
+        || OnlineLinkGrants::load().allows(row_path)
+}
+
+/// [`may_go_online`] against a given set of authorised links (for a caller
+/// that asks about many rows, and for tests).
+pub fn may_go_online_with(
+    row_path: &Path,
+    configured_sources: &[PathBuf],
+    grants: &OnlineLinkGrants,
+) -> bool {
+    if !runs_through_link(row_path) {
+        return may_go_online(row_path, configured_sources);
+    }
+    let inside = LinkResolver::live(None)
+        .resolve_path(row_path)
+        .is_some_and(|real| {
+            !runs_through_link(&real)
+                && configured_sources.iter().any(|source| {
+                    real.starts_with(
+                        LinkResolver::live(None)
+                            .resolve_path(source)
+                            .unwrap_or_else(|| source.clone()),
+                    )
+                })
+        });
+    inside || grants.allows(row_path)
+}
+
+/// The roots a file read that feeds an ONLINE lookup may use for `row_path`:
+/// the configured game folders, and reading through the row's link only when
+/// that link is authorised for online lookups ([`OnlineLinkGrants`]).
+pub fn online_read_roots(
+    row_path: &Path,
+    config: &crate::Config,
+) -> crate::safe_read::TrustedRoots {
+    if runs_through_link(row_path) && OnlineLinkGrants::load().allows(row_path) {
+        library_link_roots(row_path)
+    } else {
+        crate::safe_read::TrustedRoots::from_config(config)
+    }
+}
+
+/// Links the person has explicitly authorised for online lookups
+/// (identification, metadata, artwork, cheats) although their real file or
+/// folder is outside the configured game folders. One mechanism for both
+/// kinds of link:
+///
+/// * a FILE link authorises exactly that one game file, nothing else in the
+///   folder it sits in;
+/// * a FOLDER link authorises the games listed below that link.
+///
+/// An authorisation is the pair (link, the real place it led to when it was
+/// authorised). If the link later leads anywhere else, or a link below an
+/// authorised folder leads out of it, the authorisation does not apply and
+/// must be given again. Nothing is authorised by default; a missing or
+/// unreadable file means no authorisations. Kept in `online_links.json` in
+/// EmuWiz's config folder. Authorising never adds a scanned folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OnlineLinkGrants {
+    links: std::collections::BTreeMap<PathBuf, PathBuf>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredOnlineLinks {
+    version: u32,
+    links: Vec<StoredOnlineLink>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredOnlineLink {
+    link: PathBuf,
+    target: PathBuf,
+}
+
+impl OnlineLinkGrants {
+    pub const FILE: &'static str = "online_links.json";
+
+    pub fn load() -> Self {
+        let stored = crate::app_dirs::config_path(Self::FILE)
+            .ok()
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<StoredOnlineLinks>(&bytes).ok())
+            .filter(|stored| stored.version == 1);
+        Self {
+            links: stored
+                .map(|stored| {
+                    stored
+                        .links
+                        .into_iter()
+                        .filter(|entry| entry.link.is_absolute() && entry.target.is_absolute())
+                        .map(|entry| (entry.link, entry.target))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Writes the authorisations (a private file renamed into place).
+    pub fn save(&self) -> io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let path = crate::app_dirs::config_path(Self::FILE)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if let Some(folder) = path.parent() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(folder)?;
+        }
+        let stored = StoredOnlineLinks {
+            version: 1,
+            links: self
+                .links
+                .iter()
+                .map(|(link, target)| StoredOnlineLink {
+                    link: link.clone(),
+                    target: target.clone(),
+                })
+                .collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&stored).map_err(io::Error::other)?;
+        let temp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temp, &path)
+    }
+
+    /// Authorises `link` (a file link or a folder link, itself a link) as it
+    /// leads NOW. Returns the real place authorised. Refused for anything
+    /// that is not a link, cannot be resolved (broken, a loop, storage not
+    /// checked), or leads to a place EmuWiz never reads.
+    pub fn authorise(&mut self, link: &Path) -> Result<PathBuf, String> {
+        if !link.is_absolute() || !is_link(link) {
+            return Err("only a link can be authorised for online lookups".into());
+        }
+        let real = LinkResolver::live(None)
+            .resolve_path(link)
+            .filter(|real| !runs_through_link(real))
+            .ok_or("the link does not lead to a file or folder that can be read now")?;
+        if let Some(reason) = read_refused(&real) {
+            return Err(format!("EmuWiz does not read {reason}"));
+        }
+        self.links.insert(link.to_path_buf(), real.clone());
+        Ok(real)
+    }
+
+    /// Withdraws an authorisation. Returns whether there was one.
+    pub fn withdraw(&mut self, link: &Path) -> bool {
+        self.links.remove(link).is_some()
+    }
+
+    /// The authorised links and the real places they were authorised for.
+    pub fn entries(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        self.links
+            .iter()
+            .map(|(link, target)| (link.as_path(), target.as_path()))
+    }
+
+    /// The authorised link `row_path` is, or is listed below, if any (whether
+    /// or not it still leads where it was authorised).
+    pub fn link_for(&self, row_path: &Path) -> Option<(&Path, &Path)> {
+        row_path.ancestors().find_map(|ancestor| {
+            self.links
+                .get_key_value(ancestor)
+                .map(|(link, target)| (link.as_path(), target.as_path()))
+        })
+    }
+
+    /// Whether `row_path` is covered NOW: it is an authorised link, or is
+    /// below an authorised folder link, and its real place today is exactly
+    /// the authorised place (plus the same path below it). A retargeted
+    /// link, or a further link that leads out of an authorised folder, is
+    /// not covered.
+    pub fn allows(&self, row_path: &Path) -> bool {
+        let Some((link, target)) = self.link_for(row_path) else {
+            return false;
+        };
+        let Ok(below) = row_path.strip_prefix(link) else {
+            return false;
+        };
+        LinkResolver::live(None)
+            .resolve_path(row_path)
+            .is_some_and(|real| !runs_through_link(&real) && real == target.join(below))
+    }
+
+    /// Whether an authorisation exists for `row_path` but no longer applies
+    /// (the link now leads somewhere else): it must be given again.
+    pub fn needs_renewal(&self, row_path: &Path) -> bool {
+        self.link_for(row_path).is_some() && !self.allows(row_path)
+    }
 }
 
 /// Whether `path` itself is a symbolic link (not followed).

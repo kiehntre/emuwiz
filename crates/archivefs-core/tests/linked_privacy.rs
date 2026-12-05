@@ -11,7 +11,9 @@ use archivefs_core::game_identity::{
 };
 use archivefs_core::identity_source::hashing::hash_file;
 use archivefs_core::safe_read::TrustedRoots;
-use archivefs_core::scan_links::{game_file_target, library_link_roots, may_go_online};
+use archivefs_core::scan_links::{
+    OnlineLinkGrants, game_file_target, library_link_roots, may_go_online, may_go_online_with,
+};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -159,4 +161,75 @@ fn the_one_online_check_decides_on_where_the_game_really_is() {
     // A row of no configured folder is never allowed.
     assert!(!may_go_online(&l.outside.join("Private.md"), &sources));
     assert!(!may_go_online(&l.source.join("Real.md"), &[]));
+}
+
+/// The person can authorise a linked game for online lookups without making
+/// the folder it really sits in a game folder. One mechanism for file links
+/// and folder links; nothing else in that folder is authorised; a link that
+/// later leads somewhere else must be authorised again.
+#[test]
+fn an_authorised_link_may_go_online_and_nothing_else_does() {
+    let l = library();
+    let sources = [l.source.clone()];
+    fs::write(l.outside.join("Unrelated.md"), b"never authorised").unwrap();
+    symlink(l.outside.join("Unrelated.md"), l.source.join("Other.md")).unwrap();
+    let mut grants = OnlineLinkGrants::default();
+    let online = |row: &str, grants: &OnlineLinkGrants| {
+        may_go_online_with(&l.source.join(row), &sources, grants)
+    };
+
+    // Default: nothing outside the game folders.
+    assert!(!online("Out.md", &grants));
+
+    // A file link: exactly that game, not its neighbour in the same folder.
+    assert_eq!(
+        grants.authorise(&l.source.join("Out.md")).unwrap(),
+        l.outside.join("Private.md")
+    );
+    assert!(online("Out.md", &grants));
+    assert!(!online("Other.md", &grants));
+    assert!(!online("linked-folder/Private.md", &grants));
+    // The same file reached by a different, unauthorised link is not covered.
+    assert!(!online("Nested.md", &grants));
+
+    // A folder link: the games below it, by the same mechanism.
+    grants.authorise(&l.source.join("linked-folder")).unwrap();
+    assert!(online("linked-folder/Private.md", &grants));
+    assert!(online("linked-folder", &grants));
+    // A link inside the authorised folder that leads out of it is not covered.
+    symlink(
+        l.outside.join("Unrelated.md"),
+        l.outside.join("folder/Escape.md"),
+    )
+    .unwrap();
+    assert!(!online("linked-folder/Escape.md", &grants));
+
+    // Only links can be authorised: not a plain file, not a broken link.
+    assert!(grants.authorise(&l.outside.join("Unrelated.md")).is_err());
+    symlink(l.outside.join("gone.md"), l.source.join("Broken.md")).unwrap();
+    assert!(grants.authorise(&l.source.join("Broken.md")).is_err());
+
+    // The link is pointed somewhere else: the authorisation no longer
+    // applies and has to be given again.
+    fs::remove_file(l.source.join("Out.md")).unwrap();
+    symlink(l.outside.join("Unrelated.md"), l.source.join("Out.md")).unwrap();
+    assert!(!online("Out.md", &grants));
+    assert!(grants.needs_renewal(&l.source.join("Out.md")));
+    grants.authorise(&l.source.join("Out.md")).unwrap();
+    assert!(online("Out.md", &grants));
+    assert!(!grants.needs_renewal(&l.source.join("Out.md")));
+
+    // Saved and read back, the same answers; withdrawn, protected again.
+    grants.save().unwrap();
+    let mut saved = OnlineLinkGrants::load();
+    assert_eq!(saved, grants);
+    assert!(may_go_online(&l.source.join("Out.md"), &sources));
+    assert!(saved.withdraw(&l.source.join("Out.md")));
+    saved.save().unwrap();
+    assert!(!may_go_online(&l.source.join("Out.md"), &sources));
+    // The files were only ever read.
+    assert_eq!(
+        fs::read(l.outside.join("Unrelated.md")).unwrap(),
+        b"never authorised"
+    );
 }
