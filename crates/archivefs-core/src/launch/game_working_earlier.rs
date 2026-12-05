@@ -29,6 +29,9 @@
 //!   `CardWriteLease` is held on every file from before it is read until
 //!   after the rename.
 //!
+//! A copy moved aside while a restore of its folder has a journal is flagged
+//! `undo_needed` as well.
+//!
 //! "Use this one again" copies an earlier disk back into place after moving
 //! the current one aside (flagged `undo_needed`). The earlier copy stays
 //! where it is, unchanged, so it can be used again.
@@ -324,6 +327,28 @@ fn new_entry(all: &Path, key: &str, reason: Reason, now: u64) -> Result<PathBuf,
     Err("cannot name a folder for the earlier saved disk".into())
 }
 
+/// Whether a restore of the kept folder `folder` has a journal: its Undo may
+/// still need the bytes the folder holds now. A journal that cannot be read
+/// counts.
+fn a_restore_names(folder: &Path) -> bool {
+    let Some(data) = folder.parent().and_then(Path::parent) else {
+        return false;
+    };
+    // `save_snapshots::kept_copies` keeps its restore journals here.
+    std::fs::read_dir(data.join("kept-copy-restores"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|x| x == "json"))
+        .any(
+            |path| match crate::save_snapshots::tree_restore::load_tree_restore_journal(&path) {
+                Ok(journal) => journal.destination_root == folder,
+                Err(_) => true,
+            },
+        )
+}
+
 fn move_aside(
     root: &Path,
     folder: &Path,
@@ -383,7 +408,9 @@ fn move_aside(
         reason,
         moved_unix_seconds: now_unix_seconds(),
         kept_by_player: false,
-        undo_needed,
+        // Also when a restore of this folder has a journal: retention must
+        // never remove bytes an Undo may need.
+        undo_needed: undo_needed || a_restore_names(folder),
         files,
         total_bytes: listing.total_bytes,
     };

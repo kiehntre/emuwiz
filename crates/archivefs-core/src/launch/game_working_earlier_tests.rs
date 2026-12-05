@@ -4,6 +4,7 @@ use crate::launch::game_working_copy::{
     KeptDisk, RowKeptStatus, keep_disk_for_row, kept_status_for_row, play_folder_for_row,
     start_again_for_row,
 };
+use crate::save_snapshots::kept_copies::{self, Folders};
 use crate::save_snapshots::tree_restore::safety::DirectorySaveBinding;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -383,4 +384,78 @@ fn an_earlier_disk_used_again_is_played_even_after_starting_again_from_a_new_ori
         fs::read(&game.keep().handed).unwrap(),
         b"progress on the old original"
     );
+}
+
+fn folders(game: &Game) -> Folders {
+    Folders {
+        copies: game.root.clone(),
+        snapshots: game.data.join("snapshots"),
+        journals: game.data.join("kept-copy-restores"),
+        status: game.data.join("kept-copy-backups"),
+        destination: None,
+        automatic: true,
+        keep: 3,
+    }
+}
+
+/// VULCAN's Test A: a backup made before a Reset is restored onto the fresh
+/// copy. The fresh progress is backed up first, Undo brings it back, and the
+/// earlier saved disk is not touched by any of it.
+#[test]
+fn a_backup_from_before_a_reset_restores_and_undo_brings_fresh_progress_back() {
+    let _serial = staging_serial();
+    let game = game(&[0x6a; 4096]);
+    let folders = folders(&game);
+    let kept = game.played(b"progress before the reset");
+    let backup = kept_copies::back_up(&folders, &kept.folder, &NoEmulator)
+        .unwrap()
+        .snapshot;
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    let fresh = game.played(b"fresh progress");
+    assert_eq!(fresh.folder, kept.folder);
+    let earlier_before = everything(&aside.entry);
+
+    let preview = kept_copies::preview(&folders, &backup, &NoEmulator).unwrap();
+    assert!(preview.ready(), "{:?}", preview.refusals);
+    let journal = kept_copies::restore(&folders, &backup, &preview, &NoEmulator).unwrap();
+    assert_eq!(fs::read(&kept.disk).unwrap(), b"progress before the reset");
+    // The fresh progress was backed up before it was replaced.
+    let found = kept_copies::for_game(&folders, &game.row, &[], &NoEmulator);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].backups.len(), 2);
+
+    kept_copies::undo(&journal, &NoEmulator).unwrap();
+    assert_eq!(fs::read(&kept.disk).unwrap(), b"fresh progress");
+    assert_eq!(everything(&aside.entry), earlier_before);
+    assert_eq!(fs::read(&game.row).unwrap(), [0x6a; 4096]);
+}
+
+/// VULCAN's Test B: a restore, then a Reset, then that restore's Undo. The
+/// Undo must never be applied over the fresh copy, and the copy the Reset
+/// moved aside is flagged as needed for Undo.
+#[test]
+fn an_undo_from_before_a_reset_is_never_applied_over_the_fresh_copy() {
+    let _serial = staging_serial();
+    let game = game(&[0x6b; 4096]);
+    let folders = folders(&game);
+    let kept = game.played(b"backed up progress");
+    let backup = kept_copies::back_up(&folders, &kept.folder, &NoEmulator)
+        .unwrap()
+        .snapshot;
+    fs::write(&kept.disk, b"later progress").unwrap();
+    let preview = kept_copies::preview(&folders, &backup, &NoEmulator).unwrap();
+    assert!(preview.ready(), "{:?}", preview.refusals);
+    let journal = kept_copies::restore(&folders, &backup, &preview, &NoEmulator).unwrap();
+    assert_eq!(fs::read(&kept.disk).unwrap(), b"backed up progress");
+
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    assert!(aside.record.undo_needed);
+    let fresh = game.played(b"fresh progress");
+    let earlier_before = everything(&aside.entry);
+
+    let undone = kept_copies::undo(&journal, &NoEmulator);
+
+    assert!(undone.is_err(), "{undone:?}");
+    assert_eq!(fs::read(&fresh.disk).unwrap(), b"fresh progress");
+    assert_eq!(everything(&aside.entry), earlier_before);
 }
