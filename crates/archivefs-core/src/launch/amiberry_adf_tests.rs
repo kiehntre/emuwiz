@@ -292,13 +292,15 @@ fn a_profile_saved_from_amiberrys_own_window_is_chosen_beside_its_settings_file(
 
     let mut installation = lab.installation(vec![saved.clone()]);
     installation.global_config_path = Some(settings.clone());
-    let chosen = select_amiberry_adf_profile(&identity(), &lab.adf, &installation).unwrap();
+    let chosen =
+        select_amiberry_adf_profile(&identity(), &lab.adf, &installation, &lab.roots()).unwrap();
     assert_eq!(chosen.request.profile, saved);
 
     // The settings file alone is no profile, and is not refused as one.
     let mut none = lab.installation(Vec::new());
     none.global_config_path = Some(settings);
-    let refusal = select_amiberry_adf_profile(&identity(), &lab.adf, &none).unwrap_err();
+    let refusal =
+        select_amiberry_adf_profile(&identity(), &lab.adf, &none, &lab.roots()).unwrap_err();
     assert!(
         refusal
             .reason()

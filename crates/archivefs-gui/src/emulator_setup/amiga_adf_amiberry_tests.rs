@@ -599,9 +599,9 @@ fn an_amiberry_installed_only_as_a_flatpak_is_listed_for_a_floppy_game() {
     } else {
         assert!(!profiles[0].eligible);
         assert!(
-            refusals[0].1.contains("flatpak program itself"),
+            refusals[0].reason.contains("flatpak program itself"),
             "{}",
-            refusals[0].1
+            refusals[0].reason
         );
     }
 }
