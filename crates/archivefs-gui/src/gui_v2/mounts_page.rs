@@ -58,6 +58,11 @@ pub(super) const OUTSIDE_NOTE: &str = "These archive collections are kept mounte
 /// A collection and whether its mount answered when last looked at.
 type OutsideRow = (ExternalCollection, ProbeResult);
 
+/// Collections looked at side by side at most, so a refresh never takes
+/// more of the shared reader budget than this at once.
+const OUTSIDE_BATCH: usize = 8;
+const _: () = assert!(OUTSIDE_BATCH < archivefs_core::source_availability::MAX_ALIVE);
+
 /// The prober every "Check again" uses.
 static OUTSIDE_PROBER: std::sync::LazyLock<archivefs_core::source_availability::SourceProber> =
     std::sync::LazyLock::new(archivefs_core::source_availability::SourceProber::live);
@@ -169,23 +174,31 @@ impl Workers {
                 // One prober for every look: its readers count against the
                 // same per-mount caps as the cards' checks do.
                 let prober = &*OUTSIDE_PROBER;
-                // Side by side: one silent mount never holds up the others.
-                std::thread::scope(|scope| {
-                    let looks: Vec<_> = found
-                        .iter()
-                        .map(|collection| {
-                            scope.spawn(move || {
-                                external_collections::collection_health(collection, prober)
-                            })
+                // Side by side, so one silent mount never holds up the others,
+                // in batches well below the process's reader budget.
+                found
+                    .chunks(OUTSIDE_BATCH)
+                    .flat_map(|batch| {
+                        std::thread::scope(|scope| {
+                            let looks: Vec<_> = batch
+                                .iter()
+                                .map(|collection| {
+                                    scope.spawn(move || {
+                                        external_collections::collection_health(collection, prober)
+                                    })
+                                })
+                                .collect();
+                            batch
+                                .iter()
+                                .cloned()
+                                .zip(looks)
+                                .filter_map(|(collection, look)| {
+                                    Some((collection, look.join().ok()?))
+                                })
+                                .collect::<Vec<_>>()
                         })
-                        .collect();
-                    found
-                        .iter()
-                        .cloned()
-                        .zip(looks)
-                        .filter_map(|(collection, look)| Some((collection, look.join().ok()?)))
-                        .collect()
-                })
+                    })
+                    .collect()
             },
         }
     }

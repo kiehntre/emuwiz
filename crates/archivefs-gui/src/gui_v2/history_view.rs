@@ -1527,21 +1527,27 @@ impl super::App {
             && self
                 .native_workflows
                 .get_or_insert_with(|| {
-                    super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                    Box::new(super::native_workflows::NativeWorkflows::new(
+                        ui.ctx().clone(),
+                    ))
                 })
                 .prepare_scummvm_trainer_history(ui.ctx(), game_path.as_deref());
         let has_bezel_history = self
             .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()))
+            .get_or_insert_with(|| {
+                Box::new(super::native_workflows::NativeWorkflows::new(
+                    ui.ctx().clone(),
+                ))
+            })
             .prepare_bezel_history(ui.ctx(), scoped_game.is_none());
         let has_cheat_history = self
             .native_workflows
             .as_ref()
-            .is_some_and(super::native_workflows::NativeWorkflows::has_cheat_history);
+            .is_some_and(|w| w.has_cheat_history());
         let has_undo_activity = self
             .native_workflows
             .as_ref()
-            .is_some_and(super::native_workflows::NativeWorkflows::has_undo_activity);
+            .is_some_and(|w| w.has_undo_activity());
         // Resolve completed loads before deciding whether history is empty.
         // Starting a load also makes its pending outcome distinct from empty.
         self.duckstation_history.poll();

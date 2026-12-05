@@ -182,6 +182,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
         recently_played: Default::default(),
+        play_history: Default::default(),
         canonical_organisation_generation: 0,
         canonical_organisation_history: Vec::new(),
         mods: super::mods::ModsPageState::default(),
@@ -2472,7 +2473,7 @@ fn gui_v2_history_projects_cheat_apply_and_truthful_undo_state() {
             crate::activity_history::ActivityOutcome::Completed,
             "Installed one reviewed cheat with a recoverable shared transaction.",
         ));
-    app.native_workflows = Some(workflows);
+    app.native_workflows = Some(Box::new(workflows));
     app.router.current = Route::Section(Section::History);
 
     let strings = scrolled_text(&context, &mut app, [1280.0, 820.0]);
@@ -12141,8 +12142,9 @@ mod duckstation_profile_resolution {
         app: &'a mut App,
         context: &egui::Context,
     ) -> &'a mut native_workflows::NativeWorkflows {
-        app.native_workflows
-            .get_or_insert_with(|| native_workflows::NativeWorkflows::new(context.clone()))
+        app.native_workflows.get_or_insert_with(|| {
+            Box::new(native_workflows::NativeWorkflows::new(context.clone()))
+        })
     }
 
     fn readiness(app: &mut App) -> &mut crate::emulator_readiness_state::EmulatorReadinessState {
@@ -12289,8 +12291,9 @@ mod ppsspp_profile_resolution {
         app: &'a mut App,
         context: &egui::Context,
     ) -> &'a mut native_workflows::NativeWorkflows {
-        app.native_workflows
-            .get_or_insert_with(|| native_workflows::NativeWorkflows::new(context.clone()))
+        app.native_workflows.get_or_insert_with(|| {
+            Box::new(native_workflows::NativeWorkflows::new(context.clone()))
+        })
     }
 
     fn readiness(app: &mut App) -> &mut crate::emulator_readiness_state::EmulatorReadinessState {

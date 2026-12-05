@@ -304,9 +304,11 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             "Show advanced restore history and Undo",
         );
         let advanced = app.saves_states.vault_advanced;
-        let workflows = app
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = app.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         workflows.show_save_vault(ui, advanced);
         return;
     }

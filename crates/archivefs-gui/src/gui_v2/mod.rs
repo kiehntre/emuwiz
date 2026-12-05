@@ -129,6 +129,7 @@ mod rename_scope;
 pub(crate) use r2_rename::validate_selection_for_test;
 mod computer_play;
 mod kept_copies;
+mod play_history_settings;
 mod recently_played;
 mod recording_integrity;
 #[cfg(test)]
@@ -538,6 +539,8 @@ pub(super) struct App {
     retroarch_cheat_history: Box<history_retroarch_cheats::State>,
     /// Home's "Continue playing" row, from RetroArch's own history.
     recently_played: recently_played::State,
+    /// Settings: the play-history switch and "Clear play history".
+    play_history: play_history_settings::State,
     canonical_organisation_generation: u64,
     canonical_organisation_history:
         Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
@@ -545,7 +548,7 @@ pub(super) struct App {
     /// Where the person wanted to go while a Cheat Finder game runs: asked
     /// first ("Close the game window?").
     finder_leave: Option<FinderLeave>,
-    native_workflows: Option<native_workflows::NativeWorkflows>,
+    native_workflows: Option<Box<native_workflows::NativeWorkflows>>,
     /// Stage B: the cheats card on Game Details.
     game_cheats: game_cheats::GameCheats,
     environment: Option<environment::EnvironmentSnapshot>,
@@ -699,6 +702,7 @@ impl App {
             duckstation_history: Default::default(),
             retroarch_cheat_history: Default::default(),
             recently_played: Default::default(),
+            play_history: Default::default(),
             canonical_organisation_generation: 0,
             canonical_organisation_history: Vec::new(),
             mods: ModsPageState::default(),
