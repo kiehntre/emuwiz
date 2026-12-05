@@ -124,6 +124,8 @@ jobs:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
+          # Only main saves a cache; every branch and pull request restores main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: Verify Xdelta3 is available
         run: |
@@ -255,6 +257,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          # Only main saves a cache; every branch and pull request restores main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       # A separate job: it reports against its own baseline and cannot
       # suppress workspace or release validation.
@@ -286,6 +290,8 @@ jobs:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@v2
         with:
+          # Only main saves a cache; every branch and pull request restores main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: Unsupported filesystem (tmpfs) must be refused
         env:
@@ -356,6 +362,8 @@ jobs:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@v2
         with:
+          # Only main saves a cache; every branch and pull request restores main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           # One cache per image: build scripts compiled against 26.04's glibc
           # must not be restored onto 24.04.
           key: ${{ matrix.os }}
@@ -489,6 +497,8 @@ jobs:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@v2
         with:
+          # Only main saves a cache; every branch and pull request restores main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: Test credential-URL classification
         run: bash scripts/test-security-scan.sh
@@ -589,6 +599,8 @@ jobs:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@v2
         with:
+          # Only main saves a cache; every branch and pull request restores main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       # See the comment on the install-script-tests job: without this,
       # build-release.sh's and verify-release-artifact.sh's
