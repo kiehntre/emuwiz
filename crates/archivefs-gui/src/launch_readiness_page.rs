@@ -1680,9 +1680,11 @@ impl StandaloneLaunchState {
             return;
         }
         let (sender, receiver) = mpsc::channel();
+        let storage = content.clone();
         thread::spawn(move || {
-            let result =
-                prepare().and_then(|request| StandaloneLaunchRequest::Mame(request).execute());
+            let result = crate::storage_gate::before_launch(&storage)
+                .and_then(|()| prepare())
+                .and_then(|request| StandaloneLaunchRequest::Mame(request).execute());
             let _ = sender.send(result);
         });
         self.tracked = Some((
@@ -1707,9 +1709,11 @@ impl StandaloneLaunchState {
             return;
         }
         let (sender, receiver) = mpsc::channel();
+        let storage = content.clone();
         thread::spawn(move || {
-            let result =
-                prepare().and_then(|request| launch_mame_with_cheats(&request, &cheat, &roots));
+            let result = crate::storage_gate::before_launch(&storage)
+                .and_then(|()| prepare())
+                .and_then(|request| launch_mame_with_cheats(&request, &cheat, &roots));
             let _ = sender.send(result);
         });
         self.tracked = Some((
@@ -2910,14 +2914,15 @@ impl RetroArchLaunchState {
         thread::spawn(move || {
             let environment =
                 environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
-            let result = library_cheats::launch(&request, probe.as_ref(), &environment).map(
-                |(launched, play)| {
+            // The storage answers first, whichever page's button this was.
+            let result = crate::storage_gate::before_launch(&request.selected_content_path)
+                .and_then(|()| library_cheats::launch(&request, probe.as_ref(), &environment))
+                .map(|(launched, play)| {
                     if let Some(note) = library_cheats::left_out_note(&play) {
                         let _ = note_sender.send(note);
                     }
                     launched
-                },
-            );
+                });
             let _ = sender.send(result);
         });
         self.cheats_left_out = Some((key.clone(), CheatsLeftOut::Waiting(note_receiver)));
@@ -2950,7 +2955,10 @@ impl RetroArchLaunchState {
         thread::spawn(move || {
             let environment =
                 environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
-            let result = retroarch_cheats::launch(&request, &choice, probe.as_ref(), &environment);
+            let result = crate::storage_gate::before_launch(&request.selected_content_path)
+                .and_then(|()| {
+                    retroarch_cheats::launch(&request, &choice, probe.as_ref(), &environment)
+                });
             let _ = sender.send(result);
         });
         self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
@@ -2975,12 +2983,11 @@ impl RetroArchLaunchState {
         thread::spawn(move || {
             let environment =
                 environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
-            let _ = sender.send(classic_pokes::launch(
-                &request,
-                &selected,
-                probe.as_ref(),
-                &environment,
-            ));
+            let _ = sender.send(
+                crate::storage_gate::before_launch(&request.selected_content_path).and_then(|()| {
+                    classic_pokes::launch(&request, &selected, probe.as_ref(), &environment)
+                }),
+            );
         });
         self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
     }
