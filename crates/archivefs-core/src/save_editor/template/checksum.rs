@@ -38,9 +38,11 @@ pub const MAX_FOUND: usize = 50;
 const MAX_PLACES: usize = 4096;
 /// Rules with a constant of the game's own kept for a closer look, as found
 /// place by place and again as found slot by slot. Copies that change in a
-/// regular pattern fit tens of thousands by chance; past this the rest are
-/// left out and the person is told.
-const MAX_CANDIDATES: usize = 1024;
+/// regular pattern fit tens of thousands by chance; past this, those whose
+/// range takes in the most of what changed between the copies are kept (a
+/// real checksum accounts for the changes, a chance fit for few of them)
+/// and the person is told.
+const MAX_CANDIDATES: usize = 2048;
 /// The shortest range a found checksum may cover.
 const MIN_COVERED: usize = 8;
 /// How far before a checksum a range counting it as zero may start.
@@ -792,10 +794,23 @@ pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
     let mut shared = solve::Shared::new(copies);
     let mut loose = Vec::new();
     let mut flooded = false;
-    let mut keep = |into: &mut Vec<FoundChecksum>, more: Vec<FoundChecksum>, most: usize| {
-        let room = most.saturating_sub(into.len());
-        flooded |= more.len() > room;
-        into.extend(more.into_iter().take(room));
+    // How many bytes up to each position differ between the copies.
+    let mut differing = vec![0usize; size + 1];
+    for at in 0..size {
+        let differs = copies.iter().any(|copy| copy[at] != copies[0][at]);
+        differing[at + 1] = differing[at] + usize::from(differs);
+    }
+    let mut thin = |list: &mut Vec<FoundChecksum>| {
+        if list.len() <= MAX_CANDIDATES {
+            return;
+        }
+        flooded = true;
+        list.sort_by_key(|f| {
+            let c = &f.checksum;
+            let accounts_for = differing[c.end as usize] - differing[c.start as usize];
+            (std::cmp::Reverse(accounts_for), c.at, c.start, c.end)
+        });
+        list.truncate(MAX_CANDIDATES);
     };
     let open = |width: usize, step: usize| -> Vec<usize> {
         let places = changed_places(copies, width, step);
@@ -811,15 +826,13 @@ pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
                 continue;
             }
             let places = open(algorithm.width(), algorithm.word());
-            let more = solve::find_sums(&shared, algorithm, order, &places);
-            keep(&mut loose, more, MAX_CANDIDATES);
+            loose.extend(solve::find_sums(&shared, algorithm, order, &places));
         }
     }
     for family in solve::CRC_FAMILIES {
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let places = open(family.0.width(), 1);
-            let more = solve::find_crcs(&mut shared, family, order, &places);
-            keep(&mut loose, more, MAX_CANDIDATES);
+            loose.extend(solve::find_crcs(&mut shared, family, order, &places));
         }
     }
     // Folded at the distances those lie apart: one constant for every slot.
@@ -830,10 +843,11 @@ pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
         places[..places.len().min(MAX_PLACES)].to_vec()
     };
     let skip = |at: usize| settled.contains(&(at as u64));
-    let most = found.len() + MAX_CANDIDATES;
+    thin(&mut loose);
     for stride in solve::strides(size, &loose) {
-        let more = solve::find_folded(copies, stride, &changed, &skip, &mut budget, &mut cut);
-        keep(&mut found, more, most);
+        let mut more = solve::find_folded(copies, stride, &changed, &skip, &mut budget, &mut cut);
+        thin(&mut more);
+        found.extend(more);
     }
     found.extend(loose);
     if flooded {
@@ -1413,12 +1427,35 @@ fn mark_ambiguous(copies: &[&[u8]], mut kept: Vec<FoundChecksum>) -> Vec<FoundCh
             .entry((f.checksum.at, f.checksum.width()))
             .or_default() += 1;
     }
+    // A rule kept inside its own range (counting itself as zero) says only
+    // that the range as a whole comes to a fixed value. When that holds with
+    // the rule kept at more than one place of the range, nothing shows which
+    // place the game writes.
+    let inside = |c: &TemplateChecksum| c.start <= c.at && c.at < c.end;
+    let range_key = |c: &TemplateChecksum| {
+        let repeat = c.repeat.as_ref().map(|r| (r.count, r.stride));
+        format!(
+            "{:?} {:?} {:?} {} {} {:?}",
+            c.algorithm, c.order, c.finish, c.start, c.end, repeat
+        )
+    };
+    let mut by_range: HashMap<String, Vec<u64>> = HashMap::new();
+    for f in kept.iter().filter(|f| inside(&f.checksum)) {
+        let places = by_range.entry(range_key(&f.checksum)).or_default();
+        if !places.contains(&f.checksum.at) {
+            places.push(f.checksum.at);
+        }
+    }
     for f in &mut kept {
-        if by_place
+        let shared_place = by_place
             .get(&(f.checksum.at, f.checksum.width()))
             .is_some_and(|n| *n > 1)
-            && evidence(copies, &f.checksum) >= 2
-        {
+            && evidence(copies, &f.checksum) >= 2;
+        let any_place = inside(&f.checksum)
+            && by_range
+                .get(&range_key(&f.checksum))
+                .is_some_and(|places| places.len() > 1);
+        if shared_place || any_place {
             f.ambiguous = true;
         }
     }
@@ -1610,15 +1647,17 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
             })
             .collect();
         let all = |index: usize| matches[index].iter().all(|m| *m);
-        // A slot whose bytes are all zero in every copy: nothing shows
-        // whether it is a slot at all.
+        // A slot whose bytes are all one value (zero, or erased 0xFF) in
+        // every copy: nothing shows whether it is a slot at all, and many
+        // rules hold over such bytes whatever the game does.
         let blank = |index: usize| {
             let slot = shifted(index as i64);
             let span = slot.start.min(slot.at) as usize
                 ..slot.end.max(slot.at + slot.width() as u64) as usize;
-            copies
-                .iter()
-                .all(|copy| copy[span.clone()].iter().all(|b| *b == 0))
+            copies.iter().all(|copy| {
+                let bytes = &copy[span.clone()];
+                bytes.iter().all(|b| *b == bytes[0])
+            })
         };
         // The run of slots that match everywhere, around the found ones.
         let found_first = ((first as i64 - start) / stride as i64) as usize;
@@ -1679,7 +1718,9 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
             last -= 1;
         }
         let count = (last - low + 1) as u32;
-        if count < 2 {
+        // Two slots at least must show data: one slot and blank bytes at a
+        // distance are no repeat.
+        if count < 2 || (low..=last).filter(|&i| !blank(i)).count() < 2 {
             continue;
         }
         let mut checksum = shifted(low as i64);

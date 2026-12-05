@@ -1664,6 +1664,88 @@ fn real_gold_copies_list_the_journal_checksum_first() {
     }
 }
 
+/// Erased (0xFF) bytes after the slots in use fit an exclusive-or rule
+/// whatever the game does: they are no evidence of a third slot (found with
+/// real Dragon Warrior saves, where one slot and erased bytes at a distance
+/// were offered as a rule for six slots).
+#[test]
+fn erased_bytes_after_the_used_slots_are_not_counted_as_slots() {
+    use checksum::{Algorithm, Finish};
+    let rule = design(
+        Algorithm::Xor16,
+        ByteOrder::Little,
+        Finish::None,
+        0x40,
+        0x42..0x40 + 0x200,
+    );
+    let copies: Vec<Vec<u8>> = (1u8..=4)
+        .map(|save| designed(&rule, 0x200, [Some(save), Some(save + 9), None], Some(0xFF)))
+        .collect();
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let findings = checksum::find(&views).unwrap();
+    let found = findings
+        .found
+        .iter()
+        .find(|f| f.checksum.at == rule.at && f.checksum.algorithm == Algorithm::Xor16)
+        .unwrap_or_else(|| panic!("{findings:#?}"));
+    let repeat = found.checksum.repeat.as_ref().expect("a repeated rule");
+    assert_eq!((repeat.count, repeat.stride), (2, 0x200), "{found:#?}");
+}
+
+/// The six real Dragon Warrior copies of the acceptance journey (three gold
+/// saves, then three with a second journal; ignored by default,
+/// EMUWIZ_REAL_DW_SIX_COPIES names their folder).
+#[test]
+#[ignore = "needs real save copies: set EMUWIZ_REAL_DW_SIX_COPIES"]
+fn real_six_copies_give_the_journal_checksum_for_both_journals() {
+    let Ok(dir) = std::env::var("EMUWIZ_REAL_DW_SIX_COPIES") else {
+        return;
+    };
+    let mut names: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "srm"))
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 6, "{names:?}");
+    let copies: Vec<Vec<u8>> = names.iter().map(|name| fs::read(name).unwrap()).collect();
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let started = std::time::Instant::now();
+    let findings = checksum::find(&views).unwrap();
+    let listed: Vec<String> = findings
+        .found
+        .iter()
+        .map(|f| {
+            format!(
+                "weak {} ambiguous {} {}",
+                f.weak,
+                f.ambiguous,
+                f.checksum.describe()
+            )
+        })
+        .collect();
+    eprintln!(
+        "SIX {:?} {listed:#?} {:?}",
+        started.elapsed(),
+        findings.limits
+    );
+    let first = &findings.found[0];
+    assert!(
+        first.checksum.at == 0 && first.checksum.start == 2 && !first.weak && !first.ambiguous,
+        "{listed:#?}"
+    );
+    let journals: Vec<u64> = first
+        .checksum
+        .in_use(&copies[5])
+        .iter()
+        .map(|slot| slot.at)
+        .collect();
+    assert_eq!(journals, [0, 0x400], "{listed:#?}");
+    for f in &findings.found[1..] {
+        assert!(f.weak || f.ambiguous, "{listed:#?}");
+    }
+}
+
 /// Copies with changes but no checksum: nothing is offered, constant or
 /// not.
 #[test]
