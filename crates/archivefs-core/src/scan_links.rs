@@ -905,10 +905,27 @@ struct StoredOnlineLink {
     target: PathBuf,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_GRANTS: std::cell::RefCell<Option<OnlineLinkGrants>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Unit tests: the authorisations [`OnlineLinkGrants::load`] returns on this
+/// thread, so a test never reads or writes a settings file.
+#[cfg(test)]
+pub(crate) fn set_test_grants(grants: Option<OnlineLinkGrants>) {
+    TEST_GRANTS.with(|cell| *cell.borrow_mut() = grants);
+}
+
 impl OnlineLinkGrants {
     pub const FILE: &'static str = "online_links.json";
 
     pub fn load() -> Self {
+        #[cfg(test)]
+        if let Some(grants) = TEST_GRANTS.with(|cell| cell.borrow().clone()) {
+            return grants;
+        }
         // Fail closed: anything but a private regular file of this user
         // (not a link, not readable or writable by others) is no grants.
         let stored = crate::app_dirs::config_path(Self::FILE)
