@@ -58,6 +58,10 @@ pub(super) const OUTSIDE_NOTE: &str = "These archive collections are kept mounte
 /// A collection and whether its mount answered when last looked at.
 type OutsideRow = (ExternalCollection, ProbeResult);
 
+/// The prober every "Check again" uses.
+static OUTSIDE_PROBER: std::sync::LazyLock<archivefs_core::source_availability::SourceProber> =
+    std::sync::LazyLock::new(archivefs_core::source_availability::SourceProber::live);
+
 /// The one confirmation open at a time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Confirm {
@@ -162,15 +166,14 @@ impl Workers {
             outside: |own_root| {
                 let own: Vec<&Path> = own_root.as_deref().into_iter().collect();
                 let found = external_collections::external_collections(&own);
-                let Ok(prober) = archivefs_core::source_availability::SourceProber::live() else {
-                    return Vec::new();
-                };
+                // One prober for every look: its readers count against the
+                // same per-mount caps as the cards' checks do.
+                let prober = &*OUTSIDE_PROBER;
                 // Side by side: one silent mount never holds up the others.
                 std::thread::scope(|scope| {
                     let looks: Vec<_> = found
                         .iter()
                         .map(|collection| {
-                            let prober = &prober;
                             scope.spawn(move || {
                                 external_collections::collection_health(collection, prober)
                             })
@@ -1716,12 +1719,15 @@ fn outside_tone(availability: Availability) -> StatusTone {
     match availability {
         Availability::Available => StatusTone::Success,
         Availability::Slow => StatusTone::Info,
-        Availability::Unavailable | Availability::AgedOut => StatusTone::Warning,
+        Availability::Unavailable | Availability::AgedOut | Availability::NotChecked => {
+            StatusTone::Warning
+        }
     }
 }
 
-/// What a row says under the place: how it is mounted and, when it is not
-/// answering, that games kept there cannot be started for now.
+/// What a row says under the place: how it is mounted and whether its
+/// folder answered. Only the folder is looked at, which Ratarmount answers
+/// from its index, so an answer says nothing about any game kept there.
 fn outside_detail(collection: &ExternalCollection, health: &ProbeResult) -> String {
     let mounted = if collection.read_only {
         "Mounted read-only outside EmuWiz."
@@ -1729,7 +1735,13 @@ fn outside_detail(collection: &ExternalCollection, health: &ProbeResult) -> Stri
         "Mounted outside EmuWiz."
     };
     if health.availability.playable() {
-        format!("{mounted} Games kept here can be played from it.")
+        format!(
+            "{mounted} Its folder answered. Each game kept here is still checked when you press Play."
+        )
+    } else if health.availability == Availability::NotChecked {
+        format!(
+            "{mounted} Not checked this time: earlier checks of it have not ended yet. Check again in a little while."
+        )
     } else {
         format!(
             "{mounted} It did not answer within a few seconds, so games kept here cannot be started for now. EmuWiz did not change it; whatever mounts it has to bring it back."
@@ -2088,9 +2100,12 @@ mod tests {
         // Showing them offers nothing that changes a mount.
         assert_eq!(draw(&mut state), None);
         assert!(!state.busy() && state.confirm.is_none() && state.queue.is_empty());
-        assert!(outside_detail(&found[0].0, &found[0].1).contains("can be played"));
+        let answering = outside_detail(&found[0].0, &found[0].1);
+        assert!(answering.contains("Its folder answered"), "{answering}");
+        assert!(!answering.contains("can be played"));
         let silent = outside_detail(&found[1].0, &found[1].1);
         assert!(silent.contains("did not answer") && silent.contains("did not change it"));
         assert_eq!(outside_tone(Availability::AgedOut), StatusTone::Warning);
+        assert_eq!(outside_tone(Availability::NotChecked), StatusTone::Warning);
     }
 }

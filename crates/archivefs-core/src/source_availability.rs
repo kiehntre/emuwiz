@@ -14,14 +14,14 @@
 //! mount fetch everything before it. It is never a bulk read.
 
 use crate::save_library::storage::{Mounts, Storage};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// First argument that makes an EmuWiz executable the probe's reader.
@@ -37,8 +37,25 @@ const SLOW_AFTER: Duration = Duration::from_millis(1500);
 const GRACE: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(10);
 const MAX_ANSWER: u64 = 1024;
-/// With this many readers that cannot be ended, no more are started.
-const MAX_STUCK: usize = 3;
+/// With this many readers on one mount not yet ended (running, or stopped
+/// and not let go by the kernel), no more are started on that mount.
+pub const MAX_PER_MOUNT: usize = 3;
+/// And with this many in all, none are started anywhere.
+const MAX_ALIVE: usize = 12;
+/// The mode word that makes the reader hand over a file's content.
+const READ_MODE: &str = "read-bytes";
+/// The most a bounded read is ever asked for.
+pub const MAX_READ_BYTES: usize = 32 * 1024 * 1024;
+/// A bounded read's deadline grows from the probe's by one second per this
+/// many bytes asked for...
+const READ_BYTES_PER_SECOND: f64 = 1024.0 * 1024.0;
+/// ...and never past this.
+const READ_CEILING: Duration = Duration::from_secs(20);
+/// Room in the parent for the reader's own lines around the content.
+const READ_SLACK: usize = 4096;
+/// The program a live probe runs: the running image itself, whatever has
+/// since been put at the path it was started from.
+const RUNNING_IMAGE: &str = "/proc/self/exe";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Availability {
@@ -51,6 +68,9 @@ pub enum Availability {
     /// The file is still listed but its data is not delivered: the mark of
     /// remote content that has aged out and has to be fetched again.
     AgedOut,
+    /// Not looked at: earlier readers on the same storage have not ended,
+    /// which a storage that answers never causes. Not playable either.
+    NotChecked,
 }
 
 impl Availability {
@@ -60,6 +80,7 @@ impl Availability {
             Self::Slow => "Available, slow",
             Self::Unavailable => "Unavailable",
             Self::AgedOut => "Listed, not delivering",
+            Self::NotChecked => "Not checked",
         }
     }
 
@@ -95,7 +116,72 @@ pub struct SourceProber {
     pub deadline: Duration,
     pub slow_after: Duration,
     grace: Duration,
-    stuck: Arc<AtomicUsize>,
+    /// Stops a reader at the deadline.
+    stop: fn(&mut Child),
+    ledger: Arc<Ledger>,
+}
+
+/// Kills the reader and everything it started.
+fn stop_reader(child: &mut Child) {
+    let _ = child.kill();
+    // SAFETY: the child's own group (`process_group(0)` when started), and
+    // the child is not reaped yet, so the id is still its own.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+}
+
+/// Readers started and not yet ended, per mount (its mount-table id; `None`
+/// for a path on no listed non-local mount). One for the whole process, so
+/// every prober counts against the same caps.
+#[derive(Debug, Default)]
+struct Ledger {
+    alive: Mutex<HashMap<Option<u64>, usize>>,
+}
+
+static LEDGER: LazyLock<Arc<Ledger>> = LazyLock::new(Arc::default);
+
+/// One reader counted in the ledger until this is dropped.
+#[derive(Debug)]
+struct Slot {
+    ledger: Arc<Ledger>,
+    mount: Option<u64>,
+}
+
+impl Ledger {
+    /// Counts one more reader on `mount`, in the same step as the check, or
+    /// refuses with how many there are already on it.
+    fn reserve(self: &Arc<Self>, mount: Option<u64>) -> Result<Slot, usize> {
+        let mut alive = self.alive.lock().unwrap_or_else(PoisonError::into_inner);
+        let here = alive.get(&mount).copied().unwrap_or(0);
+        if here >= MAX_PER_MOUNT || alive.values().sum::<usize>() >= MAX_ALIVE {
+            return Err(here);
+        }
+        *alive.entry(mount).or_default() += 1;
+        Ok(Slot {
+            ledger: Arc::clone(self),
+            mount,
+        })
+    }
+
+    fn total(&self) -> usize {
+        let alive = self.alive.lock().unwrap_or_else(PoisonError::into_inner);
+        alive.values().sum()
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut alive = self
+            .ledger
+            .alive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = alive.get_mut(&self.mount) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                alive.remove(&self.mount);
+            }
+        }
+    }
 }
 
 impl SourceProber {
@@ -107,21 +193,37 @@ impl SourceProber {
             deadline: DEADLINE,
             slow_after: SLOW_AFTER,
             grace: GRACE,
-            stuck: Arc::default(),
+            stop: stop_reader,
+            ledger: Arc::clone(&LEDGER),
         }
     }
 
-    /// Runs this executable again.
-    pub fn live() -> io::Result<Self> {
-        Ok(Self::new(
-            std::env::current_exe()?,
-            vec![HELPER_ARGUMENT.into()],
-        ))
+    /// Runs the running image again (through `/proc/self/exe`, so a binary
+    /// replaced or rolled back on disk mid-session is never what starts).
+    pub fn live() -> Self {
+        Self::new(RUNNING_IMAGE.into(), vec![HELPER_ARGUMENT.into()])
     }
 
-    /// Readers that were stopped and have not ended.
+    /// Counts this prober's readers apart from the rest of the process, so
+    /// tests running side by side never meet each other's caps.
+    pub fn with_own_ledger(mut self) -> Self {
+        self.ledger = Arc::default();
+        self
+    }
+
+    /// Leaves a stopped reader running, as the kernel does with one a hung
+    /// FUSE server holds: for tests of readers that will not end. `grace`
+    /// is how long each is then waited for before it is set aside.
+    pub fn with_readers_the_kernel_keeps(mut self, grace: Duration) -> Self {
+        self.stop = |_| {};
+        self.grace = grace;
+        self
+    }
+
+    /// Readers started and not yet ended, on every mount, counted in this
+    /// prober's ledger (the whole process's, unless it has its own).
     pub fn stuck(&self) -> usize {
-        self.stuck.load(Ordering::Relaxed)
+        self.ledger.total()
     }
 
     /// Probes `path` unless the mount table says it is on this machine's own
@@ -129,7 +231,8 @@ impl SourceProber {
     /// the mount table only to decide; blocks no longer than the deadline
     /// and a short grace.
     pub fn probe(&self, path: &Path) -> ProbeResult {
-        let storage = Mounts::live().place(path).storage;
+        let place = Mounts::live().place(path);
+        let storage = place.storage;
         if storage == Storage::Local {
             return ProbeResult {
                 availability: Availability::Available,
@@ -140,11 +243,16 @@ impl SourceProber {
                 detail: "On this computer's own disks; not probed.".into(),
             };
         }
-        self.probe_as(path, storage)
+        self.probe_on(path, storage, place.mount_id)
     }
 
-    /// Probes `path` whatever its storage, which is only reported.
+    /// Probes `path` whatever its storage, which is only reported. Its
+    /// readers count against the mount the mount table puts it on.
     pub fn probe_as(&self, path: &Path, storage: Storage) -> ProbeResult {
+        self.probe_on(path, storage, Mounts::live().place(path).mount_id)
+    }
+
+    fn probe_on(&self, path: &Path, storage: Storage, mount: Option<u64>) -> ProbeResult {
         let started = Instant::now();
         let result = |availability, bytes_read, reader_ended, detail: &str| ProbeResult {
             availability,
@@ -154,18 +262,190 @@ impl SourceProber {
             reader_ended,
             detail: detail.into(),
         };
-        if self.stuck() >= MAX_STUCK {
-            return result(
-                Availability::Unavailable,
-                0,
-                true,
-                "Not checked: earlier checks are still stuck on storage that does not answer.",
-            );
+        let run = match self.run_reader(&[], path, mount, self.deadline, MAX_ANSWER as usize) {
+            Started::Ran(run) => run,
+            Started::Refused(detail) => {
+                return result(Availability::NotChecked, 0, true, detail.as_str());
+            }
+            // Still reachable with `/proc/self/exe`: no process to spare
+            // (EAGAIN, ENOMEM), no /proc, or EmuWiz ending while it forks.
+            // None of that says anything about the storage, and holding a
+            // game back for it would refuse every remote game at once, so
+            // the game is tried as it was before this check existed. Only a
+            // wait is at stake: nothing of the game is written by Play.
+            Started::NotStarted => {
+                return result(
+                    Availability::Available,
+                    0,
+                    true,
+                    "Not probed: the check could not be started.",
+                );
+            }
+        };
+        let said = said(&run.output);
+        let (availability, bytes_read, detail) = classify(&said, run.finished, run.elapsed, self);
+        ProbeResult {
+            availability,
+            storage,
+            elapsed: run.elapsed,
+            bytes_read,
+            reader_ended: run.reader_ended,
+            detail: detail.into(),
         }
+    }
+
+    /// The content of `path`, all of it and at most `max_bytes`, or why
+    /// not. A file on this computer's own disks is read here, as [`probe`]
+    /// leaves it alone. Anything else is read by the same child reader as a
+    /// probe, against the same per-mount budget, and stopped at a deadline
+    /// that grows with `max_bytes` up to a fixed ceiling. A file larger than
+    /// `max_bytes` is refused, never cut short.
+    ///
+    /// [`probe`]: Self::probe
+    pub fn read_bounded(&self, path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadRefusal> {
+        let place = Mounts::live().place(path);
+        if place.storage == Storage::Local {
+            return read_local(path, max_bytes);
+        }
+        self.read_on(path, max_bytes, place.storage, place.mount_id)
+    }
+
+    /// The deadline for a bounded read of up to `max_bytes`.
+    pub fn read_deadline(&self, max_bytes: usize) -> Duration {
+        (self.deadline + Duration::from_secs_f64(max_bytes as f64 / READ_BYTES_PER_SECOND))
+            .min(READ_CEILING)
+    }
+
+    fn read_on(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+        storage: Storage,
+        mount: Option<u64>,
+    ) -> Result<Vec<u8>, ReadRefusal> {
+        let started = Instant::now();
+        let refuse = |availability, reader_ended, detail: &str| {
+            ReadRefusal::Storage(ProbeResult {
+                availability,
+                storage,
+                elapsed: started.elapsed(),
+                bytes_read: 0,
+                reader_ended,
+                detail: detail.into(),
+            })
+        };
+        if max_bytes > MAX_READ_BYTES {
+            return Err(ReadRefusal::TooLarge {
+                size: max_bytes as u64,
+                max: MAX_READ_BYTES,
+            });
+        }
+        let mode = [OsString::from(READ_MODE), max_bytes.to_string().into()];
+        let run = match self.run_reader(
+            &mode,
+            path,
+            mount,
+            self.read_deadline(max_bytes),
+            max_bytes + READ_SLACK,
+        ) {
+            Started::Ran(run) => run,
+            Started::Refused(detail) => {
+                return Err(refuse(Availability::NotChecked, true, detail.as_str()));
+            }
+            // Unlike a probe, nothing can be handed over without a reader.
+            Started::NotStarted => {
+                return Err(refuse(
+                    Availability::Unavailable,
+                    true,
+                    "Not read: the reader could not be started.",
+                ));
+            }
+        };
+        if run.overflowed {
+            return Err(refuse(
+                Availability::Unavailable,
+                run.reader_ended,
+                "The reader handed over more than was asked for.",
+            ));
+        }
+        let (head, content) = split_content(&run.output);
+        let said = said(head);
+        if !run.finished {
+            return Err(if said.listed {
+                refuse(
+                    Availability::AgedOut,
+                    run.reader_ended,
+                    "The file is listed, but its data did not arrive in time.",
+                )
+            } else {
+                refuse(
+                    Availability::Unavailable,
+                    run.reader_ended,
+                    "The storage did not answer in time.",
+                )
+            });
+        }
+        if let Some(size) = said.too_large {
+            return Err(ReadRefusal::TooLarge {
+                size,
+                max: max_bytes,
+            });
+        }
+        match content {
+            Some(bytes) if bytes.len() <= max_bytes => Ok(bytes.to_vec()),
+            Some(bytes) => Err(ReadRefusal::TooLarge {
+                size: bytes.len() as u64,
+                max: max_bytes,
+            }),
+            None if said.absent => Err(refuse(
+                Availability::Unavailable,
+                true,
+                "The file is not there.",
+            )),
+            None if said.folder => Err(refuse(
+                Availability::Unavailable,
+                true,
+                "That is a folder, not a file.",
+            )),
+            None => Err(refuse(
+                Availability::Unavailable,
+                true,
+                "The file could not be read in full.",
+            )),
+        }
+    }
+
+    /// Starts a reader for `path` (after `mode`) against `mount`'s budget,
+    /// takes in what it writes (at most `cap` bytes) while it runs, and
+    /// stops it at `deadline`. A reader that will not end is set aside,
+    /// still counted, until it does.
+    fn run_reader(
+        &self,
+        mode: &[OsString],
+        path: &Path,
+        mount: Option<u64>,
+        deadline: Duration,
+        cap: usize,
+    ) -> Started {
+        let started = Instant::now();
+        let slot = match self.ledger.reserve(mount) {
+            Ok(slot) => slot,
+            Err(here) => {
+                return Started::Refused(if here >= MAX_PER_MOUNT {
+                    format!("Not checked: {here} earlier checks of this storage have not ended.")
+                } else {
+                    format!(
+                        "Not checked: {} earlier checks of other storage have not ended.",
+                        self.ledger.total()
+                    )
+                });
+            }
+        };
         let parent = std::process::id();
         let mut command = Command::new(&self.program);
         command
             .args(&self.leading)
+            .args(mode)
             .arg(path)
             .envs(self.environment.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::null())
@@ -185,46 +465,38 @@ impl SourceProber {
             });
         }
         let Ok(mut child) = command.spawn() else {
-            // No reader to ask (EmuWiz's own program was replaced while it
-            // runs, say). That says nothing about the storage, so Play is
-            // not held back for it: the game is tried as it always was.
-            return result(
-                Availability::Available,
-                0,
-                true,
-                "Not probed: the check could not be started.",
-            );
+            return Started::NotStarted;
         };
+        let mut output = Output::new(child.stdout.take(), cap);
         let finished = loop {
+            // Taken in as it comes: a reader with more to say than the
+            // pipe holds would otherwise wait on the parent for ever.
+            output.take_in();
             match child.try_wait() {
                 Ok(Some(_)) | Err(_) => break true,
-                Ok(None) if started.elapsed() >= self.deadline => break false,
+                Ok(None) if started.elapsed() >= deadline => break false,
                 Ok(None) => std::thread::sleep(POLL),
             }
         };
         let elapsed = started.elapsed();
         let reader_ended = finished || self.put_away(&mut child);
-        let said = said(&mut child);
+        output.take_in();
         if !reader_ended {
-            self.set_aside(child);
+            self.set_aside(child, slot);
         }
-        let (availability, bytes_read, detail) = classify(&said, finished, elapsed, self);
-        ProbeResult {
-            availability,
-            storage,
+        let (output, overflowed) = output.into_bytes();
+        Started::Ran(Run {
+            finished,
             elapsed,
-            bytes_read,
             reader_ended,
-            detail: detail.into(),
-        }
+            output,
+            overflowed,
+        })
     }
 
     /// Stops a reader and waits a short grace for it to end.
     fn put_away(&self, child: &mut Child) -> bool {
-        let _ = child.kill();
-        // SAFETY: the child's own group (`process_group(0)` when started),
-        // and the child is not reaped yet, so the id is still its own.
-        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        (self.stop)(child);
         let until = Instant::now() + self.grace;
         loop {
             match child.try_wait() {
@@ -237,17 +509,122 @@ impl SourceProber {
 
     /// The kernel does not let even a killed process go while a FUSE server
     /// sits on its request: a thread of its own reaps it when it does end.
-    fn set_aside(&self, mut child: Child) {
-        self.stuck.fetch_add(1, Ordering::Relaxed);
-        let stuck = Arc::clone(&self.stuck);
-        // Without a thread it stays counted, and is reaped with EmuWiz.
-        let _ = std::thread::Builder::new()
+    /// It stays counted against its mount until it is reaped.
+    fn set_aside(&self, mut child: Child, slot: Slot) {
+        let slot = Arc::new(slot);
+        let held = Arc::clone(&slot);
+        let reaper = std::thread::Builder::new()
             .name("source-probe-reap".into())
             .spawn(move || {
                 let _ = child.wait();
-                stuck.fetch_sub(1, Ordering::Relaxed);
+                drop(held);
             });
+        if reaper.is_err() {
+            // Without a thread it stays counted, and is reaped with EmuWiz.
+            std::mem::forget(slot);
+        }
     }
+}
+
+/// Why a bounded read handed nothing over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadRefusal {
+    /// Larger than the caller allowed (or a request above
+    /// [`MAX_READ_BYTES`]): nothing is returned, nothing is cut short.
+    TooLarge { size: u64, max: usize },
+    /// The storage did not hand it over: the same answer a probe gives,
+    /// [`Availability::NotChecked`] included when the budget is spent.
+    Storage(ProbeResult),
+}
+
+/// A reader started, or why not.
+enum Started {
+    Ran(Run),
+    /// The budget is spent: the detail says whose.
+    Refused(String),
+    NotStarted,
+}
+
+struct Run {
+    finished: bool,
+    elapsed: Duration,
+    reader_ended: bool,
+    output: Vec<u8>,
+    /// The reader wrote more than it was allowed to.
+    overflowed: bool,
+}
+
+/// What a reader writes, taken in without ever waiting for more.
+struct Output {
+    pipe: Option<std::process::ChildStdout>,
+    bytes: Vec<u8>,
+    cap: usize,
+    /// More came than `cap`: what was kept is not trusted.
+    overflowed: bool,
+}
+
+impl Output {
+    fn new(pipe: Option<std::process::ChildStdout>, cap: usize) -> Self {
+        let pipe = pipe.filter(|pipe| {
+            // SAFETY: a descriptor this struct owns.
+            unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) != -1 }
+        });
+        Self {
+            pipe,
+            bytes: Vec::new(),
+            cap,
+            overflowed: false,
+        }
+    }
+
+    fn take_in(&mut self) {
+        let Some(pipe) = self.pipe.as_mut() else {
+            return;
+        };
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            match pipe.read(&mut buffer) {
+                Ok(0) => {
+                    self.pipe = None;
+                    return;
+                }
+                Ok(count) => {
+                    let room = self.cap.saturating_sub(self.bytes.len());
+                    self.overflowed |= count > room;
+                    self.bytes.extend_from_slice(&buffer[..count.min(room)]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// The first `cap` bytes, and whether more came.
+    fn into_bytes(self) -> (Vec<u8>, bool) {
+        (self.bytes, self.overflowed)
+    }
+}
+
+/// The reader's own lines, and the content it handed over: exactly the
+/// length it announced, followed by its closing line.
+fn split_content(output: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let marker = format!("\n{ANSWER}bytes ");
+    let Some(at) = output
+        .windows(marker.len())
+        .position(|window| window == marker.as_bytes())
+    else {
+        return (output, None);
+    };
+    let head = &output[..at];
+    let rest = &output[at + marker.len()..];
+    let content = rest.iter().position(|byte| *byte == b'\n').and_then(|end| {
+        let length: usize = std::str::from_utf8(&rest[..end]).ok()?.parse().ok()?;
+        let body = &rest[end + 1..];
+        let closing = format!("\n{ANSWER}end\n");
+        (body.len() >= length && body[length..].starts_with(closing.as_bytes()))
+            .then(|| &body[..length])
+    });
+    (head, content)
 }
 
 /// What the reader got to say before it ended or was stopped.
@@ -258,22 +635,14 @@ struct Said {
     empty: bool,
     absent: bool,
     read: Option<u64>,
+    too_large: Option<u64>,
     failed: bool,
 }
 
-/// Everything the reader wrote so far, without ever waiting for more.
-fn said(child: &mut Child) -> Said {
+/// The reader's lines among what it wrote.
+fn said(bytes: &[u8]) -> Said {
     let mut said = Said::default();
-    let Some(pipe) = child.stdout.take() else {
-        return said;
-    };
-    // SAFETY: a descriptor this function owns.
-    if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
-        return said;
-    }
-    let mut bytes = Vec::new();
-    let _ = pipe.take(MAX_ANSWER).read_to_end(&mut bytes);
-    for line in String::from_utf8_lossy(&bytes).lines() {
+    for line in String::from_utf8_lossy(bytes).lines() {
         let Some(word) = line.strip_prefix(ANSWER) else {
             continue;
         };
@@ -281,6 +650,10 @@ fn said(child: &mut Child) -> Said {
             Some(("listed", size)) => {
                 said.listed = true;
                 said.empty = size == "0";
+            }
+            Some(("too-large", size)) => {
+                said.too_large = size.parse().ok();
+                said.failed |= said.too_large.is_none();
             }
             Some(("read", count)) => {
                 said.read = count
@@ -365,18 +738,37 @@ fn classify(
     }
 }
 
+/// When this process was started as the probe's reader: reads and exits.
+/// Call it first in `main`, beside the other child dispatches and before any
+/// writer, seal, database or configuration work. The reader needs none of
+/// it, nothing it registered would be released (it ends with
+/// `process::exit`), and every moment spent on it counts against the
+/// probe's deadline.
+pub fn dispatch_if_probe_child() {
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments
+        .next()
+        .is_some_and(|first| first == HELPER_ARGUMENT)
+    {
+        let rest: Vec<OsString> = arguments.collect();
+        std::process::exit(run_helper(&rest).is_err() as i32);
+    }
+}
+
 /// The reader itself: one file. Says what it sees as it goes, so a reader
 /// stopped in the middle has still said how far it got.
 pub fn run_helper(arguments: &[OsString]) -> Result<(), String> {
-    let [path] = arguments else {
-        return Err("wrong arguments".into());
-    };
-    let say = |text: &str| {
-        let mut out = io::stdout().lock();
-        // On a line of its own, whatever was written before it.
-        write!(out, "\n{ANSWER}{text}\n")
-            .and_then(|()| out.flush())
-            .map_err(|error| error.to_string())
+    let path = match arguments {
+        [path] => path,
+        [mode, max, path] if mode == READ_MODE => {
+            let max = max
+                .to_str()
+                .and_then(|max| max.parse().ok())
+                .filter(|max| *max <= MAX_READ_BYTES)
+                .ok_or("wrong arguments")?;
+            return hand_over(Path::new(path), max);
+        }
+        _ => return Err("wrong arguments".into()),
     };
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
@@ -409,6 +801,89 @@ pub fn run_helper(arguments: &[OsString]) -> Result<(), String> {
     }
 }
 
+/// Says a line of the reader's own, on a line of its own whatever was
+/// written before it.
+fn say(text: &str) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    write!(out, "\n{ANSWER}{text}\n")
+        .and_then(|()| out.flush())
+        .map_err(|error| error.to_string())
+}
+
+/// The reader for a bounded read: the whole file, at most `max` bytes, or
+/// a line saying why not. Says the length, the bytes, then a closing line,
+/// so a reader stopped part-way is never taken for a short file.
+fn hand_over(path: &Path, max: usize) -> Result<(), String> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return say("absent"),
+        Err(_) => return say("unreadable"),
+    };
+    if metadata.is_dir() {
+        return say("folder");
+    }
+    if metadata.len() > max as u64 {
+        return say(&format!("too-large {}", metadata.len()));
+    }
+    say(&format!("listed {}", metadata.len()))?;
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path)
+        .and_then(|file| file.take(max as u64 + 1).read_to_end(&mut bytes));
+    if read.is_err() {
+        return say("unreadable");
+    }
+    if bytes.len() > max {
+        return say(&format!("too-large {}", bytes.len()));
+    }
+    say(&format!("bytes {}", bytes.len()))?;
+    let mut out = io::stdout().lock();
+    out.write_all(&bytes)
+        .and_then(|()| write!(out, "\n{ANSWER}end\n"))
+        .and_then(|()| out.flush())
+        .map_err(|error| error.to_string())
+}
+
+/// A bounded read of a file on this computer's own disks.
+fn read_local(path: &Path, max: usize) -> Result<Vec<u8>, ReadRefusal> {
+    let refuse = |detail: &str| {
+        ReadRefusal::Storage(ProbeResult {
+            availability: Availability::Unavailable,
+            storage: Storage::Local,
+            elapsed: Duration::ZERO,
+            bytes_read: 0,
+            reader_ended: true,
+            detail: detail.into(),
+        })
+    };
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(refuse("The file is not there."));
+        }
+        Err(_) => return Err(refuse("The file could not be read.")),
+    };
+    if metadata.is_dir() {
+        return Err(refuse("That is a folder, not a file."));
+    }
+    if metadata.len() > max as u64 {
+        return Err(ReadRefusal::TooLarge {
+            size: metadata.len(),
+            max,
+        });
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(max as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|_| refuse("The file could not be read."))?;
+    if bytes.len() > max {
+        return Err(ReadRefusal::TooLarge {
+            size: bytes.len() as u64,
+            max,
+        });
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,8 +893,13 @@ mod tests {
     #[test]
     fn helper_entry() {
         if std::env::var_os("EMUWIZ_SOURCE_PROBE_CHILD").is_some() {
-            let mut arguments: Vec<OsString> = std::env::args_os().collect();
-            run_helper(&arguments.split_off(arguments.len() - 1)).unwrap();
+            // The reader's own arguments follow the test runner's.
+            let arguments: Vec<OsString> = std::env::args_os().collect();
+            let at = arguments
+                .iter()
+                .position(|argument| argument == "--test-threads=1")
+                .unwrap();
+            run_helper(&arguments[at + 1..]).unwrap();
         }
     }
 
@@ -439,7 +919,7 @@ mod tests {
         prober
             .environment
             .push(("EMUWIZ_SOURCE_PROBE_CHILD".into(), "1".into()));
-        prober
+        prober.with_own_ledger()
     }
 
     /// A pipe nobody writes to: listed at once, and opening it for reading
@@ -478,6 +958,7 @@ mod tests {
                 pipe.into(),
             ],
         )
+        .with_own_ledger()
     }
 
     fn running(dir: &Path) -> Vec<i32> {
@@ -536,7 +1017,8 @@ mod tests {
         let file = dir.path().join("game.bin");
         fs::write(&file, b"x").unwrap();
         // A reader that cannot be started: it must never be asked for.
-        let prober = SourceProber::new(dir.path().join("no such program"), Vec::new());
+        let prober =
+            SourceProber::new(dir.path().join("no such program"), Vec::new()).with_own_ledger();
         let result = prober.probe(&file);
         if result.storage == Storage::Local {
             assert_eq!(result.availability, Availability::Available);
@@ -629,25 +1111,302 @@ mod tests {
 
         // A check that cannot be started says nothing against the storage.
         let missing = SourceProber::new(dir.path().join("no such program"), Vec::new())
+            .with_own_ledger()
             .probe_as(Path::new("/x"), Storage::Remote);
         assert!(missing.availability.playable());
         assert!(missing.detail.starts_with("Not probed"));
     }
 
     #[test]
-    fn no_more_readers_start_while_too_many_are_stuck() {
+    fn no_more_readers_start_on_a_mount_while_too_many_there_have_not_ended() {
         let dir = tempfile::tempdir().unwrap();
         let prober = says(dir.path(), "EMUWIZ-SOURCE-PROBE folder\n", false);
-        prober.stuck.store(MAX_STUCK, Ordering::Relaxed);
-        let result = prober.probe_as(Path::new("/x"), Storage::Remote);
-        assert_eq!(result.availability, Availability::Unavailable);
-        assert!(result.detail.starts_with("Not checked"));
-        prober.stuck.store(0, Ordering::Relaxed);
+        let (hung, healthy) = (Some(41), Some(42));
+        let held: Vec<Slot> = (0..MAX_PER_MOUNT)
+            .map(|_| prober.ledger.reserve(hung).unwrap())
+            .collect();
+        let result = prober.probe_on(Path::new("/x"), Storage::Remote, hung);
+        assert_eq!(result.availability, Availability::NotChecked);
+        assert!(!result.availability.playable());
+        assert_eq!(
+            result.detail,
+            format!("Not checked: {MAX_PER_MOUNT} earlier checks of this storage have not ended.")
+        );
+        // Another mount is still checked: one hung mount holds back no other.
         assert_eq!(
             prober
-                .probe_as(Path::new("/x"), Storage::Remote)
+                .probe_on(Path::new("/x"), Storage::Remote, healthy)
                 .availability,
             Availability::Available
         );
+        drop(held);
+        assert_eq!(prober.stuck(), 0);
+        assert_eq!(
+            prober
+                .probe_on(Path::new("/x"), Storage::Remote, hung)
+                .availability,
+            Availability::Available
+        );
+    }
+
+    #[test]
+    fn readers_everywhere_are_capped_too() {
+        let ledger = Arc::<Ledger>::default();
+        let held: Vec<Slot> = (0..MAX_ALIVE as u64)
+            .map(|n| ledger.reserve(Some(n % 4)).unwrap())
+            .collect();
+        assert_eq!(ledger.total(), MAX_ALIVE);
+        assert_eq!(ledger.reserve(Some(99)).unwrap_err(), 0);
+        drop(held);
+        assert_eq!(ledger.total(), 0);
+        assert!(ledger.reserve(Some(99)).is_ok());
+    }
+
+    #[test]
+    fn the_check_and_the_count_are_one_step() {
+        let ledger = Arc::<Ledger>::default();
+        let barrier = std::sync::Barrier::new(32);
+        let won = std::thread::scope(|scope| {
+            let tries: Vec<_> = (0..32)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        ledger.reserve(Some(7)).ok()
+                    })
+                })
+                .collect();
+            tries
+                .into_iter()
+                .filter_map(|t| t.join().unwrap())
+                .collect::<Vec<Slot>>()
+        });
+        assert_eq!(won.len(), MAX_PER_MOUNT);
+        drop(won);
+        assert_eq!(ledger.total(), 0);
+    }
+
+    #[test]
+    fn every_prober_counts_against_the_same_readers() {
+        // Two probers made apart, as a page refresh and a card would.
+        let a = SourceProber::new("/bin/true".into(), Vec::new());
+        let b = SourceProber::live();
+        assert!(Arc::ptr_eq(&a.ledger, &b.ledger));
+        // A mount id no real mount has, so no other test meets it.
+        let mount = Some(u64::MAX - 7);
+        let held: Vec<Slot> = (0..MAX_PER_MOUNT)
+            .map(|_| a.ledger.reserve(mount).unwrap())
+            .collect();
+        assert_eq!(
+            b.probe_on(Path::new("/x"), Storage::Remote, mount)
+                .availability,
+            Availability::NotChecked
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn the_live_reader_is_the_running_image() {
+        let live = SourceProber::live();
+        assert_eq!(live.program, Path::new("/proc/self/exe"));
+        assert_eq!(live.leading, [OsString::from(HELPER_ARGUMENT)]);
+    }
+
+    fn pipe_writer(pipe: &Path) -> fs::File {
+        fs::OpenOptions::new().write(true).open(pipe).unwrap()
+    }
+
+    #[test]
+    fn a_bounded_read_hands_over_exactly_the_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let prober = real();
+        // Bytes that look like the reader's own lines, and more than a pipe
+        // holds at once.
+        let mut content = format!("x\n{ANSWER}bytes 3\n{ANSWER}end\n").into_bytes();
+        content.extend((0..300_000u32).map(|n| (n % 251) as u8));
+        let file = dir.path().join("gamelist.xml");
+        fs::write(&file, &content).unwrap();
+        let read = prober.read_on(&file, 1 << 20, Storage::Remote, None);
+        assert_eq!(read.as_deref(), Ok(content.as_slice()));
+        let cue = dir.path().join("game.cue");
+        fs::write(&cue, b"FILE \"game.bin\" BINARY\n").unwrap();
+        assert_eq!(
+            prober.read_on(&cue, 4096, Storage::Remote, None).unwrap(),
+            b"FILE \"game.bin\" BINARY\n"
+        );
+        let empty = dir.path().join("empty.m3u");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            prober.read_on(&empty, 4096, Storage::Remote, None),
+            Ok(Vec::new())
+        );
+        // On this computer's own disks it is read here, with no reader.
+        let unstartable =
+            SourceProber::new(dir.path().join("no such program"), Vec::new()).with_own_ledger();
+        if Mounts::live().place(&cue).storage == Storage::Local {
+            assert_eq!(
+                unstartable.read_bounded(&cue, 4096).unwrap(),
+                b"FILE \"game.bin\" BINARY\n"
+            );
+        }
+        assert_eq!(prober.stuck(), 0);
+    }
+
+    #[test]
+    fn more_than_max_bytes_is_refused_never_cut_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.xml");
+        fs::write(&file, vec![b'a'; 5000]).unwrap();
+        let too_large = Err(ReadRefusal::TooLarge {
+            size: 5000,
+            max: 4096,
+        });
+        assert_eq!(
+            real().read_on(&file, 4096, Storage::Remote, None),
+            too_large
+        );
+        assert_eq!(read_local(&file, 4096), too_large);
+        assert_eq!(
+            real()
+                .read_on(&file, 5000, Storage::Remote, None)
+                .unwrap()
+                .len(),
+            5000
+        );
+        assert!(matches!(
+            real().read_on(&file, MAX_READ_BYTES + 1, Storage::Remote, None),
+            Err(ReadRefusal::TooLarge { .. })
+        ));
+        // Missing files and folders say so.
+        let missing = real().read_on(&dir.path().join("gone"), 4096, Storage::Remote, None);
+        assert!(
+            matches!(&missing, Err(ReadRefusal::Storage(r)) if r.detail == "The file is not there."),
+            "{missing:?}"
+        );
+        assert!(matches!(
+            real().read_on(dir.path(), 4096, Storage::Remote, None),
+            Err(ReadRefusal::Storage(r)) if r.availability == Availability::Unavailable
+        ));
+    }
+
+    #[test]
+    fn the_read_deadline_grows_with_size_up_to_a_ceiling() {
+        let prober = real();
+        assert!(prober.read_deadline(4096) < prober.deadline + Duration::from_millis(10));
+        assert!(prober.read_deadline(4 << 20) > prober.read_deadline(4096));
+        assert_eq!(prober.read_deadline(MAX_READ_BYTES), READ_CEILING);
+    }
+
+    #[test]
+    fn a_stalled_read_ends_at_its_deadline_and_its_reader_stays_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = stalling(dir.path());
+        let mut prober = real().with_readers_the_kernel_keeps(Duration::from_millis(50));
+        // Room for the reader to start and say the file is listed on a busy
+        // machine; the read itself never comes.
+        prober.deadline = Duration::from_millis(1000);
+        let started = Instant::now();
+        let read = prober.read_on(&pipe, 4096, Storage::Remote, Some(5));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let Err(ReadRefusal::Storage(result)) = read else {
+            panic!("{read:?}");
+        };
+        assert_eq!(result.availability, Availability::AgedOut, "{result:?}");
+        assert!(!result.reader_ended);
+        assert_eq!(prober.stuck(), 1);
+        // The storage answers: the reader ends and only then is let go.
+        drop(pipe_writer(&pipe));
+        let until = Instant::now() + Duration::from_secs(20);
+        while prober.stuck() > 0 {
+            assert!(Instant::now() < until, "the reader is still counted");
+            std::thread::sleep(POLL);
+        }
+    }
+
+    #[test]
+    fn reads_and_probes_share_one_budget_and_capacity_returns_when_the_storage_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = stalling(dir.path());
+        let answering = dir.path().join("game.cue");
+        fs::write(&answering, b"TRACK 01 MODE1/2352\n").unwrap();
+        let mut prober = real().with_readers_the_kernel_keeps(Duration::from_millis(50));
+        prober.deadline = Duration::from_millis(400);
+        let mount = Some(9);
+        let mut limited = 0;
+        for press in 0..4 * MAX_PER_MOUNT {
+            let refused = if press % 2 == 0 {
+                match prober.read_on(&pipe, 4096, Storage::Remote, mount) {
+                    Err(ReadRefusal::Storage(result)) => result,
+                    other => panic!("{other:?}"),
+                }
+            } else {
+                prober.probe_on(&pipe, Storage::Remote, mount)
+            };
+            assert!(prober.stuck() <= MAX_PER_MOUNT, "{}", prober.stuck());
+            if refused.availability == Availability::NotChecked {
+                limited += 1;
+                assert_eq!(
+                    refused.detail,
+                    format!(
+                        "Not checked: {MAX_PER_MOUNT} earlier checks of this storage have not ended."
+                    )
+                );
+            } else {
+                assert!(!refused.reader_ended);
+            }
+        }
+        assert_eq!(prober.stuck(), MAX_PER_MOUNT);
+        assert_eq!(limited, 3 * MAX_PER_MOUNT);
+        // At the limit a file that would answer is not read either: the
+        // budget is the storage's, whatever the file.
+        assert!(matches!(
+            prober.read_on(&answering, 4096, Storage::Remote, mount),
+            Err(ReadRefusal::Storage(r)) if r.availability == Availability::NotChecked
+        ));
+        // The storage answers: every held reader ends, the room comes back.
+        drop(pipe_writer(&pipe));
+        let until = Instant::now() + Duration::from_secs(20);
+        while prober.stuck() > 0 {
+            assert!(Instant::now() < until, "readers still counted");
+            std::thread::sleep(POLL);
+        }
+        assert_eq!(
+            prober
+                .read_on(&answering, 4096, Storage::Remote, mount)
+                .unwrap(),
+            b"TRACK 01 MODE1/2352\n"
+        );
+        assert_eq!(
+            prober
+                .probe_on(&answering, Storage::Remote, mount)
+                .availability,
+            Availability::Available
+        );
+        assert_eq!(prober.stuck(), 0);
+    }
+
+    /// One probe of a real file its storage lists but no longer delivers:
+    /// the production path (mount table, real reader, real deadline). Reads
+    /// at most the probe's few kilobytes of that one path, once.
+    #[test]
+    #[ignore = "needs a real aged-out remote file"]
+    fn a_real_aged_out_file() {
+        let Some(file) = std::env::var_os("EMUWIZ_AGED_OUT_FILE").map(PathBuf::from) else {
+            return;
+        };
+        let mut prober = real();
+        prober.deadline = DEADLINE;
+        let started = Instant::now();
+        let result = prober.probe(&file);
+        println!(
+            "probe: {:?} storage {:?} in {:?} (reader ended {}, {} bytes): {}",
+            result.availability,
+            result.storage,
+            started.elapsed(),
+            result.reader_ended,
+            result.bytes_read,
+            result.detail
+        );
+        assert!(!result.availability.playable(), "{result:?}");
+        assert!(started.elapsed() < DEADLINE + GRACE + Duration::from_secs(2));
     }
 }

@@ -76,12 +76,14 @@ pub fn collection_health(collection: &ExternalCollection, prober: &SourceProber)
     prober.probe_as(&collection.mount_point, Storage::Remote)
 }
 
-/// The health in a few plain words.
+/// The health in a few plain words. It is the mount's own folder that
+/// answered (Ratarmount answers that from its index), not any game in it.
 pub fn health_label(result: &ProbeResult) -> &'static str {
     match result.availability {
         Availability::Available => "Answering",
         Availability::Slow => "Answering slowly",
         Availability::Unavailable | Availability::AgedOut => "Not answering",
+        Availability::NotChecked => "Not checked",
     }
 }
 
@@ -167,7 +169,8 @@ mod tests {
             let mut prober = SourceProber::new(
                 "/bin/sh".into(),
                 vec![OsString::from("-c"), script.into(), "sh".into()],
-            );
+            )
+            .with_own_ledger();
             prober.deadline = Duration::from_millis(400);
             prober
         };

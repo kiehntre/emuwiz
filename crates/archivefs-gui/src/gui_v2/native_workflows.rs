@@ -93,6 +93,9 @@ pub(super) struct NativeWorkflows {
     /// Offers Play for this game whatever its checks say.
     #[cfg(test)]
     pub(super) offer_play_for_test: Option<i64>,
+    /// Whether the last Launch page drawn had its launch panel enabled.
+    #[cfg(test)]
+    pub(super) launch_panel_enabled: Option<bool>,
     /// What the readiness checks answer for the drawn pages, in place of
     /// scanning emulators this test does not have. Play itself still builds
     /// its own input.
@@ -656,6 +659,8 @@ impl NativeWorkflows {
             #[cfg(test)]
             offer_play_for_test: None,
             #[cfg(test)]
+            launch_panel_enabled: None,
+            #[cfg(test)]
             shown_input_for_test: None,
             launch_kind: None,
             session_tracking: Default::default(),
@@ -1036,6 +1041,10 @@ impl NativeWorkflows {
         self.pending_on_card = false;
         self.continue_pending_play(ui.ctx(), game_id);
         let play_waiting = self.play_pending() == Some(game_id);
+        // The panel's own launch buttons start a game without Play: they are
+        // held to the same storage answer.
+        let source = self.launch_page_source(path);
+        let mut recheck_source = false;
 
         let (recovery_route, retry_readiness) = launch_scroll(ui, game_id, |ui| {
             ui.label("Choose an emulator, review its readiness, then launch. EmuWiz will refuse unsafe or incomplete media.");
@@ -1067,6 +1076,34 @@ impl NativeWorkflows {
                 self.app.launch_standalone.show_cemu_lifecycle(ui);
                 self.app.launch_retroarch.show_stop_control(ui);
             }
+            match &source {
+                LaunchPageSource::Open => {}
+                LaunchPageSource::Checking => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(CHECKING_SOURCE);
+                    });
+                }
+                LaunchPageSource::Refused(result) => {
+                    let (headline, explanation) =
+                        launch_readiness_summary::source_availability::refusal(result.availability);
+                    crate::ui::components::banner(
+                        ui,
+                        headline,
+                        explanation,
+                        crate::ui::components::StatusTone::Warning,
+                    );
+                    ui.label(result.detail.as_str());
+                    recheck_source = ui
+                        .add_enabled(!launch_active, egui::Button::new(CHECK_SOURCE_AGAIN))
+                        .clicked();
+                }
+            }
+            let panel_enabled = !launch_active && source == LaunchPageSource::Open;
+            #[cfg(test)]
+            {
+                self.launch_panel_enabled = Some(panel_enabled);
+            }
             // A readable but invalid file produces unresolved evidence, not
             // a worker error. Let a repaired file use the same bounded retry.
             let retry_readiness = (readiness_error.is_some()
@@ -1077,7 +1114,7 @@ impl NativeWorkflows {
                     .add_enabled(!launch_active, egui::Button::new("Retry readiness check"))
                     .clicked();
             let action = ui
-                .add_enabled_ui(!launch_active, |ui| {
+                .add_enabled_ui(panel_enabled, |ui| {
                     launch_readiness_page::show_launch_readiness_panel(
                         ui,
                         &input,
@@ -1296,6 +1333,9 @@ impl NativeWorkflows {
         }
         if retry_readiness {
             self.recheck_readiness_in_place(ui.ctx());
+        }
+        if recheck_source {
+            self.source_check.borrow_mut().forget();
         }
         self.observe_launch_activity(activity);
         recovery_route
@@ -1933,6 +1973,27 @@ impl NativeWorkflows {
                 Some(PlayOutcome::Blocked)
             }
             Answer::Known(_) => None,
+        }
+    }
+
+    /// What the Launch page's own launch buttons may do now. They start a
+    /// game themselves, never through Play, so they are enabled only on an
+    /// answer as fresh as Play would take; an older one is asked again and
+    /// the page says Checking meanwhile. A refusal stays until the person
+    /// asks again, so storage that stopped answering is not asked over and
+    /// over while the page is open.
+    pub(super) fn launch_page_source(&mut self, path: &Path) -> LaunchPageSource {
+        use launch_readiness_summary::source_availability::Answer;
+        let mut check = self.source_check.borrow_mut();
+        if let Answer::Known(result) = check.poll(path, None)
+            && !result.availability.playable()
+        {
+            return LaunchPageSource::Refused(result);
+        }
+        match check.fresh_for_play(path, std::time::Instant::now(), &self.context) {
+            Answer::Known(result) if result.availability.playable() => LaunchPageSource::Open,
+            Answer::Known(result) => LaunchPageSource::Refused(result),
+            Answer::Pending => LaunchPageSource::Checking,
         }
     }
 
@@ -6382,6 +6443,23 @@ fn saved_sources_from(
         health: database.source_health(&roots).unwrap_or_default(),
     })
 }
+
+/// The Launch page's buttons and the game's storage answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LaunchPageSource {
+    /// Answered, fresh enough for Play: the buttons are enabled.
+    Open,
+    /// Asked, no answer yet: the buttons wait.
+    Checking,
+    /// Not delivering, or not checked: the buttons stay off.
+    Refused(archivefs_core::source_availability::ProbeResult),
+}
+
+/// Shown while the Launch page waits for the game's storage to answer.
+const CHECKING_SOURCE: &str = "Checking that this game's storage is delivering the file. Launching is off until it answers, a few seconds at most.";
+
+/// Asks the game's storage again from the Launch page.
+const CHECK_SOURCE_AGAIN: &str = "Check the storage again";
 
 /// Shown while only the BIOS check keeps Play waiting.
 const CHECKING_BIOS: &str =

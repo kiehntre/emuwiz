@@ -210,6 +210,9 @@ pub fn run() -> eframe::Result<()> {
     // no thread, file or registration may exist before it sandboxes itself.
     #[cfg(target_os = "linux")]
     archivefs_core::launch::libretro_probe::dispatch_if_probe_child();
+    // So must the storage probe's reader: it runs against a deadline and
+    // needs no writer, seal, database or configuration state.
+    archivefs_core::source_availability::dispatch_if_probe_child();
     // `--version` needs no Undo or writer state: it registers only in the
     // per-user runtime registry (never the data directory, no seal store),
     // and without one it runs unregistered.
@@ -247,15 +250,6 @@ pub fn run() -> eframe::Result<()> {
         let arguments: Vec<_> = std::env::args_os().skip(2).collect();
         std::process::exit(
             archivefs_core::save_library::disc_check::run_helper(&arguments).is_err() as i32,
-        );
-    }
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == archivefs_core::source_availability::HELPER_ARGUMENT)
-    {
-        let arguments: Vec<_> = std::env::args_os().skip(2).collect();
-        std::process::exit(
-            archivefs_core::source_availability::run_helper(&arguments).is_err() as i32,
         );
     }
     crate::init_logging();
