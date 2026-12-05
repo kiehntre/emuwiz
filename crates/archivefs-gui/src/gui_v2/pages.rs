@@ -1680,6 +1680,9 @@ impl App {
             {
                 self.go(Route::Section(Section::Sources));
             }
+            if self.filter.platform == "PS3" && ui.button("Games installed in RPCS3").clicked() {
+                self.go(Route::Tool(super::routes::ToolPage::Rpcs3Installed));
+            }
         }
         ui.collapsing("Advanced details", |ui| {
             egui::ScrollArea::vertical().id_salt("v2_filter_details").max_height(150.0).show(ui, |ui| {

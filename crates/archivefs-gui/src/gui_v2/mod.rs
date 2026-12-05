@@ -1236,6 +1236,7 @@ impl App {
             }
             Some(onboarding::Action::Refresh) => self.refresh_environment(context),
             Some(onboarding::Action::Open(section)) => self.go(Route::Section(section)),
+            Some(onboarding::Action::OpenTool(page)) => self.go(Route::Tool(page)),
             Some(onboarding::Action::OpenPlatform(platform)) => {
                 self.doctor_platform = Some(platform);
             }

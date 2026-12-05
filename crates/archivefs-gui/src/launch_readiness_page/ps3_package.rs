@@ -70,6 +70,12 @@ fn observe(row: &Path) -> Result<(PackageFact, PathBuf), String> {
     Ok((fact, real))
 }
 
+/// The title ID a Library package row states in its own header. One bounded
+/// header read; call it from a background worker.
+pub(crate) fn package_title_id(row: &Path) -> Option<String> {
+    observe(row).ok()?.0.title_id
+}
+
 struct Checked {
     fact: Result<(PackageFact, PathBuf), String>,
     emulator: Result<Emulator, String>,

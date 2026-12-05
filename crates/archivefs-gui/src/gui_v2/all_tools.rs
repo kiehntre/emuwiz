@@ -196,6 +196,12 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         safety: ToolSafety::OpensElsewhere,
     });
     games.tools.push(Tool {
+        route: Route::Tool(ToolPage::Rpcs3Installed),
+        title: ToolPage::Rpcs3Installed.title(),
+        purpose: ToolPage::Rpcs3Installed.purpose(),
+        safety: ToolSafety::OpensElsewhere,
+    });
+    games.tools.push(Tool {
         route: Route::Tool(ToolPage::OpenRct2),
         title: ToolPage::OpenRct2.title(),
         purpose: ToolPage::OpenRct2.purpose(),

@@ -786,6 +786,7 @@ pub(super) enum ToolPage {
     SourceImpact,
     ArcadeShelf,
     Vita3kTitles,
+    Rpcs3Installed,
     OpenRct2,
     FolderCheck,
     Relocation,
@@ -797,7 +798,7 @@ pub(super) enum ToolPage {
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -818,6 +819,7 @@ impl ToolPage {
         Self::SourceImpact,
         Self::ArcadeShelf,
         Self::Vita3kTitles,
+        Self::Rpcs3Installed,
         Self::OpenRct2,
         Self::FolderCheck,
         Self::Relocation,
@@ -850,6 +852,7 @@ impl ToolPage {
             Self::CheatExtras => "Providers and code previews",
             Self::ArcadeShelf => "Virtual Arcade Shelf",
             Self::Vita3kTitles => "PlayStation Vita (Vita3K) titles",
+            Self::Rpcs3Installed => "PlayStation 3 games installed in RPCS3",
             Self::OpenRct2 => "RollerCoaster Tycoon 2 via OpenRCT2 (alternative)",
             Self::FolderCheck => "Organise my games",
             Self::Relocation => "Move a game between library folders",
@@ -911,6 +914,9 @@ impl ToolPage {
             Self::Vita3kTitles => {
                 "Start a title that is already installed in Vita3K; EmuWiz installs and changes nothing."
             }
+            Self::Rpcs3Installed => {
+                "See and start the games RPCS3 already has installed; EmuWiz installs, moves and changes nothing there."
+            }
             Self::OpenRct2 => {
                 "Play RollerCoaster Tycoon 2 with an OpenRCT2 you installed, using your own game folder; nothing is installed or copied."
             }
@@ -960,6 +966,7 @@ impl ToolPage {
             Self::CheatExtras => Section::Mods,
             Self::ArcadeShelf => Section::Games,
             Self::Vita3kTitles => Section::Games,
+            Self::Rpcs3Installed => Section::Games,
             Self::OpenRct2 => Section::Games,
             Self::FolderCheck => Section::Games,
             Self::Relocation => Section::Games,
@@ -990,6 +997,7 @@ impl ToolPage {
             Self::CheatExtras => "Enhance",
             Self::ArcadeShelf => "Games & collection",
             Self::Vita3kTitles => "Games & collection",
+            Self::Rpcs3Installed => "Games & collection",
             Self::OpenRct2 => "Games & collection",
             Self::FolderCheck => "Games & collection",
             Self::Relocation => "Games & collection",
