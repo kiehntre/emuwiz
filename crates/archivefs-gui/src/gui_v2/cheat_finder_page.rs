@@ -99,6 +99,75 @@ pub(super) struct LaunchPaths {
         Result<archivefs_core::launch::cheat_runtime_retroarch::RealRetroArchFolders, String>,
 }
 
+/// A session on the player's own standalone emulator (PCSX2), not on a
+/// RetroArch core: what the page found and what the player chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Standalone {
+    /// The game file. Only read.
+    pub content: PathBuf,
+    pub readiness: archivefs_core::cheat_finder::pine::player::Readiness,
+    /// Every PCSX2 installation with settings here, and the one whose
+    /// memory cards this session uses. With several, none is chosen until
+    /// the player chooses: one installation's saves are never used for
+    /// another by EmuWiz's own choice.
+    pub installs: Vec<archivefs_core::cheat_finder::pine::player::PlayersInstall>,
+    pub install: Option<usize>,
+    /// Start a fresh game: none of the player's saves are read.
+    pub fresh: bool,
+    /// Keep this session's progress when the game closes.
+    pub keep_progress: bool,
+    /// The next start is the compatibility check of the installed build.
+    pub checking: bool,
+}
+
+impl Standalone {
+    pub(super) fn new(
+        content: PathBuf,
+        readiness: archivefs_core::cheat_finder::pine::player::Readiness,
+        installs: Vec<archivefs_core::cheat_finder::pine::player::PlayersInstall>,
+    ) -> Self {
+        Self {
+            content,
+            readiness,
+            install: (installs.len() == 1).then_some(0),
+            installs,
+            fresh: false,
+            keep_progress: false,
+            checking: false,
+        }
+    }
+
+    /// The start the player chose, for the emulator's own start.
+    pub(super) fn start(&self) -> archivefs_core::cheat_finder::pine::player::Pcsx2Start {
+        use archivefs_core::cheat_finder::standalone::SaveChoice;
+        use archivefs_core::cheat_finder::standalone::run::PlayerStart;
+        archivefs_core::cheat_finder::pine::player::Pcsx2Start {
+            player: PlayerStart {
+                saves: if self.fresh || self.checking {
+                    SaveChoice::Fresh
+                } else {
+                    SaveChoice::PlayersCopies
+                },
+                keep_progress: self.keep_progress && !self.fresh && !self.checking,
+                blind: false,
+            },
+            check_version: self.checking,
+            // A fresh session reads none of the player's saves, but still
+            // needs settings for the BIOS: the chosen one, else the first.
+            config: self
+                .install
+                .or((self.fresh || self.checking).then_some(0))
+                .and_then(|i| self.installs.get(i))
+                .map(|install| install.config.clone()),
+            how_to_check: format!("press \"{CHECK_VERSION}\" on this page"),
+            ..Default::default()
+        }
+    }
+}
+
+/// The button that runs the emulator build's compatibility check.
+pub(super) const CHECK_VERSION: &str = "Check this PCSX2 version";
+
 /// What the page may offer for this game, decided by the launched core
 /// only, never by the system name. Never better than the profile says.
 #[derive(Debug, Clone, PartialEq)]
@@ -156,6 +225,11 @@ impl Availability {
                 Self::for_profile(first, core, head, other)
             }
         }
+    }
+
+    /// A standalone emulator's profile: what the profile says, no more.
+    pub(super) fn for_standalone(p: &'static Profile) -> Self {
+        Self::for_profile(p, Path::new(""), &[], None)
     }
 
     /// The person chose this profile's core instead (gambatte for an mgba
@@ -281,6 +355,14 @@ pub(super) enum Action {
     Start,
     /// Where the next session starts: my save, a state, or a new game.
     ChooseStart(archivefs_core::cheat_finder::progress::StartPick),
+    /// Standalone emulator: which installation's memory cards to use.
+    ChooseInstall(usize),
+    /// Standalone emulator: a fresh game, or copies of my memory cards.
+    SetFresh(bool),
+    /// Standalone emulator: keep this session's progress at close.
+    SetKeepProgress(bool),
+    /// Standalone emulator: run the installed build's compatibility check.
+    CheckVersion,
     /// "use 128K instead" (or back to 48K).
     UseOtherProfile,
     /// "Use <gambatte> instead" for a core that is not working yet.
@@ -508,6 +590,8 @@ pub(super) struct FinderPage {
     pub start: archivefs_core::cheat_finder::progress::StartChoices,
     pub pick: archivefs_core::cheat_finder::progress::StartPick,
     pub availability: Availability,
+    /// Set when the session runs on the player's standalone emulator.
+    pub standalone: Option<Standalone>,
     /// The profile the next start uses (48K or 128K for Fuse).
     pub profile: Option<&'static Profile>,
     pub screen: Screen,
@@ -638,6 +722,7 @@ impl FinderPage {
             start: Default::default(),
             pick: Default::default(),
             availability,
+            standalone: None,
             profile,
             screen: Screen::Before,
             session: None,
@@ -796,14 +881,67 @@ impl FinderPage {
             }
             (Action::Start, Screen::Before) => {
                 let profile = self.profile?;
+                if let Some(standalone) = &mut self.standalone {
+                    standalone.checking = false;
+                }
                 Some(Effect::Start {
                     profile,
                     mode: self.mode,
                 })
             }
+            (Action::ChooseInstall(index), Screen::Before) => {
+                if let Some(standalone) = &mut self.standalone
+                    && index < standalone.installs.len()
+                {
+                    standalone.install = Some(index);
+                }
+                None
+            }
+            (Action::SetFresh(fresh), Screen::Before) => {
+                if let Some(standalone) = &mut self.standalone {
+                    standalone.fresh = fresh;
+                }
+                None
+            }
+            (Action::SetKeepProgress(keep), Screen::Before) => {
+                if let Some(standalone) = &mut self.standalone {
+                    standalone.keep_progress = keep;
+                }
+                None
+            }
+            (Action::CheckVersion, Screen::Before) => {
+                let profile = self.profile?;
+                let standalone = self.standalone.as_mut()?;
+                standalone.checking = true;
+                // The check starts, reports and closes, like a probe.
+                self.mode = Mode::Probe;
+                Some(Effect::Start {
+                    profile,
+                    mode: Mode::Probe,
+                })
+            }
             (Action::StartAgain, Screen::Closed { .. }) => {
                 let availability = self.availability.clone();
+                // The check may have passed: look at the emulator again.
+                let standalone = self.standalone.take().map(|s| {
+                    let chosen = s.install.and_then(|i| s.installs.get(i).cloned());
+                    let mut again = Standalone::new(
+                        s.content,
+                        archivefs_core::cheat_finder::pine::player::readiness(),
+                        archivefs_core::cheat_finder::pine::player::players_installs(),
+                    );
+                    // The player's choice of installation stays theirs.
+                    if let Some(chosen) = chosen {
+                        again.install = again
+                            .installs
+                            .iter()
+                            .position(|i| i.config == chosen.config)
+                            .or(again.install);
+                    }
+                    again
+                });
                 *self = Self::new(self.game, availability);
+                self.standalone = standalone;
                 None
             }
             (Action::FirstSnapshot, Screen::Setup) => {

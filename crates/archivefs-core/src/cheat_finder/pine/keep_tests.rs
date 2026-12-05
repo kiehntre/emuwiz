@@ -506,7 +506,11 @@ fn a_kept_save_changed_since_is_undone_only_when_chosen_and_others_stay() {
     let played = rig.saves().get(THIS_GAME).cloned().unwrap();
     let (_, states, whole) = undo_status(&record).unwrap();
     assert_eq!(states[0].1, UndoState::ChangedSince);
-    assert_eq!(whole, UndoAvailability::Unavailable);
+    assert_eq!(
+        whole,
+        UndoAvailability::Partly,
+        "still possible, with a warning"
+    );
     let refused = with_work_folder(&rig.root.join("records"), 2_000, |work| {
         let mut keeping = rig.keeping(&CLOSED, 2_000);
         keeping.work = work.to_path_buf();
@@ -525,4 +529,106 @@ fn a_kept_save_changed_since_is_undone_only_when_chosen_and_others_stay() {
     let saves = rig.saves();
     assert_eq!(saves.get(THIS_GAME), baseline.saves.get(THIS_GAME));
     assert_eq!(saves.get(OTHER), baseline.saves.get(OTHER));
+}
+
+/// Owner 2026-12-05: playing on after Keep Progress must not cost the
+/// earlier version. The game is played and saved again, more than three
+/// automatic backups of the card are made, everything is read again from
+/// disk, and the earlier save still comes back.
+#[test]
+fn the_earlier_save_stays_recoverable_after_playing_on_and_many_backups() {
+    let rig = Rig::new();
+    rig.player_saves(&[(THIS_GAME, 1)]);
+    let baseline = rig.baseline();
+    let earlier = baseline.saves.get(THIS_GAME).cloned().unwrap();
+    rig.session(&[(THIS_GAME, 2)]);
+    keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
+    let record = undo_record(&rig);
+    let before_backup = load_undo(&record).unwrap().card_before;
+
+    // Played on: the same game saves again, and another game saves too.
+    rig.player_saves(&[(THIS_GAME, 3)]);
+    let played = rig.saves().get(THIS_GAME).cloned().unwrap();
+    // More than three ordinary automatic backups of the card follow.
+    let backups = rig.root.join("backups");
+    for turn in 0..5u8 {
+        rig.player_saves(&[(NEWER, 10 + turn)]);
+        let (_, made) = backup_card_reusing(
+            &rig.progress.original,
+            &backups,
+            BackupKind::Automatic,
+            &PLENTY,
+        )
+        .unwrap();
+        assert!(made);
+    }
+    let newer = rig.saves().get(NEWER).cloned().unwrap();
+    let keeping = rig.keeping(&CLOSED, 2_000);
+    let uses = retention::survey(&keeping.places(), &all_holds(&keeping.records));
+    let removed = retention::prune(&backups, &uses, 3);
+    assert!(
+        removed.len() >= 2,
+        "ordinary backups beyond three go: {removed:?}"
+    );
+    // The card before the merge is protected though the save changed since.
+    let uses = retention::survey(&keeping.places(), &all_holds(&keeping.records));
+    let held = uses
+        .iter()
+        .find(|u| u.backup.record_file() == before_backup)
+        .expect("the card before the merge is still kept");
+    assert!(matches!(held.holds[..], [retention::Hold::SaveUndo(_)]));
+    assert!(retention::delete(&backups, held).is_err());
+
+    // As after a restart: everything is read from the folders again.
+    let listed = kept_history(&rig.root.join("records"));
+    assert_eq!(listed.len(), 1);
+    let (_, states, whole) = listed[0].1.clone().unwrap();
+    assert_eq!(states[0].1, UndoState::ChangedSince);
+    assert_eq!(whole, UndoAvailability::Partly);
+    assert!(states[0].1.words().contains("backed up first"));
+
+    let kept = with_work_folder(&rig.root.join("records"), 3_000, |work| {
+        let mut keeping = rig.keeping(&CLOSED, 3_000);
+        keeping.work = work.to_path_buf();
+        undo_saves(&record, &[THIS_GAME.into()], &[THIS_GAME.into()], &keeping)
+    })
+    .unwrap();
+    let saves = rig.saves();
+    assert_eq!(
+        saves.get(THIS_GAME),
+        Some(&earlier),
+        "the earlier save is back"
+    );
+    assert_eq!(
+        saves.get(NEWER),
+        Some(&newer),
+        "the other game's save stays"
+    );
+    assert_eq!(saves.get(OTHER), baseline.saves.get(OTHER));
+    // The progress replaced is in a verified safety copy made first.
+    let safety = kept
+        .previous
+        .expect("a safety copy of the card before the Undo");
+    let (_, in_safety) = read_card_with_fingerprints(&safety).unwrap();
+    assert_eq!(in_safety.get(THIS_GAME), Some(&played));
+    assert!(
+        list_backups(&backups)
+            .iter()
+            .any(|b| b.backup_file == safety)
+    );
+
+    // A protected backup goes only when the person chose to, having been
+    // shown exactly what is lost.
+    rig.player_saves(&[(THIS_GAME, 4)]);
+    let baseline = rig.baseline();
+    rig.session(&[(THIS_GAME, 5)]);
+    keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 4_000)).unwrap();
+    let keeping = rig.keeping(&CLOSED, 5_000);
+    let uses = retention::survey(&keeping.places(), &all_holds(&keeping.records));
+    let held = uses.iter().find(|u| !u.holds.is_empty()).unwrap();
+    assert!(retention::delete_protected(&backups, held, &[]).is_err());
+    assert!(held.backup.backup_file.exists());
+    assert!(held.holds[0].lost().contains("no longer"));
+    retention::delete_protected(&backups, held, &held.holds).unwrap();
+    assert!(!held.backup.backup_file.exists());
 }

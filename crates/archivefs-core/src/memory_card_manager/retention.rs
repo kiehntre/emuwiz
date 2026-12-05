@@ -36,6 +36,21 @@ impl Hold {
             Self::SaveUndo(_) => "needed to undo saves Keep Progress merged",
         }
     }
+
+    /// What is lost when the backup is removed anyway.
+    pub fn lost(&self) -> &'static str {
+        match self {
+            Self::Undo(_) => "Undo of a card change will no longer be possible",
+            Self::Recovery(_) => {
+                "saves from a Cheat Finder session still waiting for your decision can no longer \
+                 be recovered"
+            }
+            Self::SaveUndo(_) => {
+                "saves Keep Progress merged can no longer be undone, and their earlier versions \
+                 are gone"
+            }
+        }
+    }
 }
 
 /// One backup, with what holds it.
@@ -101,6 +116,7 @@ pub fn survey(places: &Places, extra: &[(PathBuf, Hold)]) -> Vec<BackupUse> {
 pub fn undo_can_succeed(journal: &Path) -> bool {
     load_ps2_restore_journal(journal).is_ok_and(|journal| {
         journal.phase == Ps2RestorePhase::Published
+            && (journal.created || journal.backup_path.is_file())
             && read_card_bytes(&journal.card_path)
                 .is_ok_and(|bytes| journal.post_sha256 == Some(sha256_hex(&bytes)))
     })
@@ -117,6 +133,23 @@ pub fn delete(root: &Path, used: &BackupUse) -> Result<u64, String> {
     if let Some(hold) = used.holds.first() {
         return Err(format!("this backup is kept: {}", hold.words()));
     }
+    remove(root, used)
+}
+
+/// Removes a backup something still needs, because the person chose to
+/// after being shown exactly these holds: `understood` must be the holds as
+/// they are now, or nothing is removed.
+pub fn delete_protected(root: &Path, used: &BackupUse, understood: &[Hold]) -> Result<u64, String> {
+    if used.holds != understood {
+        return Err(
+            "what this backup is needed for has changed since it was shown; nothing was deleted"
+                .into(),
+        );
+    }
+    remove(root, used)
+}
+
+fn remove(root: &Path, used: &BackupUse) -> Result<u64, String> {
     let file = &used.backup.backup_file;
     let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let parent = file.parent().and_then(|p| std::fs::canonicalize(p).ok());

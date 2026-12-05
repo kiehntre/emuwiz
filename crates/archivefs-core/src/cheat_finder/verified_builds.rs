@@ -146,13 +146,13 @@ pub fn installed_flatpak_commit(user_dir: &Path, app_id: &str) -> Result<String,
 }
 
 /// What a person is told when their emulator's build has not been checked.
-pub fn unchecked_message(emulator: &str, build: &str, check_command: &str) -> String {
+pub fn unchecked_message(emulator: &str, build: &str, how_to_check: &str) -> String {
     let short: String = build.chars().take(12).collect();
     format!(
         "Cheat Finder has not been checked with this version of {emulator} yet (build {short}). \
          {emulator} was probably updated. Playing the game normally is not affected. To check \
-         this version now, in a session of its own that touches none of your saves, run: \
-         {check_command}. A pass is remembered for this version."
+         this version now, in a session of its own that touches none of your saves, \
+         {how_to_check}. A pass is remembered for this version."
     )
 }
 
@@ -203,7 +203,7 @@ mod tests {
             commit
         );
         assert!(installed_flatpak_commit(tmp.path(), "org.other.App").is_err());
-        let message = unchecked_message("PCSX2", &commit, "emuwiz-cli cheat-finder check");
+        let message = unchecked_message("PCSX2", &commit, "run: emuwiz-cli cheat-finder check");
         assert!(message.contains("dddddddddddd)") && message.contains("not affected"));
     }
 }

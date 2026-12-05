@@ -929,7 +929,8 @@ impl UndoState {
         match self {
             Self::Available => "can be undone",
             Self::ChangedSince => {
-                "changed on the card since it was kept; undoing it would lose that newer progress"
+                "changed on the card since it was kept; undoing it replaces that newer progress \
+                 with the earlier version (the card as it is now is backed up first)"
             }
             Self::Gone => "no longer on the card",
             Self::Undone => "undone",
@@ -1023,8 +1024,10 @@ pub fn undo_status(
         .iter()
         .filter(|(_, s)| matches!(s, UndoState::Available | UndoState::ChangedSince))
         .count();
+    // A save changed since can still be undone, with a warning: that is
+    // "partly", never "not available".
     let whole = match (available, open) {
-        (0, _) => UndoAvailability::Unavailable,
+        (_, 0) => UndoAvailability::Unavailable,
         (a, o) if a == o => UndoAvailability::Available,
         _ => UndoAvailability::Partly,
     };
@@ -1063,8 +1066,10 @@ pub fn kept_history(
     found
 }
 
-/// Card-before backups an Undo can still use: one with a merged save still
-/// exactly as merged (or a card that cannot be read, to be safe).
+/// Card-before backups an Undo can still use: one with a merged save that
+/// is still on the card and not undone, whether or not it changed since
+/// (the earlier version stays recoverable while the player plays on), or a
+/// card that cannot be read, to be safe.
 pub fn undo_holds(records: &Path) -> Vec<(PathBuf, retention::Hold)> {
     let Ok(entries) = std::fs::read_dir(records.join(UNDO)) else {
         return Vec::new();
@@ -1076,9 +1081,10 @@ pub fn undo_holds(records: &Path) -> Vec<(PathBuf, retention::Hold)> {
         .filter_map(|record| {
             let undo = load_undo(&record).ok()?;
             let usable = match read_card_with_fingerprints(&undo.card) {
-                Ok((_, now)) => undo.saves.iter().any(|save| {
-                    !undo.undone.contains(&save.name) && now.get(&save.name) == Some(&save.after)
-                }),
+                Ok((_, now)) => undo
+                    .saves
+                    .iter()
+                    .any(|save| !undo.undone.contains(&save.name) && now.contains_key(&save.name)),
                 Err(_) => true,
             };
             usable.then(|| (undo.card_before.clone(), retention::Hold::SaveUndo(record)))

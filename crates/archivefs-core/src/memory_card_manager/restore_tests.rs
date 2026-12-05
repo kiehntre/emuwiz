@@ -217,7 +217,7 @@ fn every_emulator_that_may_hold_a_card_refuses_restore_and_undo() {
     for emulator in [
         "pcsx2",
         "duckstation",
-        "retroarch",
+        "retroarch playstation",
         "rpcs3",
         "other playstation",
     ] {
@@ -247,7 +247,7 @@ fn every_emulator_that_may_hold_a_card_refuses_restore_and_undo() {
         undo_with(
             &done.journal,
             &Guard::default(),
-            &Only("retroarch", EmulatorQuiescence::Running),
+            &Only("retroarch playstation", EmulatorQuiescence::Running),
         ),
         "RetroArch is running",
     );
@@ -770,7 +770,7 @@ fn every_emulator_refuses_a_missing_card_and_its_undo() {
     for emulator in [
         "pcsx2",
         "duckstation",
-        "retroarch",
+        "retroarch playstation",
         "rpcs3",
         "other playstation",
     ] {

@@ -348,6 +348,37 @@ impl ModsPageState {
         }
     }
 
+    /// A click on the Cheat Finder page of a game that runs on a standalone
+    /// emulator: `lane` starts that emulator's session (on the lane's own
+    /// thread); it is called only when the page asks to start.
+    pub(super) fn finder_act_standalone(
+        &mut self,
+        action: super::cheat_finder_page::Action,
+        lane: impl FnOnce(u64) -> FinderLane,
+    ) {
+        use super::cheat_finder_page::Effect;
+        let Some(page) = &mut self.finder_page else {
+            return;
+        };
+        match page.act(action) {
+            Some(Effect::Start { .. }) => {
+                let started = self.start_finder_lane(lane);
+                if let Some(page) = &mut self.finder_page {
+                    match started {
+                        Ok(session) => page.started_as(session),
+                        Err(why) => page.refused(why),
+                    }
+                }
+            }
+            Some(effect) => self.apply_finder_effect(
+                effect,
+                |_, _| Err("This session is already running.".into()),
+                || {},
+            ),
+            None => {}
+        }
+    }
+
     /// A click on the Cheat Finder page. `args` builds the start (read-only
     /// launch check); it is called only when the page asks to start.
     pub(super) fn finder_act(

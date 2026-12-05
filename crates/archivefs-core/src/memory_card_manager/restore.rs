@@ -11,6 +11,7 @@
 use super::backup::{CardBackup, SourceStorage, load_backup, record_path};
 use super::{CardError, CardFormat, CardHealth, io_error, read_card_bytes, report_bytes};
 use super::{sha256_hex, write_new_file};
+use crate::memory_card_inventory::restore_guard::RETROARCH_FOR_PLAYSTATION_CARDS;
 use crate::memory_card_inventory::restore_guard::{
     self, CardChange, CardWriteLease, ProcScanQuiescence, Ps2RecoveryOutcome, Ps2RestoreDiscovery,
     Ps2RestoreGuardOptions, Ps2RestoreJournal, create, ps2_card_binding,
@@ -34,7 +35,9 @@ use std::sync::Arc;
 const EMULATORS: [&str; 5] = [
     "pcsx2",
     "duckstation",
-    "retroarch",
+    // RetroArch, unless it provably has only cores loaded that cannot open
+    // a PlayStation card (a Game Boy game in RetroArch does not stop this).
+    RETROARCH_FOR_PLAYSTATION_CARDS,
     "rpcs3",
     "other playstation",
 ];
@@ -86,7 +89,7 @@ impl<'a> AnyEmulator<'a> {
                 let who = match self.running.get() {
                     Some("pcsx2") => "PCSX2",
                     Some("duckstation") => "DuckStation",
-                    Some("retroarch") => "RetroArch",
+                    Some(RETROARCH_FOR_PLAYSTATION_CARDS) => "RetroArch",
                     Some("rpcs3") => "RPCS3",
                     _ => "An emulator that uses memory cards",
                 };

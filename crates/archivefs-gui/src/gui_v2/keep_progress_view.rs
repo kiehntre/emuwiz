@@ -373,15 +373,17 @@ pub(crate) fn availability_words(
              the card as it is now.",
         ),
         UndoAvailability::Partly => (
-            "Undo partly available",
-            StatusTone::Pending,
-            "Some saves changed on the card since they were kept. The others can be undone; a \
-             changed one only if you choose to lose its newer progress.",
+            "Undo available with a warning",
+            StatusTone::Warning,
+            "A save changed on the card since it was kept. Its earlier version is still kept and \
+             can be put back, but that replaces the newer progress in that save; the card as it \
+             is now is backed up and checked first.",
         ),
         UndoAvailability::Unavailable => (
             "Undo not available",
             StatusTone::Pending,
-            "No save from this is still as it was kept, so plain Undo would lose newer progress.",
+            "Nothing from this can be undone: its saves are undone or gone from the card, or the \
+             card as it was before is no longer kept.",
         ),
     }
 }
@@ -448,7 +450,8 @@ pub(crate) fn kept_card(
                         idle,
                         egui::Checkbox::new(
                             &mut anyway,
-                            "Undo it anyway and lose the progress made in this save since",
+                            "Replace the newer progress in this save with the earlier version (a safety \
+                             copy of the card as it is now is made first)",
                         ),
                     )
                     .changed()

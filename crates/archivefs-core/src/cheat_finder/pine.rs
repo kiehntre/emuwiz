@@ -27,6 +27,7 @@ pub mod capture;
 #[cfg(test)]
 pub(crate) mod fake;
 pub mod keep;
+pub mod player;
 pub mod pnach;
 pub mod session;
 pub mod work;
