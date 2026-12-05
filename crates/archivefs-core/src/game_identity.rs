@@ -13465,6 +13465,12 @@ mod tests {
         fs::write(&plain, stfs_package_header(0x5841_1252, 0x000D_0000)).unwrap();
         let report = inspect_catalogued_game_identity(&named, Some("Xbox 360"));
         assert_eq!(report.verified_xex_title_id(), None);
+        // Another extension-less file beside the real package is not it.
+        let beside = content.join("0A00BBBB");
+        fs::write(&beside, vec![0x5A_u8; 4096]).unwrap();
+        let report = inspect_catalogued_game_identity(&beside, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), None);
+        fs::remove_file(&beside).unwrap();
         // A truncated header is refused.
         fs::write(
             &package,
@@ -13473,6 +13479,56 @@ mod tests {
         .unwrap();
         let report = inspect_catalogued_game_identity(&folder, Some("Xbox 360"));
         assert_eq!(report.verified_xex_title_id(), None);
+    }
+
+    /// The owner's layout: the Xbox 360 system folder is a link. The strict
+    /// reading verifies nothing through it (no header is read); the library
+    /// reading, which resolves the link through the shared gate, identifies
+    /// the content folder, its package file and a disc image.
+    #[test]
+    #[cfg(unix)]
+    fn xbox360_games_below_a_linked_system_folder_need_the_library_reading() {
+        use std::os::unix::fs::symlink;
+        let drive = FixtureDir::new("linked-360-drive");
+        let library = FixtureDir::new("linked-360-library");
+        let real = drive.0.join("xbox360");
+        let content = real
+            .join("Some Game (XBLA)")
+            .join("58411252")
+            .join("000D0000");
+        fs::create_dir_all(&content).unwrap();
+        fs::write(
+            content.join("0A001968B55524572FCEA059F899615619E258CE58"),
+            stfs_package_header(0x5841_1252, 0x000D_0000),
+        )
+        .unwrap();
+        fs::write(
+            real.join("Disc Game.iso"),
+            xbox360_disc_image_fixture(&xex_fixture(0x4156_08D8, 0x5B1F_DAF8)),
+        )
+        .unwrap();
+        symlink(&real, library.0.join("xbox360")).unwrap();
+        let row = library.0.join("xbox360");
+        let folder_row = row.join("Some Game (XBLA)").join("58411252");
+        let package_row = folder_row
+            .join("000D0000")
+            .join("0A001968B55524572FCEA059F899615619E258CE58");
+        let iso_row = row.join("Disc Game.iso");
+        for path in [&folder_row, &package_row, &iso_row] {
+            for strict in [
+                inspect_game_identity(path, Some("Xbox 360")),
+                inspect_catalogued_game_identity(path, Some("Xbox 360")),
+            ] {
+                assert_eq!(strict.verified_xex_title_id(), None, "{path:?}");
+            }
+        }
+        for path in [&folder_row, &package_row] {
+            let report = inspect_library_game_identity(path, Some("Xbox 360"));
+            assert_eq!(report.verified_xex_title_id(), Some("58411252"), "{path:?}");
+        }
+        let report = inspect_library_game_identity(&iso_row, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), Some("415608D8"));
+        assert_eq!(report.verified_xex_media_id(), Some("5B1FDAF8"));
     }
 
     #[test]
