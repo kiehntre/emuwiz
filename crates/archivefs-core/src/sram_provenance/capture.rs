@@ -315,7 +315,7 @@ impl Prepared {
         let mut same_context = BTreeSet::new();
         let mut recorded_differently = BTreeSet::new();
         for receipt in store.receipts()? {
-            for origin in receipt.origins {
+            for mut origin in receipt.origins {
                 if origin.context == ctx {
                     same_context.insert(origin.artifact.path.clone());
                 }
@@ -328,10 +328,14 @@ impl Prepared {
                 {
                     return Err("Conflicting historical artifact ownership".into());
                 }
+                // The recorded bytes, also when put back by a restore or
+                // its Undo as a new file (see `as_now`).
                 if origin.context == ctx
                     && origin.state == OriginState::Associated
-                    && current(&origin.artifact).is_ok()
+                    && !eligible.contains_key(&origin.artifact.path)
+                    && let Ok(now) = as_now(&origin.artifact)
                 {
+                    origin.artifact = now;
                     eligible.insert(origin.artifact.path.clone(), origin);
                 }
             }
@@ -346,10 +350,12 @@ impl Prepared {
                 return Err("Conflicting historical artifact ownership".into());
             }
             if adopted.context == ctx
-                && current(&adopted.artifact).is_ok()
                 && !eligible.contains_key(&adopted.artifact.path)
+                && let Ok(now) = as_now(&adopted.artifact)
             {
-                eligible.insert(adopted.artifact.path.clone(), adopted.origin());
+                let mut origin = adopted.origin();
+                origin.artifact = now;
+                eligible.insert(origin.artifact.path.clone(), origin);
             }
         }
         let scratch = tempfile::Builder::new()

@@ -139,8 +139,8 @@ pub(super) fn project_adopted(
     scope: Option<&Scope>,
 ) {
     for adoption in adopted {
-        let valid =
-            context_current(&adoption.context, scope).and_then(|()| current(&adoption.artifact));
+        let valid = context_current(&adoption.context, scope)
+            .and_then(|()| as_now(&adoption.artifact).map(|_| ()));
         // As for an observed origin: an inventory record that says this
         // file is another verified game's is a conflict, never answered by
         // a confirmation.
@@ -208,7 +208,9 @@ pub(super) fn project(
                     return Err("Inconsistent capture receipt".into());
                 }
                 context_current(&origin.context, scope)?;
-                current(&origin.artifact)
+                // Put back by a restore or its Undo: the same save.
+                origin.artifact = as_now(&origin.artifact)?;
+                Ok(())
             })();
             if let Err(e) = valid {
                 // A withdrawn confirmation's own explanation is kept.

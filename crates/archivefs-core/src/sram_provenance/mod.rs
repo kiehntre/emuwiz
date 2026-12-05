@@ -525,6 +525,28 @@ fn object_file(path: &Path, mut file: File) -> Result<(Object, File), String> {
         file,
     ))
 }
+/// A recorded save as it applies to the file now: unchanged, or exactly
+/// the recorded bytes again in a new file. Restore and Undo put back bytes
+/// this game was recorded writing, at the same path, as a new file (new
+/// inode and times); that is still the recorded save, so tracking goes on
+/// (C2 acceptance 2026-12-05: after a restore the next Play was refused).
+/// Different bytes, a hard link or anything but a plain file is not.
+pub(super) fn as_now(object_expected: &Object) -> Result<Object, String> {
+    match current(object_expected) {
+        Ok(()) => Ok(object_expected.clone()),
+        Err(changed) => match object(&object_expected.path) {
+            Ok((now, _))
+                if now.sha256 == object_expected.sha256
+                    && now.stamp.size == object_expected.stamp.size
+                    && now.stamp.links == 1
+                    && now.stamp.mode & libc::S_IFMT == libc::S_IFREG =>
+            {
+                Ok(now)
+            }
+            _ => Err(changed),
+        },
+    }
+}
 fn current(object_expected: &Object) -> Result<(), String> {
     let (now, _) = object(&object_expected.path)?;
     if &now != object_expected {

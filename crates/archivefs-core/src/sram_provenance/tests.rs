@@ -299,6 +299,26 @@ fn two_native_witnesses_survive_sealed_refresh_and_one_stale_artifact_is_refused
         })
     }));
 
+    // Restore and Undo put the recorded bytes back as a new file (new
+    // inode and times): still the recorded save (C2 acceptance 2026-12-05,
+    // after a restore the save dropped out of tracking).
+    let second = ctx.scope.saves.join("second.srm");
+    let recorded = fs::read(&second).unwrap();
+    let replacement = ctx.scope.saves.join(".second.srm.restoring");
+    fs::write(&replacement, &recorded).unwrap();
+    fs::rename(&replacement, &second).unwrap();
+    let mut restored = inventory_persistent_state(&roots);
+    inventory::project(&mut restored, store.receipts().unwrap(), Some(&ctx.scope));
+    let back = restored.records.iter().find(|r| r.path == second).unwrap();
+    let origin = back.sram_origin.as_ref().unwrap();
+    assert_eq!(
+        origin.state,
+        OriginState::Associated,
+        "{}",
+        origin.explanation
+    );
+    assert_eq!(super::as_now(&origin.artifact).unwrap(), origin.artifact);
+
     fs::write(ctx.scope.saves.join("second.srm"), b"changed save bytes").unwrap();
     let mut stale = inventory_persistent_state(&roots);
     inventory::project(&mut stale, store.receipts().unwrap(), Some(&ctx.scope));
