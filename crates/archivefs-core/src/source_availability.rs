@@ -1593,11 +1593,13 @@ fn listed_size(bytes: &[u8]) -> Option<u64> {
     let line = whole
         .split(|byte| *byte == b'\n')
         .find(|line| line.starts_with(ANSWER.as_bytes()))?;
-    std::str::from_utf8(&line[ANSWER.len()..])
-        .ok()?
-        .strip_prefix("listed ")?
-        .parse()
-        .ok()
+    let word = std::str::from_utf8(&line[ANSWER.len()..]).ok()?;
+    // Something that is not a regular file is listed with no length to
+    // wait for: it is given the base deadline, like an empty file.
+    if word == "stream" {
+        return Some(0);
+    }
+    word.strip_prefix("listed ")?.parse().ok()
 }
 
 /// The reader's lines among what it wrote.
