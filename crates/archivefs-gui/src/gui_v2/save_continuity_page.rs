@@ -635,7 +635,7 @@ mod tests {
         assert!(ran_for(by("Clean")).is_some());
         assert_eq!(ran_for(by("Open")), None);
         assert_eq!(ran_for(by("Never")), None);
-        let mut unseen = by("Clean").clone();
+        let mut unseen = by("Clean").record.clone();
         unseen.state = SessionState::EndNotSeen;
         assert_eq!(
             ran_for(&unseen),
