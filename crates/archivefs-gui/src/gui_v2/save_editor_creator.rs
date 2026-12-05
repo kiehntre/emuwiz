@@ -728,12 +728,25 @@ fn results(ui: &mut egui::Ui, creator: &mut Creator) {
                 1 => {
                     ui.label("Exactly one place agrees with everything you said.");
                 }
-                _ => {
-                    ui.label(
-                        "Several places agree. Add another copy and type the value the game \
-                         showed then, to narrow the list.",
-                    );
-                }
+                _ => match found.one_place_several_widths() {
+                    Some(narrow) => {
+                        ui.label(format!(
+                            "One place agrees: position {}. It fits more than one size, because \
+                             the bytes after the value were 0 in every copy. Another copy cannot \
+                             settle the size unless the game shows more than {} there. The \
+                             smallest size is recommended: it changes nothing beside the value. \
+                             Choose a wider one only if you know the game counts higher.",
+                            narrow.at,
+                            most(narrow)
+                        ));
+                    }
+                    None => {
+                        ui.label(
+                            "Several places agree. Add another copy and type the value the game \
+                             showed then, to narrow the list.",
+                        );
+                    }
+                },
             }
             if found.total > found.candidates.len() as u64 {
                 ui.label(format!("The first {} are listed.", found.candidates.len()));
@@ -760,9 +773,37 @@ fn results(ui: &mut egui::Ui, creator: &mut Creator) {
                                         .collect::<Vec<_>>()
                                         .join(" › "),
                                 );
-                                if ui.small_button("Use this").clicked() {
-                                    chosen = Some(candidate.clone());
-                                }
+                                let (text, badge) = if candidate.wider_than.is_some() {
+                                    (
+                                        "Use the wider size",
+                                        Some("Wider: may overwrite what follows"),
+                                    )
+                                } else if candidate.narrowest {
+                                    ("Use this", Some("Recommended size, not proven"))
+                                } else {
+                                    ("Use this", None)
+                                };
+                                ui.horizontal(|ui| {
+                                    let button = ui.small_button(text);
+                                    let button = match candidate.width_note() {
+                                        Some(note) => button.on_hover_text(note),
+                                        None => button,
+                                    };
+                                    if button.clicked() {
+                                        chosen = Some(candidate.clone());
+                                    }
+                                    if let Some(badge) = badge {
+                                        status_badge(
+                                            ui,
+                                            badge,
+                                            if candidate.narrowest {
+                                                StatusTone::Info
+                                            } else {
+                                                StatusTone::Warning
+                                            },
+                                        );
+                                    }
+                                });
                                 ui.end_row();
                             }
                         });
@@ -1289,6 +1330,8 @@ mod tests {
             shape: Shape::new(1, ByteOrder::Little),
             values: vec![1, 2],
             uncertain: false,
+            wider_than: None,
+            narrowest: false,
         };
         fields.push(candidate.field(id, "Coins"));
         assert_eq!(unique_id("Coins (total)", &fields), "coins__total_2");

@@ -349,6 +349,121 @@ fn discovery_refuses_what_it_cannot_compare_and_skips_shapes_too_small() {
     assert!(found.candidates.iter().any(|c| c.at == COINS));
 }
 
+/// Copies holding `gold` as two bytes at 200 in the given order, with
+/// `beside` in the two bytes a four-byte reading of the place would add.
+fn gold_copies(order: ByteOrder, gold: &[u16], beside: &[u16]) -> Vec<Sample> {
+    gold.iter()
+        .zip(beside)
+        .map(|(gold, beside)| {
+            let mut bytes = vec![0x5Au8; 512];
+            let (value, extra) = match order {
+                ByteOrder::Little => (200, 202),
+                ByteOrder::Big => (200, 198),
+            };
+            let put = |n: u16| match order {
+                ByteOrder::Little => n.to_le_bytes(),
+                ByteOrder::Big => n.to_be_bytes(),
+            };
+            bytes[value..value + 2].copy_from_slice(&put(*gold));
+            bytes[extra..extra + 2].copy_from_slice(&put(*beside));
+            Sample {
+                name: gold.to_string(),
+                bytes,
+            }
+        })
+        .collect()
+}
+
+fn plain_shapes() -> Vec<Shape> {
+    Shape::every()
+        .into_iter()
+        .filter(|shape| !shape.digits)
+        .collect()
+}
+
+#[test]
+fn one_place_that_fits_two_widths_recommends_the_narrower_and_asks_for_no_copy() {
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let gold = [0u16, 122, 403];
+        let clues = gold.map(|n| Clue::Is(u64::from(n)));
+        let samples = gold_copies(order, &gold, &[0, 0, 0]);
+        let found = discovery::search(&samples, &clues, &plain_shapes(), 50).unwrap();
+        assert_eq!(found.total, 2, "{order:?} {found:#?}");
+        let (narrow, wide) = (&found.candidates[0], &found.candidates[1]);
+        assert_eq!((narrow.shape.size, wide.shape.size), (2, 4));
+        assert_eq!(
+            (narrow.at, wide.at),
+            match order {
+                ByteOrder::Little => (200, 200),
+                ByteOrder::Big => (200, 198),
+            }
+        );
+        assert!(
+            narrow.narrowest && narrow.wider_than.is_none(),
+            "{narrow:#?}"
+        );
+        assert!(!wide.narrowest && wide.wider_than == Some(2), "{wide:#?}");
+        // The narrower one is recommended, said to be unproven; the wider
+        // one says what an edit through it could write over.
+        assert_eq!(found.one_place_several_widths(), Some(narrow));
+        let note = narrow.width_note().unwrap();
+        assert!(
+            note.contains("Recommended") && note.contains("Not proven"),
+            "{note}"
+        );
+        assert!(note.contains("65535"), "{note}");
+        let note = wide.width_note().unwrap();
+        assert!(
+            note.contains("write over") && note.contains("65535"),
+            "{note}"
+        );
+        // An edit through the narrower one stays inside its two bytes.
+        let field = narrow.field("gold", "Gold");
+        assert_eq!((field.at, field.size), (200, 2));
+        // Another copy in the same range changes nothing: asking for one
+        // would be no help.
+        let gold = [0u16, 122, 403, 60000];
+        let clues = gold.map(|n| Clue::Is(u64::from(n)));
+        let samples = gold_copies(order, &gold, &[0, 0, 0, 0]);
+        let more = discovery::search(&samples, &clues, &plain_shapes(), 50).unwrap();
+        assert_eq!(more.total, 2, "{order:?} {more:#?}");
+        assert!(more.one_place_several_widths().is_some());
+    }
+}
+
+#[test]
+fn a_neighbouring_value_settles_the_width_without_asking() {
+    // The bytes beside the value hold something else that is not 0: the
+    // wider reading no longer shows the numbers given, and one place is left.
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let gold = [0u16, 122, 403];
+        let clues = gold.map(|n| Clue::Is(u64::from(n)));
+        let samples = gold_copies(order, &gold, &[7, 7, 9]);
+        let found = discovery::search(&samples, &clues, &plain_shapes(), 50).unwrap();
+        assert_eq!(found.total, 1, "{order:?} {found:#?}");
+        let only = &found.candidates[0];
+        assert_eq!((only.at, only.shape.size), (200, 2));
+        assert!(!only.narrowest && only.wider_than.is_none());
+        assert!(only.width_note().is_none());
+        assert!(found.one_place_several_widths().is_none());
+    }
+}
+
+#[test]
+fn two_different_places_still_ask_for_another_copy() {
+    // The same numbers at two places is not a question of width.
+    let mut samples = gold_copies(ByteOrder::Little, &[5, 300], &[1, 1]);
+    for (sample, gold) in samples.iter_mut().zip([5u16, 300]) {
+        sample.bytes[400..402].copy_from_slice(&gold.to_le_bytes());
+        sample.bytes[402] = 1;
+    }
+    let clues = [Clue::Is(5), Clue::Is(300)];
+    let found = discovery::search(&samples, &clues, &plain_shapes(), 50).unwrap();
+    assert_eq!(found.total, 2, "{found:#?}");
+    assert!(found.one_place_several_widths().is_none());
+    assert!(found.candidates.iter().all(|c| c.width_note().is_none()));
+}
+
 #[test]
 fn discovery_offers_a_single_digit_counter_once_as_format_uncertain() {
     // 5 then 4 reads the same as plain bytes and as digits: one result,

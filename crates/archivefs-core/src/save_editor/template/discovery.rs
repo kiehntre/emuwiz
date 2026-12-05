@@ -197,9 +197,52 @@ pub struct Candidate {
     /// chosen ([`Candidate::with_format`]) its value is limited to 0 to 9,
     /// the range both formats write the same way.
     pub uncertain: bool,
+    /// Set on a wider reading of a place a narrower candidate reads too,
+    /// with the same number in every copy: the narrower size in bytes. Its
+    /// extra bytes were 0 in every copy, so copies cannot show whether they
+    /// belong to the value, and an edit through it may write over them.
+    pub wider_than: Option<u8>,
+    /// The narrowest reading of a place that wider candidates read too:
+    /// the one to recommend, though the copies do not prove the width.
+    pub narrowest: bool,
 }
 
 impl Candidate {
+    /// What to tell the person when this place fits more than one width,
+    /// which further copies cannot settle while the value stays in the
+    /// narrower range.
+    pub fn width_note(&self) -> Option<String> {
+        if let Some(narrow) = self.wider_than {
+            let extra = self.shape.size - narrow;
+            let top = Shape {
+                size: narrow,
+                ..self.shape
+            }
+            .largest();
+            return Some(format!(
+                "The same place read as {} bytes instead of {narrow}. The extra {extra} \
+                 {} 0 in every copy, so more copies cannot show whether {} to this value \
+                 unless it goes above {top}. Choosing this size lets an edit write over {}.",
+                self.shape.size,
+                if extra == 1 { "byte was" } else { "bytes were" },
+                if extra == 1 {
+                    "it belongs"
+                } else {
+                    "they belong"
+                },
+                if extra == 1 { "it" } else { "them" },
+            ));
+        }
+        self.narrowest.then(|| {
+            format!(
+                "Recommended size: it covers only the bytes this value was seen to use, so \
+                 an edit cannot touch what lies beside it. Not proven: if the game can show \
+                 more than {}, the value is wider.",
+                self.shape.largest()
+            )
+        })
+    }
+
     /// A template value at this place, ready to be named.
     pub fn field(&self, id: impl Into<String>, label: impl Into<String>) -> TemplateField {
         TemplateField {
@@ -355,7 +398,64 @@ pub fn search(
             Err(Skip(why)) => found.skipped.push((shape, why)),
         }
     }
+    mark_widths(&mut found.candidates);
     Ok(found)
+}
+
+/// Marks readings of one place that differ only in how many bytes they
+/// take: a wider one whose extra (high) bytes were 0 in every copy shows
+/// the same numbers as the narrower one, and no copy within the narrower
+/// range can part them. The narrowest is the one to recommend, because an
+/// edit through it cannot write over the bytes beside the value.
+fn mark_widths(list: &mut [Candidate]) {
+    // Where the low byte of the number lies under a given byte order.
+    let low = |c: &Candidate, order: ByteOrder| match order {
+        ByteOrder::Little => c.at,
+        ByteOrder::Big => c.at + c.shape.size as usize - 1,
+    };
+    let same_place = |narrow: &Candidate, wide: &Candidate| {
+        narrow.shape.size < wide.shape.size
+            && narrow.shape.digits == wide.shape.digits
+            // One byte has no order of its own.
+            && (narrow.shape.size == 1 || narrow.shape.order == wide.shape.order)
+            && low(narrow, wide.shape.order) == low(wide, wide.shape.order)
+            && narrow.values == wide.values
+    };
+    let narrower = (0..list.len())
+        .map(|wide| {
+            list.iter()
+                .filter(|narrow| same_place(narrow, &list[wide]))
+                .map(|narrow| narrow.shape.size)
+                .min()
+        })
+        .collect::<Vec<_>>();
+    let narrowest = (0..list.len())
+        .map(|narrow| {
+            narrower[narrow].is_none()
+                && (0..list.len()).any(|wide| {
+                    narrower[wide] == Some(list[narrow].shape.size)
+                        && same_place(&list[narrow], &list[wide])
+                })
+        })
+        .collect::<Vec<_>>();
+    for (index, c) in list.iter_mut().enumerate() {
+        c.wider_than = narrower[index];
+        c.narrowest = narrowest[index];
+    }
+}
+
+impl Found {
+    /// When everything listed is one place read at different widths: the
+    /// recommended (narrowest) reading. More copies cannot narrow such a
+    /// list, so the person is told that and not asked for another copy.
+    pub fn one_place_several_widths(&self) -> Option<&Candidate> {
+        if self.total != self.candidates.len() as u64 || self.total < 2 {
+            return None;
+        }
+        let mut places = self.candidates.iter().filter(|c| c.wider_than.is_none());
+        let only = places.next()?;
+        (places.next().is_none() && only.narrowest).then_some(only)
+    }
 }
 
 struct Skip(String);
@@ -438,6 +538,8 @@ fn search_shape(
                 shape,
                 values,
                 uncertain: false,
+                wider_than: None,
+                narrowest: false,
             })
         })
         .collect())
