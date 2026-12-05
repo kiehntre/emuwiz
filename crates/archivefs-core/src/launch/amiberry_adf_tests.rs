@@ -53,6 +53,18 @@ impl Lab {
     fn review(&self, profile: &Path) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
         review_amiberry_adf_profile(&self.exe, profile, &self.adf, &identity())
     }
+    /// Discovery roots inside the lab; nothing of the machine's own.
+    fn roots(&self) -> AmigaProfileDiscoveryRoots {
+        AmigaProfileDiscoveryRoots {
+            home: self.base.join("home"),
+            xdg_config_home: self.base.join("xdg-config"),
+            xdg_data_home: self.base.join("xdg-data"),
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: Vec::new(),
+            known_version_outputs: Default::default(),
+        }
+    }
     fn installation(&self, configs: Vec<PathBuf>) -> AmigaProfile {
         AmigaProfile {
             profile_id: "Amiberry:test".into(),
@@ -238,6 +250,7 @@ fn selection_prefers_the_profile_naming_the_disk_and_never_guesses() {
         &identity(),
         &lab.adf,
         &lab.installation(vec![plain.clone()]),
+        &lab.roots(),
     );
     assert_eq!(only.unwrap().request.profile, plain);
 
@@ -246,7 +259,8 @@ fn selection_prefers_the_profile_naming_the_disk_and_never_guesses() {
         select_amiberry_adf_profile(
             &identity(),
             &lab.adf,
-            &lab.installation(vec![plain.clone(), second.clone()])
+            &lab.installation(vec![plain.clone(), second.clone()]),
+            &lab.roots()
         ),
         Err(AmiberryAdfRefusal::Profile(_))
     ));
@@ -259,6 +273,7 @@ fn selection_prefers_the_profile_naming_the_disk_and_never_guesses() {
         &identity(),
         &lab.adf,
         &lab.installation(vec![plain, second, naming.clone()]),
+        &lab.roots(),
     )
     .unwrap();
     assert_eq!(chosen.request.profile, naming);
@@ -269,16 +284,15 @@ fn a_kickstart_step_is_reported_when_no_profile_can_run() {
     let lab = lab();
     let profile = lab.profile("A500.uae", "chipset_compatible=A500\n");
     assert_eq!(
-        select_amiberry_adf_profile(&identity(), &lab.adf, &lab.installation(vec![profile])),
+        select_amiberry_adf_profile(
+            &identity(),
+            &lab.adf,
+            &lab.installation(vec![profile]),
+            &lab.roots()
+        ),
         Err(AmiberryAdfRefusal::KickstartNotReady(
             AmigaKickstartState::NotConfigured
         ))
-    );
-    let mut flatpak = lab.installation(Vec::new());
-    flatpak.installation_type = AmigaInstallationType::FlatpakUser;
-    assert_eq!(
-        select_amiberry_adf_profile(&identity(), &lab.adf, &flatpak),
-        Err(AmiberryAdfRefusal::ProfileNotFound)
     );
 }
 
@@ -494,4 +508,273 @@ fn the_launched_copy_must_hash_to_the_catalogue_value() {
     assert!(!dat_digest_matches(b"DOS\0 a dish", "SHA-1", &sha1));
     assert!(!dat_digest_matches(bytes, "CRC32", "00000000"));
     assert!(!dat_digest_matches(bytes, "SHA-1", " "));
+}
+
+/// Amiberry's Flatpak in the lab: the Flatpak's own settings folder (with
+/// `profiles`), optionally the application itself under the person's or the
+/// system's Flatpak folder, and optionally a stand-in `flatpak` program.
+/// The `flatpak` program and system-wide Flatpaks are looked for only in the
+/// lab (for this test's thread).
+struct FlatpakLab {
+    lab: Lab,
+    roots: AmigaProfileDiscoveryRoots,
+    system_data: PathBuf,
+    bin: PathBuf,
+}
+
+fn flatpak_lab() -> FlatpakLab {
+    let lab = lab();
+    let roots = lab.roots();
+    let system_data = lab.base.join("system-data");
+    let bin = lab.base.join("flatpak-bin");
+    fs::create_dir_all(&bin).unwrap();
+    TEST_FLATPAK_HOST.with(|host| {
+        *host.borrow_mut() = Some((vec![bin.clone()], system_data.clone()));
+    });
+    FlatpakLab {
+        lab,
+        roots,
+        system_data,
+        bin,
+    }
+}
+
+impl FlatpakLab {
+    fn config_root(&self) -> PathBuf {
+        self.roots
+            .home
+            .join(".var/app")
+            .join(AMIBERRY_FLATPAK_APP_ID)
+            .join("config/amiberry")
+    }
+    fn profile(&self, name: &str, body: &str) -> PathBuf {
+        let path = self.config_root().join("configs").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+        path
+    }
+    /// The Flatpak's settings folder as discovery reports it.
+    fn installation(&self, configs: Vec<PathBuf>) -> AmigaProfile {
+        let mut profile = self.lab.installation(configs);
+        profile.installation_type = AmigaInstallationType::FlatpakUser;
+        profile.configuration_root = self.config_root();
+        // A native Amiberry on PATH is listed for every Amiberry settings
+        // folder; the Flatpak's folder never uses it.
+        profile
+    }
+    /// Installs build `build` under `data` as Flatpak lays it out.
+    fn deploy(&self, data: &Path, build: &str) {
+        let app = data.join("flatpak/app").join(AMIBERRY_FLATPAK_APP_ID);
+        let builds = app.join("x86_64/stable");
+        fs::create_dir_all(builds.join(build)).unwrap();
+        fs::write(builds.join(build).join("metadata"), "[Application]\n").unwrap();
+        let _ = fs::remove_file(app.join("current"));
+        std::os::unix::fs::symlink("x86_64/stable", app.join("current")).unwrap();
+        let _ = fs::remove_file(builds.join("active"));
+        std::os::unix::fs::symlink(build, builds.join("active")).unwrap();
+    }
+    fn flatpak_program(&self) -> PathBuf {
+        let path = self.bin.join("flatpak");
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+    fn select(
+        &self,
+        configs: Vec<PathBuf>,
+    ) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
+        select_amiberry_adf_profile(
+            &identity(),
+            &self.lab.adf,
+            &self.installation(configs),
+            &self.roots,
+        )
+    }
+}
+
+/// Owner instruction 19 (2026-12-05): an Amiberry installed only as a
+/// Flatpak is a program this route starts. The profile in the Flatpak's own
+/// settings folder is reviewed like any other, and the launch is bound to
+/// the `flatpak` program, the application id, the person's Flatpak folder
+/// and the installed build.
+#[test]
+fn a_flatpak_installation_is_reviewed_and_bound_to_its_program_and_build() {
+    let f = flatpak_lab();
+    let profile = f.profile("A500.uae", &f.lab.plain());
+    f.deploy(&f.roots.xdg_data_home, "build-1");
+    let flatpak = f.flatpak_program();
+    assert!(amiberry_adf_program_present(
+        &f.installation(vec![profile.clone()]),
+        &f.roots
+    ));
+    let reviewed = f.select(vec![profile.clone()]).expect("reviewable");
+    assert_eq!(reviewed.request.executable, flatpak);
+    assert_eq!(reviewed.request.profile, profile);
+    assert_eq!(
+        reviewed.program,
+        AmiberryProgram {
+            executable: flatpak,
+            installation: LaunchInstallation::Flatpak {
+                app_id: AMIBERRY_FLATPAK_APP_ID.into()
+            },
+            flatpak_user_dir: Some(f.roots.xdg_data_home.join("flatpak")),
+            flatpak_build: Some("build-1".into()),
+        }
+    );
+    // The native executable the lab also has is never used for the
+    // Flatpak's settings folder.
+    assert_ne!(reviewed.request.executable, f.lab.exe);
+}
+
+/// A system-wide Flatpak needs no folder named to `flatpak`; a person's own
+/// installation is preferred when both exist, as `flatpak run` prefers it.
+#[test]
+fn a_system_wide_flatpak_is_started_without_naming_a_user_folder() {
+    let f = flatpak_lab();
+    let profile = f.profile("A500.uae", &f.lab.plain());
+    f.deploy(&f.system_data, "system-build");
+    f.flatpak_program();
+    let reviewed = f.select(vec![profile.clone()]).expect("reviewable");
+    assert_eq!(reviewed.program.flatpak_user_dir, None);
+    assert_eq!(reviewed.program.flatpak_build, Some("system-build".into()));
+
+    f.deploy(&f.roots.xdg_data_home, "own-build");
+    let reviewed = f.select(vec![profile]).expect("reviewable");
+    assert_eq!(
+        reviewed.program.flatpak_user_dir,
+        Some(f.roots.xdg_data_home.join("flatpak"))
+    );
+    assert_eq!(reviewed.program.flatpak_build, Some("own-build".into()));
+}
+
+/// What is missing is said in plain words: the Flatpak itself, the
+/// `flatpak` program, a profile, or the Kickstart.
+#[test]
+fn a_flatpak_installation_that_cannot_start_says_what_is_missing() {
+    let f = flatpak_lab();
+    let profile = f.profile("A500.uae", &f.lab.plain());
+    // The settings folder alone (Amiberry's Flatpak was removed).
+    assert!(!amiberry_adf_program_present(
+        &f.installation(vec![profile.clone()]),
+        &f.roots
+    ));
+    let refusal = f.select(vec![profile.clone()]).unwrap_err();
+    assert!(
+        refusal
+            .reason()
+            .contains("the Amiberry Flatpak is not installed"),
+        "{}",
+        refusal.reason()
+    );
+
+    // Installed, but there is no `flatpak` program to start it with.
+    f.deploy(&f.roots.xdg_data_home, "build-1");
+    assert!(amiberry_adf_program_present(
+        &f.installation(vec![profile.clone()]),
+        &f.roots
+    ));
+    let refusal = f.select(vec![profile.clone()]).unwrap_err();
+    assert!(
+        refusal
+            .reason()
+            .contains("the flatpak program itself was not found"),
+        "{}",
+        refusal.reason()
+    );
+
+    // Startable, with no profile saved yet.
+    f.flatpak_program();
+    let refusal = f.select(Vec::new()).unwrap_err();
+    assert!(
+        refusal.reason().contains("No Amiberry .uae profile"),
+        "{}",
+        refusal.reason()
+    );
+
+    // A profile without a Kickstart is the Kickstart step, not a failure.
+    let bare = f.profile("bare.uae", "chipset_compatible=A500\n");
+    assert_eq!(
+        f.select(vec![bare]),
+        Err(AmiberryAdfRefusal::KickstartNotReady(
+            AmigaKickstartState::NotConfigured
+        ))
+    );
+    let refusal = AmiberryAdfRefusal::KickstartNotReady(AmigaKickstartState::NotConfigured);
+    assert!(refusal.reason().contains("no usable Kickstart ROM"));
+    assert!(f.select(vec![profile]).is_ok());
+}
+
+/// A native installation is unchanged: its arguments are not wrapped, it is
+/// given no Flatpak folder, and it still needs an executable to be listed.
+#[test]
+fn a_native_installation_is_still_started_directly() {
+    let lab = lab();
+    let profile = lab.profile("A500.uae", &lab.plain());
+    let installation = lab.installation(vec![profile]);
+    assert!(amiberry_adf_program_present(&installation, &lab.roots()));
+    let reviewed =
+        select_amiberry_adf_profile(&identity(), &lab.adf, &installation, &lab.roots()).unwrap();
+    assert_eq!(
+        reviewed.program,
+        AmiberryProgram {
+            executable: lab.exe.clone(),
+            installation: LaunchInstallation::Native,
+            flatpak_user_dir: None,
+            flatpak_build: None,
+        }
+    );
+    let arguments = vec![OsString::from("-G")];
+    let plan = flatpak_visibility(Path::new("/w/config/amiberry.uae"), None, None, &lab.adf);
+    assert_eq!(
+        reviewed
+            .program
+            .installation
+            .wrap_arguments(&plan, arguments.clone()),
+        Ok(arguments)
+    );
+    let mut bare = installation;
+    bare.executable_candidates.clear();
+    assert!(!amiberry_adf_program_present(&bare, &lab.roots()));
+}
+
+/// Exactly what the measured session needed (2026-12-05, Amiberry 8.5.0
+/// Flatpak with its own host access removed): the scratch configuration and
+/// the Kickstart read-only, the kept disk's real file read-write, and the
+/// folder of the private link read-only. Nothing else, and a path Flatpak
+/// would misread is refused, not passed on.
+#[test]
+fn a_flatpak_is_shown_only_the_four_things_the_session_needs() {
+    let config = Path::new("/run/user/1000/emuwiz/launch/t1/config/amiberry.uae");
+    let kickstart = Path::new("/home/person/Amiga/kick31.rom");
+    let kept = Path::new("/home/person/.local/share/emuwiz/game-working/0123/Speedball.adf");
+    let handed = Path::new("/home/person/.local/share/emuwiz/game-working/by-name/4567/disk.adf");
+    let plan = flatpak_visibility(config, Some(kickstart), Some(kept), handed);
+    let installation = LaunchInstallation::flatpak(AMIBERRY_FLATPAK_APP_ID).unwrap();
+    let wrapped = installation
+        .wrap_arguments(&plan, vec!["-0".into(), handed.into(), "-G".into()])
+        .unwrap();
+    let expected: Vec<OsString> = [
+        "run",
+        "--filesystem=/run/user/1000/emuwiz/launch/t1/config/amiberry.uae:ro",
+        "--filesystem=/home/person/Amiga/kick31.rom:ro",
+        "--filesystem=/home/person/.local/share/emuwiz/game-working/0123/Speedball.adf",
+        "--filesystem=/home/person/.local/share/emuwiz/game-working/by-name/4567:ro",
+        AMIBERRY_FLATPAK_APP_ID,
+        "-0",
+        "/home/person/.local/share/emuwiz/game-working/by-name/4567/disk.adf",
+        "-G",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    assert_eq!(wrapped, expected);
+
+    // A Kickstart whose name Flatpak would split at the colon.
+    let odd = flatpak_visibility(
+        config,
+        Some(Path::new("/home/person/Amiga/kick:31.rom")),
+        Some(kept),
+        handed,
+    );
+    assert!(installation.wrap_arguments(&odd, Vec::new()).is_err());
 }

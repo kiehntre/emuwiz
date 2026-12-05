@@ -563,3 +563,197 @@ fn real_amiberry_runs_the_private_session_without_touching_originals() {
     assert_eq!(fs::read(&original).unwrap(), disk_before);
     assert_eq!(fs::read(&emu.profile).unwrap(), profile_before);
 }
+
+/// Installs build `build` of Amiberry's Flatpak under the Flatpak folder of
+/// `data`, laid out as Flatpak lays it out (`current` and `active` are
+/// links), replacing whichever build was current.
+fn deploy_amiberry_flatpak(data: &Path, build: &str) {
+    use crate::launch::amiberry_adf::AMIBERRY_FLATPAK_APP_ID;
+    let app = data.join("flatpak/app").join(AMIBERRY_FLATPAK_APP_ID);
+    let builds = app.join("x86_64/stable");
+    fs::create_dir_all(builds.join(build)).unwrap();
+    fs::write(builds.join(build).join("metadata"), "[Application]\n").unwrap();
+    let _ = fs::remove_file(app.join("current"));
+    std::os::unix::fs::symlink("x86_64/stable", app.join("current")).unwrap();
+    let _ = fs::remove_file(builds.join("active"));
+    std::os::unix::fs::symlink(build, builds.join("active")).unwrap();
+}
+
+/// A stand-in `flatpak` that logs its argv, HOME and FLATPAK_USER_DIR, then
+/// writes into the disk named after `-0` (as a game saving would).
+fn flatpak_stand_in(log: &Path) -> String {
+    format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{log}'\nprintf 'HOME=%s\\n' \"$HOME\" >> '{log}'\nprintf 'FLATPAK_USER_DIR=%s\\n' \"$FLATPAK_USER_DIR\" >> '{log}'\nwhile [ \"$#\" -gt 1 ] && [ \"$1\" != '-0' ]; do shift; done\n[ \"$#\" -gt 1 ] || exit 3\nprintf 'saved' >> \"$2\"\nexit 0\n",
+        log = log.display()
+    )
+}
+
+/// Amiberry installed only as a Flatpak for this person: the Flatpak's own
+/// settings folder with one profile, the application under the person's
+/// Flatpak folder, a stand-in `flatpak` program, and no native Amiberry.
+/// The `flatpak` program and system-wide Flatpaks are looked for only in
+/// this lab (for this test's thread).
+fn flatpak_amiberry(lab: &Lab, profile_body: &str) -> Amiberry {
+    use crate::launch::amiberry_adf::{AMIBERRY_FLATPAK_APP_ID, TEST_FLATPAK_HOST};
+    let base = lab.root.join("amiberry-flatpak");
+    let home = base.join("home");
+    let config_root = home
+        .join(".var/app")
+        .join(AMIBERRY_FLATPAK_APP_ID)
+        .join("config/amiberry");
+    fs::create_dir_all(config_root.join("configs")).unwrap();
+    let profile = config_root.join("configs").join("A500.uae");
+    fs::write(&profile, profile_body).unwrap();
+    let data = base.join("xdg-data");
+    deploy_amiberry_flatpak(&data, "build-1");
+    let executable = base.join("bin").join("flatpak");
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    let log = base.join("launch.log");
+    fs::write(&executable, flatpak_stand_in(&log)).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    TEST_FLATPAK_HOST.with(|host| {
+        *host.borrow_mut() = Some((vec![base.join("bin")], base.join("system-data")));
+    });
+    Amiberry {
+        roots: AmigaProfileDiscoveryRoots {
+            home,
+            xdg_config_home: base.join("xdg-config"),
+            xdg_data_home: data,
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: Vec::new(),
+            known_version_outputs: Default::default(),
+        },
+        executable,
+        profile,
+        log,
+        sandbox: tempfile::tempdir().unwrap(),
+    }
+}
+
+/// Owner instruction 19 (2026-12-05): with only Amiberry's Flatpak
+/// installed, a verified floppy game is offered and started through
+/// `flatpak run`. The Flatpak is shown the scratch configuration, the
+/// Kickstart, the kept disk and the private link's folder, and nothing else;
+/// `flatpak` is told where the person's Flatpaks are because its HOME is the
+/// private workspace; the game saves onto its kept disk, which is there
+/// again next time; the original and the person's profile are never changed.
+#[test]
+fn a_verified_adf_plays_its_kept_disk_through_a_flatpak_amiberry() {
+    use crate::launch::amiberry_adf::AMIBERRY_FLATPAK_APP_ID;
+    let lab = single();
+    let emu = flatpak_amiberry(&lab, &plain(&lab));
+    let original = lab.path("amiga", "speedball.adf");
+    let disk_before = fs::read(&original).unwrap();
+    let profile_before = fs::read(&emu.profile).unwrap();
+    let request = offer(&lab, &emu).expect("offered");
+    assert_eq!(request.reviewed.request.profile, emu.profile);
+    assert_eq!(request.reviewed.request.executable, emu.executable);
+
+    let mut launched = click(&lab, &emu, &request).expect("launched");
+    wait(&mut launched.process, Duration::from_secs(10));
+    let workspace = launched.workspace.clone();
+    let config = workspace.join("config/amiberry.uae");
+    let log = fs::read_to_string(&emu.log).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 13, "{log}");
+    assert_eq!(lines[0], "run");
+    assert_eq!(lines[1], format!("--filesystem={}:ro", config.display()));
+    assert_eq!(
+        lines[2],
+        format!("--filesystem={}:ro", lab.root.join("kick13.rom").display())
+    );
+    // The kept disk itself is the only thing the Flatpak may write.
+    let kept = Path::new(
+        lines[3]
+            .strip_prefix("--filesystem=")
+            .expect("the kept disk's grant"),
+    );
+    assert!(!lines[3].ends_with(":ro"), "{}", lines[3]);
+    assert!(
+        kept.starts_with(emu.sandbox.path().join("emuwiz/game-working")),
+        "{}",
+        kept.display()
+    );
+    assert_kept_disk(&emu, lines[9]);
+    let handed = Path::new(lines[9]);
+    assert_eq!(fs::read_link(handed).unwrap(), kept);
+    assert_eq!(
+        lines[4],
+        format!("--filesystem={}:ro", handed.parent().unwrap().display())
+    );
+    assert_eq!(lines[5], AMIBERRY_FLATPAK_APP_ID);
+    assert_eq!(
+        lines[6..9],
+        ["--config", config.to_str().unwrap(), AMIBERRY_DRIVE0_FLAG]
+    );
+    assert_eq!(lines[10], AMIBERRY_NO_GUI_FLAG);
+    assert_eq!(
+        Path::new(lines[11].strip_prefix("HOME=").expect("HOME logged")),
+        workspace.as_path()
+    );
+    assert_eq!(
+        Path::new(
+            lines[12]
+                .strip_prefix("FLATPAK_USER_DIR=")
+                .expect("FLATPAK_USER_DIR logged")
+        ),
+        emu.roots.xdg_data_home.join("flatpak")
+    );
+    // Nothing of the person's is shown beyond those four grants: not the
+    // original, not the profile, not a home folder.
+    let original_text = original.to_str().unwrap();
+    assert!(!log.contains(original_text), "{log}");
+    assert!(!log.contains(emu.profile.to_str().unwrap()), "{log}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("--filesystem="))
+            .count(),
+        4
+    );
+    // The stand-in saved onto the kept disk; the original and the profile
+    // are untouched.
+    assert!(fs::read(kept).unwrap().ends_with(b"saved"));
+    assert_eq!(fs::read(&original).unwrap(), disk_before);
+    assert_eq!(fs::read(&emu.profile).unwrap(), profile_before);
+
+    // Closed and opened again: the same kept disk, with what was saved.
+    let kept = kept.to_path_buf();
+    let again = offer(&lab, &emu).expect("offered again");
+    let mut second = click(&lab, &emu, &again).expect("launched again");
+    wait(&mut second.process, Duration::from_secs(10));
+    let log = fs::read_to_string(&emu.log).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines[3], format!("--filesystem={}", kept.display()));
+    assert!(fs::read(&kept).unwrap().ends_with(b"savedsaved"));
+    assert_eq!(fs::read(&original).unwrap(), disk_before);
+}
+
+/// The Flatpak that was checked is the Flatpak that is started: an update,
+/// a removed Flatpak or a missing `flatpak` program between the check and
+/// the click starts nothing.
+#[test]
+fn a_flatpak_amiberry_that_changed_after_the_check_is_not_started() {
+    let lab = single();
+    let emu = flatpak_amiberry(&lab, &plain(&lab));
+    let request = offer(&lab, &emu).expect("offered");
+
+    deploy_amiberry_flatpak(&emu.roots.xdg_data_home, "build-2");
+    assert!(matches!(
+        click(&lab, &emu, &request),
+        Err(AmiberryAdfRefusal::Changed)
+    ));
+    // A fresh check binds the new build.
+    let updated = offer(&lab, &emu).expect("offered for the new build");
+    assert_ne!(updated, request);
+
+    fs::remove_file(&emu.executable).unwrap();
+    let refusal = click(&lab, &emu, &updated).err().expect("refused");
+    assert!(
+        refusal.reason().contains("flatpak program itself"),
+        "{}",
+        refusal.reason()
+    );
+    assert!(!emu.log.exists(), "nothing may start");
+}

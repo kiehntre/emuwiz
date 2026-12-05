@@ -1067,6 +1067,17 @@ impl Workspace {
     }
 }
 
+/// The variables every isolated launch sets, and the workspace folder each
+/// names (`""` is the workspace itself).
+const PRIVATE_ENVIRONMENT: [(&str, &str); 6] = [
+    ("HOME", ""),
+    ("XDG_CONFIG_HOME", "config"),
+    ("XDG_DATA_HOME", "data"),
+    ("XDG_CACHE_HOME", "cache"),
+    ("XDG_STATE_HOME", "state"),
+    ("TMPDIR", "cache"),
+];
+
 pub struct PreparedSandbox {
     workspace: Option<Workspace>,
     plan: SandboxPlan,
@@ -1311,22 +1322,15 @@ impl PreparedSandbox {
         ) {
             return Vec::new();
         }
-        [
-            ("HOME", ""),
-            ("XDG_CONFIG_HOME", "config"),
-            ("XDG_DATA_HOME", "data"),
-            ("XDG_CACHE_HOME", "cache"),
-            ("XDG_STATE_HOME", "state"),
-            ("TMPDIR", "cache"),
-        ]
-        .into_iter()
-        .map(|(key, path)| {
-            (
-                key.into(),
-                self.workspace_path().join(path).into_os_string(),
-            )
-        })
-        .collect()
+        PRIVATE_ENVIRONMENT
+            .into_iter()
+            .map(|(key, path)| {
+                (
+                    key.into(),
+                    self.workspace_path().join(path).into_os_string(),
+                )
+            })
+            .collect()
     }
 
     pub fn cleanup(mut self) -> Result<(), SafeLaunchSandboxError> {
@@ -1344,8 +1348,21 @@ impl PreparedSandbox {
     /// member is attached as a separate scratch argv token, refuses source argv,
     /// sets private cwd/config env and owns cleanup until the watched child exits.
     pub fn spawn(
+        self,
+        command: PreparedProcessCommand,
+    ) -> Result<SandboxedProcess, SafeLaunchSandboxError> {
+        self.spawn_with_environment(command, Vec::new())
+    }
+
+    /// [`Self::spawn`] with variables the launcher program itself needs
+    /// beside the private ones (a Flatpak's `FLATPAK_USER_DIR`, which
+    /// `flatpak` needs because `HOME` and `XDG_DATA_HOME` are the
+    /// workspace). A name the sandbox sets itself is refused: the private
+    /// home and folders can never be replaced this way.
+    pub fn spawn_with_environment(
         mut self,
         mut command: PreparedProcessCommand,
+        launcher_environment: Vec<(OsString, OsString)>,
     ) -> Result<SandboxedProcess, SafeLaunchSandboxError> {
         self.revalidate()?;
         let config = self.config_arguments();
@@ -1412,7 +1429,16 @@ impl PreparedSandbox {
             });
         }
         command.working_directory = Some(self.workspace_path().to_owned());
-        let environment = self.environment();
+        let mut environment = self.environment();
+        for (name, value) in launcher_environment {
+            if PRIVATE_ENVIRONMENT
+                .iter()
+                .any(|(private, _)| name.as_os_str() == OsStr::new(private))
+            {
+                return Err(policy("launcher environment replaces a private folder"));
+            }
+            environment.push((name, value));
+        }
         let inherited_lease = self
             .workspace
             .as_ref()

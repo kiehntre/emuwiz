@@ -1414,3 +1414,44 @@ fn spawn_environment_is_applied_to_the_child_only_and_no_shell_interprets_argv()
     assert!(!f.temp.path().join("pwned").exists());
     assert!(!f.temp.path().join("pwned2").exists());
 }
+
+/// A launcher program's own variable (a Flatpak's `FLATPAK_USER_DIR`)
+/// reaches the child beside the private folders; a private folder's own
+/// variable can never be replaced this way, and nothing starts.
+#[test]
+fn a_launcher_variable_is_added_but_never_replaces_a_private_folder() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let prepared = f.manager.prepare(&plan).unwrap();
+    let workspace = prepared.workspace_path().to_owned();
+    let command = f.command(
+        &prepared,
+        "printf '%s\\n%s' \"$FLATPAK_USER_DIR\" \"$HOME\" >&2",
+    );
+    let mut process = prepared
+        .spawn_with_environment(
+            command,
+            vec![("FLATPAK_USER_DIR".into(), "/person/flatpak".into())],
+        )
+        .unwrap();
+    let report = wait(&mut process.process);
+    assert!(report.status.as_ref().unwrap().success());
+    let stderr = String::from_utf8_lossy(&report.stderr);
+    let (launcher, home) = stderr.split_once('\n').expect("two lines");
+    assert_eq!(launcher, "/person/flatpak");
+    assert_eq!(Path::new(home), workspace.as_path());
+
+    for name in ["HOME", "XDG_DATA_HOME", "TMPDIR"] {
+        let plan = f.plan();
+        let prepared = f.manager.prepare(&plan).unwrap();
+        let workspace = prepared.workspace_path().to_owned();
+        let marker = f.temp.path().join("started");
+        let command = f.command(&prepared, &format!("printf x > '{}'", marker.display()));
+        assert!(matches!(
+            prepared.spawn_with_environment(command, vec![(name.into(), "/person".into())]),
+            Err(SafeLaunchSandboxError::UnsafeMediaPolicy { .. })
+        ));
+        assert!(!marker.exists(), "{name}: nothing may start");
+        assert!(!workspace.exists(), "{name}: the workspace is removed");
+    }
+}

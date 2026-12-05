@@ -26,6 +26,24 @@
 //! copy itself is then hashed with the catalogue's algorithm and must equal
 //! the matched value: the library identity alone trusts its scan record
 //! (size and time).
+//!
+//! An Amiberry installed as a Flatpak (`com.blitterstudio.amiberry`) is
+//! started the same way through the shared installation wrapper
+//! (`launch::installation`): `flatpak run [--filesystem=...] <id> <the same
+//! arguments>`. Measured on Amiberry 8.5.0 from Flathub under Flatpak 1.14.6
+//! (2026-12-05, scratch installation, the application's own host access
+//! removed):
+//!
+//! * With `HOME` in the launch workspace the Flatpak keeps its own settings
+//!   and data in `<workspace>/.var/app/<id>/`, not in the person's profile.
+//! * Because the workspace also replaces `XDG_DATA_HOME`, `flatpak` no longer
+//!   finds a per-user installation ("not installed") unless
+//!   `FLATPAK_USER_DIR` names the person's Flatpak folder.
+//! * Four narrow grants are enough to boot and to save: the scratch
+//!   configuration file and the Kickstart file read-only, the kept disk's
+//!   real file read-write, and the folder of the private link Amiberry is
+//!   handed read-only. Without the link folder's grant no disk is inserted.
+//! * The workspace may be under `/run/user/<uid>` or under `/tmp`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -44,6 +62,10 @@ use crate::launch::amiberry_command::{
 };
 use crate::launch::amiberry_execution::preflight_amiberry_launch;
 use crate::launch::amiga_display::{AmigaDisplaySettings, load_saved_amiga_display};
+use crate::launch::installation::{LaunchInstallation, VisibilityPlan};
+use crate::launch::installation_known::{
+    FlatpakScope, KnownEmulator, KnownInstallRoots, discover_flatpaks, flatpak_binary,
+};
 use crate::launch::planning::{CanonicalIdentityStatus, ResolvedIdentity};
 use crate::launch::process_spawn::PreparedProcessCommand;
 use crate::launch::safe_launch_sandbox::{
@@ -67,6 +89,16 @@ pub const AMIBERRY_DRIVE0_FLAG: &str = "-0";
 /// Amiberry's documented "start emulation directly" option.
 pub const AMIBERRY_NO_GUI_FLAG: &str = "-G";
 const SCRATCH_CONFIG: &str = "amiberry.uae";
+/// Amiberry's Flatpak, as published on Flathub by its own project.
+pub const AMIBERRY_FLATPAK_APP_ID: &str = "com.blitterstudio.amiberry";
+const AMIBERRY_FLATPAK: KnownEmulator = KnownEmulator {
+    id: "Amiberry",
+    appimage_stems: &[],
+    flatpak_ids: &[AMIBERRY_FLATPAK_APP_ID],
+    portable_markers: &[],
+};
+/// Tells `flatpak` where a person's own (per-user) Flatpaks are.
+const FLATPAK_USER_DIR: &str = "FLATPAK_USER_DIR";
 
 /// Shown wherever this route is offered as Play.
 pub const AMIBERRY_ADF_DISPOSABLE_WARNING: &str = "Amiberry plays this game from a working disk EmuWiz keeps for it. Anything the game writes to the disk (saves, high scores) is there next time; your original disk and Amiberry settings are never changed.";
@@ -156,6 +188,8 @@ pub struct ReviewedAmiberryAdfProfile {
     /// Whether the profile itself already named the selected disk.
     pub profile_names_disk: bool,
     seed: BTreeMap<String, String>,
+    /// How `request.executable` is started (directly, or as `flatpak run`).
+    program: AmiberryProgram,
 }
 
 impl ReviewedAmiberryAdfProfile {
@@ -280,13 +314,19 @@ pub fn review_amiberry_adf_profile(
     selected: &Path,
     identity: &AmigaAdfLaunchIdentity,
 ) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
-    review_for_key(executable_path, profile, selected, &identity.game_key)
+    let program = AmiberryProgram {
+        executable: executable_path.to_path_buf(),
+        installation: LaunchInstallation::Native,
+        flatpak_user_dir: None,
+        flatpak_build: None,
+    };
+    review_for_key(&program, profile, selected, &identity.game_key)
 }
 
 /// [`review_amiberry_adf_profile`] for a launch key: a catalogue identity's
 /// key, or the `unverified:` key of a "Try anyway" launch.
 fn review_for_key(
-    executable_path: &Path,
+    program: &AmiberryProgram,
     profile: &Path,
     selected: &Path,
     game_key: &str,
@@ -294,7 +334,7 @@ fn review_for_key(
     if !is_adf(selected) {
         return Err(AmiberryAdfRefusal::NotAdf);
     }
-    let exe = executable(executable_path).map_err(AmiberryAdfRefusal::Profile)?;
+    let exe = executable(&program.executable).map_err(AmiberryAdfRefusal::Profile)?;
     let config = binding(profile).map_err(AmiberryAdfRefusal::Profile)?;
     let content = binding(selected).map_err(AmiberryAdfRefusal::Profile)?;
     let settings = settings_with(profile, setting_allowed, |key| {
@@ -365,6 +405,7 @@ fn review_for_key(
         machine,
         profile_names_disk,
         seed,
+        program: program.clone(),
     })
 }
 
@@ -413,11 +454,141 @@ fn native_executable(profile: &AmigaProfile) -> Result<PathBuf, AmiberryAdfRefus
     }
 }
 
-fn usable_profile(profile: &AmigaProfile) -> Result<(), AmiberryAdfRefusal> {
-    if profile.emulator != AmigaEmulatorKind::Amiberry
-        || !profile.eligible
-        || profile.installation_type == AmigaInstallationType::FlatpakUser
+/// The program one Amiberry installation is started with, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AmiberryProgram {
+    /// `amiberry` itself, or the `flatpak` program for a Flatpak.
+    executable: PathBuf,
+    installation: LaunchInstallation,
+    /// A per-user Flatpak only: the person's Flatpak folder, which the
+    /// launch names to `flatpak` because its `HOME` and `XDG_DATA_HOME` are
+    /// the private workspace.
+    flatpak_user_dir: Option<PathBuf>,
+    /// A Flatpak only: the installed build (what its `current/active` link
+    /// names), so that an update between the check and the click is noticed.
+    flatpak_build: Option<OsString>,
+}
+
+/// Where the `flatpak` program and system-wide Flatpaks are looked for:
+/// `PATH` and `/var/lib`. Tests name their own folders.
+fn flatpak_host() -> (Vec<PathBuf>, PathBuf) {
+    #[cfg(test)]
     {
+        if let Some(host) = TEST_FLATPAK_HOST.with(|host| host.borrow().clone()) {
+            return host;
+        }
+    }
+    (
+        std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).take(64).collect())
+            .unwrap_or_default(),
+        PathBuf::from("/var/lib"),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `(PATH folders, system data folder)` for this test's thread.
+    pub(crate) static TEST_FLATPAK_HOST: std::cell::RefCell<Option<(Vec<PathBuf>, PathBuf)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn known_install_roots(roots: &AmigaProfileDiscoveryRoots) -> KnownInstallRoots {
+    let (path_dirs, system_data) = flatpak_host();
+    KnownInstallRoots {
+        home: roots.home.clone(),
+        user_data: roots.xdg_data_home.clone(),
+        system_data,
+        path_dirs,
+    }
+}
+
+/// Whether Amiberry's Flatpak is installed, for this person or system-wide.
+/// Names and `stat` only; nothing is started.
+fn flatpak_installed(roots: &AmigaProfileDiscoveryRoots) -> bool {
+    !discover_flatpaks(&AMIBERRY_FLATPAK, &known_install_roots(roots)).is_empty()
+}
+
+/// Amiberry's Flatpak as a program: the `flatpak` binary, the application id
+/// and, for a per-user installation, the person's Flatpak folder.
+fn flatpak_program(
+    roots: &AmigaProfileDiscoveryRoots,
+) -> Result<AmiberryProgram, AmiberryAdfRefusal> {
+    let known = known_install_roots(roots);
+    let found = discover_flatpaks(&AMIBERRY_FLATPAK, &known);
+    if found.is_empty() {
+        return Err(AmiberryAdfRefusal::Profile(
+            "These Amiberry settings belong to its Flatpak, but the Amiberry Flatpak is not installed. Install Amiberry, then check again.".into(),
+        ));
+    }
+    // `flatpak run` prefers a person's own installation to a system-wide one.
+    let per_user = found
+        .iter()
+        .any(|flatpak| flatpak.scope == FlatpakScope::User);
+    let executable = flatpak_binary(&known)
+        .and_then(|binary| std::fs::canonicalize(binary).ok())
+        .ok_or_else(|| {
+            AmiberryAdfRefusal::Profile(
+                "Amiberry is installed as a Flatpak, but the flatpak program itself was not found. Install Flatpak, then check again.".into(),
+            )
+        })?;
+    let installation = LaunchInstallation::flatpak(AMIBERRY_FLATPAK_APP_ID)
+        .map_err(|error| AmiberryAdfRefusal::Profile(error.to_string()))?;
+    let flatpak_folder = if per_user {
+        known.user_data.join("flatpak")
+    } else {
+        known.system_data.join("flatpak")
+    };
+    let flatpak_build = std::fs::read_link(
+        flatpak_folder
+            .join("app")
+            .join(AMIBERRY_FLATPAK_APP_ID)
+            .join("current/active"),
+    )
+    .ok()
+    .map(PathBuf::into_os_string);
+    Ok(AmiberryProgram {
+        executable,
+        installation,
+        flatpak_user_dir: per_user.then_some(flatpak_folder),
+        flatpak_build,
+    })
+}
+
+/// The program `profile`'s installation is started with: the Flatpak for the
+/// Flatpak's own settings folder, otherwise the one native executable.
+fn amiberry_program(
+    profile: &AmigaProfile,
+    roots: &AmigaProfileDiscoveryRoots,
+) -> Result<AmiberryProgram, AmiberryAdfRefusal> {
+    if profile.installation_type == AmigaInstallationType::FlatpakUser {
+        return flatpak_program(roots);
+    }
+    Ok(AmiberryProgram {
+        executable: native_executable(profile)?,
+        installation: LaunchInstallation::Native,
+        flatpak_user_dir: None,
+        flatpak_build: None,
+    })
+}
+
+/// Whether an Amiberry installation has a program this route could start: a
+/// native executable, or for the Flatpak's own settings folder the installed
+/// Flatpak. An installation without one is not listed for floppy games.
+#[must_use]
+pub fn amiberry_adf_program_present(
+    profile: &AmigaProfile,
+    roots: &AmigaProfileDiscoveryRoots,
+) -> bool {
+    if profile.installation_type == AmigaInstallationType::FlatpakUser {
+        flatpak_installed(roots)
+    } else {
+        !profile.executable_candidates.is_empty()
+    }
+}
+
+fn usable_profile(profile: &AmigaProfile) -> Result<(), AmiberryAdfRefusal> {
+    if profile.emulator != AmigaEmulatorKind::Amiberry || !profile.eligible {
         return Err(AmiberryAdfRefusal::ProfileNotFound);
     }
     Ok(())
@@ -431,17 +602,19 @@ pub fn select_amiberry_adf_profile(
     identity: &AmigaAdfLaunchIdentity,
     content: &Path,
     profile: &AmigaProfile,
+    roots: &AmigaProfileDiscoveryRoots,
 ) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
-    select_for_key(&identity.game_key, content, profile)
+    select_for_key(&identity.game_key, content, profile, roots)
 }
 
 fn select_for_key(
     game_key: &str,
     content: &Path,
     profile: &AmigaProfile,
+    roots: &AmigaProfileDiscoveryRoots,
 ) -> Result<ReviewedAmiberryAdfProfile, AmiberryAdfRefusal> {
     usable_profile(profile)?;
-    let exe = native_executable(profile)?;
+    let program = amiberry_program(profile, roots)?;
     let configs = profile_configs(profile);
     if configs.is_empty() {
         return Err(AmiberryAdfRefusal::Profile(
@@ -451,7 +624,7 @@ fn select_for_key(
     let mut reviewed = Vec::new();
     let mut refusals = Vec::new();
     for config in &configs {
-        match review_for_key(&exe, config, content, game_key) {
+        match review_for_key(&program, config, content, game_key) {
             Ok(value) => reviewed.push(value),
             Err(refusal) => refusals.push(refusal),
         }
@@ -486,7 +659,7 @@ pub fn build_amiberry_adf_request(
     dat_sources_config: PathBuf,
 ) -> Result<AmiberryAdfLaunchRequest, AmiberryAdfRefusal> {
     Ok(AmiberryAdfLaunchRequest {
-        reviewed: select_amiberry_adf_profile(identity, content, profile)?,
+        reviewed: select_amiberry_adf_profile(identity, content, profile, roots)?,
         profile_id: profile.profile_id.clone(),
         roots: roots.clone(),
         database_path,
@@ -511,7 +684,7 @@ pub fn build_unverified_amiberry_adf_request(
         return Err(AmiberryAdfRefusal::Changed);
     }
     Ok(AmiberryAdfLaunchRequest {
-        reviewed: select_for_key(&key.game_key, content, profile)?,
+        reviewed: select_for_key(&key.game_key, content, profile, roots)?,
         profile_id: profile.profile_id.clone(),
         roots: roots.clone(),
         database_path: PathBuf::new(),
@@ -667,13 +840,17 @@ fn preflight_with_identity(
         .find(|profile| profile.profile_id == request.profile_id)
         .ok_or(AmiberryAdfRefusal::ProfileNotFound)?;
     usable_profile(profile)?;
-    if native_executable(profile)? != offered.executable
+    // The same program started the same way: for a Flatpak that includes
+    // the installed build and whose installation it is.
+    let program = amiberry_program(profile, &request.roots)?;
+    if program != request.reviewed.program
+        || program.executable != offered.executable
         || !profile_configs(profile).contains(&offered.profile)
     {
         return Err(AmiberryAdfRefusal::Changed);
     }
     let current = review_for_key(
-        &offered.executable,
+        &program,
         &offered.profile,
         &offered.selected_content,
         &identity.game_key,
@@ -802,6 +979,32 @@ pub(crate) fn launch_amiberry_adf_identified(
     )
 }
 
+/// What a Flatpak Amiberry must be able to see for one session (measured
+/// 2026-12-05, see the module text): the scratch configuration and the
+/// Kickstart read-only, the kept disk's real file read-write, and the folder
+/// holding the private link it is handed read-only. Never the library
+/// original, the person's profile or a whole home folder. Native launches
+/// ignore the plan.
+fn flatpak_visibility(
+    scratch_config: &Path,
+    kickstart: Option<&Path>,
+    kept_disk: Option<&Path>,
+    handed_disk: &Path,
+) -> VisibilityPlan {
+    let mut plan = VisibilityPlan::new();
+    plan.read_only(scratch_config, "the launch's own Amiberry configuration");
+    if let Some(kickstart) = kickstart {
+        plan.read_only(kickstart, "the person's Kickstart ROM");
+    }
+    if let Some(kept_disk) = kept_disk {
+        plan.read_write(kept_disk, "the game's kept disk, which the game saves onto");
+    }
+    if let Some(folder) = handed_disk.parent() {
+        plan.read_only(folder, "the private link to the kept disk");
+    }
+    plan
+}
+
 /// The one launch path, verified or "Try anyway": the display choices reach
 /// the scratch configuration here for both.
 pub(crate) fn launch_for_key(
@@ -870,14 +1073,50 @@ pub(crate) fn launch_for_key(
         .ok_or_else(|| AmiberryAdfRefusal::Sandbox("the private disk copy is missing".into()))?;
     let mut arguments = prepared.config_arguments();
     arguments.push(OsString::from(AMIBERRY_DRIVE0_FLAG));
-    arguments.push(disk.into_os_string());
+    arguments.push(disk.clone().into_os_string());
     arguments.push(OsString::from(AMIBERRY_NO_GUI_FLAG));
     let workspace = prepared.workspace_path().to_path_buf();
-    let process = prepared.spawn(PreparedProcessCommand {
-        executable: reviewed.request.executable.clone(),
-        arguments,
-        working_directory: None,
-    })?;
+    // A Flatpak is shown exactly what this one session needs and nothing
+    // else of the person's; a native Amiberry's arguments are unchanged.
+    let kept_disk = prepared
+        .mappings()
+        .iter()
+        .find(|mapping| mapping.role == MediaRole::PrimaryMedia)
+        .and_then(|mapping| mapping.kept_disk.clone());
+    let visibility = flatpak_visibility(
+        &workspace.join("config").join(SCRATCH_CONFIG),
+        reviewed.request.kickstart_evidence.path.as_deref(),
+        kept_disk.as_deref(),
+        &disk,
+    );
+    let arguments = reviewed
+        .program
+        .installation
+        .wrap_arguments(&visibility, arguments)
+        .map_err(|error| {
+            AmiberryAdfRefusal::Sandbox(format!(
+                "Amiberry's Flatpak cannot be given this game: {error}"
+            ))
+        })?;
+    let environment: Vec<(OsString, OsString)> = reviewed
+        .program
+        .flatpak_user_dir
+        .iter()
+        .map(|folder| {
+            (
+                OsString::from(FLATPAK_USER_DIR),
+                folder.clone().into_os_string(),
+            )
+        })
+        .collect();
+    let process = prepared.spawn_with_environment(
+        PreparedProcessCommand {
+            executable: reviewed.request.executable.clone(),
+            arguments,
+            working_directory: None,
+        },
+        environment,
+    )?;
     // The sandbox revalidates the seed source until spawn; only now is the
     // private seed folder no longer needed.
     drop(seed_directory);
