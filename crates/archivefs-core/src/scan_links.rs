@@ -810,6 +810,30 @@ pub fn may_go_online(row_path: &Path, configured_sources: &[PathBuf]) -> bool {
         || OnlineLinkGrants::load().allows(row_path)
 }
 
+/// The single check an online lookup (identification, metadata, artwork,
+/// cheats) makes before it sends ANYTHING about a library row: a
+/// fingerprint, a serial, a title, a file name or a size. `Ok` for an
+/// ordinary library game. For a game reached through a link: `Ok` when its
+/// real place is inside a game folder or the link is authorised for online
+/// lookups; otherwise the reason, in words for the person. Without readable
+/// settings a linked game is refused.
+pub fn online_lookup_allowed(row_path: &Path) -> Result<(), String> {
+    if !runs_through_link(row_path) {
+        return Ok(());
+    }
+    let sources = crate::Config::load_default()
+        .map(|config| config.source_folders)
+        .unwrap_or_default();
+    let grants = OnlineLinkGrants::load();
+    if may_go_online_with(row_path, &sources, &grants) {
+        Ok(())
+    } else if grants.needs_renewal(row_path) {
+        Err("This game's link now leads somewhere else than when you allowed online lookups for it, so EmuWiz does not look it up online. Allow it again to continue.".into())
+    } else {
+        Err("This game is a link to a file outside your game folders, so EmuWiz does not look it up online unless you allow it for this link. It can still be played, and anything already on this computer still works.".into())
+    }
+}
+
 /// [`may_go_online`] against a given set of authorised links (for a caller
 /// that asks about many rows, and for tests).
 pub fn may_go_online_with(
@@ -885,8 +909,18 @@ impl OnlineLinkGrants {
     pub const FILE: &'static str = "online_links.json";
 
     pub fn load() -> Self {
+        // Fail closed: anything but a private regular file of this user
+        // (not a link, not readable or writable by others) is no grants.
         let stored = crate::app_dirs::config_path(Self::FILE)
             .ok()
+            .filter(|path| {
+                use std::os::unix::fs::MetadataExt;
+                fs::symlink_metadata(path).is_ok_and(|metadata| {
+                    metadata.file_type().is_file()
+                        && metadata.uid() == unsafe { libc::geteuid() }
+                        && metadata.mode() & 0o077 == 0
+                })
+            })
             .and_then(|path| fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice::<StoredOnlineLinks>(&bytes).ok())
             .filter(|stored| stored.version == 1);
