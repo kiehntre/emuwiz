@@ -637,3 +637,116 @@ fn filename_only_sets_are_explained_as_such() {
     assert!(reason.contains("rests only on file names"), "{reason}");
     assert!(!reason.contains("out of date"), "{reason}");
 }
+
+/// The discs of `paths` as the player confirmed them, in that order.
+fn confirmed_set_with(paths: &[PathBuf]) -> MediaSet {
+    use crate::media_set::player_confirmed::{PlayerConfirmedOrder, player_confirmed_set};
+    let order = PlayerConfirmedOrder::capture(paths).unwrap();
+    let records: Vec<MediaRecord> = paths
+        .iter()
+        .map(|path| MediaRecord {
+            source: MediaSource {
+                path: path.clone(),
+                archive_member: None,
+            },
+            platform: Some("PSX".into()),
+            family: Some(MediaFamily::Optical),
+            format: "cue".into(),
+            availability: MediaAvailability::Observed,
+            evidence: Vec::new(),
+            warnings: Vec::new(),
+        })
+        .collect();
+    player_confirmed_set(&order, &records).unwrap()
+}
+
+#[test]
+fn a_player_confirmed_order_gets_the_same_playlist_without_being_verified() {
+    let r = root("confirmed");
+    // Named so that nothing in the names gives the order the player chose.
+    let paths: Vec<PathBuf> = ["zeta.cue", "alpha.cue", "midway.cue"]
+        .iter()
+        .zip(1u16..)
+        .map(|(name, number)| {
+            let path = r.join(name);
+            write_disc(&path, number);
+            path
+        })
+        .collect();
+    let sets = vec![confirmed_set_with(&paths)];
+    assert_eq!(sets[0].state, MediaSetState::UnverifiedSet);
+    assert!(!sets[0].identity.verified);
+    let cache = r.join("playlists");
+    let extensions = ["cue".to_string(), "m3u".to_string()];
+    for (target, listed) in [
+        (duckstation(), None),
+        (retroarch(ProfileKind::Native), Some(&extensions[..])),
+        (retroarch(ProfileKind::Flatpak), Some(&extensions[..])),
+    ] {
+        // Whichever disc is selected, the playlist is the player's order.
+        let p = playlist(plan_multidisc_launch(
+            &sets, &paths[1], &target, listed, false, &cache,
+        ));
+        assert!(p.player_confirmed);
+        assert_eq!(p.discs, paths);
+        let staged = stage_multidisc_playlist(&sets, &p).unwrap();
+        let body = fs::read_to_string(&staged).unwrap();
+        let listed_discs: Vec<_> = body.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(
+            listed_discs,
+            paths
+                .iter()
+                .map(|d| d.to_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+        recheck_multidisc_playlist(&sets, &p).unwrap();
+    }
+    // A verified set says so; a confirmed one never does.
+    let v = root("confirmed-vs-verified");
+    let verified = vec![set(&v, 2)];
+    let p = playlist(plan_multidisc_launch(
+        &verified,
+        &disc(&v, 1),
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    assert!(!p.player_confirmed);
+
+    // A disc changed after Preview is refused at Launch, as for any set.
+    let p = playlist(plan_multidisc_launch(
+        &sets,
+        &paths[0],
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    fs::write(paths[2].with_extension("bin"), vec![9u8; 4704]).unwrap();
+    let error = stage_multidisc_playlist(&sets, &p).unwrap_err();
+    assert!(error.contains("changed or disappeared"), "{error}");
+}
+
+#[test]
+fn an_unconfirmed_set_of_the_same_files_still_gets_no_playlist() {
+    let r = root("unconfirmed");
+    let paths: Vec<PathBuf> = (1..=2u16)
+        .map(|number| {
+            let path = disc(&r, number);
+            write_disc(&path, number);
+            path
+        })
+        .collect();
+    let mut plain = confirmed_set_with(&paths);
+    plain.identity.key.namespace = "provisional-title".into();
+    let reason = single(plan_multidisc_launch(
+        &[plain],
+        &paths[0],
+        &duckstation(),
+        None,
+        false,
+        &r.join("playlists"),
+    ));
+    assert!(reason.contains("not verified"), "{reason}");
+}

@@ -47,6 +47,8 @@ pub struct MultiDiscPlaylist {
     /// until [`stage_multidisc_playlist`].
     pub playlist_path: PathBuf,
     pub playlist_root: PathBuf,
+    /// The order is the player's own confirmation, not a verified one.
+    pub player_confirmed: bool,
     profile: MediaProfile,
 }
 
@@ -155,7 +157,9 @@ pub fn plan_multidisc_launch(
             // set rests on file names; other refusals keep the composer's reason.
             let reason = if let Some(gap) = crate::media_set::dat_disc_order::dat_order_gap(set) {
                 gap
-            } else if set.state == crate::media_set::MediaSetState::UnverifiedSet {
+            } else if set.state == crate::media_set::MediaSetState::UnverifiedSet
+                && !crate::media_set::player_confirmed::is_player_confirmed_set(set)
+            {
                 "the disc order is not verified: it rests only on file names, not on verified disc evidence"
                     .to_string()
             } else {
@@ -234,6 +238,7 @@ pub fn plan_multidisc_launch(
         audited_members: Vec::new(),
         playlist_path,
         playlist_root: playlist_root.to_path_buf(),
+        player_confirmed: crate::media_set::player_confirmed::is_player_confirmed_set(set),
         profile,
     };
     // A Flatpak RetroArch sees only what its command shows it. Preview says

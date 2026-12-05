@@ -1,0 +1,316 @@
+//! The player's confirmed disc orders: the store on disposable temp files,
+//! and what a confirmation does and does not become.
+use super::*;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+fn discs(root: &Path, names: &[&str]) -> Vec<PathBuf> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let path = root.join(name);
+            fs::write(&path, vec![index as u8 + 1; 64]).unwrap();
+            path
+        })
+        .collect()
+}
+
+fn records(paths: &[PathBuf]) -> Vec<MediaRecord> {
+    paths
+        .iter()
+        .map(|path| MediaRecord {
+            source: MediaSource {
+                path: path.clone(),
+                archive_member: None,
+            },
+            platform: Some("PSX".into()),
+            family: Some(MediaFamily::Optical),
+            format: "chd".into(),
+            availability: MediaAvailability::Observed,
+            evidence: Vec::new(),
+            warnings: Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_confirmation_is_saved_owner_only_read_back_and_removed_again() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = discs(root.path(), &["b.chd", "a.chd", "c.chd"]);
+    let store = PlayerConfirmedStore::beside_database(&root.path().join("library.sqlite3"));
+    assert!(store.load().unwrap().is_empty());
+    assert!(!store.path().exists(), "reading creates nothing");
+
+    let order = PlayerConfirmedOrder::capture(&paths).unwrap();
+    store.confirm(order.clone()).unwrap();
+    assert_eq!(
+        fs::metadata(store.path()).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let saved = store.load().unwrap();
+    assert_eq!(saved, [order.clone()]);
+    assert_eq!(saved[0].disc_paths(), paths, "the player's order is kept");
+    assert_eq!(saved[0].changed_file(), None);
+
+    // Confirming a different order of the same discs replaces the first.
+    let reordered = [paths[1].clone(), paths[0].clone(), paths[2].clone()];
+    store
+        .confirm(PlayerConfirmedOrder::capture(&reordered).unwrap())
+        .unwrap();
+    let saved = store.load().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].disc_paths(), reordered);
+    assert_eq!(
+        fs::metadata(store.path()).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "still owner-only after a second save"
+    );
+
+    assert!(store.remove(&[paths[2].clone()]).unwrap());
+    assert!(store.load().unwrap().is_empty());
+    assert!(!store.remove(&[paths[2].clone()]).unwrap());
+}
+
+#[test]
+fn a_confirmed_set_is_launchable_but_never_verified_or_complete() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = discs(root.path(), &["second.chd", "first.chd"]);
+    let order = PlayerConfirmedOrder::capture(&paths).unwrap();
+    let set = player_confirmed_set(&order, &records(&paths)).unwrap();
+    assert!(is_player_confirmed_set(&set));
+    assert!(player_confirmed_launchable(&set));
+    assert!(!set.identity.verified);
+    assert_eq!(set.state, MediaSetState::UnverifiedSet);
+    assert_eq!(set.confidence, MediaSetConfidence::Unverified);
+    assert!(set.identity.provenance.iter().all(|p| !p.trusted()));
+    let plan = super::super::media_swap_plan(&set, None);
+    assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+    let ordered: Vec<_> = plan
+        .ordered_media
+        .iter()
+        .map(|step| step.preferred_representation.clone().unwrap().path)
+        .collect();
+    assert_eq!(ordered, paths, "the player's order, not the names'");
+
+    // The same shape under any other name is an ordinary unverified set.
+    let mut other = set.clone();
+    other.identity.key.namespace = "provisional-title".into();
+    assert!(!player_confirmed_launchable(&other));
+    assert!(
+        !super::super::media_swap_plan(&other, None)
+            .blockers
+            .is_empty()
+    );
+    // And a confirmation claiming to be verified is not accepted as one.
+    let mut forged = set.clone();
+    forged.identity.verified = true;
+    assert!(!player_confirmed_launchable(&forged));
+
+    // Records that are not exactly the confirmed files give no set.
+    let mut wrong = records(&paths);
+    wrong.reverse();
+    assert!(player_confirmed_set(&order, &wrong).is_none());
+    let mut mixed = records(&paths);
+    mixed[1].platform = Some("Saturn".into());
+    assert!(player_confirmed_set(&order, &mixed).is_none());
+}
+
+#[test]
+fn a_changed_replaced_or_missing_file_stops_the_confirmation_counting() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = discs(root.path(), &["one.chd", "two.chd"]);
+    let order = PlayerConfirmedOrder::capture(&paths).unwrap();
+    assert_eq!(order.changed_file(), None);
+
+    fs::write(&paths[1], vec![9u8; 65]).unwrap();
+    assert_eq!(order.changed_file(), Some(paths[1].as_path()));
+
+    let order = PlayerConfirmedOrder::capture(&paths).unwrap();
+    fs::remove_file(&paths[0]).unwrap();
+    assert_eq!(order.changed_file(), Some(paths[0].as_path()));
+
+    // A link where the disc was is not the confirmed file either.
+    std::os::unix::fs::symlink(&paths[1], &paths[0]).unwrap();
+    assert_eq!(order.changed_file(), Some(paths[0].as_path()));
+    assert!(PlayerConfirmedOrder::capture(&paths).is_err());
+}
+
+#[test]
+fn a_cue_disc_is_bound_to_its_track_files_too() {
+    let root = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for number in 1..=2u8 {
+        let bin = root.path().join(format!("track{number}.bin"));
+        fs::write(&bin, vec![number; 2352]).unwrap();
+        let cue = root.path().join(format!("disc{number}.cue"));
+        fs::write(
+            &cue,
+            format!(
+                "FILE \"track{number}.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n"
+            ),
+        )
+        .unwrap();
+        paths.push(cue);
+    }
+    let order = PlayerConfirmedOrder::capture(&paths).unwrap();
+    assert_eq!(order.companions.len(), 2);
+    assert_eq!(order.changed_file(), None);
+    let track = root.path().join("track2.bin");
+    fs::write(&track, vec![7u8; 4704]).unwrap();
+    assert_eq!(order.changed_file(), Some(track.as_path()));
+}
+
+#[test]
+fn an_order_needs_two_different_ordinary_files() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = discs(root.path(), &["one.chd", "two.chd"]);
+    assert!(PlayerConfirmedOrder::capture(&paths[..1]).is_err());
+    let twice = [paths[0].clone(), paths[0].clone()];
+    let error = PlayerConfirmedOrder::capture(&twice).unwrap_err();
+    assert!(error.contains("listed twice"), "{error}");
+    let folder = [paths[0].clone(), root.path().to_path_buf()];
+    assert!(PlayerConfirmedOrder::capture(&folder).is_err());
+}
+
+#[test]
+fn two_windows_confirming_at_once_both_keep_their_confirmation() {
+    let root = tempfile::tempdir().unwrap();
+    let database = root.path().join("library.sqlite3");
+    let mut workers = Vec::new();
+    for worker in 0..8u8 {
+        let paths = discs(
+            root.path(),
+            &[
+                format!("game{worker}-a.chd").as_str(),
+                format!("game{worker}-b.chd").as_str(),
+            ],
+        );
+        let database = database.clone();
+        workers.push(std::thread::spawn(move || {
+            // Each worker opens its own store, as a second EmuWiz would.
+            let store = PlayerConfirmedStore::beside_database(&database);
+            store
+                .confirm(PlayerConfirmedOrder::capture(&paths).unwrap())
+                .unwrap();
+            paths
+        }));
+    }
+    let mut expected: Vec<Vec<PathBuf>> = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect();
+    expected.sort();
+    let mut saved: Vec<Vec<PathBuf>> = PlayerConfirmedStore::beside_database(&database)
+        .load()
+        .unwrap()
+        .iter()
+        .map(PlayerConfirmedOrder::disc_paths)
+        .collect();
+    saved.sort();
+    assert_eq!(saved, expected);
+}
+
+#[test]
+fn a_damaged_newer_or_linked_file_is_reported_and_never_overwritten() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = discs(root.path(), &["one.chd", "two.chd"]);
+    let order = PlayerConfirmedOrder::capture(&paths).unwrap();
+    let store = PlayerConfirmedStore::beside_database(&root.path().join("library.sqlite3"));
+    let cases: [(&str, &str); 4] = [
+        ("{ this is not json", "damaged"),
+        (r#"{"version":2,"orders":[]}"#, "newer EmuWiz"),
+        (r#"{"version":1,"orders":[{"discs":[]}]}"#, "damaged"),
+        (r#"{"orders":[]}"#, "damaged"),
+    ];
+    for (contents, word) in cases {
+        fs::write(store.path(), contents).unwrap();
+        let error = store.load().unwrap_err();
+        assert!(error.contains(word), "{contents}: {error}");
+        assert!(error.contains("unavailable"), "{error}");
+        let refused = store.confirm(order.clone()).unwrap_err();
+        assert!(refused.contains(word), "{refused}");
+        assert!(store.remove(&paths).is_err());
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), contents);
+    }
+    // No stray staging or renamed copy was left beside it.
+    let mut names: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("player-confirmed"))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "player-confirmed-disc-orders.json",
+            "player-confirmed-disc-orders.lock"
+        ]
+    );
+
+    // A link at the store's path is refused, and what it points at is kept.
+    fs::remove_file(store.path()).unwrap();
+    let elsewhere = root.path().join("elsewhere.json");
+    fs::write(&elsewhere, r#"{"version":1,"orders":[]}"#).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, store.path()).unwrap();
+    let error = store.load().unwrap_err();
+    assert!(error.contains("link"), "{error}");
+    assert!(store.confirm(order).is_err());
+    assert_eq!(
+        fs::read_to_string(&elsewhere).unwrap(),
+        r#"{"version":1,"orders":[]}"#
+    );
+    assert!(
+        fs::symlink_metadata(store.path())
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn the_dialog_warns_about_different_releases_and_repeated_disc_numbers() {
+    let family = Some(MediaFamily::Optical);
+    let same = [
+        "Quest (Europe) (Disc 1)".to_string(),
+        "Quest (Europe) (Disc 2)".to_string(),
+    ];
+    assert!(confirm_warnings(&same, family).is_empty());
+    let unnamed = ["first".to_string(), "second".to_string()];
+    assert!(confirm_warnings(&unnamed, family).is_empty());
+
+    let regions = [
+        "Quest (Europe) (Disc 1)".to_string(),
+        "Quest (USA) (Disc 2)".to_string(),
+    ];
+    let warnings = confirm_warnings(&regions, family);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("These files look like different releases:"),
+        "{warnings:?}"
+    );
+
+    let repeated = [
+        "Quest (Europe) (Disc 1)".to_string(),
+        "Quest (Europe) (Disc 1) (Alt)".to_string(),
+    ];
+    let warnings = confirm_warnings(&repeated, family);
+    assert!(
+        warnings.iter().any(|w| w.contains("named as disc 1")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn a_confirmed_set_is_named_from_what_its_file_names_share() {
+    let name =
+        |stems: &[&str]| shared_title(&stems.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(
+        name(&["Quest (Europe) (Disc 1)", "Quest (Europe) (Disc 2)"]),
+        "Quest (Europe)"
+    );
+    assert_eq!(name(&["Quest CD1", "Quest CD2"]), "Quest");
+    assert_eq!(name(&["Quest - Disk A", "Quest - Disk B"]), "Quest");
+    // Nothing shared: the first disc's own name.
+    assert_eq!(name(&["first", "second"]), "first");
+}
