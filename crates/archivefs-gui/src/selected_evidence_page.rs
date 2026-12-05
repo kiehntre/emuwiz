@@ -652,7 +652,7 @@ pub(crate) const LINK_TARGET_UNAVAILABLE: &str = "This game's link leads to a pl
 /// involve a link pay for the extra look, and it runs on the identity
 /// worker, never on the interface thread. Other failures (permission, a
 /// link loop) keep their own error.
-fn unavailable_link_target(path: &Path) -> Option<String> {
+pub(crate) fn unavailable_link_target(path: &Path) -> Option<String> {
     if !archivefs_core::scan_links::runs_through_link(path) {
         return None;
     }

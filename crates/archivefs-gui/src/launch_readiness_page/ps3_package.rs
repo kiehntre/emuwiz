@@ -5,6 +5,14 @@
 //! "Install now" starts `rpcs3 --installpkg <file>`; RPCS3 asks the player to
 //! confirm and reports no progress, so the row shows the state only and the
 //! result is read back from the profile when RPCS3 closes.
+//!
+//! Nothing here opens the package or the profile on the interface thread:
+//! every check (the package header, the licence folders, RPCS3's profile,
+//! free space) runs on one worker thread at a time, and its answer is used
+//! only if the same package is still shown. A package on storage that is
+//! not on this computer's own disks is first asked for through the shared
+//! bounded reader ([`archivefs_core::source_availability`]); when that
+//! storage is not delivering, the package is not opened at all.
 
 use std::path::{Path, PathBuf};
 
@@ -18,7 +26,17 @@ use archivefs_core::patch_manager::{
     resolve_rpcs3_native_launch_binding,
 };
 use archivefs_core::ps3_packages::PackageFact;
+use archivefs_core::source_availability::ProbeResult;
 use eframe::egui;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+
+/// Shown while a check is out.
+const CHECKING_PACKAGE: &str = "Checking this package…";
+/// Leads the reason when the package's storage is not delivering.
+const STORAGE_NOT_DELIVERING: &str =
+    "The storage this package is on is not delivering it right now, so it was not opened.";
+const CHECK_FAILED: &str = "The check itself failed. Nothing was changed; check again.";
 
 pub(crate) fn is_package(path: &Path) -> bool {
     path.extension()
@@ -94,9 +112,39 @@ struct Checked {
     fact: Result<(PackageFact, PathBuf), String>,
     emulator: Result<Emulator, String>,
     status: Ps3PackageStatus,
+    /// Space and install folder, measured with the check when the package
+    /// can be installed.
+    preview: Option<Ps3InstallPreview>,
 }
 
-fn check(row: &Path) -> Checked {
+impl Checked {
+    fn could_not(reason: String) -> Self {
+        Self {
+            ps4: false,
+            fact: Err(reason.clone()),
+            emulator: Err(reason.clone()),
+            status: Ps3PackageStatus::CouldNotBeChecked(reason),
+            preview: None,
+        }
+    }
+}
+
+/// Asks the shared bounded reader whether a file's storage is delivering.
+type Probe = dyn Fn(&Path) -> ProbeResult + Send + Sync;
+
+/// Everything the panel needs to know about a row. Runs on the worker
+/// thread only. With a `probe`, a package whose storage is not delivering
+/// is refused before anything of it is opened here.
+fn check(row: &Path, probe: Option<&Probe>) -> Checked {
+    if let Some(reason) = crate::selected_evidence_page::unavailable_link_target(row) {
+        return Checked::could_not(reason);
+    }
+    if let Some(probe) = probe {
+        let answer = probe(row);
+        if !answer.availability.playable() {
+            return Checked::could_not(format!("{STORAGE_NOT_DELIVERING} {}", answer.detail));
+        }
+    }
     let fact = observe(row);
     let emulator = find_emulator();
     let status = match (&fact, &emulator) {
@@ -104,12 +152,48 @@ fn check(row: &Path) -> Checked {
         (Ok(_), Err(reason)) => Ps3PackageStatus::CouldNotBeChecked(reason.clone()),
         (Ok((fact, _)), Ok(emulator)) => ps3_package_status(&Ok(fact.clone()), &emulator.dev_hdd0),
     };
+    let preview = match (&fact, &emulator) {
+        (Ok((fact, _)), Ok(emulator)) if status.can_install() => {
+            Some(Ps3InstallPreview::measure(&emulator.dev_hdd0, fact))
+        }
+        _ => None,
+    };
     Checked {
         ps4: fact.is_err() && row_is_ps4_package(row),
         fact,
         emulator,
         status,
+        preview,
     }
+}
+
+type Checker = Arc<dyn Fn(&Path) -> Checked + Send + Sync>;
+
+/// The real check. In unit tests the shared reader is not started (it runs
+/// this executable again); tests of the gate hand `check` a stand-in.
+fn live_checker() -> Checker {
+    #[cfg(not(test))]
+    let checker: Checker = {
+        let prober = archivefs_core::source_availability::SourceProber::live();
+        Arc::new(move |row: &Path| check(row, Some(&|path: &Path| prober.probe(path))))
+    };
+    #[cfg(test)]
+    let checker: Checker = Arc::new(|row: &Path| check(row, None));
+    checker
+}
+
+/// What the answer of a check is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Then {
+    /// Only shown.
+    #[default]
+    Show,
+    /// RPCS3's installer closed: say whether the game is installed now.
+    InstallResult,
+    /// "Install now" was pressed: start RPCS3's installer if all still holds.
+    StartInstall,
+    /// Play was pressed: start the installed game if all still holds.
+    Play,
 }
 
 #[derive(Default)]
@@ -117,21 +201,40 @@ enum Flow {
     #[default]
     Idle,
     Preview(Ps3InstallPreview),
-    /// Shown for one frame before RPCS3 is started; Cancel still works here.
+    /// Shown while everything is checked again before RPCS3 is started;
+    /// Cancel still works here.
     Starting,
     Open(Box<WatchedProcess>),
-    /// Shown for one frame before the profile is read again.
+    /// Shown while the profile is read again.
     Checking,
     Result(String),
 }
 
-#[derive(Default)]
 pub(crate) struct Controller {
     path: Option<PathBuf>,
     checked: Option<Checked>,
     flow: Flow,
     /// RPCS3 started by Play for the installed game; only watched.
     playing: Option<Box<WatchedProcess>>,
+    /// Goes up with every question; an answer to an older one is dropped.
+    generation: u64,
+    /// The current question has no answer yet.
+    waiting: bool,
+    /// What the current question's answer is for.
+    then: Then,
+    /// The generation the one worker is out for.
+    in_flight: Option<u64>,
+    /// The current question waits for the worker that is out for another.
+    queued: bool,
+    checker: Checker,
+    tx: Sender<(u64, Option<Checked>)>,
+    rx: Receiver<(u64, Option<Checked>)>,
+}
+
+impl Default for Controller {
+    fn default() -> Self {
+        Self::with_checker(live_checker())
+    }
 }
 
 fn megabytes(bytes: u64) -> String {
@@ -139,27 +242,109 @@ fn megabytes(bytes: u64) -> String {
 }
 
 impl Controller {
-    fn recheck(&mut self) {
-        self.checked = self.path.as_deref().map(check);
+    fn with_checker(checker: Checker) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            path: None,
+            checked: None,
+            flow: Flow::Idle,
+            playing: None,
+            generation: 0,
+            waiting: false,
+            then: Then::Show,
+            in_flight: None,
+            queued: false,
+            checker,
+            tx,
+            rx,
+        }
+    }
+
+    /// Asks for the shown package to be checked. Never blocks: the check
+    /// runs on the worker, and `then` is acted on when its answer is read.
+    fn ask(&mut self, then: Then, repaint: &egui::Context) {
+        self.generation += 1;
+        self.then = then;
+        self.waiting = true;
+        self.send_worker(repaint);
+    }
+
+    fn send_worker(&mut self, repaint: &egui::Context) {
+        let Some(path) = self.path.clone() else {
+            self.waiting = false;
+            return;
+        };
+        if self.in_flight.is_some() {
+            // One check out at a time: this one starts when that is back.
+            self.queued = true;
+            return;
+        }
+        let (generation, tx, checker, repaint) = (
+            self.generation,
+            self.tx.clone(),
+            Arc::clone(&self.checker),
+            repaint.clone(),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("ps3-package-check".into())
+            .spawn(move || {
+                // Always answers, so a failed check never keeps the slot.
+                let checked =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| checker(&path))).ok();
+                let _ = tx.send((generation, checked));
+                repaint.request_repaint();
+            });
+        if spawned.is_ok() {
+            self.in_flight = Some(generation);
+        } else {
+            self.waiting = false;
+            self.checked = Some(Checked::could_not(CHECK_FAILED.into()));
+        }
+    }
+
+    /// Takes in what came back. `Some` when the current question was
+    /// answered: what that answer is for.
+    fn take_answers(&mut self, repaint: &egui::Context) -> Option<Then> {
+        let mut answered = None;
+        while let Ok((generation, checked)) = self.rx.try_recv() {
+            if self.in_flight == Some(generation) {
+                self.in_flight = None;
+            }
+            if generation == self.generation && self.waiting {
+                self.checked =
+                    Some(checked.unwrap_or_else(|| Checked::could_not(CHECK_FAILED.into())));
+                self.waiting = false;
+                answered = Some(std::mem::take(&mut self.then));
+            }
+        }
+        if self.in_flight.is_none() && std::mem::take(&mut self.queued) && self.waiting {
+            self.send_worker(repaint);
+        }
+        answered
     }
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, path: Option<&Path>) {
         let path = path.filter(|path| is_package(path));
+        let repaint = ui.ctx().clone();
         if self.path.as_deref() != path {
             // RPCS3, if open for another package, is left alone: only the
-            // watch on it ends.
+            // watch on it ends. An answer still on its way is dropped.
             self.path = path.map(Path::to_path_buf);
             self.flow = Flow::Idle;
-            self.recheck();
+            self.checked = None;
+            self.generation += 1;
+            self.waiting = false;
+            self.queued = false;
+            if self.path.is_some() {
+                self.ask(Then::Show, &repaint);
+            }
         }
+        let answered = self.take_answers(&repaint);
         if self.path.is_none() {
             return;
         }
-        // A step that only announces itself for one frame.
-        match std::mem::take(&mut self.flow) {
-            Flow::Starting => self.flow = self.start(),
-            Flow::Checking => {
-                self.recheck();
+        match answered {
+            Some(Then::InstallResult) => {
                 let installed = self
                     .checked
                     .as_ref()
@@ -173,19 +358,36 @@ impl Controller {
                     .into(),
                 );
             }
-            Flow::Open(mut process) => {
-                if process.poll().is_some() {
-                    self.flow = Flow::Checking;
-                    ui.ctx().request_repaint();
-                } else {
-                    self.flow = Flow::Open(process);
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(500));
-                }
+            // Cancel pressed meanwhile leaves the flow elsewhere: not started.
+            Some(Then::StartInstall) if matches!(self.flow, Flow::Starting) => {
+                self.flow = self.start();
             }
-            other => self.flow = other,
+            Some(Then::Play) => match self.play() {
+                Ok(process) => self.playing = Some(Box::new(process)),
+                Err(reason) => {
+                    self.flow =
+                        Flow::Result(format!("{}{reason}", wording::RESULT_COULD_NOT_START));
+                }
+            },
+            _ => {}
         }
+        if let Flow::Open(process) = &mut self.flow {
+            if process.poll().is_some() {
+                self.flow = Flow::Checking;
+                self.ask(Then::InstallResult, &repaint);
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        }
+        let waiting = self.waiting;
         let Some(checked) = &self.checked else {
+            if waiting {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(CHECKING_PACKAGE);
+                });
+            }
             return;
         };
         if checked.ps4 {
@@ -221,6 +423,12 @@ impl Controller {
                 ui.label(wording::INCOMPLETE_REMEDY);
             }
             match &self.flow {
+                Flow::Idle | Flow::Result(_) if waiting => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(CHECKING_PACKAGE);
+                    });
+                }
                 Flow::Idle | Flow::Result(_) => {
                     if let Flow::Result(line) = &self.flow {
                         ui.label(line);
@@ -234,14 +442,10 @@ impl Controller {
                             play = true;
                         }
                         if checked.status.can_install()
+                            && let Some(preview) = &checked.preview
                             && ui.button(wording::INSTALL_GAME).clicked()
-                            && let (Ok((fact, _)), Ok(emulator)) =
-                                (&checked.fact, &checked.emulator)
                         {
-                            next = Some(Flow::Preview(Ps3InstallPreview::measure(
-                                &emulator.dev_hdd0,
-                                fact,
-                            )));
+                            next = Some(Flow::Preview(preview.clone()));
                         }
                         if ui.button(wording::CHECK_AGAIN).clicked() {
                             again = true;
@@ -307,7 +511,6 @@ impl Controller {
                             next = Some(Flow::Idle);
                         }
                     });
-                    ui.ctx().request_repaint();
                 }
                 Flow::Open(_) => {
                     ui.horizontal_wrapped(|ui| {
@@ -328,32 +531,31 @@ impl Controller {
                         ui.spinner();
                         ui.label(wording::CHECKING);
                     });
-                    ui.ctx().request_repaint();
                 }
             }
         });
         if let Some(flow) = next {
+            // Everything is checked again, off this thread, before RPCS3 is
+            // started: the package, the emulator and the space.
+            let starting = matches!(flow, Flow::Starting);
             self.flow = flow;
+            if starting {
+                self.ask(Then::StartInstall, &repaint);
+            }
         }
         if play {
-            match self.play() {
-                Ok(process) => self.playing = Some(Box::new(process)),
-                Err(reason) => {
-                    self.flow =
-                        Flow::Result(format!("{}{reason}", wording::RESULT_COULD_NOT_START));
-                }
-            }
+            // Checked again first; the game starts when the answer is in.
+            self.ask(Then::Play, &repaint);
         }
         if again {
             self.flow = Flow::Idle;
-            self.recheck();
+            self.ask(Then::Show, &repaint);
         }
     }
 
-    /// Starts the installed game in RPCS3. Everything is checked again
-    /// first; the title must be the one this package installs.
-    fn play(&mut self) -> Result<WatchedProcess, String> {
-        self.recheck();
+    /// Starts the installed game in RPCS3, from the check that has just
+    /// come back; the title must be the one this package installs.
+    fn play(&self) -> Result<WatchedProcess, String> {
         let Some(Checked {
             fact: Ok((fact, _)),
             emulator: Ok(emulator),
@@ -371,24 +573,24 @@ impl Controller {
         spawn_watched_process(&command).map_err(|error| error.to_string())
     }
 
-    /// Starts RPCS3's own installer for the checked package. Everything is
-    /// checked again first: the package, the emulator and the space.
-    fn start(&mut self) -> Flow {
-        self.recheck();
+    /// Starts RPCS3's own installer for the package, from the check that
+    /// has just come back: the package, the emulator and the space.
+    fn start(&self) -> Flow {
         let Some(checked) = &self.checked else {
             return Flow::Idle;
         };
         let could_not =
             |reason: String| Flow::Result(format!("{}{reason}", wording::RESULT_COULD_NOT_START));
-        let (Ok((fact, real)), Ok(emulator)) = (&checked.fact, &checked.emulator) else {
+        let (Ok((_, real)), Ok(emulator)) = (&checked.fact, &checked.emulator) else {
             return could_not(checked.status.sentence());
         };
         if !checked.status.can_install() {
             return could_not(checked.status.sentence());
         }
-        if Ps3InstallPreview::measure(&emulator.dev_hdd0, fact)
-            .shortfall()
-            .is_some()
+        if checked
+            .preview
+            .as_ref()
+            .is_none_or(|preview| preview.shortfall().is_some())
         {
             return could_not("there is no longer enough free space".into());
         }
@@ -420,15 +622,237 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let ps4 = folder.path().join("Game.pkg");
         std::fs::write(&ps4, b"\x7FCNT\0\0\0\x01rest").unwrap();
-        let checked = check(&ps4);
+        let checked = check(&ps4, None);
         assert!(checked.ps4);
         let other = folder.path().join("Other.pkg");
         std::fs::write(&other, b"not a package at all").unwrap();
-        let checked = check(&other);
+        let checked = check(&other, None);
         assert!(!checked.ps4);
         assert!(matches!(
             checked.status,
             Ps3PackageStatus::CouldNotBeChecked(_)
         ));
+    }
+
+    use archivefs_core::save_library::storage::Storage;
+    use archivefs_core::source_availability::Availability;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// One frame of the panel for `path`.
+    fn frame(ctx: &egui::Context, controller: &mut Controller, path: Option<&Path>) {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| controller.show(ui, path));
+        });
+    }
+
+    /// Frames until `done`, for at most ten seconds.
+    fn frames_until(
+        ctx: &egui::Context,
+        controller: &mut Controller,
+        path: &Path,
+        done: impl Fn(&Controller) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(controller) {
+            assert!(Instant::now() < deadline, "the check never came back");
+            std::thread::sleep(Duration::from_millis(5));
+            frame(ctx, controller, Some(path));
+        }
+    }
+
+    /// A check that records what it was asked and on which thread, and does
+    /// not return until it is let go: a package on storage that hangs.
+    struct HeldCheck {
+        calls: Arc<Mutex<Vec<(PathBuf, std::thread::ThreadId)>>>,
+        started: Arc<AtomicUsize>,
+        release: mpsc::Sender<()>,
+    }
+
+    fn held_checker() -> (Checker, HeldCheck) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let (seen, count) = (Arc::clone(&calls), Arc::clone(&started));
+        let checker: Checker = Arc::new(move |row: &Path| {
+            seen.lock()
+                .unwrap()
+                .push((row.to_path_buf(), std::thread::current().id()));
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            Checked::could_not(format!("checked {}", row.display()))
+        });
+        (
+            checker,
+            HeldCheck {
+                calls,
+                started,
+                release,
+            },
+        )
+    }
+
+    /// Owner 2026-12-05: nothing that can block is read on the interface
+    /// thread. The check behind this panel hangs; every frame still returns
+    /// and the panel says it is checking.
+    #[test]
+    fn selecting_a_package_never_checks_it_on_the_interface_thread() {
+        let (checker, held) = held_checker();
+        let mut controller = Controller::with_checker(checker);
+        let ctx = egui::Context::default();
+        let package = PathBuf::from("/games/ps3/Game.pkg");
+        let began = Instant::now();
+        for _ in 0..3 {
+            frame(&ctx, &mut controller, Some(&package));
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "frames wait for nothing"
+        );
+        assert!(controller.waiting);
+        assert!(controller.checked.is_none());
+        // The hung check is on a thread of its own, and there is one of it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while held.started.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the worker never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let calls = held.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, package);
+            assert_ne!(calls[0].1, std::thread::current().id());
+        }
+        held.release.send(()).unwrap();
+        frames_until(&ctx, &mut controller, &package, |c| c.checked.is_some());
+        assert!(!controller.waiting);
+        assert_eq!(
+            controller.checked.as_ref().unwrap().status,
+            Ps3PackageStatus::CouldNotBeChecked("checked /games/ps3/Game.pkg".into())
+        );
+    }
+
+    /// Moving on while a check hangs starts no second check; the late
+    /// answer for the package left behind is dropped, and the package now
+    /// shown is checked once the worker is back.
+    #[test]
+    fn a_late_answer_for_another_package_is_dropped_and_checks_never_pile_up() {
+        let (checker, held) = held_checker();
+        let mut controller = Controller::with_checker(checker);
+        let ctx = egui::Context::default();
+        let first = PathBuf::from("/games/ps3/First.pkg");
+        let second = PathBuf::from("/games/ps3/Second.pkg");
+        frame(&ctx, &mut controller, Some(&first));
+        for _ in 0..5 {
+            frame(&ctx, &mut controller, Some(&second));
+            frame(&ctx, &mut controller, Some(&first));
+        }
+        frame(&ctx, &mut controller, Some(&second));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while held.started.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the worker never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            held.started.load(Ordering::SeqCst),
+            1,
+            "one check out at a time, however often the selection changes"
+        );
+        assert!(controller.checked.is_none());
+        // The first package's check comes back: not shown for the second.
+        held.release.send(()).unwrap();
+        held.release.send(()).unwrap();
+        frames_until(&ctx, &mut controller, &second, |c| c.checked.is_some());
+        assert_eq!(
+            controller.checked.as_ref().unwrap().status,
+            Ps3PackageStatus::CouldNotBeChecked("checked /games/ps3/Second.pkg".into())
+        );
+        let calls = held.calls.lock().unwrap();
+        assert_eq!(
+            calls.iter().map(|call| call.0.clone()).collect::<Vec<_>>(),
+            vec![first, second]
+        );
+    }
+
+    /// A row that is not a package asks for nothing.
+    #[test]
+    fn a_row_that_is_not_a_package_is_never_checked() {
+        let (checker, held) = held_checker();
+        let mut controller = Controller::with_checker(checker);
+        let ctx = egui::Context::default();
+        frame(
+            &ctx,
+            &mut controller,
+            Some(Path::new("/games/ps3/Game.iso")),
+        );
+        frame(&ctx, &mut controller, None);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(held.started.load(Ordering::SeqCst), 0);
+        assert!(!controller.waiting);
+    }
+
+    /// A package on storage the shared reader finds not delivering is
+    /// refused with its reason and is not opened: the file here is a real
+    /// PS4 package, which an opened header would have told apart.
+    #[test]
+    fn a_package_on_storage_that_is_not_delivering_is_not_opened() {
+        let folder = tempfile::tempdir().unwrap();
+        let package = folder.path().join("Game.pkg");
+        std::fs::write(&package, b"\x7FCNT\0\0\0\x01rest").unwrap();
+        let asked = Mutex::new(Vec::new());
+        let probe = |path: &Path| {
+            asked.lock().unwrap().push(path.to_path_buf());
+            ProbeResult {
+                availability: Availability::AgedOut,
+                storage: Storage::Remote,
+                elapsed: Duration::from_secs(8),
+                bytes_read: 0,
+                reader_ended: true,
+                detail: "Listed, but its data did not arrive.".into(),
+            }
+        };
+        let checked = check(&package, Some(&probe));
+        assert_eq!(*asked.lock().unwrap(), vec![package.clone()]);
+        assert!(!checked.ps4, "the header was not read");
+        assert_eq!(
+            checked.status,
+            Ps3PackageStatus::CouldNotBeChecked(
+                "The storage this package is on is not delivering it right now, so it was not \
+                 opened. Listed, but its data did not arrive."
+                    .into()
+            )
+        );
+        assert!(checked.preview.is_none());
+        // Storage that answers is read as before.
+        let delivering = |_: &Path| ProbeResult {
+            availability: Availability::Available,
+            storage: Storage::Remote,
+            elapsed: Duration::ZERO,
+            bytes_read: 16,
+            reader_ended: true,
+            detail: "Answered.".into(),
+        };
+        assert!(check(&package, Some(&delivering)).ps4);
+    }
+
+    /// A package behind a link that leads nowhere gets the same plain
+    /// sentence as the readiness card, and the probe is not even asked.
+    #[test]
+    fn a_package_behind_a_dead_link_is_refused_in_plain_words() {
+        let folder = tempfile::tempdir().unwrap();
+        let link = folder.path().join("Game.pkg");
+        std::os::unix::fs::symlink(folder.path().join("gone.pkg"), &link).unwrap();
+        let probe = |_: &Path| -> ProbeResult { panic!("a dead link is not probed") };
+        let checked = check(&link, Some(&probe));
+        assert_eq!(
+            checked.status,
+            Ps3PackageStatus::CouldNotBeChecked(
+                crate::selected_evidence_page::LINK_TARGET_UNAVAILABLE.into()
+            )
+        );
+        assert!(link.is_symlink());
     }
 }
