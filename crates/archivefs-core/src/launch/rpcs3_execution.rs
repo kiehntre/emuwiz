@@ -106,6 +106,11 @@ pub struct Rpcs3LaunchRequest {
     /// the binding must belong to.
     pub profile_id: String,
     pub expected_executable: PathBuf,
+    /// What the row led to when the game was offered (see
+    /// [`crate::launch::linked_content::resolve_launch_content`]). When set,
+    /// a row that leads anywhere else at the click is refused, even if the
+    /// game found there looks the same. `None`: not captured.
+    pub offered_content: Option<crate::launch::linked_content::LaunchContent>,
 }
 
 // ---------------------------------------------------------------------------
@@ -322,13 +327,29 @@ pub fn preflight_rpcs3_launch(
     roots: &Rpcs3ProfileDiscoveryRoots,
 ) -> Result<Rpcs3Command, Rpcs3LaunchPreflightError> {
     // --- 1-3: content path facts + identity capture ---
-    let content_path = &request.selected_content_path;
-    if !content_path.is_absolute() {
+    if !request.selected_content_path.is_absolute() {
         return Err(preflight_error(
             Rpcs3LaunchPreflightErrorKind::ContentPathNotAbsolute,
             "requested content path is not absolute",
         ));
     }
+    // A game reached through a library link (the game itself, or a linked
+    // folder above it) is resolved once through the shared link gate. Every
+    // check below, the sandbox grant and RPCS3 itself then use the real
+    // path, exactly as for an unlinked game. RPCS3 keys saves by TITLE_ID
+    // in its own profile, so the save identity does not depend on the path.
+    let launch_content = resolve_linked_content(&request.selected_content_path)?;
+    if request
+        .offered_content
+        .as_ref()
+        .is_some_and(|offered| *offered != launch_content)
+    {
+        return Err(preflight_error(
+            Rpcs3LaunchPreflightErrorKind::ContentChangedBeforeSpawn,
+            "the linked game leads somewhere else than when it was offered; check it again",
+        ));
+    }
+    let content_path = &launch_content.real;
     let content_identity = inspect_and_capture_content_identity(content_path)?;
 
     // --- 4: fresh identity re-inspection + verified PS3 TITLE_ID ---
@@ -463,8 +484,22 @@ pub fn preflight_rpcs3_launch(
     // PARAM.SFO/TITLE_ID/EBOOT drift a top-level directory mtime alone would
     // not (see the module doc comment).
     fresh_identity_status(&command.selection.content_path, request)?;
+    // The row must still lead to the game that was just checked.
+    if resolve_linked_content(&request.selected_content_path)? != launch_content {
+        return Err(preflight_error(
+            Rpcs3LaunchPreflightErrorKind::ContentChangedBeforeSpawn,
+            "the linked game now leads somewhere else; try again",
+        ));
+    }
 
     Ok(command)
+}
+
+fn resolve_linked_content(
+    row: &Path,
+) -> Result<crate::launch::linked_content::LaunchContent, Rpcs3LaunchPreflightError> {
+    crate::launch::linked_content::resolve_launch_content(row)
+        .map_err(|detail| preflight_error(Rpcs3LaunchPreflightErrorKind::ContentIsSymlink, detail))
 }
 
 fn inspect_and_capture_content_identity(
@@ -489,8 +524,19 @@ fn inspect_and_capture_content_identity(
              PKG, CHD, CUE/BIN, and archive-contained games are all refused",
         ));
     }
-    let has_iso_extension = path.extension().is_some();
-    if has_iso_extension {
+    // The shape is what is on disk, never the spelling: a game folder's name
+    // may contain dots ("... (v02.00)").
+    let named_iso = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("iso"));
+    if !metadata.is_dir() || named_iso {
+        if path.extension().is_none() {
+            return Err(preflight_error(
+                Rpcs3LaunchPreflightErrorKind::ContentNotRegularFile,
+                "an extensionless content path must be a real directory (an extracted PS3 game \
+                 folder)",
+            ));
+        }
         if !metadata.is_file() {
             return Err(preflight_error(
                 Rpcs3LaunchPreflightErrorKind::ContentNotRegularFile,
@@ -503,12 +549,6 @@ fn inspect_and_capture_content_identity(
                 "content path is an outer archive/mount-input path, not direct content",
             ));
         }
-    } else if !metadata.is_dir() {
-        return Err(preflight_error(
-            Rpcs3LaunchPreflightErrorKind::ContentNotRegularFile,
-            "an extensionless content path must be a real directory (an extracted PS3 game \
-             folder)",
-        ));
     }
     Ok(CapturedFileIdentity::capture(&metadata))
 }

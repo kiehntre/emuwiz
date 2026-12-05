@@ -635,6 +635,10 @@ pub fn launch_content_ref_for_unmounted(
                 Some(LaunchContentKind::OpticalDisc)
             }
             ArchiveKind::ArcadeSetDirectory => Some(LaunchContentKind::ExtractedArcadeSet),
+            // One extracted disc-game folder (PS3, PS4): handed to its
+            // emulator whole, as the folder it is. A content-shape hint
+            // only; the adapter still verifies the game inside.
+            ArchiveKind::GameDirectory => Some(LaunchContentKind::OpticalDisc),
             // `DirectGameImage` covers more than one real platform/format;
             // this bridge does not know which without guessing.
             _ => None,

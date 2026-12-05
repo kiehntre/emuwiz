@@ -41,7 +41,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::emulator_environment::retroarch::RetroArchEnvironmentReport;
-use crate::game_identity::inspect_catalogued_game_identity;
 use crate::launch::dolphin_command::{
     DolphinCommand, build_dolphin_command_plan, direct_dolphin_extension,
     dolphin_supported_platform,
@@ -447,13 +446,17 @@ fn inspect_and_capture_content_identity(
             format!("{}: {io_error}", path.display()),
         )
     })?;
-    if metadata.file_type().is_symlink() {
-        return Err(preflight_error(
-            DolphinLaunchPreflightErrorKind::ContentIsSymlink,
-            "content path is a symlink",
-        ));
-    }
-    if !metadata.is_file() {
+    // A library link (the file itself, or a followed folder above it): the
+    // game is read through it and never written. What is bound is the
+    // opened target, through the shared link gate, so the re-check before
+    // the start compares the game itself. The emulator is still given the
+    // row path, so anything it names after the content keeps its name.
+    let linked = crate::launch::linked_content::linked_file_identity(path)
+        .transpose()
+        .map_err(|detail| {
+            preflight_error(DolphinLaunchPreflightErrorKind::ContentIsSymlink, detail)
+        })?;
+    if linked.is_none() && !metadata.is_file() {
         return Err(preflight_error(
             DolphinLaunchPreflightErrorKind::ContentNotRegularFile,
             "content path is not a regular file",
@@ -471,7 +474,7 @@ fn inspect_and_capture_content_identity(
             "only a direct .iso, .gcm, .rvz, .ciso, or .wbfs file is supported by this native Dolphin launch path",
         ));
     }
-    let captured = CapturedFileIdentity::capture(&metadata);
+    let captured = linked.unwrap_or_else(|| CapturedFileIdentity::capture(&metadata));
     super::nkit_readiness::check_raw_nkit_launch("GameCube", path).map_err(|detail| {
         preflight_error(
             DolphinLaunchPreflightErrorKind::ContentFormatUnsupported,
@@ -484,7 +487,13 @@ fn inspect_and_capture_content_identity(
             error.to_string(),
         )
     })?;
-    if captured != CapturedFileIdentity::capture(&after) {
+    let after = match crate::launch::linked_content::linked_file_identity(path) {
+        Some(now) => now.map_err(|detail| {
+            preflight_error(DolphinLaunchPreflightErrorKind::ContentIsSymlink, detail)
+        })?,
+        None => CapturedFileIdentity::capture(&after),
+    };
+    if captured != after {
         return Err(preflight_error(
             DolphinLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
             "content changed during representation inspection",
@@ -507,10 +516,12 @@ fn fresh_identity_status(
     // bytes to infer a platform on their own. Try both Dolphin platforms in
     // turn; each reader still validates the actual identity and no filename
     // or extension is promoted into identity.
-    let report = inspect_catalogued_game_identity(content_path, Some("GameCube"));
+    let report =
+        crate::launch::linked_content::inspect_row_identity(content_path, Some("GameCube"));
     let (mut identity_status, _facts) = canonical_identity_from_game_report(&report);
     if matches!(identity_status, CanonicalIdentityStatus::Unknown) {
-        let wii_report = inspect_catalogued_game_identity(content_path, Some("Wii"));
+        let wii_report =
+            crate::launch::linked_content::inspect_row_identity(content_path, Some("Wii"));
         (identity_status, _) = canonical_identity_from_game_report(&wii_report);
     }
     match &identity_status {

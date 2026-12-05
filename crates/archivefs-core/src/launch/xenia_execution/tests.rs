@@ -144,6 +144,7 @@ fn build_ready_fixture(label: &str) -> ReadyFixture {
         expected_xex_media_id: Some(XEX_MEDIA_ID.to_string()),
         profile_id,
         expected_executable: executable,
+        offered_content: None,
     };
     ReadyFixture {
         fixture,
@@ -219,15 +220,110 @@ fn xex_replaced_by_a_directory_is_rejected() {
     );
 }
 
+// --- games reached through a library link ------------------------------------------------------
+
 #[test]
-fn symlink_content_is_rejected() {
-    let ready = build_ready_fixture("symlink-content");
-    let link = ready.fixture.path("games/link.xex");
-    symlink(&ready.request.selected_content_path, &link).unwrap();
+fn a_linked_xex_launches_from_its_real_file_with_the_same_save_identity() {
+    let ready = build_ready_fixture("linked-xex");
+    let real = ready.request.selected_content_path.clone();
+    let unlinked = preflight(&ready).expect("the unlinked game launches");
+    let before = fs::read(&real).unwrap();
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    let link = ready.fixture.path("library/link.xex");
+    symlink(&real, &link).unwrap();
+    let mut request = ready.request.clone();
+    request.selected_content_path = link;
+    let linked = preflight_xenia_launch(&request, &ready.roots).expect("the linked game launches");
+    // Xenia keeps saves in its own profile by title ID, and finds the game's
+    // other files beside the path it is given: all are the unlinked game's.
+    assert_eq!(linked, unlinked);
+    assert_eq!(linked.arguments, vec![real.clone().into_os_string()]);
+    assert_eq!(fs::read(&real).unwrap(), before);
+    assert_eq!(fs::read_dir(real.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_game_below_a_linked_system_folder_launches_like_the_unlinked_game() {
+    // The owner's layout: one link at the system folder.
+    let ready = build_ready_fixture("linked-system-folder");
+    let real = ready.request.selected_content_path.clone();
+    let unlinked = preflight(&ready).expect("the unlinked game launches");
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    symlink(
+        ready.fixture.path("games"),
+        ready.fixture.path("library/xbox360"),
+    )
+    .unwrap();
+    let mut request = ready.request.clone();
+    request.selected_content_path = ready.fixture.path("library/xbox360/default.xex");
+    let linked = preflight_xenia_launch(&request, &ready.roots).expect("the linked game launches");
+    assert_eq!(linked, unlinked);
+    assert_eq!(linked.arguments, vec![real.into_os_string()]);
+}
+
+#[test]
+fn a_broken_link_is_refused_with_its_cause() {
+    let ready = build_ready_fixture("broken-link");
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    let link = ready.fixture.path("library/link.xex");
+    symlink(ready.fixture.path("gone/default.xex"), &link).unwrap();
     let mut request = ready.request.clone();
     request.selected_content_path = link;
     let error = preflight_xenia_launch(&request, &ready.roots).unwrap_err();
     assert_eq!(error.kind, XeniaLaunchPreflightErrorKind::ContentIsSymlink);
+    assert!(error.detail.contains("not there"), "{}", error.detail);
+}
+
+#[test]
+fn a_link_retargeted_to_a_look_alike_game_after_the_offer_is_refused() {
+    let ready = build_ready_fixture("link-look-alike");
+    let copy = ready.fixture.write(
+        "copy/default.xex",
+        &xex_fixture(XEX_TITLE_ID_RAW, XEX_MEDIA_ID_RAW),
+    );
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    let link = ready.fixture.path("library/link.xex");
+    symlink(&ready.request.selected_content_path, &link).unwrap();
+    let mut request = ready.request.clone();
+    request.selected_content_path = link.clone();
+    request.offered_content =
+        Some(crate::launch::linked_content::resolve_launch_content(&link).unwrap());
+    preflight_xenia_launch(&request, &ready.roots).expect("offered while the link is right");
+    fs::remove_file(&link).unwrap();
+    symlink(&copy, &link).unwrap();
+    let error = preflight_xenia_launch(&request, &ready.roots).unwrap_err();
+    assert_eq!(
+        error.kind,
+        XeniaLaunchPreflightErrorKind::ContentChangedBeforeSpawn
+    );
+}
+
+#[test]
+fn a_link_that_now_leads_to_another_game_is_refused() {
+    let ready = build_ready_fixture("link-retargeted");
+    let other = ready.fixture.write(
+        "other/default.xex",
+        &xex_fixture(XEX_TITLE_ID_RAW ^ 0x0101, XEX_MEDIA_ID_RAW ^ 0x0101),
+    );
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    let link = ready.fixture.path("library/link.xex");
+    symlink(&ready.request.selected_content_path, &link).unwrap();
+    let mut request = ready.request.clone();
+    request.selected_content_path = link.clone();
+    preflight_xenia_launch(&request, &ready.roots).expect("offered while the link is right");
+    fs::remove_file(&link).unwrap();
+    symlink(&other, &link).unwrap();
+    let error = preflight_xenia_launch(&request, &ready.roots).unwrap_err();
+    assert!(
+        matches!(
+            error.kind,
+            XeniaLaunchPreflightErrorKind::IdentityMismatch
+                | XeniaLaunchPreflightErrorKind::XexIdentityMismatch
+        ),
+        "{:?}: {}",
+        error.kind,
+        error.detail
+    );
 }
 
 #[test]

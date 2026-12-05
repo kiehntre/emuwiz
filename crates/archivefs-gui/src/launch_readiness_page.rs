@@ -5544,6 +5544,8 @@ fn standalone_launch_request(
                 archivefs_core::patch_manager::resolve_rpcs3_native_launch_binding(profile).ok()?;
             Some(StandaloneLaunchRequest::Rpcs3(
                 Rpcs3LaunchRequest {
+                    offered_content:
+                        archivefs_core::launch::linked_content::resolve_launch_content(&path).ok(),
                     selected_content_path: path,
                     expected_platform_id: platform,
                     expected_game_key: game_key,
@@ -5590,6 +5592,8 @@ fn standalone_launch_request(
                 archivefs_core::patch_manager::resolve_xenia_launch_binding(profile).ok()?;
             Some(StandaloneLaunchRequest::Xenia(
                 XeniaLaunchRequest {
+                    offered_content:
+                        archivefs_core::launch::linked_content::resolve_launch_content(&path).ok(),
                     selected_content_path: path,
                     expected_platform_id: platform,
                     expected_game_key: game_key,

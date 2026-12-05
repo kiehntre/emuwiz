@@ -597,9 +597,6 @@ fn real_spawn_reports_pid_and_nonzero_exit_without_source_or_config_writes() {
 fn traversal_symlink_and_host_elf_with_ps4_metadata_are_not_game_inputs() {
     let f = Fixture::new();
     assert!(inspect_shadps4_game(&f.root.join("../").join(f.root.file_name().unwrap())).is_err());
-    let alias = f.dir.path().join("game-alias");
-    symlink(&f.root, &alias).unwrap();
-    assert!(inspect_shadps4_game(&alias).is_err());
     fs::remove_file(f.root.join("eboot.bin")).unwrap();
     symlink(&f.exe, f.root.join("eboot.bin")).unwrap();
     assert!(inspect_shadps4_game(&f.root).is_err());
@@ -655,5 +652,114 @@ fn new_adapter_never_probes_or_builds_shell_commands() {
                 "unexpected execution/write token {token}"
             );
         }
+    }
+}
+
+// --- games reached through a library link ---
+
+/// The owner's layout: one link at the system folder, the extracted game a
+/// real folder below it (`<Title>/<CUSA…>/eboot.bin`).
+fn linked_system_folder(f: &Fixture) -> PathBuf {
+    let library = f.dir.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    if fs::symlink_metadata(library.join("ps4")).is_err() {
+        symlink(f.dir.path(), library.join("ps4")).unwrap();
+    }
+    library.join("ps4").join(f.root.file_name().unwrap())
+}
+
+#[test]
+fn a_game_below_a_linked_system_folder_launches_like_the_unlinked_game() {
+    let f = Fixture::new();
+    let unlinked = f.plan();
+    let boot = fs::read(f.root.join("eboot.bin")).unwrap();
+    let entries = fs::read_dir(&f.root).unwrap().count();
+    for row in [
+        linked_system_folder(&f),
+        linked_system_folder(&f).join("eboot.bin"),
+    ] {
+        let game = inspect_shadps4_game(&row).expect("the linked game is a launch input");
+        assert_eq!(game.root(), f.root);
+        // Save identity: shadPS4 keeps saves in its user folder by title ID.
+        assert_eq!(game.title_id(), unlinked.game().title_id());
+        assert_eq!(game.content_id(), unlinked.game().content_id());
+        let identity = canonical_identity_from_game_report(
+            &crate::game_identity::inspect_catalogued_game_identity(&row, Some("PS4")),
+        )
+        .0;
+        assert_eq!(identity, f.identity());
+        let plan = plan_shadps4_launch(&f.profile(), &game, &identity, Default::default())
+            .expect("the linked game plans");
+        // The same executable, user folder and real game path as unlinked.
+        assert_eq!(plan.command_preview(), unlinked.command_preview());
+        assert_eq!(
+            plan.profile().user_directory,
+            unlinked.profile().user_directory
+        );
+        assert_eq!(
+            preflight_shadps4_launch(&plan).unwrap(),
+            ShadPs4PreflightState::VerifiedReady
+        );
+    }
+    assert_eq!(fs::read(f.root.join("eboot.bin")).unwrap(), boot);
+    assert_eq!(fs::read_dir(&f.root).unwrap().count(), entries);
+}
+
+#[test]
+fn a_linked_game_folder_launches_from_its_real_folder() {
+    let f = Fixture::new();
+    let alias = f.dir.path().join("game-alias");
+    symlink(&f.root, &alias).unwrap();
+    let game = inspect_shadps4_game(&alias).expect("a linked game folder is a launch input");
+    assert_eq!(game.root(), f.root);
+    assert_eq!(game.executable(), f.root.join("eboot.bin"));
+}
+
+#[test]
+fn a_broken_game_link_is_refused_with_its_cause() {
+    let f = Fixture::new();
+    let alias = f.dir.path().join("game-alias");
+    symlink(f.dir.path().join("gone"), &alias).unwrap();
+    let refusal = inspect_shadps4_game(&alias).unwrap_err();
+    assert_eq!(refusal.kind, Kind::UnsafePath);
+    assert!(refusal.detail.contains("not there"), "{}", refusal.detail);
+}
+
+#[test]
+fn a_link_retargeted_to_a_look_alike_game_after_the_offer_is_refused() {
+    let f = Fixture::new();
+    let alias = f.dir.path().join("game-alias");
+    symlink(&f.root, &alias).unwrap();
+    let game = inspect_shadps4_game(&alias).unwrap();
+    let plan = plan_shadps4_launch(&f.profile(), &game, &f.identity(), Default::default()).unwrap();
+    assert!(preflight_shadps4_launch(&plan).is_ok());
+    // A byte-identical copy elsewhere: same title, same files, another folder.
+    let copy = f.dir.path().join("copy");
+    fs::create_dir_all(copy.join("sce_sys")).unwrap();
+    for name in ["eboot.bin", "sce_sys/param.sfo"] {
+        fs::copy(f.root.join(name), copy.join(name)).unwrap();
+    }
+    fs::remove_file(&alias).unwrap();
+    symlink(&copy, &alias).unwrap();
+    assert_eq!(
+        preflight_shadps4_launch(&plan).unwrap_err().kind,
+        Kind::ChangedAfterPreview
+    );
+}
+
+#[test]
+fn an_update_or_add_on_folder_is_refused_by_name() {
+    for (category, word) in [("gp", "update"), ("ac", "add-on")] {
+        let f = Fixture::new();
+        let bytes = sfo("CUSA00001", "UP0001-CUSA00001_00-LABEL00000000000");
+        let at = bytes
+            .windows(3)
+            .position(|window| window == b"gd\0")
+            .expect("the fixture SFO states its category");
+        let mut bytes = bytes;
+        bytes[at..at + 2].copy_from_slice(category.as_bytes());
+        fs::write(f.root.join("sce_sys/param.sfo"), bytes).unwrap();
+        let refusal = inspect_shadps4_game(&f.root).unwrap_err();
+        assert!(refusal.detail.contains(word), "{}", refusal.detail);
     }
 }

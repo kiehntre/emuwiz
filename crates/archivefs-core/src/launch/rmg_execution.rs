@@ -63,11 +63,12 @@ fn error(kind: RmgLaunchPreflightErrorKind, detail: impl Into<String>) -> RmgLau
 fn file(path: &Path) -> Result<CapturedFileIdentity, RmgLaunchPreflightError> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| error(RmgLaunchPreflightErrorKind::ContentNotFound, e.to_string()))?;
-    if meta.file_type().is_symlink() {
-        return Err(error(
-            RmgLaunchPreflightErrorKind::ContentIsSymlink,
-            "selected content is a symlink",
-        ));
+    // A library link (the file, or a followed folder above it): bound to
+    // the opened target through the shared link gate; the emulator is still
+    // given the row path.
+    if let Some(linked) = crate::launch::linked_content::linked_file_identity(path) {
+        return linked
+            .map_err(|detail| error(RmgLaunchPreflightErrorKind::ContentIsSymlink, detail));
     }
     if !meta.is_file() {
         return Err(error(

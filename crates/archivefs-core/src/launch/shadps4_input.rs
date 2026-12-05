@@ -17,6 +17,12 @@ pub enum ShadPs4BootRepresentation {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShadPs4GameInput {
+    /// The library row as selected, and what the shared link gate bound it
+    /// to when it is reached through a link (`None` otherwise). `root` and
+    /// every file below are then the real ones: shadPS4 is handed the real
+    /// path, and keeps saves by title ID in its own user folder.
+    pub(crate) selected: PathBuf,
+    pub(crate) linked: Option<crate::launch::process_spawn::CapturedFileIdentity>,
     pub(crate) root: PathBuf,
     pub(crate) boot: BoundFile,
     pub(crate) sfo: BoundFile,
@@ -49,12 +55,19 @@ impl ShadPs4GameInput {
     pub(crate) fn fresh(&self) -> bool {
         self.boot.unchanged()
             && self.sfo.unchanged()
-            && inspect_shadps4_game(&self.root).is_ok_and(|now| now == *self)
+            && inspect_shadps4_game(&self.selected).is_ok_and(|now| now == *self)
     }
 }
 /// Root directory or its exact eboot.bin only. PKG/ISO/archives, arbitrary ELF
 /// paths, patch roots and filename-only identities are not V1 launch inputs.
 pub fn inspect_shadps4_game(selected: &Path) -> Result<ShadPs4GameInput, ShadPs4Refusal> {
+    // A game reached through a library link (its folder, or a linked folder
+    // above it) is resolved once through the shared link gate; everything
+    // below then checks the real folder exactly as for an unlinked game.
+    let content = crate::launch::linked_content::resolve_launch_content(selected)
+        .map_err(|detail| refuse(Kind::UnsafePath, detail))?;
+    let row = selected;
+    let selected = content.real.as_path();
     let root = if selected.file_name().is_some_and(|n| n == "eboot.bin") {
         selected.parent().unwrap_or(selected)
     } else {
@@ -87,6 +100,25 @@ pub fn inspect_shadps4_game(selected: &Path) -> Result<ShadPs4GameInput, ShadPs4
     let sfo_bytes = sfo.bytes(crate::param_sfo::MAX_SFO_BYTES as u64)?;
     let observation = crate::param_sfo::parse_param_sfo(&sfo_bytes)
         .ok_or_else(|| refuse(Kind::UnsupportedGameLayout, "invalid SFO"))?;
+    // The library row does not record whether a folder is a game, an update
+    // or add-on content, so that is derived here again, by the same
+    // recogniser the scan uses, and named.
+    match crate::recognise_game_folder(root, "PS4").map(|folder| folder.content) {
+        Some(crate::GameFolderContent::Update) => {
+            return Err(refuse(
+                Kind::UnsupportedGameLayout,
+                "this folder is an update for a game, not a game; it cannot be started by itself",
+            ));
+        }
+        Some(crate::GameFolderContent::AddOn) => {
+            return Err(refuse(
+                Kind::UnsupportedGameLayout,
+                "this folder is add-on content for a game, not a game; it cannot be started by \
+                 itself",
+            ));
+        }
+        _ => {}
+    }
     if observation.get_text("CATEGORY").is_some_and(|v| v != "gd") {
         return Err(refuse(
             Kind::UnsupportedGameLayout,
@@ -108,6 +140,8 @@ pub fn inspect_shadps4_game(selected: &Path) -> Result<ShadPs4GameInput, ShadPs4
         ));
     }
     Ok(ShadPs4GameInput {
+        selected: row.into(),
+        linked: content.bound,
         root: root.into(),
         boot,
         sfo,

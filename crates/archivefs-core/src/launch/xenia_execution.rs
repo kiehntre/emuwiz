@@ -119,6 +119,11 @@ pub struct XeniaLaunchRequest {
     /// the binding must belong to.
     pub profile_id: String,
     pub expected_executable: PathBuf,
+    /// What the row led to when the game was offered (see
+    /// [`crate::launch::linked_content::resolve_launch_content`]). When set,
+    /// a row that leads anywhere else at the click is refused, even if the
+    /// game found there looks the same. `None`: not captured.
+    pub offered_content: Option<crate::launch::linked_content::LaunchContent>,
 }
 
 // ---------------------------------------------------------------------------
@@ -300,13 +305,30 @@ pub fn preflight_xenia_launch(
     roots: &XeniaProfileDiscoveryRoots,
 ) -> Result<XeniaCommand, XeniaLaunchPreflightError> {
     // --- 1-3: content path facts + identity capture ---
-    let content_path = &request.selected_content_path;
-    if !content_path.is_absolute() {
+    if !request.selected_content_path.is_absolute() {
         return Err(preflight_error(
             XeniaLaunchPreflightErrorKind::ContentPathNotAbsolute,
             "requested content path is not absolute",
         ));
     }
+    // A game reached through a library link (the file itself, or a linked
+    // folder above it) is resolved once through the shared link gate. Every
+    // check below and Xenia itself then use the real path, exactly as for an
+    // unlinked game: Xenia loads the game's other files from the folder of
+    // the path it is given, and keeps saves by title ID in its own profile,
+    // so the save identity does not depend on the path.
+    let launch_content = resolve_linked_content(&request.selected_content_path)?;
+    if request
+        .offered_content
+        .as_ref()
+        .is_some_and(|offered| *offered != launch_content)
+    {
+        return Err(preflight_error(
+            XeniaLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
+            "the linked game leads somewhere else than when it was offered; check it again",
+        ));
+    }
+    let content_path = &launch_content.real;
     let content_identity = inspect_and_capture_content_identity(content_path)?;
 
     // --- 4: fresh identity re-inspection + verified XEX title/media ID ---
@@ -438,8 +460,22 @@ pub fn preflight_xenia_launch(
             "content file changed during preflight",
         ));
     }
+    // The row must still lead to the game that was just checked.
+    if resolve_linked_content(&request.selected_content_path)? != launch_content {
+        return Err(preflight_error(
+            XeniaLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
+            "the linked game now leads somewhere else; try again",
+        ));
+    }
 
     Ok(command)
+}
+
+fn resolve_linked_content(
+    row: &Path,
+) -> Result<crate::launch::linked_content::LaunchContent, XeniaLaunchPreflightError> {
+    crate::launch::linked_content::resolve_launch_content(row)
+        .map_err(|detail| preflight_error(XeniaLaunchPreflightErrorKind::ContentIsSymlink, detail))
 }
 
 fn inspect_and_capture_content_identity(
