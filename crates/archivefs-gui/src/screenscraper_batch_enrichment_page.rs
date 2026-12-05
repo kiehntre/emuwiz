@@ -323,6 +323,14 @@ impl ScreenScraperBatchState {
             Self::cancel_remaining(session);
             return;
         }
+        // Nothing about a linked game outside the game folders is sent
+        // unless its link is authorised for online lookups: skipped, with
+        // the reason, and the rest of the batch goes on.
+        if let Err(reason) = archivefs_core::scan_links::online_lookup_allowed(&item.path) {
+            session.states[session.current] = BatchItemState::Skipped;
+            session.message = Some(reason);
+            return;
+        }
         let title = item
             .metadata
             .title

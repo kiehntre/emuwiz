@@ -17,6 +17,12 @@ pub enum ShadPs4BootRepresentation {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShadPs4GameInput {
+    /// The library row as selected, and what the shared link gate bound it
+    /// to when it is reached through a link (`None` otherwise). `root` and
+    /// every file below are then the real ones: shadPS4 is handed the real
+    /// path, and keeps saves by title ID in its own user folder.
+    pub(crate) selected: PathBuf,
+    pub(crate) linked: Option<crate::launch::process_spawn::CapturedFileIdentity>,
     pub(crate) root: PathBuf,
     pub(crate) boot: BoundFile,
     pub(crate) sfo: BoundFile,
@@ -49,12 +55,19 @@ impl ShadPs4GameInput {
     pub(crate) fn fresh(&self) -> bool {
         self.boot.unchanged()
             && self.sfo.unchanged()
-            && inspect_shadps4_game(&self.root).is_ok_and(|now| now == *self)
+            && inspect_shadps4_game(&self.selected).is_ok_and(|now| now == *self)
     }
 }
 /// Root directory or its exact eboot.bin only. PKG/ISO/archives, arbitrary ELF
 /// paths, patch roots and filename-only identities are not V1 launch inputs.
 pub fn inspect_shadps4_game(selected: &Path) -> Result<ShadPs4GameInput, ShadPs4Refusal> {
+    // A game reached through a library link (its folder, or a linked folder
+    // above it) is resolved once through the shared link gate; everything
+    // below then checks the real folder exactly as for an unlinked game.
+    let content = crate::launch::linked_content::resolve_launch_content(selected)
+        .map_err(|detail| refuse(Kind::UnsafePath, detail))?;
+    let row = selected;
+    let selected = content.real.as_path();
     let root = if selected.file_name().is_some_and(|n| n == "eboot.bin") {
         selected.parent().unwrap_or(selected)
     } else {
@@ -87,6 +100,25 @@ pub fn inspect_shadps4_game(selected: &Path) -> Result<ShadPs4GameInput, ShadPs4
     let sfo_bytes = sfo.bytes(crate::param_sfo::MAX_SFO_BYTES as u64)?;
     let observation = crate::param_sfo::parse_param_sfo(&sfo_bytes)
         .ok_or_else(|| refuse(Kind::UnsupportedGameLayout, "invalid SFO"))?;
+    // The library row does not record whether a folder is a game, an update
+    // or add-on content, so that is derived here again, by the same
+    // recogniser the scan uses, and named.
+    match crate::recognise_game_folder(root, "PS4").map(|folder| folder.content) {
+        Some(crate::GameFolderContent::Update) => {
+            return Err(refuse(
+                Kind::UnsupportedGameLayout,
+                "this folder is an update for a game, not a game; it cannot be started by itself",
+            ));
+        }
+        Some(crate::GameFolderContent::AddOn) => {
+            return Err(refuse(
+                Kind::UnsupportedGameLayout,
+                "this folder is add-on content for a game, not a game; it cannot be started by \
+                 itself",
+            ));
+        }
+        _ => {}
+    }
     if observation.get_text("CATEGORY").is_some_and(|v| v != "gd") {
         return Err(refuse(
             Kind::UnsupportedGameLayout,
@@ -108,6 +140,8 @@ pub fn inspect_shadps4_game(selected: &Path) -> Result<ShadPs4GameInput, ShadPs4
         ));
     }
     Ok(ShadPs4GameInput {
+        selected: row.into(),
+        linked: content.bound,
         root: root.into(),
         boot,
         sfo,
@@ -142,7 +176,13 @@ fn inspect_boot_header(
         return Err(invalid());
     }
     let (elf_offset, representation) = if u32_at(bytes, 0) == 0x1d3d154f {
-        if bytes[4..10] != [0, 1, 1, 0x12, 1, 1] || u32_at(bytes, 16) as u64 != length {
+        // Measured on a real retail dump (Green Hell, CUSA26546): the file
+        // is 1,860 bytes longer than the size its header states, and shadPS4
+        // loads it. Bytes after the stated end are not part of the image, so
+        // a longer file is accepted; a shorter one is truncated and refused.
+        // Every segment must lie inside the stated size.
+        let stated = u32_at(bytes, 16) as u64;
+        if bytes[4..10] != [0, 1, 1, 0x12, 1, 1] || stated > length {
             return Err(invalid());
         }
         let count = u16_at(bytes, 24) as usize;
@@ -156,7 +196,7 @@ fn inspect_boot_header(
         }
         for segment in bytes[32..elf_offset].chunks_exact(32) {
             if u64_at(segment, 0) & 0xa != 0
-                || !fits(u64_at(segment, 8), u64_at(segment, 16), length)
+                || !fits(u64_at(segment, 8), u64_at(segment, 16), stated)
             {
                 return Err(invalid());
             }
@@ -184,11 +224,16 @@ fn inspect_boot_header(
         || count > 512
         || phoff < 64
         || !fits(phoff, count * 56, (bytes.len() - elf_offset) as u64)
-        || !fits(
-            u64_at(header, 40),
-            u16_at(header, 60) as u64 * u16_at(header, 58) as u64,
-            length.saturating_sub(elf_offset as u64),
-        )
+        // A SELF keeps the section-header offset of the ELF it was made
+        // from, which lies beyond the SELF file (measured on the same dump);
+        // the PS4 loader and shadPS4 read program headers only. A plain ELF
+        // must still hold its section table.
+        || representation == ShadPs4BootRepresentation::Ps4Elf
+            && !fits(
+                u64_at(header, 40),
+                u16_at(header, 60) as u64 * u16_at(header, 58) as u64,
+                length,
+            )
     {
         return Err(invalid());
     }

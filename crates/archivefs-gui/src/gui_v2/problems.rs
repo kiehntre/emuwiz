@@ -699,6 +699,7 @@ pub(in crate::gui_v2) mod tests {
             attention: missing,
             storage: None,
             screenscraper: None,
+            installed_unchecked: false,
             search: title.to_lowercase(),
         }
     }

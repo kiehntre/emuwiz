@@ -51,6 +51,21 @@ fn fail(kind: ViceLaunchPreflightErrorKind, detail: impl Into<String>) -> ViceLa
         detail: detail.into(),
     }
 }
+/// The game file: bound through the shared link gate when the row involves a
+/// library link (the emulator is still given the row path), otherwise the
+/// strict check. Only the game file goes through here.
+fn linked_or(
+    path: &Path,
+    strict: fn(&Path) -> Result<CapturedFileIdentity, ViceLaunchPreflightError>,
+) -> Result<CapturedFileIdentity, ViceLaunchPreflightError> {
+    match crate::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => {
+            linked.map_err(|detail| fail(ViceLaunchPreflightErrorKind::ContentIsSymlink, detail))
+        }
+        None => strict(path),
+    }
+}
+
 fn file(path: &Path) -> Result<CapturedFileIdentity, ViceLaunchPreflightError> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| fail(ViceLaunchPreflightErrorKind::ContentNotFound, e.to_string()))?;
@@ -91,7 +106,7 @@ pub fn preflight_vice_launch(
             "outer archive paths are never direct VICE content",
         ));
     }
-    if file(&request.selected_content_path)? != request.content_identity {
+    if linked_or(&request.selected_content_path, file)? != request.content_identity {
         return Err(fail(
             ViceLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
             "content changed since authorization",
@@ -156,7 +171,7 @@ pub fn preflight_vice_launch(
             "VICE executable changed since authorization",
         ));
     }
-    if file(&request.selected_content_path)? != request.content_identity {
+    if linked_or(&request.selected_content_path, file)? != request.content_identity {
         return Err(fail(
             ViceLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
             "content changed immediately before spawn",
@@ -505,6 +520,50 @@ mod tests {
                 &fs::symlink_metadata(&fixture.exe).unwrap(),
             ),
         }
+    }
+
+    #[test]
+    fn a_library_link_to_the_game_launches_through_the_link_path() {
+        let fx = fixture();
+        let library = fx._dir.path().join("library");
+        fs::create_dir(&library).unwrap();
+        let link = library
+            .join("Linked Game")
+            .with_extension(fx.rom.extension().unwrap());
+        std::os::unix::fs::symlink(&fx.rom, &link).unwrap();
+        let before = fs::read(&fx.rom).unwrap();
+        let mut req = request(&fx);
+        req.selected_content_path = link.clone();
+        req.content_identity = crate::launch::linked_content::linked_file_identity(&link)
+            .expect("the row is a link")
+            .expect("the link is usable");
+        let command =
+            preflight_vice_launch(&req, &fx.roots, &identity("Commodore 64", "c64sha")).unwrap();
+        // The emulator is given the row (link) path, so anything it names
+        // after the game keeps the library name; the original is untouched.
+        assert_eq!(
+            command.arguments.last(),
+            Some(&link.clone().into_os_string())
+        );
+        assert_eq!(fs::read(&fx.rom).unwrap(), before);
+        // The link now leads to another file: refused.
+        let other = fx
+            ._dir
+            .path()
+            .join("Other")
+            .with_extension(fx.rom.extension().unwrap());
+        fs::write(&other, b"other-bytes").unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert!(
+            preflight_vice_launch(&req, &fx.roots, &identity("Commodore 64", "c64sha")).is_err()
+        );
+        // The link leads nowhere: refused with the cause.
+        fs::remove_file(&other).unwrap();
+        let error = preflight_vice_launch(&req, &fx.roots, &identity("Commodore 64", "c64sha"))
+            .unwrap_err();
+        assert_eq!(error.kind, ViceLaunchPreflightErrorKind::ContentIsSymlink);
+        assert!(error.detail.contains("not there"), "{}", error.detail);
     }
 
     #[test]

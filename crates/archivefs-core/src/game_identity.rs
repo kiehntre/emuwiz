@@ -919,6 +919,27 @@ pub fn inspect_catalogued_game_identity(
     inspect_game_identity_with_platform_trust(path, platform_hint, true, &TrustedRoots::none())
 }
 
+/// [`inspect_catalogued_game_identity`] for a library row that may be reached
+/// through a library link (a file link, or a followed folder link above it):
+/// such a row is read through the library-link gate, exactly as the scanner
+/// read it; any other row keeps the strict rule. For local use only (Play,
+/// Game Details, saves): what it reads through a link, hashes included, must
+/// not be sent to an online service.
+pub fn inspect_library_game_identity(
+    path: &Path,
+    platform_hint: Option<&str>,
+) -> GameIdentityReport {
+    if crate::scan_links::runs_through_link(path) {
+        return inspect_game_identity_with_platform_trust(
+            path,
+            platform_hint,
+            true,
+            &crate::scan_links::library_link_roots(path),
+        );
+    }
+    inspect_catalogued_game_identity(path, platform_hint)
+}
+
 /// Catalogue CDI inspection bound to a caller's initial file stamp. A changed
 /// source produces invalid CDI evidence before descriptor or boot reads.
 #[cfg(feature = "dreamcast-cdi")]
@@ -997,6 +1018,33 @@ fn inspect_game_identity_with_platform_trust(
     )
 }
 
+/// Where a linked game folder or linked disc sheet really is, resolved
+/// through the library-link gate ([`crate::scan_links::linked_game_folder`],
+/// [`crate::scan_links::linked_game_binding`]). `None` for anything else,
+/// and when the link cannot be used (the ordinary inspection then refuses
+/// it as before).
+fn linked_real_for_identity(path: &Path) -> Option<PathBuf> {
+    if !crate::scan_links::runs_through_link(path) {
+        return None;
+    }
+    // Resolved through the link gate only (never a plain stat through the
+    // link, which could enter an unchecked remote mount).
+    let real = if let Ok(folder) = crate::scan_links::linked_game_folder(path) {
+        folder.real
+    } else if crate::launch::linked_media::DescriptorKind::of(path).is_some()
+        || crate::scan_links::parent_runs_through_link(path)
+    {
+        // A disc sheet (its tracks are beside the real sheet), or any game
+        // file below a followed folder link (the strict readers refuse a
+        // link above the file, so the real file is what they are given).
+        crate::scan_links::linked_game_binding(path).ok()?.target
+    } else {
+        return None;
+    };
+    // Resolved paths hold no link, so this cannot recurse twice.
+    (!crate::scan_links::runs_through_link(&real) && real != path).then_some(real)
+}
+
 fn inspect_game_identity_with_platform_trust_and_budget(
     path: &Path,
     platform_hint: Option<&str>,
@@ -1005,6 +1053,30 @@ fn inspect_game_identity_with_platform_trust_and_budget(
     native_budget: Option<u64>,
     cdi_expected: CdiExpectedStamp<'_>,
 ) -> GameIdentityReport {
+    // A game folder, or a disc sheet, reached through a library link is
+    // inspected where it really is: its inner files and tracks are found
+    // beside the real folder or sheet, and every existing rule (no link
+    // inside the game, tracks beside the sheet) applies there unchanged.
+    // The report still names the row path.
+    if trusted.allows_library_links()
+        && let Some(real) = linked_real_for_identity(path)
+    {
+        let mut report = inspect_game_identity_with_platform_trust_and_budget(
+            &real,
+            platform_hint,
+            trusted_platform,
+            trusted,
+            native_budget,
+            cdi_expected,
+        );
+        report.archive_path = path.to_path_buf();
+        for item in &mut report.evidence {
+            if item.provenance.archive_path == real {
+                item.provenance.archive_path = path.to_path_buf();
+            }
+        }
+        return report;
+    }
     let platform = IdentityPlatform::from_catalogue(platform_hint);
     let mut report = GameIdentityReport {
         archive_path: path.to_path_buf(),
@@ -1173,6 +1245,14 @@ fn inspect_game_identity_with_platform_trust_and_budget(
         return report;
     }
 
+    // An Xbox 360 Arcade / Games on Demand title: its content folder (named
+    // by title ID) or the package file inside it. The title ID comes from
+    // the package's own header through the shared recogniser, never from a
+    // folder or file name.
+    if platform == IdentityPlatform::Xbox360 && inspect_xbox360_content_identity(&mut report) {
+        return report;
+    }
+
     if platform == IdentityPlatform::PlayStation4
         && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
     {
@@ -1255,6 +1335,9 @@ fn inspect_game_identity_with_platform_trust_and_budget(
             inspect_pbp(&mut report, trusted)
         }
         "xex" if platform == IdentityPlatform::Xbox360 => inspect_direct_xex(&mut report, trusted),
+        "iso" if platform == IdentityPlatform::Xbox360 => {
+            inspect_direct_xbox360_disc(&mut report, trusted);
+        }
         "zip" if platform == IdentityPlatform::Xbox360 => inspect_zip_xex(&mut report, trusted),
         "xbe" if platform == IdentityPlatform::Xbox => inspect_direct_xbe(&mut report, trusted),
         "zip" if platform == IdentityPlatform::Xbox => inspect_zip_xbe(&mut report, trusted),
@@ -3402,6 +3485,167 @@ fn inspect_zip_xbe(report: &mut GameIdentityReport, trusted: &TrustedRoots) {
     inspect_xbe_header(report, &mut source, Some(member_path), Some(index));
 }
 
+/// Upper bound on what is read of a disc's `default.xex`: its header and
+/// optional-header data, never the program.
+const XBOX360_DISC_XEX_PREFIX_BYTES: usize = 1024 * 1024;
+
+/// Xbox 360 identity from a whole disc image (`.iso`): locates
+/// `/default.xex` in the disc's XDVDFS filesystem with the same bounded,
+/// file-backed reader the original-Xbox path uses (it already tries the XGD
+/// offsets), then reuses [`inspect_xex_header`] unchanged on a bounded
+/// prefix. Nothing is extracted and the file name is never consulted.
+fn inspect_direct_xbox360_disc(report: &mut GameIdentityReport, trusted: &TrustedRoots) {
+    let mut file = match open_read_only_regular(&report.archive_path, trusted) {
+        Ok(file) => file,
+        Err(message) => {
+            add_unavailable(report, IdentityStatus::Invalid, &message);
+            return;
+        }
+    };
+    report.metadata_paths_inspected += 1;
+    let entry = match crate::xdvdfs_traversal::find_path_in_disc_image(&mut file, "default.xex") {
+        Ok(Some(entry)) if !entry.is_directory => entry,
+        Ok(_) => {
+            add_unavailable(
+                report,
+                IdentityStatus::Missing,
+                "no default.xex file was found at the Xbox 360 disc image root",
+            );
+            return;
+        }
+        Err(error) => {
+            add_unavailable(
+                report,
+                IdentityStatus::Invalid,
+                &format!("XDVDFS traversal failed: {error}"),
+            );
+            return;
+        }
+    };
+    // Only now is this known to be an Xbox 360 disc image: a foreign image
+    // that merely carries the `.iso` name stays `Unsupported`.
+    report.format = IdentityImageFormat::XboxDiscImage;
+    let prefix = match crate::xdvdfs_traversal::read_file_prefix_in_disc_image(
+        &mut file,
+        "default.xex",
+        XBOX360_DISC_XEX_PREFIX_BYTES,
+    ) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            add_unavailable(
+                report,
+                IdentityStatus::Invalid,
+                "default.xex could not be read after being located",
+            );
+            return;
+        }
+        Err(error) => {
+            add_unavailable(
+                report,
+                IdentityStatus::Invalid,
+                &format!("XDVDFS traversal failed: {error}"),
+            );
+            return;
+        }
+    };
+    report.bytes_read = prefix.len() as u64;
+    let declared_len = u64::from(entry.size);
+    let mut source = SliceSource {
+        data: &prefix,
+        declared_len,
+        truncated: declared_len > prefix.len() as u64,
+    };
+    inspect_xex_header(report, &mut source, None, None);
+}
+
+/// Identity of an Xbox 360 Arcade / Games on Demand title from its content
+/// package. `report.archive_path` is either the content folder (named by
+/// title ID) or the package file inside it; both go through
+/// [`crate::recognise_xbox360_content_folder`], which reads the package's
+/// own header and verifies the title ID and content type there. Returns
+/// `false` when the path is neither, so other formats are tried.
+fn inspect_xbox360_content_identity(report: &mut GameIdentityReport) -> bool {
+    let path = report.archive_path.clone();
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    let folder = if metadata.is_dir() {
+        path.clone()
+    } else if metadata.is_file() && path.extension().is_none() {
+        match path.parent().and_then(Path::parent) {
+            Some(folder) => folder.to_path_buf(),
+            None => return false,
+        }
+    } else {
+        return false;
+    };
+    // The recogniser's contract is a REAL folder, after the link gate: the
+    // library reading hands this function the resolved real path. In the
+    // strict reading a path that runs through a link, or a place reading
+    // is refused, has no header read at all (as for a PS3 or PS4 folder).
+    if !path_has_no_link_component(&folder) || crate::scan_links::read_refused(&folder).is_some() {
+        if metadata.is_dir() {
+            add_unavailable(
+                report,
+                IdentityStatus::Invalid,
+                "Xbox 360 content folder is reached through a link or lies where reading is refused",
+            );
+            return true;
+        }
+        return false;
+    }
+    let recognised = crate::recognise_xbox360_content_folder(&folder)
+        .filter(|(_, package)| metadata.is_dir() || *package == path);
+    report.metadata_paths_inspected += 1;
+    match recognised {
+        Some((game, _)) => {
+            push_with_source(
+                report,
+                IdentityKind::XexTitleId,
+                IdentityStatus::Verified,
+                Some(game.title_id.to_ascii_uppercase()),
+                IdentityConfidence::ExactBytes,
+                None,
+                None,
+                "Xbox 360 content package header (title_id)",
+                "verified directly from the content package's own header",
+            );
+            report.complete = true;
+            true
+        }
+        // A folder that is not a verified content folder: say so. A plain
+        // file without the header is left to the ordinary handling.
+        None if metadata.is_dir() => {
+            add_unavailable(
+                report,
+                IdentityStatus::Missing,
+                "no verified Xbox 360 content package was found in this folder",
+            );
+            true
+        }
+        None => false,
+    }
+}
+
+/// An absolute, normal path none of whose components is a symbolic link.
+fn path_has_no_link_component(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return false;
+    }
+    let mut prefix = PathBuf::new();
+    path.components().all(|component| {
+        prefix.push(component);
+        std::fs::symlink_metadata(&prefix).is_ok_and(|metadata| !metadata.file_type().is_symlink())
+    })
+}
+
 /// Authoritative original-Xbox identity from a whole disc image
 /// (`.iso`/`.xiso`): locates `/default.xbe` in the XDVDFS filesystem via
 /// [`crate::xdvdfs_traversal`]'s bounded, random-access, file-backed reader
@@ -3910,12 +4154,14 @@ fn ps3_directory_paths_are_regular(root: &Path) -> bool {
     } else {
         root.join("PS3_GAME")
     };
+    // (path, must be a file). Decided by what each item is, never by whether
+    // its name holds a dot: "Game (USA) (v02.00)" is a folder.
     let paths = [
-        root.to_path_buf(),
-        game_dir.clone(),
-        game_dir.join("USRDIR"),
-        game_dir.join("PARAM.SFO"),
-        game_dir.join("USRDIR").join("EBOOT.BIN"),
+        (root.to_path_buf(), false),
+        (game_dir.clone(), false),
+        (game_dir.join("USRDIR"), false),
+        (game_dir.join("PARAM.SFO"), true),
+        (game_dir.join("USRDIR").join("EBOOT.BIN"), true),
     ];
     let mut component_path = PathBuf::new();
     let components_safe = root.components().all(|component| {
@@ -3924,11 +4170,14 @@ fn ps3_directory_paths_are_regular(root: &Path) -> bool {
             .is_ok_and(|metadata| !metadata.file_type().is_symlink())
     });
     components_safe
-        && paths.iter().all(|path| {
+        && paths.iter().all(|(path, file)| {
             std::fs::symlink_metadata(path).is_ok_and(|metadata| {
                 !metadata.file_type().is_symlink()
-                    && ((path.extension().is_some() && metadata.is_file())
-                        || (path.extension().is_none() && metadata.is_dir()))
+                    && if *file {
+                        metadata.is_file()
+                    } else {
+                        metadata.is_dir()
+                    }
             })
         })
 }
@@ -8129,6 +8378,77 @@ mod tests {
         let sce_sys = root.join("sce_sys");
         fs::create_dir_all(&sce_sys).unwrap();
         fs::write(sce_sys.join("param.sfo"), sfo_bytes).unwrap();
+    }
+
+    /// The owner's layout: one link at the system folder, the extracted games
+    /// below it. The game is identified exactly as at its real place, the
+    /// report names the row path, and a link INSIDE a game is still refused.
+    #[test]
+    #[cfg(unix)]
+    fn ps3_and_ps4_folders_below_a_linked_system_folder_are_identified() {
+        use std::os::unix::fs::symlink;
+        let drive = FixtureDir::new("linked-nvme");
+        let library = FixtureDir::new("linked-library");
+        // A dot in the folder's name (a version) must not matter.
+        let ps3_real = drive.0.join("ps3").join("Game Three (USA) (v02.00)");
+        fs::create_dir_all(&ps3_real).unwrap();
+        ps3_folder(&ps3_real, "BLUS30000", true);
+        let ps4_real = drive.0.join("ps4").join("Game Four").join("CUSA00001");
+        fs::create_dir_all(&ps4_real).unwrap();
+        ps4_folder(&ps4_real, &ps4_sfo(&[("TITLE_ID", "CUSA00001")]));
+        symlink(drive.0.join("ps3"), library.0.join("ps3")).unwrap();
+        symlink(drive.0.join("ps4"), library.0.join("ps4")).unwrap();
+
+        let ps3_row = library.0.join("ps3").join("Game Three (USA) (v02.00)");
+        let report = inspect_library_game_identity(&ps3_row, Some("PS3"));
+        assert_eq!(report.verified_ps3_title_id(), Some("BLUS30000"));
+        assert_eq!(report.archive_path, ps3_row);
+        assert!(
+            report
+                .evidence
+                .iter()
+                .all(|item| item.provenance.archive_path == ps3_row),
+            "evidence names the real folder, not the row"
+        );
+        let values = |report: &GameIdentityReport| {
+            report
+                .evidence
+                .iter()
+                .map(|item| (item.kind, item.status, item.value.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            values(&report),
+            values(&inspect_catalogued_game_identity(&ps3_real, Some("PS3")))
+        );
+
+        let ps4_row = library.0.join("ps4").join("Game Four").join("CUSA00001");
+        let report = inspect_library_game_identity(&ps4_row, Some("PS4"));
+        assert_eq!(report.verified_ps4_title_id(), Some("CUSA00001"));
+        assert_eq!(report.archive_path, ps4_row);
+
+        // Without the library opt-in a linked path is still refused.
+        for strict in [
+            inspect_game_identity(&ps3_row, Some("PS3")),
+            inspect_catalogued_game_identity(&ps3_row, Some("PS3")),
+        ] {
+            assert_eq!(strict.verified_ps3_title_id(), None);
+        }
+        // A link inside the game is refused even through the linked folder.
+        let sfo = ps3_real.join("PS3_GAME").join("PARAM.SFO");
+        let moved = drive.0.join("PARAM.SFO");
+        fs::rename(&sfo, &moved).unwrap();
+        symlink(&moved, &sfo).unwrap();
+        assert_eq!(
+            inspect_library_game_identity(&ps3_row, Some("PS3")).verified_ps3_title_id(),
+            None
+        );
+        // The drive goes away: no identity, no panic.
+        fs::rename(drive.0.join("ps4"), drive.0.join("ps4-away")).unwrap();
+        assert_eq!(
+            inspect_library_game_identity(&ps4_row, Some("PS4")).verified_ps4_title_id(),
+            None
+        );
     }
 
     #[test]
@@ -13087,6 +13407,162 @@ mod tests {
         assert_eq!(as_xbox360.verified_xbox_title_id(), None);
         assert_eq!(as_xbox360.verified_xex_title_id(), None);
         assert_eq!(as_xbox360.format, IdentityImageFormat::Unsupported);
+    }
+
+    // Xbox 360 disc images and Arcade / Games on Demand content packages.
+    // Expected IDs are the ones Xenia itself printed for the owner's two
+    // real files (007 Legends 415608D8 / 5B1FDAF8; Double Dragon Neon
+    // 58411252).
+
+    fn xbox360_disc_image_fixture(xex: &[u8]) -> Vec<u8> {
+        crate::xdvdfs_traversal::test_support::synthetic_single_root_file_image("default.xex", xex)
+    }
+
+    #[test]
+    fn xbox360_disc_image_identity_comes_from_its_default_xex_header() {
+        let directory = FixtureDir::new("xbox360-disc");
+        // The name says something else: it is never consulted.
+        let path = write_fixture(
+            &directory,
+            "FFFFFFFF wrong name.iso",
+            &xbox360_disc_image_fixture(&xex_fixture(0x4156_08D8, 0x5B1F_DAF8)),
+        );
+        let report = inspect_catalogued_game_identity(&path, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), Some("415608D8"));
+        assert_eq!(report.verified_xex_media_id(), Some("5B1FDAF8"));
+        assert_eq!(report.format, IdentityImageFormat::XboxDiscImage);
+        assert!(report.bytes_read <= XBOX360_DISC_XEX_PREFIX_BYTES as u64);
+        // A full disc dump keeps its filesystem at an XGD offset.
+        const XGD2_OFFSET: u64 = 265_879_552;
+        let shifted = directory.0.join("shifted.iso");
+        let mut file = File::create(&shifted).unwrap();
+        file.seek(SeekFrom::Start(XGD2_OFFSET)).unwrap();
+        file.write_all(&xbox360_disc_image_fixture(&xex_fixture(
+            0x4156_08D8,
+            0x5B1F_DAF8,
+        )))
+        .unwrap();
+        drop(file);
+        let report = inspect_catalogued_game_identity(&shifted, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), Some("415608D8"));
+    }
+
+    #[test]
+    fn xbox360_disc_image_with_a_bad_or_missing_default_xex_is_not_verified() {
+        let directory = FixtureDir::new("xbox360-disc-bad");
+        let mut truncated = xex_fixture(0x4156_08D8, 0x5B1F_DAF8);
+        truncated.truncate(0x10);
+        for (name, image) in [
+            ("garbage.iso", b"not a disc image at all".to_vec()),
+            ("badxex.iso", xbox360_disc_image_fixture(b"MZ not an XEX")),
+            ("shortxex.iso", xbox360_disc_image_fixture(&truncated)),
+            ("415608D8.iso", xbox_disc_image_fixture(0x4D53_0058)),
+            ("empty.iso", Vec::new()),
+        ] {
+            let path = write_fixture(&directory, name, &image);
+            let report = inspect_catalogued_game_identity(&path, Some("Xbox 360"));
+            assert_eq!(report.verified_xex_title_id(), None, "{name}");
+            assert_eq!(report.verified_xex_media_id(), None, "{name}");
+        }
+    }
+
+    fn stfs_package_header(title_id: u32, content_type: u32) -> Vec<u8> {
+        let mut header = vec![0_u8; crate::xbox360_stfs_evidence::STFS_HEADER_PEEK_BYTES + 64];
+        header[..4].copy_from_slice(b"LIVE");
+        header[0x344..0x348].copy_from_slice(&content_type.to_be_bytes());
+        header[0x360..0x364].copy_from_slice(&title_id.to_be_bytes());
+        header
+    }
+
+    #[test]
+    fn xbox360_content_package_identity_comes_from_the_package_header() {
+        let directory = FixtureDir::new("xbox360-stfs");
+        let folder = directory.0.join("Some Game (XBLA)").join("58411252");
+        let content = folder.join("000D0000");
+        fs::create_dir_all(&content).unwrap();
+        let package = content.join("0A001968B55524572FCEA059F899615619E258CE58");
+        fs::write(&package, stfs_package_header(0x5841_1252, 0x000D_0000)).unwrap();
+        for path in [&folder, &package] {
+            let report = inspect_catalogued_game_identity(path, Some("Xbox 360"));
+            assert_eq!(report.verified_xex_title_id(), Some("58411252"), "{path:?}");
+        }
+        // Named like a title, without the header: no identity.
+        let named = directory.0.join("x").join("58411253");
+        fs::create_dir_all(named.join("000D0000")).unwrap();
+        let plain = named.join("000D0000").join("0A00AAAA");
+        fs::write(&plain, vec![0_u8; 4096]).unwrap();
+        for path in [&named, &plain] {
+            let report = inspect_catalogued_game_identity(path, Some("Xbox 360"));
+            assert_eq!(report.verified_xex_title_id(), None, "{path:?}");
+        }
+        // The header names a different title than the folder: refused.
+        fs::write(&plain, stfs_package_header(0x5841_1252, 0x000D_0000)).unwrap();
+        let report = inspect_catalogued_game_identity(&named, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), None);
+        // Another extension-less file beside the real package is not it.
+        let beside = content.join("0A00BBBB");
+        fs::write(&beside, vec![0x5A_u8; 4096]).unwrap();
+        let report = inspect_catalogued_game_identity(&beside, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), None);
+        fs::remove_file(&beside).unwrap();
+        // A truncated header is refused.
+        fs::write(
+            &package,
+            &stfs_package_header(0x5841_1252, 0x000D_0000)[..0x200],
+        )
+        .unwrap();
+        let report = inspect_catalogued_game_identity(&folder, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), None);
+    }
+
+    /// The owner's layout: the Xbox 360 system folder is a link. The strict
+    /// reading verifies nothing through it (no header is read); the library
+    /// reading, which resolves the link through the shared gate, identifies
+    /// the content folder, its package file and a disc image.
+    #[test]
+    #[cfg(unix)]
+    fn xbox360_games_below_a_linked_system_folder_need_the_library_reading() {
+        use std::os::unix::fs::symlink;
+        let drive = FixtureDir::new("linked-360-drive");
+        let library = FixtureDir::new("linked-360-library");
+        let real = drive.0.join("xbox360");
+        let content = real
+            .join("Some Game (XBLA)")
+            .join("58411252")
+            .join("000D0000");
+        fs::create_dir_all(&content).unwrap();
+        fs::write(
+            content.join("0A001968B55524572FCEA059F899615619E258CE58"),
+            stfs_package_header(0x5841_1252, 0x000D_0000),
+        )
+        .unwrap();
+        fs::write(
+            real.join("Disc Game.iso"),
+            xbox360_disc_image_fixture(&xex_fixture(0x4156_08D8, 0x5B1F_DAF8)),
+        )
+        .unwrap();
+        symlink(&real, library.0.join("xbox360")).unwrap();
+        let row = library.0.join("xbox360");
+        let folder_row = row.join("Some Game (XBLA)").join("58411252");
+        let package_row = folder_row
+            .join("000D0000")
+            .join("0A001968B55524572FCEA059F899615619E258CE58");
+        let iso_row = row.join("Disc Game.iso");
+        for path in [&folder_row, &package_row, &iso_row] {
+            for strict in [
+                inspect_game_identity(path, Some("Xbox 360")),
+                inspect_catalogued_game_identity(path, Some("Xbox 360")),
+            ] {
+                assert_eq!(strict.verified_xex_title_id(), None, "{path:?}");
+            }
+        }
+        for path in [&folder_row, &package_row] {
+            let report = inspect_library_game_identity(path, Some("Xbox 360"));
+            assert_eq!(report.verified_xex_title_id(), Some("58411252"), "{path:?}");
+        }
+        let report = inspect_library_game_identity(&iso_row, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), Some("415608D8"));
+        assert_eq!(report.verified_xex_media_id(), Some("5B1FDAF8"));
     }
 
     #[test]

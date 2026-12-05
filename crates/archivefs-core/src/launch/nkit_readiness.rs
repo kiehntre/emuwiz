@@ -12,6 +12,17 @@ pub fn check_raw_nkit_launch(platform: &str, path: &Path) -> Result<(), String> 
     if !matches!(platform, "GameCube" | "Wii") {
         return Ok(());
     }
+    // A row reached through a library link is probed at the real file the
+    // shared link gate resolves it to; a link that cannot be used is refused.
+    let real;
+    let path = match crate::launch::linked_content::linked_real_file(path) {
+        Some(Ok(resolved)) => {
+            real = resolved;
+            real.as_path()
+        }
+        Some(Err(detail)) => return Err(detail),
+        None => path,
+    };
     match probe_marker(path) {
         Ok(NkitMarkerProbe::RawMarker(true)) => Err(NKIT_LAUNCH_REFUSAL.into()),
         Ok(NkitMarkerProbe::RawMarker(false)) => Ok(()),

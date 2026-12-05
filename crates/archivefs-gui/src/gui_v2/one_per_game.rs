@@ -461,11 +461,19 @@ fn in_mounted_archive(class: StorageClass) -> bool {
     class == StorageClass::Virtual
 }
 
-fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
-    let storage = StorageMap::load();
+/// The games One per Game may group as versions of one another. An
+/// installed game is never one of them: it is not a file EmuWiz may set
+/// aside.
+pub(super) fn version_candidates(library: &Library) -> impl Iterator<Item = &Game> {
     library
         .games
         .iter()
+        .filter(|game| !game.is_installed_game())
+}
+
+fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
+    let storage = StorageMap::load();
+    version_candidates(library)
         .map(|game| {
             use archivefs_core::game_identity_view::{GameIdentityView, RELEASE_SERIAL_KINDS};
             // Finished-scan report only: the same rule as Save Manager.

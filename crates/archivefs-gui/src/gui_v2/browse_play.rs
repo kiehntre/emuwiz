@@ -134,6 +134,8 @@ type FilterKey = (
     (bool, SortOrder, bool),
     usize,
     CollectionKey,
+    // The one-card join the list was made with.
+    usize,
 );
 /// Which collection is listed, its version, and its order.
 type CollectionKey = Option<(i64, u64, super::collections::CollectionSort)>;
@@ -333,6 +335,16 @@ fn status_text(game: &Game, blue: bool) -> (&'static str, Color32) {
                 theme::SECONDARY_TEXT
             },
         )
+    } else if game.is_installed_game() {
+        (
+            game.installed_status(),
+            match (blue, game.installed_unchecked) {
+                (true, false) => theme::blue::OK,
+                (true, true) => theme::blue::WARN,
+                (false, false) => theme::SUCCESS,
+                (false, true) => ATTENTION_TEXT,
+            },
+        )
     } else if game.attention {
         (
             "Needs attention",
@@ -367,6 +379,14 @@ fn status_text(game: &Game, blue: bool) -> (&'static str, Color32) {
 /// Shown under Play in Blue (board `D10-GP-SelectVsPlay`).
 pub(super) const SELECT_VS_PLAY: &str =
     "Clicking a cover only selects it. Press Play to start the game when it is ready.";
+/// The filter value that lists only installed games.
+pub(super) const INSTALLED_FILTER: &str = "Installed";
+/// Said once RPCS3 has been started with an installed game.
+pub(super) const INSTALLED_PLAY_STARTED: &str = "RPCS3 was started with this game.";
+/// Where a view has no Play of its own for an installed game (the
+/// controller views): it is started from its Game details.
+pub(super) const INSTALLED_GAME_SENTENCE: &str =
+    "This game is installed in RPCS3. Open Game details to play it.";
 /// Preservation-only media has no launch route, so it gets this instead of
 /// a readiness check.
 pub(super) const PRESERVATION_ONLY_SENTENCE: &str = "A recording of a play session, kept for \
@@ -545,7 +565,26 @@ impl App {
             ui.set_min_width(280.0);
             self.one_per_game_bar(ui);
             self.missing_games_bar(ui, &library);
+            self.installed_games_bar(ui, &library);
         });
+    }
+
+    /// The "Installed" view: only games an emulator already has installed.
+    /// Offered once the Library has such a game.
+    fn installed_games_bar(&mut self, ui: &mut egui::Ui, library: &super::library::Library) {
+        if library.installed.is_empty() && !self.filter.installed_only {
+            return;
+        }
+        if ui
+            .checkbox(&mut self.filter.installed_only, INSTALLED_FILTER)
+            .on_hover_text(
+                "Show only games an emulator already has installed (PlayStation 3 games in RPCS3).",
+            )
+            .changed()
+        {
+            self.browse_play_reset_scroll();
+            self.interacted = true;
+        }
     }
 
     /// Games whose files are known to be missing: hidden unless asked for.
@@ -721,6 +760,7 @@ impl App {
             self.collections
                 .scoped()
                 .map(|view| (view.id, self.collections.version(), self.collections.sort)),
+            Arc::as_ptr(&self.filter.installed_twins) as usize,
         );
         let scoped = key.5.is_some();
         if self.browse_play.key.as_ref() != Some(&key) {
@@ -839,7 +879,7 @@ impl App {
         game: &Game,
         view: &super::launch_readiness_summary::CompactReadiness,
     ) {
-        if game.is_preservation_only() {
+        if game.no_file_launch() {
             return;
         }
         self.sync_readiness_freshness();
@@ -2195,6 +2235,39 @@ impl App {
             );
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
                 .clicked()
+        } else if game.is_installed_game() {
+            // No launch check reads an installation: Play asks RPCS3 to
+            // start its own installed game, exactly as on Game details.
+            if let Some(play) = this.installed_play_state(ui.ctx(), id) {
+                if ui
+                    .add_enabled(
+                        play.offer.is_ok() && play.idle,
+                        egui::Button::new(RichText::new("Play").strong())
+                            .min_size(egui::vec2(width, 40.0)),
+                    )
+                    .clicked()
+                {
+                    this.installed_play(ui.ctx(), id);
+                }
+                let line = match (&play.offer, play.playing, &play.message) {
+                    (Err(reason), _, _) => Some(reason.as_str()),
+                    (Ok(()), true, _) => Some(INSTALLED_PLAY_STARTED),
+                    (Ok(()), false, Some(message)) => Some(message.as_str()),
+                    (Ok(()), false, None) => None,
+                };
+                if let Some(line) = line {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(line)
+                                .size(theme::METADATA_SIZE)
+                                .color(theme::SECONDARY_TEXT),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+            ui.add_sized([width, 34.0], egui::Button::new("Game details"))
+                .clicked()
         } else {
             let now = ui.input(|input| input.time);
             let remaining = this.browse_play.settle_remaining(id, now);
@@ -2251,7 +2324,7 @@ impl App {
             this.go(Route::Game(id));
         }
         this.surprise_retry_offer(ui, game);
-        if !game.is_preservation_only() && !tight && theme::blue_profile(ui) {
+        if !game.no_file_launch() && !tight && theme::blue_profile(ui) {
             ui.add(
                 egui::Label::new(
                     RichText::new(SELECT_VS_PLAY)

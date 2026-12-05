@@ -46,7 +46,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::emulator_environment::retroarch::RetroArchEnvironmentReport;
-use crate::game_identity::inspect_catalogued_game_identity;
 use crate::launch::evidence_bridge::canonical_identity_from_game_report;
 use crate::launch::input_projection::VerifiedIdentityFact;
 use crate::launch::integration::{
@@ -425,13 +424,17 @@ fn inspect_and_capture_content_identity(
             format!("{}: {io_error}", path.display()),
         )
     })?;
-    if metadata.file_type().is_symlink() {
-        return Err(preflight_error(
-            PpssppLaunchPreflightErrorKind::ContentIsSymlink,
-            "content path is a symlink",
-        ));
-    }
-    if !metadata.is_file() {
+    // A library link (the file itself, or a followed folder above it): the
+    // game is read through it and never written. What is bound is the
+    // opened target, through the shared link gate, so the re-check before
+    // the start compares the game itself. The emulator is still given the
+    // row path, so anything it names after the content keeps its name.
+    let linked = crate::launch::linked_content::linked_file_identity(path)
+        .transpose()
+        .map_err(|detail| {
+            preflight_error(PpssppLaunchPreflightErrorKind::ContentIsSymlink, detail)
+        })?;
+    if linked.is_none() && !metadata.is_file() {
         return Err(preflight_error(
             PpssppLaunchPreflightErrorKind::ContentNotRegularFile,
             "content path is not a regular file",
@@ -454,7 +457,7 @@ fn inspect_and_capture_content_identity(
             "only direct .iso or classified standalone EBOOT.PBP content is supported; CSO, CHD, and ZIP-contained PSP games are refused",
         ));
     }
-    Ok(CapturedFileIdentity::capture(&metadata))
+    Ok(linked.unwrap_or_else(|| CapturedFileIdentity::capture(&metadata)))
 }
 
 fn fresh_identity_status(
@@ -474,7 +477,10 @@ fn fresh_identity_status(
     // catalogued/identified earlier; the platform hint here is fixed to
     // this slice's own supported platform, never derived from this path's
     // name or extension.
-    let report = inspect_catalogued_game_identity(content_path, Some(PPSSPP_SUPPORTED_PLATFORM_ID));
+    let report = crate::launch::linked_content::inspect_row_identity(
+        content_path,
+        Some(PPSSPP_SUPPORTED_PLATFORM_ID),
+    );
     let extension = content_path
         .extension()
         .and_then(|value| value.to_str())

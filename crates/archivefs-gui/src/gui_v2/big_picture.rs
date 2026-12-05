@@ -21,7 +21,7 @@ pub(super) mod nav;
 
 use super::{
     App,
-    browse_play::{PRESERVATION_ONLY_SENTENCE, thousands},
+    browse_play::{INSTALLED_GAME_SENTENCE, PRESERVATION_ONLY_SENTENCE, thousands},
     launch_readiness_summary::{self as readiness, Attempt, CompactReadiness, ReadinessAction},
     library::{Game, Library, media_kind_label},
     media_sources::Kind,
@@ -380,6 +380,8 @@ fn session_notice(title: &str, attempt: Option<&Attempt>) -> Notice {
 fn tile_badge(game: &Game) -> Option<(&'static str, Color32)> {
     if game.is_preservation_only() {
         Some(("Not playable", blue::SECONDARY_TEXT))
+    } else if game.is_installed_game() {
+        Some((game.installed_status(), blue::SECONDARY_TEXT))
     } else if let Some(why) = game.not_here() {
         match game.known_missing() {
             true => Some((why, blue::BAD_TEXT)),
@@ -867,6 +869,9 @@ impl App {
                 Some(game) if game.is_preservation_only() => {
                     state.notice = Some(Notice::new(Tone::Warning, PRESERVATION_ONLY_SENTENCE));
                 }
+                Some(game) if game.is_installed_game() => {
+                    state.notice = Some(Notice::new(Tone::Warning, INSTALLED_GAME_SENTENCE));
+                }
                 Some(game) => {
                     state.notice = None;
                     state.enter_step(Step::Launch(game.archive.id));
@@ -948,6 +953,10 @@ impl App {
                     state.notice = Some(Notice::new(Tone::Warning, PRESERVATION_ONLY_SENTENCE));
                     return;
                 }
+                Some(game) if game.is_installed_game() => {
+                    state.notice = Some(Notice::new(Tone::Warning, INSTALLED_GAME_SENTENCE));
+                    return;
+                }
                 Some(_) => {}
                 None => return,
             },
@@ -980,7 +989,7 @@ impl App {
             || self
                 .library
                 .game(id)
-                .is_none_or(|game| game.is_preservation_only())
+                .is_none_or(|game| game.no_file_launch())
         {
             return;
         }
