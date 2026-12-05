@@ -266,6 +266,12 @@ pub fn ps3_package_status(
                     .into(),
             ),
         },
+        // Measured with RPCS3 0.0.42: the package installs, but its game
+        // (USRDIR/CONTENT/EBOOT.PBP) is skipped and no EBOOT.BIN exists, so
+        // there is nothing RPCS3 can start.
+        PackageClass::Ps1Classic => Ps3PackageStatus::NotOfferedYet(
+            "PS1 Classic: RPCS3 can install this package but cannot play PS1 Classics.".into(),
+        ),
         PackageClass::GameData if !game_installed => Ps3PackageStatus::Incomplete(vec![
             "the game this data belongs to (it is not installed in RPCS3)".into(),
         ]),

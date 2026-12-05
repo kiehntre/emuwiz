@@ -10,13 +10,15 @@ use std::path::{Path, PathBuf};
 
 use archivefs_core::launch::process_spawn::{WatchedProcess, spawn_watched_process};
 use archivefs_core::launch::rpcs3_packages::{
-    Ps3InstallPreview, Ps3PackageStatus, ps3_package_status, rpcs3_install_package_command, wording,
+    Ps3InstallPreview, Ps3PackageStatus, installed_ps3_title_play_command, ps3_package_status,
+    rpcs3_install_package_command, wording,
 };
 use archivefs_core::patch_manager::{
     Rpcs3LaunchBinding, Rpcs3ProfileDiscoveryRoots, discover_rpcs3_profiles,
     resolve_rpcs3_native_launch_binding,
 };
 use archivefs_core::ps3_packages::PackageFact;
+use eframe::egui;
 
 pub(crate) fn is_package(path: &Path) -> bool {
     path.extension()
