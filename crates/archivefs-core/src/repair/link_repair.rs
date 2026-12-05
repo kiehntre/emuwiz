@@ -77,7 +77,23 @@ pub struct LinkRepairReceipt {
     pub hold_transaction: String,
     pub create_transaction: Option<String>,
     pub changed: usize,
+    /// A large plan is applied in parts so each Undo record stays small (the
+    /// record is rewritten for every link; one record for thousands of links
+    /// took hours). The first part is named above; these are the others, in
+    /// the order applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<LinkRepairPart>,
 }
+
+/// One further part of an applied plan: its two Undo records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRepairPart {
+    pub hold_transaction: String,
+    pub create_transaction: Option<String>,
+}
+
+/// Links per Undo record.
+const LINKS_PER_PART: usize = 200;
 
 fn refuse_linked_folders(root: &Path, link: &Path) -> Result<(), String> {
     let parent = link.parent().ok_or("the link has no folder")?;
@@ -283,10 +299,89 @@ pub fn apply_link_changes(
     if plan.changes.is_empty() {
         return Err("nothing to change".into());
     }
-    let root = &plan.source_root;
+    apply_in_parts(plan, journal_dir, cancel, LINKS_PER_PART)
+}
+
+fn apply_in_parts(
+    plan: &LinkRepairPlan,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    links_per_part: usize,
+) -> Result<LinkRepairReceipt, String> {
+    let mut receipt: Option<LinkRepairReceipt> = None;
+    for part in plan.changes.chunks(links_per_part) {
+        let applied = if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            Err("stopped".to_string())
+        } else {
+            apply_part(&plan.source_root, part, journal_dir, cancel)
+        };
+        match (applied, &mut receipt) {
+            (Ok((hold, create)), None) => {
+                receipt = Some(LinkRepairReceipt {
+                    hold_transaction: hold,
+                    create_transaction: create,
+                    changed: part.len(),
+                    more: Vec::new(),
+                });
+            }
+            (Ok((hold, create)), Some(receipt)) => {
+                receipt.changed += part.len();
+                receipt.more.push(LinkRepairPart {
+                    hold_transaction: hold,
+                    create_transaction: create,
+                });
+            }
+            // The failed part put its own links back; put the earlier parts
+            // back too, so a plan is applied whole or not at all.
+            (Err(why), None) => return Err(why),
+            (Err(why), Some(receipt)) => {
+                undo_link_changes(receipt, journal_dir).map_err(|undo| {
+                    format!("{why}; putting the earlier links back failed: {undo}")
+                })?;
+                let _ = std::fs::remove_file(receipt_path(journal_dir, &receipt.hold_transaction));
+                return Err(format!("{why}; every link was put back"));
+            }
+        }
+        // Written after every part, so a run that is interrupted can still
+        // be undone from its receipt.
+        if let Some(receipt) = &receipt {
+            write_receipt(journal_dir, receipt)?;
+        }
+    }
+    receipt.ok_or_else(|| "nothing to change".to_string())
+}
+
+/// Writes (or replaces) the receipt: staged beside it, then renamed over.
+fn write_receipt(journal_dir: &Path, receipt: &LinkRepairReceipt) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = receipt_path(journal_dir, &receipt.hold_transaction);
+    let staged = path.with_extension("json.new");
+    let text = serde_json::to_vec_pretty(receipt).map_err(|error| error.to_string())?;
+    let said = |error: std::io::Error| format!("{}: {error}", path.display());
+    let _ = std::fs::remove_file(&staged);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)
+        .map_err(said)?;
+    file.write_all(&text)
+        .and_then(|()| file.sync_all())
+        .map_err(said)?;
+    std::fs::rename(&staged, &path).map_err(said)
+}
+
+/// Applies one part of a plan: its two Undo records' names. On an error the
+/// part's own links are back as they were.
+fn apply_part(
+    root: &PathBuf,
+    changes: &[PlannedLinkChange],
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<(String, Option<String>), String> {
     // Step 1: hold every link (rename in its own folder).
-    let hold_entries = plan
-        .changes
+    let hold_entries = changes
         .iter()
         .map(|change| {
             entry(
@@ -312,16 +407,15 @@ pub fn apply_link_changes(
         cancel,
         true,
     )?;
-    if applied != plan.changes.len() {
+    if applied != changes.len() {
         roll_back(&mut hold, journal_dir)?;
         return Err(format!(
             "only {applied} of {} links could be set aside; all were put back",
-            plan.changes.len()
+            changes.len()
         ));
     }
     // Step 2: create the new links at the original paths.
-    let retargets: Vec<&PlannedLinkChange> = plan
-        .changes
+    let retargets: Vec<&PlannedLinkChange> = changes
         .iter()
         .filter(|change| change.new_target.is_some())
         .collect();
@@ -379,27 +473,7 @@ pub fn apply_link_changes(
             }
         }
     }
-    let receipt = LinkRepairReceipt {
-        hold_transaction: hold.transaction_id.clone(),
-        create_transaction: create_id,
-        changed: plan.changes.len(),
-    };
-    let path = receipt_path(journal_dir, &receipt.hold_transaction);
-    let text = serde_json::to_vec_pretty(&receipt).map_err(|error| error.to_string())?;
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        file.write_all(&text)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-    }
-    Ok(receipt)
+    Ok((hold.transaction_id.clone(), create_id))
 }
 
 fn load(journal_dir: &Path, id: &str) -> Result<RenameTransaction, String> {
@@ -410,12 +484,23 @@ fn load(journal_dir: &Path, id: &str) -> Result<RenameTransaction, String> {
 /// Undoes an applied plan: removes the created links (only while they still
 /// point where they were created to), then puts the held links back.
 pub fn undo_link_changes(receipt: &LinkRepairReceipt, journal_dir: &Path) -> Result<(), String> {
-    if let Some(create) = &receipt.create_transaction {
-        let mut create = load(journal_dir, create)?;
-        roll_back(&mut create, journal_dir)?;
+    // The parts in reverse order of applying, the first part last.
+    let first = (&receipt.hold_transaction, &receipt.create_transaction);
+    let parts = receipt
+        .more
+        .iter()
+        .map(|part| (&part.hold_transaction, &part.create_transaction))
+        .rev()
+        .chain(std::iter::once(first));
+    for (hold, create) in parts {
+        if let Some(create) = create {
+            let mut create = load(journal_dir, create)?;
+            roll_back(&mut create, journal_dir)?;
+        }
+        let mut hold = load(journal_dir, hold)?;
+        roll_back(&mut hold, journal_dir)?;
     }
-    let mut hold = load(journal_dir, &receipt.hold_transaction)?;
-    roll_back(&mut hold, journal_dir)
+    Ok(())
 }
 
 /// Reads a receipt written by [`apply_link_changes`].
@@ -566,6 +651,91 @@ mod tests {
         let error = apply_link_changes(&plan, &fx.journals, &AtomicBool::new(false)).unwrap_err();
         assert!(error.contains("put back"), "{error}");
         assert_eq!(listing(&fx.games), before);
+    }
+
+    /// More links than fit one Undo record (the Atari repair is 8,046).
+    fn many(fx: &Fx, count: usize) -> Vec<LinkChange> {
+        let old = fx.root.join("downloads/jdownloader2/output/Atari ST");
+        (0..count)
+            .map(|n| {
+                let name = format!("Game {n:04}.st");
+                std::fs::write(fx.moved.join(&name), format!("disk {n}")).unwrap();
+                symlink(old.join(&name), fx.games.join(&name)).unwrap();
+                LinkChange {
+                    link: fx.games.join(&name),
+                    new_target: Some(fx.moved.join(&name)),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_large_repair_is_applied_in_parts_with_one_receipt_and_one_undo() {
+        let fx = fixture();
+        let changes = many(&fx, 2 * LINKS_PER_PART + 30);
+        let before = listing(&fx.games);
+        let targets_before = listing(&fx.moved);
+        let plan = plan_link_changes(&fx.root.join("usbdrive/games"), &changes);
+        assert!(plan.refused.is_empty(), "{:?}", plan.refused);
+        let receipt = apply_link_changes(&plan, &fx.journals, &AtomicBool::new(false)).unwrap();
+        assert_eq!(receipt.changed, changes.len());
+        assert_eq!(receipt.more.len(), 2);
+        // No Undo record holds more than one part.
+        for id in std::iter::once(&receipt.hold_transaction)
+            .chain(receipt.more.iter().map(|part| &part.hold_transaction))
+        {
+            assert!(load(&fx.journals, id).unwrap().entries.len() <= LINKS_PER_PART);
+        }
+        for change in &changes {
+            assert_eq!(
+                std::fs::read_link(&change.link).ok(),
+                change.new_target,
+                "{}",
+                change.link.display()
+            );
+        }
+        assert_eq!(listing(&fx.moved), targets_before);
+        // The receipt on disk undoes every part.
+        let saved =
+            read_link_repair_receipt(&receipt_path(&fx.journals, &receipt.hold_transaction))
+                .unwrap();
+        assert_eq!(saved, receipt);
+        undo_link_changes(&saved, &fx.journals).unwrap();
+        assert_eq!(listing(&fx.games), before);
+        assert_eq!(listing(&fx.moved), targets_before);
+    }
+
+    #[test]
+    fn a_failure_in_a_later_part_puts_every_earlier_link_back_too() {
+        let fx = fixture();
+        let changes = many(&fx, 2 * LINKS_PER_PART + 30);
+        let before = listing(&fx.games);
+        let plan = plan_link_changes(&fx.root.join("usbdrive/games"), &changes);
+        // A target in the LAST part disappears after planning.
+        let last = plan.changes.last().unwrap().new_target.clone().unwrap();
+        std::fs::remove_file(last).unwrap();
+        let error = apply_link_changes(&plan, &fx.journals, &AtomicBool::new(false)).unwrap_err();
+        assert!(error.contains("every link was put back"), "{error}");
+        assert_eq!(listing(&fx.games), before);
+        // No receipt is left for a repair that did not happen.
+        let receipts = std::fs::read_dir(&fx.journals)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("link-repair-")
+            })
+            .count();
+        assert_eq!(receipts, 0);
+    }
+
+    /// A receipt written before repairs were applied in parts still undoes.
+    #[test]
+    fn an_older_receipt_without_parts_is_still_read() {
+        let receipt: LinkRepairReceipt = serde_json::from_str(
+            r#"{"hold_transaction":"1-0","create_transaction":"1-1","changed":2}"#,
+        )
+        .unwrap();
+        assert!(receipt.more.is_empty());
     }
 
     #[test]

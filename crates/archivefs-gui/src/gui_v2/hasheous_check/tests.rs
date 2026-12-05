@@ -315,9 +315,22 @@ fn a_file_changed_since_the_scan_or_linked_outside_trusted_folders_is_refused() 
     assert!(state.start(&outside, None));
     settle(&mut state, &outside);
     assert!(
-        matches!(state.view(&outside), View::Refused(reason) if reason.starts_with("This file could not be read")),
+        matches!(state.view(&outside), View::Refused(reason) if reason.contains("outside your game folders")),
         "{:?}",
         state.view(&outside)
+    );
+    assert!(fake.sent().is_empty());
+
+    // The same holds when no file would be read at all: a fingerprint SAVED
+    // earlier for a linked game outside the game folders is not sent either.
+    let mut saved_outside = saved(3, Some(SHA1));
+    saved_outside.archive.absolute_path = link.clone();
+    assert!(state.start(&saved_outside, None));
+    settle(&mut state, &saved_outside);
+    assert!(
+        matches!(state.view(&saved_outside), View::Refused(reason) if reason.contains("outside your game folders")),
+        "{:?}",
+        state.view(&saved_outside)
     );
     assert!(fake.sent().is_empty());
 }
