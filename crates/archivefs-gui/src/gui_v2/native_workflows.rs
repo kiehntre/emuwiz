@@ -146,6 +146,9 @@ pub(super) struct NativeWorkflows {
     route_truth: std::cell::RefCell<launch_readiness_summary::route_truth::RouteCache>,
     /// Whether the shown game's storage is delivering its file right now.
     source_check: std::cell::RefCell<launch_readiness_summary::source_availability::SourceCheck>,
+    /// A Recheck asked for this game's file to be read again; it is, once
+    /// its storage has answered.
+    reload_when_open: Option<PathBuf>,
     /// The last answer to Play was that its storage check is still running.
     waiting_for_source: bool,
     /// The last Play was refused because its storage is not delivering the
@@ -680,6 +683,7 @@ impl NativeWorkflows {
             saved_source_history: SavedSourceHistory::default(),
             route_truth: Default::default(),
             source_check: Default::default(),
+            reload_when_open: None,
             waiting_for_source: false,
             source_refused: false,
             launch_input_memo: Default::default(),
@@ -1580,6 +1584,17 @@ impl NativeWorkflows {
         self.selected_game = Some(game_id);
         self.catalogue_identity_report = catalogue_identity_report.cloned();
         self.select(path);
+        // The storage is asked first, off this thread. Until it has
+        // answered that it is delivering the file, nothing of the game is
+        // read, no input is built and no checker is started.
+        if !self.source_check.borrow_mut().open(path, Some(context)) {
+            let mut summary = launch_readiness_summary::not_started_summary();
+            self.note_source_availability(&mut summary, path, Some(context));
+            return (
+                summary,
+                std::rc::Rc::new(launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded),
+            );
+        }
         self.start_launch_readiness_with(context, checksum);
         let input = self.shown_launch_input().input;
         self.continue_card_play(context, game_id);
@@ -1915,6 +1930,11 @@ impl NativeWorkflows {
         if self.selected_game != Some(game_id) || self.selected.as_deref() != Some(path) {
             return None;
         }
+        if !self.source_check.borrow_mut().open(path, repaint) {
+            let mut summary = launch_readiness_summary::not_started_summary();
+            self.note_source_availability(&mut summary, path, repaint);
+            return Some(summary);
+        }
         let error = self.readiness_error();
         let freshness = if error.is_some() {
             ReadinessFreshness::Stale
@@ -1949,8 +1969,24 @@ impl NativeWorkflows {
         use launch_readiness_summary::source_availability::{Answer, apply, apply_pending};
         match self.source_check.borrow_mut().poll(path, repaint) {
             Answer::Known(result) => apply(summary, &result),
+            // Nothing was built without an answer: the card says what it
+            // is waiting for.
+            Answer::Pending
+                if summary.status
+                    == launch_readiness_summary::ReadinessPresentationState::Checking =>
+            {
+                launch_readiness_summary::source_availability::apply_checking(summary)
+            }
             Answer::Pending => apply_pending(summary),
         }
+    }
+
+    /// Whether the selected game's storage has answered that it is
+    /// delivering the file. Asks nothing by itself.
+    fn selected_source_open(&self) -> bool {
+        self.selected
+            .as_deref()
+            .is_none_or(|path| self.source_check.borrow_mut().open(path, None))
     }
 
     /// The storage answer a Play pressed at `asked` may start on.
@@ -4763,8 +4799,10 @@ impl NativeWorkflows {
         crate::arcade_mame_probe::invalidate_path(&path);
         crate::emulator_setup::media_checks::retry(&path);
         self.launch_input_memo.forget();
-        // ... and asks the game's storage again.
+        // ... and asks the game's storage again. Its file is read again
+        // only once the storage has answered.
         self.source_check.borrow_mut().forget();
+        self.reload_when_open = Some(path.clone());
         // ... and has the BIOS answers the card shows verified again.
         self.app.emulator_readiness.pcsx2_bios_cache.verify_again();
         self.app
@@ -4779,7 +4817,8 @@ impl NativeWorkflows {
         ) {
             self.app.start_retroarch_profile_scan(context.clone());
         }
-        if !running {
+        if !running && self.selected_source_open() {
+            self.reload_when_open = None;
             self.app.launch_standalone.clear_cue_review();
             self.app.start_selected_evidence_load(context.clone(), path);
         }
@@ -4794,19 +4833,27 @@ impl NativeWorkflows {
         let Some(path) = self.selected.clone() else {
             return;
         };
-        let stale = match &self.app.selected_evidence_ui.selected_evidence {
-            selected_evidence_page::SelectedEvidenceState::Loading { path: current, .. } => {
-                current != &path
-            }
-            selected_evidence_page::SelectedEvidenceState::Ready { report, .. } => {
-                report.path != path
-            }
-            selected_evidence_page::SelectedEvidenceState::Idle => true,
-            selected_evidence_page::SelectedEvidenceState::Error { path: current, .. } => {
-                current != &path
-            }
-        };
+        if !self.selected_source_open() {
+            return;
+        }
+        let reload = self.reload_when_open.take_if(|wanted| *wanted == path);
+        let stale = reload.is_some()
+            || match &self.app.selected_evidence_ui.selected_evidence {
+                selected_evidence_page::SelectedEvidenceState::Loading {
+                    path: current, ..
+                } => current != &path,
+                selected_evidence_page::SelectedEvidenceState::Ready { report, .. } => {
+                    report.path != path
+                }
+                selected_evidence_page::SelectedEvidenceState::Idle => true,
+                selected_evidence_page::SelectedEvidenceState::Error { path: current, .. } => {
+                    current != &path
+                }
+            };
         if stale {
+            if reload.is_some() {
+                self.app.launch_standalone.clear_cue_review();
+            }
             self.app.start_selected_evidence_load(context.clone(), path);
         }
         if checksum {
@@ -4902,6 +4949,12 @@ impl NativeWorkflows {
             LoadState::Error(_) => None,
         };
         let mut firmware = LaunchAnswer::Current;
+        if !self.selected_source_open() {
+            return (
+                launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded,
+                firmware,
+            );
+        }
         let input = self.launch_input_memo.fresh(|| {
             let (input, answer) = self.app.build_play_readiness_input(live, asked);
             firmware = answer;
@@ -4937,6 +4990,9 @@ impl NativeWorkflows {
         #[cfg(test)]
         if let Some(input) = &self.shown_input_for_test {
             return input.clone();
+        }
+        if !self.selected_source_open() {
+            return launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded;
         }
         let live = match &self.app.state {
             LoadState::Ready(data) => Some(data.as_ref()),
@@ -4999,6 +5055,9 @@ impl NativeWorkflows {
         else {
             return None;
         };
+        if !self.selected_source_open() {
+            return None;
+        }
         let environment = self.environment_signature(now)?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         // The game.

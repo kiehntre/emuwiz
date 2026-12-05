@@ -29,6 +29,13 @@ const FRESH_FOR_PLAY: Duration = Duration::from_secs(10);
 
 pub(crate) type Prober = Arc<dyn Fn(&Path) -> ProbeResult + Send + Sync>;
 type Classifier = fn(&Path) -> Storage;
+/// The sentence when the mount a path is on is remembered as not
+/// answering (by any reader, on any page); asks nothing.
+type MountAnswer = fn(&Path) -> Option<String>;
+
+fn shared_mount_answer(path: &Path) -> Option<String> {
+    crate::storage_gate::watch().unavailable(path)
+}
 
 /// A worker's answer: its generation, the answer, and when the probe
 /// finished (not when this thread got round to reading it).
@@ -55,6 +62,9 @@ pub(crate) struct SourceCheck {
     queued: Option<egui::Context>,
     classify: Classifier,
     prober: Option<Prober>,
+    mount_answer: MountAnswer,
+    /// Recheck also forgets what the shared watch holds about the file.
+    shared: bool,
     tx: Sender<Finished>,
     rx: Receiver<Finished>,
 }
@@ -65,11 +75,20 @@ impl Default for SourceCheck {
     fn default() -> Self {
         #[cfg(not(test))]
         let check = {
-            let prober = archivefs_core::source_availability::SourceProber::live();
-            Self::new(
+            // The shared watch's own reader: one budget, one remembered
+            // answer per mount, and this file's answer held for every page.
+            let watch = crate::storage_gate::watch();
+            let mut check = Self::new(
                 live_storage,
-                Some(Arc::new(move |path: &Path| prober.probe(path)) as Prober),
-            )
+                Some(Arc::new(move |path: &Path| {
+                    let result = watch.prober().probe(path);
+                    watch.note_probe(path, &result);
+                    result
+                }) as Prober),
+            );
+            check.mount_answer = shared_mount_answer;
+            check.shared = true;
+            check
         };
         #[cfg(test)]
         let check = Self::new(|_| Storage::Local, None);
@@ -97,8 +116,49 @@ impl SourceCheck {
             queued: None,
             classify,
             prober,
+            mount_answer: |_| None,
+            shared: false,
             tx,
             rx,
+        }
+    }
+
+    /// The mount's remembered answer comes from `mount_answer`.
+    #[cfg(test)]
+    pub(crate) fn with_mount_answer(mut self, mount_answer: MountAnswer) -> Self {
+        self.mount_answer = mount_answer;
+        self
+    }
+
+    /// The mount stopped answering after this file's own check (or before
+    /// one was made): the card says so now, and no reader is started.
+    fn note_mount(&mut self) {
+        if self.storage == Storage::Local || self.prober.is_none() {
+            return;
+        }
+        let Some(path) = self.path.as_deref() else {
+            return;
+        };
+        let Some(detail) = (self.mount_answer)(path) else {
+            return;
+        };
+        match &mut self.result {
+            // The file's own refusal keeps its words; it is as current as
+            // the mount's.
+            Some((result, at)) if !result.availability.playable() => *at = Instant::now(),
+            result => {
+                *result = Some((
+                    ProbeResult {
+                        availability: Availability::Unavailable,
+                        storage: self.storage,
+                        elapsed: Duration::ZERO,
+                        bytes_read: 0,
+                        reader_ended: true,
+                        detail,
+                    },
+                    Instant::now(),
+                ));
+            }
         }
     }
 
@@ -211,6 +271,7 @@ impl SourceCheck {
         if let Some(local) = self.unprobed() {
             return Answer::Known(local);
         }
+        self.note_mount();
         match (&self.result, repaint) {
             (Some((result, _)), _) => Answer::Known(result.clone()),
             (None, Some(repaint)) => {
@@ -235,6 +296,9 @@ impl SourceCheck {
         if let Some(local) = self.unprobed() {
             return Answer::Known(local);
         }
+        // A mount remembered as not answering refuses at once: only a
+        // Recheck asks it again.
+        self.note_mount();
         if let Some((result, at)) = &self.result
             && *at + FRESH_FOR_PLAY >= asked
         {
@@ -249,6 +313,17 @@ impl SourceCheck {
     pub(crate) fn forget(&mut self) {
         self.generation += 1;
         self.result = None;
+        if self.shared
+            && let Some(path) = &self.path
+        {
+            crate::storage_gate::recheck(path);
+        }
+    }
+
+    /// Whether the game's storage has answered that it is delivering the
+    /// file: only then is anything of the game read or checked.
+    pub(crate) fn open(&mut self, path: &Path, repaint: Option<&egui::Context>) -> bool {
+        matches!(self.poll(path, repaint), Answer::Known(result) if result.availability.playable())
     }
 }
 
@@ -307,6 +382,12 @@ pub(crate) fn apply_pending(summary: &mut GameReadinessSummary) {
     {
         return;
     }
+    apply_checking(summary);
+}
+
+/// Nothing of the game has been read or checked yet: its storage is asked
+/// first, and the card says so.
+pub(crate) fn apply_checking(summary: &mut GameReadinessSummary) {
     summary.status = ReadinessPresentationState::Checking;
     summary.headline = "Checking the game's storage".into();
     summary.explanation =

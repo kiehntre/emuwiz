@@ -882,7 +882,13 @@ impl App {
                 state.background.settle(job.id);
                 continue;
             }
-            state.background.spawn(env, job, context.clone());
+            // A game whose storage is not answering (or is still being
+            // asked, or already holds as many readers as it may) is left
+            // undecided and picked again later: nothing is read from it.
+            let Some(permit) = crate::storage_gate::permit(&job.archive.absolute_path) else {
+                continue;
+            };
+            state.background.spawn(env, job, context.clone(), permit);
         }
     }
 

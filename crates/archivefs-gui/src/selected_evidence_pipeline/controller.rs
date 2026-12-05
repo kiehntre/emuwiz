@@ -53,6 +53,16 @@ impl ArchiveFsApp {
         }
         .or(persisted_hint);
         thread::spawn(move || {
+            // The reader is counted against the storage's budget, and is
+            // not started while the storage is not answering.
+            let _permit = match crate::storage_gate::permit_waiting(&path, 0) {
+                Ok(permit) => permit,
+                Err(refused) => {
+                    let _ = sender.send((generation, Err(refused.sentence().to_string())));
+                    context.request_repaint();
+                    return;
+                }
+            };
             // Fast pass only: bounded header read + the bounded per-platform
             // identity inspector. For loose files, the whole-file checksum
             // and No-Intro DAT resolution are the deferred enrichment pass
@@ -145,6 +155,19 @@ impl ArchiveFsApp {
         );
         let no_intro_source_cache = Arc::clone(&self.selected_evidence_ui.no_intro_source_cache);
         thread::spawn(move || {
+            // The whole file is read: counted against the storage's budget
+            // for as long as its size allows, and not started while the
+            // storage is not answering.
+            let size = crate::storage_gate::waiting(|| crate::storage_gate::facts_followed(&path))
+                .map_or(0, |facts| facts.size);
+            let _permit = match crate::storage_gate::permit_waiting(&path, size) {
+                Ok(permit) => permit,
+                Err(refused) => {
+                    let _ = sender.send((generation, Err(refused.sentence().to_string())));
+                    context.request_repaint();
+                    return;
+                }
+            };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(

@@ -277,6 +277,9 @@ mod screenscraper_page;
 mod screenscraper_restricted_file_store;
 mod screenscraper_secret_store;
 mod selected_game_readiness;
+mod shutdown;
+pub use shutdown::finish_before_exit;
+mod storage_gate;
 use dat_identity_panel::*;
 mod source_controller;
 #[allow(unused_imports)]

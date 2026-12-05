@@ -299,6 +299,7 @@ pub fn run() -> eframe::Result<()> {
         (section, args.get(index + 2).map(std::path::PathBuf::from))
     });
     let big_picture = args.iter().any(|arg| arg == "--big-picture");
+    crate::shutdown::install();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([620.0, 480.0])
@@ -317,6 +318,7 @@ pub fn run() -> eframe::Result<()> {
             ..Default::default()
         },
         Box::new(move |context| {
+            crate::storage_gate::attach(&context.egui_ctx);
             if let Some((section, path)) = handoff {
                 Ok(Box::new(legacy::LegacyHost::new(
                     context.egui_ctx.clone(),
@@ -2910,6 +2912,7 @@ pub(super) const ARTWORK_FINISHED_TITLE: &str = "Artwork";
 impl eframe::App for App {
     /// Closing EmuWiz closes a running Cheat Finder session first.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::shutdown::window_closing();
         self.mods.shutdown_finder();
     }
 

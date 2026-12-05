@@ -676,18 +676,28 @@ impl Scheduler {
         self.settled.insert(id, Outcome::Skipped);
     }
 
-    pub(super) fn spawn(&mut self, env: &EnvSnapshot, job: Job, context: egui::Context) {
+    /// `permit`: the reader's place in its storage's budget (see
+    /// `crate::storage_gate`), held until the check has ended.
+    pub(super) fn spawn(
+        &mut self,
+        env: &EnvSnapshot,
+        job: Job,
+        context: egui::Context,
+        permit: archivefs_core::source_availability::Permit,
+    ) {
         self.in_flight += 1;
         // Mark it so a slow check is not queued twice.
         self.settled.insert(job.id, Outcome::Unknown);
         let (epoch, cancel, sender) = (self.epoch, Arc::clone(&self.cancel), self.sender.clone());
         let env = env.clone();
         crate::gui_v2::backend::spawn_worker(move || {
+            let _permit = permit;
             let outcome = if cancel.load(Ordering::Relaxed) {
                 Outcome::Unknown
             } else {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    check(&env, &job, &cancel)
+                    // This thread may wait for a bounded answer.
+                    crate::storage_gate::waiting(|| check(&env, &job, &cancel))
                 }))
                 .unwrap_or(Outcome::Unknown)
             };

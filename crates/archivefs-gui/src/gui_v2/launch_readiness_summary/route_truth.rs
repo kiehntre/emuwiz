@@ -537,7 +537,12 @@ impl RouteCache {
         if self.unfinished() && due {
             self.verdict = None;
         }
-        if !self.in_flight {
+        // The route's files are read by the worker: counted against the
+        // storage's reader budget, and not started while the game's storage
+        // is not answering (asked again at the next look).
+        if !self.in_flight
+            && let Some(permit) = crate::storage_gate::permit(path)
+        {
             let LaunchReadinessInput::Plan { plan, .. } = input else {
                 unreachable!("Key::of only accepts plans")
             };
@@ -548,6 +553,7 @@ impl RouteCache {
                 let (assessor, input) = (self.assessor, input.clone());
                 let paths = stamp_paths(plan);
                 crate::gui_v2::backend::spawn_worker(move || {
+                    let _permit = permit;
                     let stamps = stamps_of(&paths);
                     let verdict =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assessor(&input)))
@@ -561,6 +567,7 @@ impl RouteCache {
                 self.in_flight = true;
                 let paths = stamp_paths(plan);
                 crate::gui_v2::backend::spawn_worker(move || {
+                    let _permit = permit;
                     let _ = tx.send((generation, Done::Stamps(stamps_of(&paths))));
                     if let Some(context) = repaint {
                         context.request_repaint();

@@ -827,9 +827,18 @@ pub(crate) fn compute_selected_evidence_enrichment_from_sources(
 ) -> Result<SelectedEvidenceEnrichment, String> {
     let trusted_root = path.parent().unwrap_or(path).to_path_buf();
     let trusted = TrustedRoots::from_paths([trusted_root.as_path()]);
-    let hashes = hash_file(path, &trusted, cancel)
-        .map_err(|refusal| format!("could not hash {}: {}", path.display(), refusal.detail()))?;
-    Ok(enrichment_from_hashes(hashes, sources))
+    // The whole-file checksums are held against the file's size, time and
+    // (on local disks) inode: an unchanged file is hashed once, however
+    // often it is selected.
+    let hashes = crate::storage_gate::watch()
+        .found_waiting_ok("whole-file-hashes", path, 0, |path| {
+            hash_file(path, &trusted, cancel)
+        })
+        .map_err(|refusal| match refusal {
+            Some(refusal) => format!("could not hash {}: {}", path.display(), refusal.detail()),
+            None => format!("could not hash {}", path.display()),
+        })?;
+    Ok(enrichment_from_hashes((*hashes).clone(), sources))
 }
 
 fn enrichment_from_hashes(

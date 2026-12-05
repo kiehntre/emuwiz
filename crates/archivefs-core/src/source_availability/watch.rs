@@ -1,0 +1,785 @@
+//! One shared, remembered answer per mount, and the facts of files on
+//! storage that may stop answering, for callers that must never wait: the
+//! interface thread, and everything that starts a reader by itself.
+//!
+//! Nothing here blocks. A question about a file on this computer's own
+//! disks is answered at once, in place. Anything else is asked by the child
+//! reader ([`SourceProber`]) on one of a few worker threads, against the one
+//! process-wide reader budget, and the caller is handed what is held so far:
+//! [`Held::Pending`] until the first answer is in.
+//!
+//! A remembered good answer is never a promise that the next read will
+//! come back. So a read that has to happen inside this process (a parser
+//! that wants a file, a checksum) runs on a worker thread holding a
+//! [`Permit`]: counted against the same budget, and marked overdue (its
+//! mount remembered as not answering) when it has not finished by its
+//! deadline. What it found is remembered against the file's change evidence
+//! (size, modification time, and inode on local disks), so an unchanged
+//! file is not read again.
+
+use super::{
+    Availability, Bounded, ChangeEvidence, FileFacts, Ledger, MountState, ProbeResult, Slot,
+    SourceProber,
+};
+use crate::save_library::storage::{Mounts, Place, Storage};
+use std::any::Any;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Held facts older than this are asked again (the held ones are still
+/// handed over meanwhile).
+const FACTS_REFRESH: Duration = Duration::from_secs(5);
+/// A mount's good answer lets automatic readers start for this long.
+const ANSWER_LASTS: Duration = Duration::from_secs(20);
+/// Where a path is kept is looked up again after this long.
+const PLACE_LASTS: Duration = Duration::from_secs(2);
+/// A reader inside this process is overdue after this long, plus a second
+/// for every this many bytes it said it would read.
+const JOB_OVERDUE: Duration = Duration::from_secs(8);
+const JOB_BYTES_PER_SECOND: u64 = 512 * 1024;
+const JOB_OVERDUE_CEILING: Duration = Duration::from_secs(30 * 60);
+const WORKERS: usize = 3;
+const REMEMBERED: usize = 1024;
+
+/// An answer that is asked for off the calling thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held<T> {
+    /// Asked; not in yet. The waker is called when it is.
+    Pending,
+    Known(T),
+}
+
+impl<T> Held<T> {
+    pub fn known(self) -> Option<T> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Pending => None,
+        }
+    }
+}
+
+/// A reader inside this process, counted against its mount's budget until
+/// this is dropped.
+#[derive(Debug)]
+pub struct Permit {
+    counted: Option<(Slot, u64)>,
+}
+
+impl Permit {
+    pub(super) fn local() -> Self {
+        Self { counted: None }
+    }
+
+    pub(super) fn counted(slot: Slot, id: u64) -> Self {
+        Self {
+            counted: Some((slot, id)),
+        }
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if let Some((slot, id)) = &self.counted {
+            let ledger: &Ledger = &slot.ledger;
+            ledger
+                .watched
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(id);
+        }
+    }
+}
+
+/// Why an automatic reader was not started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// The mount is being asked whether it answers; ask again shortly (the
+    /// waker is called when it has).
+    Checking,
+    /// The mount did not answer when last asked.
+    Stalled(String),
+    /// Earlier readers on this storage have not ended.
+    BudgetSpent,
+}
+
+impl Refused {
+    pub fn sentence(&self) -> &'static str {
+        match self {
+            Self::Checking => "Checking that this game's storage answers.",
+            Self::Stalled(_) => "This game's storage did not answer in time.",
+            Self::BudgetSpent => {
+                "Not checked: earlier checks of this storage have not ended, and no more are started until they do."
+            }
+        }
+    }
+
+    fn bounded<T>(&self) -> Held<Bounded<T>> {
+        match self {
+            Self::Checking => Held::Pending,
+            Self::Stalled(_) => Held::Known(Bounded::Stalled),
+            Self::BudgetSpent => Held::Known(Bounded::BudgetSpent),
+        }
+    }
+}
+
+pub type Classifier = Arc<dyn Fn(&Path) -> Place + Send + Sync>;
+type Waker = Arc<dyn Fn() + Send + Sync>;
+type Work = Box<dyn FnOnce() + Send>;
+type Remembered = Arc<dyn Any + Send + Sync>;
+
+/// Read in place, as before: on this computer's own disks, or on no mount
+/// that is not (a name missing from a local folder, a path that is not
+/// absolute). Looking such a path up was already answered by local storage.
+fn in_place(place: &Place) -> bool {
+    place.storage == Storage::Local || place.mount_id.is_none()
+}
+
+const LOCAL: Place = Place {
+    storage: Storage::Local,
+    mount_id: None,
+    absent: false,
+    through_link: false,
+};
+
+fn not_probed(storage: Storage) -> ProbeResult {
+    ProbeResult {
+        availability: Availability::Available,
+        storage,
+        elapsed: Duration::ZERO,
+        bytes_read: 0,
+        reader_ended: true,
+        detail: "Not probed.".into(),
+    }
+}
+
+#[derive(Default)]
+struct State {
+    places: HashMap<PathBuf, (Place, Instant)>,
+    /// By path and whether links were followed.
+    facts: HashMap<(PathBuf, bool), (Bounded<FileFacts>, Instant)>,
+    asking: HashSet<(PathBuf, bool)>,
+    /// Mounts being asked whether they answer.
+    checking: HashSet<Option<u64>>,
+    /// What a job found, by its kind and file, against the evidence it was
+    /// found under.
+    found: HashMap<(&'static str, PathBuf), (u64, ChangeEvidence, Remembered, Instant)>,
+    working: HashSet<(&'static str, PathBuf)>,
+    /// Each file's own last probe, and when it finished.
+    probes: HashMap<PathBuf, (ProbeResult, Instant)>,
+    probing: HashSet<PathBuf>,
+    waker: Option<Waker>,
+}
+
+struct Shared {
+    prober: SourceProber,
+    classify: Classifier,
+    state: Mutex<State>,
+    queue: Mutex<VecDeque<Work>>,
+    more: Condvar,
+    workers: Mutex<usize>,
+    jobs_run: AtomicU64,
+    facts_refresh: Duration,
+    job_overdue: Duration,
+}
+
+/// See the module text. Cheap to clone; every clone is the same watch.
+#[derive(Clone)]
+pub struct StorageWatch(Arc<Shared>);
+
+static SHARED: LazyLock<StorageWatch> = LazyLock::new(|| {
+    // The mount table is read at most every couple of seconds, however
+    // many paths are asked about.
+    let table: Mutex<Option<(Mounts, Instant)>> = Mutex::new(None);
+    StorageWatch::new(
+        SourceProber::live(),
+        Arc::new(move |path: &Path| {
+            let mut table = table.lock().unwrap_or_else(PoisonError::into_inner);
+            if !table
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() < PLACE_LASTS)
+            {
+                *table = Some((Mounts::live(), Instant::now()));
+            }
+            let (mounts, _) = table.as_ref().expect("just read");
+            mounts.place(path)
+        }),
+    )
+});
+
+impl StorageWatch {
+    /// The one watch of the running program: the live reader, the live
+    /// mount table, the process-wide budget.
+    pub fn shared() -> &'static Self {
+        &SHARED
+    }
+
+    /// A watch of its own, for tests: `classify` says where a path is kept.
+    pub fn new(prober: SourceProber, classify: Classifier) -> Self {
+        Self(Arc::new(Shared {
+            prober,
+            classify,
+            state: Mutex::default(),
+            queue: Mutex::default(),
+            more: Condvar::new(),
+            workers: Mutex::new(0),
+            jobs_run: AtomicU64::new(0),
+            facts_refresh: FACTS_REFRESH,
+            job_overdue: JOB_OVERDUE,
+        }))
+    }
+
+    /// For tests: how old held facts may be, and when a reader inside this
+    /// process is overdue.
+    pub fn with_timing(
+        prober: SourceProber,
+        classify: Classifier,
+        facts_refresh: Duration,
+        job_overdue: Duration,
+    ) -> Self {
+        let mut shared = Arc::into_inner(Self::new(prober, classify).0).expect("just made");
+        shared.facts_refresh = facts_refresh;
+        shared.job_overdue = job_overdue;
+        Self(Arc::new(shared))
+    }
+
+    /// Called (from a worker thread) whenever an answer that was pending
+    /// is in: the interface asks for a repaint.
+    pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        self.state().waker = Some(Arc::new(waker));
+    }
+
+    /// The reader this watch asks with. Its bounded reads count against
+    /// the same budget.
+    pub fn prober(&self) -> &SourceProber {
+        &self.0.prober
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wake(&self) {
+        let waker = self.state().waker.clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    /// Where `path` is kept, from the mount table (looked up again every
+    /// couple of seconds). Touches only names on local storage.
+    pub fn place(&self, path: &Path) -> Place {
+        if let Some((place, at)) = self.state().places.get(path)
+            && at.elapsed() < PLACE_LASTS
+        {
+            return *place;
+        }
+        let place = (self.0.classify)(path);
+        let mut state = self.state();
+        if state.places.len() >= REMEMBERED {
+            state.places.clear();
+        }
+        state
+            .places
+            .insert(path.to_path_buf(), (place, Instant::now()));
+        place
+    }
+
+    /// Whether `path` is on this computer's own disks, where everything is
+    /// read in place as before.
+    pub fn is_local(&self, path: &Path) -> bool {
+        in_place(&self.place(path))
+    }
+
+    /// What is remembered of the mount `path` is on. Asks nothing.
+    pub fn mount_state(&self, path: &Path) -> MountState {
+        let place = self.place(path);
+        if in_place(&place) {
+            return MountState::Local;
+        }
+        self.0.prober.mount_state_at(&place)
+    }
+
+    /// The sentence for a card when the mount `path` is on is remembered
+    /// as not answering; `None` otherwise. Asks nothing.
+    pub fn unavailable(&self, path: &Path) -> Option<String> {
+        match self.mount_state(path) {
+            MountState::Stalled { detail, .. } => Some(detail),
+            _ => None,
+        }
+    }
+
+    /// Recheck: what is held about `path` and its mount is forgotten, so
+    /// the next look asks the storage again.
+    pub fn forget(&self, path: &Path) {
+        let place = self.place(path);
+        self.0.prober.forget_mount_at(&place);
+        let mut state = self.state();
+        state.facts.retain(|(held, _), _| held != path);
+        state.found.retain(|(_, held), _| held != path);
+        state.probes.remove(path);
+    }
+
+    /// A probe of `path` taken elsewhere (the selected game's card) is
+    /// this watch's answer for the file too.
+    pub fn note_probe(&self, path: &Path, result: &ProbeResult) {
+        self.note_probe_at(path, result, Instant::now());
+    }
+
+    fn note_probe_at(&self, path: &Path, result: &ProbeResult, at: Instant) {
+        let mut state = self.state();
+        if state.probes.len() >= REMEMBERED {
+            state.probes.clear();
+        }
+        state
+            .probes
+            .insert(path.to_path_buf(), (result.clone(), at));
+    }
+
+    /// Whether the storage is delivering the file `path`: its own small
+    /// probe, asked off this thread, once, and held. `since`: an answer
+    /// that finished before then is asked again (a Play press takes one
+    /// from the press). Nothing is refreshed behind the person's back; a
+    /// mount remembered as not answering is said at once, with no reader
+    /// started.
+    pub fn probe(&self, path: &Path, since: Option<Instant>) -> Held<ProbeResult> {
+        let place = self.place(path);
+        if in_place(&place) {
+            return Held::Known(not_probed(place.storage));
+        }
+        if let MountState::Stalled { detail, .. } = self.0.prober.mount_state_at(&place) {
+            return Held::Known(ProbeResult {
+                availability: Availability::Unavailable,
+                detail,
+                ..not_probed(place.storage)
+            });
+        }
+        let mut state = self.state();
+        if let Some((result, at)) = state.probes.get(path)
+            && since.is_none_or(|since| *at >= since)
+        {
+            return Held::Known(result.clone());
+        }
+        if state.probing.insert(path.to_path_buf()) {
+            drop(state);
+            let (watch, path) = (self.clone(), path.to_path_buf());
+            self.enqueue(Box::new(move || {
+                let result = watch
+                    .0
+                    .prober
+                    .probe_on(&path, place.storage, place.mount_id);
+                watch.note_probe(&path, &result);
+                watch.state().probing.remove(&path);
+                watch.wake();
+            }));
+        }
+        Held::Pending
+    }
+
+    /// [`probe`](Self::probe) for a worker thread that may wait (a launch
+    /// about to start): the held answer when it finished no longer than
+    /// `max_age` ago, otherwise asked now, bounded by the reader's deadline.
+    pub fn probe_waiting(&self, path: &Path, max_age: Duration) -> ProbeResult {
+        let place = self.place(path);
+        if in_place(&place) {
+            return not_probed(place.storage);
+        }
+        if let MountState::Stalled { detail, .. } = self.0.prober.mount_state_at(&place) {
+            return ProbeResult {
+                availability: Availability::Unavailable,
+                detail,
+                ..not_probed(place.storage)
+            };
+        }
+        if let Some((result, at)) = self.state().probes.get(path)
+            && at.elapsed() <= max_age
+        {
+            return result.clone();
+        }
+        let result = self.0.prober.probe_on(path, place.storage, place.mount_id);
+        self.note_probe(path, &result);
+        result
+    }
+
+    /// A probe's answer taken elsewhere (the selected game's card) is the
+    /// mount's answer too: already recorded by the prober. This asks for
+    /// one when nothing is remembered. Returns at once.
+    pub fn check(&self, path: &Path) {
+        let place = self.place(path);
+        if in_place(&place) {
+            return;
+        }
+        if !self.state().checking.insert(place.mount_id) {
+            return;
+        }
+        let (watch, path) = (self.clone(), path.to_path_buf());
+        self.enqueue(Box::new(move || {
+            // The answer is recorded against the mount by the prober.
+            let result = watch
+                .0
+                .prober
+                .probe_on(&path, place.storage, place.mount_id);
+            watch.note_probe(&path, &result);
+            watch.state().checking.remove(&place.mount_id);
+            watch.wake();
+        }));
+    }
+
+    /// Whether a reader of `path` may be started by something automatic,
+    /// now. Never waits: an unknown mount is asked off this thread and the
+    /// answer here is [`Refused::Checking`].
+    fn admit(&self, path: &Path, place: &Place) -> Result<(), Refused> {
+        if in_place(place) {
+            return Ok(());
+        }
+        match self.0.prober.mount_state_at(place) {
+            MountState::Local => Ok(()),
+            MountState::Answering { age } if age < ANSWER_LASTS => Ok(()),
+            MountState::Stalled { detail, .. } => Err(Refused::Stalled(detail)),
+            MountState::Unknown | MountState::Answering { .. } => {
+                // Asking would only be refused: say why instead.
+                if self.0.prober.ledger.on(place.mount_id) >= super::MAX_PER_MOUNT {
+                    return Err(Refused::BudgetSpent);
+                }
+                self.check(path);
+                Err(Refused::Checking)
+            }
+        }
+    }
+
+    /// Before a worker thread reads `path` inside this process: the mount
+    /// must have answered lately, and the reader is counted against its
+    /// budget until the permit is dropped (move it into the thread). It is
+    /// overdue, and its mount remembered as not answering, when not done
+    /// in the time `expected_bytes` allows. Never waits.
+    pub fn permit(&self, path: &Path, expected_bytes: u64) -> Result<Permit, Refused> {
+        let place = self.place(path);
+        self.admit(path, &place)?;
+        let overdue = (self.0.job_overdue
+            + Duration::from_secs(expected_bytes / JOB_BYTES_PER_SECOND))
+        .min(JOB_OVERDUE_CEILING.max(self.0.job_overdue));
+        if in_place(&place) {
+            return Ok(Permit::local());
+        }
+        self.0
+            .prober
+            .permit_at(&place, overdue)
+            .map_err(|_| Refused::BudgetSpent)
+    }
+
+    /// The facts of `path` (`follow`: of what it leads to), for a caller
+    /// that must not wait. Local: looked at here. Otherwise the held
+    /// answer, asked again in the background when it is a few seconds old;
+    /// [`Bounded::Stalled`] at once while the mount is remembered as not
+    /// answering.
+    pub fn stat(&self, path: &Path, follow: bool) -> Held<Bounded<FileFacts>> {
+        let place = self.place(path);
+        if in_place(&place) {
+            return Held::Known(self.0.prober.stat_at(path, follow, &LOCAL));
+        }
+        if self.0.prober.mount_state_at(&place).stalled() {
+            return Held::Known(Bounded::Stalled);
+        }
+        let key = (path.to_path_buf(), follow);
+        let mut state = self.state();
+        let held = state.facts.get(&key).cloned();
+        let fresh = held
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < self.0.facts_refresh);
+        if !fresh && state.asking.insert(key.clone()) {
+            drop(state);
+            let watch = self.clone();
+            self.enqueue(Box::new(move || {
+                let (path, follow) = &key;
+                let place = watch.place(path);
+                let answer = if watch.0.prober.mount_state_at(&place).stalled() {
+                    Bounded::Stalled
+                } else {
+                    watch.0.prober.stat_at(path, *follow, &place)
+                };
+                let mut state = watch.state();
+                state.asking.remove(&key);
+                if state.facts.len() >= REMEMBERED {
+                    state.facts.clear();
+                }
+                // No room to ask says nothing new about the file: what was
+                // held stays held.
+                let unasked = matches!(answer, Bounded::BudgetSpent | Bounded::NotStarted);
+                match state.facts.get_mut(&key) {
+                    Some((Bounded::Answered(_), at)) if unasked => *at = Instant::now(),
+                    _ => {
+                        state.facts.insert(key, (answer, Instant::now()));
+                    }
+                }
+                drop(state);
+                watch.wake();
+            }));
+        }
+        match held {
+            Some((answer, _)) => Held::Known(answer),
+            None => Held::Pending,
+        }
+    }
+
+    /// What `compute` finds in the file `path`, remembered against the
+    /// file's change evidence and `also` (anything else the answer depends
+    /// on): while both are unchanged the file is not read again, however
+    /// often this is asked. A changed file is read again.
+    ///
+    /// On local disks `compute` runs here, as it always did. Anywhere else
+    /// it runs on a worker thread under a [`Permit`], and this hands over
+    /// [`Held::Pending`] until it is done; a mount that is not answering,
+    /// or a spent budget, is said instead and nothing is started.
+    pub fn found<T: Send + Sync + 'static>(
+        &self,
+        kind: &'static str,
+        path: &Path,
+        also: u64,
+        compute: impl FnOnce(&Path) -> T + Send + 'static,
+    ) -> Held<Bounded<Arc<T>>> {
+        self.found_within(kind, path, also, None, compute)
+    }
+
+    /// [`found`](Self::found), for an answer that can change while the file
+    /// does not (it also depends on other, local state): one older than
+    /// `max_age` is found again, and the held one is handed over meanwhile.
+    /// For cheap looks only; a checksum or a header read belongs in `found`.
+    pub fn found_within<T: Send + Sync + 'static>(
+        &self,
+        kind: &'static str,
+        path: &Path,
+        also: u64,
+        max_age: Option<Duration>,
+        compute: impl FnOnce(&Path) -> T + Send + 'static,
+    ) -> Held<Bounded<Arc<T>>> {
+        let place = self.place(path);
+        let facts = match self.stat(path, true) {
+            Held::Pending => return Held::Pending,
+            Held::Known(Bounded::Answered(facts)) => facts,
+            Held::Known(other) => return Held::Known(other.map(|_| unreachable!())),
+        };
+        let evidence = facts.change_evidence(if in_place(&place) {
+            Storage::Local
+        } else {
+            place.storage
+        });
+        let key = (kind, path.to_path_buf());
+        let mut state = self.state();
+        let mut held = None;
+        if let Some((held_also, held_evidence, found, at)) = state.found.get(&key)
+            && *held_also == also
+            && *held_evidence == evidence
+            && let Ok(found) = Arc::clone(found).downcast::<T>()
+        {
+            if max_age.is_none_or(|max_age| at.elapsed() < max_age) {
+                return Held::Known(Bounded::Answered(found));
+            }
+            held = Some(found);
+        }
+        // What is held is handed over while it is found again.
+        let meanwhile = |otherwise: Held<Bounded<Arc<T>>>| match &held {
+            Some(found) => Held::Known(Bounded::Answered(Arc::clone(found))),
+            None => otherwise,
+        };
+        if in_place(&place) {
+            drop(state);
+            let found = Arc::new(compute(path));
+            self.0.jobs_run.fetch_add(1, Ordering::Relaxed);
+            self.remember(key, also, evidence, Arc::clone(&found) as Remembered);
+            return Held::Known(Bounded::Answered(found));
+        }
+        if state.working.contains(&key) {
+            return meanwhile(Held::Pending);
+        }
+        drop(state);
+        let permit = match self.permit(path, facts.size) {
+            Ok(permit) => permit,
+            Err(Refused::Checking) => return meanwhile(Held::Pending),
+            Err(refused) => return refused.bounded(),
+        };
+        self.state().working.insert(key.clone());
+        let watch = self.clone();
+        let job = move || {
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compute(&key.1)));
+            watch.0.jobs_run.fetch_add(1, Ordering::Relaxed);
+            drop(permit);
+            watch.state().working.remove(&key);
+            if let Ok(found) = found {
+                watch.remember(key, also, evidence, Arc::new(found));
+            }
+            watch.wake();
+        };
+        // A thread of its own: a read that never comes back must not take
+        // one of the few workers the bounded questions share.
+        if std::thread::Builder::new()
+            .name("storage-watch-read".into())
+            .spawn(job)
+            .is_err()
+        {
+            return Held::Known(Bounded::NotStarted);
+        }
+        meanwhile(Held::Pending)
+    }
+
+    /// [`stat`](Self::stat) for a worker thread that may wait: asked now,
+    /// by the child reader, and bounded by its deadline.
+    pub fn stat_waiting(&self, path: &Path, follow: bool) -> Bounded<FileFacts> {
+        let place = self.place(path);
+        if in_place(&place) {
+            return self.0.prober.stat_at(path, follow, &LOCAL);
+        }
+        if self.0.prober.mount_state_at(&place).stalled() {
+            return Bounded::Stalled;
+        }
+        self.0.prober.stat_at(path, follow, &place)
+    }
+
+    /// [`found`](Self::found) for a worker thread that already holds a
+    /// [`Permit`] for `path` and may wait: `compute` runs here, unless what
+    /// it would find is already held for the unchanged file.
+    pub fn found_waiting<T: Send + Sync + 'static>(
+        &self,
+        kind: &'static str,
+        path: &Path,
+        also: u64,
+        compute: impl FnOnce(&Path) -> T,
+    ) -> Bounded<Arc<T>> {
+        let place = self.place(path);
+        let facts = match self.stat_waiting(path, true) {
+            Bounded::Answered(facts) => facts,
+            other => return other.map(|_| unreachable!()),
+        };
+        let evidence = facts.change_evidence(if in_place(&place) {
+            Storage::Local
+        } else {
+            place.storage
+        });
+        let key = (kind, path.to_path_buf());
+        if let Some((held_also, held_evidence, found, _)) = self.state().found.get(&key)
+            && *held_also == also
+            && *held_evidence == evidence
+            && let Ok(found) = Arc::clone(found).downcast::<T>()
+        {
+            return Bounded::Answered(found);
+        }
+        let found = Arc::new(compute(path));
+        self.0.jobs_run.fetch_add(1, Ordering::Relaxed);
+        self.remember(key, also, evidence, Arc::clone(&found) as Remembered);
+        Bounded::Answered(found)
+    }
+
+    /// [`found_waiting`](Self::found_waiting) for a read that can fail:
+    /// only what was found is held, a failure is tried again next time.
+    pub fn found_waiting_ok<T: Send + Sync + 'static, E>(
+        &self,
+        kind: &'static str,
+        path: &Path,
+        also: u64,
+        compute: impl FnOnce(&Path) -> Result<T, E>,
+    ) -> Result<Arc<T>, Option<E>> {
+        let place = self.place(path);
+        let Bounded::Answered(facts) = self.stat_waiting(path, true) else {
+            // No facts to hold it against: read without remembering.
+            return compute(path).map(Arc::new).map_err(Some);
+        };
+        let evidence = facts.change_evidence(if in_place(&place) {
+            Storage::Local
+        } else {
+            place.storage
+        });
+        let key = (kind, path.to_path_buf());
+        if let Some((held_also, held_evidence, found, _)) = self.state().found.get(&key)
+            && *held_also == also
+            && *held_evidence == evidence
+            && let Ok(found) = Arc::clone(found).downcast::<T>()
+        {
+            return Ok(found);
+        }
+        let found = Arc::new(compute(path).map_err(Some)?);
+        self.0.jobs_run.fetch_add(1, Ordering::Relaxed);
+        // Held only when the file is still what it was when it was read.
+        if self.stat_waiting(path, true) == Bounded::Answered(facts) {
+            self.remember(key, also, evidence, Arc::clone(&found) as Remembered);
+        }
+        Ok(found)
+    }
+
+    fn remember(
+        &self,
+        key: (&'static str, PathBuf),
+        also: u64,
+        evidence: ChangeEvidence,
+        found: Remembered,
+    ) {
+        let mut state = self.state();
+        if state.found.len() >= REMEMBERED {
+            state.found.clear();
+        }
+        state
+            .found
+            .insert(key, (also, evidence, found, Instant::now()));
+    }
+
+    /// How many times a [`found`](Self::found) job has read a file: for
+    /// tests that an unchanged file is not read again.
+    pub fn jobs_run(&self) -> u64 {
+        self.0.jobs_run.load(Ordering::Relaxed)
+    }
+
+    /// Readers started and not yet ended, in the child and in this
+    /// process, against the shared budget.
+    pub fn readers(&self) -> usize {
+        self.0.prober.stuck()
+    }
+
+    fn enqueue(&self, work: Work) {
+        self.0
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(work);
+        self.0.more.notify_one();
+        let mut workers = self
+            .0
+            .workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *workers < WORKERS {
+            let shared = Arc::clone(&self.0);
+            if std::thread::Builder::new()
+                .name("storage-watch".into())
+                .spawn(move || shared.work())
+                .is_ok()
+            {
+                *workers += 1;
+            }
+        }
+    }
+}
+
+impl Shared {
+    /// Every question here is asked by the child reader with a deadline,
+    /// so a worker is never held for longer than that.
+    fn work(&self) {
+        loop {
+            let work = {
+                let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(work) = queue.pop_front() {
+                        break work;
+                    }
+                    queue = self
+                        .more
+                        .wait(queue)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1461,8 +1461,11 @@ impl AmigaWHDLoadLaunchState {
         .to_string();
         let promise = media_checks::promise(&path);
         let (sender, receiver) = mpsc::channel();
+        let storage = path.clone();
         thread::spawn(move || {
-            if let Err(changed) = still_as_checked(promise.as_ref()) {
+            if let Err(changed) = still_as_checked(promise.as_ref())
+                .and_then(|()| crate::storage_gate::before_launch(&storage))
+            {
                 let _ = sender.send(Err(changed));
                 return;
             }
@@ -1913,19 +1916,25 @@ impl StandaloneLaunchState {
         {
             let (melonds, roots) = (melonds.clone(), roots.clone());
             let runtime_roots = self.cheat_roots.clone().unwrap_or_default();
+            let storage = path.clone();
             thread::spawn(move || {
-                let result = still_as_checked(promise.as_ref()).and_then(|()| {
-                    melonds_cheats::launch(&melonds, &roots, &choice, &runtime_roots)
-                });
+                let result = still_as_checked(promise.as_ref())
+                    .and_then(|()| crate::storage_gate::before_launch(&storage))
+                    .and_then(|()| {
+                        melonds_cheats::launch(&melonds, &roots, &choice, &runtime_roots)
+                    });
                 let _ = sender.send(result);
             });
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
             return;
         }
+        let storage = path.clone();
         thread::spawn(move || {
             // Each already says what went wrong: Debug-formatting that would
             // wrap it in quotes and escape them.
-            let result = still_as_checked(promise.as_ref()).and_then(|()| request.execute());
+            let result = still_as_checked(promise.as_ref())
+                .and_then(|()| crate::storage_gate::before_launch(&storage))
+                .and_then(|()| request.execute());
             let _ = sender.send(result);
         });
         self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
@@ -2860,14 +2869,23 @@ impl RetroArchLaunchState {
         thread::spawn(move || {
             let filesystem = HostReadOnlyFilesystem;
             let environment = DiscoveryEnvironment::from_process_environment();
-            let result = archivefs_core::launch::preflight_and_launch_retroarch_with_playlist(
-                &request,
-                &filesystem,
-                &environment,
-                playlist
-                    .as_ref()
-                    .map(|(sets, list)| (sets.as_slice(), list)),
-            );
+            // The storage answers first, whichever page's button this was.
+            let result = crate::storage_gate::before_launch_io(&request.selected_content_path)
+                .map_err(|error| {
+                    archivefs_core::launch::LaunchExecutionError::Spawn(
+                        archivefs_core::launch::LaunchSpawnError::Spawn(error),
+                    )
+                })
+                .and_then(|()| {
+                    archivefs_core::launch::preflight_and_launch_retroarch_with_playlist(
+                        &request,
+                        &filesystem,
+                        &environment,
+                        playlist
+                            .as_ref()
+                            .map(|(sets, list)| (sets.as_slice(), list)),
+                    )
+                });
             let _ = sender.send(result);
         });
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
@@ -3366,10 +3384,16 @@ impl DolphinLaunchState {
         let key = DolphinLaunchKey::from_request(&request);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let result = match DolphinLocalDiscoveryRoots::from_environment() {
+            // The storage answers first, whichever page's button this was.
+            let roots = crate::storage_gate::before_launch_io(&request.selected_content_path)
+                .and_then(|()| {
+                    DolphinLocalDiscoveryRoots::from_environment()
+                        .map_err(|error| std::io::Error::other(error.to_string()))
+                });
+            let result = match roots {
                 Ok(roots) => preflight_and_launch_dolphin(&request, &roots),
                 Err(error) => Err(DolphinLaunchExecutionError::Spawn(
-                    DolphinLaunchSpawnError::Spawn(std::io::Error::other(error.to_string())),
+                    DolphinLaunchSpawnError::Spawn(error),
                 )),
             };
             let _ = sender.send(result);
@@ -3543,10 +3567,16 @@ impl Pcsx2LaunchState {
         let key = Pcsx2LaunchKey::from_request(&request);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let result = match Pcsx2ProfileDiscoveryRoots::from_environment() {
+            // The storage answers first, whichever page's button this was.
+            let roots = crate::storage_gate::before_launch_io(&request.selected_content_path)
+                .and_then(|()| {
+                    Pcsx2ProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| std::io::Error::other(error.to_string()))
+                });
+            let result = match roots {
                 Ok(roots) => preflight_and_launch_pcsx2(&request, &roots, &evidence),
                 Err(error) => Err(Pcsx2LaunchExecutionError::Spawn(
-                    Pcsx2LaunchSpawnError::Spawn(std::io::Error::other(error.to_string())),
+                    Pcsx2LaunchSpawnError::Spawn(error),
                 )),
             };
             let _ = sender.send(result);

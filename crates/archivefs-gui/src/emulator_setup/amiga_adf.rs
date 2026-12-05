@@ -38,26 +38,17 @@ pub(crate) type IpfZipLaunchInputs =
 type CachedIpfZip = (PathBuf, String, Stamp, Instant, Option<IpfZipLaunchInputs>);
 
 type Stamp = Vec<Option<(u64, SystemTime)>>;
-/// The ADF, its file stamps, when it was checked, and what was found.
-type CachedIdentity = (PathBuf, Stamp, Instant, Option<Decision>);
 /// `None`: the catalogue could not be read, so nothing is known against it.
 type Decision = Result<AmigaAdfLaunchIdentity, AmigaAdfIdentityRefusal>;
-type CachedMedia = (PathBuf, Stamp, Instant, Option<LocalAdfMedia>);
 
 thread_local! {
-    static IDENTITY: RefCell<Option<CachedIdentity>> = const { RefCell::new(None) };
-    static MEDIA: RefCell<Option<CachedMedia>> = const { RefCell::new(None) };
     static IPF_ZIP: RefCell<Option<CachedIpfZip>> = const { RefCell::new(None) };
 }
 
 fn stamp(paths: &[&Path]) -> Stamp {
     paths
         .iter()
-        .map(|path| {
-            std::fs::symlink_metadata(path)
-                .ok()
-                .and_then(|m| Some((m.len(), m.modified().ok()?)))
-        })
+        .map(|path| crate::storage_gate::stamp(path))
         .collect()
 }
 
@@ -70,37 +61,28 @@ fn is_amiga_adf(path: &Path, platform: Option<&str>) -> bool {
         && platform.is_none_or(|p| archivefs_core::canonical_platform_for_alias(p) == Some("Amiga"))
 }
 
+/// The catalogue's decision for the ADF. Deciding it hashes the whole
+/// image, so it is decided once for an unchanged ADF and unchanged
+/// catalogue (the shared storage watch holds it against the file's size,
+/// time and, on local disks, inode), off this thread unless the ADF is on
+/// this computer's own disks. `None` while it is being decided, and when
+/// its storage is not answering.
 fn cached_decision(path: &Path) -> Option<Decision> {
     let (database, config) = default_adf_identity_paths()?;
-    let now = stamp(&[path, &database, &config]);
-    IDENTITY.with(|cache| {
-        if let Some((cached, at_stamp, at, identity)) = cache.borrow().as_ref()
-            && cached == path
-            && *at_stamp == now
-            && at.elapsed() < IDENTITY_REUSE
-        {
-            return identity.clone();
-        }
-        let identity = current_adf_launch_decision(path).ok();
-        *cache.borrow_mut() = Some((path.to_path_buf(), now, Instant::now(), identity.clone()));
-        identity
-    })
+    let catalogue = crate::storage_gate::also(&stamp(&[database.as_path(), config.as_path()]));
+    (*crate::storage_gate::found("amiga-adf-decision", path, catalogue, |path| {
+        current_adf_launch_decision(path).ok()
+    })?)
+    .clone()
 }
 
+/// The ADF's own media facts (its checksum among them): read once for an
+/// unchanged ADF, as [`cached_decision`].
 fn cached_media(path: &Path) -> Option<LocalAdfMedia> {
-    let now = stamp(&[path]);
-    MEDIA.with(|cache| {
-        if let Some((cached, at_stamp, at, media)) = cache.borrow().as_ref()
-            && cached == path
-            && *at_stamp == now
-            && at.elapsed() < IDENTITY_REUSE
-        {
-            return media.clone();
-        }
-        let media = local_adf_media(path).ok();
-        *cache.borrow_mut() = Some((path.to_path_buf(), now, Instant::now(), media.clone()));
-        media
-    })
+    (*crate::storage_gate::found("amiga-adf-media", path, 0, |path| {
+        local_adf_media(path).ok()
+    })?)
+    .clone()
 }
 
 /// `None` unless `focused` is an Amiga ADF that either has a verified
@@ -194,6 +176,14 @@ pub(crate) fn ipf_zip_inputs(zip: &Path, game_key: &str) -> Option<IpfZipLaunchI
     {
         return None;
     }
+    // Every disk in the ZIP must name the Amiga in its own IPF header. Read
+    // once for an unchanged ZIP, off this thread unless the ZIP is on this
+    // computer's own disks; nothing is offered until it is known.
+    if !*crate::storage_gate::found("amiga-ipf-zip", zip, 0, |zip| {
+        archivefs_core::launch::fsuae_ipf_zip::is_amiga_ipf_zip(zip, "Amiga")
+    })? {
+        return None;
+    }
     let now = stamp(&[zip]);
     IPF_ZIP.with(|cache| {
         if let Some((cached, key, at_stamp, at, inputs)) = cache.borrow().as_ref()
@@ -217,11 +207,7 @@ pub(crate) fn ipf_zip_inputs(zip: &Path, game_key: &str) -> Option<IpfZipLaunchI
 }
 
 fn fresh_ipf_zip_inputs(zip: &Path, game_key: &str) -> Option<IpfZipLaunchInputs> {
-    // Every disk in the ZIP must name the Amiga in its own IPF header (read
-    // here, inside the cache, not on every frame).
-    if !archivefs_core::launch::fsuae_ipf_zip::is_amiga_ipf_zip(zip, "Amiga") {
-        return None;
-    }
+    // That every disk in the ZIP names the Amiga was asked by the caller.
     let roots = AmigaProfileDiscoveryRoots::from_environment()?;
     let states_root = archivefs_core::launch::fsuae_ipf_zip::default_states_root()?;
     let inputs = collect(
