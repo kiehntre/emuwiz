@@ -224,21 +224,38 @@ impl From<std::io::Error> for Caprice32Error {
     }
 }
 
+/// Frames Caprice32 emulates before it types `--autocmd`: the value its own
+/// shipped configuration uses. Without it the command is typed while the
+/// CPC is still booting and is lost (#753 acceptance: stuck at `Ready`).
+const BOOT_TIME_FRAMES: u8 = 42;
+/// The disc ROM as Caprice32's own default configuration loads it (slot 7,
+/// from `rom_path`). A config file without it starts a CPC with no disc
+/// drive firmware: `run"NAME` then waits for a cassette.
+const DISC_ROM: &str = "amsdos.rom";
+
 /// The only seed accepted by the adapter (an INI file, as Caprice32 parses it).
 /// Every default-writable location is redirected to the workspace's `state/`;
-/// the paths are relative because the process runs in the workspace.
+/// the paths are relative because the process runs in the workspace. The disc
+/// ROM is configured only for the models whose hash-bound ROM set includes it.
 pub fn isolated_config_seed(machine: Caprice32Machine) -> String {
+    let disc_rom = if machine.required_roms().contains(&DISC_ROM) {
+        format!("[rom]\nslot07={DISC_ROM}\n")
+    } else {
+        String::new()
+    };
     format!(
-        "# EmuWiz Caprice32 disposable profile V2\n\
+        "# EmuWiz Caprice32 disposable profile V3\n\
          [system]\n\
          model={}\n\
+         boot_time={BOOT_TIME_FRAMES}\n\
          [file]\n\
          snap_path=state/\n\
          cart_path=state/\n\
          dsk_path=state/\n\
          tape_path=state/\n\
          printer_file=state/printer.dat\n\
-         sdump_dir=state\n",
+         sdump_dir=state\n\
+         {disc_rom}",
         machine.model_value()
     )
 }

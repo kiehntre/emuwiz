@@ -73,8 +73,13 @@ pub fn autostart_for_dsk(image: &[u8]) -> Option<Caprice32Autostart> {
         [] => None,
         _ => {
             let basic: Vec<_> = programs.iter().filter(|(_, e)| e == "BAS").collect();
-            match basic.as_slice() {
-                [(name, _)] => Some(Caprice32Autostart::Run(format!("{name}.BAS"))),
+            // A loader saved without an extension beside the `.BIN` parts it
+            // loads (BLASTERO, BLASTER1.BIN, BLASTER2.BIN) is the one name a
+            // user types. Only when it is the single such file.
+            let plain: Vec<_> = programs.iter().filter(|(_, e)| e.is_empty()).collect();
+            match (basic.as_slice(), plain.as_slice()) {
+                ([(name, _)], _) => Some(Caprice32Autostart::Run(format!("{name}.BAS"))),
+                ([], [(name, _)]) => Some(Caprice32Autostart::Run(name.clone())),
                 _ => None,
             }
         }

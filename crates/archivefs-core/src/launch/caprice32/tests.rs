@@ -106,6 +106,22 @@ fn wait(process: &mut SandboxedProcess) -> &super::super::process_spawn::Process
     process.process.poll().unwrap()
 }
 
+/// #753 acceptance: with the old seed the launched CPC 6128 had no disc ROM
+/// (`run"720D` answered "Press PLAY then any key") and the autostart command
+/// was typed before the machine had booted.
+#[test]
+fn the_seed_loads_the_disc_rom_and_waits_for_boot_before_autostart() {
+    for machine in [Caprice32Machine::Cpc6128, Caprice32Machine::Cpc664] {
+        let seed = isolated_config_seed(machine);
+        assert!(seed.contains("[rom]\nslot07=amsdos.rom\n"), "{seed}");
+        assert!(seed.contains("\nboot_time=42\n"), "{seed}");
+    }
+    // The 464 set binds no disc ROM, so none is configured for it.
+    let seed = isolated_config_seed(Caprice32Machine::Cpc464);
+    assert!(!seed.contains("amsdos"), "{seed}");
+    assert!(seed.contains("\nboot_time=42\n"), "{seed}");
+}
+
 #[test]
 fn the_seed_is_valid_ini_with_an_integer_model_and_every_writable_path_redirected() {
     let seed = isolated_config_seed(Caprice32Machine::Cpc6128);
@@ -778,6 +794,54 @@ fn one_program_on_the_disk_is_typed_as_a_user_would() {
     assert_eq!(
         autostart_for_dsk(&hidden),
         Some(Caprice32Autostart::Run("GAME".into()))
+    );
+}
+
+/// Blasteroids (Europe), #753 acceptance: `BLASTERO` (no extension, hidden)
+/// beside `BLASTER1.BIN` and `BLASTER2.BIN`. The extension-less loader is
+/// what a user types; two of them, or one beside a BASIC loader, stay unset.
+#[test]
+fn a_single_extensionless_loader_beside_binary_parts_is_run() {
+    let mut loader = amsdos_dsk(
+        0xC1,
+        &[
+            (0, b"BLASTERO", b"   ", 0),
+            (0, b"BLASTIMA", b"POW", 0),
+            (0, b"BLASTER1", b"BIN", 0),
+            (0, b"BLASTER1", b"BIN", 1),
+            (0, b"BLASTER2", b"BIN", 0),
+        ],
+    );
+    assert_eq!(
+        autostart_for_dsk(&loader),
+        Some(Caprice32Autostart::Run("BLASTERO".into()))
+    );
+    let entry = loader.windows(8).position(|w| w == b"BLASTERO").unwrap();
+    loader[entry + 8] |= 0x80; // read-only/hidden attribute bits are ignored
+    assert_eq!(
+        autostart_for_dsk(&loader),
+        Some(Caprice32Autostart::Run("BLASTERO".into()))
+    );
+    let two_plain = amsdos_dsk(
+        0xC1,
+        &[
+            (0, b"ONE     ", b"   ", 0),
+            (0, b"TWO     ", b"   ", 0),
+            (0, b"CODE    ", b"BIN", 0),
+        ],
+    );
+    assert_eq!(autostart_for_dsk(&two_plain), None);
+    let plain_and_basic = amsdos_dsk(
+        0xC1,
+        &[
+            (0, b"ONE     ", b"   ", 0),
+            (0, b"DISC    ", b"BAS", 0),
+            (0, b"CODE    ", b"BIN", 0),
+        ],
+    );
+    assert_eq!(
+        autostart_for_dsk(&plain_and_basic),
+        Some(Caprice32Autostart::Run("DISC.BAS".into()))
     );
 }
 
