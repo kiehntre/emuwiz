@@ -315,7 +315,9 @@ pub(in crate::gui_v2) fn show(
 impl App {
     pub(in crate::gui_v2) fn openrct2_page(&mut self, ui: &mut egui::Ui) {
         let workflows = self.native_workflows.get_or_insert_with(|| {
-            super::super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+            Box::new(super::super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
         });
         show(
             ui,
