@@ -672,9 +672,11 @@ impl App {
                     // strip follows the page rather than preceding it.
                     // Organisation's one primary action must not sit under a
                     // multi-line strip on a short window; the strip follows it.
+                    // Museum's title cards need that height for their buttons.
                     let guidance_last =
                         matches!(route, Route::Section(Section::Settings | Section::Build))
-                            || (matches!(route, Route::Game(_)) && short_window(ui.ctx()));
+                            || (matches!(route, Route::Game(_) | Route::Section(Section::Museum))
+                                && short_window(ui.ctx()));
                     if !guidance_last && let Some(guidance) = pinned_guidance.clone() {
                         super::guidance::show(ui, &mut self.guidance, guidance);
                         ui.add_space(theme::SPACE_SM);
@@ -2067,6 +2069,7 @@ impl App {
                                     &game.title,
                                     status,
                                     !game.is_preservation_only(),
+                                    cover_height < super::museum_card::COVER_HEIGHT,
                                     |ui| {
                                         self.picture(
                                             ui,

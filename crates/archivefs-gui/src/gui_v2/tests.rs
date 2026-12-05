@@ -12868,6 +12868,103 @@ fn gui_v2_history_undoes_an_rvz_conversion_after_a_restart() {
     assert_eq!(after[0].undo, UndoStatus::AlreadyUndone);
 }
 
+/// The real page at 1280x720: Blue (the production default) adds the
+/// breadcrumb, the page heading and the Mr Wiz strip above the Museum grid,
+/// about 100 px more than the classic view the other Museum tests draw. The
+/// classic fixture passed at b767193a while the application still had
+/// Details and Play below the grid's edge (#753 acceptance at 3e641d7c,
+/// mesen-1/steps/07). A long title is used, as real catalogue titles are.
+#[test]
+fn museum_card_buttons_are_on_screen_at_1280x720_in_blue() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.library = Arc::new(Library::new(vec![
+        archive(
+            41,
+            "Ninja JaJaMaru - The Legend of the Golden Castle (USA, Europe) (Switch)",
+            Some("SNES"),
+        ),
+        archive(42, "thwaite", Some("SNES")),
+    ]));
+    app.filter.select_platform("SNES".into());
+    app.router.current = Route::Section(Section::Museum);
+    let mut output = frame(&context, &mut app, [1280.0, 720.0]);
+    for _ in 0..3 {
+        output = frame(&context, &mut app, [1280.0, 720.0]);
+    }
+    // Drawn and not cut off: each button's text lies wholly inside the clip
+    // rectangle it was drawn with (the grid's visible area) and the window.
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+    let mut visible: Vec<(String, egui::Rect, egui::Rect)> = Vec::new();
+    fn gather(
+        shape: &egui::Shape,
+        clip: egui::Rect,
+        output: &mut Vec<(String, egui::Rect, egui::Rect)>,
+    ) {
+        match shape {
+            egui::Shape::Text(text) => output.push((
+                text.galley.text().to_owned(),
+                egui::Rect::from_min_size(text.pos, text.galley.size()),
+                clip,
+            )),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| gather(s, clip, output)),
+            _ => {}
+        }
+    }
+    for clipped in &output.shapes {
+        gather(&clipped.shape, clipped.clip_rect, &mut visible);
+    }
+    for wanted in ["Details", "Play"] {
+        let drawn: Vec<_> = visible
+            .iter()
+            .filter(|(text, _, _)| text == wanted)
+            .collect();
+        assert_eq!(drawn.len(), 2, "{wanted} on both cards: {drawn:?}");
+        for (_, rect, clip) in drawn {
+            assert!(
+                clip.intersect(screen).contains_rect(*rect),
+                "{wanted} at {rect:?} is cut off by {clip:?}"
+            );
+        }
+    }
+}
+
+/// "Set up emulator" for a game whose native emulator has no program yet
+/// opens Emulator Setup at that emulator's card. The request is one-shot;
+/// in the application the page stayed at its top (#753 acceptance at
+/// 3e641d7c, atari800-1/steps/03 and caprice32-1/steps/16).
+#[test]
+fn emulator_setup_opens_at_the_requested_native_card_in_blue() {
+    for card in ["Atari800", "Caprice32"] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.simple.enabled = true;
+        // Draw another page first, as the Library is before the click.
+        app.router.current = Route::Section(Section::Museum);
+        frame(&context, &mut app, [1280.0, 720.0]);
+        let workflows = app.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ))
+        });
+        workflows.app.emulator_readiness.emulator_setup_focus =
+            Some(crate::EmulatorSetupFocus::Emulator(card.to_lowercase()));
+        app.go(Route::Section(Section::Emulators));
+        let mut output = frame(&context, &mut app, [1280.0, 720.0]);
+        for _ in 0..4 {
+            output = frame(&context, &mut app, [1280.0, 720.0]);
+        }
+        let names = text_bounds(&output, card);
+        assert!(
+            names
+                .iter()
+                .any(|rect| rect.min.y > 60.0 && rect.max.y < 660.0),
+            "{card}'s card is not in view: {names:?}"
+        );
+    }
+}
+
 /// At 1280x720 a Museum title's Details and Play buttons are on screen
 /// without scrolling (CI run 47481600700: "Details" was not drawn at all).
 #[test]

@@ -45,13 +45,16 @@ pub(super) fn cover_height(ui: &egui::Ui, available: f32) -> f32 {
 }
 
 /// Draws the card; `picture` draws its cover. Play is offered only when
-/// `playable`.
+/// `playable`. `one_line` keeps the title and the status to one line each
+/// (the whole text on hover): the grid asks for it when it had to shorten the
+/// cover, so the card's height is the one the cover was sized for.
 pub(super) fn show(
     ui: &mut egui::Ui,
     card_width: f32,
     title: &str,
     status: &str,
     playable: bool,
+    one_line: bool,
     picture: impl FnOnce(&mut egui::Ui),
 ) -> Option<Click> {
     let mut click = None;
@@ -60,14 +63,20 @@ pub(super) fn show(
         ui.vertical(|ui| {
             ui.set_width(card_width);
             picture(ui);
-            ui.add(egui::Label::new(egui::RichText::new(title).strong()).wrap());
             let short_status = if status.starts_with("Platform recognised ·") {
                 "Platform recognised"
             } else {
                 status
             };
-            ui.add(egui::Label::new(short_status).wrap())
-                .on_hover_text(status);
+            let title_label = egui::Label::new(egui::RichText::new(title).strong());
+            let status_label = egui::Label::new(short_status);
+            if one_line {
+                ui.add(title_label.truncate()).on_hover_text(title);
+                ui.add(status_label.truncate()).on_hover_text(status);
+            } else {
+                ui.add(title_label.wrap());
+                ui.add(status_label.wrap()).on_hover_text(status);
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Details").clicked() {
                     click = Some(Click::Details);
@@ -125,6 +134,7 @@ mod tests {
                             "Solid Gold (a long title that needs its own line)",
                             "Platform recognised · from the folder name",
                             true,
+                            false,
                             |ui| {
                                 ui.allocate_space(egui::vec2(480.0, 180.0));
                             },
@@ -173,9 +183,17 @@ mod tests {
                     bottom = ui.max_rect().bottom();
                     cover = cover_height(ui, ui.available_height());
                     ui.horizontal(|ui| {
-                        show(ui, 240.0, "Solid Gold", "Ready to play", true, |ui| {
-                            ui.allocate_space(egui::vec2(240.0, cover));
-                        });
+                        show(
+                            ui,
+                            240.0,
+                            "Ninja JaJaMaru - The Legend of the Golden Castle (USA, Europe)",
+                            "Identified · not yet checked for play in this window",
+                            true,
+                            cover < COVER_HEIGHT,
+                            |ui| {
+                                ui.allocate_space(egui::vec2(240.0, cover));
+                            },
+                        );
                     });
                 });
             },
