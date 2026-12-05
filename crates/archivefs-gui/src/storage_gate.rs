@@ -232,7 +232,11 @@ pub(crate) fn refusal_text(result: &ProbeResult) -> (&'static str, &'static str)
 /// seconds at most). Every launch route goes through this, whichever page
 /// its button is on.
 pub(crate) fn before_launch(path: &Path) -> Result<(), String> {
-    let result = watch().probe_waiting(path, FRESH_FOR_LAUNCH);
+    before_launch_on(watch(), path)
+}
+
+fn before_launch_on(watch: &StorageWatch, path: &Path) -> Result<(), String> {
+    let result = watch.probe_waiting(path, FRESH_FOR_LAUNCH);
     if result.availability.playable() {
         return Ok(());
     }
@@ -246,3 +250,129 @@ pub(crate) fn before_launch_io(path: &Path) -> std::io::Result<()> {
 }
 
 const FRESH_FOR_LAUNCH: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archivefs_core::save_library::storage::{Place, Storage};
+    use archivefs_core::source_availability::{Availability, SourceProber};
+    use std::time::Duration;
+
+    /// A watch whose every path is on one remote mount, and whose reader
+    /// cannot be started: a launch that asked the storage anything would
+    /// be told so, not given the remembered answer.
+    fn remote_watch() -> StorageWatch {
+        StorageWatch::new(
+            SourceProber::new("/nonexistent/emuwiz-reader".into(), Vec::new()).with_own_ledger(),
+            Arc::new(|_: &Path| Place {
+                storage: Storage::Remote,
+                mount_id: Some(7),
+                absent: false,
+                through_link: false,
+            }),
+        )
+    }
+
+    fn answer(availability: Availability) -> ProbeResult {
+        ProbeResult {
+            availability,
+            storage: Storage::Remote,
+            elapsed: Duration::from_secs(3),
+            bytes_read: 0,
+            reader_ended: true,
+            detail: "The storage did not answer.".into(),
+        }
+    }
+
+    #[test]
+    fn a_launch_on_storage_known_not_to_answer_is_refused_and_starts_no_reader() {
+        let watch = remote_watch();
+        let game = Path::new("/remote/games/stalled.d64");
+        watch.note_probe(game, &answer(Availability::Unavailable));
+        let refused = before_launch_on(&watch, game).unwrap_err();
+        assert!(refused.starts_with("Not available right now."), "{refused}");
+        assert_eq!(watch.readers(), 0);
+        // Still refused, and still nothing started, however often pressed.
+        for _ in 0..5 {
+            assert!(before_launch_on(&watch, game).is_err());
+        }
+        assert_eq!(watch.readers(), 0);
+    }
+
+    #[test]
+    fn a_launch_on_storage_that_just_answered_goes_ahead_without_asking_again() {
+        let watch = remote_watch();
+        let game = Path::new("/remote/games/healthy.d64");
+        watch.note_probe(game, &answer(Availability::Available));
+        assert_eq!(before_launch_on(&watch, game), Ok(()));
+        watch.note_probe(game, &answer(Availability::Slow));
+        assert_eq!(before_launch_on(&watch, game), Ok(()));
+        watch.note_probe(game, &answer(Availability::AgedOut));
+        assert!(before_launch_on(&watch, game).is_err());
+    }
+
+    /// Every worker that starts an emulator asks the storage first. Read
+    /// from the source: a behavioural test would have to start each
+    /// emulator. A function in these files that starts a thread and puts a
+    /// launch into a `Starting` stage must call `before_launch`.
+    #[test]
+    fn every_launch_worker_asks_the_storage_first() {
+        let files = [
+            (
+                "launch_readiness_page.rs",
+                include_str!("launch_readiness_page.rs"),
+            ),
+            (
+                "launch_readiness_page/pcsx2_cheats.rs",
+                include_str!("launch_readiness_page/pcsx2_cheats.rs"),
+            ),
+            (
+                "launch_readiness_page/vice/trainers.rs",
+                include_str!("launch_readiness_page/vice/trainers.rs"),
+            ),
+            (
+                "launch_readiness_page/scummvm_profile.rs",
+                include_str!("launch_readiness_page/scummvm_profile.rs"),
+            ),
+        ];
+        let mut workers = 0;
+        for (name, source) in files {
+            for function in functions(source) {
+                let starts_a_launch = function.contains("thread::spawn(")
+                    && (function.contains("Starting(receiver)")
+                        || function.contains("Starting { receiver }")
+                        || function.contains("StartingCheats { receiver }")
+                        || function.contains("fn start_with_profile("));
+                if !starts_a_launch {
+                    continue;
+                }
+                workers += 1;
+                let head = function.lines().next().unwrap_or_default().trim();
+                assert!(
+                    function.contains("storage_gate::before_launch"),
+                    "{name}: `{head}` starts a launch without asking the storage first"
+                );
+            }
+        }
+        // Fewer would mean this test no longer finds the workers.
+        assert!(workers >= 12, "found only {workers} launch workers");
+    }
+
+    /// The text of each function, split at lines that begin one.
+    fn functions(source: &str) -> Vec<String> {
+        let mut functions = vec![String::new()];
+        for line in source.lines() {
+            let trimmed = line.trim_start();
+            let begins = ["fn ", "pub fn ", "pub(crate) fn ", "pub(super) fn "]
+                .iter()
+                .any(|start| trimmed.starts_with(start));
+            if begins {
+                functions.push(String::new());
+            }
+            let function = functions.last_mut().expect("never empty");
+            function.push_str(line);
+            function.push('\n');
+        }
+        functions
+    }
+}
