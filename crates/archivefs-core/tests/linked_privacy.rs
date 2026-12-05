@@ -11,7 +11,7 @@ use archivefs_core::game_identity::{
 };
 use archivefs_core::identity_source::hashing::hash_file;
 use archivefs_core::safe_read::TrustedRoots;
-use archivefs_core::scan_links::{game_file_target, library_link_roots};
+use archivefs_core::scan_links::{game_file_target, library_link_roots, may_go_online};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -126,4 +126,37 @@ fn strict_identity_refuses_links_and_the_local_reading_works_and_says_where_the_
     // The link-aware roots are an explicit opt-in, never the default.
     assert!(library_link_roots(&l.source.join("Out.md")).allows_library_links());
     assert!(!TrustedRoots::none().allows_library_links());
+}
+
+#[test]
+fn the_one_online_check_decides_on_where_the_game_really_is() {
+    let l = library();
+    let sources = [l.source.clone()];
+    for (row, allowed) in [
+        ("Real.md", true),
+        ("In.md", true),
+        ("Out.md", false),
+        ("Nested.md", false),
+        ("sub/hop.md", false),
+        ("linked-folder/Private.md", false),
+        ("linked-folder", false),
+        ("Missing.md", false),
+    ] {
+        // A row that is simply absent is not a link and stays a row of its
+        // source; only the linked ones are decided by their target.
+        let expected = allowed || row == "Missing.md";
+        assert_eq!(
+            may_go_online(&l.source.join(row), &sources),
+            expected,
+            "{row}"
+        );
+    }
+    // A broken link and a loop are never allowed.
+    symlink(l.outside.join("gone.md"), l.source.join("Broken.md")).unwrap();
+    symlink(l.source.join("Loop.md"), l.source.join("Loop.md")).unwrap();
+    assert!(!may_go_online(&l.source.join("Broken.md"), &sources));
+    assert!(!may_go_online(&l.source.join("Loop.md"), &sources));
+    // A row of no configured folder is never allowed.
+    assert!(!may_go_online(&l.outside.join("Private.md"), &sources));
+    assert!(!may_go_online(&l.source.join("Real.md"), &[]));
 }
