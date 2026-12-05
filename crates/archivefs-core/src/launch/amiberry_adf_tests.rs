@@ -255,6 +255,35 @@ fn selection_prefers_the_profile_naming_the_disk_and_never_guesses() {
     assert_eq!(chosen.request.profile, naming);
 }
 
+/// What a stock Amiberry 8.5 leaves after Configurations > Save and Quit
+/// (measured 2026-12-05): its settings file `amiberry.conf` in the settings
+/// folder and the saved profile, which carries Amiberry's debugger port.
+#[test]
+fn a_profile_saved_from_amiberrys_own_window_is_chosen_beside_its_settings_file() {
+    let lab = lab();
+    let settings = lab.base.join("amiberry/amiberry.conf");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, "Quickstart=1\nread_config_descriptions=yes\n").unwrap();
+    let saved = lab.profile("MyA500.uae", &format!("{}gdb_port=2345\n", lab.plain()));
+
+    let mut installation = lab.installation(vec![saved.clone()]);
+    installation.global_config_path = Some(settings.clone());
+    let chosen = select_amiberry_adf_profile(&identity(), &lab.adf, &installation).unwrap();
+    assert_eq!(chosen.request.profile, saved);
+
+    // The settings file alone is no profile, and is not refused as one.
+    let mut none = lab.installation(Vec::new());
+    none.global_config_path = Some(settings);
+    let refusal = select_amiberry_adf_profile(&identity(), &lab.adf, &none).unwrap_err();
+    assert!(
+        refusal
+            .reason()
+            .starts_with("No Amiberry .uae profile was found"),
+        "{}",
+        refusal.reason()
+    );
+}
+
 #[test]
 fn a_kickstart_step_is_reported_when_no_profile_can_run() {
     let lab = lab();

@@ -403,11 +403,21 @@ pub struct AmiberryAdfLaunchRequest {
     pub unverified: bool,
 }
 
-/// The profile files a launch may use: per-game `configs/*.uae` and the
-/// root `amiberry.uae`/`amiberry.conf`.
+/// Amiberry's own settings file. It holds Amiberry's preferences (window,
+/// keys, folders), never an Amiga: it is not a profile to play a disk with.
+const AMIBERRY_SETTINGS_FILE: &str = "amiberry.conf";
+
+/// The profile files a launch may use: per-game `configs/*.uae`, the
+/// profiles saved from Amiberry's own window, and a root `amiberry.uae`.
+/// Not `amiberry.conf`: reviewed as a profile it was always refused, and its
+/// refusal ("setting names must use their exact lowercase spelling") was shown
+/// in place of the real profile's (#753 acceptance at 3e641d7c).
 fn profile_configs(profile: &AmigaProfile) -> Vec<PathBuf> {
     let mut configs = profile.profile_paths.clone();
-    configs.extend(profile.global_config_path.clone());
+    configs.extend(profile.global_config_path.clone().filter(|path| {
+        path.file_name()
+            .is_none_or(|name| name != AMIBERRY_SETTINGS_FILE)
+    }));
     configs.sort();
     configs.dedup();
     configs
