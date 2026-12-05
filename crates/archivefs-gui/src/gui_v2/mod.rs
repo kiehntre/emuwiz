@@ -541,7 +541,7 @@ pub(super) struct App {
     /// Where the person wanted to go while a Cheat Finder game runs: asked
     /// first ("Close the game window?").
     finder_leave: Option<FinderLeave>,
-    native_workflows: Option<native_workflows::NativeWorkflows>,
+    native_workflows: Option<Box<native_workflows::NativeWorkflows>>,
     /// Stage B: the cheats card on Game Details.
     game_cheats: game_cheats::GameCheats,
     environment: Option<environment::EnvironmentSnapshot>,
