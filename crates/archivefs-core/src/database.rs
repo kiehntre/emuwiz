@@ -4239,7 +4239,7 @@ fn system_time_to_unix_seconds(time: SystemTime) -> Option<i64> {
 
 /// The id for a new `archives` row: one no row has now and no kept record
 /// of a removed game still names. Every insert of a Library row uses it.
-fn reserve_new_archive_id(tx: &rusqlite::Transaction<'_>) -> Result<i64> {
+fn reserve_new_archive_id(tx: &Connection) -> Result<i64> {
     // Discovery ownership rows retain deleted IDs permanently. This
     // keeps delayed verification/metadata workers from targeting a
     // different record after selective Undo. Kept DAT evidence and
