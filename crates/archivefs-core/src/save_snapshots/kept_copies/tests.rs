@@ -1429,3 +1429,79 @@ fn a_running_emulator_keeps_only_the_kept_disks_it_could_be_playing() {
         assert_eq!(free(folder, "nothing"), None);
     }
 }
+
+/// A stand-in for `/proc` holding these processes (pid, name, command line).
+fn fake_proc(
+    dir: &Path,
+    name: &str,
+    processes: &[(&str, &str, &[u8])],
+) -> crate::memory_card_inventory::restore_guard::ProcScanQuiescence {
+    let root = dir.join(name);
+    fs::create_dir_all(&root).unwrap();
+    for (pid, comm, cmdline) in processes {
+        let base = root.join(pid);
+        fs::create_dir_all(base.join("fd")).unwrap();
+        fs::write(base.join("comm"), format!("{comm}\n")).unwrap();
+        fs::write(base.join("cmdline"), cmdline).unwrap();
+        fs::write(base.join("status"), "State:\tS (sleeping)\n").unwrap();
+    }
+    crate::memory_card_inventory::restore_guard::ProcScanQuiescence::with_root(root)
+}
+
+/// Review of #780: with the production process scan (over a stand-in
+/// `/proc`), an FS-UAE that runs WITHOUT the kept Amiga disk open refuses
+/// its Backup, restore preview, Restore and Undo and leaves it unchanged;
+/// once FS-UAE has gone, each works. A Commodore disk is not held up.
+#[test]
+fn fs_uae_running_without_the_kept_disk_open_still_refuses_until_it_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let folders = Folders {
+        copies: data.join("game-working"),
+        snapshots: data.join("snapshots"),
+        journals: data.join("kept-copy-restores"),
+        status: data.join("kept-copy-backups"),
+        destination: None,
+        automatic: true,
+        keep: 3,
+    };
+    fs::create_dir_all(&data).unwrap();
+    let kept = |name: &str| {
+        let game = dir.path().join(name);
+        fs::write(&game, b"the game as it came").unwrap();
+        play(&folders, &game).unwrap()
+    };
+    let amiga = kept("Amiga Game.adf");
+    let commodore = kept("Commodore Game.d64");
+    let folder = amiga.parent().unwrap().to_path_buf();
+    let gone = fake_proc(dir.path(), "gone", &[("30", "bash", b"bash\0")]);
+    let running = fake_proc(
+        dir.path(),
+        "running",
+        &[("31", "fs-uae", b"/usr/bin/fs-uae\0--fullscreen=0\0")],
+    );
+
+    fs::write(&amiga, b"good progress").unwrap();
+    let backup = back_up(&folders, &folder, &gone).unwrap().snapshot;
+    fs::write(&amiga, b"later progress").unwrap();
+
+    // Running, the disk in no drive: nothing is copied or put back.
+    let refused = back_up(&folders, &folder, &running).unwrap_err();
+    assert!(refused.contains("FS-UAE is running"), "{refused}");
+    assert!(!preview(&folders, &backup, &running).is_ok_and(|p| p.ready()));
+    let reviewed = preview(&folders, &backup, &gone).unwrap();
+    assert!(reviewed.ready(), "{:?}", reviewed.refusals);
+    restore(&folders, &backup, &reviewed, &running).unwrap_err();
+    assert_eq!(fs::read(&amiga).unwrap(), b"later progress");
+    // Another system's kept disk is not FS-UAE's to hold.
+    back_up(&folders, commodore.parent().unwrap(), &running).unwrap();
+
+    // Gone: Restore works; Undo is refused while it runs again, then works.
+    let reviewed = preview(&folders, &backup, &gone).unwrap();
+    let journal = restore(&folders, &backup, &reviewed, &gone).unwrap();
+    assert_eq!(fs::read(&amiga).unwrap(), b"good progress");
+    assert!(undo(&journal, &running).is_err());
+    assert_eq!(fs::read(&amiga).unwrap(), b"good progress");
+    undo(&journal, &gone).unwrap();
+    assert_eq!(fs::read(&amiga).unwrap(), b"later progress");
+}

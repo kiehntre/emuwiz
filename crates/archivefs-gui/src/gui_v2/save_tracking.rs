@@ -23,8 +23,16 @@ pub(super) struct State {
 
 #[derive(Clone, Debug)]
 pub(super) enum Job {
-    Confirm { session: String, save: PathBuf },
-    Withdraw { id: String },
+    Confirm {
+        session: String,
+        save: PathBuf,
+    },
+    Withdraw {
+        id: String,
+    },
+    /// The person's game choices for states matched by file name, written
+    /// whole to their small private file.
+    RememberStateChoices(archivefs_core::save_library::state_names::Associations),
 }
 
 /// Worker: nothing here touches the save except the verified backup the
@@ -39,6 +47,13 @@ pub(super) fn run(job: Job) -> Result<String, String> {
                     done.backup_snapshot
                 )
             })
+        }
+        Job::RememberStateChoices(names) => {
+            archivefs_core::save_library::state_names::default_path()
+                .map_err(|e| e.to_string())
+                .and_then(|path| names.save(&path))
+                .map(|()| "Your choice of game is remembered. No save was changed.".into())
+                .map_err(|why| format!("Your choice could not be remembered: {why}"))
         }
         Job::Withdraw { id } => archivefs_core::sram_provenance::withdraw_adoption(&id).map(|()| {
             "Your confirmation was taken back. The save and its backup were not changed.".into()

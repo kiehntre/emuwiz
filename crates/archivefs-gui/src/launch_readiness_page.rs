@@ -2645,6 +2645,44 @@ pub(crate) struct RetroArchLaunchState {
     state_recorder: Option<StateRecorder>,
 }
 
+/// Hands an ended run to the one worker that records its save states
+/// (review of #780: never a new thread per run). Runs are recorded one at a
+/// time, in order; at most [`MAX_WAITING_RUNS`] wait, and a run that does not
+/// fit is left unrecorded (its states are then simply Unknown, as when
+/// nothing was recorded). The worker ends with the program.
+#[cfg(not(test))]
+fn record_states_of(
+    run: archivefs_core::save_library::state_origin::RetroArchRun,
+    profile: archivefs_core::emulator_environment::retroarch::ProfileRef,
+) {
+    use archivefs_core::emulator_environment::retroarch::ProfileRef;
+    use archivefs_core::save_library::state_origin::{self, RetroArchRun};
+    use std::sync::{OnceLock, mpsc};
+    const MAX_WAITING_RUNS: usize = 8;
+    static WORKER: OnceLock<Option<mpsc::SyncSender<(RetroArchRun, ProfileRef)>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (send, receive) = mpsc::sync_channel::<(RetroArchRun, ProfileRef)>(MAX_WAITING_RUNS);
+        std::thread::Builder::new()
+            .name("state-origin-recorder".into())
+            .spawn(move || {
+                for (run, profile) in receive {
+                    if let (Ok(root), Ok(folder)) = (
+                        state_origin::default_record_root(),
+                        state_origin::retroarch_state_folder(profile),
+                    ) {
+                        let _ =
+                            state_origin::record_retroarch_run(&root, &run, &folder, unix_now());
+                    }
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    if let Some(worker) = worker {
+        let _ = worker.try_send((run, profile));
+    }
+}
+
 /// Called once with each ended RetroArch run EmuWiz launched.
 pub(crate) type StateRecorder =
     std::sync::Arc<dyn Fn(archivefs_core::save_library::state_origin::RetroArchRun) + Send + Sync>;
@@ -2679,19 +2717,7 @@ impl RetroArchLaunchState {
         match &self.state_recorder {
             Some(record) => record(run),
             #[cfg(not(test))]
-            None => {
-                let profile = facts.profile;
-                std::thread::spawn(move || {
-                    use archivefs_core::save_library::state_origin;
-                    if let (Ok(root), Ok(folder)) = (
-                        state_origin::default_record_root(),
-                        state_origin::retroarch_state_folder(profile),
-                    ) {
-                        let _ =
-                            state_origin::record_retroarch_run(&root, &run, &folder, unix_now());
-                    }
-                });
-            }
+            None => record_states_of(run, facts.profile),
             #[cfg(test)]
             None => {}
         }
