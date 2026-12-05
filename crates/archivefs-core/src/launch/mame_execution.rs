@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(command.arguments[0], std::ffi::OsString::from("-rompath"));
         assert_eq!(
             command.arguments[1],
-            crate::arcade_mame_routing::rompath_argument(&library, &[store.clone()])
+            crate::arcade_mame_routing::rompath_argument(&library, std::slice::from_ref(&store))
         );
         assert_eq!(command.arguments[2], std::ffi::OsString::from("test;set"));
         assert_eq!(std::fs::read(&real).unwrap(), before);

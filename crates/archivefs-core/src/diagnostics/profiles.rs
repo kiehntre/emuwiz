@@ -3802,10 +3802,22 @@ mod tests {
             findings[0].measurements.get("windows_exe_present"),
             Some(&Measurement::Flag(false))
         );
+        // Task 4 (Xenia installation binding): the program is no longer
+        // looked for by name only; the person can choose it, so the finding
+        // says where.
         assert!(
             findings[0]
                 .explanation
-                .contains("no native Linux Xenia executable")
+                .contains("no Xenia program was found beside its settings"),
+            "{}",
+            findings[0].explanation
+        );
+        assert!(
+            findings[0]
+                .explanation
+                .contains("Choose your Xenia program"),
+            "{}",
+            findings[0].explanation
         );
     }
 
