@@ -261,6 +261,9 @@ pub use archive_member_resolver::{
 };
 
 pub mod archive_mount_stage;
+/// Header-only choice of how a game inside an archive is played, and the
+/// readers that fetch each source byte at most once.
+pub mod archive_play_route;
 /// Floppy sets of home-computer games inside archives.
 pub mod floppy_set_stage;
 pub mod game_identity;
@@ -349,6 +352,13 @@ pub mod publisher_profile;
 pub mod setup_portability;
 /// Generic, read-only contract for auditing and planning source-root changes.
 pub mod source_root_migration;
+
+/// Read-only view of Ratarmount collections mounted by something other than
+/// EmuWiz (systemd units, scripts): found in the mount table, never changed.
+pub mod external_collections;
+/// Bounded "can this game file's data be had right now" probe, in a child
+/// process that is stopped at its deadline.
+pub mod source_availability;
 
 /// Read-only conversion-tool capability inventory and per-item eligibility.
 pub mod storage_conversion;

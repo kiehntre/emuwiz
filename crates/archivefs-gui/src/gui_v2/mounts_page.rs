@@ -21,6 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+use archivefs_core::external_collections::{self, ExternalCollection};
+use archivefs_core::source_availability::{Availability, ProbeResult};
 use archivefs_core::{ArchiveRecord, MountState};
 use eframe::egui::{self, RichText};
 
@@ -47,7 +49,18 @@ pub(super) enum MountsTab {
     #[default]
     Choose,
     Active,
+    /// Collections kept mounted by something other than EmuWiz. Shown only.
+    Outside,
 }
+
+pub(super) const OUTSIDE_NOTE: &str = "These archive collections are kept mounted by something other than EmuWiz, such as a system service. EmuWiz shows whether each one is answering and never mounts, unmounts or changes them.";
+
+/// A collection and whether its mount answered when last looked at.
+type OutsideRow = (ExternalCollection, ProbeResult);
+
+/// The prober every "Check again" uses.
+static OUTSIDE_PROBER: std::sync::LazyLock<archivefs_core::source_availability::SourceProber> =
+    std::sync::LazyLock::new(archivefs_core::source_availability::SourceProber::live);
 
 /// The one confirmation open at a time.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +137,9 @@ pub(super) struct Workers {
     pub mount_all: fn(Vec<MountAllItem>, &AtomicBool, &mut dyn FnMut(MountAllEvent)),
     pub unmount_all: fn(Vec<UnmountAllItem>, bool, &AtomicBool, &mut dyn FnMut(UnmountAllEvent)),
     pub single: fn(ArchiveAction, PathBuf, bool) -> OperationResult,
+    /// Collections mounted outside EmuWiz's own mount folder, each with one
+    /// bounded look at its folder. Changes nothing.
+    pub outside: fn(Option<PathBuf>) -> Vec<OutsideRow>,
 }
 
 impl Workers {
@@ -146,6 +162,30 @@ impl Workers {
                 crate::mount_operation_controller::perform_archive_action(
                     action, &path, cleanup, progress,
                 )
+            },
+            outside: |own_root| {
+                let own: Vec<&Path> = own_root.as_deref().into_iter().collect();
+                let found = external_collections::external_collections(&own);
+                // One prober for every look: its readers count against the
+                // same per-mount caps as the cards' checks do.
+                let prober = &*OUTSIDE_PROBER;
+                // Side by side: one silent mount never holds up the others.
+                std::thread::scope(|scope| {
+                    let looks: Vec<_> = found
+                        .iter()
+                        .map(|collection| {
+                            scope.spawn(move || {
+                                external_collections::collection_health(collection, prober)
+                            })
+                        })
+                        .collect();
+                    found
+                        .iter()
+                        .cloned()
+                        .zip(looks)
+                        .filter_map(|(collection, look)| Some((collection, look.join().ok()?)))
+                        .collect()
+                })
             },
         }
     }
@@ -172,6 +212,9 @@ pub(super) struct MountsState {
     pub(super) recent: Vec<String>,
     /// A confirmation just opened: its Cancel takes keyboard focus once.
     focus_cancel: bool,
+    /// Collections mounted outside EmuWiz, as last looked at.
+    pub(super) outside: Option<Vec<OutsideRow>>,
+    outside_loading: Option<Receiver<Vec<OutsideRow>>>,
 }
 
 impl Default for MountsState {
@@ -194,6 +237,8 @@ impl Default for MountsState {
             lazy_offers: HashSet::new(),
             recent: Vec::new(),
             focus_cancel: false,
+            outside: None,
+            outside_loading: None,
         }
     }
 }
@@ -383,6 +428,24 @@ impl MountsState {
         let context = context.clone();
         crate::gui_v2::backend::spawn_worker(move || {
             let _ = sender.send((workers.load)());
+            context.request_repaint();
+        });
+    }
+
+    /// Looks at the collections mounted outside EmuWiz again, off this
+    /// thread. Only ever reads the mount table and each mount's own folder.
+    pub(super) fn refresh_outside(&mut self, context: &egui::Context) {
+        let Some(workers) = self.workers else {
+            return;
+        };
+        if self.outside_loading.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        self.outside_loading = Some(receiver);
+        let (context, own_root) = (context.clone(), self.mount_root.clone());
+        crate::gui_v2::backend::spawn_worker(move || {
+            let _ = sender.send((workers.outside)(own_root));
             context.request_repaint();
         });
     }
@@ -685,6 +748,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut MountsState) -> Option<PageReq
     if running_view(ui, state) {
         return None;
     }
+    if state.tab == MountsTab::Outside {
+        outside_view(ui, state);
+        return None;
+    }
     if let Some(finished) = state.finished.clone() {
         if let Some(found) = result_view(ui, state, &finished) {
             request = Some(found);
@@ -713,6 +780,8 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut MountsState) -> Option<PageReq
     let found = match state.tab {
         MountsTab::Choose => choose_view(ui, state),
         MountsTab::Active => active_view(ui, state),
+        // Drawn above, before the archive list is needed.
+        MountsTab::Outside => None,
     };
     request = request.or(found);
     request.or_else(|| dialogs(ui.ctx(), state))
@@ -724,6 +793,13 @@ fn tabs(ui: &mut egui::Ui, state: &mut MountsState) {
         for (tab, label) in [
             (MountsTab::Choose, "Choose archives".to_string()),
             (MountsTab::Active, format!("Active mounts ({active})")),
+            (
+                MountsTab::Outside,
+                match &state.outside {
+                    Some(found) => format!("Other collections ({})", found.len()),
+                    None => "Other collections".to_string(),
+                },
+            ),
         ] {
             if ui
                 .add(egui::Button::selectable(state.tab == tab, label))
@@ -1581,6 +1657,98 @@ fn dialogs(context: &egui::Context, state: &mut MountsState) -> Option<PageReque
     job.map(PageRequest::Run)
 }
 
+/// Collections something else keeps mounted: where each is and whether it is
+/// answering. There is nothing here that changes a mount.
+fn outside_view(ui: &mut egui::Ui, state: &mut MountsState) {
+    if let Some(found) =
+        state
+            .outside_loading
+            .as_ref()
+            .and_then(|loading| match loading.try_recv() {
+                Ok(found) => Some(found),
+                Err(TryRecvError::Disconnected) => Some(Vec::new()),
+                Err(TryRecvError::Empty) => None,
+            })
+    {
+        state.outside = Some(found);
+        state.outside_loading = None;
+    }
+    if state.outside.is_none() {
+        state.refresh_outside(ui.ctx());
+    }
+    ui.add(egui::Label::new(RichText::new(OUTSIDE_NOTE).color(theme::SECONDARY_TEXT)).wrap());
+    ui.add_space(theme::SPACE_SM);
+    let looking = state.outside_loading.is_some();
+    ui.horizontal_wrapped(|ui| {
+        if looking {
+            ui.spinner();
+            ui.label("Looking at the mounted collections…");
+        } else if widgets::action_button(ui, "Check again", ActionStyle::Secondary, true).clicked()
+        {
+            state.refresh_outside(ui.ctx());
+        }
+    });
+    ui.add_space(theme::SPACE_SM);
+    let Some(found) = &state.outside else {
+        return;
+    };
+    if found.is_empty() {
+        ui.label("No archive collections are mounted outside EmuWiz right now.");
+        return;
+    }
+    for (collection, health) in found {
+        row_frame(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(collection.mount_point.display().to_string()).strong());
+                widgets::status_badge(
+                    ui,
+                    external_collections::health_label(health),
+                    outside_tone(health.availability),
+                );
+            });
+            ui.label(
+                RichText::new(outside_detail(collection, health))
+                    .size(theme::METADATA_SIZE)
+                    .color(theme::SECONDARY_TEXT),
+            );
+        });
+    }
+}
+
+fn outside_tone(availability: Availability) -> StatusTone {
+    match availability {
+        Availability::Available => StatusTone::Success,
+        Availability::Slow => StatusTone::Info,
+        Availability::Unavailable | Availability::AgedOut | Availability::NotChecked => {
+            StatusTone::Warning
+        }
+    }
+}
+
+/// What a row says under the place: how it is mounted and whether its
+/// folder answered. Only the folder is looked at, which Ratarmount answers
+/// from its index, so an answer says nothing about any game kept there.
+fn outside_detail(collection: &ExternalCollection, health: &ProbeResult) -> String {
+    let mounted = if collection.read_only {
+        "Mounted read-only outside EmuWiz."
+    } else {
+        "Mounted outside EmuWiz."
+    };
+    if health.availability.playable() {
+        format!(
+            "{mounted} Its folder answered. Each game kept here is still checked when you press Play."
+        )
+    } else if health.availability == Availability::NotChecked {
+        format!(
+            "{mounted} Not checked this time: earlier checks of it have not ended yet. Check again in a little while."
+        )
+    } else {
+        format!(
+            "{mounted} It did not answer within a few seconds, so games kept here cannot be started for now. EmuWiz did not change it; whatever mounts it has to bring it back."
+        )
+    }
+}
+
 fn row_frame(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(blue::CARD_SURFACE_TOP)
@@ -1835,7 +2003,7 @@ mod tests {
         let context = egui::Context::default();
         crate::gui_v2::readable_style(&context);
         let mut state = pending(30);
-        for tab in [MountsTab::Choose, MountsTab::Active] {
+        for tab in [MountsTab::Choose, MountsTab::Active, MountsTab::Outside] {
             state.tab = tab;
             for width in [600.0, 1600.0] {
                 let mut request = None;
@@ -1862,5 +2030,82 @@ mod tests {
             }
         }
         assert!(!state.busy());
+        // The inert state never looked for outside collections either.
+        assert!(state.outside.is_none() && state.outside_loading.is_none());
+    }
+
+    fn outside_row(point: &str, availability: Availability) -> OutsideRow {
+        (
+            ExternalCollection {
+                mount_point: PathBuf::from(point),
+                read_only: true,
+            },
+            ProbeResult {
+                availability,
+                storage: archivefs_core::save_library::storage::Storage::Remote,
+                elapsed: std::time::Duration::from_millis(3),
+                bytes_read: 0,
+                reader_ended: true,
+                detail: String::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn outside_collections_are_looked_at_off_the_thread_and_only_shown() {
+        fn silent(_: ArchiveAction, _: PathBuf, _: bool) -> OperationResult {
+            panic!("an outside collection is never mounted or unmounted")
+        }
+        let workers = Workers {
+            load: || Err("not used".into()),
+            mount_all: |_, _, _| panic!("never mounts"),
+            unmount_all: |_, _, _, _| panic!("never unmounts"),
+            single: silent,
+            outside: |own_root| {
+                assert_eq!(own_root, Some(PathBuf::from("/mnt/emuwiz")));
+                vec![
+                    outside_row("/mnt/games/psx/ratarmount", Availability::Available),
+                    outside_row("/mnt/games/saturn/ratarmount", Availability::Unavailable),
+                ]
+            },
+        };
+        let context = egui::Context::default();
+        crate::gui_v2::readable_style(&context);
+        let mut state = MountsState {
+            workers: Some(workers),
+            records: Some(Ok(Vec::new())),
+            mount_root: Some(PathBuf::from("/mnt/emuwiz")),
+            tab: MountsTab::Outside,
+            ..MountsState::default()
+        };
+        let draw = |state: &mut MountsState| {
+            let mut request = None;
+            let _ = context.run(Default::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    request = show(ui, state);
+                });
+            });
+            request
+        };
+        // The first frame asks, and returns without waiting for the answer.
+        assert_eq!(draw(&mut state), None);
+        assert!(state.outside_loading.is_some() || state.outside.is_some());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state.outside.is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert_eq!(draw(&mut state), None);
+        }
+        let found = state.outside.clone().expect("the answer arrived");
+        assert_eq!(found.len(), 2);
+        // Showing them offers nothing that changes a mount.
+        assert_eq!(draw(&mut state), None);
+        assert!(!state.busy() && state.confirm.is_none() && state.queue.is_empty());
+        let answering = outside_detail(&found[0].0, &found[0].1);
+        assert!(answering.contains("Its folder answered"), "{answering}");
+        assert!(!answering.contains("can be played"));
+        let silent = outside_detail(&found[1].0, &found[1].1);
+        assert!(silent.contains("did not answer") && silent.contains("did not change it"));
+        assert_eq!(outside_tone(Availability::AgedOut), StatusTone::Warning);
+        assert_eq!(outside_tone(Availability::NotChecked), StatusTone::Warning);
     }
 }

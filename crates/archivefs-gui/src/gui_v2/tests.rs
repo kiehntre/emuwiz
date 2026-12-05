@@ -96,6 +96,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         saved_recheck: Default::default(),
         scan_pause: Default::default(),
         auto_identify: Default::default(),
+        dat_auto_update: Default::default(),
         folder_check: Default::default(),
         hasheous_check: Default::default(),
         indices: Vec::new(),
