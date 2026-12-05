@@ -149,12 +149,32 @@ pub fn preflight_amiberry_launch(
         AmiberryLaunchPreflightErrorKind::ProfileDrift,
         "Amiberry profile",
     )?;
-    checked_file(
-        &request.selected_content,
-        request.content_identity,
-        AmiberryLaunchPreflightErrorKind::ContentDrift,
-        "selected Amiga media",
-    )?;
+    // Media reached through a library link (the file itself, or a linked
+    // folder above it) is bound to the opened target through the shared link
+    // gate; the profile still names the row path. Only the game media goes
+    // through here: the executable, profile and Kickstart stay strict.
+    match crate::launch::linked_content::linked_file_identity(&request.selected_content) {
+        Some(linked) => {
+            let current = linked.map_err(|detail| {
+                error(
+                    AmiberryLaunchPreflightErrorKind::ContentUnavailable,
+                    format!("selected Amiga media is unavailable: {detail}"),
+                )
+            })?;
+            if current != request.content_identity {
+                return Err(error(
+                    AmiberryLaunchPreflightErrorKind::ContentDrift,
+                    "selected Amiga media changed since authorization",
+                ));
+            }
+        }
+        None => checked_file(
+            &request.selected_content,
+            request.content_identity,
+            AmiberryLaunchPreflightErrorKind::ContentDrift,
+            "selected Amiga media",
+        )?,
+    }
     check_kickstart(&request.kickstart_evidence, current_kickstart)?;
 
     if request.machine_model.trim().is_empty()
@@ -379,6 +399,58 @@ mod tests {
             let _ = process.poll();
         }
         assert!(process.poll().unwrap().status.as_ref().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_library_link_to_the_disk_launches_and_a_broken_one_is_refused() {
+        let mut fixture = Fixture::new();
+        let real = fixture.request.selected_content.clone();
+        let library = fixture.root.join("library");
+        fs::create_dir(&library).unwrap();
+        let link = library.join("disk one.adf");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let before = fs::read(&real).unwrap();
+        // The profile names the row (link) path, so that is the path
+        // Amiberry opens; the bound identity is the file it leads to.
+        fixture.request.selected_content = link.clone();
+        fixture.request.content_identity =
+            crate::launch::linked_content::linked_file_identity(&link)
+                .expect("the row is a link")
+                .expect("the link is usable");
+        fixture.machine.floppy_mounts = vec![link.clone()];
+        let command = preflight_amiberry_launch(
+            &fixture.request,
+            &fixture.identity,
+            &fixture.machine,
+            &fixture.kickstart,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            command.arguments,
+            vec![
+                OsString::from("--config"),
+                fixture.request.profile.clone().into_os_string()
+            ]
+        );
+        assert_eq!(command.working_directory, Some(library));
+        assert_eq!(fs::read(&real).unwrap(), before);
+        // The link leads nowhere: refused with the cause.
+        fs::remove_file(&real).unwrap();
+        let error = preflight_amiberry_launch(
+            &fixture.request,
+            &fixture.identity,
+            &fixture.machine,
+            &fixture.kickstart,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            AmiberryLaunchPreflightErrorKind::ContentUnavailable
+        );
+        assert!(error.detail.contains("not there"), "{}", error.detail);
     }
 
     #[test]
