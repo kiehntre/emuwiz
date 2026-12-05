@@ -151,6 +151,7 @@ fn response_with_sources(pairs: Vec<(String, SignatureResult)>) -> HashLookupRes
         }),
         signature: None,
         signatures: Some(signatures),
+        ..Default::default()
     }
 }
 

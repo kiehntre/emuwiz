@@ -54,7 +54,7 @@ impl App {
             .ok_or("This game is no longer in the current library.")?;
         let workflows = self
             .native_workflows
-            .get_or_insert_with(|| NativeWorkflows::new(ctx.clone()));
+            .get_or_insert_with(|| Box::new(NativeWorkflows::new(ctx.clone())));
         if revalidate {
             workflows.revalidate_retroarch(ctx);
         }

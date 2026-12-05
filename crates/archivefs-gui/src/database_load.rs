@@ -285,7 +285,17 @@ pub(crate) fn load_database_snapshot_at(
         });
     }
     if !health.migrations_current {
-        return Err(classify_unhealthy_database(health));
+        // A library made by a newer EmuWiz that says this one can read it
+        // is shown read-only; the core refuses every write-capable open of
+        // it. Otherwise the core's own words say why it cannot be read.
+        let newer = health.database_opens
+            && health.error.is_none()
+            && health
+                .schema_version
+                .is_some_and(|version| version > latest_schema_version());
+        if !newer {
+            return Err(classify_unhealthy_database(health));
+        }
     }
 
     let database =

@@ -1021,10 +1021,14 @@ fn consult_crash_source(
 }
 
 pub struct SessionJournal {
+    /// The save-continuity folder (holds the play-history switch).
+    root: PathBuf,
     dir: PathBuf,
     /// One empty file per session that is not over yet, named like its
     /// record: what routine bookkeeping looks at, instead of every record
-    /// ever written. The records themselves are never moved or removed.
+    /// ever written. Records are removed only by play history's clearing
+    /// and bound (`super::play_history`), never while open and never the
+    /// last finished session save safety decides from.
     open_dir: PathBuf,
     device_id: String,
     /// Where fatal terminations are looked up. Never knows, by default.
@@ -1187,6 +1191,7 @@ impl SessionJournal {
             .create(&open_dir)
             .map_err(|error| super::io("cannot create", &open_dir, error))?;
         Ok(Self {
+            root: root.to_path_buf(),
             dir,
             open_dir,
             device_id: device_id.to_string(),
@@ -1198,6 +1203,11 @@ impl SessionJournal {
     pub fn with_crash_source(mut self, crash: Box<dyn CrashSource>) -> Self {
         self.crash = crash;
         self
+    }
+
+    /// The name of a record's file in `sessions/`.
+    pub fn record_file_name(record: &SessionRecord) -> String {
+        Self::file_name(record)
     }
 
     fn file_name(record: &SessionRecord) -> String {
@@ -1231,6 +1241,9 @@ impl SessionJournal {
             .flatten()
             .filter_map(|entry| entry.file_name().into_string().ok())
             .filter(|name| name.ends_with(".json"))
+            // A dot name is never a record: a staged copy play history left
+            // (".clearing-…") sorts first and must never be taken for one.
+            .filter(|name| !name.starts_with('.'))
             .collect();
         names.sort();
         names
@@ -1297,8 +1310,19 @@ impl SessionJournal {
         super::write_state_file(&path, &text)?;
         if !Self::is_open(record) {
             let _ = fs::remove_file(&listed);
+            // A session is over: what play history does not keep goes now
+            // (with history off, everything but the save-safety records).
+            self.trim_history();
         }
         Ok(())
+    }
+
+    /// Play history's bound and switch, applied best-effort: a failure is
+    /// noted and never fails the launch or the record just written.
+    fn trim_history(&self) {
+        if let Err(error) = super::play_history::PlayHistory::at(&self.root).trim() {
+            log::warn!("play history could not be trimmed: {error}");
+        }
     }
 
     /// Step 1: a launch was asked for.
@@ -1308,6 +1332,8 @@ impl SessionJournal {
         launch: SessionLaunch,
         saves_before: Vec<SaveMark>,
     ) -> Result<SessionRecord, ContinuityError> {
+        // Recorded whether play history is on or off: save safety reads
+        // these records. Play history decides only what is kept afterwards.
         let clock = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
@@ -2001,7 +2027,25 @@ pub fn read_recorded_sessions(root: &Path, limit: usize) -> Vec<SessionRecord> {
     read_records(&root.join("sessions"), limit)
 }
 
+/// As [`read_recorded_sessions`], reading only records whose file name
+/// `wanted` accepts (play history's visibility rules).
+pub(crate) fn read_recorded_sessions_named(
+    root: &Path,
+    limit: usize,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Vec<SessionRecord> {
+    read_records_named(&root.join("sessions"), limit, wanted)
+}
+
 fn read_records(dir: &Path, limit: usize) -> Vec<SessionRecord> {
+    read_records_named(dir, limit, &|_| true)
+}
+
+fn read_records_named(
+    dir: &Path,
+    limit: usize,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Vec<SessionRecord> {
     {
         let mut names: Vec<PathBuf> = fs::read_dir(dir)
             .into_iter()
@@ -2009,6 +2053,13 @@ fn read_records(dir: &Path, limit: usize) -> Vec<SessionRecord> {
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            // A dot name is never a record: play history's staged copies
+            // (".clearing-…") must not be read as sessions.
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| !name.starts_with('.') && wanted(name))
+            })
             .collect();
         names.sort();
         names

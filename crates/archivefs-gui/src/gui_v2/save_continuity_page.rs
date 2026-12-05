@@ -10,9 +10,18 @@
 //!
 //! The page reads and never writes: it does not settle open sessions, take
 //! snapshots, restore anything or create the folder it reads.
+//!
+//! Sessions follow play history's rule for games
+//! ([`archivefs_core::save_continuity::play_history::TitleVisibility`]):
+//! while play history is off, or after it was cleared, a kept session shows
+//! only its emulator and what it means for save safety, never its game,
+//! unless it is still running or needs attention.
 
 use super::guidance::GuidanceCategory;
 use crate::ui::components::{self as widgets, ActionStyle, StatusTone};
+use archivefs_core::save_continuity::play_history::{
+    PlayHistory, held_snapshots, recovery_available, safety_outcome,
+};
 use archivefs_core::save_continuity::session::{
     SaveChange, SaveTracking, SessionEnd, SessionRecord, SessionState, read_recorded_sessions,
 };
@@ -27,8 +36,25 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 const SESSIONS_SHOWN: usize = 50;
 
 pub(super) struct Loaded {
-    pub sessions: Vec<SessionRecord>,
+    pub sessions: Vec<ShownSession>,
     pub saves: Vec<Timeline>,
+}
+
+/// One recorded session and how much of it may be shown.
+pub(super) struct ShownSession {
+    pub record: SessionRecord,
+    /// Its game may be shown (see the module notes).
+    pub game_shown: bool,
+    /// A snapshot taken for it is still kept.
+    pub recovery_available: bool,
+}
+
+impl std::ops::Deref for ShownSession {
+    type Target = SessionRecord;
+
+    fn deref(&self) -> &SessionRecord {
+        &self.record
+    }
 }
 
 #[derive(Default)]
@@ -99,11 +125,52 @@ impl State {
 /// Reads what is recorded under `root`. Creates and changes nothing; a
 /// folder that does not exist yet is simply nothing recorded.
 pub(super) fn load(root: &Path) -> Loaded {
+    let store = SnapshotStore::open_existing(root).ok();
+    let held = held_snapshots(store.as_ref());
+    let sessions = read_recorded_sessions(root, SESSIONS_SHOWN);
+    let shown = PlayHistory::at(root)
+        .title_visibility()
+        .games_shown(&sessions);
     Loaded {
-        sessions: read_recorded_sessions(root, SESSIONS_SHOWN),
-        saves: SnapshotStore::open_existing(root)
-            .map(|store| timelines(&store))
-            .unwrap_or_default(),
+        sessions: sessions
+            .into_iter()
+            .zip(shown)
+            .map(|(record, game_shown)| ShownSession {
+                game_shown,
+                recovery_available: recovery_available(&record, &held),
+                record,
+            })
+            .collect(),
+        saves: store.as_ref().map(timelines).unwrap_or_default(),
+    }
+}
+
+/// Everything shown for a session whose game is not shown: its emulator,
+/// what it means for save safety, and whether recovery is available.
+/// Never its game, content, save names or notes.
+pub(super) fn safety_card(session: &ShownSession) -> (String, String, StatusTone, Vec<String>) {
+    let outcome = safety_outcome(session);
+    let tone = match outcome {
+        "Shut down cleanly" => StatusTone::Success,
+        "Ended unexpectedly" => StatusTone::Warning,
+        "Session in progress" => StatusTone::Active,
+        _ => StatusTone::Info,
+    };
+    let mut lines = Vec::new();
+    if session.recovery_available {
+        lines.push("Recovery available: a snapshot taken for this session is kept.".to_string());
+    }
+    lines.push("The game is not shown because play history is off or was cleared.".to_string());
+    (emulator_words(session), outcome.to_string(), tone, lines)
+}
+
+fn emulator_words(record: &SessionRecord) -> String {
+    if record.launch.emulator.is_empty() {
+        "not identified".to_string()
+    } else if record.launch.profile.is_empty() {
+        record.launch.emulator.clone()
+    } else {
+        format!("{} ({})", record.launch.emulator, record.launch.profile)
     }
 }
 
@@ -201,7 +268,21 @@ pub(super) fn save_summary(record: &SessionRecord) -> String {
     format!("Saves in this session: {}.", changes.join("; "))
 }
 
-fn session_card(ui: &mut egui::Ui, record: &SessionRecord) {
+fn session_card(ui: &mut egui::Ui, session: &ShownSession) {
+    if !session.game_shown {
+        let (emulator, outcome, tone, lines) = safety_card(session);
+        widgets::full_width_card(ui, |ui| {
+            ui.label(crate::ui::theme::card_title(format!(
+                "Emulator: {emulator}"
+            )));
+            widgets::status_badge(ui, outcome, tone);
+            for line in &lines {
+                ui.weak(line);
+            }
+        });
+        return;
+    }
+    let record = &session.record;
     widgets::full_width_card(ui, |ui| {
         let title = if record.game.title.trim().is_empty() {
             "Game not named in the record"
@@ -211,14 +292,7 @@ fn session_card(ui: &mut egui::Ui, record: &SessionRecord) {
         ui.label(crate::ui::theme::card_title(title));
         let (status, tone) = session_status(record);
         widgets::status_badge(ui, status, tone);
-        let emulator = if record.launch.emulator.is_empty() {
-            "not identified".to_string()
-        } else if record.launch.profile.is_empty() {
-            record.launch.emulator.clone()
-        } else {
-            format!("{} ({})", record.launch.emulator, record.launch.profile)
-        };
-        row(ui, "Emulator", &emulator);
+        row(ui, "Emulator", &emulator_words(record));
         row(ui, "Launch requested", &when(record.requested_unix));
         if let Some(time) = ran_for(record) {
             row(ui, "Emulator process ran for", &time);
@@ -242,6 +316,9 @@ fn session_card(ui: &mut egui::Ui, record: &SessionRecord) {
                 "Snapshots taken for this session: {}.",
                 record.snapshots.len()
             ));
+        }
+        if session.recovery_available {
+            ui.label("Recovery available: a snapshot taken for this session is kept.");
         }
         for note in &record.notes {
             ui.weak(note);
@@ -376,8 +453,8 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             None,
         );
     }
-    for record in &loaded.sessions {
-        session_card(ui, record);
+    for session in &loaded.sessions {
+        session_card(ui, session);
     }
 
     widgets::section_header(
@@ -558,7 +635,7 @@ mod tests {
         assert!(ran_for(by("Clean")).is_some());
         assert_eq!(ran_for(by("Open")), None);
         assert_eq!(ran_for(by("Never")), None);
-        let mut unseen = by("Clean").clone();
+        let mut unseen = by("Clean").record.clone();
         unseen.state = SessionState::EndNotSeen;
         assert_eq!(
             ran_for(&unseen),
@@ -636,6 +713,108 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn sessions_show_their_game_only_as_play_history_allows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("save-continuity");
+        let journal = SessionJournal::open(&root, "dev").unwrap();
+        let ended = |title: &str, emulator: &str, exit, after: Option<&[SaveMark]>| {
+            let record = journal
+                .request(
+                    SessionGame {
+                        title: title.into(),
+                        ..Default::default()
+                    },
+                    SessionLaunch {
+                        emulator: emulator.into(),
+                        profile: "native".into(),
+                        ..Default::default()
+                    },
+                    vec![mark("v1")],
+                )
+                .unwrap();
+            journal
+                .mark_started(&record.session_id, 71, &Nothing)
+                .unwrap();
+            journal
+                .mark_ended(&record.session_id, exit, after, &Nothing)
+                .unwrap();
+        };
+        ended(
+            "Quiet Title",
+            "DuckStation",
+            ExitObservation::Code(0),
+            Some(&[mark("v1")]),
+        );
+        ended(
+            "Crashed Title",
+            "PCSX2",
+            ExitObservation::Signal {
+                signal: 11,
+                core_dumped: false,
+            },
+            None,
+        );
+        let by = |loaded: &Loaded, title: &str| {
+            loaded
+                .sessions
+                .iter()
+                .position(|session| session.game.title == title)
+                .unwrap()
+        };
+        // On: every game is shown, as before.
+        let loaded = load(&root);
+        assert!(loaded.sessions.iter().all(|session| session.game_shown));
+
+        // Off, and after clearing: the kept clean session says what it
+        // means for its saves, never which game it was. A session that
+        // ended badly and one running now still name their game.
+        let history = PlayHistory::at(&root);
+        history.set_enabled(false).unwrap();
+        let running = journal
+            .request(
+                SessionGame {
+                    title: "Running Title".into(),
+                    ..Default::default()
+                },
+                SessionLaunch::default(),
+                vec![],
+            )
+            .unwrap();
+        journal
+            .mark_started(&running.session_id, std::process::id(), &Nothing)
+            .unwrap();
+        let hidden_shows_only_safety = |loaded: &Loaded| {
+            let quiet = &loaded.sessions[by(loaded, "Quiet Title")];
+            assert!(!quiet.game_shown);
+            let (emulator, outcome, _, lines) = safety_card(quiet);
+            assert_eq!(emulator, "DuckStation (native)");
+            assert_eq!(outcome, "Shut down cleanly");
+            let all = format!("{emulator} {outcome} {lines:?}");
+            assert!(!all.contains("Quiet Title"), "{all}");
+            assert!(loaded.sessions[by(loaded, "Crashed Title")].game_shown);
+            assert!(loaded.sessions[by(loaded, "Running Title")].game_shown);
+        };
+        hidden_shows_only_safety(&load(&root));
+        history.set_enabled(true).unwrap();
+        assert!(
+            load(&root)
+                .sessions
+                .iter()
+                .all(|session| session.game_shown)
+        );
+        history.clear().unwrap();
+        hidden_shows_only_safety(&load(&root));
+        // Drawing a hidden session works.
+        let context = egui::Context::default();
+        crate::ui::theme::apply(&context);
+        let mut state = State::with_root(&root);
+        state.loaded = Some(load(&root));
+        let _ = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| show(ui, &mut state));
+        });
     }
 
     #[test]

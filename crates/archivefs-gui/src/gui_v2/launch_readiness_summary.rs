@@ -14,6 +14,7 @@ mod diagnosis;
 mod flatpak_graphics;
 pub(crate) mod known_unplayable;
 pub(crate) mod route_truth;
+pub(crate) mod source_availability;
 mod vita3k_package;
 pub(crate) use diagnosis::{Attempt, AttemptTracker, Cause, Finding, LaunchFailure};
 pub(crate) use flatpak_graphics::{host_flatpak_graphics, note_flatpak_graphics};

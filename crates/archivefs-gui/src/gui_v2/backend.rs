@@ -224,6 +224,14 @@ pub(super) enum Command {
     StorageReview {
         library: SharedLibrary,
     },
+    Recompress {
+        request: Box<super::storage_recompress::Request>,
+        cancel: Arc<AtomicBool>,
+    },
+    RecompressUndo {
+        journal_dir: PathBuf,
+        transaction_id: String,
+    },
     MediaSetReview {
         library: SharedLibrary,
         key: usize,
@@ -379,6 +387,8 @@ pub(super) enum Payload {
     EquivalentScan(Box<super::equivalent_duplicates::EquivalentScan>),
     EquivalentApplied(Box<DuplicateRepairRecord>),
     StorageReview(Box<super::storage_review::StorageReview>),
+    Recompressed(Box<super::storage_recompress::Done>),
+    RecompressUndone(String),
     /// `None`: the check was stopped, so there is no new answer.
     Reconciliation(Option<Arc<super::library_reconciliation::View>>),
     ReconciliationHashes(super::library_reconciliation::HashRun),
@@ -788,6 +798,20 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::StorageReview { library } => Ok(Payload::StorageReview(Box::new(
             super::storage_review::analyse(&library),
         ))),
+        Command::Recompress { request, cancel } => {
+            let mut send = |progress| {
+                let _ = answers.send(Event::Progress { id, progress });
+            };
+            super::storage_recompress::run(&request, &cancel, &mut send)
+                .map(|done| Payload::Recompressed(Box::new(done)))
+        }
+        Command::RecompressUndo {
+            journal_dir,
+            transaction_id,
+        } => {
+            super::storage_recompress::undo(&journal_dir, &transaction_id, &AtomicBool::new(false))
+                .map(Payload::RecompressUndone)
+        }
         Command::MissingPreview => Ok(Payload::MissingPreview(Box::new(
             super::missing_review::preview()?,
         ))),
