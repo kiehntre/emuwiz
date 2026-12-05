@@ -149,7 +149,7 @@ static void restore_errno(int *saved){errno=*saved;}
 // whole within bounds. On success the file stays open in *held, so that
 // after the core has loaded it the path can be shown to still name it.
 static void *game_bytes(const char *path,size_t *size,int *held) {
-    int fd=(int)syscall(SYS_openat,AT_FDCWD,path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    int fd=(int)syscall(SYS_openat,AT_FDCWD,path,O_RDONLY|O_CLOEXEC|O_NONBLOCK);
     if(fd<0)return NULL;
     struct stat s;void *b=NULL;size_t got=0;
     if(!fstat(fd,&s)&&S_ISREG(s.st_mode)&&s.st_size>0&&(uint64_t)s.st_size<=MAX_ROM&&(b=malloc((size_t)s.st_size))){
@@ -169,7 +169,7 @@ static void *game_bytes(const char *path,size_t *size,int *held) {
 // Whether `path` still names the very file that was read, unchanged.
 static bool same_file(int fd,const char *path) {
     struct stat a,b;
-    return !fstat(fd,&a)&&!lstat(path,&b)&&a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&a.st_size==b.st_size&&
+    return !fstat(fd,&a)&&!stat(path,&b)&&a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&a.st_size==b.st_size&&
         a.st_mtim.tv_sec==b.st_mtim.tv_sec&&a.st_mtim.tv_nsec==b.st_mtim.tv_nsec&&
         a.st_ctim.tv_sec==b.st_ctim.tv_sec&&a.st_ctim.tv_nsec==b.st_ctim.tv_nsec;
 }
