@@ -82,6 +82,7 @@ pub(crate) mod saturn_core;
 mod scummvm_profile;
 pub(crate) mod snes9x;
 mod stella;
+pub(crate) mod ps3_package;
 pub(crate) mod vice;
 pub(crate) mod vita3k;
 pub(crate) mod xroar;

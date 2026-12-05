@@ -116,6 +116,194 @@ pub fn rpcs3_install_package_command(
     })
 }
 
+/// What a PS3 package is to the player, in the words Blue shows. A package
+/// row is never "Playable" (that is an extracted game folder or disc image).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ps3PackageStatus {
+    /// The game this package installs is in the RPCS3 profile.
+    Installed,
+    /// A free game package: it can be handed to RPCS3's installer now.
+    ReadyToInstall,
+    /// Something the package needs is not there; the lines say what.
+    Incomplete(Vec<String>),
+    /// Everything is there, but EmuWiz does not install this kind of
+    /// package yet; the sentence says why.
+    NotOfferedYet(String),
+    /// The package (or the RPCS3 profile) could not be read.
+    CouldNotBeChecked(String),
+}
+
+impl Ps3PackageStatus {
+    /// The one status word, the same on the card and on the launch page.
+    pub fn badge(&self) -> &'static str {
+        match self {
+            Self::Installed => "Installed",
+            Self::ReadyToInstall => "Ready to install",
+            Self::Incomplete(_) => "Incomplete",
+            Self::NotOfferedYet(_) => "Cannot be installed by EmuWiz yet",
+            Self::CouldNotBeChecked(_) => "Could not be checked",
+        }
+    }
+
+    /// One sentence: what the status means and what to do next.
+    pub fn sentence(&self) -> String {
+        match self {
+            Self::Installed => {
+                "This game is installed in RPCS3. Start it from RPCS3's game list.".into()
+            }
+            Self::ReadyToInstall => {
+                "This game is a package: RPCS3 installs it before it can be played. \
+                 Choose Install Game."
+                    .into()
+            }
+            Self::Incomplete(missing) => format!(
+                "This game cannot be installed or played yet: {} it needs {} missing.",
+                match missing.len() {
+                    1 => "1 file".to_string(),
+                    count => format!("{count} files"),
+                },
+                if missing.len() == 1 { "is" } else { "are" }
+            ),
+            Self::NotOfferedYet(why) => why.clone(),
+            Self::CouldNotBeChecked(reason) => format!("Could not be checked: {reason}"),
+        }
+    }
+
+    pub fn can_install(&self) -> bool {
+        matches!(self, Self::ReadyToInstall)
+    }
+}
+
+/// The status of one observed package against one RPCS3 profile.
+/// `fact` is [`crate::ps3_packages::observe_package`]'s answer.
+pub fn ps3_package_status(
+    fact: &Result<crate::ps3_packages::PackageFact, String>,
+    dev_hdd0: &Path,
+) -> Ps3PackageStatus {
+    use crate::ps3_packages::{LicenceNeed, PackageClass};
+    let fact = match fact {
+        Ok(fact) => fact,
+        Err(reason) => return Ps3PackageStatus::CouldNotBeChecked(reason.clone()),
+    };
+    let game_installed = fact
+        .title_id
+        .as_deref()
+        .is_some_and(|title| ps3_title_is_installed(dev_hdd0, title));
+    match fact.class {
+        PackageClass::Game if game_installed => Ps3PackageStatus::Installed,
+        PackageClass::Game => match (fact.licence_need, &fact.licence) {
+            (LicenceNeed::NotNeeded, _) => Ps3PackageStatus::ReadyToInstall,
+            (LicenceNeed::Required, None) => Ps3PackageStatus::Incomplete(vec![format!(
+                "{}.rap (the licence file for this package)",
+                fact.content_id
+            )]),
+            (LicenceNeed::Required, Some(_)) => Ps3PackageStatus::NotOfferedYet(
+                "This package needs a licence file: found. EmuWiz cannot install packages \
+                 that need a licence file yet; install it from RPCS3 itself."
+                    .into(),
+            ),
+            (LicenceNeed::NotStated, _) => Ps3PackageStatus::NotOfferedYet(
+                "This package does not say which licence it needs, so EmuWiz does not \
+                 install it; install it from RPCS3 itself."
+                    .into(),
+            ),
+        },
+        PackageClass::GameData if !game_installed => Ps3PackageStatus::Incomplete(vec![
+            "the game this data belongs to (it is not installed in RPCS3)".into(),
+        ]),
+        PackageClass::GameData => Ps3PackageStatus::NotOfferedYet(
+            "Game data (update or add-on). EmuWiz does not install game data yet; install \
+             it from RPCS3 itself."
+                .into(),
+        ),
+        PackageClass::Other | PackageClass::NotStated => Ps3PackageStatus::NotOfferedYet(
+            "This package is not a game, or does not say what it is, so EmuWiz does not \
+             install it."
+                .into(),
+        ),
+    }
+}
+
+/// Bytes free for an unprivileged user on the filesystem holding `path`.
+pub fn free_bytes_at(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: statvfs fills its fixed-size output structure.
+    if unsafe { libc::statvfs(name.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: statvfs returned 0, so the structure is initialised.
+    let stats = unsafe { stats.assume_init() };
+    Some((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
+}
+
+/// What "Before you install" shows, all measured before anything is started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ps3InstallPreview {
+    /// Where RPCS3 installs: `<dev_hdd0>/game/`.
+    pub install_folder: PathBuf,
+    /// The package's content size: what the install adds, to the nearest the
+    /// package states.
+    pub needed_bytes: u64,
+    /// Free space there; `None` when it could not be measured.
+    pub free_bytes: Option<u64>,
+}
+
+impl Ps3InstallPreview {
+    pub fn measure(dev_hdd0: &Path, fact: &crate::ps3_packages::PackageFact) -> Self {
+        let install_folder = dev_hdd0.join("game");
+        let free_bytes = install_folder
+            .ancestors()
+            .find(|folder| folder.exists())
+            .and_then(free_bytes_at);
+        Self {
+            install_folder,
+            needed_bytes: fact.content_size.max(fact.size),
+            free_bytes,
+        }
+    }
+
+    /// How many bytes are missing; `None` when there is room. Unmeasured
+    /// free space counts as not enough: Install stays off until it is known.
+    pub fn shortfall(&self) -> Option<u64> {
+        match self.free_bytes {
+            Some(free) if free >= self.needed_bytes => None,
+            Some(free) => Some(self.needed_bytes - free),
+            None => Some(self.needed_bytes),
+        }
+    }
+}
+
+/// The install flow's fixed wording (GAME ID's ruling, 2026-12-05).
+pub mod wording {
+    pub const PREVIEW_HEADING: &str = "Before you install";
+    pub const PREVIEW_CONFIRM_NOTE: &str =
+        "RPCS3 will open and ask you to confirm. Choose Install there.";
+    pub const INSTALL_NOW: &str = "Install now";
+    pub const INSTALL_NOW_NOTE: &str = "Nothing is installed until you confirm in RPCS3.";
+    pub const CANCEL: &str = "Cancel";
+    pub const INSTALL_GAME: &str = "Install Game";
+    pub const CHECK_AGAIN: &str = "Check again";
+    pub const ORIGINALS_NOTE: &str = "The package file is only read; it is not changed.";
+    pub const STARTING: &str = "Starting RPCS3…";
+    pub const OPEN: &str = "RPCS3 is open. Choose Install there, wait for it to finish, then \
+                            close RPCS3. EmuWiz will check the result when RPCS3 closes.";
+    pub const STOP_WAITING: &str = "Stop waiting";
+    pub const STOP_WAITING_HOVER: &str =
+        "EmuWiz stops waiting. RPCS3 stays open and nothing it is doing is interrupted.";
+    pub const CHECKING: &str = "Checking what RPCS3 installed…";
+    pub const RESULT_INSTALLED: &str = "Installed. This game is ready to play.";
+    pub const RESULT_NOT_INSTALLED: &str = "Not installed: RPCS3 was closed before the game \
+                                            was installed. Nothing of EmuWiz's was changed; \
+                                            choose Install Game to try again.";
+    pub const RESULT_COULD_NOT_START: &str = "RPCS3 could not be started: ";
+    pub const STOPPED_WAITING: &str =
+        "EmuWiz stopped waiting. Choose Check again after you close RPCS3.";
+    pub const INCOMPLETE_REMEDY: &str =
+        "Add the missing files to the game's folder, then choose Check again.";
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +396,83 @@ mod tests {
                 Err(Rpcs3PackageInstallRefusal::PackageUnusable(_))
             ));
         }
+    }
+    fn fact(
+        class: crate::ps3_packages::PackageClass,
+        need: crate::ps3_packages::LicenceNeed,
+        licence: bool,
+    ) -> Result<crate::ps3_packages::PackageFact, String> {
+        Ok(crate::ps3_packages::PackageFact {
+            path: PathBuf::from("/games/ps3/Game.pkg"),
+            content_id: "EP0101-NPEB00747_00-FROGGER000000001".into(),
+            title_id: Some("NPEB00747".into()),
+            class,
+            licence_need: need,
+            licence: licence.then(|| PathBuf::from("/games/ps3/exdata/x.rap")),
+            size: 1000,
+            content_size: 900,
+        })
+    }
+
+    #[test]
+    fn a_package_gets_one_status_and_only_a_free_game_can_be_installed() {
+        use crate::ps3_packages::{LicenceNeed, PackageClass};
+        let dir = tempfile::tempdir().unwrap();
+        let hdd = dir.path().join("dev_hdd0");
+        let status = |fact| ps3_package_status(&fact, &hdd);
+        let free = status(fact(PackageClass::Game, LicenceNeed::NotNeeded, false));
+        assert_eq!(free.badge(), "Ready to install");
+        assert!(free.can_install());
+        let unlicensed = status(fact(PackageClass::Game, LicenceNeed::Required, false));
+        assert_eq!(unlicensed.badge(), "Incomplete");
+        assert_eq!(
+            unlicensed.sentence(),
+            "This game cannot be installed or played yet: 1 file it needs is missing."
+        );
+        for other in [
+            status(fact(PackageClass::Game, LicenceNeed::Required, true)),
+            status(fact(PackageClass::Game, LicenceNeed::NotStated, false)),
+            status(fact(PackageClass::GameData, LicenceNeed::NotNeeded, false)),
+            status(fact(PackageClass::Other, LicenceNeed::NotNeeded, false)),
+            status(Err("the file is shorter than its header says".into())),
+            unlicensed,
+        ] {
+            assert!(!other.can_install(), "{other:?}");
+        }
+        assert_eq!(
+            status(Err("unreadable".into())).badge(),
+            "Could not be checked"
+        );
+        // Once RPCS3 has the game, the same package says so.
+        install(&hdd, "NPEB00747", true);
+        let installed = status(fact(PackageClass::Game, LicenceNeed::NotNeeded, false));
+        assert_eq!(installed.badge(), "Installed");
+        assert!(!installed.can_install());
+    }
+
+    #[test]
+    fn the_preview_measures_space_and_never_calls_unknown_space_enough() {
+        let dir = tempfile::tempdir().unwrap();
+        let hdd = dir.path().join("profile").join("dev_hdd0");
+        let fact = fact(
+            crate::ps3_packages::PackageClass::Game,
+            crate::ps3_packages::LicenceNeed::NotNeeded,
+            false,
+        )
+        .unwrap();
+        let preview = Ps3InstallPreview::measure(&hdd, &fact);
+        assert_eq!(preview.install_folder, hdd.join("game"));
+        assert_eq!(preview.needed_bytes, 1000);
+        assert!(preview.free_bytes.is_some());
+        let short = Ps3InstallPreview {
+            free_bytes: Some(400),
+            ..preview.clone()
+        };
+        assert_eq!(short.shortfall(), Some(600));
+        let unknown = Ps3InstallPreview {
+            free_bytes: None,
+            ..preview
+        };
+        assert_eq!(unknown.shortfall(), Some(1000));
     }
 }
