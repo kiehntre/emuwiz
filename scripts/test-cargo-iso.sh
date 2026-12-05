@@ -507,6 +507,48 @@ check "the waiting build starts once a slot frees" test "$rc/$(logged slot)" = "
 check "it says when it starts" grep -q 'slot free' "$tmp/wait-err"
 echo >"$tmp/release-0"
 wait "$h0"
+# ---- a release-priority build is not overtaken by an ordinary build that was already waiting
+mkfifo "$tmp/release-p0" "$tmp/release-p1"
+flock "$slots/slot-0.lock" cat "$tmp/release-p0" >/dev/null &
+p0=$!
+flock "$slots/slot-1.lock" cat "$tmp/release-p1" >/dev/null &
+p1=$!
+check "both slots are held again" wait_for slots_held
+rm -f "$FAKE_CARGO_LOG"
+(cd "$tmp/wt-one" && "$iso" check ordinary >/dev/null 2>"$tmp/ord-err") &
+ordinary=$!
+check "the ordinary build waits first" wait_for grep -q 'already running' "$tmp/ord-err"
+(cd "$tmp/wt-one" && EMUWIZ_CARGO_PRIORITY=1 "$iso" check priority >/dev/null 2>"$tmp/prio-err") &
+priority=$!
+check "the ordinary build stands aside for the priority build" wait_for grep -q 'release-priority build is waiting' "$tmp/ord-err"
+echo >"$tmp/release-p1"
+wait "$p1"
+rc=124
+if wait_for bash -c "! kill -0 $priority 2>/dev/null"; then wait "$priority"; rc=$?; else kill "$priority" 2>/dev/null; fi
+check "the priority build takes the slot that frees" test "$rc" = 0
+check "the ordinary build had not started before it" test "$(grep -c ordinary "$FAKE_CARGO_LOG" 2>/dev/null)" = 0
+rc=124
+if wait_for bash -c "! kill -0 $ordinary 2>/dev/null"; then wait "$ordinary"; rc=$?; else kill "$ordinary" 2>/dev/null; fi
+check "the ordinary build runs once the priority build is done" test "$rc" = 0
+# A priority build that dies while waiting stops counting at once: its marker is a lock.
+rm -f "$FAKE_CARGO_LOG"
+flock "$slots/slot-1.lock" cat "$tmp/release-p1" >/dev/null &
+p1=$!
+check "both slots are held a third time" wait_for slots_held
+(cd "$tmp/wt-one" && EMUWIZ_CARGO_PRIORITY=1 exec "$iso" check doomed >/dev/null 2>"$tmp/doomed-err") &
+doomed=$!
+check "the doomed priority build is waiting" wait_for grep -q 'already running' "$tmp/doomed-err"
+(cd "$tmp/wt-one" && "$iso" check survivor >/dev/null 2>"$tmp/surv-err") &
+survivor=$!
+check "an ordinary build stands aside for it" wait_for grep -q 'release-priority build is waiting' "$tmp/surv-err"
+kill -KILL "$doomed" 2>/dev/null; wait "$doomed" 2>/dev/null
+echo >"$tmp/release-p1"
+wait "$p1"
+rc=124
+if wait_for bash -c "! kill -0 $survivor 2>/dev/null"; then wait "$survivor"; rc=$?; else kill "$survivor" 2>/dev/null; fi
+check "a killed priority build never blocks the ordinary build" test "$rc" = 0
+echo >"$tmp/release-p0"
+wait "$p0"
 (cd "$tmp/wt-one" && EMUWIZ_CARGO_MAX_BUILDS=two "$iso" check >/dev/null 2>&1); rc=$?
 check "a malformed EMUWIZ_CARGO_MAX_BUILDS is refused (2)" test "$rc" = 2
 (cd "$tmp/wt-one" && EMUWIZ_CARGO_MAX_BUILDS=1 "$iso" check >/dev/null 2>&1)
