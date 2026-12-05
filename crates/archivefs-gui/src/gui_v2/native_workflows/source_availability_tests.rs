@@ -531,7 +531,7 @@ fn storage_that_stops_after_a_good_answer_closes_the_card_and_starts_no_reader()
         Some(PlayOutcome::Blocked)
     );
     assert!(matches!(
-        workflows.launch_page_source(&path),
+        workflows.launch_page_source(&path, LaunchPress::None),
         LaunchPageSource::Refused(_)
     ));
     assert_eq!(asked.load(Ordering::SeqCst), 1, "a reader was started");
