@@ -1451,12 +1451,12 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
     let refused = summary
         .attempt
         .as_ref()
-        .is_some_and(|attempt| attempt.refused_before_start());
+        .is_some_and(|attempt| attempt.never_started());
     let reason = match (&summary.attempt, summary.findings.first()) {
         // A game refused when Play was pressed (Atari800's irregular or
         // oversized ATR, a disk Caprice32's launch check turns down) says
         // why here too, not only under Activity (#753 acceptance).
-        (Some(attempt), _) if refused => {
+        (Some(attempt), _) if attempt.refused_before_start() => {
             format!("{} {}", attempt.title(), attempt.why())
         }
         (_, Some(finding)) => match &finding.missing {
@@ -3234,6 +3234,19 @@ pub(crate) mod tests {
         assert_eq!(view.tone, ReadinessPresentationState::Blocked);
         // Trying again is harmless: nothing starts unless the check passes.
         assert!(view.play_enabled);
+
+        // A session that ran and then exited with an error is no refusal:
+        // the card keeps its readiness (#753 acceptance at 151ae17a).
+        summary.attempt = Some(Attempt::CouldNotStart {
+            cause: diagnosis::StartFailure::Other,
+            reason: "Atari800 failed: exit status: 1".into(),
+            technical: "Atari800 failed: exit status: 1 · X Error of failed request: BadDrawable"
+                .into(),
+        });
+        let ran = compact(&summary, false);
+        assert_eq!(ran.badge, "Ready with warning");
+        assert_eq!(ran.tone, ReadinessPresentationState::ReadyWithWarnings);
+        assert!(ran.play_enabled);
     }
 
     #[test]

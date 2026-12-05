@@ -421,6 +421,10 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
         .collect()
 }
 
+/// How a launch check words a refusal: "Atari800 was not started: …",
+/// "Caprice32 was not started: …", "Amiberry was not started: …".
+const NOT_STARTED: &str = " was not started";
+
 /// How every cheat launch's refusal begins (retroarch_cheats, library_cheats).
 pub(crate) const CHEAT_LAUNCH_REFUSED: &str = "RetroArch was not started: ";
 
@@ -615,6 +619,26 @@ impl Attempt {
             Self::CouldNotStart { cause, reason, .. }
                 if *cause != StartFailure::CheatsRefused && !reason.is_empty()
         )
+    }
+
+    /// [`Self::refused_before_start`], and the emulator never ran: a launch
+    /// check turned the game down ("<emulator> was not started: …"), or the
+    /// program could not be run at all. A session that ran and then exited
+    /// with an error is not one (#753 acceptance at 151ae17a: Atari800 exiting
+    /// with status 1 after Boulder Dash had played was shown as a refusal).
+    pub(crate) fn never_started(&self) -> bool {
+        self.refused_before_start()
+            && matches!(
+                self,
+                Self::CouldNotStart { cause, reason, technical }
+                    if matches!(
+                        cause,
+                        StartFailure::Refused
+                            | StartFailure::ProgramMissing
+                            | StartFailure::PermissionDenied
+                    ) || reason.contains(NOT_STARTED)
+                        || technical.contains(NOT_STARTED)
+            )
     }
 
     pub(crate) fn title(&self) -> &'static str {
