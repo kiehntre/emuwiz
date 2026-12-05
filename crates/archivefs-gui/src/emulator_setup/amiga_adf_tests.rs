@@ -79,6 +79,19 @@ fn identity() -> AmigaAdfLaunchIdentity {
 }
 
 fn play(lab: &Lab) -> (AdfLaunchInputs, GamerPlayAction) {
+    let (inputs, _, action) = plan_and_play(lab, &[]);
+    (inputs, action)
+}
+
+/// [`play`] with remembered emulator choices, also returning the plan.
+fn plan_and_play(
+    lab: &Lab,
+    remembered: &[archivefs_core::launch::RememberedPreference],
+) -> (
+    AdfLaunchInputs,
+    archivefs_core::launch::LaunchPlan,
+    GamerPlayAction,
+) {
     let inputs = inputs_for(
         &identity(),
         &lab.adf,
@@ -102,10 +115,10 @@ fn play(lab: &Lab) -> (AdfLaunchInputs, GamerPlayAction) {
             profiles: Vec::new(),
             diagnostics: Vec::new(),
         },
-        &[],
+        remembered,
     );
     let input = LaunchReadinessInput::Plan {
-        plan,
+        plan: plan.clone(),
         retroarch: None,
         retroarch_scanned: true,
         standalone_scans_complete: true,
@@ -127,12 +140,14 @@ fn play(lab: &Lab) -> (AdfLaunchInputs, GamerPlayAction) {
             requests: Vec::new(),
             adf: inputs.requests.clone(),
             ipf_zip: Vec::new(),
+            #[cfg(target_os = "linux")]
+            amiberry_adf: inputs.amiberry.clone(),
         }),
         #[cfg(target_os = "linux")]
         shadps4: None,
     };
     let action = gamer_play_action(&input);
-    (inputs, action)
+    (inputs, plan, action)
 }
 
 #[test]
@@ -246,6 +261,8 @@ fn local_play(lab: &Lab) -> (AdfLaunchInputs, GamerPlayAction) {
             requests: Vec::new(),
             adf: inputs.requests.clone(),
             ipf_zip: Vec::new(),
+            #[cfg(target_os = "linux")]
+            amiberry_adf: Vec::new(),
         }),
         #[cfg(target_os = "linux")]
         shadps4: None,
@@ -548,3 +565,7 @@ fn the_local_route_needs_an_amiga_library_platform() {
     );
     assert!(inputs.requests.is_empty());
 }
+
+#[cfg(target_os = "linux")]
+#[path = "amiga_adf_amiberry_tests.rs"]
+mod amiberry;

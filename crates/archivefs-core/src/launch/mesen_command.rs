@@ -124,8 +124,14 @@ pub fn build_mesen_command_plan(
         };
     };
     let platform = resolved.map(|x| x.platform_id.as_str()).unwrap_or("");
-    if crate::archive_kind(content).is_some_and(|k| k.is_mount_input())
-        || !direct_mesen_extension(content, platform)
+    // A zipped NES cartridge is extracted at Play and prepared by
+    // `mesen_nes_zip`, which refuses what Mesen cannot start.
+    let zipped_nes = platform == "NES"
+        && candidate.content.provenance == super::evidence_bridge::ZIPPED_CARTRIDGE_PROVENANCE
+        && crate::zip_cartridge_stage::is_zipped_cartridge_request(content, platform);
+    if !zipped_nes
+        && (crate::archive_kind(content).is_some_and(|k| k.is_mount_input())
+            || !direct_mesen_extension(content, platform))
     {
         blockers.push(block(
             LaunchBlockerKind::MesenContentFormatUnsupported,
@@ -278,6 +284,20 @@ mod tests {
         );
         assert!(
             build_mesen_command_plan(&id("NES"), &c("/x.zip"), &b())
+                .command
+                .is_none()
+        );
+        // On the zipped-cartridge route, Play extracts and prepares it.
+        let mut zipped = c("/x.zip");
+        zipped.content.provenance =
+            crate::launch::evidence_bridge::ZIPPED_CARTRIDGE_PROVENANCE.into();
+        assert!(
+            build_mesen_command_plan(&id("NES"), &zipped, &b())
+                .command
+                .is_some()
+        );
+        assert!(
+            build_mesen_command_plan(&id("SNES"), &zipped, &b())
                 .command
                 .is_none()
         );

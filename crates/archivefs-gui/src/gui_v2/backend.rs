@@ -38,6 +38,14 @@ pub(super) struct Preferences {
     pub cheat_tracking_dismissed: std::collections::BTreeSet<String>,
     #[serde(default = "default_beginner_hints_enabled")]
     pub beginner_hints_enabled: bool,
+    /// Amiga display choices for Amiberry floppy games; read again by the
+    /// launch itself (`archivefs_core::launch::amiga_display`). The default
+    /// is not written, so a first-start save is unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "archivefs_core::launch::AmigaDisplaySettings::is_default"
+    )]
+    pub amiga_display: archivefs_core::launch::AmigaDisplaySettings,
     /// Automatic background identification against the installed
     /// catalogues (Check Games). On unless the person switched it off.
     /// The default is not written, so a first-start save is unchanged.
@@ -106,6 +114,7 @@ impl Default for Preferences {
             welcome_dismissed: false,
             cheat_tracking_dismissed: Default::default(),
             beginner_hints_enabled: true,
+            amiga_display: Default::default(),
             auto_identify: true,
             document_roots: Vec::new(),
             document_associations: BTreeMap::new(),

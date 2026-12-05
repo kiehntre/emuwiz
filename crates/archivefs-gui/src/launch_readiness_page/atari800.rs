@@ -12,8 +12,9 @@ use archivefs_core::launch::atari800::{
 };
 use archivefs_core::launch::atari800_setup::{
     Atari800Paths, Atari800Resolution, Atari800RomBinding, Atari800RomState, Atari800Setup,
-    LaunchedAtari800, bind_rom, launch_selected_atr, load_setup, os_kind_for, required_rom_size,
-    resolve_setup, save_setup,
+    Atari800SetupBlocker, LaunchedAtari800, acknowledge_unchecked_program, bind_rom,
+    check_atari800_version, launch_selected_atr, load_setup, os_kind_for, required_rom_size,
+    resolve_setup_checking_version, save_setup, save_version_evidence,
 };
 use archivefs_core::launch::process_spawn::CapturedFileIdentity;
 use archivefs_core::launch::safe_launch_sandbox::{CleanupOutcome, SandboxManager};
@@ -27,7 +28,9 @@ pub(crate) const LIMITATION: &str = "Local launch identity (this disk file's own
 pub(crate) const FIRMWARE_CAVEAT: &str =
     "Your Atari system ROMs have the right role and size, but EmuWiz cannot verify their contents.";
 
-mod resolver;
+// Shared with the Caprice32 setup: the type is generic and holds no state of
+// its own, so each page owns its own instance.
+pub(super) mod resolver;
 #[cfg(not(test))]
 use resolver::AsyncResolver;
 use resolver::Snapshot;
@@ -61,13 +64,13 @@ pub(crate) const CHECKING: &str = "Checking your Atari800 setup…";
 const UNAVAILABLE: &str = "Your Atari800 setup cannot be checked right now: the folder holding its ROMs or program is not responding. EmuWiz keeps trying and starts nothing until the check completes.";
 
 fn resolve_from(paths: &Atari800Paths) -> Result<(Atari800Setup, Atari800Resolution), String> {
-    let setup = load_setup(&paths.setup_file)?;
     #[cfg(not(test))]
     let path_env = std::env::var_os("PATH");
     #[cfg(test)]
     let path_env: Option<std::ffi::OsString> = None;
-    let resolution = resolve_setup(&setup, path_env.as_deref());
-    Ok((setup, resolution))
+    // On the resolver's worker: a configured program without current version
+    // evidence (an upgrade, or an updated program) is checked automatically.
+    resolve_setup_checking_version(paths, path_env.as_deref())
 }
 
 /// The user's setup as last checked in the background. Never blocks.
@@ -384,12 +387,44 @@ pub(super) enum Edit {
     BasicEnabled(bool),
     AcceptUnverified(bool),
     AcknowledgeDisposable(bool),
+    /// The explicit "Check version" button: runs the selected program once
+    /// with `-v` through Core's bounded probe and records the answer.
+    CheckVersion(PathBuf),
+    /// "Use this Atari800 anyway" after its version could not be checked or
+    /// is not one EmuWiz was tested with: the program the person configured,
+    /// bound to its exact bytes; nothing is run. Carries what was shown.
+    UseUnchecked(PathBuf, String),
 }
 
 /// Applies `edit` to the stored setup. A ROM is bound only if it passes the
 /// role and size check; a failed edit leaves the stored setup unchanged.
 pub(super) fn apply_edit(paths: &Atari800Paths, edit: Edit) -> Result<String, String> {
+    if let Edit::UseUnchecked(program, shown) = &edit {
+        #[cfg(not(test))]
+        let path_env = std::env::var_os("PATH");
+        #[cfg(test)]
+        let path_env: Option<std::ffi::OsString> = None;
+        acknowledge_unchecked_program(paths, path_env.as_deref(), program, shown)?;
+        invalidate();
+        return Ok(format!(
+            "EmuWiz will use {} without a version check. If the program changes, you are asked again.",
+            program.display()
+        ));
+    }
     let mut setup = load_setup(&paths.setup_file)?;
+    if let Edit::CheckVersion(program) = &edit {
+        let check = check_atari800_version(program)?;
+        let message = format!(
+            "{} is Atari800 {}, {}.",
+            program.display(),
+            check.version,
+            check.source.label()
+        );
+        // The evidence has its own file; the setup file is not rewritten.
+        save_version_evidence(paths, &check)?;
+        invalidate();
+        return Ok(message);
+    }
     let done = match edit {
         Edit::Executable(path) => {
             if let Some(path) = &path
@@ -438,6 +473,7 @@ pub(super) fn apply_edit(paths: &Atari800Paths, edit: Edit) -> Result<String, St
             setup.disposable_session_acknowledged = acknowledged;
             "Choice saved."
         }
+        Edit::CheckVersion(_) | Edit::UseUnchecked(..) => unreachable!("handled above"),
     };
     save_setup(&paths.setup_file, &setup)?;
     invalidate();
@@ -625,6 +661,7 @@ pub(super) fn show_setup(ui: &mut egui::Ui, state: &mut StandaloneLaunchState, o
                 match &resolution.executable {
                     Some(path) => {
                         ui.small(format!("Using {}", path.display()));
+                        show_version_row(ui, &setup, &resolution, path, &mut edits);
                     }
                     None => {
                         ui.small("No single Atari800 program is selected.");
@@ -772,6 +809,87 @@ pub(super) fn show_setup(ui: &mut egui::Ui, state: &mut StandaloneLaunchState, o
                 }
             }
         });
+}
+
+/// Emulator Setup's "Choose Atari800 program…": the same program setting and
+/// checks as the Launch page's "Use this program" (the version check follows
+/// there, as for any other selection).
+pub(crate) fn select_program(path: PathBuf) -> Result<String, String> {
+    let paths = environment_paths()?;
+    apply_edit(&paths, Edit::Executable(Some(path)))
+}
+
+/// The program the last background check resolved, if any. Reads nothing.
+pub(crate) fn selected_program() -> Option<PathBuf> {
+    match current() {
+        Snapshot::Current(Ok((_, resolution))) => resolution.executable,
+        _ => None,
+    }
+}
+
+/// What the version row says once the person chose "Use this Atari800
+/// anyway": the check did run, so say why it did not confirm the version
+/// rather than that none was made.
+fn unchecked_use_note(
+    agreed: &archivefs_core::launch::atari800_setup::UncheckedProgramUse,
+) -> String {
+    let reason = agreed.reason.trim().trim_end_matches('.');
+    if reason.is_empty() {
+        "The version could not be confirmed. Used anyway, as you chose.".into()
+    } else {
+        format!("The version could not be confirmed ({reason}). Used anyway, as you chose.")
+    }
+}
+
+/// The program's checked version, and the explicit button that checks it.
+/// Drawing reads nothing: the state comes from the background resolution.
+fn show_version_row(
+    ui: &mut egui::Ui,
+    setup: &Atari800Setup,
+    resolution: &Atari800Resolution,
+    program: &Path,
+    edits: &mut Vec<Edit>,
+) {
+    let version_blocker = resolution.blockers.iter().find(|blocker| {
+        matches!(
+            blocker,
+            Atari800SetupBlocker::VersionNotChecked
+                | Atari800SetupBlocker::VersionChanged(_)
+                | Atari800SetupBlocker::VersionUnsupported(_)
+                | Atari800SetupBlocker::VersionCheckFailed(_)
+        )
+    });
+    ui.horizontal_wrapped(|ui| {
+        match (version_blocker, &setup.version_check) {
+            (None, _) if setup.unchecked_use.is_some() => {
+                if let Some(agreed) = &setup.unchecked_use {
+                    ui.small(unchecked_use_note(agreed));
+                }
+            }
+            (None, Some(check)) => {
+                ui.small(format!("Version {} ({})", check.version, check.source.label()));
+            }
+            (Some(blocker), _) => {
+                ui.colored_label(ui.visuals().warn_fg_color, blocker.to_string());
+            }
+            (None, None) => {}
+        }
+        if ui
+            .button("Check Atari800 version")
+            .on_hover_text("Runs this program once with -v: no settings, no display, no input, at most 2 seconds.")
+            .clicked()
+        {
+            edits.push(Edit::CheckVersion(program.to_owned()));
+        }
+        if let Some(blocker) = version_blocker.filter(|blocker| blocker.acknowledgeable())
+            && ui
+                .button("Use this Atari800 anyway")
+                .on_hover_text("Launches this exact program as before, without a version check. Asked again if the program changes.")
+                .clicked()
+        {
+            edits.push(Edit::UseUnchecked(program.to_owned(), blocker.to_string()));
+        }
+    });
 }
 
 pub(super) fn show_offer(
