@@ -1,0 +1,324 @@
+use super::*;
+use crate::launch::execution::tests::staging_serial;
+use crate::launch::game_working_copy::{
+    KeptDisk, RowKeptStatus, keep_disk_for_row, kept_status_for_row, play_folder_for_row,
+    start_again_for_row,
+};
+use sha2::{Digest, Sha256};
+use std::fs;
+
+fn no_history(_: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(Vec::new())
+}
+
+struct Game {
+    _dir: tempfile::TempDir,
+    data: PathBuf,
+    root: PathBuf,
+    row: PathBuf,
+}
+
+fn game(bytes: &[u8]) -> Game {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library");
+    fs::create_dir(&library).unwrap();
+    let row = library.join("Game.adf");
+    fs::write(&row, bytes).unwrap();
+    let data = dir.path().join("data");
+    Game {
+        root: data.join("game-working"),
+        data,
+        row,
+        _dir: dir,
+    }
+}
+
+impl Game {
+    fn keep(&self) -> KeptDisk {
+        keep_disk_for_row(&self.root, &self.row, &self.row, "Amiberry", &no_history).unwrap()
+    }
+
+    /// Plays once and saves `progress` onto the kept disk.
+    fn played(&self, progress: &[u8]) -> KeptDisk {
+        let kept = self.keep();
+        fs::write(&kept.handed, progress).unwrap();
+        kept
+    }
+}
+
+/// Every regular file under `dir` with its bytes.
+fn everything(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn walk(dir: &Path, found: &mut Vec<(PathBuf, Vec<u8>)>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                walk(&entry.path(), found);
+            } else if kind.is_file() {
+                found.push((entry.path(), fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(dir, &mut found);
+    found.sort();
+    found
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[test]
+fn reset_keeps_the_saved_disk_beside_the_kept_copies_and_the_game_starts_from_the_original() {
+    let _serial = staging_serial();
+    let game = game(&[0x61; 4096]);
+    let kept = game.played(b"hours of progress");
+    let before = everything(&kept.folder);
+    assert!(!before.is_empty());
+
+    let aside = reset(&game.root, &kept.folder, Reason::Reset).unwrap();
+
+    // Moved whole, nothing deleted, and never inside the kept copies.
+    assert!(!kept.folder.exists());
+    assert!(aside.entry.starts_with(game.data.join(EARLIER_FOLDER)));
+    assert!(!aside.entry.starts_with(&game.root));
+    assert!(
+        aside
+            .entry
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with("-reset")
+    );
+    let moved: Vec<(PathBuf, Vec<u8>)> = everything(&aside.copy)
+        .into_iter()
+        .map(|(path, bytes)| {
+            (
+                kept.folder.join(path.strip_prefix(&aside.copy).unwrap()),
+                bytes,
+            )
+        })
+        .collect();
+    assert_eq!(moved, before);
+
+    // The record says what was moved, exactly.
+    let record = &aside.record;
+    assert_eq!(record.reason, Reason::Reset);
+    assert_eq!(
+        record.key,
+        kept.folder.file_name().unwrap().to_str().unwrap()
+    );
+    assert_eq!(record.row.as_deref(), Some(game.row.as_path()));
+    assert!(!record.kept_by_player);
+    assert!(!record.undo_needed);
+    let disk = record
+        .files
+        .iter()
+        .find(|file| file.path == Path::new("Game.adf"))
+        .unwrap();
+    assert_eq!(disk.size, 17);
+    assert_eq!(disk.sha256, sha256(b"hours of progress"));
+    assert_eq!(record.files.len(), before.len());
+    assert_eq!(
+        record.total_bytes,
+        before
+            .iter()
+            .map(|(_, bytes)| bytes.len() as u64)
+            .sum::<u64>()
+    );
+
+    // The next start is from the original, which was never written.
+    let fresh = game.keep();
+    assert_eq!(fs::read(&fresh.handed).unwrap(), [0x61; 4096]);
+    assert_eq!(fs::read(&game.row).unwrap(), [0x61; 4096]);
+    assert_eq!(earlier(&game.root, &record.key), [aside.clone()]);
+    assert_eq!(earlier_of_row(&game.root, &game.row), [aside]);
+}
+
+#[test]
+fn use_this_one_again_brings_back_the_exact_bytes_and_deletes_nothing() {
+    let _serial = staging_serial();
+    let game = game(&[0x62; 4096]);
+    let kept = game.played(b"first playthrough");
+    let aside = reset(&game.root, &kept.folder, Reason::Reset).unwrap();
+    let earlier_before = everything(&aside.entry);
+    game.played(b"second playthrough");
+
+    let used = use_again(&game.root, &aside.entry).unwrap();
+
+    assert_eq!(used.folder, kept.folder);
+    assert_eq!(fs::read(&game.keep().handed).unwrap(), b"first playthrough");
+    // The disk that was current is kept too, and marked as needed for Undo.
+    let replaced = used.replaced.unwrap();
+    assert_eq!(replaced.record.reason, Reason::ReplacedByEarlier);
+    assert!(replaced.record.undo_needed);
+    assert_eq!(
+        fs::read(replaced.copy.join("Game.adf")).unwrap(),
+        b"second playthrough"
+    );
+    // The earlier copy was read, not moved or rewritten.
+    assert_eq!(everything(&aside.entry), earlier_before);
+    assert_eq!(earlier(&game.root, &aside.record.key).len(), 2);
+
+    // Undo: the replaced one is used again the same way.
+    use_again(&game.root, &replaced.entry).unwrap();
+    assert_eq!(
+        fs::read(&game.keep().handed).unwrap(),
+        b"second playthrough"
+    );
+    assert_eq!(earlier(&game.root, &aside.record.key).len(), 3);
+    assert_eq!(fs::read(&game.row).unwrap(), [0x62; 4096]);
+}
+
+#[test]
+fn nothing_is_moved_while_the_saved_disk_is_open_for_writing() {
+    let _serial = staging_serial();
+    let game = game(&[0x63; 4096]);
+    let kept = game.played(b"progress");
+    let before = everything(&game.data);
+    // What a running emulator has.
+    let open = fs::OpenOptions::new().write(true).open(&kept.disk).unwrap();
+
+    let refused = reset(&game.root, &kept.folder, Reason::Reset).unwrap_err();
+
+    assert!(refused.contains("Nothing was changed"), "{refused}");
+    assert_eq!(everything(&game.data), before);
+    assert!(earlier_of_row(&game.root, &game.row).is_empty());
+    drop(open);
+    reset(&game.root, &kept.folder, Reason::Reset).unwrap();
+}
+
+#[test]
+fn nothing_is_moved_while_a_restore_of_the_kept_folder_is_unfinished() {
+    let _serial = staging_serial();
+    let game = game(&[0x64; 4096]);
+    let kept = game.played(b"progress");
+    // A restore's lock beside the folder, and a journal that cannot be read:
+    // what `kept_copies::restore_unsettled` treats as unfinished.
+    let token: String = Sha256::digest(kept.folder.as_os_str().as_encoded_bytes())
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    fs::write(
+        game.root.join(format!(".emuwiz-restore-lock-{token}")),
+        b"x",
+    )
+    .unwrap();
+    let journals = game.data.join("kept-copy-restores");
+    fs::create_dir(&journals).unwrap();
+    fs::write(journals.join("unfinished.json"), b"not a journal").unwrap();
+    assert!(crate::save_snapshots::kept_copies::restore_unsettled(
+        &kept.folder
+    ));
+    let before = everything(&game.root);
+
+    let refused = reset(&game.root, &kept.folder, Reason::Reset).unwrap_err();
+
+    assert!(refused.contains("has not finished"), "{refused}");
+    assert_eq!(everything(&game.root), before);
+    assert!(!game.data.join(EARLIER_FOLDER).exists());
+}
+
+#[test]
+fn the_keep_tick_is_recorded_and_the_copy_is_not_touched() {
+    let _serial = staging_serial();
+    let game = game(&[0x65; 4096]);
+    let kept = game.played(b"progress");
+    let aside = reset(&game.root, &kept.folder, Reason::StartAgain).unwrap();
+    let copy_before = everything(&aside.copy);
+
+    set_kept_by_player(&aside.entry, true).unwrap();
+    let listed = earlier(&game.root, &aside.record.key);
+    assert!(listed[0].record.kept_by_player);
+    assert_eq!(listed[0].record.reason, Reason::StartAgain);
+    assert_eq!(listed[0].record.files, aside.record.files);
+    assert_eq!(everything(&aside.copy), copy_before);
+
+    set_kept_by_player(&aside.entry, false).unwrap();
+    assert!(
+        !earlier(&game.root, &aside.record.key)[0]
+            .record
+            .kept_by_player
+    );
+}
+
+#[test]
+fn an_earlier_disk_that_is_not_what_was_recorded_is_not_used() {
+    let _serial = staging_serial();
+    let game = game(&[0x66; 4096]);
+    let kept = game.played(b"progress");
+    let aside = reset(&game.root, &kept.folder, Reason::Reset).unwrap();
+    let current = game.played(b"newer progress");
+    fs::write(aside.copy.join("Game.adf"), b"progresS").unwrap();
+
+    let refused = use_again(&game.root, &aside.entry).unwrap_err();
+
+    assert!(refused.contains("Nothing was changed"), "{refused}");
+    assert_eq!(fs::read(&current.disk).unwrap(), b"newer progress");
+    assert_eq!(earlier(&game.root, &aside.record.key).len(), 1);
+    // Something that is not an earlier saved disk at all is refused too.
+    assert!(use_again(&game.root, &current.folder).is_err());
+    assert_eq!(fs::read(&current.disk).unwrap(), b"newer progress");
+}
+
+#[test]
+fn a_folders_files_are_listed_with_their_count_and_total() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("upper");
+    fs::create_dir_all(folder.join("SAVES")).unwrap();
+    fs::write(folder.join("GAME.CFG"), [0; 10]).unwrap();
+    fs::write(folder.join("SAVES/SLOT1.SAV"), [0; 300]).unwrap();
+
+    let listing = files_of(&folder).unwrap();
+    assert_eq!(listing.count, 2);
+    assert_eq!(listing.total_bytes, 310);
+    assert!(!listing.over_backup_bound());
+    assert_eq!(
+        listing.files,
+        [
+            ListedFile {
+                path: "GAME.CFG".into(),
+                size: 10
+            },
+            ListedFile {
+                path: "SAVES/SLOT1.SAV".into(),
+                size: 300
+            },
+        ]
+    );
+
+    // A link is not followed and not listed: the folder is refused.
+    std::os::unix::fs::symlink("/etc/hostname", folder.join("link")).unwrap();
+    assert!(files_of(&folder).is_err());
+}
+
+#[test]
+fn an_earlier_disk_used_again_is_played_even_after_starting_again_from_a_new_original() {
+    let _serial = staging_serial();
+    let game = game(&[0x67; 4096]);
+    let first = game.played(b"progress on the old original");
+    fs::write(&game.row, [0x68; 4096]).unwrap();
+    start_again_for_row(&game.root, &game.row, &game.row, &no_history).unwrap();
+    // The player later resets the old folder, then wants it back.
+    let aside = reset(&game.root, &first.folder, Reason::Reset).unwrap();
+    let used = use_again(&game.root, &aside.entry).unwrap();
+    assert!(used.replaced.is_none());
+    play_folder_for_row(&game.root, &used.folder, &game.row, &game.row, &no_history).unwrap();
+
+    assert_eq!(
+        kept_status_for_row(&game.root, &game.row, &game.row, &no_history),
+        RowKeptStatus::Kept {
+            folder: first.folder.clone(),
+            disk: first.disk.clone(),
+        }
+    );
+    assert_eq!(
+        fs::read(&game.keep().handed).unwrap(),
+        b"progress on the old original"
+    );
+}

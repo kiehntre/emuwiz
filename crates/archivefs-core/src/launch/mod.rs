@@ -132,6 +132,7 @@ pub mod fsuae_execution;
 pub mod fsuae_ipf_zip;
 pub mod fuse_command;
 pub mod game_working_copy;
+pub mod game_working_earlier;
 pub mod hatari_command;
 pub mod hatari_execution;
 pub mod hatari_session;

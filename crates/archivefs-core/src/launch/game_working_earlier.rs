@@ -1,0 +1,527 @@
+//! Earlier saved disks: where a game's kept disk goes when the player resets
+//! the game, and how it is brought back (owner instructions 11 and 13,
+//! 2026-12-05). Nothing here deletes player progress, and nothing is pruned.
+//!
+//! Layout, beside the kept copies and never inside one:
+//!
+//! ```text
+//! <data>/game-working/<key>/...                      the kept folder (live)
+//! <data>/game-working-earlier/<key>/<unix>-<reason>/
+//!     copy/...               the whole kept folder as it was, never rewritten
+//!     emuwiz-earlier.json    record: every file's size and SHA-256, the
+//!                            reason, the date, the library row, and the
+//!                            `kept_by_player` and `undo_needed` flags
+//! ```
+//!
+//! `<key>` is the kept folder's own name (the first 24 hex characters of the
+//! original's SHA-256), so a game's earlier disks are found by the same key
+//! as its kept disk.
+//!
+//! A kept folder is moved aside whole, with one rename, and only when
+//! - no restore or Undo of it is unfinished
+//!   (`save_snapshots::kept_copies::restore_unsettled`), and
+//! - nothing has any of its files open for writing: a `CardWriteLease` is
+//!   held on every file from before it is read until after the rename, the
+//!   lease `save_snapshots::kept_copies` takes for a backup.
+//!
+//! "Use this one again" copies an earlier disk back into place after moving
+//! the current one aside (flagged `undo_needed`). The earlier copy stays
+//! where it is, unchanged, so it can be used again.
+//!
+//! A later retention setting (the existing save-management one) must skip
+//! every copy with `kept_by_player` or `undo_needed`. No code here removes
+//! anything.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::amiga_hdf_working_copy::ensure_private_dir;
+use super::game_working_copy::{self, digest_of};
+use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
+
+/// The folder beside the kept copies that holds every earlier saved disk.
+pub const EARLIER_FOLDER: &str = "game-working-earlier";
+
+/// Name of the record beside a moved-aside copy.
+pub const RECORD_NAME: &str = "emuwiz-earlier.json";
+
+/// The moved-aside kept folder inside its own entry folder.
+const COPY: &str = "copy";
+
+/// Most files one kept folder (or a DOS game's layer of changes) is listed
+/// with; `save_snapshots::kept_copies` has the same bound.
+pub const MAX_FILES: usize = 4_096;
+
+/// The size a backup of one kept folder is bounded at. A listing over it is
+/// still returned (see [`Listing::over_backup_bound`]).
+pub const MAX_BACKUP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
+
+const IN_USE: &str = "The game is running, or another program has its saved disk open. Close it \
+                      and try again. Nothing was changed";
+
+/// Why a kept disk was moved aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reason {
+    /// "Reset this game's changes".
+    Reset,
+    /// "Start again from the original".
+    StartAgain,
+    /// It was the current disk when an earlier one was used again.
+    ReplacedByEarlier,
+}
+
+impl Reason {
+    /// The word in the entry folder's name.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Reset => "reset",
+            Self::StartAgain => "start-again",
+            Self::ReplacedByEarlier => "replaced-by-earlier",
+        }
+    }
+}
+
+/// One file of a folder, by its path inside the folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedFile {
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+/// The files of a kept folder, an earlier copy or a DOS game's layer of
+/// changes: what a backup or a retention rule works from.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Listing {
+    pub files: Vec<ListedFile>,
+    pub count: usize,
+    pub total_bytes: u64,
+}
+
+impl Listing {
+    /// Larger than one backup may be.
+    #[must_use]
+    pub fn over_backup_bound(&self) -> bool {
+        self.total_bytes > MAX_BACKUP_BYTES
+    }
+}
+
+/// Lists every file under `folder` with its size, the count and the total.
+/// Reads names and sizes only. Refuses a folder with more than [`MAX_FILES`]
+/// files, or one that holds anything but files and folders (a link, a
+/// device): such a folder is not one EmuWiz made.
+pub fn files_of(folder: &Path) -> Result<Listing, String> {
+    let mut listing = Listing::default();
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("cannot look in {}: {e}", dir.display()))?;
+        for entry in entries {
+            let path = entry
+                .map_err(|e| format!("cannot look in {}: {e}", dir.display()))?
+                .path();
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("cannot look at {}: {e}", path.display()))?;
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file() {
+                let inside = path
+                    .strip_prefix(folder)
+                    .map_err(|e| e.to_string())?
+                    .to_path_buf();
+                listing.total_bytes += metadata.len();
+                listing.files.push(ListedFile {
+                    path: inside,
+                    size: metadata.len(),
+                });
+                if listing.files.len() > MAX_FILES {
+                    return Err(format!(
+                        "{} holds more than {MAX_FILES} files",
+                        folder.display()
+                    ));
+                }
+            } else {
+                return Err(format!(
+                    "{} is neither a file nor a folder; nothing was changed",
+                    path.display()
+                ));
+            }
+        }
+    }
+    listing.files.sort_by(|a, b| a.path.cmp(&b.path));
+    listing.count = listing.files.len();
+    Ok(listing)
+}
+
+/// One file of a moved-aside copy, as it was when it was moved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedFile {
+    /// Its path inside the copy.
+    pub path: PathBuf,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// The record beside a moved-aside copy. Only `kept_by_player` and
+/// `undo_needed` are ever written again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlierRecord {
+    pub format_version: u32,
+    /// The kept folder's name: the key the game's kept disk goes by.
+    pub key: String,
+    /// The library row the kept folder was last played as, when it had a
+    /// row note.
+    pub row: Option<PathBuf>,
+    pub reason: Reason,
+    pub moved_unix_seconds: u64,
+    /// The player ticked "Keep": no retention rule may remove this copy.
+    #[serde(default)]
+    pub kept_by_player: bool,
+    /// An Undo still needs this copy: it was the current disk when an
+    /// earlier one was used again.
+    #[serde(default)]
+    pub undo_needed: bool,
+    pub files: Vec<RecordedFile>,
+    pub total_bytes: u64,
+}
+
+/// One earlier saved disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Earlier {
+    /// Its own folder: `<data>/game-working-earlier/<key>/<unix>-<reason>`.
+    pub entry: PathBuf,
+    /// The kept folder as it was, inside `entry`.
+    pub copy: PathBuf,
+    pub record: EarlierRecord,
+}
+
+fn is_key(name: &str) -> bool {
+    name.len() == 24 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `<data>/game-working-earlier` for the kept-copies root `root`
+/// (`<data>/game-working`).
+pub fn earlier_root(root: &Path) -> Result<PathBuf, String> {
+    root.parent()
+        .map(|data| data.join(EARLIER_FOLDER))
+        .ok_or_else(|| "the kept copies have no folder to keep earlier ones beside".to_owned())
+}
+
+fn read_record(entry: &Path) -> Option<EarlierRecord> {
+    let path = entry.join(RECORD_NAME);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+fn earlier_at(entry: PathBuf) -> Option<Earlier> {
+    let record = read_record(&entry)?;
+    let copy = entry.join(COPY);
+    std::fs::symlink_metadata(&copy)
+        .is_ok_and(|m| m.is_dir())
+        .then_some(Earlier {
+            entry,
+            copy,
+            record,
+        })
+}
+
+fn folders_in(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn newest_first(mut found: Vec<Earlier>) -> Vec<Earlier> {
+    found.sort_by(|a, b| {
+        (b.record.moved_unix_seconds, &b.entry).cmp(&(a.record.moved_unix_seconds, &a.entry))
+    });
+    found
+}
+
+/// The earlier saved disks of the kept folder named `key`, newest first.
+#[must_use]
+pub fn earlier(root: &Path, key: &str) -> Vec<Earlier> {
+    if !is_key(key) {
+        return Vec::new();
+    }
+    let Ok(all) = earlier_root(root) else {
+        return Vec::new();
+    };
+    newest_first(
+        folders_in(&all.join(key))
+            .into_iter()
+            .filter_map(earlier_at)
+            .collect(),
+    )
+}
+
+/// Every earlier saved disk of the game at the library row `row`, whichever
+/// original each was made from, newest first.
+#[must_use]
+pub fn earlier_of_row(root: &Path, row: &Path) -> Vec<Earlier> {
+    let Ok(all) = earlier_root(root) else {
+        return Vec::new();
+    };
+    newest_first(
+        folders_in(&all)
+            .iter()
+            .flat_map(|key| folders_in(key))
+            .filter_map(earlier_at)
+            .filter(|earlier| earlier.record.row.as_deref() == Some(row))
+            .collect(),
+    )
+}
+
+fn now_unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// A folder of its own for one moved-aside copy.
+fn new_entry(all: &Path, key: &str, reason: Reason, now: u64) -> Result<PathBuf, String> {
+    ensure_private_dir(all)?;
+    let of_key = all.join(key);
+    ensure_private_dir(&of_key)?;
+    for attempt in 1..=1000u32 {
+        let name = if attempt == 1 {
+            format!("{now}-{}", reason.word())
+        } else {
+            format!("{now}-{}-{attempt}", reason.word())
+        };
+        let entry = of_key.join(name);
+        match std::fs::create_dir(&entry) {
+            Ok(()) => return Ok(entry),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("cannot create {}: {e}", entry.display())),
+        }
+    }
+    Err("cannot name a folder for the earlier saved disk".into())
+}
+
+fn move_aside(
+    root: &Path,
+    folder: &Path,
+    reason: Reason,
+    undo_needed: bool,
+) -> Result<Earlier, String> {
+    let key = folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| is_key(n) && folder.parent() == Some(root))
+        .ok_or("this is not a game's kept folder; nothing was changed")?
+        .to_owned();
+    if !std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) {
+        return Err("this game has no saved disk to move aside".into());
+    }
+    if crate::save_snapshots::kept_copies::restore_unsettled(folder) {
+        return Err(
+            "A restore of this game's saved disk has not finished. Open the game's Saves page \
+             to finish or undo it. Nothing was changed"
+                .into(),
+        );
+    }
+    let listing = files_of(folder)?;
+    // Held from before the files are read until after the folder has moved.
+    let mut leases = Vec::with_capacity(listing.count);
+    for file in &listing.files {
+        match CardWriteLease::acquire(&folder.join(&file.path), None) {
+            CardLeaseAttempt::Held(lease) => leases.push(lease),
+            CardLeaseAttempt::Writers => return Err(IN_USE.into()),
+            CardLeaseAttempt::Changed | CardLeaseAttempt::Unavailable => {
+                return Err(
+                    "EmuWiz cannot make sure the saved disk is not in use. Nothing was changed"
+                        .into(),
+                );
+            }
+        }
+    }
+    let mut files = Vec::with_capacity(listing.count);
+    for file in &listing.files {
+        files.push(RecordedFile {
+            path: file.path.clone(),
+            size: file.size,
+            sha256: digest_of(&folder.join(&file.path))?,
+        });
+    }
+    let record = EarlierRecord {
+        format_version: 1,
+        key: key.clone(),
+        row: game_working_copy::read_row_note(folder).map(|note| note.row),
+        reason,
+        moved_unix_seconds: now_unix_seconds(),
+        kept_by_player: false,
+        undo_needed,
+        files,
+        total_bytes: listing.total_bytes,
+    };
+    let text = serde_json::to_vec_pretty(&record)
+        .map_err(|e| format!("cannot record the earlier saved disk: {e}"))?;
+    let entry = new_entry(
+        &earlier_root(root)?,
+        &key,
+        reason,
+        record.moved_unix_seconds,
+    )?;
+    let record_path = entry.join(RECORD_NAME);
+    let copy = entry.join(COPY);
+    // The entry folder and the record are this call's own; they are taken
+    // away again when the saved disk did not move.
+    let give_up = |why: String| {
+        let _ = std::fs::remove_file(&record_path);
+        let _ = std::fs::remove_dir(&entry);
+        why
+    };
+    game_working_copy::create_whole(&record_path, &text).map_err(|e| {
+        give_up(format!(
+            "cannot record the earlier saved disk: {e}. Nothing was changed"
+        ))
+    })?;
+    if !leases.iter().all(CardWriteLease::intact) {
+        return Err(give_up(IN_USE.into()));
+    }
+    std::fs::rename(folder, &copy).map_err(|e| {
+        give_up(format!(
+            "cannot move the saved disk aside: {e}. Nothing was changed"
+        ))
+    })?;
+    drop(leases);
+    Ok(Earlier {
+        entry,
+        copy,
+        record,
+    })
+}
+
+/// "Reset this game's changes" (after the player confirmed) and "Start again
+/// from the original" where a disk is set aside: moves the kept folder
+/// `folder` aside whole. The next start makes a new copy of the original.
+/// The saved disk is kept, not deleted; [`use_again`] brings it back.
+pub fn reset(root: &Path, folder: &Path, reason: Reason) -> Result<Earlier, String> {
+    move_aside(root, folder, reason, false)
+}
+
+/// Sets or clears the player's "Keep" tick on an earlier saved disk. Only
+/// the record is written; the copy is not touched.
+pub fn set_kept_by_player(entry: &Path, kept: bool) -> Result<(), String> {
+    let mut record = read_record(entry).ok_or("this earlier saved disk has no record")?;
+    if record.kept_by_player == kept {
+        return Ok(());
+    }
+    record.kept_by_player = kept;
+    let text = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+    game_working_copy::replace(&entry.join(RECORD_NAME), &text)
+        .map_err(|e| format!("cannot record the choice: {e}"))
+}
+
+/// What [`use_again`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsedAgain {
+    /// The kept folder, holding the earlier disk again.
+    pub folder: PathBuf,
+    /// The disk that was current until now, moved aside and flagged
+    /// `undo_needed` (when there was one).
+    pub replaced: Option<Earlier>,
+}
+
+/// "Use this one again": makes the earlier saved disk in `entry` the game's
+/// kept disk. The current kept disk is moved aside first, never deleted, and
+/// the earlier copy stays where it is, unchanged.
+///
+/// Refuses, changing nothing, when the earlier copy is no longer exactly
+/// what its record says.
+pub fn use_again(root: &Path, entry: &Path) -> Result<UsedAgain, String> {
+    let chosen = earlier_at(entry.to_path_buf())
+        .filter(|chosen| {
+            is_key(&chosen.record.key)
+                && earlier_root(root)
+                    .is_ok_and(|all| entry.parent() == Some(all.join(&chosen.record.key).as_path()))
+        })
+        .ok_or("this is not an earlier saved disk; nothing was changed")?;
+    let listing = files_of(&chosen.copy)?;
+    let recorded: Vec<ListedFile> = chosen
+        .record
+        .files
+        .iter()
+        .map(|file| ListedFile {
+            path: file.path.clone(),
+            size: file.size,
+        })
+        .collect();
+    let mut unchanged = listing.files == recorded;
+    for file in &chosen.record.files {
+        unchanged = unchanged && digest_of(&chosen.copy.join(&file.path))? == file.sha256;
+    }
+    if !unchanged {
+        return Err(
+            "This earlier saved disk is no longer what was recorded when it was set aside, so \
+             it was not used. Nothing was changed"
+                .into(),
+        );
+    }
+    ensure_private_dir(root)?;
+    // Copied to one side first, so the kept folder appears whole or not at all.
+    let stage = root.join(format!(
+        ".emuwiz-returning-{}-{}-{}",
+        chosen.record.key,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.subsec_nanos())
+    ));
+    std::fs::create_dir(&stage).map_err(|e| format!("cannot bring the saved disk back: {e}"))?;
+    // The staging folder is this call's own.
+    let give_up = |why: String| {
+        let _ = std::fs::remove_dir_all(&stage);
+        why
+    };
+    for file in &chosen.record.files {
+        let to = stage.join(&file.path);
+        let copied = to
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::copy(chosen.copy.join(&file.path), &to));
+        if let Err(e) = copied {
+            let why = if e.raw_os_error() == Some(libc::ENOSPC) {
+                format!(
+                    "There is not enough free space to bring this saved disk back ({} bytes are \
+                     needed). Nothing was changed",
+                    chosen.record.total_bytes
+                )
+            } else {
+                format!("cannot bring the saved disk back: {e}. Nothing was changed")
+            };
+            return Err(give_up(why));
+        }
+    }
+    let folder = root.join(&chosen.record.key);
+    let replaced = if std::fs::symlink_metadata(&folder).is_ok() {
+        Some(move_aside(root, &folder, Reason::ReplacedByEarlier, true).map_err(&give_up)?)
+    } else {
+        None
+    };
+    std::fs::rename(&stage, &folder).map_err(|e| {
+        give_up(format!(
+            "cannot bring the saved disk back: {e}. Your current saved disk was kept{}",
+            replaced
+                .as_ref()
+                .map_or_else(String::new, |aside| format!(" in {}", aside.copy.display()))
+        ))
+    })?;
+    Ok(UsedAgain { folder, replaced })
+}
+
+#[cfg(test)]
+#[path = "game_working_earlier_tests.rs"]
+mod tests;

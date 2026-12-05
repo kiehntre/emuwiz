@@ -478,6 +478,40 @@ pub fn start_again_for_row(
     ))
 }
 
+/// After the player brought an earlier saved disk back into `folder`
+/// (`game_working_earlier::use_again`): the row plays that folder, also when
+/// the original now names another one. Only row notes are written.
+pub fn play_folder_for_row(
+    root: &Path,
+    folder: &Path,
+    row: &Path,
+    real: &Path,
+    history: History,
+) -> Result<(), String> {
+    let digest = digest_of(real)?;
+    for other in folders_of_row(root, row, real, history) {
+        if other != folder
+            && let Some(mut note) = read_row_note(&other)
+            && note.confirmed_for.contains(&digest)
+        {
+            note.confirmed_for.retain(|confirmed| *confirmed != digest);
+            write_row_note(&other, &note)?;
+        }
+    }
+    if key_of(folder) == Some(&digest[..KEY_LENGTH]) {
+        return Ok(());
+    }
+    let disk = single_disk(folder)
+        .ok_or_else(|| format!("{} no longer holds one disk", folder.display()))?;
+    note_row(folder, row, real, None, &disk, "")?;
+    let mut note = read_row_note(folder).ok_or("the choice could not be recorded")?;
+    if !note.confirmed_for.contains(&digest) {
+        note.confirmed_for.push(digest);
+        write_row_note(folder, &note)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "game_working_copy_rows_tests.rs"]
 mod tests;
