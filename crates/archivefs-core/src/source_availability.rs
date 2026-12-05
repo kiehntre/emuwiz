@@ -310,6 +310,27 @@ impl SourceProber {
         self.read_on(path, max_bytes, place.storage, place.mount_id)
     }
 
+    /// A bounded read of `path` as if it were kept on `storage`: the read
+    /// twin of [`probe_as`](Self::probe_as). Anything but local storage is
+    /// read by the child reader, against the same per-mount budget as every
+    /// probe and read. For callers that already know the storage, and tests.
+    pub fn read_as(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+        storage: Storage,
+    ) -> Result<Vec<u8>, ReadRefusal> {
+        if storage == Storage::Local {
+            return read_local(path, max_bytes);
+        }
+        self.read_on(
+            path,
+            max_bytes,
+            storage,
+            Mounts::live().place(path).mount_id,
+        )
+    }
+
     /// The deadline for a bounded read of up to `max_bytes`.
     pub fn read_deadline(&self, max_bytes: usize) -> Duration {
         (self.deadline + Duration::from_secs_f64(max_bytes as f64 / READ_BYTES_PER_SECOND))
@@ -1408,5 +1429,40 @@ mod tests {
         );
         assert!(!result.availability.playable(), "{result:?}");
         assert!(started.elapsed() < DEADLINE + GRACE + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn read_as_reads_a_stalling_file_through_the_reader_and_its_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = stalling(dir.path());
+        let mut prober = real().with_readers_the_kernel_keeps(Duration::from_millis(50));
+        prober.deadline = Duration::from_millis(1000);
+        // Read as remote storage: by the reader, never here, so the stall
+        // ends at the deadline and the reader stays counted.
+        let started = Instant::now();
+        let read = prober.read_as(&pipe, 4096, Storage::Remote);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            matches!(&read, Err(ReadRefusal::Storage(r)) if !r.availability.playable() && !r.reader_ended),
+            "{read:?}"
+        );
+        assert_eq!(prober.stuck(), 1);
+        drop(pipe_writer(&pipe));
+        let until = Instant::now() + Duration::from_secs(20);
+        while prober.stuck() > 0 {
+            assert!(Instant::now() < until, "the reader is still counted");
+            std::thread::sleep(POLL);
+        }
+        // A writer that answers: the bytes come back whole.
+        let writer = {
+            let pipe = pipe.clone();
+            std::thread::spawn(move || pipe_writer(&pipe).write_all(b"#EXTM3U\ndisc1.cue\n"))
+        };
+        assert_eq!(
+            prober.read_as(&pipe, 4096, Storage::Remote).unwrap(),
+            b"#EXTM3U\ndisc1.cue\n"
+        );
+        writer.join().unwrap().unwrap();
+        assert_eq!(prober.stuck(), 0);
     }
 }
