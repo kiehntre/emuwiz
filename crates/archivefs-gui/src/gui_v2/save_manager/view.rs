@@ -955,11 +955,11 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                             confirm = Some(backup.backup_file.clone());
                         }
                     }
-                    None if holds.is_some() => {
-                        if action_button(ui, "Delete…", ActionStyle::Destructive, idle).clicked()
-                        {
-                            confirm = Some(backup.backup_file.clone());
-                        }
+                    None if holds.is_some()
+                        && action_button(ui, "Delete…", ActionStyle::Destructive, idle)
+                            .clicked() =>
+                    {
+                        confirm = Some(backup.backup_file.clone());
                     }
                     // Not looked at (a folder EmuWiz does not read): no Delete.
                     None => {}

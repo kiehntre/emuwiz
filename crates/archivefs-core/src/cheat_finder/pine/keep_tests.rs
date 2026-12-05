@@ -150,7 +150,7 @@ fn this_games_new_save_is_merged_at_close_and_can_be_undone() {
     let baseline = rig.baseline();
     rig.session(&[(THIS_GAME, 1)]);
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
-    assert!(said.contains(&format!("Kept {THIS_GAME}")), "{said}");
+    assert!(said.contains(&format!("Kept {THIS_GAME}")));
     let saves = rig.saves();
     assert_eq!(saves.get(THIS_GAME), rig.session_saves().get(THIS_GAME));
     assert_eq!(saves.get(OTHER), baseline.saves.get(OTHER));
@@ -170,7 +170,7 @@ fn a_changed_save_of_this_game_replaces_the_older_copy_and_nothing_else() {
     let baseline = rig.baseline();
     rig.session(&[(THIS_GAME, 2)]);
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
-    assert!(said.contains(THIS_GAME), "{said}");
+    assert!(said.contains(THIS_GAME));
     let saves = rig.saves();
     assert_eq!(saves.get(THIS_GAME), rig.session_saves().get(THIS_GAME));
     assert_ne!(saves.get(THIS_GAME), baseline.saves.get(THIS_GAME));
@@ -202,9 +202,9 @@ fn recovering_the_intended_save_keeps_another_games_newer_progress() {
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
     assert!(
         said.contains(ODD) && said.contains("made under SLUS-21000"),
-        "{said}"
+        "the closing note does not say what the test expects"
     );
-    assert!(said.contains("keep-saves --record"), "{said}");
+    assert!(said.contains("keep-saves --record"));
     assert_eq!(rig.players(), before_close, "nothing written by itself");
     // The recovery copy is a verified Save Manager backup of the session card.
     let session = fs::read(&rig.progress.session_file).unwrap();
@@ -251,7 +251,7 @@ fn a_save_changed_on_both_cards_needs_the_players_choice() {
     rig.player_saves(&[(THIS_GAME, 9)]);
     let theirs = rig.players();
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
-    assert!(said.contains("also changed"), "{said}");
+    assert!(said.contains("also changed"));
     assert_eq!(rig.players(), theirs);
     let record = rig.record();
     assert!(recoverable(&record).unwrap().1[0].conflict);
@@ -359,7 +359,7 @@ fn nothing_changed_keeps_nothing_and_a_running_emulator_writes_nothing() {
     let baseline = rig.baseline();
     rig.session(&[]);
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
-    assert!(said.contains("nothing was kept"), "{said}");
+    assert!(said.contains("nothing was kept"));
     assert_eq!(fs::read_dir(rig.root.join("backups")).unwrap().count(), 0);
 
     rig.session(&[(THIS_GAME, 1)]);
@@ -373,7 +373,7 @@ fn nothing_changed_keeps_nothing_and_a_running_emulator_writes_nothing() {
         let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&observer, when)).unwrap();
         assert!(
             said.contains("stopped at an error") && said.contains(THIS_GAME),
-            "{said}"
+            "the closing note does not say what the test expects"
         );
         assert_eq!(rig.players(), before);
     }
@@ -429,7 +429,7 @@ fn the_record_says_what_was_kept_by_itself_and_what_waits() {
     let baseline = rig.baseline();
     rig.session(&[(THIS_GAME, 1), (ODD, 3)]);
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
-    assert!(said.contains(&format!("Kept {THIS_GAME}")), "{said}");
+    assert!(said.contains(&format!("Kept {THIS_GAME}")));
     let recovery = load_recovery(&rig.record()).unwrap();
     assert_eq!(recovery.kept_automatically, [THIS_GAME]);
     let waiting: Vec<_> = recovery
@@ -642,8 +642,8 @@ fn after_a_shutdown_that_was_not_clean_nothing_is_merged_and_every_save_waits() 
     let baseline = rig.baseline();
     rig.session(&[(THIS_GAME, 1)]);
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
-    assert!(said.contains("did not shut down normally"), "{said}");
-    assert!(!said.contains("Kept "), "{said}");
+    assert!(said.contains("did not shut down normally"));
+    assert!(!said.contains("Kept "));
     assert_eq!(rig.players(), before, "the player's card is not written");
     let waiting = waiting_recoveries(&rig.root.join("records"));
     assert_eq!(waiting.len(), 1);

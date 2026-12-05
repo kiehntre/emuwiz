@@ -15,7 +15,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use archivefs_memscan::MemoryBackend;
 use serde_json::json;
 
 use super::cheat_store::{

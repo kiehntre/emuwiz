@@ -172,7 +172,7 @@ struct Done {
 
 enum Outcome {
     Loaded(Box<Loaded>),
-    Done(Done),
+    Done(Box<Done>),
     Checked(PathBuf, String),
     Preview(Result<Box<RestorePreview>, String>),
     Failed(String),
@@ -1071,11 +1071,11 @@ impl State {
                     delete_backup(&file, Some(&understood), &folders)
                 }
             };
-            Outcome::Done(Done {
+            Outcome::Done(Box::new(Done {
                 text,
                 kept: kept_in(&folders, &guard, &mut Vec::new()),
                 changed,
-            })
+            }))
         });
     }
 

@@ -12,7 +12,7 @@ use archivefs_core::cheat_finder::pine::keep::{
 };
 use eframe::egui;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One waiting recovery, with what replacing the whole card would take off
 /// the card now.
@@ -89,7 +89,7 @@ pub(crate) fn appropriate(saves: &[Recoverable]) -> BTreeSet<String> {
 /// The Keep request for what is ticked; ticking a conflicting save means
 /// choosing the session's copy of it.
 pub(crate) fn keep_request(
-    record: &PathBuf,
+    record: &Path,
     saves: &[Recoverable],
     choice: &RecoveryChoice,
 ) -> Option<RecoveryAction> {
@@ -101,7 +101,7 @@ pub(crate) fn keep_request(
         return None;
     }
     Some(RecoveryAction::Keep {
-        record: record.clone(),
+        record: record.to_path_buf(),
         names: chosen.iter().map(|s| s.save.name.clone()).collect(),
         session_copy: chosen
             .iter()
@@ -360,7 +360,7 @@ pub(crate) fn discard_words(removes: &Result<Result<(PathBuf, u64), String>, Str
 /// The request for what is ticked in one merge; a save changed since is
 /// asked for only when the player also chose “even if changed”.
 pub(crate) fn undo_request(
-    record: &PathBuf,
+    record: &Path,
     states: &[(UndoSave, UndoState)],
     choice: &UndoChoice,
 ) -> Option<RecoveryAction> {
@@ -385,7 +385,7 @@ pub(crate) fn undo_request(
         .map(|(save, _)| save.name.clone())
         .collect();
     Some(RecoveryAction::UndoSaves {
-        record: record.clone(),
+        record: record.to_path_buf(),
         names,
         even_if_changed,
     })

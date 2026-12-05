@@ -275,7 +275,12 @@ fn a_backup_the_card_was_restored_from_stays_and_an_unfinished_or_unreadable_cha
     // A journal that says nothing readable holds every backup.
     fs::write(&done.journal, "not a journal").unwrap();
     for file in [&previous, &backup.backup_file, &other.backup_file] {
-        assert_eq!(holds_of(file), [unfinished.clone()], "{}", file.display());
+        assert_eq!(
+            holds_of(file),
+            std::slice::from_ref(&unfinished),
+            "{}",
+            file.display()
+        );
     }
     let uses = survey(&world.places, &[]);
     assert!(prune(&world.places.backups, &uses, 0).is_empty());

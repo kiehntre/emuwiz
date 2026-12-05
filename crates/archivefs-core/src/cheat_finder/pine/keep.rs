@@ -1138,10 +1138,11 @@ fn card_before(record: &UndoRecord) -> Option<PathBuf> {
         .flatten()
 }
 
+/// A merge, each of its saves' state now, and the merge's as a whole.
+pub type UndoStatus = (UndoRecord, Vec<(UndoSave, UndoState)>, UndoAvailability);
+
 /// Each merged save's state now, and the merge's as a whole. Read-only.
-pub fn undo_status(
-    record: &Path,
-) -> Result<(UndoRecord, Vec<(UndoSave, UndoState)>, UndoAvailability), String> {
+pub fn undo_status(record: &Path) -> Result<UndoStatus, String> {
     let undo = load_undo(record)?;
     let (_, now) = read_card_with_fingerprints(&undo.card)
         .map_err(|e| format!("{}: {e}", undo.card.display()))?;
@@ -1182,12 +1183,7 @@ pub fn undo_status(
 }
 
 /// Merges that still have a save to show, newest first. Read-only.
-pub fn kept_history(
-    records: &Path,
-) -> Vec<(
-    PathBuf,
-    Result<(UndoRecord, Vec<(UndoSave, UndoState)>, UndoAvailability), String>,
-)> {
+pub fn kept_history(records: &Path) -> Vec<(PathBuf, Result<UndoStatus, String>)> {
     let Ok(entries) = std::fs::read_dir(records.join(UNDO)) else {
         return Vec::new();
     };

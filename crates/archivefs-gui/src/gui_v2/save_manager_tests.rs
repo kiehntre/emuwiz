@@ -1565,7 +1565,7 @@ fn waiting_cheat_finder_saves_are_kept_from_the_save_manager_and_newer_saves_sta
     .unwrap();
     assert!(
         said.contains("BASLUS-21000CLSS") && said.contains("Waiting for your decision"),
-        "{said}"
+        "the closing note does not say what the test expects"
     );
     // After the session the player saves another game on the real card.
     let newer = ps2.with(&ps2.card, "BESLES-55555NEWR");

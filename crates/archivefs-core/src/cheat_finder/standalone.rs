@@ -678,27 +678,31 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
         // no asking: how it left decides.
         let running = matches!(self.child.child.try_wait(), Ok(None));
         let mut asked = !running || self.emulator.ask_to_quit(&mut self.backend).is_ok();
-        if running
-            && asked
-            && let Some(name) = self.emulator.quits_when_asked_to_terminate()
-        {
-            asked = ask_descendant_to_terminate(&self.child.child, name).is_ok();
-        }
-        // Clean only when it was asked, left within the wait and reported
-        // success: a crash or a forced stop is never called clean.
-        let quit_cleanly = asked && left_cleanly(&mut self.child.child, self.waits.quit);
         let root = self.scratch.scratch();
+        let quit_wait = self.waits.quit;
         let Self {
             mut emulator,
             backend,
             scratch,
-            child,
+            mut child,
             ..
         } = self;
-        // The child is stopped (if it has not left) and its sockets closed
-        // before its saves are read or their folder goes.
-        drop(child);
+        // The session's own connection closes before the wait: an emulator
+        // may finish leaving only once it has (PCSX2's shutdown waits for
+        // its memory-interface thread, which waits on this connection).
         drop(backend);
+        if running
+            && asked
+            && let Some(name) = emulator.quits_when_asked_to_terminate()
+        {
+            asked = ask_descendant_to_terminate(&child.child, name).is_ok();
+        }
+        // Clean only when it was asked, left within the wait and reported
+        // success: a crash or a forced stop is never called clean.
+        let quit_cleanly = asked && left_cleanly(&mut child.child, quit_wait);
+        // The child is stopped (if it has not left) before its saves are
+        // read or their folder goes.
+        drop(child);
         let mut not_kept = Vec::new();
         if let Some(keeper) = keeper {
             for mut progress in emulator.progress(&root) {

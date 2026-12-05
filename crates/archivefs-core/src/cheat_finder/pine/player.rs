@@ -223,33 +223,6 @@ pub const SYSTEM_WIDE_NOTE: &str = "Your PCSX2 is a system-wide Flatpak installa
     system-wide installation; the per-user Flatpak is the one verified in real use. The version \
     check applies either way.";
 
-#[cfg(test)]
-mod gate_tests {
-    use super::*;
-
-    #[test]
-    fn a_system_wide_pcsx2_on_an_unchecked_build_is_refused_like_a_per_user_one() {
-        let tmp = tempfile::tempdir().unwrap();
-        let system = tmp.path().join("system");
-        let app = system.join("app").join(APP_ID).join("current");
-        std::fs::create_dir_all(&app).unwrap();
-        let build = "e".repeat(64);
-        std::os::unix::fs::symlink(&build, app.join("active")).unwrap();
-        let found = installed_flatpak(&tmp.path().join("user"), &system, APP_ID).unwrap();
-        assert_eq!(found, (build.clone(), true));
-        let store = tmp.path().join("store");
-        std::fs::create_dir_all(&store).unwrap();
-        let builds = VerifiedBuilds::at(&store);
-        // Not shipped as tested and not checked here: the gate stays shut.
-        assert!(!may_use_build(Some(&builds), &build));
-        assert!(!may_use_build(None, &build));
-        // Only this machine's own check opens it, for that build alone.
-        builds.record(PCSX2_PROFILE_ID, &build).unwrap();
-        assert!(may_use_build(Some(&builds), &build));
-        assert!(!may_use_build(Some(&builds), &"f".repeat(64)));
-    }
-}
-
 /// See [`Readiness`]. Local files only; starts nothing.
 pub fn readiness() -> Readiness {
     let installed =
@@ -555,4 +528,31 @@ pub fn start_for_player(
         );
     }
     Ok(run)
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn a_system_wide_pcsx2_on_an_unchecked_build_is_refused_like_a_per_user_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let system = tmp.path().join("system");
+        let app = system.join("app").join(APP_ID).join("current");
+        std::fs::create_dir_all(&app).unwrap();
+        let build = "e".repeat(64);
+        std::os::unix::fs::symlink(&build, app.join("active")).unwrap();
+        let found = installed_flatpak(&tmp.path().join("user"), &system, APP_ID).unwrap();
+        assert_eq!(found, (build.clone(), true));
+        let store = tmp.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let builds = VerifiedBuilds::at(&store);
+        // Not shipped as tested and not checked here: the gate stays shut.
+        assert!(!may_use_build(Some(&builds), &build));
+        assert!(!may_use_build(None, &build));
+        // Only this machine's own check opens it, for that build alone.
+        builds.record(PCSX2_PROFILE_ID, &build).unwrap();
+        assert!(may_use_build(Some(&builds), &build));
+        assert!(!may_use_build(Some(&builds), &"f".repeat(64)));
+    }
 }
