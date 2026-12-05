@@ -280,6 +280,24 @@ fn actual_native_witness_and_refusals() {
         );
     }
 }
+/// Flatpak RetroArch 1.22 on a new profile opens the core, reads from it and
+/// closes it before opening it again to play. That session is witnessed;
+/// a core closed after its game-loading function was handed out is not.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn a_core_closed_before_its_game_loads_may_be_opened_again() {
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let transcript = observe(t.path(), ctx.clone(), "reopened", Default::default());
+    assert!(transcript.complete(), "{:?}", transcript.reason);
+    assert_eq!(transcript.artifacts.len(), 1);
+    let transcript = observe(t.path(), ctx, "reloaded", Default::default());
+    assert!(
+        !transcript.complete() || transcript.artifacts.is_empty(),
+        "a core reopened after its game loader was resolved gave provenance"
+    );
+}
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn two_native_witnesses_survive_sealed_refresh_and_one_stale_artifact_is_refused() {
