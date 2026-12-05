@@ -1791,9 +1791,9 @@ impl PlayingLibraryPageState {
                 DiscoveryEnvironment, ExplicitRoot, discover_es_de_environment,
             };
             let environment = DiscoveryEnvironment {
-                home: Some(std::ffi::OsString::from(
-                    "/nonexistent-home-not-used-by-explicit-profile",
-                )),
+                // A real, present home folder with no ES-DE in it, like a
+                // computer where only the explicit ES-DE is set up.
+                home: home.parent().map(|parent| parent.as_os_str().to_owned()),
                 path: Some(std::ffi::OsString::from("")),
                 explicit_bundled_systems_files: Vec::new(),
                 appimage_search_roots: Vec::new(),

@@ -2176,6 +2176,23 @@ fn a_missing_gamelists_folder_proves_nothing_when_its_storage_is_not_there() {
     // An empty mount point is no better.
     std::fs::create_dir_all(offline.parent().unwrap()).unwrap();
     assert!(es_de_profile_gamelists(&profile).is_err());
+
+    // The standard ~/ES-DE, never set up on this computer: its home folder
+    // is there and holds other things, so there are no lists to check.
+    let user_home = dir.path().join("user");
+    std::fs::create_dir_all(user_home.join("Documents")).unwrap();
+    let mut native = profile.clone();
+    native.profile_kind = crate::emulator_environment::es_de::ProfileKind::Native;
+    native.gamelists_directory.path.display = user_home
+        .join("ES-DE/gamelists")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(es_de_profile_gamelists(&native).is_ok());
+    // The same for a configured ES-DE folder proves nothing.
+    let mut configured = native.clone();
+    configured.profile_kind = profile.profile_kind;
+    assert!(es_de_profile_gamelists(&configured).is_err());
 }
 
 // Owner 2026-12-05: lists kept inside the game folders are checked, from

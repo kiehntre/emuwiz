@@ -919,7 +919,21 @@ pub fn es_de_profile_gamelists(
         // proves nothing (owner 2026-12-05): the storage may be offline.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let dangling = fs::symlink_metadata(&folder).is_ok();
-            if dangling || !folder.parent().is_some_and(storage_is_there) {
+            let es_de_home = folder.parent();
+            // The standard ~/ES-DE is described on every computer, set up or
+            // not: when it is missing but the home folder that would hold it
+            // is there, ES-DE was never set up there. Any other (configured)
+            // ES-DE folder that is missing may be on offline storage.
+            let never_set_up = || {
+                use crate::emulator_environment::es_de::ProfileKind;
+                profile.profile_kind == ProfileKind::Native
+                    && es_de_home.is_some_and(|home| {
+                        fs::symlink_metadata(home)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                            && home.parent().is_some_and(storage_is_there)
+                    })
+            };
+            if dangling || !(es_de_home.is_some_and(storage_is_there) || never_set_up()) {
                 return Err(conflict(
                     &folder,
                     "is missing and the storage it belongs on is not available",
