@@ -407,9 +407,10 @@ pub fn assess_sidecar_pok(
         Ok(trainers) => trainers,
         Err(error) => {
             // Reporting only: preserve recognition of an existing ZX trainer
-            // beside a C64 game as WrongPlatform. Pinning and VICE preparation
-            // still use the strict C64 parser and can never apply these entries.
-            if poke_platform_for_label(&game.platform) == Some(PokePlatform::Commodore64) {
+            // beside a C64, CPC or Atari ST game as WrongPlatform. Pinning and
+            // VICE preparation still use the strict simple-POKE parser and can
+            // never apply these entries.
+            if simple_poke_platform(game).is_some() {
                 match parse_zx_pok(&text) {
                     Ok(zx) if !zx.is_empty() => zx.iter().map(normalize_zx_pok_family).collect(),
                     _ => return problem(error),
@@ -440,24 +441,42 @@ pub fn assess_sidecar_pok(
     Ok(Some(report))
 }
 
-/// Existing parsers only. A C64 sidecar is one bundled entry: never silently
-/// split a multi-write trainer into independently selectable partial effects.
+/// The platforms whose sidecar is the small `POKE address,value[,original]`
+/// notation (`parse_simple_pokes`) rather than a ZX `.pok` file.
+fn simple_poke_platform(game: &ClassicTrainerGame) -> Option<PokePlatform> {
+    poke_platform_for_label(&game.platform).filter(|platform| {
+        matches!(
+            platform,
+            PokePlatform::Commodore64 | PokePlatform::AmstradCpc | PokePlatform::AtariSt
+        )
+    })
+}
+
+/// Existing parsers only. A C64, Amstrad CPC or Atari ST sidecar is one
+/// bundled entry: never silently split a multi-write trainer into
+/// independently selectable partial effects.
 pub(super) fn parse_sidecar_trainers(
     game: &ClassicTrainerGame,
     text: &str,
 ) -> Result<Vec<PokeCheat>, String> {
-    if poke_platform_for_label(&game.platform) == Some(PokePlatform::Commodore64) {
-        parse_simple_pokes(
+    match simple_poke_platform(game) {
+        Some(PokePlatform::Commodore64) => parse_simple_pokes(
             PokePlatform::Commodore64,
             "Local C64 POKEs (whole bundle)",
             text,
         )
         .map(|cheat| vec![cheat])
-        .map_err(|e| format!("Invalid C64 simple POKE file: {e:?}"))
-    } else {
-        parse_zx_pok(text)
+        .map_err(|e| format!("Invalid C64 simple POKE file: {e:?}")),
+        Some(platform) => parse_simple_pokes(
+            platform,
+            &format!("Local {} POKEs (whole bundle)", platform.label()),
+            text,
+        )
+        .map(|cheat| vec![cheat])
+        .map_err(|e| format!("Invalid {} simple POKE file: {e:?}", platform.label())),
+        None => parse_zx_pok(text)
             .map(|trainers| trainers.iter().map(normalize_zx_pok_family).collect())
-            .map_err(|e| format!("is not a valid ZX .pok file ({e:?})"))
+            .map_err(|e| format!("is not a valid ZX .pok file ({e:?})")),
     }
 }
 
@@ -812,6 +831,63 @@ mod tests {
             report.options[0].association,
             ClassicTrainerMatch::WrongPlatform
         );
+    }
+
+    /// Amstrad CPC and Atari ST sidecars use the simple POKE notation with
+    /// each platform's own number syntax. They are listed as one bundled
+    /// candidate; no emulator can use them exactly, so nothing is eligible.
+    #[test]
+    fn cpc_and_atari_st_sidecars_parse_as_simple_pokes_and_stay_preview_only() {
+        for (platform, text, emulator, pokes) in [
+            (
+                "Amstrad CPC",
+                "; infinite lives\nPOKE &4000,0: POKE &4001,&C9\n",
+                PokeRuntimeEmulator::Caprice32,
+                2,
+            ),
+            (
+                "Atari ST",
+                "POKE $1A2B4,9\n",
+                PokeRuntimeEmulator::Hatari,
+                1,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let game_path = dir.path().join("Game.dsk");
+            std::fs::write(&game_path, b"disk").unwrap();
+            std::fs::write(dir.path().join("Game.pok"), text).unwrap();
+            let g = game(platform, Some(SHA1_A), true);
+            let report = assess_sidecar_pok(&g, &game_path).unwrap().unwrap();
+            assert_eq!(report.problem, None, "{platform}");
+            assert_eq!(report.options.len(), 1, "one whole bundle for {platform}");
+            let option = &report.options[0];
+            assert_eq!(option.poke_count, pokes);
+            assert_eq!(option.association, ClassicTrainerMatch::FilenameOnly);
+            assert!(!option.eligible_for_preparation());
+            assert_eq!(option.emulators.len(), 1);
+            assert_eq!(option.emulators[0].emulator, emulator);
+            assert_eq!(option.emulators[0].support, PokeRuntimeSupport::PreviewOnly);
+            assert!(!option.emulators[0].exact_when_verified);
+
+            // BASIC, expressions and other platforms' notation are refused.
+            std::fs::write(dir.path().join("Game.pok"), "10 POKE 16384,PEEK(1)\n").unwrap();
+            let report = assess_sidecar_pok(&g, &game_path).unwrap().unwrap();
+            assert!(report.options.is_empty());
+            assert!(
+                report
+                    .problem
+                    .unwrap()
+                    .contains(&format!("Invalid {platform} simple POKE file"))
+            );
+            // A ZX .pok beside it is recognised and ignored, never offered.
+            std::fs::write(dir.path().join("Game.pok"), "N Lives\nZ 8 35899 0 53\nY\n").unwrap();
+            let report = assess_sidecar_pok(&g, &game_path).unwrap().unwrap();
+            assert_eq!(
+                report.options[0].association,
+                ClassicTrainerMatch::WrongPlatform
+            );
+            assert!(report.options[0].emulators.is_empty());
+        }
     }
 
     #[test]

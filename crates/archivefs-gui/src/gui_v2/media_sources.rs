@@ -1,5 +1,6 @@
 //! Read-only discovery over existing providers. No title/filename matching.
 use super::library::Library;
+mod engine;
 mod sparse;
 use archivefs_core::identity_source::{
     model::{ExternalIdentityRecord, IdentityProvider},
@@ -590,9 +591,19 @@ impl MediaIndex {
         index.stats.romm_with_path = records.len();
         let wrapper_matches = wrapper_record_matches(library, &records);
         index.stats.romm_wrapper_matches = wrapper_matches.len();
+        // Stored results of the metadata engine: corrections, provider
+        // answers and downloaded pictures. Read-only here.
+        let engine = engine::EngineOverlay::open();
         for game in &library.games {
             let id = game.archive.id;
             let path = &game.archive.absolute_path;
+            let engine_input = engine.as_ref().and_then(|engine| {
+                let sha1 = game
+                    .dat_exact_hashes
+                    .as_ref()
+                    .and_then(|hashes| hashes.sha1.as_deref());
+                engine.candidates(sha1, path)
+            });
             // Exact archive-path record first; otherwise the strictly
             // path-anchored game-folder wrapper rule (see the function).
             let matched_record_path = if records.contains_key(path) {
@@ -609,12 +620,14 @@ impl MediaIndex {
                 && !esde_by_platform.contains_key(game.platform.as_str())
                 && launchbox.is_empty()
                 && game.screenscraper.is_none()
+                && engine_input.is_none()
             {
                 continue;
             }
             let mut external_match = matched_record.is_some()
                 || ambiguous.contains(path)
-                || game.screenscraper.is_some();
+                || game.screenscraper.is_some()
+                || engine_input.is_some();
             let mut metadata = base_metadata(game);
             let mut artwork_candidates = Vec::<(ArtworkCandidate, Source)>::new();
             let add_metadata = |metadata: &mut Vec<MetadataCandidate>,
@@ -928,19 +941,33 @@ impl MediaIndex {
             if !external_match {
                 continue;
             }
-            let resolved = metadata_aggregation::resolve(AggregationInput {
+            let mut status = provider_status(
+                esde_present,
+                matched_record.is_some(),
+                game.screenscraper.is_some(),
+            );
+            // Engine results go last: every source that was here before
+            // keeps the precedence it had, and the engine fills what is
+            // still missing. Only the user's own corrections outrank them.
+            let engine_priority = engine_input
+                .as_ref()
+                .and(engine.as_ref())
+                .and_then(|engine| engine.priority());
+            engine::append(
+                engine_input,
+                &mut metadata,
+                &mut artwork_candidates,
+                &mut status,
+            );
+            let input = AggregationInput {
                 metadata,
                 artwork: artwork_candidates
                     .iter()
                     .map(|(candidate, _)| candidate.clone())
                     .collect(),
-                provider_status: provider_status(
-                    esde_present,
-                    matched_record.is_some(),
-                    game.screenscraper.is_some(),
-                ),
-                ..Default::default()
-            });
+                provider_status: status,
+            };
+            let resolved = engine::resolve(input, engine_priority);
             if let Some(candidate) = resolved.artwork.get(&AssetKind::CoverFront) {
                 if let Some((_, source)) = artwork_candidates
                     .iter()
