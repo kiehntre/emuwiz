@@ -218,3 +218,54 @@ fn repeated_attempts_on_stalled_storage_never_pass_the_shared_budget() {
         Ok(_) | Err(Refused::Checking)
     ));
 }
+
+/// What every launch worker asks before it starts anything: storage that
+/// stopped after a good answer refuses the launch within the reader's
+/// deadline, and a second launch is refused at once with no new reader.
+#[test]
+fn a_launch_on_storage_that_stalled_after_a_good_answer_is_refused_within_the_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let stalled = dir.path().join("stalled");
+    fs::create_dir(&stalled).unwrap();
+    let pipe = stalling(&stalled);
+    let watch = watch(&stalled, Duration::from_millis(300));
+    // The card's good answer, from a while ago.
+    let good = ProbeResult {
+        availability: Availability::Available,
+        storage: Storage::Remote,
+        elapsed: Duration::from_millis(1),
+        bytes_read: 4096,
+        reader_ended: true,
+        detail: "delivered".into(),
+    };
+    watch.note_probe(&pipe, &good);
+    // Fresh enough: a launch right after it starts on it, with no reader.
+    assert!(
+        watch
+            .probe_waiting(&pipe, Duration::from_secs(60))
+            .availability
+            .playable()
+    );
+    assert_eq!(watch.readers(), 0);
+    // Too old for a launch: asked now, and the storage does not deliver.
+    let asked = Instant::now();
+    let refused = watch.probe_waiting(&pipe, Duration::ZERO);
+    assert!(!refused.availability.playable(), "{refused:?}");
+    assert!(
+        asked.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        asked.elapsed()
+    );
+    // Pressed again: refused at once, and nothing more is started.
+    let readers = watch.readers();
+    let again = Instant::now();
+    assert!(
+        !watch
+            .probe_waiting(&pipe, Duration::ZERO)
+            .availability
+            .playable()
+    );
+    assert!(again.elapsed() < Duration::from_millis(500));
+    assert_eq!(watch.readers(), readers);
+    release(&watch, &pipe);
+}

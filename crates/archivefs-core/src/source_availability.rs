@@ -3015,6 +3015,32 @@ mod tests {
         assert!(matches!(whole, Whole::Changed), "the replacement was read");
     }
 
+    /// The reader's own `short` branch: a regular file whose read does not
+    /// come to the length its descriptor shows is never handed over as the
+    /// file. (A file under /proc is listed with no length and delivers
+    /// some: the same disagreement storage that cuts a file short shows.)
+    #[test]
+    fn a_read_that_does_not_come_to_the_files_length_is_short_not_the_file() {
+        let whole = read_through_one_descriptor(
+            Path::new("/proc/self/stat"),
+            1 << 16,
+            true,
+            |listed| {
+                assert_eq!(listed, Some(0));
+                Ok(())
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(matches!(whole, Whole::Short(read) if read > 0));
+        // And through the reader: refused, nothing handed over.
+        assert!(
+            real()
+                .read_whole_as(Path::new("/proc/self/stat"), 1 << 16, Storage::Remote)
+                .is_err()
+        );
+    }
+
     /// Regression: nothing looked at the file after the read, so a file
     /// rewritten while it was being read, to the same length, was handed
     /// over as a complete, unchanged file.

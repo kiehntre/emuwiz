@@ -102,6 +102,9 @@ pub(super) struct NativeWorkflows {
     /// How often that stand-in was pressed through to a launch.
     #[cfg(test)]
     pub(super) test_launches: usize,
+    /// The stand-in launch button's id, once drawn.
+    #[cfg(test)]
+    pub(super) test_launch_id: Option<egui::Id>,
     /// What the readiness checks answer for the drawn pages, in place of
     /// scanning emulators this test does not have. Play itself still builds
     /// its own input.
@@ -163,11 +166,6 @@ pub(super) struct NativeWorkflows {
     /// The last Play was refused because its storage is not delivering the
     /// file: the card says so, and the Launch page is not opened for it.
     source_refused: bool,
-    /// A press on the Launch page's launch panel waiting for the storage
-    /// answer Play would take, and when it was pressed.
-    launch_press: Option<std::time::Instant>,
-    /// Where the launch panel was last drawn.
-    launch_panel_rect: Option<egui::Rect>,
     /// The launch input the pages are drawing. Never read by Play or any
     /// other action; see [`launch_input_memo`].
     launch_input_memo: launch_input_memo::LaunchInputMemo,
@@ -681,8 +679,8 @@ impl NativeWorkflows {
             launch_test_button: false,
             #[cfg(test)]
             test_launches: 0,
-            launch_press: None,
-            launch_panel_rect: None,
+            #[cfg(test)]
+            test_launch_id: None,
             #[cfg(test)]
             shown_input_for_test: None,
             launch_kind: None,
@@ -1065,22 +1063,12 @@ impl NativeWorkflows {
         self.pending_on_card = false;
         self.continue_pending_play(ui.ctx(), game_id);
         let play_waiting = self.play_pending() == Some(game_id);
-        // The panel's own launch buttons start a game without Play: they are
-        // held to the same storage answer.
-        let press = ui.input(|input| {
-            let in_panel = self
-                .launch_panel_rect
-                .zip(input.pointer.interact_pos())
-                .is_some_and(|(panel, at)| panel.contains(at));
-            if input.pointer.primary_pressed() && in_panel {
-                LaunchPress::Pointer
-            } else if input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space) {
-                LaunchPress::Key
-            } else {
-                LaunchPress::None
-            }
-        });
-        let source = self.launch_page_source(path, press);
+        // The panel's launch buttons stay on with the last answer that the
+        // storage was delivering: a press launches at once, and the launch's
+        // own worker asks the storage first (bounded, off this thread) and
+        // refuses with the reason if it has gone. Nothing is asked from an
+        // open page.
+        let source = self.launch_page_source(path);
         let mut recheck_source = false;
 
         let (recovery_route, retry_readiness) = launch_scroll(ui, game_id, |ui| {
@@ -1162,12 +1150,15 @@ impl NativeWorkflows {
                     &self.app.emulator_readiness.launch_choices,
                 );
                 #[cfg(test)]
-                if self.launch_test_button && ui.button(TEST_LAUNCH).clicked() {
-                    self.test_launches += 1;
+                if self.launch_test_button {
+                    let button = ui.button(TEST_LAUNCH);
+                    self.test_launch_id = Some(button.id);
+                    if button.clicked() {
+                        self.test_launches += 1;
+                    }
                 }
                 action
             });
-            self.launch_panel_rect = Some(panel.response.rect);
             let action = panel.inner;
             // An explicit emulator choice is saved (or held for once); the
             // next frame's readiness input is rebuilt from it.
@@ -2052,47 +2043,22 @@ impl NativeWorkflows {
 
     /// What the Launch page's own launch buttons may do now. Their answer
     /// is asked for once per look and kept, never refreshed by the page
-    /// being shown: the panel stays on the last playable answer. A press on
-    /// it is held to Play's rule (an answer from no earlier than shortly
-    /// before the press): an older one is asked again and the launch goes
-    /// ahead on its release once the storage has answered. A pointer press
-    /// launches only on its release, so the panel stays on in the frame of
-    /// the press; a key launches at once, so with an old answer that key
-    /// press only asks, and the person presses again once it is answered.
-    /// A refusal stays until the person asks again.
-    pub(super) fn launch_page_source(
-        &mut self,
-        path: &Path,
-        press: LaunchPress,
-    ) -> LaunchPageSource {
+    /// being shown: the panel stays on the last playable answer, however
+    /// old, and a known refusal keeps it off. No press is held back here:
+    /// every launch worker asks the storage itself before it starts
+    /// anything (`storage_gate::before_launch`).
+    pub(super) fn launch_page_source(&mut self, path: &Path) -> LaunchPageSource {
         use launch_readiness_summary::source_availability::Answer;
-        let mut check = self.source_check.borrow_mut();
-        match check.poll(path, Some(&self.context)) {
-            Answer::Pending => return LaunchPageSource::Checking,
+        match self
+            .source_check
+            .borrow_mut()
+            .poll(path, Some(&self.context))
+        {
+            Answer::Pending => LaunchPageSource::Checking,
             Answer::Known(result) if !result.availability.playable() => {
-                self.launch_press = None;
-                return LaunchPageSource::Refused(result);
-            }
-            Answer::Known(_) => {}
-        }
-        if press != LaunchPress::None && self.launch_press.is_none() {
-            self.launch_press = Some(std::time::Instant::now());
-        }
-        let Some(asked) = self.launch_press else {
-            return LaunchPageSource::Open;
-        };
-        // The same freshness rule, and the same check, as Play's gate.
-        match check.fresh_for_play(path, asked, &self.context) {
-            Answer::Known(result) if result.availability.playable() => {
-                self.launch_press = None;
-                LaunchPageSource::Open
-            }
-            Answer::Known(result) => {
-                self.launch_press = None;
                 LaunchPageSource::Refused(result)
             }
-            Answer::Pending if press == LaunchPress::Pointer => LaunchPageSource::Open,
-            Answer::Pending => LaunchPageSource::Checking,
+            Answer::Known(_) => LaunchPageSource::Open,
         }
     }
 
@@ -6566,16 +6532,6 @@ fn saved_sources_from(
     })
 }
 
-/// What the person did to the Launch page's launch panel this frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LaunchPress {
-    None,
-    /// A pointer pressed on the panel: its launch, if any, is on release.
-    Pointer,
-    /// Enter or Space: a focused button launches at once.
-    Key,
-}
-
 /// The stand-in launch button tests press.
 #[cfg(test)]
 pub(super) const TEST_LAUNCH: &str = "Stand-in launch";
@@ -6583,7 +6539,8 @@ pub(super) const TEST_LAUNCH: &str = "Stand-in launch";
 /// The Launch page's buttons and the game's storage answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LaunchPageSource {
-    /// Answered, fresh enough for Play: the buttons are enabled.
+    /// The storage's last answer was that it delivers: the buttons are
+    /// enabled, and a launch's own worker asks again before it starts.
     Open,
     /// Asked, no answer yet: the buttons wait.
     Checking,

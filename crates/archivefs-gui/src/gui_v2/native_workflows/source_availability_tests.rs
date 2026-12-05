@@ -151,10 +151,7 @@ fn a_game_on_local_storage_is_never_held_back_by_the_storage_check() {
     *workflows.source_check = SourceCheck::with_live_classifier(prober).into();
     assert_eq!(workflows.source_gate(Instant::now()), None);
     assert!(!workflows.waiting_for_source);
-    assert_eq!(
-        workflows.launch_page_source(&path, LaunchPress::None),
-        LaunchPageSource::Open
-    );
+    assert_eq!(workflows.launch_page_source(&path), LaunchPageSource::Open);
     assert_eq!(asked.load(Ordering::SeqCst), 0);
 }
 
@@ -239,7 +236,7 @@ fn the_launch_page_refuses_to_launch_from_storage_that_is_not_delivering() {
     // Refused: every launch button on the page is off and nothing started.
     assert_eq!(workflows.launch_panel_enabled, Some(false));
     assert!(matches!(
-        workflows.launch_page_source(&path, LaunchPress::None),
+        workflows.launch_page_source(&path),
         LaunchPageSource::Refused(_)
     ));
     assert!(!workflows.launch_active());
@@ -529,7 +526,7 @@ fn storage_that_stops_after_a_good_answer_closes_the_card_and_starts_no_reader()
         Some(PlayOutcome::Blocked)
     );
     assert!(matches!(
-        workflows.launch_page_source(&path, LaunchPress::None),
+        workflows.launch_page_source(&path),
         LaunchPageSource::Refused(_)
     ));
     assert_eq!(asked.load(Ordering::SeqCst), 1, "a reader was started");
@@ -651,52 +648,102 @@ fn an_open_launch_page_starts_no_probe_as_its_answer_ages() {
     );
 }
 
+/// Regression (#760 review b1, b3): a press was held for a storage check
+/// made at the press, so a press and release inside one frame launched on
+/// the expired answer unchecked, and a quick click whose release came
+/// before the answer did nothing. The page holds nothing back now: the
+/// click launches once, and the page asks the storage nothing (the
+/// launch's own worker does).
 #[test]
-fn a_launch_pressed_on_an_expired_answer_checks_first_then_launches() {
+fn a_press_and_release_in_one_frame_launches_once_and_the_page_asks_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("game.bin");
     std::fs::write(&path, b"synthetic game").unwrap();
     let (context, mut workflows, count, _) = launch_page_with_an_expired_answer(&path);
     let output = launch_frame(&context, &mut workflows, &path, Vec::new());
     let button = text_at(&output, TEST_LAUNCH).expect("the stand-in launch button");
-    // The press asks the storage; nothing is launched on a press.
-    launch_frame(&context, &mut workflows, &path, press_at(button, true));
-    assert_eq!(workflows.test_launches, 0);
-    let until = Instant::now() + Duration::from_secs(8);
-    while count.load(Ordering::SeqCst) < 2 {
-        assert!(Instant::now() < until, "the press did not ask");
-        std::thread::sleep(Duration::from_millis(5));
+    let mut click = press_at(button, true);
+    click.extend(press_at(button, false));
+    launch_frame(&context, &mut workflows, &path, click);
+    for _ in 0..5 {
+        launch_frame(&context, &mut workflows, &path, Vec::new());
     }
-    while !matches!(
-        workflows.source_check.borrow_mut().poll(&path, None),
-        launch_readiness_summary::source_availability::Answer::Known(_)
-    ) {
-        assert!(Instant::now() < until, "no answer");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // Answered: the release launches.
-    launch_frame(&context, &mut workflows, &path, press_at(button, false));
-    assert_eq!(workflows.test_launches, 1);
-    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert_eq!(workflows.test_launches, 1, "one click, one launch");
+    assert_eq!(workflows.launch_panel_enabled, Some(true));
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "the page asked the storage"
+    );
 }
 
+/// Regression (#760 review b3): Enter (a controller's A) on an answer
+/// older than Play would take disabled the panel for a check, the focused
+/// button lost focus and the activation did nothing.
 #[test]
-fn a_launch_pressed_on_an_expired_answer_is_refused_when_the_storage_stopped() {
+fn enter_on_an_aged_answer_launches_once_and_keeps_focus() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("game.bin");
     std::fs::write(&path, b"synthetic game").unwrap();
-    let (context, mut workflows, count, delivering) = launch_page_with_an_expired_answer(&path);
+    let (context, mut workflows, count, _) = launch_page_with_an_expired_answer(&path);
+    launch_frame(&context, &mut workflows, &path, Vec::new());
+    let button = workflows
+        .test_launch_id
+        .expect("the stand-in launch button");
+    context.memory_mut(|memory| memory.request_focus(button));
+    launch_frame(&context, &mut workflows, &path, Vec::new());
+    assert!(context.memory(|memory| memory.has_focus(button)));
+    let enter = |pressed| {
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    };
+    launch_frame(&context, &mut workflows, &path, enter(true));
+    launch_frame(&context, &mut workflows, &path, enter(false));
+    for _ in 0..5 {
+        launch_frame(&context, &mut workflows, &path, Vec::new());
+    }
+    assert_eq!(workflows.test_launches, 1, "one activation, one launch");
+    assert_eq!(workflows.launch_panel_enabled, Some(true));
+    assert!(
+        context.memory(|memory| memory.has_focus(button)),
+        "the button lost focus"
+    );
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "the page asked the storage"
+    );
+}
+
+/// A storage answer that it is not delivering keeps the launch buttons off.
+#[test]
+fn a_known_refusal_keeps_the_launch_buttons_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game.bin");
+    std::fs::write(&path, b"synthetic game").unwrap();
+    let (context, mut workflows, _, _) = launch_page_with_an_expired_answer(&path);
+    let refused = archivefs_core::source_availability::ProbeResult {
+        availability: archivefs_core::source_availability::Availability::AgedOut,
+        storage: Storage::Remote,
+        elapsed: Duration::from_millis(1),
+        bytes_read: 0,
+        reader_ended: true,
+        detail: "synthetic refusal".into(),
+    };
+    workflows
+        .source_check
+        .borrow_mut()
+        .inject_finished(&path, refused, Instant::now());
     let output = launch_frame(&context, &mut workflows, &path, Vec::new());
     let button = text_at(&output, TEST_LAUNCH).expect("the stand-in launch button");
-    delivering.store(false, Ordering::SeqCst);
-    launch_frame(&context, &mut workflows, &path, press_at(button, true));
-    let until = Instant::now() + Duration::from_secs(8);
-    while count.load(Ordering::SeqCst) < 2 {
-        assert!(Instant::now() < until, "the press did not ask");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::thread::sleep(Duration::from_millis(50));
-    let output = launch_frame(&context, &mut workflows, &path, press_at(button, false));
+    let mut click = press_at(button, true);
+    click.extend(press_at(button, false));
+    let output = launch_frame(&context, &mut workflows, &path, click);
     assert_eq!(workflows.test_launches, 0);
     assert_eq!(workflows.launch_panel_enabled, Some(false));
     assert!(text_at(&output, "Not available right now").is_some());
