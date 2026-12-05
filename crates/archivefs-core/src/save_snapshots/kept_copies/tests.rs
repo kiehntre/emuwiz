@@ -1298,6 +1298,13 @@ fn kept_disk_restore_waits_for_a_real_fs_uae_to_close() {
         later[..14].copy_from_slice(b"later progress");
         fs::write(&copy, &later).unwrap();
 
+        // Another system's kept disk, which FS-UAE cannot have in a drive.
+        let other = dir.path().join("Other.d64");
+        fs::write(&other, vec![1_u8; 174_848]).unwrap();
+        let other = play(&folders, &other).unwrap();
+        fs::write(&other, vec![2_u8; 174_848]).unwrap();
+        let other = other.parent().unwrap().to_path_buf();
+
         let mut command = std::process::Command::new("fs-uae");
         command
             .arg("--fullscreen=0")
@@ -1319,6 +1326,11 @@ fn kept_disk_restore_waits_for_a_real_fs_uae_to_close() {
             "inserted={inserted}: while FS-UAE runs: backup {while_running:?}, restore offered={offered}"
         );
         let unchanged = fs::read(&copy).unwrap() == later;
+        let why = in_use_why(&folder, &real);
+        let unrelated = back_up(&folders, &other, &real).map(|_| ());
+        println!(
+            "inserted={inserted}: said: {why:?}; unrelated Commodore disk backup {unrelated:?}"
+        );
         emulator.kill().unwrap();
         emulator.wait().unwrap();
         assert!(
@@ -1327,6 +1339,8 @@ fn kept_disk_restore_waits_for_a_real_fs_uae_to_close() {
         );
         assert!(!offered, "inserted={inserted}: restore refused");
         assert!(unchanged, "inserted={inserted}: the kept disk is unchanged");
+        assert!(why.is_some(), "inserted={inserted}: the player is told why");
+        assert!(unrelated.is_ok(), "inserted={inserted}: {unrelated:?}");
 
         let ready = preview(&folders, &backup, &real).unwrap();
         assert!(ready.ready(), "inserted={inserted}: {:?}", ready.refusals);
@@ -1335,5 +1349,83 @@ fn kept_disk_restore_waits_for_a_real_fs_uae_to_close() {
         undo(&journal, &real).unwrap();
         assert_eq!(fs::read(&copy).unwrap(), later, "inserted={inserted}");
         println!("inserted={inserted}: after FS-UAE closed: restore and Undo applied");
+    }
+}
+
+/// Says one emulator runs and every other is closed.
+struct Runs(&'static str);
+impl QuiescenceProvider for Runs {
+    fn observe(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+        if binding.emulator.eq_ignore_ascii_case(self.0) {
+            EmulatorQuiescence::Running
+        } else {
+            EmulatorQuiescence::Closed
+        }
+    }
+}
+
+/// Owner 2026-12-05: a running emulator keeps the kept disks it could be
+/// playing from being backed up or restored, and no others. FS-UAE does not
+/// hold up a Commodore disk nor VICE an Amiga one; a disk whose emulator
+/// cannot be told is still refused; RetroArch, whose game is not known
+/// here, holds up every one. The player is told which emulator and why.
+#[test]
+fn a_running_emulator_keeps_only_the_kept_disks_it_could_be_playing() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let folders = Folders {
+        copies: data.join("game-working"),
+        snapshots: data.join("snapshots"),
+        journals: data.join("kept-copy-restores"),
+        status: data.join("kept-copy-backups"),
+        destination: None,
+        automatic: true,
+        keep: 3,
+    };
+    fs::create_dir_all(&data).unwrap();
+    let kept = |name: &str, byte: u8| {
+        let game = dir.path().join(name);
+        fs::write(&game, vec![byte; 4096]).unwrap();
+        let copy = play(&folders, &game).unwrap();
+        fs::write(&copy, vec![byte + 1; 4096]).unwrap();
+        copy.parent().unwrap().to_path_buf()
+    };
+    let amiga = kept("Amiga Game.adf", 10);
+    let commodore = kept("Commodore Game.d64", 20);
+    let unknown = kept("Other Game.dsk", 30);
+    let free = |folder: &Path, runs: &'static str| {
+        let observer = Runs(runs);
+        let why = in_use_why(folder, &observer);
+        let backed_up = back_up(&folders, folder, &observer).is_ok();
+        assert_eq!(why.is_none(), backed_up, "{runs}: {why:?}");
+        why
+    };
+    // FS-UAE runs: its own kind is protected, the Commodore disk is free.
+    let why = free(&amiga, "fs-uae").expect("the Amiga disk is protected");
+    assert!(
+        why.contains("FS-UAE is running") && why.contains("only FS-UAE plays"),
+        "{why}"
+    );
+    assert_eq!(free(&commodore, "fs-uae"), None);
+    // VICE runs: the other way round.
+    let why = free(&commodore, "VICE").expect("the Commodore disk is protected");
+    assert!(
+        why.contains("VICE is running") && why.contains("only VICE plays"),
+        "{why}"
+    );
+    assert_eq!(free(&amiga, "VICE"), None);
+    // A disk whose emulator cannot be told is refused by either, and says so.
+    for runs in ["fs-uae", "VICE"] {
+        let why = free(&unknown, runs).expect("refused when ownership is not known");
+        assert!(why.contains("cannot tell which emulator"), "{why}");
+    }
+    // RetroArch plays every kind: all are protected, and it is named.
+    for folder in [&amiga, &commodore, &unknown] {
+        let why = free(folder, "RetroArch").expect("protected from RetroArch");
+        assert!(why.contains("RetroArch is running"), "{why}");
+    }
+    // Nothing runs: all free.
+    for folder in [&amiga, &commodore, &unknown] {
+        assert_eq!(free(folder, "nothing"), None);
     }
 }
