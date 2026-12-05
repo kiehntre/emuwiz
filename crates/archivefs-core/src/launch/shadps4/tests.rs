@@ -536,8 +536,10 @@ fn malformed_missing_huge_and_unsafe_config_refused() {
     }
     fs::write(&path, vec![b' '; 1024 * 1024 + 1]).unwrap();
     assert!(f.inspect(&f.exe, false).is_err());
+    // No configuration file yet is the never-started state, not an error
+    // (see a_shadps4_that_was_never_started_is_usable_...).
     fs::remove_file(&path).unwrap();
-    assert!(f.inspect(&f.exe, false).is_err());
+    assert!(f.inspect(&f.exe, false).is_ok());
     symlink(&f.exe, &path).unwrap();
     assert!(f.inspect(&f.exe, false).is_err());
 }
@@ -773,8 +775,13 @@ fn a_game_below_a_linked_system_folder_launches_like_the_unlinked_game() {
         // Save identity: shadPS4 keeps saves in its user folder by title ID.
         assert_eq!(game.title_id(), unlinked.game().title_id());
         assert_eq!(game.content_id(), unlinked.game().content_id());
+        // Identity belongs to the game's folder (the library row), also
+        // when the eboot.bin inside it is what was selected.
         let identity = canonical_identity_from_game_report(
-            &crate::game_identity::inspect_library_game_identity(&row, Some("PS4")),
+            &crate::game_identity::inspect_library_game_identity(
+                &linked_system_folder(&f),
+                Some("PS4"),
+            ),
         )
         .0;
         assert_eq!(identity, f.identity());
