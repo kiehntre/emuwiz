@@ -363,3 +363,66 @@ fn two_links_to_one_disc_get_separate_layouts_and_locks() {
     retire_linked_media(first);
     retire_linked_media(second);
 }
+
+/// The identity a library link to a disc sheet gets, read the way the
+/// scanner and the launch check read it.
+fn linked_identity(
+    link: &Path,
+    platform: &str,
+) -> crate::launch::planning::CanonicalIdentityStatus {
+    let report = crate::game_identity::inspect_catalogued_game_identity_in_roots(
+        link,
+        Some(platform),
+        &crate::scan_links::library_link_roots(link),
+    );
+    crate::launch::evidence_bridge::canonical_identity_from_game_report(&report).0
+}
+
+fn plain_identity(path: &Path, platform: &str) -> crate::launch::planning::CanonicalIdentityStatus {
+    let report = crate::game_identity::inspect_catalogued_game_identity(path, Some(platform));
+    crate::launch::evidence_bridge::canonical_identity_from_game_report(&report).0
+}
+
+#[test]
+fn a_linked_disc_sheet_is_identified_exactly_as_its_real_sheet_is() {
+    let f = Fixture::new();
+    // PlayStation: a sheet and one cooked data track.
+    fs::write(
+        f.p("store/Synthetic.bin"),
+        crate::synthetic_media::psx_iso(),
+    )
+    .unwrap();
+    let psx = f.p("store/Synthetic.cue");
+    fs::write(
+        &psx,
+        "FILE \"Synthetic.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    let psx_link = f.link("library/psx/Synthetic (Europe).cue", &psx);
+    // Saturn: a sheet, a raw data track and an audio track.
+    let mut saturn = PathBuf::new();
+    for (name, bytes) in crate::synthetic_media::saturn_disc_set("Synthetic Saturn") {
+        let path = f.p("store").join(&name);
+        fs::write(&path, bytes).unwrap();
+        if name.ends_with(".cue") {
+            saturn = path;
+        }
+    }
+    let saturn_link = f.link("library/saturn/Synthetic Saturn.cue", &saturn);
+
+    for (real, link, platform) in [(&psx, &psx_link, "PSX"), (&saturn, &saturn_link, "Saturn")] {
+        let expected = plain_identity(real, platform);
+        assert!(
+            matches!(
+                expected,
+                crate::launch::planning::CanonicalIdentityStatus::Resolved(_)
+            ),
+            "{platform}: the fixture itself is not identified: {expected:?}"
+        );
+        assert_eq!(
+            linked_identity(link, platform),
+            expected,
+            "{platform}: the link is not identified as its real sheet"
+        );
+    }
+}

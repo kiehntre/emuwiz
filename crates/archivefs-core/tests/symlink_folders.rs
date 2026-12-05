@@ -38,11 +38,16 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        ScanLinkSettings {
-            follow_folder_links: true,
-        }
-        .save()
-        .unwrap();
+        // Once per test process: the tests run in parallel and share the
+        // scratch config folder.
+        static SWITCHED_ON: std::sync::Once = std::sync::Once::new();
+        SWITCHED_ON.call_once(|| {
+            ScanLinkSettings {
+                follow_folder_links: true,
+            }
+            .save()
+            .unwrap();
+        });
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         for folder in ["source", "nvme/gb/sub", "mount", "other"] {
@@ -358,4 +363,47 @@ fn a_game_inside_a_linked_folder_is_opened_and_bound_through_the_same_gate() {
     // The drive goes away: refused with a reason, never a panic.
     fs::rename(f.p("nvme"), f.p("nvme-away")).unwrap();
     assert!(linked_game_binding(&row).is_err());
+}
+
+#[test]
+fn a_game_that_is_a_folder_is_resolved_through_a_link_and_its_files_stay_inside_it() {
+    use archivefs_core::scan_links::{linked_folder_member, linked_game_folder};
+    let f = Fixture::new();
+    // An extracted game: a folder with its start file, on another drive.
+    fs::create_dir_all(f.p("nvme/ps4/Game/CUSA00001")).unwrap();
+    let start = f.file("nvme/ps4/Game/CUSA00001/eboot.bin", 7);
+    let outside = f.file("other/secret.bin", 9);
+    f.link("nvme/ps4/Game/CUSA00001/out.bin", &outside);
+
+    // Reached below a followed folder link, and as a folder link itself.
+    f.link("source/ps4", f.p("nvme/ps4"));
+    f.link("source/Game Link", f.p("nvme/ps4/Game/CUSA00001"));
+    for row in [f.p("source/ps4/Game/CUSA00001"), f.p("source/Game Link")] {
+        let folder = linked_game_folder(&row).unwrap();
+        assert_eq!(folder.link, row);
+        assert_eq!(folder.real, f.p("nvme/ps4/Game/CUSA00001"));
+        assert!(!folder.remote);
+        let member = linked_folder_member(&folder, Path::new("eboot.bin")).unwrap();
+        assert_eq!(member.binding.target, start);
+        // Nothing outside the game folder is opened through it.
+        for escape in ["../../../other/secret.bin", "/etc/hostname", "out.bin", ""] {
+            assert!(
+                linked_folder_member(&folder, Path::new(escape)).is_err(),
+                "{escape:?} was opened"
+            );
+        }
+    }
+    // A file is not a game folder; a loop and a missing target are refused
+    // with a reason.
+    assert!(linked_game_folder(&f.p("source/ps4/Game/CUSA00001/eboot.bin")).is_err());
+    f.link("source/loop", f.p("source/loop"));
+    assert!(linked_game_folder(&f.p("source/loop")).is_err());
+    fs::rename(f.p("nvme"), f.p("nvme-away")).unwrap();
+    let gone = linked_game_folder(&f.p("source/ps4/Game/CUSA00001")).unwrap_err();
+    assert!(
+        gone.starts_with("linked game folder cannot be used"),
+        "{gone}"
+    );
+    // The outside file and the game were never changed.
+    assert_eq!(fs::read(&outside).unwrap(), rom(9));
 }

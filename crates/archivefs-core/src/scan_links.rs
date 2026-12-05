@@ -574,11 +574,20 @@ pub fn game_file_target(
     for root in roots.roots() {
         resolver.trust_mount_of(root);
     }
-    let target = if via_link {
+    let target = if via_link && is_link(row_path) && !parent_runs_through_link(row_path) {
         resolver
             .resolve(row_path)
             .map_err(|cause| SafeReadRefusal::UnresolvableTarget(cause.label()))?
             .target
+    } else if via_link {
+        // A folder above the file is a link (a followed folder link): every
+        // component is resolved, with the same remote gate.
+        resolver.resolve_path(row_path).ok_or_else(|| {
+            SafeReadRefusal::UnresolvableTarget(
+                "a linked folder on the way cannot be reached (or is on an unchecked remote mount)"
+                    .into(),
+            )
+        })?
     } else {
         row_path.to_path_buf()
     };
@@ -670,6 +679,95 @@ pub fn runs_through_link(path: &Path) -> bool {
         .any(is_link)
 }
 
+fn parent_runs_through_link(path: &Path) -> bool {
+    path.parent().is_some_and(runs_through_link)
+}
+
+/// A game that is a folder (an extracted PS3 or PS4 game, an Xbox 360 game
+/// folder) reached through a link: the row is a folder link itself, or a
+/// real folder below a followed folder link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedFolder {
+    /// The row path as given.
+    pub link: PathBuf,
+    /// The real folder, every link resolved: for read-only sandbox grants and
+    /// emulators that need the real path.
+    pub real: PathBuf,
+    /// Binding of the resolved folder itself (not of its contents).
+    pub binding: TargetBinding,
+    pub remote: bool,
+}
+
+/// Resolves a linked game folder through the same gate as
+/// [`game_file_target`]: no unchecked remote mount is entered, a broken or
+/// looping link is refused, and the places [`read_refused`] names are never
+/// used. Nothing is written and nothing inside the folder is read.
+pub fn linked_game_folder(path: &Path) -> Result<LinkedFolder, String> {
+    let refuse = |cause: String| format!("linked game folder cannot be used: {cause}");
+    if !path.is_absolute() {
+        return Err(refuse("the path is not absolute".into()));
+    }
+    let mut resolver = LinkResolver::live(None);
+    if let Some(parent) = path.parent() {
+        resolver.trust_mount_of(parent);
+    }
+    let real = if is_link(path) && !parent_runs_through_link(path) {
+        resolver
+            .resolve(path)
+            .map_err(|cause| refuse(cause.label()))?
+            .target
+    } else {
+        resolver.resolve_path(path).ok_or_else(|| {
+            refuse(
+                "it is not there, leads back through itself, or is on an unchecked remote mount"
+                    .into(),
+            )
+        })?
+    };
+    if let Some(why) = read_refused(&real) {
+        return Err(refuse(format!("it is in {why}")));
+    }
+    let metadata = fs::symlink_metadata(&real).map_err(|error| refuse(error.to_string()))?;
+    if !metadata.is_dir() {
+        return Err(refuse("it is not a folder".into()));
+    }
+    let remote = resolver.is_remote(&real);
+    Ok(LinkedFolder {
+        link: path.to_path_buf(),
+        binding: TargetBinding::of(real.clone(), &metadata, remote),
+        real,
+        remote,
+    })
+}
+
+/// Opens one regular file inside a linked game folder, read-only, through
+/// [`game_file_target`]. `relative` must stay inside the folder: an absolute
+/// path, a `..`, or a link inside the folder that leads out of it is refused.
+pub fn linked_folder_member(
+    folder: &LinkedFolder,
+    relative: &Path,
+) -> Result<GameFileTarget, crate::safe_read::SafeReadRefusal> {
+    use crate::safe_read::SafeReadRefusal;
+    use std::path::Component;
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(SafeReadRefusal::UnresolvableTarget(
+            "the file is not inside the game folder".into(),
+        ));
+    }
+    let member = folder.real.join(relative);
+    let target = game_file_target(&member, &library_link_roots(&member))?;
+    if !target.binding.target.starts_with(&folder.real) {
+        return Err(SafeReadRefusal::UnresolvableTarget(
+            "the file leads outside the game folder".into(),
+        ));
+    }
+    Ok(target)
+}
+
 /// Whether `path` itself is a symbolic link (not followed).
 pub fn is_link(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
@@ -712,9 +810,15 @@ impl ScanLinkSettings {
     /// Writes the settings (owner-only file, replaced atomically).
     pub fn save(&self) -> std::io::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let path = crate::app_dirs::config_path(Self::FILE)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
+        if let Some(folder) = path.parent() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(folder)?;
+        }
         let temp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
         let mut file = fs::OpenOptions::new()
             .write(true)
