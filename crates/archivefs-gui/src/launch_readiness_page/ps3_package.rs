@@ -327,6 +327,14 @@ impl Controller {
         }
     }
 
+    /// DISPLAY STATE ONLY, kept until the dependency below lands; do not
+    /// grow it. It reads nothing, stops nothing and retries nothing.
+    /// Dependency (owner instruction 16, 2026-12-05; AUTODAT's follow-up
+    /// after the stalled-storage PR): the package header read moves into
+    /// the shared killable reader (`source_availability`), whose own
+    /// deadline then answers a stalled read. Remove this give-up and
+    /// `PATIENCE` when that is in.
+    ///
     /// A check that has not come back within `patience` is given up: the
     /// panel says the storage is not responding and offers Check again.
     /// Its worker cannot be stopped (it is inside a read); it stays the one
