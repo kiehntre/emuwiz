@@ -26,12 +26,23 @@ const HEADER: usize = 0x03a4_5000;
 struct Stub {
     /// Writes are answered OK but not made (a misbehaving emulator).
     drop_writes: Arc<AtomicBool>,
+    /// The graphics chip stands still (a frozen game).
+    frozen: Arc<AtomicBool>,
     /// How many connections it has served.
     connections: Arc<AtomicUsize>,
     socket: PathBuf,
 }
 
-fn serve(machine: Arc<Mutex<Machine>>, stream: UnixStream, drop_writes: &AtomicBool) {
+/// Where the pretend graphics chip starts: reads there count pictures.
+const CHIP: usize = 0xFD00_0000;
+
+fn serve(
+    machine: Arc<Mutex<Machine>>,
+    stream: UnixStream,
+    drop_writes: &AtomicBool,
+    frozen: &AtomicBool,
+    pictures: &AtomicUsize,
+) {
     machine.lock().unwrap().paused = true;
     let mut out = stream.try_clone().unwrap();
     let mut input = BufReader::new(stream);
@@ -75,10 +86,18 @@ fn serve(machine: Arc<Mutex<Machine>>, stream: UnixStream, drop_writes: &AtomicB
             let (addr, len) = rest.split_once(',').unwrap();
             let addr = usize::from_str_radix(addr, 16).unwrap();
             let len = usize::from_str_radix(len, 16).unwrap();
-            m.ram[addr..addr + len]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect()
+            if addr >= CHIP {
+                let n = match frozen.load(Ordering::SeqCst) {
+                    true => 7,
+                    false => pictures.fetch_add(1, Ordering::SeqCst),
+                };
+                vec![n as u8; len]
+            } else {
+                m.ram[addr..addr + len].to_vec()
+            }
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
         } else if let Some(rest) = body.strip_prefix('M') {
             let (place, data) = rest.split_once(':').unwrap();
             let (addr, _) = place.split_once(',').unwrap();
@@ -110,20 +129,24 @@ impl Stub {
         let listener = UnixListener::bind(&socket).unwrap();
         let drop_writes = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(AtomicUsize::new(0));
-        let (machine, dropping, count) = (
+        let frozen = Arc::new(AtomicBool::new(false));
+        let pictures = AtomicUsize::new(0);
+        let (machine, dropping, count, still) = (
             world.machine.clone(),
             drop_writes.clone(),
             connections.clone(),
+            frozen.clone(),
         );
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 count.fetch_add(1, Ordering::SeqCst);
-                serve(machine.clone(), stream, &dropping);
+                serve(machine.clone(), stream, &dropping, &still, &pictures);
             }
         });
         Self {
             drop_writes,
+            frozen,
             connections,
             socket,
         }
@@ -364,7 +387,8 @@ fn the_self_check_verifies_a_new_build_and_puts_its_byte_back() {
     assert!(work.verified());
     assert_eq!(ram(&world, 0x0010_0000, 1), [0x5A]);
     assert!(!world.machine.lock().unwrap().paused);
-    assert_eq!(stub.connections.load(Ordering::SeqCst), 2);
+    // Drawing seen before (2 looks) and after (2), and the two changes.
+    assert_eq!(stub.connections.load(Ordering::SeqCst), 6);
     work.write_binding("session-1", PROFILE_ID).unwrap();
 
     // A build whose writes do not arrive stays unverified.
@@ -373,6 +397,27 @@ fn the_self_check_verifies_a_new_build_and_puts_its_byte_back() {
     assert!(work.self_check().is_err());
     assert!(!work.verified());
     assert!(!world.machine.lock().unwrap().paused);
+}
+
+/// Found live 2026-12-05: a custom xemu build froze the game whenever its
+/// memory was read, and the first check passed it all the same.
+#[test]
+fn a_build_whose_game_stops_drawing_never_passes_the_check() {
+    let (world, stub, mut work) = rig("a-build-that-freezes");
+    stub.frozen.store(true, Ordering::SeqCst);
+    let why = work.self_check().unwrap_err();
+    assert!(why.contains("drawing no new pictures"), "{why}");
+    assert!(!work.verified());
+    assert!(!world.machine.lock().unwrap().paused);
+    assert!(work.write_binding("session-1", PROFILE_ID).is_err());
+}
+
+#[test]
+fn the_custom_build_that_froze_games_is_not_trusted_by_the_list() {
+    let froze = "f3dfd4edd0237ef3ed478b98ef259e5fc41067e498dd5c22338c53f4283e8ec8";
+    assert!(!TESTED_BUILDS.contains(&froze));
+    let (_world, _stub, work) = rig(froze);
+    assert!(!work.verified());
 }
 
 #[test]

@@ -583,15 +583,14 @@ pub fn run(args: Vec<String>) -> Outcome {
                 blind,
                 test_display: standalone.test_display,
                 config: standalone.xemu_config.clone(),
+                check_build: standalone.check_version,
             },
         );
         return match run {
             Ok(mut run) => {
-                if standalone.check_version {
-                    match xemu_session::player::check_build(&mut run) {
-                        Ok(passed) => say(&passed),
-                        Err(why) => say(&why),
-                    }
+                match run.session().emulator().check_outcome.take() {
+                    Some(Ok(said) | Err(said)) => say(&said),
+                    None => {}
                 }
                 drive(run, mode, commands, json)
             }

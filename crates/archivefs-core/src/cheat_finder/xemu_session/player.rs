@@ -36,6 +36,11 @@ pub struct XemuStart {
     pub test_display: bool,
     /// The player's xemu settings file, when not the one EmuWiz finds.
     pub config: Option<PathBuf>,
+    /// When this xemu build has not passed Cheat Finder's check before,
+    /// run it as the session starts (one byte of the running game is
+    /// changed and put back) and remember a pass. What it said is then in
+    /// the session's emulator: `check_outcome`.
+    pub check_build: bool,
 }
 
 fn refusal(reason: impl Into<String>) -> StartFailure {
@@ -176,12 +181,14 @@ pub fn start_for_player(
     }
     emulator.keyboard = options.test_display;
     emulator.silent = options.test_display;
+    emulator.verified_store = StandaloneRun::<XemuEmulator>::default_store().ok();
+    emulator.check_build = options.check_build;
     let qemu_img = PathBuf::from("/usr/bin/qemu-img");
     if std::fs::metadata(&qemu_img).is_ok_and(|m| m.is_file()) {
         emulator.disk_tool = Some(Box::new(QemuImg { program: qemu_img }));
     }
     emulator.blank_hard_disk = crate::xemu_blank_hdd::stored_default();
-    let mut run = StandaloneRun::start(
+    let run = StandaloneRun::start(
         emulator,
         StandaloneArgs {
             profile,
@@ -199,42 +206,7 @@ pub fn start_for_player(
             blind: options.blind,
         },
     )?;
-    // No version pinning: a build is trusted when Cheat Finder shipped
-    // tested on it, or when this computer's own check passed on it before.
-    if let Ok(root) = StandaloneRun::<XemuEmulator>::default_store() {
-        let work = run.session().backend();
-        if !work.verified()
-            && VerifiedBuilds::at(&root).is_verified(XEMU_PROFILE_ID, work.build(), TESTED_BUILDS)
-        {
-            work.set_verified(true);
-        }
-    }
     Ok(run)
-}
-
-/// Checks that changing values works on the xemu build this session runs
-/// (one byte of the running game is changed and put back while it is
-/// paused), and remembers a pass so the check is not needed again until
-/// xemu changes. The answer is worded for the player either way.
-pub fn check_build(run: &mut StandaloneRun<XemuEmulator>) -> Result<String, String> {
-    let work = run.session().backend();
-    let build = work.build().to_string();
-    let short: String = build.chars().take(12).collect();
-    let checked = work.self_check().and_then(|()| {
-        VerifiedBuilds::at(&StandaloneRun::<XemuEmulator>::default_store()?)
-            .record(XEMU_PROFILE_ID, &build)
-    });
-    match checked {
-        Ok(()) => Ok(format!(
-            "Cheat Finder can change values with this version of xemu (build {short}). This is \
-             remembered: the check is not needed again until xemu changes."
-        )),
-        Err(why) => Err(format!(
-            "Changing values is not available with this version of xemu (build {short}): the \
-             check did not pass ({why}). Searching still works, and playing the game normally \
-             is not affected."
-        )),
-    }
 }
 
 #[cfg(test)]

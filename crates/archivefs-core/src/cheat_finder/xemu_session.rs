@@ -43,9 +43,10 @@ use archivefs_memscan::MemoryBackend;
 
 use super::standalone::flatpak::{Devices, FlatpakApp};
 use super::standalone::{LaunchPlan, Progress, SaveChoice, StandaloneEmulator, bring_copy};
+use super::verified_builds::VerifiedBuilds;
 use super::xemu_backend::{FRAME_NOTE, RETAIL_RAM, UPGRADED_RAM, XemuBackend};
 use super::xemu_qmp::Qmp;
-use super::xemu_work::XemuWork;
+use super::xemu_work::{CHECK_ID, XemuWork};
 
 /// SDL's own setting for a silent sound output.
 pub const SILENT: (&str, &str) = ("SDL_AUDIODRIVER", "dummy");
@@ -303,6 +304,12 @@ pub struct XemuEmulator {
     /// its sound for ever (measured 2026-12-05: Robin Hood never left its
     /// title screen in a sandbox without sound devices).
     pub silent: bool,
+    /// Where passed build checks are remembered (the cheat store's root).
+    pub verified_store: Option<PathBuf>,
+    /// Run the build check when this build has not passed it before.
+    pub check_build: bool,
+    /// What the build check said, in the player's words: `Ok` a pass.
+    pub check_outcome: Option<Result<String, String>>,
     pub files: XemuFiles,
     /// `RETAIL_RAM` or `UPGRADED_RAM`.
     pub ram: u64,
@@ -328,6 +335,9 @@ impl XemuEmulator {
             flatpak: None,
             keyboard: false,
             silent: false,
+            verified_store: None,
+            check_build: false,
+            check_outcome: None,
             disk_tool: None,
             blank_hard_disk: None,
             disk: None,
@@ -508,11 +518,42 @@ impl StandaloneEmulator for XemuEmulator {
         let mut backend = XemuBackend::new(qmp, scratch, self.ram, self.expected_title_id)
             .map_err(|e| e.to_string())?;
         backend.probe().map_err(|e| e.to_string())?;
-        Ok(XemuWork::new(
-            backend,
-            scratch.join(DEBUGGER),
-            self.build.clone(),
-        ))
+        let mut work = XemuWork::new(backend, scratch.join(DEBUGGER), self.build.clone());
+        // No version pinning: a build is trusted when Cheat Finder shipped
+        // tested on it, or when this computer's own check passed on it.
+        // Decided here, before the session settles whether values can be
+        // changed.
+        if !work.verified() {
+            let builds = self.verified_store.as_deref().map(VerifiedBuilds::at);
+            if builds
+                .as_ref()
+                .is_some_and(|b| b.is_verified(CHECK_ID, &self.build, &[]))
+            {
+                work.set_verified(true);
+            } else if self.check_build {
+                let short: String = self.build.chars().take(12).collect();
+                let checked = work.self_check().and_then(|()| {
+                    builds
+                        .ok_or("there is nowhere to remember the result")?
+                        .record(CHECK_ID, &self.build)
+                });
+                // A failed check never leaves the build trusted.
+                work.set_verified(checked.is_ok());
+                self.check_outcome = Some(match checked {
+                    Ok(()) => Ok(format!(
+                        "Cheat Finder can change values with this version of xemu (build \
+                         {short}). This is remembered: the check is not needed again until \
+                         xemu changes."
+                    )),
+                    Err(why) => Err(format!(
+                        "This version of xemu (build {short}) does not work with Cheat Finder \
+                         at the moment: the check did not pass ({why}). Playing the game \
+                         normally in xemu is not affected."
+                    )),
+                });
+            }
+        }
+        Ok(work)
     }
 
     /// The hard disk as the session left it, as one complete, checked new

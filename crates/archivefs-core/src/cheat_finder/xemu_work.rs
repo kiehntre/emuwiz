@@ -59,10 +59,24 @@ pub const PROFILE_ID: &str = super::profiles::XEMU_PROFILE_ID;
 /// (SHA-256 of the program). Measurements 1-7, 2026-12-04. Any other build
 /// is verified by [`XemuWork::self_check`] (owner 2026-12-04: no version
 /// pinning).
-pub const TESTED_BUILDS: &[&str] = &[
-    "2f8b8889edcf69fb2ba2a8691371a7bb49febeba360e9c87555379c50ba946e9",
-    "f3dfd4edd0237ef3ed478b98ef259e5fc41067e498dd5c22338c53f4283e8ec8",
-];
+pub const TESTED_BUILDS: &[&str] =
+    &["2f8b8889edcf69fb2ba2a8691371a7bb49febeba360e9c87555379c50ba946e9"];
+
+/// The name passed checks are remembered under. It changes whenever the
+/// check itself becomes stricter, so a pass of an older, weaker check is
+/// not trusted. `.2` (2026-12-05): the check also proves that the game
+/// goes on drawing after its memory was read. A custom KVM build of xemu
+/// (SHA-256 f3dfd4ed...) froze the game whenever its memory was read, yet
+/// passed the first check and was listed above; it no longer is.
+pub const CHECK_ID: &str = "xbox-xemu.2";
+
+/// Two places in the console's graphics chip that change with every
+/// picture a game draws (the command buffer's put and get positions, and
+/// the address of the picture on screen), read through the debugger.
+const DRAWING_AT: [(u64, usize); 2] = [(0xFD00_3240, 8), (0xFD60_0800, 4)];
+/// How long the check waits, in all, to see the game draw.
+const DRAWING_TRIES: usize = 20;
+const DRAWING_PAUSE: Duration = Duration::from_millis(150);
 
 /// The longest one GDB answer may take.
 const ANSWER: Duration = Duration::from_secs(5);
@@ -133,40 +147,100 @@ impl<S: Read + Write> XemuWork<S> {
     /// Checks that changing values works on this build, before anything is
     /// changed for the person: the running game is the one started, one
     /// byte is written and read back, then put back and read back, all
-    /// while the machine is paused. On success the build counts as
-    /// verified (the caller may remember it).
+    /// while the machine is paused. The game must also go on drawing
+    /// pictures after its whole memory was read the way a search reads it:
+    /// a build that freezes the game then never passes. On success the
+    /// build counts as verified (the caller may remember it under
+    /// [`CHECK_ID`]).
     pub fn self_check(&mut self) -> Result<(), String> {
         let answer = |e: BackendError| e.to_string();
-        self.backend
-            .identity()
-            .map_err(|_| "xemu does not hold this session's game".to_string())?;
+        let not_held = |_| "xemu does not hold this session's game".to_string();
+        self.backend.identity().map_err(not_held)?;
         let was_paused = self.backend.is_paused().map_err(answer)?;
-        self.backend.pause().map_err(answer)?;
-        let checked = (|| {
-            let old = self
-                .backend
-                .read(u64::from(SELF_CHECK_AT), 1)
-                .map_err(answer)?
-                .bytes;
-            let [old] = old[..] else {
-                return Err("xemu did not read one byte".to_string());
-            };
-            let flipped = self.cycle(SELF_CHECK_AT, &[old ^ 0xFF]);
-            let put_back = self.cycle(SELF_CHECK_AT, &[old]);
-            match (flipped, put_back) {
-                (Ok(_), Ok(_)) => Ok(()),
-                (Err(Trouble::OtherGame(why) | Trouble::Answer(why)), _)
-                | (_, Err(Trouble::OtherGame(why) | Trouble::Answer(why))) => Err(why),
-            }
-        })();
-        if !was_paused {
+        if was_paused {
             self.backend.resume().map_err(answer)?;
+        }
+        let checked = (|| {
+            self.still_drawing().map_err(|why| {
+                format!("the game has to be running and on screen for the check ({why})")
+            })?;
+            // What a search does: the whole memory, read while the game
+            // runs, twice.
+            for _ in 0..2 {
+                self.backend.identity().map_err(not_held)?;
+            }
+            self.backend.pause().map_err(answer)?;
+            let changed = self.flip_one_byte();
+            self.backend.resume().map_err(answer)?;
+            changed?;
+            self.still_drawing()
+                .map_err(|why| format!("the game stopped after its memory was read ({why})"))
+        })();
+        if was_paused {
+            self.backend.pause().map_err(answer)?;
         }
         checked?;
         self.verified = true;
         Ok(())
     }
 
+    /// One byte changed and read back, then put back and read back, on a
+    /// paused machine.
+    fn flip_one_byte(&mut self) -> Result<(), String> {
+        let old = self
+            .backend
+            .read(u64::from(SELF_CHECK_AT), 1)
+            .map_err(|e| e.to_string())?
+            .bytes;
+        let [old] = old[..] else {
+            return Err("xemu did not read one byte".to_string());
+        };
+        let flipped = self.cycle(SELF_CHECK_AT, &[old ^ 0xFF]);
+        let put_back = self.cycle(SELF_CHECK_AT, &[old]);
+        match (flipped, put_back) {
+            (Ok(_), Ok(_)) => Ok(()),
+            (Err(Trouble::OtherGame(why) | Trouble::Answer(why)), _)
+            | (_, Err(Trouble::OtherGame(why) | Trouble::Answer(why))) => Err(why),
+        }
+    }
+
+    /// What the graphics chip holds at [`DRAWING_AT`] now. The machine must
+    /// be running; it is running again afterwards.
+    fn drawing_mark(&mut self) -> Result<Vec<u8>, String> {
+        let told = |e: std::io::Error| format!("xemu's debugger: {e}");
+        let stream = UnixStream::connect(&self.gdb_socket).map_err(told)?;
+        stream
+            .set_read_timeout(Some(ANSWER))
+            .and_then(|()| stream.set_write_timeout(Some(ANSWER)))
+            .map_err(told)?;
+        let read = (|| {
+            let mut gdb = GdbRemote::connect(stream)?;
+            gdb.set_physical(true)?;
+            let mut mark = Vec::new();
+            for (at, len) in DRAWING_AT {
+                mark.extend(gdb.read_memory(at, len)?);
+            }
+            Ok::<_, BackendError>(mark)
+        })();
+        // The connection paused the machine and is closed without detaching.
+        self.backend.resume().map_err(|e| e.to_string())?;
+        read.map_err(|e| e.to_string())
+    }
+
+    /// The running game draws new pictures: the graphics chip moves on
+    /// within a few seconds.
+    fn still_drawing(&mut self) -> Result<(), String> {
+        let first = self.drawing_mark()?;
+        for _ in 0..DRAWING_TRIES {
+            std::thread::sleep(DRAWING_PAUSE);
+            if self.drawing_mark()? != first {
+                return Ok(());
+            }
+        }
+        Err("it is drawing no new pictures".into())
+    }
+
+    /// The memory backend under the work.
     pub fn backend(&mut self) -> &mut XemuBackend<S> {
         &mut self.backend
     }
