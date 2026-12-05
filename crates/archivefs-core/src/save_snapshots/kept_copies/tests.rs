@@ -1466,9 +1466,10 @@ fn fs_uae_running_without_the_kept_disk_open_still_refuses_until_it_closes() {
         keep: 3,
     };
     fs::create_dir_all(&data).unwrap();
+    // Each game has its own bytes: kept folders are named by content.
     let kept = |name: &str| {
         let game = dir.path().join(name);
-        fs::write(&game, b"the game as it came").unwrap();
+        fs::write(&game, format!("{name} as it came")).unwrap();
         play(&folders, &game).unwrap()
     };
     let amiga = kept("Amiga Game.adf");
