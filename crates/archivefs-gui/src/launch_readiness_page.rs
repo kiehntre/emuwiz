@@ -5419,13 +5419,23 @@ fn standalone_launch_request(
         "scummvm" => {
             // The plan's resolved key is the detector's engine:game ID; core
             // re-runs detection and rejects any disagreement. Only a real
-            // (non-link) game directory and a named executable are offered.
-            let folder_ok = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            // game directory and a named executable are offered; a folder
+            // reached through a library link is resolved by the shared link
+            // gate first, and core launches it from its real folder.
+            let folder_ok = archivefs_core::launch::linked_content::resolve_launch_content(&path)
+                .is_ok_and(|content| {
+                    std::fs::symlink_metadata(&content.real).is_ok_and(|m| m.is_dir())
+                });
             (platform == archivefs_core::launch::SCUMMVM_SUPPORTED_PLATFORM_ID && folder_ok)
                 .then(|| {
                     profile_path.clone().map(|expected_executable| {
                         StandaloneLaunchRequest::ScummVm(
                             archivefs_core::launch::ScummVmLaunchRequest {
+                                offered_content:
+                                    archivefs_core::launch::linked_content::resolve_launch_content(
+                                        &path,
+                                    )
+                                    .ok(),
                                 selected_game_folder: path,
                                 expected_game_key: game_key,
                                 expected_executable,
