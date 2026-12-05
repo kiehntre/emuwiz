@@ -607,8 +607,8 @@ fn an_incomplete_ps3_game_folder_is_reported_and_not_listed() {
     assert_eq!(
         reported,
         vec![
-            (f.p("source/ps3-linked/Linked Broken"), "PS3", 2),
             (f.p("source/ps3/Broken Game"), "PS3", 2),
+            (f.p("source/ps3-linked/Linked Broken"), "PS3", 2),
         ]
     );
     assert!(!f.p("source/ps3/Broken Game/PS3_GAME/PARAM.SFO").exists());
