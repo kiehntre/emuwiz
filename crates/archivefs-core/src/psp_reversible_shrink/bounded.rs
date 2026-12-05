@@ -16,9 +16,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// At most this many bytes of each output stream are kept for diagnostics.
-pub(super) const TAIL_LIMIT: usize = 4096;
+pub(crate) const TAIL_LIMIT: usize = 4096;
 /// How long `maxcso --version` may take.
-pub(super) const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const DECOMPRESS_BASE_SECS: u64 = 120;
 const DECOMPRESS_BYTES_PER_EXTRA_SEC: u64 = 16 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(20);
@@ -30,21 +30,21 @@ const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// `maxcso --decompress` deadline: 120 s plus 1 s per 16 MiB of ISO.
 /// Overflow-free for every `u64` size.
-pub(super) fn decompress_timeout(iso_size: u64) -> Duration {
+pub(crate) fn decompress_timeout(iso_size: u64) -> Duration {
     Duration::from_secs(
         DECOMPRESS_BASE_SECS.saturating_add(iso_size / DECOMPRESS_BYTES_PER_EXTRA_SEC),
     )
 }
 
 #[derive(Debug)]
-pub(super) struct Finished {
+pub(crate) struct Finished {
     pub status: ExitStatus,
     pub stdout_tail: Vec<u8>,
     pub stderr_tail: Vec<u8>,
 }
 
 #[derive(Debug)]
-pub(super) enum BoundedError {
+pub(crate) enum BoundedError {
     /// The tool could not be started (or the deadline is not representable).
     Spawn(io::Error),
     /// Waiting for the tool failed; it was stopped through its handle.
@@ -99,7 +99,7 @@ fn wait_for_drains(threads: &[JoinHandle<()>], grace: Duration) {
 
 /// Runs `command` (stdin closed, stdout and stderr captured) until it exits
 /// or `timeout` passes on the monotonic clock.
-pub(super) fn run_bounded(
+pub(crate) fn run_bounded(
     mut command: Command,
     timeout: Duration,
 ) -> Result<Finished, BoundedError> {
@@ -169,7 +169,7 @@ pub(super) fn run_bounded(
 }
 
 /// The kept bytes as one trimmed line of text for a report.
-pub(super) fn tail_text(tail: &[u8]) -> String {
+pub(crate) fn tail_text(tail: &[u8]) -> String {
     let text = String::from_utf8_lossy(tail);
     let text = text.trim();
     if text.is_empty() {
@@ -181,7 +181,7 @@ pub(super) fn tail_text(tail: &[u8]) -> String {
 
 /// What happened when a timed-out tool was stopped, without claiming more
 /// than is known: a process in uninterruptible kernel I/O ignores SIGKILL.
-pub(super) fn stop_summary(stop_error: Option<&str>, reaped: bool) -> String {
+pub(crate) fn stop_summary(stop_error: Option<&str>, reaped: bool) -> String {
     match (stop_error, reaped) {
         (None, true) => "; EmuWiz sent it SIGKILL and it exited".to_string(),
         (None, false) => format!(

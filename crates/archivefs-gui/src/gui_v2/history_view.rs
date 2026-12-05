@@ -52,6 +52,9 @@ pub(super) enum Source {
     CanonicalOrganisation,
     MameReconstruction,
     MameInternalRepair,
+    /// A lossless recompression (ISO to RVZ): its output journal, or the
+    /// paired journal that moved the original to the recoverable folder.
+    Recompression,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -243,6 +246,15 @@ fn outcome_of(transaction: &RenameTransaction, source: Source) -> Outcome {
 }
 
 fn undo_status_of(transaction: &RenameTransaction, source: Source) -> UndoStatus {
+    if source == Source::Recompression
+        && archivefs_core::lossless_recompress::recompress_output_id_of(transaction).is_some()
+    {
+        // Never a second, separate Undo: the conversion's own Undo moves the
+        // original back and proves it before the RVZ is removed.
+        return UndoStatus::Unavailable(
+            "This is part of an RVZ conversion. Undo the conversion itself: that moves the original back first.".into(),
+        );
+    }
     match transaction.state {
         TransactionState::Applied if source == Source::PbpExport => UndoStatus::Unavailable(
             PBP_NO_UNDO.into(),
@@ -311,6 +323,12 @@ fn undo_status_of(transaction: &RenameTransaction, source: Source) -> UndoStatus
 fn summary_of(transaction: &RenameTransaction, source: Source) -> String {
     let count = transaction.entries.len();
     match source {
+        Source::Recompression => {
+            match archivefs_core::lossless_recompress::receipt_of(transaction) {
+                Some(receipt) => format!("Converted {} to RVZ", file_name(&receipt.source)),
+                None => "Moved an original aside (part of an RVZ conversion)".into(),
+            }
+        }
         Source::PbpExport => "PS1 PBP playing-copy export".into(),
         Source::DuplicateQuarantine => format!(
             "Moved {} to quarantine",
@@ -358,6 +376,7 @@ fn summary_of(transaction: &RenameTransaction, source: Source) -> String {
 
 fn family_of(transaction: &RenameTransaction, source: Source) -> Family {
     match source {
+        Source::Recompression => Family::Repair,
         Source::PbpExport => Family::Repair,
         Source::DuplicateQuarantine => Family::Repair,
         Source::PlayingLibrary => Family::Organisation,
@@ -394,6 +413,11 @@ fn target_of(transaction: &RenameTransaction, source: Source) -> Option<String> 
 /// The route that owns this family's current workflow.
 fn handoff_for(source: Source, family: Family) -> Handoff {
     match (source, family) {
+        (Source::Recompression, _) => Handoff {
+            label: "Open Storage",
+            route: Route::Section(Section::Storage),
+            selects_organisation: false,
+        },
         (Source::DuplicateQuarantine, _) => Handoff {
             label: "Open Duplicates",
             route: Route::Section(Section::Duplicates),
@@ -775,11 +799,20 @@ pub(super) struct HistorySources<'a> {
     pub evidence: &'a [archivefs_core::dat::rename_apply::seal::JournalEvidence],
 }
 
+/// Either journal of a lossless recompression, from its recorded keys.
+fn is_recompression_half(transaction: &RenameTransaction) -> bool {
+    use archivefs_core::lossless_recompress as rvz;
+    rvz::is_lossless_recompress_output(transaction)
+        || rvz::recompress_output_id_of(transaction).is_some()
+}
+
 /// Which workflow a sealed receipt belongs to, from what it recorded.
 pub(super) fn source_of(transaction: &RenameTransaction) -> Source {
     use archivefs_core::dat::rename_apply::model::TransactionOperation;
     if transaction.source_scan_root == "verified-ps1-pbp-export-v1" {
         Source::PbpExport
+    } else if is_recompression_half(transaction) {
+        Source::Recompression
     } else if transaction.entries.iter().any(|entry| {
         entry.destination_path.components().any(|component| {
             component.as_os_str() == archivefs_core::repair::QUARANTINE_DIRECTORY_NAME
@@ -832,11 +865,30 @@ pub(super) fn build_entries(
         ));
     }
     for transaction in sources.organisation {
-        entries.push(HistoryEntry::from_transaction(
-            transaction,
-            source_of(transaction),
-            None,
-        ));
+        use archivefs_core::lossless_recompress as rvz;
+        // The journal that moved an original aside is part of its conversion,
+        // not a second entry: it is folded into the conversion when that is
+        // loaded too (and shown, never separately undoable, when it is not).
+        if let Some(output_id) = rvz::recompress_output_id_of(transaction)
+            && sources
+                .organisation
+                .iter()
+                .any(|other| other.transaction_id == output_id)
+        {
+            continue;
+        }
+        let mut entry = HistoryEntry::from_transaction(transaction, source_of(transaction), None);
+        if rvz::is_lossless_recompress_output(transaction)
+            && sources.organisation.iter().any(|other| {
+                rvz::recompress_output_id_of(other) == Some(transaction.transaction_id.as_str())
+                    && other.state == TransactionState::Applied
+            })
+        {
+            entry
+                .summary
+                .push_str("; the original is in the recoverable folder");
+        }
+        entries.push(entry);
     }
     for transaction in sources.mame {
         entries.push(HistoryEntry::from_transaction(
@@ -1283,6 +1335,10 @@ pub(super) fn check_undo_safety(entry: &HistoryEntry) -> UndoPreview {
         warnings.push(format!("Receipt status: {}.", entry.undo.label()));
     }
     let will_change = match entry.source {
+        Source::Recompression => vec![
+            "Check the original is back at its place, moving it back from the recoverable folder if it was moved.".into(),
+            "Only then remove the RVZ copy. If the original cannot be proven, the RVZ is kept.".into(),
+        ],
         Source::PbpExport => vec!["The original discs are retained. This journey does not offer Undo of the derived PBP.".into()],
         Source::DuplicateQuarantine => vec![format!(
             "Restore {} from quarantine to {}.",
@@ -1674,7 +1730,43 @@ impl super::App {
             let game_list = library_index
                 .and_then(|_| self.playing_library.undo_review_for(&id))
                 .cloned();
-            if repair_index.is_some() || library_index.is_some() {
+            let recompress = self
+                .canonical_organisation_history
+                .iter()
+                .any(|transaction| {
+                    transaction.transaction_id == id
+                        && archivefs_core::lossless_recompress::is_lossless_recompress_output(
+                            transaction,
+                        )
+                });
+            if recompress {
+                let mut confirmed = false;
+                let mut cancelled = false;
+                let busy = self.storage.recompress.job.is_some()
+                    || self.storage.recompress.undo_job.is_some();
+                egui::Window::new("Confirm undo")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ui.ctx(), |ui| {
+                        ui.label(super::storage_recompress::UNDO_CONFIRM);
+                        if busy {
+                            ui.label("Another conversion or Undo is still running. This one can start when it has finished.");
+                        }
+                        confirmed = ui
+                            .add_enabled(!busy, egui::Button::new("Undo this conversion"))
+                            .clicked();
+                        cancelled = ui.button("Cancel").clicked();
+                    });
+                if confirmed {
+                    view.confirm_undo = None;
+                    self.history_view = view;
+                    self.start_recompress_undo_for(None, id);
+                    return;
+                }
+                if cancelled {
+                    view.confirm_undo = None;
+                }
+            } else if repair_index.is_some() || library_index.is_some() {
                 let mut confirmed = false;
                 let mut cancelled = false;
                 let mut recheck = false;
@@ -2122,7 +2214,7 @@ fn show_row(
             // actual outcome and reason rather than inferring success from it.
             if (matches!(
                 entry.source,
-                Source::DuplicateQuarantine | Source::PlayingLibrary
+                Source::DuplicateQuarantine | Source::PlayingLibrary | Source::Recompression
             ) || entry.handoff.selects_organisation)
                 && let Some(job) = view
                     .undo_attempts
@@ -2487,7 +2579,11 @@ fn show_preview(
                 | Source::CanonicalOrganisation
                 | Source::MameReconstruction
                 | Source::MameInternalRepair
-                    if entry.source == Source::DuplicateQuarantine
+                | Source::Recompression
+                    if matches!(
+                        entry.source,
+                        Source::DuplicateQuarantine | Source::Recompression
+                    )
                         || entry.handoff.selects_organisation
                         || (entry.family == Family::Mame
                             && super::mame_reconstruction::undo_actionable(&entry.transaction))

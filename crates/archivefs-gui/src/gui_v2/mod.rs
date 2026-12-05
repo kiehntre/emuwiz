@@ -111,6 +111,7 @@ mod saved_recheck;
 mod suggest;
 pub(crate) use pad_shell::mark_secret;
 mod amiga_hdf_storage;
+mod optical_patch_apply;
 mod pages;
 mod patch_composition;
 mod patch_package_preview;
@@ -157,6 +158,7 @@ mod source_impact;
 mod sources_providers;
 #[cfg(test)]
 mod stale_inspection_tests;
+mod storage_recompress;
 mod storage_review;
 mod surprise_me;
 #[cfg(test)]
@@ -2603,6 +2605,10 @@ impl App {
                                     }
                                 }
                                 Payload::StorageReview(review) => self.storage_review_done(*review),
+                                Payload::Recompressed(done) => self.recompress_done(*done),
+                                Payload::RecompressUndone(message) => {
+                                    self.recompress_undone(message)
+                                }
                                 Payload::Reconciliation(view) => self.reconcile_done(view),
                                 Payload::ReconciliationHashes(run) => self.reconcile_hash_done(run),
                                 Payload::ReconciliationSupportCheck(run) => {
@@ -2792,6 +2798,7 @@ impl App {
                             if self.storage.job == Some(id) {
                                 self.storage_review_failed();
                             }
+                            self.recompress_failed(id, &error);
                             self.reconcile_failed(id, &error);
                             if self.multi.job == Some(id) {
                                 self.media_sets_failed();

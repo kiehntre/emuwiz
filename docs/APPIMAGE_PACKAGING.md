@@ -26,8 +26,10 @@ The canonical x86_64 inputs are recorded in
   `2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d`.
 
 Both use immutable tagged release URLs, never `latest` or `continuous`. The
-hashes were independently computed from the downloaded official assets. Print
-the exact provenance used by the builder with:
+hashes were independently computed from the downloaded official assets and, on
+2026-12-04, matched against the upstream GitHub release API's published asset
+`digest` for both releases (1.9.1 was still the newest tagged appimagetool
+release). Print the exact provenance used by the builder with:
 
 ```sh
 packaging/appimage/build-appimage.sh --print-tooling
@@ -39,8 +41,48 @@ The preferred local cache is
 `runtime-x86_64`. The cache is not committed. Manual restoration uses the URLs
 in `tooling.lock`; either cached file may be used automatically or supplied
 explicitly with `--appimagetool`/`--runtime-file`. Supplied or cached files are refused unless their SHA-256
-matches the lock file. Future pin changes require a deliberate lock-file
-update, independent hash verification, and QA review.
+matches the lock file.
+
+To restore the cache, or any empty directory, with exactly the pinned assets:
+
+```sh
+packaging/appimage/fetch-tooling.sh --dest "$HOME/.cache/emuwiz/appimage-tools"
+```
+
+`fetch-tooling.sh` accepts only the tagged official `AppImage/appimagetool` and
+`AppImage/type2-runtime` release URLs whose tag equals the pinned version, gives a
+download its final name only after its SHA-256 matches, discards a mismatching
+download, and never overwrites an existing file that differs from the pin. It never
+executes what it downloads. `packaging/appimage/test-fetch-tooling.sh` checks its
+refusals offline.
+
+### Release workflow
+
+The `appimage` job in `.github/workflows/release.yml` runs after the `release`
+job, only for `v*` tag pushes and manual dispatch (never for pull requests). It
+downloads the release tarball the `release` job just published, checks its
+`.sha256`, fetches the pinned tooling with `fetch-tooling.sh`, packages the
+tarball's exact `bin/emuwiz` and `bin/emuwiz-cli` with
+`build-appimage.sh --prebuilt-bin-dir` (no second Cargo build), verifies the
+result with `verify-appimage.sh`, and uploads `EmuWiz-x86_64.AppImage` and its
+basename-form `.sha256` to the same GitHub Release. Tags created before this job
+existed cannot build an AppImage, because their builder lacks `--prebuilt-bin-dir`.
+
+### Updating the pin (controlled updates, no permanent freeze)
+
+Owner decision 2026-12-04: the packaging tool is pinned in CI, and updates are
+allowed in a controlled way rather than frozen forever. To move to a newer
+upstream release:
+
+1. Change `tooling.lock` in a pull request: version, the tagged release URL, and
+   the SHA-256. Never a floating `latest`/`continuous` URL; `fetch-tooling.sh`
+   refuses one.
+2. Take each SHA-256 from the upstream release's published asset digest (GitHub
+   release API `digest` field), and confirm it by running `fetch-tooling.sh`
+   into an empty directory.
+3. Name the new version and the checksum source in the PR description and in this
+   document, and build an AppImage with the new pin locally (`build-appimage.sh`
+   in a clean worktree) before the next release tag uses it.
 
 The AppDir contains only `emuwiz`, the `emuwiz-cli` support companion, desktop
 metadata, and EmuWiz icons. It intentionally contains no graphics/display
@@ -77,6 +119,6 @@ packaging/appimage/verify-appimage.sh \
 ```
 
 The builder uses both `appimagetool` and its type-2 runtime as explicit host
-build dependencies rather than downloading or vendoring executable packaging
-inputs. It may use the documented cache or explicitly supplied paths, but never
-a different or unpinned tool.
+build dependencies; it never downloads or vendors executable packaging inputs
+itself. It may use the documented cache, explicitly supplied paths, or files
+fetched by `fetch-tooling.sh`, but never a different or unpinned tool.
