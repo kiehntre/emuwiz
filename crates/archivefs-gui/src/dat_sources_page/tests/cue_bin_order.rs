@@ -234,6 +234,52 @@ fn launch_and_changed_track(managed: bool) {
     assert!(!still_playlist);
 }
 
+/// Blue's own Multi-disc games page and Game details show the saved,
+/// catalogue-verified set after Blue's own library load. The local sheets are
+/// called `first` and `second`: nothing in their names groups or orders them,
+/// so only the saved set can. A changed track stops it being shown.
+#[test]
+fn blue_shows_the_saved_verified_set_on_the_multi_disc_page_and_in_game_details() {
+    let (fixture, games, database_path) = audited();
+    let first = games.join("first.cue");
+    let second = games.join("second.cue");
+    let shown = || crate::gui_v2::shown_after_library_load(&database_path, &catalogues(&fixture));
+    let page = shown();
+    // What Blue showed before it read saved sets: nothing for these files.
+    assert_eq!(page.from_names_alone, 0);
+    let (sets, details) = (page.sets, page.details);
+    assert_eq!(sets.len(), 1, "{sets:?}");
+    let (title, state, filename_only, paths) = &sets[0];
+    assert_eq!(title, "Orbit Quest (USA)");
+    assert_eq!(*state, "Complete set");
+    assert!(!filename_only);
+    assert_eq!(
+        paths,
+        &[second.display().to_string(), first.display().to_string()]
+    );
+    assert_eq!(details.len(), 2);
+    for (path, discs) in &details {
+        assert_eq!(
+            discs.as_deref(),
+            Some("2-disc game · order verified"),
+            "{}",
+            path.display()
+        );
+    }
+
+    let track = games.join("Orbit Quest (USA) (Disc 1) (Track 2).bin");
+    let mut bytes = std::fs::read(&track).unwrap();
+    bytes[0] ^= 0xff;
+    std::fs::write(&track, bytes).unwrap();
+    let page = shown();
+    let (sets, details) = (page.sets, page.details);
+    assert!(sets.is_empty(), "{sets:?}");
+    assert!(
+        details.iter().all(|(_, discs)| discs.is_none()),
+        "{details:?}"
+    );
+}
+
 /// What a remount looks like to EmuWiz: the same bytes and modification time
 /// under a new inode.
 fn simulate_remount(path: &Path) {

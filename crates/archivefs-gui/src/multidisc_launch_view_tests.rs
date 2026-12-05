@@ -635,7 +635,7 @@ fn catalogue_ordered_floppies_say_disk_and_an_unknown_total_is_explained() {
 }
 
 #[test]
-fn a_cue_bin_release_is_never_shown_a_retroarch_playlist() {
+fn a_cue_bin_release_gets_a_retroarch_playlist_when_the_core_lists_cue_and_m3u() {
     let root = temp_root("retroarch-cue");
     let (set, paths) = verified_set(&root, 2);
     let context = context_for(set, &paths, root.join("lists"));
@@ -645,14 +645,24 @@ fn a_cue_bin_release_is_never_shown_a_retroarch_playlist() {
             profile_kind: archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
             scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
         },
-        core_stem: "swanstation".into(),
+        core_stem: "pcsx_rearmed".into(),
         platform_id: "PSX",
     };
     candidate.content.container = Some(archivefs_core::launch::LaunchContainerKind::CueBin);
-    let extensions = vec!["cue".to_string(), "m3u".to_string()];
+    let extension = paths[0]
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap()
+        .to_string();
+    let extensions = vec![extension.clone(), "m3u".to_string()];
     match context.decide(&candidate, Some(&extensions), false) {
+        MultiDiscLaunch::Playlist(playlist) => assert_eq!(playlist.discs, paths),
+        other => panic!("{other:?}"),
+    }
+    // A core that does not list playlists still gets one disc, with the reason.
+    match context.decide(&candidate, Some(std::slice::from_ref(&extension)), false) {
         MultiDiscLaunch::SingleDisc { reason } => {
-            assert!(reason.contains("DuckStation only"), "{reason}")
+            assert!(reason.contains("does not list m3u"), "{reason}")
         }
         other => panic!("{other:?}"),
     }
