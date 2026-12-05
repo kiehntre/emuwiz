@@ -171,6 +171,32 @@ pub(crate) fn project(
             summary.details.extend(snapshot.details());
             summary
         }
+        LaunchReadinessInput::Switch(snapshot) if snapshot.is_checking() => checking_summary(),
+        LaunchReadinessInput::Switch(snapshot) => {
+            use crate::emulator_setup::ryujinx::Blocked;
+            let mut summary = project_plan(&snapshot.plan(), true, true);
+            let blocked = snapshot.blocked();
+            if blocked != Blocked::No {
+                summary.status = ReadinessPresentationState::Blocked;
+                summary.headline = match blocked {
+                    Blocked::NotInstalled => "Ryujinx is not installed",
+                    Blocked::KeysMissing => "Ryujinx needs your Switch keys",
+                    _ => "This Nintendo Switch game cannot start yet",
+                }
+                .into();
+                summary.explanation = snapshot.reason();
+                summary.identity = IdentitySummary::NeedsReview;
+                // Missing keys: the Launch page opens Ryujinx so they can be
+                // installed there. No emulator: the Emulators page installs it.
+                summary.primary_action = match blocked {
+                    Blocked::NotInstalled => Some(ReadinessAction::SetUpEmulator),
+                    Blocked::KeysMissing => Some(ReadinessAction::Play),
+                    _ => None,
+                };
+            }
+            summary.details.extend(snapshot.details());
+            summary
+        }
         LaunchReadinessInput::AtariSt(snapshot) => {
             let mut summary = project_plan(&snapshot.plan(), true, true);
             summary.status = ReadinessPresentationState::Blocked;

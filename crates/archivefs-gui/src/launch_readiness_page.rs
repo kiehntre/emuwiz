@@ -78,6 +78,7 @@ pub(crate) mod launch_choice;
 pub(crate) mod openrct2;
 pub(crate) mod ps3_package;
 mod rmg;
+pub(crate) mod ryujinx;
 mod sameboy;
 pub(crate) mod saturn_core;
 mod scummvm_profile;
@@ -348,6 +349,9 @@ const AMIGA_IPF_NOTE: &str = archivefs_core::amiga_game_readiness::IPF_NOTE;
 pub(crate) enum LaunchReadinessInput {
     AtariSt(crate::emulator_setup::hatari::Snapshot),
     Bbc(crate::emulator_setup::beebjit::Snapshot),
+    /// A Nintendo Switch game file for Ryujinx. Its content is never read, so
+    /// no planner identity exists; the snapshot carries the whole answer.
+    Switch(crate::emulator_setup::ryujinx::Snapshot),
     /// `SelectedEvidenceState` is not `Ready` for the focused archive yet.
     /// The planner is never called in this state.
     EvidenceNotLoaded,
@@ -438,6 +442,14 @@ pub(crate) fn ready_to_play_result(
             return project_ready_to_play(&evidence);
         }
         LaunchReadinessInput::Bbc(snapshot) => {
+            let plan = snapshot.plan();
+            let mut evidence = ReadyToPlayEvidence::from_launch_plan(item_identity, &plan);
+            if !snapshot.is_verified() {
+                evidence.identity = IdentityEvidenceState::Unknown;
+            }
+            return project_ready_to_play(&evidence);
+        }
+        LaunchReadinessInput::Switch(snapshot) => {
             let plan = snapshot.plan();
             let mut evidence = ReadyToPlayEvidence::from_launch_plan(item_identity, &plan);
             if !snapshot.is_verified() {
@@ -644,6 +656,7 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Stella(_)) => vec![stella::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Hatari(_)) => vec![hatari::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Beebjit(_)) => vec![beebjit::LIMITATION],
+            Self::Standalone(StandaloneLaunchRequest::Ryujinx(_)) => vec![ryujinx::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Snes9x(_)) => vec![snes9x::LIMITATION],
             #[cfg(target_os = "linux")]
             Self::Standalone(StandaloneLaunchRequest::Atari800(_)) => vec![
@@ -666,6 +679,7 @@ impl TypedLaunchRequest {
                 | StandaloneLaunchRequest::Hatari(_),
             ) => "Ready, identity not DAT-verified",
             Self::Standalone(StandaloneLaunchRequest::Beebjit(request)) => request.status_label(),
+            Self::Standalone(StandaloneLaunchRequest::Ryujinx(request)) => request.status_label(),
             Self::Standalone(
                 StandaloneLaunchRequest::Mgba(_)
                 | StandaloneLaunchRequest::Rmg(_)
@@ -980,6 +994,13 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
             StandaloneLaunchRequest::Beebjit(request),
         )));
     }
+    if let LaunchReadinessInput::Switch(snapshot) = input
+        && let Some(request) = snapshot.launch_request()
+    {
+        return GamerPlayAction::Launch(Box::new(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Ryujinx(request),
+        )));
+    }
     let LaunchReadinessInput::Plan {
         plan,
         retroarch,
@@ -1006,6 +1027,19 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
     } = input
     else {
         return GamerPlayAction::BlockedTyped(match input {
+            LaunchReadinessInput::Switch(snapshot) => {
+                use crate::emulator_setup::ryujinx::Blocked;
+                GamerBlocker {
+                    kind: match snapshot.blocked() {
+                        Blocked::Checking => GamerBlockerKind::CheckingGame,
+                        Blocked::NotInstalled => GamerBlockerKind::EmulatorNotInstalled,
+                        Blocked::KeysMissing => GamerBlockerKind::EmulatorSetupIncomplete,
+                        Blocked::No | Blocked::Game => GamerBlockerKind::NoSafeEmulator,
+                    },
+                    emulator: Some("Ryujinx".into()),
+                    detail: snapshot.reason(),
+                }
+            }
             LaunchReadinessInput::AtariSt(snapshot) => {
                 GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, snapshot.reason())
             }
@@ -1497,6 +1531,7 @@ pub(crate) enum StandaloneProcess {
     Atari800(Box<archivefs_core::launch::atari800_setup::LaunchedAtari800>),
     Hatari(archivefs_core::launch::process_spawn::WatchedProcess),
     Beebjit(archivefs_core::launch::process_spawn::WatchedProcess),
+    Ryujinx(archivefs_core::launch::process_spawn::WatchedProcess),
     Snes9x(archivefs_core::launch::process_spawn::WatchedProcess),
     SameBoy(archivefs_core::launch::LaunchedSameBoyProcess),
     Rmg(archivefs_core::launch::process_spawn::WatchedProcess),
@@ -1791,6 +1826,7 @@ impl StandaloneLaunchState {
                     StandaloneProcess::Atari800(p) => p.process.process.poll().is_some(),
                     StandaloneProcess::Hatari(p) => p.poll().is_some(),
                     StandaloneProcess::Beebjit(p) => p.poll().is_some(),
+                    StandaloneProcess::Ryujinx(p) => p.poll().is_some(),
                     StandaloneProcess::Snes9x(p) => p.poll().is_some(),
                     StandaloneProcess::SameBoy(p) => p.poll().is_some(),
                     StandaloneProcess::Rmg(p) => p.poll().is_some(),
@@ -1872,6 +1908,9 @@ impl StandaloneLaunchState {
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Beebjit(process)))) => {
                 process.exit_report().and_then(beebjit::exit_failure)
+            }
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Ryujinx(process)))) => {
+                process.exit_report().and_then(ryujinx::exit_failure)
             }
             #[cfg(target_os = "linux")]
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Atari800(launched)))) => {
@@ -2064,6 +2103,7 @@ pub(crate) enum StandaloneLaunchRequest {
     Atari800(atari800::Request),
     Hatari(hatari::Request),
     Beebjit(beebjit::Request),
+    Ryujinx(ryujinx::Request),
     Snes9x(snes9x::Request),
     SameBoy(sameboy::Request),
     Rmg(rmg::Request),
@@ -2126,6 +2166,7 @@ impl StandaloneLaunchRequest {
             Self::Atari800(_) => "Atari800",
             Self::Hatari(_) => "Hatari",
             Self::Beebjit(_) => "beebjit",
+            Self::Ryujinx(_) => "Ryujinx",
             Self::Snes9x(_) => "Snes9x",
             Self::SameBoy(_) => "SameBoy",
             Self::Rmg(_) => "RMG",
@@ -2163,6 +2204,7 @@ impl StandaloneLaunchRequest {
             Self::Atari800(r) => r.key(),
             Self::Hatari(r) => r.key(),
             Self::Beebjit(r) => r.key(),
+            Self::Ryujinx(r) => r.key(),
             Self::Snes9x(r) => r.key(),
             Self::SameBoy(r) => r.key(),
             Self::Rmg(r) => r.key(),
@@ -2212,6 +2254,7 @@ impl StandaloneLaunchRequest {
             Self::Atari800(r) => r.execute().map(StandaloneProcess::Atari800),
             Self::Hatari(r) => r.execute().map(StandaloneProcess::Hatari),
             Self::Beebjit(r) => r.execute().map(StandaloneProcess::Beebjit),
+            Self::Ryujinx(r) => r.execute().map(StandaloneProcess::Ryujinx),
             Self::Snes9x(r) => r.execute().map(StandaloneProcess::Snes9x),
             Self::SameBoy(r) => r.execute().map(StandaloneProcess::SameBoy),
             Self::Rmg(r) => r.execute().map(StandaloneProcess::Rmg),
@@ -4384,6 +4427,15 @@ pub(crate) fn show_launch_readiness_panel(
                 );
             }
         }
+        LaunchReadinessInput::Switch(snapshot) => {
+            snapshot.show(ui);
+            if let Some(request) = snapshot
+                .launch_request()
+                .or_else(|| snapshot.setup_request())
+            {
+                ryujinx::show_action(ui, standalone_launch_state, request);
+            }
+        }
         LaunchReadinessInput::DosBoxReview => dosbox::show(
             ui,
             &CanonicalIdentityStatus::Unknown,
@@ -5959,6 +6011,7 @@ fn candidate_emulator_name(candidate: &LaunchCandidate) -> Option<&'static str> 
             "azahar" => Some("Azahar"),
             "vita3k" => Some("Vita3K"),
             "vice" => Some("VICE"),
+            "ryujinx" => Some("Ryujinx"),
             _ => None,
         },
         LaunchTarget::RetroArchCore { .. } => Some("RetroArch"),
@@ -6685,6 +6738,13 @@ pub(crate) fn show_standalone_launch_action(
                     "Exited"
                 }
             }
+            Some(StandaloneLaunchStage::Exited(StandaloneProcess::Ryujinx(p))) => {
+                if p.exit_report().and_then(ryujinx::exit_failure).is_some() {
+                    "Failed"
+                } else {
+                    "Exited"
+                }
+            }
             Some(StandaloneLaunchStage::Exited(StandaloneProcess::Snes9x(p))) => {
                 if p.exit_report().and_then(snes9x::exit_failure).is_some() {
                     "Failed"
@@ -6773,6 +6833,9 @@ pub(crate) fn show_standalone_launch_action(
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Beebjit(p)))) => {
                 beebjit::show_running(ui, p);
             }
+            Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Ryujinx(p)))) => {
+                ryujinx::show_running(ui, p);
+            }
             #[cfg(target_os = "linux")]
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Atari800(launched)))) => {
                 atari800::show_running(ui, launched);
@@ -6836,6 +6899,9 @@ pub(crate) fn show_standalone_launch_action(
                 }
                 if let StandaloneProcess::Beebjit(p) = process {
                     beebjit::show_exited(ui, p);
+                }
+                if let StandaloneProcess::Ryujinx(p) = process {
+                    ryujinx::show_exited(ui, p);
                 }
                 #[cfg(target_os = "linux")]
                 if let StandaloneProcess::Atari800(launched) = process {
@@ -7011,6 +7077,13 @@ pub(crate) fn show_standalone_launch_action(
             state.start(request);
             return;
         }
+        if let Some(label) = ryujinx::again_label(&adapter)
+            && !state.is_active()
+            && ui.button(label).clicked()
+        {
+            state.start(request);
+            return;
+        }
         if openrct2::is_openrct2(&adapter)
             && !state.is_active()
             && ui.button("Play with OpenRCT2 again (recheck)").clicked()
@@ -7083,6 +7156,8 @@ pub(crate) fn show_standalone_launch_action(
         _ if adapter == "amiberry_cd" => "Launch Amiberry CD".to_string(),
         _ if adapter == dosbox::ADAPTER_KEY => "Play in DOSBox".to_string(),
         _ if adapter == "vice" => "Play in VICE".to_string(),
+        _ if adapter == ryujinx::PLAY_KEY => "Play in Ryujinx".to_string(),
+        _ if adapter == ryujinx::SETUP_KEY => "Open Ryujinx to install keys".to_string(),
         _ if openrct2::is_openrct2(&adapter) => {
             "Play with OpenRCT2 (alternative to the original game)".to_string()
         }

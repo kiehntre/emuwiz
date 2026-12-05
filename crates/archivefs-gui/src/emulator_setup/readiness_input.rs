@@ -260,6 +260,31 @@ impl ReadinessSources<'_> {
             identity_status = inputs.identity.clone();
         }
 
+        // A Nintendo Switch game file cannot be read without the console's
+        // keys, which EmuWiz never touches, so no route above can resolve it.
+        // Ryujinx starts the file as it is; the snapshot carries the answer.
+        if matches!(
+            identity_status,
+            archivefs_core::launch::CanonicalIdentityStatus::Unknown
+        ) && let Some(path) = focused
+            && crate::emulator_setup::ryujinx::applies(
+                path,
+                (self.platform_hint)(path).as_deref(),
+                selected_game_identity_report.is_some_and(|r| {
+                    r.platform == archivefs_core::game_identity::IdentityPlatform::Switch
+                }),
+            )
+        {
+            return LaunchReadinessInput::Switch(
+                crate::emulator_setup::ryujinx::Controller::snapshot(
+                    &self.readiness.ryujinx,
+                    path.into(),
+                    (self.verified_system)(path)
+                        == Some(archivefs_core::launch::ryujinx::PLATFORM_ID),
+                ),
+            );
+        }
+
         // Read-only Atari ST setup/media projection has no typed launch request.
         // Preserve stronger/conflicting identities and keep this separate from
         // canonical game identity, verification and the executable Plan lane.

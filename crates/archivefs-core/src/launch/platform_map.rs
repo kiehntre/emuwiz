@@ -404,6 +404,15 @@ pub const LAUNCH_COMPATIBILITY: &[LaunchCompatibility] = &[
         retroarch_core_hints: &[],
         confidence: MappingConfidence::Exact,
     },
+    // Ryujinx starts a `.xci`/`.nsp` file directly. EmuWiz cannot read a
+    // Switch game (that needs the console keys, which it never touches), so
+    // this row never carries a content identity: see `launch::ryujinx`.
+    LaunchCompatibility {
+        platform_id: "Switch",
+        standalone_adapters: &["ryujinx"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
+    },
     LaunchCompatibility {
         platform_id: "FM Towns",
         standalone_adapters: &["tsugaru"],
