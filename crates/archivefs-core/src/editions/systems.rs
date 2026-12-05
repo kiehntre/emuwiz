@@ -47,7 +47,6 @@ pub struct RommFile {
     /// RomM's record contradicts EmuWiz, or two records disagree.
     pub conflict: bool,
     pub title: Option<String>,
-    pub release_year: Option<u16>,
 }
 
 /// RomM evidence for library files, by library file id. Reads the cache only;
@@ -81,7 +80,6 @@ pub fn romm_files(cache: &IdentityCache, games: &HashMap<PathBuf, i64>) -> HashM
             matched,
             conflict,
             title: record.title.clone(),
-            release_year: record.release_year,
         };
         match out.get_mut(game) {
             None => {
@@ -110,6 +108,10 @@ pub struct SystemFile {
     pub verified: bool,
     /// Checked content (sha1) where verified.
     pub content: Vec<String>,
+    /// The catalogue game names it was verified as. A verified identity
+    /// outranks RomM: systems whose verified names do not match are only a
+    /// suggestion to check one game at a time, whatever IGDB id RomM gives.
+    pub catalogue_names: Vec<String>,
 }
 
 /// One member: a One per Game game, or a file shown on its own.
@@ -128,6 +130,12 @@ pub enum Tier {
     Strong,
     /// At least one member was tied to RomM by path only.
     Likely,
+    /// Catalogues verified these systems' files under titles that do not
+    /// match: a port under another name, or RomM's mistake. Only ever
+    /// confirmed one game at a time, never in a batch, and never saved (a
+    /// confirmed one is the person's own grouping).
+    #[serde(skip)]
+    Review,
     /// Put together by the person.
     Manual,
 }
@@ -137,18 +145,12 @@ impl Tier {
         match self {
             Self::Strong => "Strong: every system's file was checked",
             Self::Likely => "Likely: RomM matched at least one file by name or path only",
+            Self::Review => {
+                "Check: catalogues name these games differently (another title, or a different game)"
+            }
             Self::Manual => "Grouped by you",
         }
     }
-}
-
-/// How a member relates to the others, where release years say so.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Release {
-    /// The earliest release of the group.
-    Earliest,
-    /// Released later than the earliest.
-    Later,
 }
 
 #[derive(Debug, Clone)]
@@ -158,8 +160,6 @@ pub struct Member {
     /// The file the row shows for this member now.
     pub lead: i64,
     pub title: String,
-    pub release_year: Option<u16>,
-    pub release: Option<Release>,
     /// Its content was checked (catalogue or RomM hash).
     pub checked: bool,
 }
@@ -171,7 +171,10 @@ pub enum Preferred {
     Chosen,
     /// First in the person's order of systems.
     YourOrder,
-    /// Neither: the checked member, then the earliest release, then by name.
+    /// Neither: a checked member, then by system name. Which system had the
+    /// original release is not known (RomM's year is IGDB's one first-release
+    /// date for the whole game, the same on every system), so it never
+    /// decides.
     Automatic,
 }
 
@@ -180,7 +183,9 @@ impl Preferred {
         match self {
             Self::Chosen => "your choice for this game",
             Self::YourOrder => "first in your order of systems",
-            Self::Automatic => "chosen automatically",
+            Self::Automatic => {
+                "no order of systems set, so a checked file first, then by system name"
+            }
         }
     }
 }
@@ -298,6 +303,10 @@ pub struct Rejection {
     /// For a system taken out of a group that still exists: that group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_group: Option<String>,
+    /// "Not the same game", said to a suggestion: nothing was grouped, so
+    /// Undo only lets the suggestion come back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suggestion: bool,
     #[serde(default)]
     pub created_at: String,
 }
@@ -374,7 +383,8 @@ struct Facts {
     igdbs: BTreeSet<String>,
     conflict: bool,
     checked: bool,
-    release_year: Option<u16>,
+    /// Titles of the catalogue entries its files were verified as.
+    catalogue: BTreeSet<CatalogueTitle>,
     work: Option<WorkRef>,
     content: Vec<String>,
 }
@@ -426,10 +436,15 @@ fn facts(
             igdbs: BTreeSet::new(),
             conflict: false,
             checked: false,
-            release_year: None,
+            catalogue: BTreeSet::new(),
             work,
             content,
         });
+        facts.catalogue.extend(
+            file.catalogue_names
+                .iter()
+                .filter_map(|name| CatalogueTitle::of(name)),
+        );
         let verified = match entry {
             Entry::Work(at) => index.works[at]
                 .editions
@@ -449,12 +464,106 @@ fn facts(
         };
         facts.igdbs.insert(igdb.clone());
         facts.checked |= verified || evidence.matched == RommMatch::HashConfirmed;
-        facts.release_year = match (facts.release_year, evidence.release_year) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
     }
     out
+}
+
+/// A catalogue game name, normalised, with its title before any subtitle.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CatalogueTitle {
+    /// The whole title ("street fighter ii special champion edition").
+    full: String,
+    /// The part before a subtitle separator (":", " - ", " ~ "), or the
+    /// whole title when there is none ("street fighter ii").
+    main: String,
+}
+
+impl CatalogueTitle {
+    fn of(name: &str) -> Option<Self> {
+        // Catalogue tags ("(Europe)", "(1989)(U.S. Gold)") are not the title.
+        let mut bare = String::new();
+        let mut depth = 0usize;
+        for c in name.chars() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                c if depth == 0 => bare.push(c),
+                _ => {}
+            }
+        }
+        let full = normal_title(&bare);
+        if full.is_empty() {
+            return None;
+        }
+        let cut = [":", " - ", " – ", " — ", " ~ "]
+            .iter()
+            .filter_map(|separator| bare.find(separator))
+            .min();
+        let main = cut
+            .map(|at| normal_title(&bare[..at]))
+            .filter(|main| !main.is_empty())
+            .unwrap_or_else(|| full.clone());
+        Some(Self { full, main })
+    }
+
+    fn has_subtitle(&self) -> bool {
+        self.main != self.full
+    }
+}
+
+/// How two verified catalogue titles relate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TitleMatch {
+    /// The same title, or the same but for spaces ("Blockout", "Block Out").
+    Same,
+    /// One is the other plus a subtitle marked as one ("Street Fighter II"
+    /// and "Street Fighter II: The World Warrior"). Also how a subtitled
+    /// sequel looks ("The Legend of Zelda - Link's Awakening"), so it is
+    /// only ever a check, confirmed one game at a time.
+    Subtitle,
+    /// Neither: a sequel number, a Roman numeral, another word or another
+    /// title altogether ("Sonic the Hedgehog 2").
+    Differs,
+}
+
+fn title_match(a: &CatalogueTitle, b: &CatalogueTitle) -> TitleMatch {
+    let joined = |t: &str| t.replace(' ', "");
+    if joined(&a.full) == joined(&b.full) {
+        TitleMatch::Same
+    } else if (a.has_subtitle() && joined(&a.main) == joined(&b.full))
+        || (b.has_subtitle() && joined(&b.main) == joined(&a.full))
+    {
+        TitleMatch::Subtitle
+    } else {
+        TitleMatch::Differs
+    }
+}
+
+/// The weakest agreement between any two systems whose files were both
+/// verified against catalogues (each pair at its best-matching titles).
+/// `Same` when fewer than two systems are verified: nothing disagrees.
+fn catalogue_agreement(entries: &[Entry], all: &BTreeMap<Entry, Facts>) -> TitleMatch {
+    let verified: Vec<&Facts> = entries
+        .iter()
+        .filter_map(|e| all.get(e))
+        .filter(|f| !f.catalogue.is_empty())
+        .collect();
+    let mut weakest = TitleMatch::Same;
+    for (at, a) in verified.iter().enumerate() {
+        for b in &verified[at + 1..] {
+            if a.platform == b.platform {
+                continue;
+            }
+            let best = a
+                .catalogue
+                .iter()
+                .flat_map(|x| b.catalogue.iter().map(move |y| title_match(x, y)))
+                .min()
+                .unwrap_or(TitleMatch::Differs);
+            weakest = weakest.max(best);
+        }
+    }
+    weakest
 }
 
 fn member_ref(facts: &Facts, igdb: Option<&str>, batch: Option<&str>) -> MemberRef {
@@ -525,36 +634,10 @@ fn normal_title(title: &str) -> String {
     out.trim().to_string()
 }
 
-fn label_releases(members: &mut [Member]) {
-    let years: Vec<u16> = members.iter().filter_map(|m| m.release_year).collect();
-    let Some(earliest) = years.iter().min().copied() else {
-        return;
-    };
-    // Only when years differ and one year is clearly first.
-    if years.iter().all(|y| *y == earliest) || years.iter().filter(|y| **y == earliest).count() > 1
-    {
-        return;
-    }
-    for member in members {
-        member.release = member.release_year.map(|y| {
-            if y == earliest {
-                Release::Earliest
-            } else {
-                Release::Later
-            }
-        });
-    }
-}
-
 fn order(members: &mut [Member], saved: Option<&str>, systems: &[String]) -> Preferred {
     let automatic = |a: &Member, b: &Member| {
         b.checked
             .cmp(&a.checked)
-            .then(
-                a.release_year
-                    .unwrap_or(u16::MAX)
-                    .cmp(&b.release_year.unwrap_or(u16::MAX)),
-            )
             .then(a.platform.cmp(&b.platform))
             .then(a.entry.cmp(&b.entry))
     };
@@ -585,8 +668,6 @@ fn member(entry: Entry, f: &Facts) -> Member {
         platform: f.platform.clone(),
         lead: f.lead,
         title: f.title.clone(),
-        release_year: f.release_year,
-        release: None,
         checked: f.checked,
     }
 }
@@ -628,7 +709,6 @@ pub fn build(
             ));
             continue;
         }
-        label_releases(&mut members);
         let preferred = order(
             &mut members,
             saved.preferred.as_deref(),
@@ -697,6 +777,17 @@ pub fn build(
                 platforms,
             });
         }
+        // Verified catalogue identities outrank RomM: where two systems'
+        // files were verified under titles that do not match, RomM's shared
+        // id is only a suggestion to check, one game at a time.
+        let mut compared: Vec<Entry> = fresh.clone();
+        if let Some(group) = in_group {
+            compared.extend(view.groups[group].members.iter().map(|m| m.entry));
+        }
+        // Anything short of the same title - a subtitle only (perhaps a
+        // subtitled sequel), or another title - is a check, confirmed one
+        // game at a time and never in a batch.
+        let agreement = catalogue_agreement(&compared, &all);
         let mut members: Vec<Member> = fresh.iter().map(|e| member(*e, &all[e])).collect();
         let checked = |m: &Member| m.checked;
         match in_group {
@@ -711,14 +802,16 @@ pub fn build(
                 if members.is_empty() {
                     continue;
                 }
-                let tier = if members.iter().all(checked)
+                let tier = if agreement != TitleMatch::Same {
+                    Tier::Review
+                } else if agreement == TitleMatch::Same
+                    && members.iter().all(checked)
                     && view.groups[group].members.iter().all(checked)
                 {
                     Tier::Strong
                 } else {
                     Tier::Likely
                 };
-                label_releases(&mut members);
                 view.suggestions.push(Suggestion {
                     igdb: igdb.to_string(),
                     title: view.groups[group].title.clone(),
@@ -732,12 +825,13 @@ pub fn build(
                 if systems.len() < 2 {
                     continue;
                 }
-                let tier = if members.iter().all(checked) {
+                let tier = if agreement != TitleMatch::Same {
+                    Tier::Review
+                } else if agreement == TitleMatch::Same && members.iter().all(checked) {
                     Tier::Strong
                 } else {
                     Tier::Likely
                 };
-                label_releases(&mut members);
                 order(&mut members, None, &decisions.preferred_systems);
                 view.suggestions.push(Suggestion {
                     igdb: igdb.to_string(),
@@ -810,7 +904,9 @@ pub fn build(
             platforms,
             entries,
             can_undo: !rejection.id.is_empty()
-                && (rejection.group.is_some() || rejection.from_group.is_some()),
+                && (rejection.group.is_some()
+                    || rejection.from_group.is_some()
+                    || rejection.suggestion),
             created_at: rejection.created_at.clone(),
         });
     }
@@ -818,15 +914,11 @@ pub fn build(
 }
 
 /// The saved form of a suggestion, to confirm it.
-pub fn to_saved(
+fn saved_members(
     suggestion: &Suggestion,
-    index: &EditionIndex,
-    files: &[SystemFile],
-    romm: &HashMap<i64, RommFile>,
+    all: &BTreeMap<Entry, Facts>,
     batch: Option<&str>,
 ) -> Vec<MemberRef> {
-    let by_id: HashMap<i64, &SystemFile> = files.iter().map(|f| (f.id, f)).collect();
-    let all = facts(index, &by_id, romm);
     suggestion
         .members
         .iter()
@@ -867,11 +959,37 @@ impl NewGroup {
         files: &[SystemFile],
         romm: &HashMap<i64, RommFile>,
     ) -> Self {
+        let by_id: HashMap<i64, &SystemFile> = files.iter().map(|f| (f.id, f)).collect();
+        Self::with_facts(suggestion, &facts(index, &by_id, romm))
+    }
+
+    /// Several suggestions as they would be saved. The library's facts are
+    /// worked out once for all of them, never once per suggestion: a batch of
+    /// hundreds over a large library would otherwise take minutes.
+    pub fn from_suggestions(
+        suggestions: &[&Suggestion],
+        index: &EditionIndex,
+        files: &[SystemFile],
+        romm: &HashMap<i64, RommFile>,
+    ) -> Vec<Self> {
+        let by_id: HashMap<i64, &SystemFile> = files.iter().map(|f| (f.id, f)).collect();
+        let all = facts(index, &by_id, romm);
+        suggestions
+            .iter()
+            .map(|suggestion| Self::with_facts(suggestion, &all))
+            .collect()
+    }
+
+    fn with_facts(suggestion: &Suggestion, all: &BTreeMap<Entry, Facts>) -> Self {
         Self {
             title: suggestion.title.clone(),
             igdb: Some(suggestion.igdb.clone()),
-            tier: suggestion.tier,
-            members: to_saved(suggestion, index, files, romm, None),
+            // Confirmed after a check, it is the person's own grouping.
+            tier: match suggestion.tier {
+                Tier::Review => Tier::Manual,
+                tier => tier,
+            },
+            members: saved_members(suggestion, all, None),
             extends: suggestion.extends.clone(),
         }
     }
@@ -885,7 +1003,7 @@ pub fn batch_candidates(view: &SystemsView, include_likely: bool) -> Vec<&Sugges
         .filter(|suggestion| match suggestion.tier {
             Tier::Strong => true,
             Tier::Likely => include_likely,
-            Tier::Manual => false,
+            Tier::Review | Tier::Manual => false,
         })
         .collect()
 }
@@ -1016,6 +1134,35 @@ pub fn ungroup_at(path: &Path, group: &str) -> Result<super::preferences::Saved,
             members: Vec::new(),
             group: Some(removed),
             from_group: None,
+            suggestion: false,
+            created_at: crate::database::now_utc_string(),
+        });
+        Ok(())
+    })
+}
+
+/// "Not the same game", said to a suggestion before grouping anything: its
+/// systems are not suggested as this game again (through restarts and RomM
+/// refreshes) until the person undoes it or asks for suggestions again. For
+/// an addition to a confirmed group, only the offered systems are kept out;
+/// the group is untouched.
+pub fn reject_at(path: &Path, suggestion: &NewGroup) -> Result<super::preferences::Saved, String> {
+    let igdb = suggestion
+        .igdb
+        .clone()
+        .ok_or("This suggestion has no IGDB id to remember.")?;
+    if suggestion.members.is_empty() {
+        return Err("This suggestion has no systems.".into());
+    }
+    super::preferences::change_systems_at(path, |decisions, generation| {
+        decisions.rejections.push(Rejection {
+            id: format!("rejected-{generation}"),
+            igdb: igdb.clone(),
+            other_igdbs: Vec::new(),
+            members: suggestion.members.clone(),
+            group: None,
+            from_group: None,
+            suggestion: true,
             created_at: crate::database::now_utc_string(),
         });
         Ok(())
@@ -1056,6 +1203,7 @@ pub fn remove_member_at(
                 }],
                 group: dissolved.then_some(before),
                 from_group: (!dissolved).then(|| group.to_string()),
+                suggestion: false,
                 created_at: crate::database::now_utc_string(),
             });
         }
@@ -1109,6 +1257,8 @@ pub fn undo_separation_at(path: &Path, id: &str) -> Result<super::preferences::S
                     .members
                     .extend(rejection.members.iter().cloned());
             }
+            // Nothing was grouped: Undo lets the suggestion come back.
+            (None, None) if rejection.suggestion => {}
             (None, None) => {
                 return Err(
                     "This decision was saved by an older EmuWiz; use Suggest again.".into(),

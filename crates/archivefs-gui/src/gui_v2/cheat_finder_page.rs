@@ -93,6 +93,10 @@ pub(super) struct LaunchPaths {
     pub content: PathBuf,
     /// The user's RetroArch config, used read-only as the seed.
     pub seed_config: Option<PathBuf>,
+    /// The player's own RetroArch folders (saves, states, core names), for
+    /// the start from progress; `Err`: why they could not be found.
+    pub folders:
+        Result<archivefs_core::launch::cheat_runtime_retroarch::RealRetroArchFolders, String>,
 }
 
 /// What the page may offer for this game, decided by the launched core
@@ -275,6 +279,8 @@ pub(super) enum Action {
     /// "Start the game" (search), or "Check that EmuWiz can read this
     /// game's memory" (probe only).
     Start,
+    /// Where the next session starts: my save, a state, or a new game.
+    ChooseStart(archivefs_core::cheat_finder::progress::StartPick),
     /// "use 128K instead" (or back to 48K).
     UseOtherProfile,
     /// "Use <gambatte> instead" for a core that is not working yet.
@@ -497,6 +503,10 @@ pub(super) struct CandidateRow {
 #[derive(Debug)]
 pub(super) struct FinderPage {
     pub game: i64,
+    /// Where the next session starts (owner 2026-12-02): the player's save,
+    /// a state, or a new game. Read once when the page opens.
+    pub start: archivefs_core::cheat_finder::progress::StartChoices,
+    pub pick: archivefs_core::cheat_finder::progress::StartPick,
     pub availability: Availability,
     /// The profile the next start uses (48K or 128K for Fuse).
     pub profile: Option<&'static Profile>,
@@ -625,6 +635,8 @@ impl FinderPage {
         };
         Self {
             game,
+            start: Default::default(),
+            pick: Default::default(),
             availability,
             profile,
             screen: Screen::Before,

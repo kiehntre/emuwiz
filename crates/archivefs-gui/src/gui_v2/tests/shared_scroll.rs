@@ -42,7 +42,7 @@ fn ready(context: &egui::Context, section: Section, simple: bool, scale: f32) ->
         generation: 9,
         view: Box::new(empty()),
     };
-    app.native_workflows = Some(native);
+    app.native_workflows = Some(Box::new(native));
     app
 }
 fn frame(

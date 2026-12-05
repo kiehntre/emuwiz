@@ -2078,55 +2078,89 @@ fn test_launch(root: &Path, scratch: &Path, seed: Option<PathBuf>) -> super::ses
         term_wait: Duration::from_secs(3),
         dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
         core_options: vec![],
+        progress: None,
     }
 }
 
-/// TEMPORARY (see `finder_refusal`): no session starts on a prepared copy, by
-/// any of its files or a link to one, and nothing is created; a game of the
-/// same kind elsewhere gets past this to the next check.
+/// A session for `content`, in a fresh empty scratch folder.
+fn start_in(
+    root: &Path,
+    content: &Path,
+) -> (
+    Result<super::session::FinderSession, super::session::FinderStartError>,
+    PathBuf,
+) {
+    let scratch = root.join("s");
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir(&scratch).unwrap();
+    let mut launch = test_launch(root, &scratch, None);
+    launch.content = content.to_path_buf();
+    (super::session::FinderSession::start(launch), scratch)
+}
+
+/// Owner 2026-12-03: Cheat Finder asks a safely prepared copy (here a CD32 disc
+/// prepared from a ZIP) exactly Play's checks, by its launch file or a link to
+/// it, and is no longer refused as a prepared copy.
 #[test]
-fn a_session_is_refused_for_a_prepared_copy_only() {
-    use super::session::{FinderSession, FinderStartError};
-    use crate::recovery::prepared_media::{FINDER_REFUSAL, FINDER_STORES};
+fn a_verified_prepared_copy_can_be_used_by_cheat_finder() {
+    use super::session::FinderStartError;
+    use crate::recovery::prepared_media::{FINDER_STORES, launch_refusal_in, source_refusal_in};
     let (_lab, store, cue) = crate::recovery::prepared_copy_for_tests();
+    assert_eq!(launch_refusal_in(std::slice::from_ref(&store), &cue), None);
+    assert_eq!(source_refusal_in(std::slice::from_ref(&store), &cue), None);
     FINDER_STORES.with(|stores| *stores.borrow_mut() = Some(vec![store]));
+    let root = tempfile::tempdir().unwrap();
+    let link = root.path().join("linked.cue");
+    std::os::unix::fs::symlink(&cue, &link).unwrap();
+    for content in [&cue, &link] {
+        let (started, scratch) = start_in(root.path(), content);
+        // Past the prepared-copy check. This copy is a disc (a .cue with its
+        // tracks), which the finder cannot run yet for its own reason: it
+        // copies one file into its scratch folder (multi-file games: Stage D).
+        match started {
+            Err(FinderStartError::Scratch(why)) => assert!(why.contains("multi-file"), "{why}"),
+            Err(other) => panic!("{}: {other}", content.display()),
+            Ok(_) => panic!("{} was started", content.display()),
+        }
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    }
+    FINDER_STORES.with(|stores| *stores.borrow_mut() = None);
+}
+
+/// What stays refused, before anything is created: a file of a prepared copy
+/// that is not its launch file (directly or through a link), and a prepared
+/// copy whose ZIP changed since it was prepared. The original ZIP is only read.
+#[test]
+fn an_unsafe_prepared_source_is_still_refused_and_nothing_is_created() {
+    use super::session::FinderStartError;
+    use crate::recovery::prepared_media::FINDER_STORES;
+    let (_lab, store, cue, zip) = crate::recovery::prepared_copy_with_source_for_tests();
+    FINDER_STORES.with(|stores| *stores.borrow_mut() = Some(vec![store]));
+    let root = tempfile::tempdir().unwrap();
     let track = std::fs::read_dir(cue.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| *path != cue)
         .unwrap();
-    let root = tempfile::tempdir().unwrap();
     let link = root.path().join("linked.bin");
     std::os::unix::fs::symlink(&track, &link).unwrap();
-    for content in [&cue, &track, &link] {
-        let scratch = root.path().join("s");
-        std::fs::create_dir(&scratch).unwrap();
-        let mut launch = test_launch(root.path(), &scratch, None);
-        launch.content = content.clone();
-        match FinderSession::start(launch) {
-            Err(FinderStartError::PreparedCopy(why)) => assert_eq!(why, FINDER_REFUSAL),
+    let refused = |content: &Path| {
+        let (started, scratch) = start_in(root.path(), content);
+        match started {
+            Err(FinderStartError::PreparedCopy(why)) => assert!(!why.is_empty()),
             Err(other) => panic!("{}: {other}", content.display()),
             Ok(_) => panic!("{} was started", content.display()),
         }
         assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
-        std::fs::remove_dir(&scratch).unwrap();
-    }
-    // Not a prepared copy: past this check, to the missing runtime folder.
-    let scratch = root.path().join("s");
-    std::fs::create_dir(&scratch).unwrap();
-    let launch = test_launch(root.path(), &scratch, None);
-    assert!(matches!(
-        FinderSession::start(launch),
-        Err(FinderStartError::Bus(_))
-    ));
-    // And Play itself is not asked this.
-    assert_eq!(
-        crate::recovery::prepared_media::launch_refusal_in(
-            &FINDER_STORES.with(|stores| stores.borrow().clone().unwrap()),
-            &cue,
-        ),
-        None
-    );
+    };
+    refused(&track);
+    refused(&link);
+    // The ZIP is replaced by another one (a different disc): the copy no
+    // longer stands for it, so neither Play nor Cheat Finder starts it.
+    let mut bytes = std::fs::read(&zip).unwrap();
+    bytes.extend_from_slice(b"another disc");
+    std::fs::write(&zip, bytes).unwrap();
+    refused(&cue);
     FINDER_STORES.with(|stores| *stores.borrow_mut() = None);
 }
 
@@ -2913,6 +2947,7 @@ fn live_launch() -> super::session::FinderLaunch {
                 FuseMachine::Spectrum48K
             },
         )],
+        progress: None,
     }
 }
 
@@ -4066,4 +4101,93 @@ fn the_load_reply_without_a_newline_carries_the_status_behind_it() {
     );
     assert_eq!(Request::SaveState.line(), "SAVE_STATE\n");
     assert_eq!(Request::LoadStateSlot(0).line(), "LOAD_STATE_SLOT 0\n");
+}
+
+/// Owner 2026-12-02: a session can start from the player's own progress.
+/// The save is copied, named as RetroArch looks for it for the session's
+/// copy of the game; a state becomes the auto-load state with auto-load on
+/// for this session only. The originals are only read; links, other files
+/// and two saves of one kind are refused before RetroArch could start.
+#[test]
+fn a_session_starts_from_a_copy_of_the_players_save_or_state() {
+    use super::session::FinderProgress;
+    let root = tempfile::tempdir().unwrap();
+    let mine = root.path().join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    std::fs::write(mine.join("frogger.srm"), b"battery save").unwrap();
+    std::fs::write(mine.join("frogger.rtc"), b"clock").unwrap();
+    std::fs::write(mine.join("frogger.state3"), b"state bytes").unwrap();
+    let before: Vec<Vec<u8>> = ["frogger.srm", "frogger.rtc", "frogger.state3"]
+        .iter()
+        .map(|n| std::fs::read(mine.join(n)).unwrap())
+        .collect();
+    let auto_load = |config: &Path| {
+        std::fs::read_to_string(config)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("savestate_auto_load ="))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+
+    let scratch = root.path().join("a");
+    std::fs::create_dir(&scratch).unwrap();
+    let mut launch = test_launch(root.path(), &scratch, None);
+    launch.progress = Some(FinderProgress::Save(vec![
+        mine.join("frogger.srm"),
+        mine.join("frogger.rtc"),
+    ]));
+    let (config, _, _) = super::session::prepare(&launch).unwrap();
+    assert_eq!(
+        std::fs::read(scratch.join("saves/frogger.srm")).unwrap(),
+        b"battery save"
+    );
+    assert_eq!(
+        std::fs::read(scratch.join("saves/frogger.rtc")).unwrap(),
+        b"clock"
+    );
+    assert_eq!(auto_load(&config), ["savestate_auto_load = \"false\""]);
+
+    let scratch = root.path().join("b");
+    std::fs::create_dir(&scratch).unwrap();
+    let mut launch = test_launch(root.path(), &scratch, None);
+    launch.progress = Some(FinderProgress::State(mine.join("frogger.state3")));
+    let (config, _, _) = super::session::prepare(&launch).unwrap();
+    assert_eq!(
+        std::fs::read(scratch.join("states/frogger.state.auto")).unwrap(),
+        b"state bytes"
+    );
+    assert_eq!(auto_load(&config), ["savestate_auto_load = \"true\""]);
+    assert_eq!(std::fs::read_dir(scratch.join("saves")).unwrap().count(), 0);
+
+    // Refusals: a link, a file that is not a save, two saves of one kind.
+    std::os::unix::fs::symlink(mine.join("frogger.srm"), mine.join("linked.srm")).unwrap();
+    for (i, progress) in [
+        FinderProgress::Save(vec![mine.join("linked.srm")]),
+        FinderProgress::Save(vec![mine.join("frogger.state3")]),
+        FinderProgress::Save(vec![mine.join("frogger.srm"), mine.join("frogger.srm")]),
+        FinderProgress::Save(vec![]),
+        FinderProgress::State(mine.join("missing.state")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let scratch = root.path().join(format!("r{i}"));
+        std::fs::create_dir(&scratch).unwrap();
+        let mut launch = test_launch(root.path(), &scratch, None);
+        launch.progress = Some(progress.clone());
+        assert!(
+            matches!(
+                super::session::prepare(&launch),
+                Err(super::session::FinderStartError::Scratch(_))
+            ),
+            "{progress:?}"
+        );
+    }
+    // The player's files are exactly as they were.
+    let after: Vec<Vec<u8>> = ["frogger.srm", "frogger.rtc", "frogger.state3"]
+        .iter()
+        .map(|n| std::fs::read(mine.join(n)).unwrap())
+        .collect();
+    assert_eq!(before, after);
 }

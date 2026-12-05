@@ -20,6 +20,7 @@
 
 pub mod bulk;
 pub mod capability;
+pub mod component_install;
 pub mod cue_sheet;
 pub mod diagnose;
 pub mod disc_zip;
@@ -32,7 +33,7 @@ pub mod storage;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::prepared_copy_for_tests;
+pub(crate) use tests::{prepared_copy_for_tests, prepared_copy_with_source_for_tests};
 
 pub use bulk::{BulkCandidate, BulkItemPlan, BulkPlan, Queue, QueueState};
 pub use capability::{

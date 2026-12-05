@@ -806,6 +806,21 @@ impl Disks {
     }
     fn add(&self, n: u8) {
         fs::write(self.original(n), format!("original {n}")).unwrap();
+        self.take_in(n);
+    }
+    /// A disk put beside the game after its copy was made reaches the copy
+    /// only when the player adds it.
+    fn take_in(&self, n: u8) {
+        if n > 2 {
+            crate::launch::game_working_copy::take_in_disks(
+                &self.folders.copies,
+                "Commodore 64",
+                &self.original(1),
+                &|_| Ok(Vec::new()),
+                &[self.original(n)],
+            )
+            .unwrap();
+        }
     }
     /// Where the emulator reads and writes the disks, in order.
     fn play(&self) -> Vec<PathBuf> {
@@ -1057,6 +1072,7 @@ fn a_disk_with_the_bytes_of_one_that_is_backed_up_is_still_one_added_since() {
     let folder = g.kept(1).folder;
     let backup = back_up(&g.folders, &folder, &NoEmulator).unwrap().snapshot;
     fs::copy(g.original(2), g.original(3)).unwrap();
+    g.take_in(3);
     g.save("third");
     assert_eq!(left_as_they_are(&backup), ["Game (Disk 3).d64"]);
     let whole = to_restore(&g.folders, &backup, &NoEmulator).unwrap();
@@ -1144,6 +1160,31 @@ fn a_disk_copied_again_leaves_no_progress_behind() {
     // The same game in two places has one copy.
     assert_eq!(played(&g, &game), g.play());
     fs::write(&game, "copied better").unwrap();
+    // Not in the copy: refused, until the player adds it (owner 2026-12-03:
+    // through the one step that adds found disks, then played).
+    let mut arguments = vec![game.as_os_str().to_owned()];
+    let refused = crate::launch::game_working_copy::redirect_loose_disks(
+        &g.folders.copies,
+        &game,
+        &mut arguments,
+        &|_| Ok(Vec::new()),
+    );
+    assert_eq!(
+        refused.unwrap_err(),
+        crate::launch::game_working_copy::NOT_IN_COPY
+    );
+    let added = add_found_disks_with(
+        &g.folders,
+        &game,
+        "Commodore 64",
+        std::slice::from_ref(&game),
+        &|_| Vec::new(),
+        true,
+        &|_| Ok(Vec::new()),
+        &NoEmulator,
+    )
+    .unwrap();
+    assert_eq!(added.names(), ["Game (Disk 1).d64"]);
     let disks = played(&g, &game);
     let text: Vec<_> = disks
         .iter()
@@ -1209,7 +1250,7 @@ fn nothing_is_copied_while_the_game_runs() {
     let backup = back_up(&g.folders, &kept.folder, &NoEmulator)
         .unwrap()
         .snapshot;
-    // A disk added after the backup reaches the copy when the game is played.
+    // A disk added after the backup, by the player.
     g.add(3);
     g.save("second");
     assert_eq!(left_as_they_are(&backup), ["Game (Disk 3).d64"]);

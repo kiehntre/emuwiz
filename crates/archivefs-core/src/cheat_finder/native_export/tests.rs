@@ -6,6 +6,7 @@ fn gb(name: &str, kind: &str, address: u32, value: u32) -> SavedCheat {
     SavedCheat {
         id: SavedCheat::new_id().unwrap(),
         name: name.into(),
+        description: String::new(),
         stage: Stage::BehaviourVerified,
         evidence: "seen here".into(),
         profile: GAME_BOY_PROFILE.into(),
@@ -103,6 +104,24 @@ fn the_file_is_named_after_the_game_file_as_retroarch_looks_for_it() {
         cht_file_name(Path::new("/lib/gb/THE HUMANS.gb")).unwrap(),
         "THE HUMANS.cht"
     );
+    // Measured by CALIBURN on RetroArch 1.21.0 (2026-12-02): RetroArch
+    // removes the extension twice, so a dot in the game's name shortens
+    // the cheat file's name; a name with no other dot is unchanged.
+    for (game, cht) in [
+        ("Dr. Mario Jr. (USA).nds", "Dr. Mario Jr.cht"),
+        (
+            "New Super Mario Bros. (USA, Australia).nds",
+            "New Super Mario Bros.cht",
+        ),
+        ("sm64.v64", "sm64.cht"),
+        ("Tetris (World).gb", "Tetris (World).cht"),
+    ] {
+        assert_eq!(
+            cht_file_name(&Path::new("/lib").join(game)).unwrap(),
+            cht,
+            "{game}"
+        );
+    }
     assert!(cht_file_name(Path::new("/lib/gb/ odd.gb")).is_err());
     assert!(cht_file_name(Path::new("/lib/gb/odd\u{7}.gb")).is_err());
 }
@@ -481,6 +500,46 @@ fn the_core_ram_machines_use_retroarchs_offsets() {
     assert!(rule_for("spectrum-48k-fuse").is_none());
 }
 
+/// Stage B demo defect (2026-12-02): Play with cheats renders this file and
+/// hands it to the canonical cheat launch. Its entries are RetroArch memory
+/// cheats with no code, and the launch must accept them: every entry parses
+/// as selectable, without blocking warnings, and is rendered back enabled
+/// with its fields intact.
+#[test]
+fn every_rendered_cheat_is_a_selectable_retroarch_memory_cheat() {
+    use crate::patch_manager::{ChtInstallEntry, parse_cht_text, render_cht_file};
+    let text = render_cht(
+        gb_rule(),
+        &[
+            gb("Level time held", KIND_FREEZE, 0xcfe1, 2),
+            gb("Lives held", KIND_FREEZE, 0xcfe2, 9),
+        ],
+    );
+    let doc = parse_cht_text(&text).unwrap();
+    assert_eq!(doc.entries.len(), 2);
+    for entry in &doc.entries {
+        assert!(entry.is_memory_cheat(), "{entry:?}");
+        assert!(entry.is_selectable(), "{:?}", entry.warnings);
+        assert!(entry.warnings.is_empty(), "{:?}", entry.warnings);
+    }
+    let back = ChtInstallEntry::from_entry(&doc.entries[0], true).unwrap();
+    let out = render_cht_file(&[back], &[]);
+    for line in [
+        "cheat0_code = \"\"",
+        "cheat0_enable = true",
+        "cheat0_handler = \"1\"",
+        "cheat0_address = \"4065\"",
+        "cheat0_value = \"2\"",
+        "cheat0_memory_search_size = \"3\"",
+        "cheat0_cheat_type = \"1\"",
+    ] {
+        assert!(
+            out.lines().any(|l| l == line),
+            "{line} missing from:\n{out}"
+        );
+    }
+}
+
 /// CALIBURN: a cheat of several changes is one entry per change, named
 /// (1/n), from the gate's own run logic. The N64 (Swap32) places a 16-bit
 /// big-endian value as one little-endian entry at the run's lowest offset,
@@ -534,7 +593,11 @@ fn each_change_is_one_entry_placed_by_the_gates_run_logic() {
         value: 0x1234,
     }];
     let snes = rule_for("snes-snes9x").unwrap();
-    assert!(place(snes, &c, true).unwrap_err().contains("wider"));
+    assert!(
+        place(snes, &c, true, Use::Folder)
+            .unwrap_err()
+            .contains("wider")
+    );
     assert!(cht_writes(snes, &c).is_err());
     let mut md = c.clone();
     md.profile = "mega-drive-genesis-plus-gx".into();
@@ -545,7 +608,7 @@ fn each_change_is_one_entry_placed_by_the_gates_run_logic() {
         value: 0x1234,
     };
     let md_rule = rule_for("mega-drive-genesis-plus-gx").unwrap();
-    assert!(place(md_rule, &md, true).is_err());
+    assert!(place(md_rule, &md, true, Use::Folder).is_err());
     // Unaligned: refused, never split.
     n64.more[0].address = 0x33_B219;
     assert!(cht_writes(rule, &n64).is_err());
@@ -633,4 +696,42 @@ fn large_n64_and_ds_cartridges_are_judged_by_header_and_size() {
     let mut m = vec![0u8; 0x200];
     m[0x100..0x110].copy_from_slice(b"SEGA GENESIS    ");
     assert!(!md.allows(&sparse("a.md", &m, 16 << 20)));
+}
+
+/// Review of #715 (condition 2): work RAM bank 1 is writable in the finder
+/// (with the measured map) but never gets a .cht address, at either edge;
+/// bank 0's edges still do.
+#[test]
+fn game_boy_bank_1_never_gets_a_cht_address() {
+    let rule = gb_rule();
+    assert_eq!(rule.cht_address(0xD000), None);
+    assert_eq!(rule.cht_address(0xD348), None);
+    assert_eq!(rule.cht_address(0xDFFF), None);
+    assert_eq!(rule.cht_address(0xC000), Some(0));
+    assert_eq!(rule.cht_address(0xCFFF), Some(0xFFF));
+    for address in [0xD000, 0xDFFF] {
+        let chosen = choose(rule, &[gb("Money", KIND_FREEZE, address, 0x99)], core());
+        assert!(chosen.included.is_empty(), "{address:#x}");
+        assert!(
+            chosen.left_out[0].1.contains("outside the work RAM"),
+            "{address:#x}"
+        );
+    }
+}
+
+#[test]
+fn play_with_cheats_places_bank_1_written_off_for_the_launch_check() {
+    let rule = gb_rule();
+    assert_eq!(rule.cht_address_in(0xD348, Use::Play), Some(0x1348));
+    assert_eq!(rule.cht_address_in(0xE000, Use::Play), None);
+    let money = gb("Money", KIND_FREEZE, 0xD348, 0x99);
+    let lives = gb("Lives", KIND_FREEZE, 0xC100, 9);
+    let chosen = choose_in(rule, &[money.clone(), lives.clone()], core(), Use::Play);
+    assert_eq!(chosen.included.len(), 2, "{:?}", chosen.left_out);
+    let writes = cht_writes_in(rule, &money, Use::Play).unwrap();
+    assert_eq!(gb_bank1_wires(rule, &writes), vec![0x1348]);
+    let writes = cht_writes_in(rule, &lives, Use::Play).unwrap();
+    assert!(gb_bank1_wires(rule, &writes).is_empty());
+    // RetroArch's own cheat folder still never gets it.
+    assert!(choose(rule, &[money], core()).included.is_empty());
 }

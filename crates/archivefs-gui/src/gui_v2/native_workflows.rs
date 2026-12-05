@@ -10,6 +10,7 @@ pub(super) mod native_romm;
 mod interrupted_installs;
 #[cfg(test)]
 mod interrupted_installs_tests;
+mod save_choice;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "native_workflows/cemu_stop_tests.rs"]
@@ -79,6 +80,9 @@ pub(super) struct NativeWorkflows {
     readiness_job: Option<u64>,
     setup_job: Option<u64>,
     launch_job: Option<u64>,
+    /// Whether this launch's failed cheat tracking is already in Activity
+    /// (once per launch; owner 2026-12-03).
+    launch_tracking_reported: bool,
     launch_game_at_start: Option<i64>,
     /// The file the launch in progress was started from.
     launch_played: Option<PathBuf>,
@@ -89,6 +93,15 @@ pub(super) struct NativeWorkflows {
     /// Offers Play for this game whatever its checks say.
     #[cfg(test)]
     pub(super) offer_play_for_test: Option<i64>,
+    /// Whether the last Launch page drawn had its launch panel enabled.
+    #[cfg(test)]
+    pub(super) launch_panel_enabled: Option<bool>,
+    /// Draws a stand-in launch button inside the launch panel.
+    #[cfg(test)]
+    pub(super) launch_test_button: bool,
+    /// How often that stand-in was pressed through to a launch.
+    #[cfg(test)]
+    pub(super) test_launches: usize,
     /// What the readiness checks answer for the drawn pages, in place of
     /// scanning emulators this test does not have. Play itself still builds
     /// its own input.
@@ -120,8 +133,15 @@ pub(super) struct NativeWorkflows {
     play_asked: Option<(i64, std::time::Instant)>,
     /// The last answer to Play was that its BIOS check is still running.
     waiting_for_bios: bool,
+    /// The save check of the current Play press (see `save_choice`).
+    save_check: Option<save_choice::SaveCheck>,
+    /// A Play waiting for the person to choose a save.
+    save_choice: Option<save_choice::SaveChoice>,
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
+    /// Stage B: the next Play is plain, without the cheats ("Play without
+    /// cheats"). Consumed by that Play.
+    plain_next: bool,
     /// A Play that waited on its card was refused: its game, and the pass.
     card_play_refused: Option<(i64, u64)>,
     /// Scan history read straight from the library database on a background
@@ -130,6 +150,21 @@ pub(super) struct NativeWorkflows {
     saved_source_history: SavedSourceHistory,
     /// The last "can a launch request be built" answer, for the game shown.
     route_truth: std::cell::RefCell<launch_readiness_summary::route_truth::RouteCache>,
+    /// Whether the shown game's storage is delivering its file right now.
+    /// Boxed: `App` holds this state inline, and every byte here is on the
+    /// stack of each frame that moves an `App` (a GUI test overflowed).
+    source_check:
+        Box<std::cell::RefCell<launch_readiness_summary::source_availability::SourceCheck>>,
+    /// The last answer to Play was that its storage check is still running.
+    waiting_for_source: bool,
+    /// The last Play was refused because its storage is not delivering the
+    /// file: the card says so, and the Launch page is not opened for it.
+    source_refused: bool,
+    /// A press on the Launch page's launch panel waiting for the storage
+    /// answer Play would take, and when it was pressed.
+    launch_press: Option<std::time::Instant>,
+    /// Where the launch panel was last drawn.
+    launch_panel_rect: Option<egui::Rect>,
     /// The launch input the pages are drawing. Never read by Play or any
     /// other action; see [`launch_input_memo`].
     launch_input_memo: launch_input_memo::LaunchInputMemo,
@@ -630,12 +665,21 @@ impl NativeWorkflows {
             readiness_job: None,
             setup_job: None,
             launch_job: None,
+            launch_tracking_reported: false,
             launch_game_at_start: None,
             launch_played: None,
             launches_finished: 0,
             launch_was_active: false,
             #[cfg(test)]
             offer_play_for_test: None,
+            #[cfg(test)]
+            launch_panel_enabled: None,
+            #[cfg(test)]
+            launch_test_button: false,
+            #[cfg(test)]
+            test_launches: 0,
+            launch_press: None,
+            launch_panel_rect: None,
             #[cfg(test)]
             shown_input_for_test: None,
             launch_kind: None,
@@ -648,10 +692,16 @@ impl NativeWorkflows {
             pending_on_card: false,
             play_asked: None,
             waiting_for_bios: false,
+            save_check: None,
+            save_choice: None,
             play_check_failed: None,
+            plain_next: false,
             card_play_refused: None,
             saved_source_history: SavedSourceHistory::default(),
             route_truth: Default::default(),
+            source_check: Default::default(),
+            waiting_for_source: false,
+            source_refused: false,
             launch_input_memo: Default::default(),
             context: context.clone(),
             environment_heavy: Default::default(),
@@ -688,6 +738,7 @@ impl NativeWorkflows {
     }
 
     pub(super) fn poll(&mut self, context: &egui::Context, activity: &mut Activity) {
+        self.show_save_choice(context);
         self.scummvm_trainer.poll();
         self.poll_texture_jobs(context);
         self.poll_cheat_catalogues(context);
@@ -737,6 +788,7 @@ impl NativeWorkflows {
                 Route::Section(super::routes::Section::Emulators),
                 false,
             );
+            activity.not_library_work(job);
             activity.start(job);
             self.setup_job = Some(job);
         } else if !checking_setup && let Some(job) = self.setup_job.take() {
@@ -765,6 +817,7 @@ impl NativeWorkflows {
             let job = activity.queue("Launching game", self.selected_route(), false);
             activity.start(job);
             self.launch_job = Some(job);
+            self.launch_tracking_reported = false;
         } else if !active
             && self.launch_was_active
             && let Some(job) = self.launch_job.take()
@@ -791,6 +844,30 @@ impl NativeWorkflows {
             self.launch_kind = None;
         }
         self.launch_was_active = active;
+        self.observe_cheat_tracking(activity);
+    }
+
+    /// Owner 2026-12-03: Play with cheats tracking that applies but could not
+    /// be verified needs attention in Activity, as soon as it is known (the
+    /// game keeps running). Unsupported tracking is information only and is
+    /// shown on Game Details, never as needing attention.
+    fn observe_cheat_tracking(&mut self, activity: &mut Activity) {
+        if self.launch_tracking_reported || !matches!(self.launch_kind, Some(LaunchKind::RetroArch))
+        {
+            return;
+        }
+        if let Some(note) = self.app.launch_retroarch.tracked_cheat_tracking_warning() {
+            self.launch_tracking_reported = true;
+            if note.attention {
+                let job = activity.queue("Cheat tracking", self.selected_route(), false);
+                activity.start(job);
+                activity.finish(
+                    job,
+                    "Saves from this session are not recorded as made with cheats.".into(),
+                    Some(note.text),
+                );
+            }
+        }
     }
 
     /// How many launches have finished since EmuWiz started.
@@ -984,6 +1061,23 @@ impl NativeWorkflows {
         self.pending_on_card = false;
         self.continue_pending_play(ui.ctx(), game_id);
         let play_waiting = self.play_pending() == Some(game_id);
+        // The panel's own launch buttons start a game without Play: they are
+        // held to the same storage answer.
+        let press = ui.input(|input| {
+            let in_panel = self
+                .launch_panel_rect
+                .zip(input.pointer.interact_pos())
+                .is_some_and(|(panel, at)| panel.contains(at));
+            if input.pointer.primary_pressed() && in_panel {
+                LaunchPress::Pointer
+            } else if input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space) {
+                LaunchPress::Key
+            } else {
+                LaunchPress::None
+            }
+        });
+        let source = self.launch_page_source(path, press);
+        let mut recheck_source = false;
 
         let (recovery_route, retry_readiness) = launch_scroll(ui, game_id, |ui| {
             ui.label("Choose an emulator, review its readiness, then launch. EmuWiz will refuse unsafe or incomplete media.");
@@ -1015,6 +1109,34 @@ impl NativeWorkflows {
                 self.app.launch_standalone.show_cemu_lifecycle(ui);
                 self.app.launch_retroarch.show_stop_control(ui);
             }
+            match &source {
+                LaunchPageSource::Open => {}
+                LaunchPageSource::Checking => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(CHECKING_SOURCE);
+                    });
+                }
+                LaunchPageSource::Refused(result) => {
+                    let (headline, explanation) =
+                        launch_readiness_summary::source_availability::refusal(result.availability);
+                    crate::ui::components::banner(
+                        ui,
+                        headline,
+                        explanation,
+                        crate::ui::components::StatusTone::Warning,
+                    );
+                    ui.label(result.detail.as_str());
+                    recheck_source = ui
+                        .add_enabled(!launch_active, egui::Button::new(CHECK_SOURCE_AGAIN))
+                        .clicked();
+                }
+            }
+            let panel_enabled = !launch_active && source == LaunchPageSource::Open;
+            #[cfg(test)]
+            {
+                self.launch_panel_enabled = Some(panel_enabled);
+            }
             // A readable but invalid file produces unresolved evidence, not
             // a worker error. Let a repaired file use the same bounded retry.
             let retry_readiness = (readiness_error.is_some()
@@ -1024,20 +1146,25 @@ impl NativeWorkflows {
                 && ui
                     .add_enabled(!launch_active, egui::Button::new("Retry readiness check"))
                     .clicked();
-            let action = ui
-                .add_enabled_ui(!launch_active, |ui| {
-                    launch_readiness_page::show_launch_readiness_panel(
-                        ui,
-                        &input,
-                        &mut self.app.launch_retroarch,
-                        &mut self.app.launch_dolphin,
-                        &mut self.app.launch_pcsx2,
-                        &mut self.app.launch_standalone,
-                        &mut self.app.launch_amiga_whdload,
-                        &self.app.emulator_readiness.launch_choices,
-                    )
-                })
-                .inner;
+            let panel = ui.add_enabled_ui(panel_enabled, |ui| {
+                let action = launch_readiness_page::show_launch_readiness_panel(
+                    ui,
+                    &input,
+                    &mut self.app.launch_retroarch,
+                    &mut self.app.launch_dolphin,
+                    &mut self.app.launch_pcsx2,
+                    &mut self.app.launch_standalone,
+                    &mut self.app.launch_amiga_whdload,
+                    &self.app.emulator_readiness.launch_choices,
+                );
+                #[cfg(test)]
+                if self.launch_test_button && ui.button(TEST_LAUNCH).clicked() {
+                    self.test_launches += 1;
+                }
+                action
+            });
+            self.launch_panel_rect = Some(panel.response.rect);
+            let action = panel.inner;
             // An explicit emulator choice is saved (or held for once); the
             // next frame's readiness input is rebuilt from it.
             if let Some(launch_readiness_page::LaunchReadinessPageAction::LaunchChoice(choice)) =
@@ -1244,6 +1371,9 @@ impl NativeWorkflows {
         }
         if retry_readiness {
             self.recheck_readiness_in_place(ui.ctx());
+        }
+        if recheck_source {
+            self.source_check.borrow_mut().forget();
         }
         self.observe_launch_activity(activity);
         recovery_route
@@ -1510,6 +1640,7 @@ impl NativeWorkflows {
             &launch_readiness_summary::host_flatpak_graphics(),
         );
         launch_readiness_summary::note_known_unplayable(&mut summary, path);
+        self.note_source_availability(&mut summary, path, Some(context));
         if catalogue_verified {
             launch_readiness_summary::note_catalogue_verified(&mut summary);
         }
@@ -1517,6 +1648,7 @@ impl NativeWorkflows {
             summary.warnings.insert(0, CHECKING_BIOS.into());
         }
         summary.attempt = self.launch_attempts.for_game(game_id).cloned();
+        summary.cheat_notes = self.app.launch_retroarch.cheat_notes_for_content(path);
         (summary, input)
     }
 
@@ -1527,6 +1659,9 @@ impl NativeWorkflows {
         action: ReadinessAction,
         game_id: i64,
     ) -> Option<Route> {
+        if action == ReadinessAction::PlayWithoutCheats {
+            return self.play_without_cheats(context, game_id);
+        }
         if action == ReadinessAction::RecheckReadiness {
             self.recheck_readiness_in_place(context);
         }
@@ -1545,21 +1680,49 @@ impl NativeWorkflows {
             self.pending_on_card = false;
             self.play_asked = Some((game_id, std::time::Instant::now()));
             self.play_check_failed = None;
+            self.source_refused = false;
             match self.try_play(game_id) {
                 PlayOutcome::Started => {
                     self.pending_play = None;
                     return None;
                 }
-                // Only the BIOS check is unfinished: wait where it was pressed.
-                PlayOutcome::Waiting if self.play_waits_for_bios() => {
+                // Only the storage check, the BIOS check or the save question
+                // is unfinished: wait where it was pressed.
+                PlayOutcome::Waiting
+                    if self.play_waits_for_source()
+                        || self.play_waits_for_bios()
+                        || self.play_waits_for_save() =>
+                {
                     self.pending_on_card = true;
                     context.request_repaint_after(PLAY_WAIT_REPAINT);
+                    return None;
+                }
+                // The storage is not delivering the file: the card it was
+                // pressed on says so and offers the retry.
+                PlayOutcome::Blocked if std::mem::take(&mut self.source_refused) => {
+                    self.pending_play = None;
                     return None;
                 }
                 PlayOutcome::Waiting | PlayOutcome::Blocked => {}
             }
         }
         route_for_action(action, game_id)
+    }
+
+    /// Stage B: Play once without the cheats turned on in Game Details
+    /// (offered when the saves cannot be protected or the cheats not used).
+    pub(super) fn play_without_cheats(
+        &mut self,
+        context: &egui::Context,
+        game_id: i64,
+    ) -> Option<Route> {
+        self.plain_next = true;
+        let route = self.readiness_action_route(context, ReadinessAction::Play, game_id);
+        if self.pending_play.is_none() {
+            // Started, or nothing will start: never a plain Play by surprise.
+            self.plain_next = false;
+        }
+        route
     }
 
     /// Whether the checks for exactly this game, the one selected, have passed,
@@ -1595,6 +1758,11 @@ impl NativeWorkflows {
             _ => std::time::Instant::now(),
         };
         self.play_asked = Some((game_id, asked));
+        // Before anything of the game is read: a file its storage lists but
+        // no longer delivers would hang every later step.
+        if let Some(outcome) = self.source_gate(asked) {
+            return outcome;
+        }
         let (input, firmware) = self.play_input(asked);
         self.waiting_for_bios = false;
         match firmware {
@@ -1611,7 +1779,24 @@ impl NativeWorkflows {
         }
         match launch_readiness_page::gamer_play_action(&input) {
             GamerPlayAction::Launch(request) => {
+                // The save beside the game moved on: the person chooses first.
+                let context = self.context.clone();
+                if !self.save_choice_clear(&context, game_id, asked, &request) {
+                    return PlayOutcome::Waiting;
+                }
                 self.play_asked = None;
+                // Stage B: cheats turned on for this game in Game Details:
+                // the canonical cheat launch with the person's own RetroArch
+                // settings; never after "Play without cheats".
+                let plain = std::mem::take(&mut self.plain_next);
+                if !plain
+                    && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, None) = &*request
+                    && launch_readiness_page::library_cheats::has_cheats_on(r)
+                {
+                    self.app.launch_retroarch.start_library_cheats(r.clone());
+                    self.app.launch_system_trial = None;
+                    return PlayOutcome::Started;
+                }
                 request.start(
                     &mut self.app.launch_retroarch,
                     &mut self.app.launch_dolphin,
@@ -1674,7 +1859,9 @@ impl NativeWorkflows {
         if !self.pending_on_card || self.play_pending() != Some(game_id) {
             return;
         }
-        if self.continue_pending_play(context, game_id) == Some(PlayOutcome::Blocked) {
+        if self.continue_pending_play(context, game_id) == Some(PlayOutcome::Blocked)
+            && !std::mem::take(&mut self.source_refused)
+        {
             self.card_play_refused = Some((game_id, context.cumulative_pass_nr()));
         }
         if self.pending_play.is_none() {
@@ -1785,7 +1972,97 @@ impl NativeWorkflows {
             &launch_readiness_summary::host_flatpak_graphics(),
         );
         launch_readiness_summary::note_known_unplayable(&mut summary, path);
+        self.note_source_availability(&mut summary, path, repaint);
         Some(summary)
+    }
+
+    /// Play is offered only once the game's storage has answered that it is
+    /// delivering the file (asked off this thread, with a deadline).
+    fn note_source_availability(
+        &self,
+        summary: &mut launch_readiness_summary::GameReadinessSummary,
+        path: &Path,
+        repaint: Option<&egui::Context>,
+    ) {
+        use launch_readiness_summary::source_availability::{Answer, apply, apply_pending};
+        match self.source_check.borrow_mut().poll(path, repaint) {
+            Answer::Known(result) => apply(summary, &result),
+            Answer::Pending => apply_pending(summary),
+        }
+    }
+
+    /// The storage answer a Play pressed at `asked` may start on.
+    fn source_gate(&mut self, asked: std::time::Instant) -> Option<PlayOutcome> {
+        use launch_readiness_summary::source_availability::Answer;
+        self.waiting_for_source = false;
+        let path = self.selected.clone()?;
+        let answer = self
+            .source_check
+            .borrow_mut()
+            .fresh_for_play(&path, asked, &self.context);
+        match answer {
+            Answer::Pending => {
+                self.waiting_for_source = true;
+                Some(PlayOutcome::Waiting)
+            }
+            Answer::Known(result) if !result.availability.playable() => {
+                self.play_asked = None;
+                self.source_refused = true;
+                Some(PlayOutcome::Blocked)
+            }
+            Answer::Known(_) => None,
+        }
+    }
+
+    /// What the Launch page's own launch buttons may do now. Their answer
+    /// is asked for once per look and kept, never refreshed by the page
+    /// being shown: the panel stays on the last playable answer. A press on
+    /// it is held to Play's rule (an answer from no earlier than shortly
+    /// before the press): an older one is asked again and the launch goes
+    /// ahead on its release once the storage has answered. A pointer press
+    /// launches only on its release, so the panel stays on in the frame of
+    /// the press; a key launches at once, so with an old answer that key
+    /// press only asks, and the person presses again once it is answered.
+    /// A refusal stays until the person asks again.
+    pub(super) fn launch_page_source(
+        &mut self,
+        path: &Path,
+        press: LaunchPress,
+    ) -> LaunchPageSource {
+        use launch_readiness_summary::source_availability::Answer;
+        let mut check = self.source_check.borrow_mut();
+        match check.poll(path, Some(&self.context)) {
+            Answer::Pending => return LaunchPageSource::Checking,
+            Answer::Known(result) if !result.availability.playable() => {
+                self.launch_press = None;
+                return LaunchPageSource::Refused(result);
+            }
+            Answer::Known(_) => {}
+        }
+        if press != LaunchPress::None && self.launch_press.is_none() {
+            self.launch_press = Some(std::time::Instant::now());
+        }
+        let Some(asked) = self.launch_press else {
+            return LaunchPageSource::Open;
+        };
+        // The same freshness rule, and the same check, as Play's gate.
+        match check.fresh_for_play(path, asked, &self.context) {
+            Answer::Known(result) if result.availability.playable() => {
+                self.launch_press = None;
+                LaunchPageSource::Open
+            }
+            Answer::Known(result) => {
+                self.launch_press = None;
+                LaunchPageSource::Refused(result)
+            }
+            Answer::Pending if press == LaunchPress::Pointer => LaunchPageSource::Open,
+            Answer::Pending => LaunchPageSource::Checking,
+        }
+    }
+
+    /// Only a running storage check keeps the pending Play waiting.
+    pub(super) fn play_waits_for_source(&self) -> bool {
+        self.pending_play.is_some() && self.waiting_for_source
     }
 
     /// Ready only when a launch request can be built (cached per game).
@@ -4549,6 +4826,8 @@ impl NativeWorkflows {
         crate::arcade_mame_probe::invalidate_path(&path);
         crate::emulator_setup::media_checks::retry(&path);
         self.launch_input_memo.forget();
+        // ... and asks the game's storage again.
+        self.source_check.borrow_mut().forget();
         // ... and has the BIOS answers the card shows verified again.
         self.app.emulator_readiness.pcsx2_bios_cache.verify_again();
         self.app
@@ -4884,7 +5163,35 @@ impl NativeWorkflows {
         self.launch_attempts.for_game(game)
     }
 
-    fn launch_active(&self) -> bool {
+    /// The RetroArch settings and core Play would start the game shown with,
+    /// where the launch planner has settled on one.
+    pub(super) fn selected_retroarch_core(
+        &self,
+        game_id: i64,
+        path: &Path,
+    ) -> Option<(
+        archivefs_core::emulator_environment::retroarch::ProfileRef,
+        String,
+    )> {
+        if self.selected_game != Some(game_id)
+            || self.selected.as_deref() != Some(path)
+            || self.readiness_error().is_some()
+        {
+            return None;
+        }
+        let input = self.shown_launch_input().input;
+        let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = &*input else {
+            return None;
+        };
+        match &launch_readiness_summary::selected_candidate(plan)?.target {
+            archivefs_core::launch::LaunchTarget::RetroArchCore {
+                profile, core_stem, ..
+            } => Some((*profile, core_stem.clone())),
+            _ => None,
+        }
+    }
+
+    pub(super) fn launch_active(&self) -> bool {
         self.app.launch_retroarch.is_active()
             || self.app.launch_dolphin.is_active()
             || self.app.launch_pcsx2.is_active()
@@ -5047,6 +5354,9 @@ mod launch_recovery_tests;
 #[cfg(test)]
 #[path = "native_workflows/saved_sources_tests.rs"]
 mod saved_sources_tests;
+#[cfg(test)]
+#[path = "native_workflows/source_availability_tests.rs"]
+mod source_availability_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6197,6 +6507,37 @@ fn saved_sources_from(
     })
 }
 
+/// What the person did to the Launch page's launch panel this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LaunchPress {
+    None,
+    /// A pointer pressed on the panel: its launch, if any, is on release.
+    Pointer,
+    /// Enter or Space: a focused button launches at once.
+    Key,
+}
+
+/// The stand-in launch button tests press.
+#[cfg(test)]
+pub(super) const TEST_LAUNCH: &str = "Stand-in launch";
+
+/// The Launch page's buttons and the game's storage answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LaunchPageSource {
+    /// Answered, fresh enough for Play: the buttons are enabled.
+    Open,
+    /// Asked, no answer yet: the buttons wait.
+    Checking,
+    /// Not delivering, or not checked: the buttons stay off.
+    Refused(archivefs_core::source_availability::ProbeResult),
+}
+
+/// Shown while the Launch page waits for the game's storage to answer.
+const CHECKING_SOURCE: &str = "Checking that this game's storage is delivering the file. Launching is off until it answers, a few seconds at most.";
+
+/// Asks the game's storage again from the Launch page.
+const CHECK_SOURCE_AGAIN: &str = "Check the storage again";
+
 /// Shown while only the BIOS check keeps Play waiting.
 const CHECKING_BIOS: &str =
     "Checking the BIOS file. The game starts by itself when the check passes.";
@@ -6237,12 +6578,13 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::RecheckReadiness | ReadinessAction::LookUpOnline => None,
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),
         ReadinessAction::OpenActivity => Some(Route::Section(Section::Activity)),
-        ReadinessAction::Play | ReadinessAction::ChooseEmulator | ReadinessAction::TryAnyway => {
-            Some(Route::Task {
-                section: Section::Launch,
-                game: game_id,
-            })
-        }
+        ReadinessAction::Play
+        | ReadinessAction::PlayWithoutCheats
+        | ReadinessAction::ChooseEmulator
+        | ReadinessAction::TryAnyway => Some(Route::Task {
+            section: Section::Launch,
+            game: game_id,
+        }),
         ReadinessAction::SetUpEmulator => Some(Route::Section(Section::Emulators)),
         ReadinessAction::CheckFirmware => Some(Route::Section(Section::Firmware)),
         ReadinessAction::ReviewIdentity

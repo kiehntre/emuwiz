@@ -18,10 +18,11 @@ use archivefs_core::cheat_finder::finder::{
 use archivefs_core::cheat_finder::leftovers::{list_leftovers, remove_leftover};
 use archivefs_core::cheat_finder::profiles::{self, Basis, Measured, Profile};
 use archivefs_core::cheat_finder::retroarch_stdin::FinderEnvironment;
+use archivefs_core::cheat_finder::retroarch_stdin::session::FinderProgress;
 use archivefs_core::cheat_finder::scratch_cleanup::Discard;
 use archivefs_core::cheat_finder::script::{Command, parse_line, parse_script};
 
-const USAGE: &str = "\
+pub(crate) const USAGE: &str = "\
 emuwiz-cli cheat-finder <command>
 
   profiles [--json]                       the machines and cores the finder knows
@@ -42,6 +43,10 @@ Options for probe and find:
   --core <file>          default /usr/lib/x86_64-linux-gnu/libretro/<core>.so
   --seed-config <file>   a RetroArch config to copy settings from (only read)
   --firmware <file>      a firmware file to copy into scratch (repeatable)
+  --from-save <file>     start from a copy of your save (.srm, and the .rtc beside
+                         it; repeatable); your file is only read
+  --from-state <file>    start from a copy of one RetroArch save state for this game
+                         and core, loaded as the game starts; only read
   --scratch-parent <dir> where the session folder goes (default: the EmuWiz cache)
   --blind                diagnostic: use no frame counter, so steps are unverified
 
@@ -78,6 +83,7 @@ pub(crate) enum Parsed {
         firmware: Vec<PathBuf>,
         scratch_parent: Option<PathBuf>,
         blind: bool,
+        progress: Option<FinderProgress>,
     },
 }
 
@@ -100,6 +106,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut core = None;
     let mut seed_config = None;
     let mut firmware = Vec::new();
+    let mut from_save = Vec::new();
+    let mut from_state = None;
     let mut scratch_parent = None;
     let mut remove = None;
     let mut token = None;
@@ -134,6 +142,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
             "--seed-config" => seed_config = Some(absolute(&value("--seed-config")?)),
             "--firmware" => firmware.push(absolute(&value("--firmware")?)),
             "--scratch-parent" => scratch_parent = Some(absolute(&value("--scratch-parent")?)),
+            "--from-save" => from_save.push(absolute(&value("--from-save")?)),
+            "--from-state" => from_state = Some(absolute(&value("--from-state")?)),
             "--remove" => remove = Some(value("--remove")?),
             "--token" => token = Some(value("--token")?),
             other if other.starts_with('-') => {
@@ -168,6 +178,14 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
     if mode == Mode::Probe && script.is_some() {
         return Err("--script is for find".into());
     }
+    let progress = match (from_save.is_empty(), from_state) {
+        (true, None) => None,
+        (false, None) => Some(FinderProgress::Save(from_save)),
+        (true, Some(state)) => Some(FinderProgress::State(state)),
+        (false, Some(_)) => {
+            return Err("start from a save or from a state, not both".into());
+        }
+    };
     Ok(Parsed::Run {
         mode,
         profile: profile.ok_or("--profile is required")?,
@@ -180,6 +198,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
         firmware,
         scratch_parent,
         blind,
+        progress,
     })
 }
 
@@ -334,6 +353,7 @@ pub fn run(args: Vec<String>) -> Outcome {
         firmware,
         parent,
         blind,
+        progress,
     ) = match parsed {
         Parsed::Help => {
             println!("{USAGE}");
@@ -360,6 +380,7 @@ pub fn run(args: Vec<String>) -> Outcome {
             firmware,
             scratch_parent,
             blind,
+            progress,
         } => (
             mode,
             profile,
@@ -372,6 +393,7 @@ pub fn run(args: Vec<String>) -> Outcome {
             firmware,
             scratch_parent,
             blind,
+            progress,
         ),
     };
     // A bad script is refused before anything starts.
@@ -413,6 +435,7 @@ pub fn run(args: Vec<String>) -> Outcome {
         diagnostics: log::log_enabled!(log::Level::Debug),
         // Kept on disk whenever a session fails (the closing says where).
         kept_logs: archivefs_core::cheat_finder::kept_log::default_kept_logs_dir(),
+        progress,
     }) {
         Ok(r) => r,
         Err(f) => {
@@ -815,6 +838,45 @@ mod tests {
             p(&["poke"])
                 .unwrap_err()
                 .contains("unknown cheat-finder command")
+        );
+    }
+
+    /// Owner 2026-12-02: a finder session can start from the player's own
+    /// save or state; a new game is the default, and both at once is refused.
+    #[test]
+    fn a_session_starts_from_a_save_a_state_or_a_new_game() {
+        let base = [
+            "find",
+            "--profile",
+            "game-boy-gambatte",
+            "--content",
+            "/g/red.gb",
+        ];
+        let progress = |extra: &[&str]| {
+            let mut all = base.to_vec();
+            all.extend_from_slice(extra);
+            match p(&all) {
+                Ok(Parsed::Run { progress, .. }) => Ok(progress),
+                Ok(other) => panic!("{other:?}"),
+                Err(e) => Err(e),
+            }
+        };
+        assert_eq!(progress(&[]), Ok(None));
+        assert_eq!(
+            progress(&["--from-save", "/s/red.srm", "--from-save", "/s/red.rtc"]),
+            Ok(Some(FinderProgress::Save(vec![
+                PathBuf::from("/s/red.srm"),
+                PathBuf::from("/s/red.rtc")
+            ])))
+        );
+        assert_eq!(
+            progress(&["--from-state", "/s/red.state1"]),
+            Ok(Some(FinderProgress::State(PathBuf::from("/s/red.state1"))))
+        );
+        assert!(
+            progress(&["--from-save", "/s/red.srm", "--from-state", "/s/red.state"])
+                .unwrap_err()
+                .contains("not both")
         );
     }
 

@@ -768,6 +768,32 @@ fn blockers_of_one_cause_share_one_finding_and_the_exact_words_win_in_either_ord
     }
 }
 
+/// Stage B demo defect (2026-12-02): a refused Play with cheats read as
+/// "The emulator could not be started" with Set up emulator, though nothing
+/// was wrong with the emulator. It now says EmuWiz stopped before starting
+/// and offers Play without cheats.
+#[test]
+fn a_refused_cheat_launch_offers_play_without_cheats() {
+    let technical = "RetroArch was not started: 0 of 1 cheats could be prepared";
+    let attempt = Attempt::CouldNotStart {
+        cause: classify_start_failure(technical),
+        reason: String::new(),
+        technical: technical.into(),
+    };
+    assert_eq!(attempt.title(), "Play with cheats did not start.");
+    assert!(attempt.why().contains("nothing ran"));
+    assert_eq!(attempt.fix(), ReadinessAction::PlayWithoutCheats);
+    assert_eq!(attempt.hint(), None);
+    assert_eq!(attempt.technical(), technical);
+    // An ordinary failed start is unchanged.
+    let other = Attempt::CouldNotStart {
+        cause: classify_start_failure("NotFound"),
+        reason: String::new(),
+        technical: "NotFound".into(),
+    };
+    assert_eq!(other.fix(), ReadinessAction::SetUpEmulator);
+}
+
 #[test]
 fn a_missing_retroarch_core_is_named_and_keeps_its_fix() {
     use archivefs_core::emulator_environment::retroarch::{ProfileKind, ProfileRef, ProfileScope};

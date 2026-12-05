@@ -296,6 +296,17 @@ impl State {
                         &preview.source,
                         &preview.destination,
                     ));
+                    // What RomM is predicted to do (its imported records;
+                    // nothing is sent to RomM).
+                    if let Some(cache) =
+                        archivefs_core::dat::rom_organisation::playlist_follow::romm_cache()
+                    {
+                        preview.notes.extend(romm_note(
+                            &cache,
+                            &preview.source,
+                            &preview.destination,
+                        ));
+                    }
                 }
                 preview
             });
@@ -587,6 +598,24 @@ pub(super) fn artwork_note(
         &moves,
     );
     artwork_preview_line(&plan)
+}
+
+/// The preview line saying what RomM is predicted to do with the game's
+/// entry, from EmuWiz's last import of RomM's records. `None` when RomM does
+/// not list the game. Always labelled as a prediction.
+pub(super) fn romm_note(
+    cache: &archivefs_core::identity_source::cache::IdentityCache,
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> Option<String> {
+    use archivefs_core::identity_source::romm::continuity;
+    let moves =
+        std::collections::BTreeMap::from([(source.to_path_buf(), destination.to_path_buf())]);
+    let prediction = continuity::predict(cache, &moves).into_iter().next()?;
+    Some(format!(
+        "{}. History confirms it after the next import of RomM's records; Undo is predicted the same way.",
+        continuity::prediction_line(&prediction)
+    ))
 }
 
 /// [`artwork_note`]'s wording for one plan.

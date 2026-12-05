@@ -68,6 +68,11 @@ pub(super) fn load(
                     .flatten()
                     .filter_map(|entry| entry.sha1.clone())
                     .collect(),
+                catalogue_names: verified
+                    .into_iter()
+                    .flatten()
+                    .map(|entry| entry.game_name.clone())
+                    .collect(),
             }
         })
         .collect();
@@ -197,6 +202,8 @@ pub(super) enum Change {
     UndoSeparation(String),
     /// Forget one (decision id, IGDB id): suggestions may come back.
     SuggestAgain(String, String),
+    /// "Not the same game", said to a suggestion.
+    Reject(Box<NewGroup>),
 }
 
 impl State {
@@ -228,6 +235,7 @@ impl State {
                 Change::Order(order) => systems::set_system_order_at(&path, &order),
                 Change::UndoSeparation(id) => systems::undo_separation_at(&path, &id),
                 Change::SuggestAgain(id, igdb) => systems::suggest_again_at(&path, &id, &igdb),
+                Change::Reject(suggestion) => systems::reject_at(&path, &suggestion),
             });
             let outcome = saved.map(|saved: Saved| {
                 let updated = current.rebuilt(&index, &saved.systems);
@@ -264,16 +272,13 @@ impl State {
     }
 }
 
+/// Shown where no choice or order of systems decides: no evidence here says
+/// which system had the original release.
+pub(super) const ORIGINAL_UNKNOWN: &str = "Which system had the original release is not known. \
+     Choose a system for this game, or set your order of systems.";
+
 fn release_text(member: &systems::Member) -> String {
     let mut parts = vec![member.platform.clone()];
-    if let Some(year) = member.release_year {
-        parts.push(year.to_string());
-    }
-    match member.release {
-        Some(systems::Release::Earliest) => parts.push("earliest release".into()),
-        Some(systems::Release::Later) => parts.push("later release".into()),
-        None => {}
-    }
     if !member.checked {
         parts.push("matched by RomM by name or path only".into());
     }
@@ -337,6 +342,9 @@ impl App {
                     group.preferred.label(),
                     group.saved.tier.label()
                 ));
+                if group.preferred == systems::Preferred::Automatic {
+                    ui.small(ORIGINAL_UNKNOWN);
+                }
                 if group.absent > 0 {
                     ui.small(format!(
                         "Also {} not in your library now; kept in the group.",
@@ -421,7 +429,7 @@ impl App {
                     if separated.can_undo
                         && ui
                             .add_enabled(idle, egui::Button::new("Undo"))
-                            .on_hover_text("Put the group back as it was")
+                            .on_hover_text("Undo this decision: a group comes back as it was; a suggestion you turned down is offered again")
                             .clicked()
                     {
                         change = Some(Change::UndoSeparation(separated.id.clone()));
@@ -454,17 +462,23 @@ impl App {
                     Some(_) => "Add to its group",
                     None => "Group as one game",
                 };
-                if ui.add_enabled(idle, egui::Button::new(text)).clicked() {
-                    change = Some(Change::Confirm(
-                        vec![NewGroup::from_suggestion(
-                            suggestion,
-                            &index,
-                            &current.files,
-                            &current.romm,
-                        )],
-                        false,
-                    ));
-                }
+                let new_group = || {
+                    NewGroup::from_suggestion(suggestion, &index, &current.files, &current.romm)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(idle, egui::Button::new(text)).clicked() {
+                        change = Some(Change::Confirm(vec![new_group()], false));
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Not the same game"))
+                        .on_hover_text(
+                            "Keep these apart without grouping. Remembered through restarts and RomM refreshes; Undo or Suggest again reverses it.",
+                        )
+                        .clicked()
+                    {
+                        change = Some(Change::Reject(Box::new(new_group())));
+                    }
+                });
                 ui.separator();
             }
         });
@@ -508,15 +522,20 @@ impl App {
                     ui.colored_label(ui.visuals().warn_fg_color, note);
                 }
                 ui.label(format!(
-                    "{} grouped. Suggested: {} strong, {} likely. {} kept apart.",
+                    "{} grouped. Suggested: {} strong, {} likely, {} to check one game at a time. {} kept apart.",
                     count(view.groups.len(), "game", "games"),
                     thousands(view.count(Tier::Strong)),
                     thousands(view.count(Tier::Likely)),
+                    thousands(view.count(Tier::Review)),
                     thousands(view.blocked.len()),
                 ));
                 ui.small("Suggestions come from RomM's IGDB ids. A shared id is a reason to suggest, not proof: nothing is grouped until you confirm, and a group never changes a game's identity, name or files.");
                 ui.checkbox(&mut include_likely, "Include likely matches");
                 ui.small(Tier::Likely.label());
+                ui.small(format!(
+                    "{}. Never confirmed in a batch: open the game to group or keep apart.",
+                    Tier::Review.label()
+                ));
                 let candidates = systems::batch_candidates(view, include_likely);
                 ui.label(RichText::new(format!(
                     "Confirming groups {}:",
@@ -552,10 +571,12 @@ impl App {
                     .on_hover_text("One batch: one Undo takes all of it out again")
                     .clicked()
                 {
-                    let groups = candidates
-                        .iter()
-                        .map(|s| NewGroup::from_suggestion(s, &index, &current.files, &current.romm))
-                        .collect();
+                    let groups = NewGroup::from_suggestions(
+                        &candidates,
+                        &index,
+                        &current.files,
+                        &current.romm,
+                    );
                     change = Some(Change::Confirm(groups, true));
                 }
                 if !decisions.batches.is_empty() {

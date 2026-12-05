@@ -2253,6 +2253,7 @@ impl Workshop {
                 Err(why) => return refused("save", &why),
             },
             name: name.as_str().to_string(),
+            description: String::new(),
             stage,
             evidence: if kind == KIND_FREEZE {
                 format!(
@@ -3541,6 +3542,7 @@ impl Workshop {
                 Err(why) => return refused("code", &why),
             },
             name,
+            description: String::new(),
             stage: Stage::Imported,
             evidence,
             profile: self.profile_id.to_string(),
@@ -4754,6 +4756,7 @@ mod tests {
         let cheat = |kind: &str, more: Vec<cheat_store::Op>| SavedCheat {
             id: SavedCheat::new_id().unwrap(),
             name: "Lives".into(),
+            description: String::new(),
             stage: Stage::BehaviourVerified,
             evidence: String::new(),
             profile: w.profile_id.into(),
@@ -4847,6 +4850,7 @@ mod tests {
         let c = SavedCheat {
             id: SavedCheat::new_id().unwrap(),
             name: "Two".into(),
+            description: String::new(),
             stage: Stage::Imported,
             evidence: String::new(),
             profile: w.profile_id.into(),
@@ -5017,6 +5021,7 @@ mod tests {
         let mut c = SavedCheat {
             id: SavedCheat::new_id().unwrap(),
             name: "two".into(),
+            description: String::new(),
             stage: Stage::Imported,
             evidence: String::new(),
             profile: "nintendo-64-parallel-n64".into(),
@@ -5108,6 +5113,7 @@ mod tests {
         SavedCheat {
             id: SavedCheat::new_id().unwrap(),
             name: name.into(),
+            description: String::new(),
             stage: Stage::BehaviourVerified,
             evidence: "seen elsewhere".into(),
             profile: "spectrum-48k-fuse".into(),
@@ -5476,6 +5482,7 @@ mod tests {
             after,
             SavedCheat {
                 name: "Lives held".into(),
+                description: String::new(),
                 ..before
             }
         );

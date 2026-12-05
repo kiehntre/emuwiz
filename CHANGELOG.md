@@ -15,6 +15,44 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
+- Play history: EmuWiz's record of the games it started (when, on which emulator, how long, how it ended) is now
+  yours to control. It stays on this computer, is on by default, and Settings has a switch to stop recording and a
+  "Clear play history" button that asks first and says how many entries go. It is kept to the newest 1,000 entries.
+  `emuwiz-cli play-history` lists it, and `clear --yes`, `off` and `on` do the same from the command line. Switching
+  it off or clearing it never weakens save protection: the last session of each emulator, and any game still
+  running, are kept for crash detection and recovery. While it is off or after clearing, the Save Continuity page
+  and `continuity sessions` show those sessions by emulator and outcome only, without the game, unless the game is
+  still running or its session needs attention.
+- A library made by a newer EmuWiz can be opened read-only by this and later versions when the newer version
+  records that older ones can still read it (its "minimum reader"); it is never migrated, downgraded or written, and
+  every change is refused with a plain message. Versions installed before this one cannot do this and still refuse.
+- Saturn disc patches can be applied from a game's Disc & ROM evidence: choose an IPS, BPS, UPS or PPF3 patch
+  for the data track of a complete CUE set, say which disc number it was made for, check the Preview and
+  confirm. EmuWiz copies the whole disc folder to a new `<folder>.patched` folder beside it and patches only
+  the copy; the original disc is never changed. A disc that shares its folder with other games, a track file
+  over 800 MiB, a set over 4 GiB or too little free space is refused with the reason. IPS and PPF patches
+  carry no checksum of their source, and the Preview says so. SSP packages are not supported.
+- A file inside a Dreamcast GDI can be replaced with a file of exactly the same length (Dreamcast panel),
+  again as a new folder beside the original with Preview and confirmation. DCP packages are still not applied.
+- Both list "Patched copies of this disc" with Undo, which moves a copy back out of the library and keeps it;
+  a copy that was changed afterwards is never moved.
+- POKE files (`.pok`) beside Amstrad CPC and Atari ST games are now read and listed under Classic trainers as
+  unverified, preview-only candidates. They were reported as invalid before. Nothing is applied for them.
+- Cheats card: after restoring a cheat backup, a problem reading the game's cheats is no longer hidden behind
+  the "Restored" message.
+- A loose disk game's private copy is never rebuilt by itself: a disk put beside the game after its copy
+  was made is no longer taken in at launch (only the disk you start is). The game's Saves page lists such
+  disks with why each is thought to be the game's: "verified" only when a DAT matches it and the game's disk
+  to the same game (also when its name does not group, like `Trinity (Side C)`), otherwise "found beside the
+  game by its name", which is not added. Adding shows what is copied, backs the copy up first, copies each
+  disk as a new file and changes nothing already there; Undo takes back exactly what was added, and refuses
+  once the game has saved onto it.
+- Amstrad CPC disk games (`.dsk`) play from private copies in RetroArch's Caprice32 (cap32) core. What a
+  game saves to its disks is kept with its private copy, for that game alone, and backed up with it; the
+  original disks are never written to. Without this, Caprice32 keeps every game's disk changes by disk name
+  in one folder, where games whose disks are named alike would take each other's saves. A game is not
+  started with another core, or where RetroArch's settings could keep the copy's save folder for every
+  game; it says why.
 - Homebrew (Tools): browse the Homebrew Hub list and the built-in list by platform, kind and text, with
   descriptions, developers, pictures and release details; download NES, Game Boy, Game Boy Color and
   Game Boy Advance games, check them, add them to the library and play them.

@@ -61,7 +61,7 @@ fn shown_ids(app: &mut App, view: ReadinessFilter) -> Vec<i64> {
 fn finished_emulators(app: &mut App, context: &egui::Context) {
     let workflows = app
         .native_workflows
-        .get_or_insert_with(|| native_workflows::NativeWorkflows::new(context.clone()));
+        .get_or_insert_with(|| Box::new(native_workflows::NativeWorkflows::new(context.clone())));
     workflows.app.emulator_readiness = crate::EmulatorReadinessState {
         retroarch_profiles: crate::RetroArchProfilesState::Ready(crate::tests::cheat_discovery(
             vec![crate::tests::cheat_profile("native-user", true)],
