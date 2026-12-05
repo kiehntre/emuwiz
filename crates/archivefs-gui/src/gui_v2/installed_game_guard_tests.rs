@@ -304,3 +304,54 @@ fn remove_from_emuwiz_hides_the_entry_across_reloads_and_show_again_restores_it(
     );
     assert!(!library.installed[&alpha].hidden);
 }
+
+#[test]
+fn a_package_and_its_installation_are_one_card_and_the_package_is_never_lost() {
+    use super::library::Filter;
+    let library = library(Some("PS3"));
+    // Not yet known to be the same game: both are listed.
+    assert_eq!(
+        titles(&library, &Filter::default()),
+        ["Installed Game", "Ordinary Game"]
+    );
+    // The package's own header named the installed game: one card.
+    let joined = Filter {
+        installed_twins: std::sync::Arc::new([(ORDINARY, INSTALLED)].into()),
+        ..Default::default()
+    };
+    assert_eq!(titles(&library, &joined), ["Installed Game"]);
+    // The same in a collection that holds both.
+    let both = [ORDINARY, INSTALLED].into();
+    let listed: Vec<i64> = library
+        .filter_members(&joined, &both)
+        .into_iter()
+        .map(|index| library.games[index].archive.id)
+        .collect();
+    assert_eq!(listed, [INSTALLED]);
+    // Where the installed game is not listed, the package still is: in a
+    // collection holding only the package, and under a search that finds
+    // only the package.
+    let listed: Vec<i64> = library
+        .filter_members(&joined, &[ORDINARY].into())
+        .into_iter()
+        .map(|index| library.games[index].archive.id)
+        .collect();
+    assert_eq!(listed, [ORDINARY]);
+    let search = Filter {
+        search: "ordinary".into(),
+        ..joined.clone()
+    };
+    assert_eq!(titles(&library, &search), ["Ordinary Game"]);
+    // The join is worked out again after each load and never saved, and the
+    // file tools still see the package.
+    let saved = serde_json::to_string(&joined).unwrap();
+    assert!(!saved.contains("twins"), "{saved}");
+    only_the_ordinary_game(
+        library
+            .file_games()
+            .iter()
+            .map(|game| game.archive.id)
+            .collect(),
+        "file tools",
+    );
+}

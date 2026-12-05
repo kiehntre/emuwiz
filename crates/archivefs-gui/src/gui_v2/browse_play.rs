@@ -134,6 +134,8 @@ type FilterKey = (
     (bool, SortOrder, bool),
     usize,
     CollectionKey,
+    // The one-card join the list was made with.
+    usize,
 );
 /// Which collection is listed, its version, and its order.
 type CollectionKey = Option<(i64, u64, super::collections::CollectionSort)>;
@@ -379,7 +381,10 @@ pub(super) const SELECT_VS_PLAY: &str =
     "Clicking a cover only selects it. Press Play to start the game when it is ready.";
 /// The filter value that lists only installed games.
 pub(super) const INSTALLED_FILTER: &str = "Installed";
-/// An installed game is started from its Game details, by its installer.
+/// Said once RPCS3 has been started with an installed game.
+pub(super) const INSTALLED_PLAY_STARTED: &str = "RPCS3 was started with this game.";
+/// Where a view has no Play of its own for an installed game (the
+/// controller views): it is started from its Game details.
 pub(super) const INSTALLED_GAME_SENTENCE: &str =
     "This game is installed in RPCS3. Open Game details to play it.";
 /// Preservation-only media has no launch route, so it gets this instead of
@@ -755,6 +760,7 @@ impl App {
             self.collections
                 .scoped()
                 .map(|view| (view.id, self.collections.version(), self.collections.sort)),
+            Arc::as_ptr(&self.filter.installed_twins) as usize,
         );
         let scoped = key.5.is_some();
         if self.browse_play.key.as_ref() != Some(&key) {
@@ -2230,15 +2236,36 @@ impl App {
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
                 .clicked()
         } else if game.is_installed_game() {
-            // No launch check reads an installation; Play is on Game details.
-            ui.add(
-                egui::Label::new(
-                    RichText::new(INSTALLED_GAME_SENTENCE)
-                        .size(theme::METADATA_SIZE)
-                        .color(theme::SECONDARY_TEXT),
-                )
-                .wrap(),
-            );
+            // No launch check reads an installation: Play asks RPCS3 to
+            // start its own installed game, exactly as on Game details.
+            if let Some(play) = this.installed_play_state(ui.ctx(), id) {
+                if ui
+                    .add_enabled(
+                        play.offer.is_ok() && play.idle,
+                        egui::Button::new(RichText::new("Play").strong())
+                            .min_size(egui::vec2(width, 40.0)),
+                    )
+                    .clicked()
+                {
+                    this.installed_play(ui.ctx(), id);
+                }
+                let line = match (&play.offer, play.playing, &play.message) {
+                    (Err(reason), _, _) => Some(reason.as_str()),
+                    (Ok(()), true, _) => Some(INSTALLED_PLAY_STARTED),
+                    (Ok(()), false, Some(message)) => Some(message.as_str()),
+                    (Ok(()), false, None) => None,
+                };
+                if let Some(line) = line {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(line)
+                                .size(theme::METADATA_SIZE)
+                                .color(theme::SECONDARY_TEXT),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
                 .clicked()
         } else {

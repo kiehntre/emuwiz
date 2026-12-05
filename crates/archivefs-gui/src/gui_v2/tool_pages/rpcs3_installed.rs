@@ -81,6 +81,12 @@ pub(in crate::gui_v2) struct State {
     changing: Option<Receiver<Result<(), String>>>,
     /// The Library should be read again (an entry was hidden or shown).
     reload: bool,
+    /// Library package rows (key) that are the same game as a shown
+    /// installed entry (value): same title ID in the package's own header.
+    twins: Arc<HashMap<i64, i64>>,
+    /// The Library those were worked out for, and the work in progress.
+    twins_for: usize,
+    twin_check: Option<Receiver<HashMap<i64, i64>>>,
 }
 
 /// The PS3 package rows of the Library.
@@ -540,6 +546,45 @@ fn show_profile(
     clicked
 }
 
+/// The package rows worth reading for the one-card join: those whose file
+/// name carries the title ID of an installed game. The name only chooses
+/// which headers are read; a row is matched by the title ID its own header
+/// states, never by its name. A package named otherwise is matched when the
+/// installed-games page reads every header.
+pub(in crate::gui_v2) fn twin_candidates(
+    rows: Vec<LibraryRow>,
+    installed: &HashMap<String, i64>,
+) -> Vec<LibraryRow> {
+    rows.into_iter()
+        .filter(|row| {
+            let name = row
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_uppercase())
+                .unwrap_or_default();
+            installed
+                .keys()
+                .any(|title_id| name.contains(title_id.as_str()))
+        })
+        .take(MAX_PACKAGE_ROWS)
+        .collect()
+}
+
+/// The candidate rows whose header states an installed title ID, each with
+/// the installed entry it belongs to.
+pub(in crate::gui_v2) fn package_twins(
+    candidates: &[LibraryRow],
+    installed: &HashMap<String, i64>,
+    cache: &HeaderCache,
+    read: impl Fn(&Path) -> Option<String>,
+) -> HashMap<i64, i64> {
+    library_by_title(candidates, cache, read)
+        .into_iter()
+        .filter_map(|(title_id, rows)| Some((*installed.get(&title_id)?, rows)))
+        .flat_map(|(entry, rows)| rows.into_iter().map(move |row| (row.id, entry)))
+        .collect()
+}
+
 /// The line under an installed game's actions: why it has no file tools.
 pub(in crate::gui_v2) const NOT_ORGANISED: &str =
     "This game is installed in RPCS3. EmuWiz does not move or rename installed games.";
@@ -584,7 +629,124 @@ pub(in crate::gui_v2) fn play_offer(
     }
 }
 
+/// What a card or page needs to offer Play for one installed game.
+pub(in crate::gui_v2) struct InstalledPlay {
+    /// Play can be offered, or the plain reason it cannot.
+    pub offer: Result<(), String>,
+    /// No other installed game is being started or is running.
+    pub idle: bool,
+    /// RPCS3 was started with this game and is still running.
+    pub playing: bool,
+    /// What went wrong the last time Play was pressed.
+    pub message: Option<String>,
+}
+
 impl App {
+    /// Keeps the check of RPCS3 going (on a worker) and says whether Play
+    /// can be offered for the installed game `id`. `None` when the Library
+    /// has no such installed game. Reads nothing of the installation here.
+    pub(in crate::gui_v2) fn installed_play_state(
+        &mut self,
+        context: &egui::Context,
+        id: i64,
+    ) -> Option<InstalledPlay> {
+        let library = self.library.clone();
+        let row = library.installed.get(&id)?;
+        let state = &mut self.tools.rpcs3_installed;
+        if matches!(state.scan, Scan::NotStarted) {
+            state.start(context, package_rows(&library));
+        }
+        state.poll();
+        if state.busy() || state.changing.is_some() || matches!(state.scan, Scan::Scanning(_)) {
+            context.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        let scanned = matches!(state.scan, Scan::Ready(_) | Scan::Failed(_));
+        let profile = state.profile_of(&row.install_folder);
+        Some(InstalledPlay {
+            offer: play_offer(row.last_check, scanned, profile),
+            idle: !state.busy(),
+            playing: state
+                .playing
+                .as_ref()
+                .is_some_and(|(title_id, _)| *title_id == row.identity.stable_id),
+            message: state.message.clone(),
+        })
+    }
+
+    /// Play for the installed game `id`: RPCS3 is asked to start its own
+    /// installed game. Does nothing when Play is not on offer.
+    pub(in crate::gui_v2) fn installed_play(&mut self, context: &egui::Context, id: i64) {
+        let library = self.library.clone();
+        let Some(row) = library.installed.get(&id) else {
+            return;
+        };
+        let state = &mut self.tools.rpcs3_installed;
+        let scanned = matches!(state.scan, Scan::Ready(_) | Scan::Failed(_));
+        let Some(profile) = state.profile_of(&row.install_folder).cloned() else {
+            return;
+        };
+        if state.busy() || play_offer(row.last_check, scanned, Some(&profile)).is_err() {
+            return;
+        }
+        state.play(context, &profile, &row.identity.stable_id);
+    }
+
+    /// Keeps the one-card join current: a package of the Library that is
+    /// the same game as a shown installed entry is not listed beside it.
+    /// Called every frame; the header reads run on a worker, once per
+    /// loaded Library, and only for packages named after an installed game.
+    pub(in crate::gui_v2) fn installed_twins_poll(&mut self, context: &egui::Context) {
+        let library = self.library.clone();
+        let key = Arc::as_ptr(&library) as usize;
+        let state = &mut self.tools.rpcs3_installed;
+        if state.twins_for != key {
+            state.twins_for = key;
+            state.twin_check = None;
+            // Installed entries that are shown, by title ID.
+            let installed: HashMap<String, i64> = library
+                .installed
+                .values()
+                .filter(|row| library.by_id.contains_key(&row.archive_id))
+                .map(|row| (row.identity.stable_id.clone(), row.archive_id))
+                .collect();
+            let candidates = twin_candidates(package_rows(&library), &installed);
+            if candidates.is_empty() {
+                state.twins = Arc::default();
+            } else {
+                let (sender, receiver) = mpsc::channel();
+                state.twin_check = Some(receiver);
+                let headers = state.headers.clone();
+                let context = context.clone();
+                crate::gui_v2::backend::spawn_worker(move || {
+                    let _ = sender.send(package_twins(
+                        &candidates,
+                        &installed,
+                        &headers,
+                        crate::launch_readiness_page::ps3_package::package_title_id,
+                    ));
+                    context.request_repaint();
+                });
+            }
+        }
+        if let Some(receiver) = state.twin_check.take() {
+            match receiver.try_recv() {
+                Ok(twins) => state.twins = Arc::new(twins),
+                Err(TryRecvError::Empty) => state.twin_check = Some(receiver),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        // The filter carries the join; anything that replaced the filter
+        // (saved view restored, filters cleared) gets it back here.
+        if *self.filter.installed_twins != *state.twins {
+            self.filter.installed_twins = state.twins.clone();
+            // List the games again; not a choice of the player's.
+            self.filter_generation += 1;
+            self.filter_dirty = Some(std::time::Instant::now());
+        } else if !Arc::ptr_eq(&self.filter.installed_twins, &state.twins) {
+            state.twins = self.filter.installed_twins.clone();
+        }
+    }
+
     pub(in crate::gui_v2) fn rpcs3_installed_page(&mut self, ui: &mut egui::Ui) {
         let library = self.library.clone();
         let open = show(ui, &mut self.tools.rpcs3_installed, || {
@@ -639,17 +801,15 @@ impl App {
             ui.label("EmuWiz has no record of this installed game. Refresh the game list.");
             return;
         };
-        {
-            let state = &mut self.tools.rpcs3_installed;
-            if matches!(state.scan, Scan::NotStarted) {
-                state.start(ui.ctx(), package_rows(&library));
-            }
-            state.poll();
-            if state.busy() || state.changing.is_some() || matches!(state.scan, Scan::Scanning(_)) {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(500));
-            }
-        }
+        let Some(InstalledPlay {
+            offer,
+            idle,
+            playing,
+            message,
+        }) = self.installed_play_state(ui.ctx(), id)
+        else {
+            return;
+        };
         if self.tools.rpcs3_installed.take_reload() {
             self.load(false);
             self.go(Route::Section(Section::Games));
@@ -665,15 +825,7 @@ impl App {
         ui.add_space(crate::ui::theme::SPACE_SM);
 
         let state = &self.tools.rpcs3_installed;
-        let scanned = matches!(state.scan, Scan::Ready(_) | Scan::Failed(_));
         let profile = state.profile_of(&row.install_folder).cloned();
-        let offer = play_offer(row.last_check, scanned, profile.as_ref());
-        let idle = !state.busy();
-        let playing = state
-            .playing
-            .as_ref()
-            .is_some_and(|(title_id, _)| *title_id == row.identity.stable_id);
-        let message = state.message.clone();
         let packages: Vec<LibraryRow> = state.packages_of(&row.identity.stable_id).to_vec();
 
         let mut open_folder = false;
@@ -682,17 +834,13 @@ impl App {
                 offer.is_ok() && idle,
                 egui::Button::new(RichText::new("Play").strong()).min_size(egui::vec2(180.0, 44.0)),
             );
-            if play.clicked()
-                && let Some(profile) = &profile
-            {
-                self.tools
-                    .rpcs3_installed
-                    .play(ui.ctx(), profile, &row.identity.stable_id);
+            if play.clicked() {
+                self.installed_play(ui.ctx(), id);
             }
             open_folder = ui.button("Open installation folder").clicked();
         });
         if playing {
-            ui.label("RPCS3 was started with this game.");
+            ui.label(super::super::browse_play::INSTALLED_PLAY_STARTED);
         }
         if let Err(reason) = &offer {
             ui.label(RichText::new(reason).color(ui.visuals().warn_fg_color));
@@ -911,5 +1059,46 @@ mod tests {
                 .unwrap_err()
                 .contains("could not find")
         );
+    }
+
+    #[test]
+    fn a_package_is_one_card_with_its_installed_game_by_header_title_id_only() {
+        let installed: HashMap<String, i64> = [("NPEB00747".to_string(), 90)].into();
+        let rows = vec![
+            // Named after the installed game, and its header agrees.
+            row(1, "Game [npeb00747]", 10),
+            // Named after it, but the header states another title.
+            row(2, "NPEB00747 lookalike", 11),
+            // Its header would match, but the name does not say so: not
+            // read here (the installed-games page reads every header).
+            row(3, "Some Game", 12),
+        ];
+        let candidates = twin_candidates(rows, &installed);
+        assert_eq!(
+            candidates.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let reads = std::cell::Cell::new(0);
+        let cache = HeaderCache::default();
+        let read = |path: &Path| {
+            reads.set(reads.get() + 1);
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            Some(if name.starts_with("Game") {
+                "NPEB00747".to_string()
+            } else {
+                "NPUB30196".to_string()
+            })
+        };
+        let twins = package_twins(&candidates, &installed, &cache, read);
+        assert_eq!(twins, HashMap::from([(1, 90)]));
+        assert_eq!(reads.get(), 2);
+        // Asked again (the Library was reloaded): nothing is read twice.
+        assert_eq!(
+            package_twins(&candidates, &installed, &cache, read),
+            HashMap::from([(1, 90)])
+        );
+        assert_eq!(reads.get(), 2);
+        // Nothing installed: nothing is a candidate, nothing is read.
+        assert!(twin_candidates(vec![row(1, "NPEB00747", 10)], &HashMap::new()).is_empty());
     }
 }

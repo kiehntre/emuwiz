@@ -2260,6 +2260,7 @@ impl App {
 
     fn poll(&mut self, context: &egui::Context) {
         kept_copies::poll(self);
+        self.installed_twins_poll(context);
         snes9x_settings_notices(
             &mut self.activity,
             archivefs_core::launch::snes9x_saves::take_settings_notices(),

@@ -748,6 +748,7 @@ impl Library {
                     && words.iter().all(|word| game.search.contains(word))
             })
             .collect();
+        self.drop_installed_twins(filter, &mut indices);
         indices.sort_unstable();
         indices
     }
@@ -779,8 +780,33 @@ impl Library {
                 .filter(|index| matches(&self.games[*index]))
                 .collect()
         };
+        self.drop_installed_twins(filter, &mut indices);
         sort_indices(&self.games, &mut indices, filter.sort);
         indices
+    }
+    /// One card per game: takes a package out of `indices` when the
+    /// installed game it belongs to is in the same list. A package whose
+    /// installed game is not listed here (filtered out, removed from EmuWiz)
+    /// stays.
+    fn drop_installed_twins(&self, filter: &Filter, indices: &mut Vec<usize>) {
+        if filter.installed_twins.is_empty() {
+            return;
+        }
+        let listed: std::collections::HashSet<i64> = indices
+            .iter()
+            .map(|index| &self.games[*index])
+            .filter(|game| game.is_installed_game())
+            .map(|game| game.archive.id)
+            .collect();
+        if listed.is_empty() {
+            return;
+        }
+        indices.retain(|index| {
+            filter
+                .installed_twins
+                .get(&self.games[*index].archive.id)
+                .is_none_or(|installed| !listed.contains(installed))
+        });
     }
 
     /// How many of `indices` have no value for `sort`'s key, so the toolbar
@@ -875,6 +901,12 @@ pub(super) struct Filter {
     /// EmuWiz version.
     #[serde(skip)]
     pub installed_only: bool,
+    /// One card per game: a package file of the Library (key) that is the
+    /// same game as an installed entry (value) is not listed beside that
+    /// entry. Worked out after each load from the packages' own headers;
+    /// never written.
+    #[serde(skip)]
+    pub installed_twins: std::sync::Arc<std::collections::HashMap<i64, i64>>,
     /// Browse order. Saved with the view, so the Library opens as it was
     /// left. The default is not written, so a first-start save is unchanged.
     #[serde(skip_serializing_if = "SortOrder::is_default")]
@@ -913,6 +945,7 @@ impl From<SavedFilter> for Filter {
             list: saved.list,
             show_missing: saved.show_missing,
             installed_only: false,
+            installed_twins: std::sync::Arc::default(),
             sort: saved.sort,
         }
     }
