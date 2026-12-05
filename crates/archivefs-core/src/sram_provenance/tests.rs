@@ -1745,7 +1745,12 @@ fn an_existing_save_is_confirmed_only_as_sealed_backed_up_first_and_can_be_taken
     let shown = |scope: Option<&Scope>| {
         let mut inventory = inventory_persistent_state(&roots);
         inventory::project(&mut inventory, store.receipts().unwrap(), scope);
-        inventory::project_adopted(&mut inventory, adopt::live(&store).unwrap(), scope);
+        inventory::project_adopted(
+            &mut inventory,
+            adopt::live(&store).unwrap(),
+            scope,
+            &PutBack::default(),
+        );
         inventory
             .records
             .into_iter()
@@ -1836,7 +1841,12 @@ fn a_lapsed_save_of_the_same_game_can_be_confirmed_again_but_never_another_games
     let shown = || {
         let mut inventory = inventory_persistent_state(&roots);
         inventory::project(&mut inventory, store.receipts().unwrap(), scope);
-        inventory::project_adopted(&mut inventory, adopt::live(&store).unwrap(), scope);
+        inventory::project_adopted(
+            &mut inventory,
+            adopt::live(&store).unwrap(),
+            scope,
+            &PutBack::default(),
+        );
         inventory
             .records
             .into_iter()
