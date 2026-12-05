@@ -1,7 +1,7 @@
 //! Process observations never waive an unresolved live holder.
 //!
-//! The scan answers "is a PS2 emulator running, or visibly holding the
-//! card?" from the processes it can read: executable, command line,
+//! The scan answers "is this binding's emulator running, or is anything
+//! visibly holding the file?" from the processes it can read: executable, command line,
 //! Flatpak/AppImage launch routes, Flatpak app scope, and descriptor tables.
 //! Any such evidence reports `Running`. Names are only ever used to refuse,
 //! never to clear a process.
@@ -317,9 +317,10 @@ impl QuiescenceProvider for ProcScanQuiescence {
 }
 
 /// What counts as "the emulator is running" for one binding. Names are only
-/// ever used to refuse. A binding that names RetroArch, DuckStation, Dolphin,
-/// RPCS3 or PPSSPP gets that emulator's identity; every other binding keeps
-/// the PS2 identity the card restore was reviewed with.
+/// ever used to refuse. A binding gets the identity of the emulator it names
+/// (RetroArch, PCSX2 and those in [`EmulatorIdentity::other_emulator`]); a
+/// binding naming any other emulator has none, and its scan answers
+/// `Unknown`.
 struct EmulatorIdentity {
     names: &'static [&'static str],
     flatpak_id: &'static str,

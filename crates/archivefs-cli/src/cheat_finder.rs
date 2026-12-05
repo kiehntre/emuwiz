@@ -34,7 +34,7 @@ use archivefs_core::memory_card_manager::restore::Places;
 use archivefs_core::save_library::storage::Guard;
 use archivefs_core::save_snapshots::tree_restore::safety::FilesystemSpace;
 
-const USAGE: &str = "\
+pub(crate) const USAGE: &str = "\
 emuwiz-cli cheat-finder <command>
 
   profiles [--json]                       the machines and cores the finder knows

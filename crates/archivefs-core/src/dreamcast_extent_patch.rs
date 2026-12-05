@@ -11,7 +11,7 @@ use crate::dreamcast_boot_evidence::ip_bin::{
 };
 use crate::ingestion::gdi::{self, GdiDescriptor, GdiSectorSize, GdiTrack, GdiTrackType};
 use crate::logical_media::{LogicalMedia, LogicalMediaError};
-use crate::optical_patch_tree::{Content, digest, file_content, refuse};
+use crate::optical_patch_tree::{Content, digest, file_content, refuse, require_free_space};
 use crate::patch_output_recovery::tree::{self, PreparedTreePatch, TreePatchPlan};
 use crate::raw_cd_logical_media::{self, CookedCdFileLogicalMedia, RawCdFileLogicalMedia};
 use crate::raw_cd_sector::mode1::{regenerate_mode1, verify_mode1};
@@ -119,6 +119,10 @@ impl VerifiedGdiSource {
     }
     pub fn ip_bin(&self) -> &IpBinInspection {
         &self.ip
+    }
+    /// How file positions were counted when this source was inspected.
+    pub fn coordinates(&self) -> ExtentCoordinates {
+        self.coordinates
     }
     fn revalidate(&self) -> io::Result<()> {
         for file in &self.files {
@@ -344,6 +348,15 @@ impl GdiExtentPatchPlan {
         self.prepare_with_fault(None)
     }
     fn prepare_with_fault(&self, fault: Option<Fault>) -> io::Result<PreparedTreePatch> {
+        // The whole set is copied; sizes were bounded by MAX_SET_BYTES at review.
+        let bytes = self.source.files.iter().map(|file| file.content.size).sum();
+        self.prepare_needing(bytes, fault)
+    }
+    /// Refuses, before staging exists, when the folder that will hold the
+    /// staged copy (the destination's parent) lacks `bytes` of free space.
+    fn prepare_needing(&self, bytes: u64, fault: Option<Fault>) -> io::Result<PreparedTreePatch> {
+        let parent = self.tree.destination().parent();
+        require_free_space(parent.ok_or_else(|| refuse("no parent"))?, bytes)?;
         self.source.revalidate()?;
         tree::prepare(
             &self.tree,

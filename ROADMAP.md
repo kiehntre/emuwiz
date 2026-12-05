@@ -305,18 +305,27 @@ extracted, already-decrypted Wii U base games from the native default profile
 with saved WHDLoad trainer options is still refused: plain FS-UAE has no verified
 consumer for them.
 
+Wired into Blue Game Details in December 2026 ("Disc & ROM evidence" for
+Saturn, the Dreamcast panel in Mods & Cheats): Saturn IPS/BPS/UPS/PPF3 patch
+apply on a complete CUE set (`e80b80ff`) and same-length file replacement in a
+GDI (`c12186c3`), both as a new folder beside the original with Preview,
+confirmation, a list of patched copies and Undo through
+`patch_output_recovery::tree` (`626afa87`). Amstrad CPC and Atari ST POKE
+files beside a game are listed under Classic trainers as preview-only
+candidates (ZX Spectrum already was); PCSX2 temporary-cheat readiness is used
+by the PCSX2 cheats-for-one-launch flow.
+
 Implemented in core with tests but **not yet reachable from the GUI** (the
 remaining work is wiring, not reimplementation):
 
-- Saturn IPS/BPS/UPS/PPF3 patch apply on a CUE tree (`e80b80ff`), GDI
-  extent-preserving patching (`c12186c3`), and their shared publish/verify/Undo
-  (`626afa87`, `patch_output_recovery::tree`).
-- Mednafen and FBNeo cheat apply plans.
+- Mednafen and FBNeo cheat apply plans. Both still need an identity producer
+  Blue does not have: Mednafen's own per-game MD5, and an FBNeo-DAT verified
+  set name for a library game, plus where each emulator's cheat folder is.
 - Direct ADF/HDF launch through FS-UAE (`3c07fd26`) and Amiberry
   (`04a7214a`); installed-folder WHDLoad launch. (Read-only HDF/RDB/ADF
   contents browsing is in Blue Game Details.)
-- ZX Spectrum, Amstrad CPC and Atari ST POKE parsing; PCSX2 temporary-cheat
-  readiness (`55e65ec9`); generic mod enable/order/disable plans.
+- Generic mod enable/order/disable plans (`mod_activation`): a projection
+  only, with no writer that proves emulator precedence.
 
 **Dreamcast DCP Apply — blocked by missing compatibility evidence (owner decision,
 18 October 2026).** Keep Blue DCP inspection and Preview available, with Apply

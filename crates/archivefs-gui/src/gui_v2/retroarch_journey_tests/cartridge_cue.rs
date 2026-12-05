@@ -647,7 +647,7 @@ fn library_double_x(blue: &mut Blue, root: &Path, rom: &Path, kind: &str, refuse
     let game = blue.game;
     let mut fresh = crate::gui_v2::native_workflows::NativeWorkflows::new(blue.context.clone());
     fresh.app.launch_retroarch.use_probe(Arc::new(TestProbe));
-    blue.app.native_workflows = Some(fresh);
+    blue.app.native_workflows = Some(Box::new(fresh));
     blue.app.router.current = Route::BrowsePlay;
     blue.paint();
     blue.app.focus_library_card_for_test(game);
@@ -737,7 +737,7 @@ fn big_picture_unchecked(blue: &mut Blue, root: &Path, rom: &Path, kind: &str, c
     // disposable profile's probe is set, as `Blue::open_game` does.)
     let mut fresh = crate::gui_v2::native_workflows::NativeWorkflows::new(blue.context.clone());
     fresh.app.launch_retroarch.use_probe(Arc::new(TestProbe));
-    blue.app.native_workflows = Some(fresh);
+    blue.app.native_workflows = Some(Box::new(fresh));
     blue.app.router.current = Route::BrowsePlay;
     blue.app.enter_big_picture(&blue.context);
     blue.paint();
