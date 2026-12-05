@@ -5109,18 +5109,34 @@ fn launch_command_preview(
 ) -> Option<LaunchCommandSpec> {
     let identity = preview_identity(plan);
     match &candidate.target {
-        LaunchTarget::RetroArchCore { .. } => {
-            build_retroarch_command_plan(&identity, candidate, &retroarch?.environment)
-                .command
-                .map(|command| {
-                    let mut spec = command.command_spec();
-                    crate::multidisc_launch_view::preview_arguments(
-                        &mut spec.arguments,
-                        candidate.content.resolved_path.as_deref(),
-                        &multidisc_decision(candidate, retroarch, None),
-                    );
-                    spec
-                })
+        LaunchTarget::RetroArchCore { profile, .. } => {
+            let decision = multidisc_decision(candidate, retroarch, None);
+            // A Flatpak RetroArch handed a playlist is shown the playlist and
+            // every disc's folder: the preview lists exactly what Play grants.
+            let grants = match &decision {
+                archivefs_core::launch::MultiDiscLaunch::Playlist(playlist)
+                    if profile.profile_kind == ProfileKind::Flatpak =>
+                {
+                    archivefs_core::launch::multidisc_launch::flatpak_playlist_grants(playlist)
+                }
+                _ => Vec::new(),
+            };
+            archivefs_core::launch::build_retroarch_command_plan_with_grants(
+                &identity,
+                candidate,
+                &retroarch?.environment,
+                &grants,
+            )
+            .command
+            .map(|command| {
+                let mut spec = command.command_spec();
+                crate::multidisc_launch_view::preview_arguments(
+                    &mut spec.arguments,
+                    candidate.content.resolved_path.as_deref(),
+                    &decision,
+                );
+                spec
+            })
         }
         LaunchTarget::Standalone {
             adapter_id,

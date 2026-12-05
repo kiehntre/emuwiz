@@ -3614,6 +3614,103 @@ mod multidisc {
         assert!(retroarch_launch_request(&plan, &plan.candidates[0], Some(&context)).is_none());
     }
 
+    /// The same three verified discs for an installed Flatpak RetroArch
+    /// whose core lists m3u.
+    fn flatpak_fixture(
+        playlist_root: Option<PathBuf>,
+    ) -> (LaunchPlan, RetroArchLaunchContext, Vec<PathBuf>, PathBuf) {
+        let root = temp_root("flatpak-page");
+        let (set, paths) = verified_set(&root, 3);
+        let mut environment = super::flatpak_environment();
+        if let CoreInfoFinding::Found {
+            supported_extensions,
+            ..
+        } = &mut environment.profiles[0].cores[0].info
+        {
+            *supported_extensions = vec!["cue".into(), "m3u".into()];
+        }
+        let candidate = super::flatpak_candidate(paths[0].to_str().unwrap());
+        let lists = playlist_root.unwrap_or_else(|| root.join("lists"));
+        let context = retroarch_launch_context(&environment).with_multidisc(Some(
+            crate::multidisc_launch_view::tests::context_for(set, &paths, lists.clone()),
+        ));
+        (plan_with(vec![candidate]), context, paths, lists)
+    }
+
+    fn read_only(path: &Path) -> std::ffi::OsString {
+        let mut grant = std::ffi::OsString::from("--filesystem=");
+        grant.push(path);
+        grant.push(":ro");
+        grant
+    }
+
+    #[test]
+    fn a_flatpak_retroarch_previews_and_plays_the_playlist_shown_with_only_the_discs() {
+        let (plan, context, paths, lists) = flatpak_fixture(None);
+        let Some(TypedLaunchRequest::RetroArch(request, Some((_, playlist)))) =
+            typed(&plan, &context)
+        else {
+            panic!("a Flatpak RetroArch whose core lists m3u launches with the playlist");
+        };
+        assert_eq!(request.profile.profile_kind, ProfileKind::Flatpak);
+        assert_eq!(playlist.discs, paths);
+        assert!(playlist.playlist_path.starts_with(&lists));
+        // Preview shows the command Play starts: the discs' folder and the
+        // playlist, both read-only, and nothing else of the host.
+        let spec = preview(&plan, &context);
+        assert_eq!(spec.executable, std::env::current_exe().unwrap());
+        assert_eq!(
+            spec.arguments,
+            vec![
+                "run".into(),
+                read_only(paths[0].parent().unwrap()),
+                read_only(&playlist.playlist_path),
+                "org.libretro.RetroArch".into(),
+                "-L".into(),
+                format!(
+                    "{}/config/retroarch/cores/mednafen_psx_hw_libretro.so",
+                    super::FLATPAK_DATA
+                )
+                .into(),
+                playlist.playlist_path.clone().into_os_string(),
+            ]
+        );
+        assert!(!playlist.playlist_path.exists(), "Preview writes nothing");
+        let note = crate::multidisc_launch_view::launch_note(&multidisc_decision(
+            &plan.candidates[0],
+            Some(&context),
+            None,
+        ))
+        .unwrap();
+        assert!(note.contains("all 3 discs"), "{note}");
+    }
+
+    #[test]
+    fn a_flatpak_retroarch_that_cannot_be_shown_the_playlist_plays_one_disc_and_says_what_works() {
+        // A folder name the sandbox's own option syntax cannot carry.
+        let root = temp_root("flatpak-colon");
+        let (plan, context, paths, _) = flatpak_fixture(Some(root.join("lists:odd")));
+        let Some(TypedLaunchRequest::RetroArch(_, None)) = typed(&plan, &context) else {
+            panic!("the first disc still plays, without a playlist");
+        };
+        assert_eq!(
+            preview(&plan, &context).arguments.last().unwrap(),
+            paths[0].as_os_str()
+        );
+        let note = crate::multidisc_launch_view::launch_note(&multidisc_decision(
+            &plan.candidates[0],
+            Some(&context),
+            None,
+        ))
+        .unwrap();
+        assert!(
+            note.contains("Only this disc is launched")
+                && note.contains("Flatpak")
+                && note.contains("native RetroArch"),
+            "{note}"
+        );
+    }
+
     #[test]
     fn gamer_blocks_a_refused_multidisc_launch_instead_of_choosing_another_emulator() {
         let (plan, context, _, _) = fixture(&["cue", "m3u"], Some(PathBuf::from("relative/lists")));

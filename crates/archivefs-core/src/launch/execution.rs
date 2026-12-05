@@ -211,10 +211,12 @@ pub enum LaunchPreflightErrorKind {
     /// path in this module, exactly like the rest of the launch pipeline.
     ContentRequiresMount,
     /// The requested profile kind is not supported by the route that asked.
-    /// A Flatpak profile is accepted only for plain Play
-    /// ([`prepare_retroarch_launch_with_playlist`]); every route that needs
+    /// A Flatpak profile is accepted for plain Play
+    /// ([`prepare_retroarch_launch_with_playlist`], which also serves
+    /// multi-disc playlists, the Saturn core choice and the read-only launch
+    /// check a per-game bezel is planned from); every route that needs
     /// RetroArch's own program on the host (cheats, trainers, the Cheat
-    /// Finder, bezels) still refuses it. AppImage is authorized only by this
+    /// Finder) still refuses it. AppImage is authorized only by this
     /// RetroArch-specific preflight path.
     UnsupportedProfileKind,
     /// The selected AppImage is no longer present in fresh discovery.
@@ -390,7 +392,13 @@ pub fn preflight_retroarch_launch(
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
 ) -> Result<RetroArchCommand, LaunchPreflightError> {
-    preflight_retroarch_launch_for(request, filesystem, environment, FlatpakProfiles::Refused)
+    preflight_retroarch_launch_for(
+        request,
+        filesystem,
+        environment,
+        FlatpakProfiles::Refused,
+        &[],
+    )
 }
 
 /// Whether a preflight may return a command for a Flatpak RetroArch.
@@ -611,11 +619,34 @@ fn flatpak_save_access(
     }])
 }
 
+/// A multi-disc playlist for a Flatpak RetroArch: RetroArch keeps saves
+/// "beside the game" beside the playlist it was given, which is EmuWiz's own
+/// playlist file, shown to the sandbox read-only. Such saves would be lost,
+/// so that combination is refused with the reason and what works instead.
+fn flatpak_playlist_save_access(
+    profile: &crate::emulator_environment::retroarch::RetroArchProfile,
+    core_stem: &str,
+    content_path: &Path,
+) -> Result<(), String> {
+    match flatpak_saves_beside_game(profile, core_stem, content_path) {
+        SavesBesideGame::No => Ok(()),
+        SavesBesideGame::Unprovable(detail) => Err(detail),
+        SavesBesideGame::Yes { what, file } => Err(format!(
+            "the Flatpak RetroArch is set to keep {what} beside the game ({}); with a multi-disc playlist RetroArch would put them beside EmuWiz's playlist, which its sandbox is shown read-only, so they would be lost. Set a save folder in RetroArch instead (Settings > Saving: turn off writing saves and save states to the content folder), or use a native RetroArch",
+            file.display()
+        )),
+    }
+}
+
+/// `playlist_grants` is empty unless a Flatpak RetroArch is about to be
+/// handed a multi-disc playlist: then it is what that playlist needs shown
+/// ([`crate::launch::multidisc_launch::flatpak_playlist_grants`]).
 fn preflight_retroarch_launch_for(
     request: &RetroArchLaunchRequest,
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
     flatpak: FlatpakProfiles,
+    playlist_grants: &[crate::launch::installation::VisibilityGrant],
 ) -> Result<RetroArchCommand, LaunchPreflightError> {
     // --- 1-3: content path facts + identity capture ---
     let content_path = &request.selected_content_path;
@@ -793,6 +824,14 @@ fn preflight_retroarch_launch_for(
             && profile.profile_kind == request.profile.profile_kind
             && profile.scope == request.profile.scope
     }) {
+        Some(profile) if !playlist_grants.is_empty() => {
+            flatpak_playlist_save_access(profile, &request.core_stem, content_path).map_err(
+                |detail| {
+                    preflight_error(LaunchPreflightErrorKind::MultiDiscPlaylistRefused, detail)
+                },
+            )?;
+            playlist_grants.to_vec()
+        }
         Some(profile) => flatpak_save_access(
             profile,
             &request.core_stem,
@@ -823,6 +862,16 @@ fn preflight_retroarch_launch_for(
         &fresh_environment,
         Ok(request.saturn_core_selection.as_ref()),
     );
+    // A chosen Saturn core that is no longer there is refused with its own
+    // reason (for a Flatpak: which core, and how to install it there), not as
+    // a missing candidate. Nothing else is ever started instead.
+    if request.expected_platform_id == "Saturn"
+        && let Some(selected) = &request.saturn_core_selection
+    {
+        selected
+            .validate(&fresh_environment)
+            .map_err(|detail| preflight_error(LaunchPreflightErrorKind::CoreUnsafe, detail))?;
+    }
     // The user's explicit choice is re-applied to the fresh plan. It can only
     // make the one candidate it names usable; a choice naming anything else
     // leaves the requested candidate tied or held, and it is refused below.
@@ -916,7 +965,8 @@ fn preflight_retroarch_launch_for(
 
     // --- 9: rebuild the command plan ---
     // The grants are empty except for a Flatpak RetroArch that keeps saves
-    // beside the game; native and AppImage commands ignore them.
+    // beside the game or is handed a multi-disc playlist; native and
+    // AppImage commands ignore them.
     let command_plan = build_retroarch_command_plan_with_grants(
         &identity_status,
         candidate,
@@ -1781,8 +1831,9 @@ pub fn preflight_and_launch_retroarch(
 ///
 /// This is the plain Play route, so a Flatpak profile is accepted here: the
 /// returned command is `flatpak run ...` exactly as
-/// [`build_retroarch_command_plan_with_grants`] planned it. A playlist is never handed to
-/// a Flatpak RetroArch (it lives outside the one folder its sandbox is shown).
+/// [`build_retroarch_command_plan_with_grants`] planned it. With a playlist,
+/// that command is also shown the playlist file and the discs' folders,
+/// read-only ([`crate::launch::multidisc_launch::flatpak_playlist_grants`]).
 pub fn preflight_retroarch_launch_with_playlist(
     request: &RetroArchLaunchRequest,
     filesystem: &dyn ReadOnlyHostFilesystem,
@@ -1792,17 +1843,18 @@ pub fn preflight_retroarch_launch_with_playlist(
         &crate::launch::multidisc_launch::MultiDiscPlaylist,
     )>,
 ) -> Result<RetroArchCommand, LaunchPreflightError> {
-    if playlist.is_some() && request.profile.profile_kind == ProfileKind::Flatpak {
-        return Err(preflight_error(
-            LaunchPreflightErrorKind::MultiDiscPlaylistRefused,
-            "the Flatpak RetroArch's sandbox is shown only the selected disc's folder, so no multi-disc playlist is handed over",
-        ));
-    }
+    let playlist_grants = match playlist {
+        Some((_, playlist)) if request.profile.profile_kind == ProfileKind::Flatpak => {
+            crate::launch::multidisc_launch::flatpak_playlist_grants(playlist)
+        }
+        _ => Vec::new(),
+    };
     let mut command = preflight_retroarch_launch_for(
         request,
         filesystem,
         environment,
         FlatpakProfiles::PlainPlay,
+        &playlist_grants,
     )?;
     let Some((sets, playlist)) = playlist else {
         return Ok(command);

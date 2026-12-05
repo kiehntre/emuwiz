@@ -316,3 +316,220 @@ fn explicit_native_choice_resolves_same_core_in_unsupported_flatpak_profile() {
     }));
     assert!(plan.candidates[0].warnings.is_empty());
 }
+
+// --- Flatpak RetroArch: its own Saturn cores, chosen explicitly -----------
+
+const FLATPAK_DATA: &str = ".var/app/org.libretro.RetroArch";
+
+impl Fixture {
+    /// An installed user-scope Flatpak RetroArch with its own `cores` and the
+    /// settings RetroArch 1.22.2 writes on first run: core information inside
+    /// the application (`/app/share/libretro/info`), which on the host is the
+    /// installed application's own files.
+    fn with_flatpak(mut self, cores: &[&str]) -> Self {
+        // A chosen program leaves only its own installation, so both
+        // installations are found the way a user with no choice saved sees
+        // them: the native program from `PATH`, the Flatpak from its metadata.
+        self.env.explicit_executables.clear();
+        let root = self._temp.path();
+        crate::verified_game_fixture::compile_native_test_executable(
+            &root.join("bin/flatpak"),
+            "exit 0\n",
+        )
+        .unwrap();
+        let app = root.join("flatpak-user/app/org.libretro.RetroArch");
+        let info = app.join("current/active/files/share/libretro/info");
+        std::fs::create_dir_all(&info).unwrap();
+        let config = root.join(FLATPAK_DATA).join("config/retroarch");
+        std::fs::create_dir_all(config.join("cores")).unwrap();
+        std::fs::write(
+            config.join("retroarch.cfg"),
+            "libretro_directory = \"~/.var/app/org.libretro.RetroArch/config/retroarch/cores\"\n\
+             libretro_info_path = \"/app/share/libretro/info\"\n\
+             overlay_directory = \"/app/share/libretro/overlays\"\n",
+        )
+        .unwrap();
+        for stem in ["mednafen_saturn", "kronos", "yabause", "yabasanshiro"] {
+            std::fs::write(info.join(format!("{stem}_libretro.info")), format!(
+                "display_name = \"Flatpak metadata {stem}\"\nsystemname = \"Saturn\"\nsupported_extensions = \"cue|chd|iso\"\n")).unwrap();
+        }
+        for stem in cores {
+            std::fs::write(
+                config.join(format!("cores/{stem}_libretro.so")),
+                b"synthetic flatpak core",
+            )
+            .unwrap();
+        }
+        self
+    }
+    fn flatpak_profile(report: &RetroArchEnvironmentReport) -> &RetroArchProfile {
+        report
+            .profiles
+            .iter()
+            .find(|p| p.profile_kind == ProfileKind::Flatpak && p.scope == ProfileScope::User)
+            .unwrap()
+    }
+    fn flatpak_selection(&self, stem: &str) -> Result<SaturnCoreSelection, String> {
+        let report = self.report();
+        let p = Self::flatpak_profile(&report);
+        let core = p
+            .cores
+            .iter()
+            .find(|c| c.core_stem == stem)
+            .ok_or("no such Flatpak core")?;
+        SaturnCoreSelection::capture(p, core)
+    }
+    fn flatpak_request(&self, stem: &str) -> RetroArchLaunchRequest {
+        let mut request = self.request();
+        request.profile = ProfileRef {
+            profile_kind: ProfileKind::Flatpak,
+            scope: ProfileScope::User,
+        };
+        request.core_stem = stem.into();
+        request.saturn_core_selection = Some(self.flatpak_selection(stem).unwrap());
+        request
+    }
+}
+
+fn plain_play(
+    request: &RetroArchLaunchRequest,
+    env: &DiscoveryEnvironment,
+) -> Result<crate::launch::RetroArchCommand, crate::launch::LaunchPreflightError> {
+    crate::launch::execution::preflight_retroarch_launch_with_playlist(
+        request,
+        &HostReadOnlyFilesystem,
+        env,
+        None,
+    )
+}
+
+#[test]
+fn flatpak_saturn_cores_are_found_from_the_installed_application_core_information() {
+    let f = Fixture::new().with_flatpak(&["kronos", "yabause"]);
+    let report = f.report();
+    let p = Fixture::flatpak_profile(&report);
+    let saturn: Vec<&str> = p
+        .cores
+        .iter()
+        .filter(|c| crate::launch::platform_map::retroarch_platform_matches(&c.info, "Saturn"))
+        .map(|c| c.core_stem.as_str())
+        .collect();
+    // Only the cores the Flatpak actually has, not every core it has
+    // information for, and not the native RetroArch's.
+    assert_eq!(saturn, vec!["kronos", "yabause"]);
+}
+
+#[test]
+fn an_existing_flatpak_saturn_core_choice_reaches_the_flatpak_run_command() {
+    let f = Fixture::new().with_flatpak(&["kronos", "yabause"]);
+    let request = f.flatpak_request("kronos");
+    let selection = request.saturn_core_selection.clone().unwrap();
+    assert_eq!(selection.profile(), request.profile);
+    // A Flatpak choice survives saving; a native one keeps its old form.
+    let saved = serde_json::to_string(&selection).unwrap();
+    assert!(saved.contains("\"flatpak\":\"user\""), "{saved}");
+    assert_eq!(
+        serde_json::from_str::<SaturnCoreSelection>(&saved).unwrap(),
+        selection
+    );
+    assert!(
+        !serde_json::to_string(&f.selection())
+            .unwrap()
+            .contains("flatpak")
+    );
+
+    let mut plan = f.plan();
+    apply(&mut plan, &f.report(), Ok(Some(&selection)));
+    assert_eq!(plan.summary.ready, 1, "exactly the chosen Flatpak core");
+    assert!(matches!(&plan.candidates[0].target,
+        LaunchTarget::RetroArchCore { profile, core_stem, .. }
+            if *profile == request.profile && core_stem == "kronos"));
+
+    let command = plain_play(&request, &f.env).expect("Flatpak Saturn plain Play");
+    let root = f._temp.path();
+    let core = root
+        .join(FLATPAK_DATA)
+        .join("config/retroarch/cores/kronos_libretro.so");
+    let mut game_folder = std::ffi::OsString::from("--filesystem=");
+    game_folder.push(root);
+    game_folder.push(":ro");
+    assert_eq!(command.executable, root.join("bin/flatpak"));
+    assert_eq!(
+        command.arguments,
+        vec![
+            "run".into(),
+            game_folder,
+            "org.libretro.RetroArch".into(),
+            "-L".into(),
+            core.into_os_string(),
+            f.content.clone().into_os_string(),
+        ]
+    );
+    assert!(selection.matches_command(&command));
+    assert_eq!(command.saturn_core_selection, Some(selection));
+
+    // Native behaviour is unchanged: a native choice still runs native.
+    let native = preflight_retroarch_launch(&f.request(), &HostReadOnlyFilesystem, &f.env).unwrap();
+    assert_eq!(native.executable, root.join("bin/retroarch"));
+    assert_eq!(native.selection.profile.profile_kind, ProfileKind::Native);
+}
+
+#[test]
+fn a_missing_flatpak_saturn_core_is_named_with_how_to_install_it_and_never_replaced() {
+    let f = Fixture::new().with_flatpak(&["kronos", "yabause"]);
+    let request = f.flatpak_request("yabause");
+    let selection = request.saturn_core_selection.clone().unwrap();
+    std::fs::remove_file(
+        f._temp
+            .path()
+            .join(FLATPAK_DATA)
+            .join("config/retroarch/cores/yabause_libretro.so"),
+    )
+    .unwrap();
+    let report = f.report();
+    let error = selection.validate(&report).unwrap_err();
+    assert!(
+        error.contains("yabause")
+            && error.contains("not installed in the Flatpak RetroArch")
+            && error.contains("Online Updater")
+            && error.contains("never switches"),
+        "{error}"
+    );
+    // Kronos is still installed in the same Flatpak, and is not used.
+    let mut plan = f.plan();
+    apply(&mut plan, &report, Ok(Some(&selection)));
+    assert_eq!(plan.summary.ready, 0);
+    assert!(
+        plan.candidates
+            .iter()
+            .all(|c| c.blockers.iter().any(|b| b.detail == error))
+    );
+    let refused = plain_play(&request, &f.env).unwrap_err();
+    assert!(
+        refused
+            .detail
+            .contains("not installed in the Flatpak RetroArch"),
+        "{}",
+        refused.detail
+    );
+
+    // A core that was never there cannot be chosen at all.
+    assert!(f.flatpak_selection("mednafen_saturn").is_err());
+}
+
+#[test]
+fn a_flatpak_core_outside_its_own_folder_cannot_be_chosen() {
+    let f = Fixture::new().with_flatpak(&["kronos"]);
+    let report = f.report();
+    let mut p = Fixture::flatpak_profile(&report).clone();
+    let mut core = p.cores[0].clone();
+    core.full_path = crate::emulator_environment::EncodedPath::from_path(
+        &f._temp.path().join("cores/kronos_libretro.so"),
+    );
+    p.cores = vec![core.clone()];
+    let error = SaturnCoreSelection::capture(&p, &core).unwrap_err();
+    assert!(
+        error.contains("outside the Flatpak RetroArch's own folder"),
+        "{error}"
+    );
+}

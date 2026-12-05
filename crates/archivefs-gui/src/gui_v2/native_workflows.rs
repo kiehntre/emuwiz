@@ -2006,13 +2006,10 @@ impl NativeWorkflows {
                     refusal.message()
                 )
             })?;
-        // Naming a bezel asks RetroArch's own program which core it loads; a
-        // Flatpak RetroArch has no such program on this computer.
-        if request.profile.profile_kind
-            == archivefs_core::emulator_environment::retroarch::ProfileKind::Flatpak
-        {
-            return Err("A per-game bezel can't be applied for the Flatpak RetroArch yet; it is supported for plain Play only. Use a native or verified AppImage RetroArch for bezels.".into());
-        }
+        // A Flatpak RetroArch gets bezels too: the bezel and the per-game
+        // override naming it go into its own data folder, which its sandbox
+        // sees (see `flatpak_overlay_root`). The Cheat Finder, which also
+        // starts from this request, still refuses a Flatpak at its own check.
         Ok(request)
     }
 
