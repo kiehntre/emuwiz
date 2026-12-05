@@ -2043,6 +2043,143 @@ mod esde {
         assert!(!rendered_text_contains(&output, "Recheck"));
     }
 
+    /// Not a test normally: the shared reader's child when a test starts it.
+    #[test]
+    fn shared_reader_child() {
+        if std::env::var_os("EMUWIZ_SOURCE_PROBE_CHILD").is_some() {
+            let arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
+            let at = arguments
+                .iter()
+                .position(|argument| argument == "--test-threads=1")
+                .unwrap();
+            archivefs_core::source_availability::run_helper(&arguments[at + 1..]).unwrap();
+        }
+    }
+
+    // Owner (2026-12-04) and ORACLE: the real page against the controlled
+    // stalled-storage fixture. Open the preview, Cancel, reopen and Recheck
+    // again and again while ES-DE's list is a pipe nobody writes to: the
+    // screen keeps drawing, no more readers are held than the shared limit,
+    // the link is kept and Recheck is offered; when the storage answers,
+    // Recheck frees the link.
+    #[test]
+    fn previews_against_stalled_storage_stay_responsive_and_within_the_reader_limit() {
+        use archivefs_core::launch::es_de_publish::ReadAsStorage;
+        use archivefs_core::save_library::storage::Storage;
+        use archivefs_core::source_availability::{MAX_PER_MOUNT, SourceProber};
+        use std::os::unix::fs::OpenOptionsExt;
+        let ctx = egui::Context::default();
+        let (fixture, mut state) = library_and_esde_home("esde-undo-real-stall");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        let list = fixture
+            .path("es-de-home")
+            .join("gamelists/nes/gamelist.xml");
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&list)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut prober = SourceProber::new(
+            std::env::current_exe().unwrap(),
+            [
+                "--exact",
+                "playing_library_page::tests::esde::shared_reader_child",
+                "--nocapture",
+                "--test-threads=1",
+            ]
+            .map(std::ffi::OsString::from)
+            .to_vec(),
+        )
+        .with_own_ledger()
+        .with_readers_the_kernel_keeps(std::time::Duration::from_millis(50));
+        prober
+            .environment
+            .push(("EMUWIZ_SOURCE_PROBE_CHILD".into(), "1".into()));
+        prober.deadline = std::time::Duration::from_millis(400);
+
+        let mut slowest_frame = std::time::Duration::ZERO;
+        let mut most_readers = 0;
+        for attempt in 0..4 * MAX_PER_MOUNT {
+            let cancel_this_one = attempt % 3 == 1;
+            state.request_undo(UndoTarget::Linked);
+            // As the background job does: a copy of the page is prepared on
+            // a worker while the screen goes on drawing the page itself.
+            let cancel = AtomicBool::new(false);
+            let mut worker = state.clone();
+            std::thread::scope(|scope| {
+                let job = scope.spawn(|| {
+                    worker.prepare_undo_preview(&ReadAsStorage(&prober, Storage::Remote), &cancel);
+                });
+                let mut frames = 0;
+                while !job.is_finished() {
+                    let started = std::time::Instant::now();
+                    let (output, _) = render(&ctx, &mut state, base_input());
+                    slowest_frame = slowest_frame.max(started.elapsed());
+                    frames += 1;
+                    if cancel_this_one {
+                        state.cancel_undo();
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        assert!(rendered_text_contains(&output, UNDO_PREVIEW_PREPARING));
+                    }
+                    most_readers = most_readers.max(prober.stuck());
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert!(frames > 0, "the screen drew while the preview was prepared");
+            });
+            most_readers = most_readers.max(prober.stuck());
+            state.accept_undo_preview(&worker);
+            if cancel_this_one {
+                assert!(state.undo_review(UndoTarget::Linked).is_none());
+                continue;
+            }
+            let (text, keep, not_checked) = ready(&state);
+            assert!(text.is_ok(), "{text:?}");
+            assert!(not_checked);
+            assert!(keep.contains(&link), "attempt {attempt}");
+            let (output, _) = render(&ctx, &mut state, base_input());
+            assert!(rendered_text_contains(&output, "Recheck"));
+        }
+        assert!(
+            most_readers <= MAX_PER_MOUNT,
+            "{most_readers} readers were held at once"
+        );
+        assert!(most_readers > 0, "the fixture did stall readers");
+        assert!(
+            slowest_frame < std::time::Duration::from_millis(200),
+            "a frame took {slowest_frame:?} while storage was stalled"
+        );
+        assert!(link.is_symlink(), "previews change nothing");
+
+        // The storage answers: waiting readers end; Recheck frees the link.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while prober.stuck() > 0 {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&list);
+            assert!(std::time::Instant::now() < until, "readers still counted");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::remove_file(&list).unwrap();
+        std::fs::write(&list, "<gameList></gameList>\n").unwrap();
+        state.request_undo(UndoTarget::Linked);
+        state.prepare_undo_preview(
+            &ReadAsStorage(&prober, Storage::Remote),
+            &AtomicBool::new(false),
+        );
+        let (text, keep, not_checked) = ready(&state);
+        assert!(text.is_ok());
+        assert!(!not_checked);
+        assert!(!keep.contains(&link));
+        state.rollback_last();
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(std::fs::symlink_metadata(&link).is_err(), "undone");
+    }
+
     // Cancel stops the preparation between lists and shows nothing stale.
     #[test]
     fn a_cancelled_preview_shows_no_result_and_changes_nothing() {

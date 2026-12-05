@@ -558,25 +558,44 @@ impl GameFileReader for DirectReader {
     }
 }
 
+fn from_shared_reader(
+    read: Result<Vec<u8>, crate::source_availability::ReadRefusal>,
+) -> BoundedRead {
+    use crate::source_availability::{Availability, ReadRefusal};
+    match read {
+        Ok(bytes) => BoundedRead::Bytes(bytes),
+        Err(ReadRefusal::TooLarge { .. }) => BoundedRead::NotChecked("too large to check".into()),
+        Err(ReadRefusal::Storage(result)) if result.availability == Availability::NotChecked => {
+            BoundedRead::Busy(result.detail)
+        }
+        Err(ReadRefusal::Storage(result)) => BoundedRead::NotChecked(result.detail),
+    }
+}
+
 /// The shared bounded reader (#760): a file on storage that stalls is given
 /// up at a deadline, and its stuck reader counts against the one budget the
 /// whole app shares, so repeated previews never pile readers up.
 impl GameFileReader for crate::source_availability::SourceProber {
     fn read_bounded(&self, path: &Path, max_bytes: u64) -> BoundedRead {
-        use crate::source_availability::{Availability, ReadRefusal};
         let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-        match crate::source_availability::SourceProber::read_bounded(self, path, max) {
-            Ok(bytes) => BoundedRead::Bytes(bytes),
-            Err(ReadRefusal::TooLarge { .. }) => {
-                BoundedRead::NotChecked("too large to check".into())
-            }
-            Err(ReadRefusal::Storage(result))
-                if result.availability == Availability::NotChecked =>
-            {
-                BoundedRead::Busy(result.detail)
-            }
-            Err(ReadRefusal::Storage(result)) => BoundedRead::NotChecked(result.detail),
-        }
+        from_shared_reader(crate::source_availability::SourceProber::read_bounded(
+            self, path, max,
+        ))
+    }
+}
+
+/// The shared bounded reader with every file taken as kept on the given
+/// storage, whatever the mount table says: for tests against controlled
+/// stalled storage (a pipe in a local folder).
+pub struct ReadAsStorage<'a>(
+    pub &'a crate::source_availability::SourceProber,
+    pub crate::save_library::storage::Storage,
+);
+
+impl GameFileReader for ReadAsStorage<'_> {
+    fn read_bounded(&self, path: &Path, max_bytes: u64) -> BoundedRead {
+        let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        from_shared_reader(self.0.read_as(path, max, self.1))
     }
 }
 
@@ -901,6 +920,7 @@ pub fn apply_es_de_gamelist_removal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
 
     fn entry(path: &str, name: &str) -> EsDePublishedEntry {
         EsDePublishedEntry {
@@ -1213,6 +1233,129 @@ mod tests {
         fs::write(&list, b"<gameList>\xff\xfe</gameList>").unwrap();
         let binary = es_de_gamelist_references(&list, Some(&root), &DirectReader).unwrap();
         assert!(binary.references(&elsewhere));
+    }
+
+    /// The shared reader through this test program, as #760's own tests
+    /// start it, with its own count of stuck readers and readers that stay
+    /// (as the kernel keeps one a hung FUSE server holds).
+    fn shared_reader() -> crate::source_availability::SourceProber {
+        let mut prober = crate::source_availability::SourceProber::new(
+            std::env::current_exe().unwrap(),
+            [
+                "--exact",
+                "source_availability::tests::helper_entry",
+                "--nocapture",
+                "--test-threads=1",
+            ]
+            .map(std::ffi::OsString::from)
+            .to_vec(),
+        )
+        .with_own_ledger()
+        .with_readers_the_kernel_keeps(std::time::Duration::from_millis(50));
+        prober
+            .environment
+            .push(("EMUWIZ_SOURCE_PROBE_CHILD".into(), "1".into()));
+        prober.deadline = std::time::Duration::from_millis(400);
+        prober
+    }
+
+    fn stalling(pipe: &Path) {
+        let made = std::process::Command::new("mkfifo")
+            .arg(pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    // Owner (2026-12-04): against the controlled stalled-storage fixture
+    // (#760's pipe nobody writes to). A game list and a sheet on storage
+    // that stalls are given up at the deadline and keep their links;
+    // repeated checks never hold more readers than the shared limit; and
+    // once the storage answers, the same check frees the links.
+    #[test]
+    fn stalled_storage_keeps_links_within_the_reader_limit_and_recovers() {
+        use crate::save_library::storage::Storage;
+        use crate::source_availability::MAX_PER_MOUNT;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("gamelists/psx");
+        let links = dir.path().join("roms/psx");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&links).unwrap();
+        let list = folder.join("gamelist.xml");
+        stalling(&list);
+        let sheet = links.join("Game.cue");
+        stalling(&sheet);
+        let track = links.join("Game (Track 1).bin");
+        fs::write(&track, b"data").unwrap();
+        let elsewhere = dir.path().join("roms/nes/Any.nes");
+
+        let prober = shared_reader();
+        let reader = ReadAsStorage(&prober, Storage::Remote);
+        let mut busy = 0;
+        for attempt in 0..4 * MAX_PER_MOUNT {
+            let started = std::time::Instant::now();
+            let references = es_de_gamelist_references(&list, Some(&links), &reader).unwrap();
+            // Given up at the shared reader's own deadline for a file of up
+            // to this size, never held for ever.
+            assert!(
+                started.elapsed()
+                    < prober.read_deadline(GAMELIST_READ_MAX as usize)
+                        + std::time::Duration::from_secs(5),
+                "attempt {attempt} was held up: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(references.unchecked_lists(), [list.clone()]);
+            assert!(references.references(&elsewhere));
+            assert!(
+                prober.stuck() <= MAX_PER_MOUNT,
+                "attempt {attempt}: {} readers",
+                prober.stuck()
+            );
+            if matches!(
+                reader.read_bounded(&list, GAMELIST_READ_MAX),
+                BoundedRead::Busy(_)
+            ) {
+                busy += 1;
+            }
+            assert!(prober.stuck() <= MAX_PER_MOUNT);
+        }
+        assert!(
+            busy > 0,
+            "the limit was reached and said so, as a retry-later answer"
+        );
+        // A sheet that cannot be read keeps every candidate in its folder.
+        let candidates = [sheet.as_path(), track.as_path()];
+        let (kept, unreadable) = with_companions([sheet.clone()].into(), &candidates, &reader);
+        assert!(kept.contains(&track));
+        assert_eq!(unreadable.len(), 1);
+        assert!(prober.stuck() <= MAX_PER_MOUNT);
+
+        // The storage answers: the waiting readers end and are let go...
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while prober.stuck() > 0 {
+            for pipe in [&list, &sheet] {
+                // A writer lets a waiting reader's open finish; none waiting
+                // makes this open fail at once instead of blocking.
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(pipe);
+            }
+            assert!(std::time::Instant::now() < until, "readers still counted");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // ...and with real files there, the same check frees the links.
+        fs::remove_file(&list).unwrap();
+        fs::write(&list, "<gameList></gameList>\n").unwrap();
+        fs::remove_file(&sheet).unwrap();
+        fs::write(&sheet, "FILE \"Game (Track 1).bin\" BINARY\n").unwrap();
+        let references = es_de_gamelist_references(&list, Some(&links), &reader).unwrap();
+        assert!(references.unchecked_lists().is_empty());
+        assert!(!references.references(&elsewhere));
+        let (kept, unreadable) = with_companions([sheet.clone()].into(), &candidates, &reader);
+        assert!(unreadable.is_empty());
+        assert!(kept.contains(&track), "named by the sheet that now reads");
+        assert_eq!(prober.stuck(), 0);
     }
 
     #[test]
