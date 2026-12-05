@@ -28,6 +28,10 @@ pub enum PackageClass {
     /// A complete game (a PS3 game, or a PS1, PS2, PSP, minis or NEOGEO
     /// classic sold for PS3): installing it gives something to play.
     Game,
+    /// A PlayStation 1 classic sold for PS3. RPCS3 installs it but gives
+    /// nothing to start (measured with RPCS3 0.0.42, 2026-12-05): it is
+    /// shown, never offered as ready to install and play.
+    Ps1Classic,
     /// Data for a game that must already be installed: an update, an
     /// episode or other add-on content. The package does not say which.
     GameData,
@@ -85,7 +89,8 @@ fn class_of(content_type: u32) -> PackageClass {
     match content_type {
         // PS3 game, PS1 classic, PSP / PC Engine, PSP go, minis, NEOGEO,
         // PS2 classic, PSP remaster.
-        0x05 | 0x06 | 0x07 | 0x0E | 0x0F | 0x10 | 0x12 | 0x14 => PackageClass::Game,
+        0x05 | 0x07 | 0x0E | 0x0F | 0x10 | 0x12 | 0x14 => PackageClass::Game,
+        0x06 => PackageClass::Ps1Classic,
         0x04 => PackageClass::GameData,
         // Theme, widget, licence, system module, avatar, memory card.
         0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x11 => PackageClass::Other,
@@ -211,6 +216,77 @@ pub fn observe_package(
     })
 }
 
+/// The packages that belong to a library entry, for its install panel: the
+/// entry's title ID and every package of that title found in the entry's own
+/// folder and the folder above it (two listings, never a crawl; at most
+/// 4,000 names each), base game first, then game data, then the rest, each
+/// in path order. `row` is a package or an extracted PS3 game folder.
+/// `None` when the row states no title ID. Only header reads; nothing is
+/// changed. A package behind a link is read through the library link gate.
+pub fn packages_for_row(row: &Path) -> Option<(String, Vec<PackageFact>)> {
+    let roots_for = |path: &Path| {
+        if crate::scan_links::runs_through_link(path) {
+            crate::scan_links::library_link_roots(path)
+        } else {
+            TrustedRoots::from_paths(path.parent())
+        }
+    };
+    let licence_folders = |path: &Path| {
+        let mut folders = Vec::new();
+        if let Some(parent) = path.parent() {
+            folders.push(parent.join("exdata"));
+            if let Some(above) = parent.parent() {
+                folders.push(above.join("exdata"));
+            }
+        }
+        folders
+    };
+    let is_package = |path: &Path| {
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pkg"))
+    };
+    let title_id = if is_package(row) {
+        observe_package(row, &roots_for(row), &licence_folders(row))
+            .ok()?
+            .title_id?
+    } else {
+        crate::game_identity::inspect_library_game_identity(row, Some("PS3"))
+            .verified_ps3_title_id()?
+            .to_string()
+    };
+    let mut folders = Vec::new();
+    if let Some(own) = row.parent() {
+        folders.push(own.to_path_buf());
+        if let Some(above) = own.parent() {
+            folders.push(above.to_path_buf());
+        }
+    }
+    let mut facts = Vec::new();
+    for folder in folders {
+        let Ok(listing) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in listing.take(4000).flatten() {
+            let path = entry.path();
+            if !is_package(&path) || facts.iter().any(|fact: &PackageFact| fact.path == path) {
+                continue;
+            }
+            if let Ok(fact) = observe_package(&path, &roots_for(&path), &licence_folders(&path))
+                && fact.title_id.as_deref() == Some(title_id.as_str())
+            {
+                facts.push(fact);
+            }
+        }
+    }
+    let rank = |fact: &PackageFact| match fact.class {
+        PackageClass::Game | PackageClass::Ps1Classic => 0,
+        PackageClass::GameData => 1,
+        PackageClass::Other | PackageClass::NotStated => 2,
+    };
+    facts.sort_by(|left, right| (rank(left), &left.path).cmp(&(rank(right), &right.path)));
+    Some((title_id, facts))
+}
+
 /// The content ID and title ID a PlayStation 4 package states in its own
 /// header (`\x7FCNT`, content ID at 0x40). One small read; `None` for
 /// anything that is not such a package or does not state a title ID. Never
@@ -287,13 +363,26 @@ pub enum PackageGroupState {
     LicenceMissing,
     /// Only add-on or update data: the game itself is not here.
     GameMissing,
+    /// The game is a PlayStation 1 classic: RPCS3 can install it but cannot
+    /// start it.
+    NotPlayableInRpcs3,
 }
 
 impl PackageGroup {
     pub fn state(&self) -> PackageGroupState {
         if self.games.is_empty() {
             PackageGroupState::GameMissing
-        } else if self.games.iter().any(PackageFact::licence_satisfied) {
+        } else if self
+            .games
+            .iter()
+            .all(|fact| fact.class == PackageClass::Ps1Classic)
+        {
+            PackageGroupState::NotPlayableInRpcs3
+        } else if self
+            .games
+            .iter()
+            .any(|fact| fact.class == PackageClass::Game && fact.licence_satisfied())
+        {
             PackageGroupState::ReadyToInstall
         } else {
             PackageGroupState::LicenceMissing
@@ -320,7 +409,7 @@ pub fn group_packages(facts: Vec<PackageFact>) -> (Vec<PackageGroup>, Vec<Packag
                 other: Vec::new(),
             });
         match fact.class {
-            PackageClass::Game => group.games.push(fact),
+            PackageClass::Game | PackageClass::Ps1Classic => group.games.push(fact),
             PackageClass::GameData => group.game_data.push(fact),
             PackageClass::Other | PackageClass::NotStated => group.other.push(fact),
         }
@@ -391,6 +480,10 @@ mod tests {
             "Classic.pkg",
             package("UP9000-NPUJ00879_00-0000000000000001", 2, 6, 16),
         );
+        let locked = write(
+            "Locked.pkg",
+            package("UP0001-NPUB30009_00-SYNTHETICLOCK001", 2, 5, 16),
+        );
         // The game's licence is in the collection's licence folder; the
         // file is only looked up, never opened (it is empty here).
         std::fs::write(
@@ -416,11 +509,18 @@ mod tests {
         assert_eq!(free_fact.licence_need, LicenceNeed::NotNeeded);
         assert!(free_fact.licence_satisfied());
         let classic_fact = observe(&classic, &licences).unwrap();
-        assert_eq!(classic_fact.class, PackageClass::Game);
-        assert!(!classic_fact.licence_satisfied());
+        // A PlayStation 1 classic is told apart: never "ready to install".
+        assert_eq!(classic_fact.class, PackageClass::Ps1Classic);
+        let locked_fact = observe(&locked, &licences).unwrap();
+        assert!(!locked_fact.licence_satisfied());
 
-        let (groups, ungrouped) =
-            group_packages(vec![episode_fact, game_fact, free_fact, classic_fact]);
+        let (groups, ungrouped) = group_packages(vec![
+            episode_fact,
+            game_fact,
+            free_fact,
+            classic_fact,
+            locked_fact,
+        ]);
         assert!(ungrouped.is_empty());
         let states: Vec<_> = groups
             .iter()
@@ -438,9 +538,16 @@ mod tests {
             vec![
                 ("NPEA00004", 1, 0, PackageGroupState::ReadyToInstall),
                 ("NPUB30001", 1, 1, PackageGroupState::ReadyToInstall),
-                ("NPUJ00879", 1, 0, PackageGroupState::LicenceMissing),
+                ("NPUB30009", 1, 0, PackageGroupState::LicenceMissing),
+                ("NPUJ00879", 1, 0, PackageGroupState::NotPlayableInRpcs3),
             ]
         );
+        // The install panel's list for an entry: its own title only, the
+        // base game first, read from the entry's folder and the one above.
+        let (title, panel) = packages_for_row(&root.join("Game.pkg")).unwrap();
+        assert_eq!(title, "NPUB30001");
+        let classes: Vec<_> = panel.iter().map(|fact| fact.class).collect();
+        assert_eq!(classes, vec![PackageClass::Game, PackageClass::GameData]);
     }
 
     #[test]

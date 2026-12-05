@@ -732,3 +732,81 @@ fn packages_of_one_game_are_one_entry_with_its_game_folder() {
         assert!(f.p(&format!("source/{name}")).is_file(), "{name}");
     }
 }
+
+/// A synthetic Xbox 360 content package header (`LIVE`), stating its own
+/// title ID, content type and display name.
+fn xbox360_package(title_id: u32, content_type: u32, name: &str) -> Vec<u8> {
+    let mut bytes = vec![0_u8; 0x1800];
+    bytes[..4].copy_from_slice(b"LIVE");
+    bytes[0x344..0x348].copy_from_slice(&content_type.to_be_bytes());
+    bytes[0x360..0x364].copy_from_slice(&title_id.to_be_bytes());
+    for (index, unit) in name.encode_utf16().enumerate() {
+        bytes[0x411 + index * 2..0x413 + index * 2].copy_from_slice(&unit.to_be_bytes());
+    }
+    bytes
+}
+
+/// An Xbox Live Arcade game kept in the console's own folder layout is one
+/// game, named by the package itself, plain or behind a folder link; a
+/// folder whose package states another title is not taken for one.
+#[test]
+fn an_xbox_360_arcade_folder_is_one_game() {
+    use archivefs_core::ArchiveKind;
+    let f = Fixture::new();
+    let arcade = |root: &str, title: u32| {
+        let content = f.p(root).join("000D0000");
+        fs::create_dir_all(&content).unwrap();
+        fs::write(
+            content.join("0A001968B55524572FCEA059F899615619E258CE58"),
+            xbox360_package(title, 0x000D_0000, "Synthetic Brawler"),
+        )
+        .unwrap();
+    };
+    arcade("source/xbox360/Brawler (XBLA)/58411252", 0x5841_1252);
+    arcade("nvme/x360/Linked (XBLA)/58410001", 0x5841_0001);
+    // Named 58419999, but its package says it is another title.
+    arcade("source/xbox360/Lookalike/58419999", 0x5841_0002);
+    f.link("source/x360-linked", f.p("nvme/x360"));
+
+    let discovery = scan(&f.config(&["source"]));
+    let mut games: Vec<_> = discovery
+        .archives
+        .iter()
+        .filter(|archive| archive.kind == ArchiveKind::GameDirectory)
+        .map(|archive| {
+            (
+                archive.path.clone(),
+                archive.identity.platform.clone(),
+                archive.identity.display_name.clone(),
+            )
+        })
+        .collect();
+    games.sort();
+    assert_eq!(
+        games,
+        vec![
+            (
+                f.p("source/x360-linked/Linked (XBLA)/58410001"),
+                Some("Xbox360".to_string()),
+                "Synthetic Brawler".to_string()
+            ),
+            (
+                f.p("source/xbox360/Brawler (XBLA)/58411252"),
+                Some("Xbox360".to_string()),
+                "Synthetic Brawler".to_string()
+            ),
+        ]
+    );
+    // The file an emulator is given is the package inside, found again from
+    // the real folder.
+    let (game, package) = archivefs_core::recognise_xbox360_content_folder(
+        &f.p("source/xbox360/Brawler (XBLA)/58411252"),
+    )
+    .unwrap();
+    assert_eq!(game.title_id, "58411252");
+    assert!(package.ends_with("000D0000/0A001968B55524572FCEA059F899615619E258CE58"));
+    assert!(
+        archivefs_core::recognise_xbox360_content_folder(&f.p("source/xbox360/Lookalike/58419999"))
+            .is_none()
+    );
+}

@@ -8128,6 +8128,7 @@ fn game_folder_marker(name: &std::ffi::OsStr) -> Option<&'static str> {
     match name.to_str()? {
         "PS3_GAME" => Some("PS3"),
         "sce_sys" => Some("PS4"),
+        "000D0000" | "00007000" => Some("Xbox360"),
         _ => None,
     }
 }
@@ -8139,6 +8140,9 @@ fn game_folder_marker(name: &std::ffi::OsStr) -> Option<&'static str> {
 /// with a verified `CUSA`-family title ID). Bounded: a few small reads,
 /// never a crawl. `None` for anything that does not verify.
 pub fn recognise_game_folder(real: &Path, platform: &str) -> Option<GameFolder> {
+    if platform == "Xbox360" {
+        return recognise_xbox360_content_folder(real).map(|(game, _)| game);
+    }
     let report = game_identity::inspect_game_identity(real, Some(platform));
     match platform {
         "PS3" => Some(GameFolder {
@@ -8168,6 +8172,73 @@ pub fn recognise_game_folder(real: &Path, platform: &str) -> Option<GameFolder> 
         }
         _ => None,
     }
+}
+
+/// The Xbox 360 content folders that hold a whole game: Xbox Live Arcade
+/// (`000D0000`) and Games on Demand (`00007000`), with the content type each
+/// package in them must state.
+const XBOX360_GAME_CONTENT_FOLDERS: [(&str, u32); 2] =
+    [("000D0000", 0x000D_0000), ("00007000", 0x0000_7000)];
+
+/// Recognises `real` as one Xbox 360 game in the console's own content
+/// layout: a folder named by its title ID (8 hex digits) holding `000D0000`
+/// (Arcade) or `00007000` (Games on Demand) with a package whose own header
+/// states the same title ID and that content type. Returns the game and the
+/// package file an emulator is given. Bounded: at most 32 names listed and
+/// one header read per candidate. `None` for anything that does not verify
+/// (title updates, add-ons and saves live in other content folders).
+pub fn recognise_xbox360_content_folder(real: &Path) -> Option<(GameFolder, PathBuf)> {
+    use xbox360_stfs_evidence::{STFS_HEADER_PEEK_BYTES, parse_stfs_header};
+    let name = real.file_name()?.to_str()?;
+    if name.len() != 8 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let title_id = u32::from_str_radix(name, 16).ok().filter(|id| *id != 0)?;
+    for (folder, content_type) in XBOX360_GAME_CONTENT_FOLDERS {
+        let content = real.join(folder);
+        if !fs::symlink_metadata(&content)
+            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+        {
+            continue;
+        }
+        let mut names: Vec<PathBuf> = fs::read_dir(&content)
+            .ok()?
+            .take(32)
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        names.sort();
+        let trusted = safe_read::TrustedRoots::from_paths([content.as_path()]);
+        for package in names {
+            let Ok(mut file) = safe_read::open_bounded_read(&package, &trusted) else {
+                continue;
+            };
+            let Some(header) =
+                file.read_exact_at(0, STFS_HEADER_PEEK_BYTES, STFS_HEADER_PEEK_BYTES)
+            else {
+                continue;
+            };
+            let Some(fact) = parse_stfs_header(&header) else {
+                continue;
+            };
+            if fact.title_id == title_id && fact.content_type == content_type {
+                let title = [&fact.title_name, &fact.display_name]
+                    .into_iter()
+                    .map(|text| text.trim())
+                    .find(|text| !text.is_empty())
+                    .map(str::to_owned);
+                return Some((
+                    GameFolder {
+                        platform: "Xbox360",
+                        title_id: name.to_ascii_uppercase(),
+                        title,
+                        content: GameFolderContent::Game,
+                    },
+                    package,
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// A folder listing with its links handed out last, in name order. Which of
