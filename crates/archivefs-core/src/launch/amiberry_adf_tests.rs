@@ -99,7 +99,7 @@ fn a_plain_profile_is_reviewed_and_the_scratch_config_names_no_media() {
     let seed = reviewed.scratch_config();
     assert!(seed.contains("chipset_compatible=A500\n"));
     assert!(seed.contains(&format!("kickstart_rom_file={}\n", lab.rom.display())));
-    assert!(seed.ends_with("floppy0wp=true\n"));
+    assert!(seed.ends_with("floppy0wp=false\n"));
     assert!(!seed.contains(&lab.adf.display().to_string()));
 }
 
@@ -114,7 +114,16 @@ fn a_profile_naming_this_disk_is_accepted_but_its_media_line_never_reaches_the_s
     let reviewed = lab.review(&lab.profile("Speedball.uae", &body)).unwrap();
     assert!(reviewed.profile_names_disk);
     assert!(!reviewed.scratch_config().contains("floppy0="));
-    assert!(!reviewed.scratch_config().contains("floppy0wp=false"));
+    // The profile's own write-protect line is not carried; the route's is
+    // there exactly once.
+    assert_eq!(
+        reviewed
+            .scratch_config()
+            .lines()
+            .filter(|line| line.starts_with("floppy0wp="))
+            .collect::<Vec<_>>(),
+        vec!["floppy0wp=false"]
+    );
     assert!(
         !reviewed
             .scratch_config()
@@ -324,7 +333,7 @@ fn profiles_saved_by_amiberry_itself_are_accepted_and_only_safe_settings_are_car
         assert_eq!(reviewed.request.machine_model, model);
         let seed = reviewed.scratch_config();
         assert!(seed.contains(&format!("chipset_compatible={model}\n")));
-        assert!(seed.ends_with("floppy0wp=true\n"));
+        assert!(seed.ends_with("floppy0wp=false\n"));
         for dropped in [
             "/home/user",
             "amiberry.rom_path",
@@ -466,7 +475,7 @@ fn saved_display_choices_replace_the_profiles_own_display_settings() {
     }
     assert!(!config.contains("gfx_fullscreen_amiga=false"));
     assert!(!config.contains("amiberry.scaling_method=1"));
-    assert!(config.ends_with("floppy0wp=true\n"));
+    assert!(config.ends_with("floppy0wp=false\n"));
     // A display choice never brings media or a path in.
     assert!(!config.contains(&lab.adf.display().to_string()));
 }

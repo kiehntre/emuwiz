@@ -12,10 +12,12 @@
 //! settings live in the person's home. So the emulator never sees either: the
 //! existing safe-launch sandbox copies the disk into a private workspace,
 //! EmuWiz writes a scratch configuration holding only the reviewed settings
-//! (the profile itself is never rewritten), floppy write protection is on, and
+//! (the profile itself is never rewritten), the drive is writable, and
 //! `HOME`/`XDG_*` point into the workspace. The disk is attached explicitly
 //! with Amiberry's documented `-0 <disk>` option and the GUI is skipped with
-//! `-G`. Changes the game makes to the disk are discarded with the session.
+//! `-G`. The disk attached is the game's kept disk (see
+//! `game_working_copy`): what the game saves is there next time and the
+//! library original is never handed to Amiberry.
 //!
 //! Every click re-derives the DAT identity, re-reviews the profile, re-runs
 //! the existing [`preflight_amiberry_launch`] gate (executable, profile, disk,
@@ -67,7 +69,7 @@ pub const AMIBERRY_NO_GUI_FLAG: &str = "-G";
 const SCRATCH_CONFIG: &str = "amiberry.uae";
 
 /// Shown wherever this route is offered as Play.
-pub const AMIBERRY_ADF_DISPOSABLE_WARNING: &str = "Amiberry plays a private copy of this disk in a temporary session. Anything the game writes to the disk (saves, high scores) is discarded when Amiberry closes; your original disk and Amiberry settings are never changed.";
+pub const AMIBERRY_ADF_DISPOSABLE_WARNING: &str = "Amiberry plays this game from a working disk EmuWiz keeps for it. Anything the game writes to the disk (saves, high scores) is there next time; your original disk and Amiberry settings are never changed.";
 /// Shown wherever this route is offered as Play.
 pub const AMIBERRY_ADF_LIMITATION: &str = "Your Kickstart ROM is present, but EmuWiz cannot verify its contents. Amiberry is only started; EmuWiz cannot confirm the game runs.";
 
@@ -159,7 +161,7 @@ pub struct ReviewedAmiberryAdfProfile {
 impl ReviewedAmiberryAdfProfile {
     /// The scratch configuration text: the reviewed settings the route
     /// carries (see `amiberry_adf_keys.rs`), without any media line, plus
-    /// floppy write protection.
+    /// a writable drive (the disk in it is the game's kept working copy).
     pub fn scratch_config(&self) -> String {
         self.scratch_config_with(&AmigaDisplaySettings::default())
     }
@@ -175,7 +177,12 @@ impl ReviewedAmiberryAdfProfile {
         for (key, value) in &settings {
             text.push_str(&format!("{key}={value}\n"));
         }
-        text.push_str("floppy0wp=true\n");
+        // The disk Amiberry is given is the game's kept working copy, never
+        // the library original, and the game must be able to save onto it.
+        // (Measured, Amiberry 8.5.0: a disk attached with `-0` is written in
+        // place whatever this line says; `false` states what is meant and
+        // stays right if a later Amiberry honours it.)
+        text.push_str("floppy0wp=false\n");
         text
     }
 }
@@ -836,7 +843,7 @@ pub(crate) fn launch_for_key(
         return Err(AmiberryAdfRefusal::Changed);
     }
     let (manager, _cleanup) = open_manager()?;
-    let prepared = manager.prepare(&plan)?;
+    let mut prepared = manager.prepare(&plan)?;
     // Recheck after the copy: the disk copied must be the disk reviewed.
     let (again, identity) = preflight_with_identity(request, identify)?;
     if again != reviewed {
@@ -850,6 +857,17 @@ pub(crate) fn launch_for_key(
         .ok_or_else(|| AmiberryAdfRefusal::Sandbox("the private disk copy is missing".into()))?;
     // The bytes that will run are the bytes the catalogue names.
     launched_copy_matches(&disk, &identity)?;
+    // Amiberry is given the game's kept working copy, linked or not (owner
+    // instructions 8 and 10, 2026-12-05): what the game saves is there next
+    // time and the library original is never written. The check above ran
+    // on the original's bytes.
+    prepared.use_persistent_copies(&manager.disk_copies()?, "Amiberry")?;
+    let disk = prepared
+        .mappings()
+        .iter()
+        .find(|mapping| mapping.role == MediaRole::PrimaryMedia)
+        .map(|mapping| mapping.scratch_path.clone())
+        .ok_or_else(|| AmiberryAdfRefusal::Sandbox("the private disk copy is missing".into()))?;
     let mut arguments = prepared.config_arguments();
     arguments.push(OsString::from(AMIBERRY_DRIVE0_FLAG));
     arguments.push(disk.into_os_string());

@@ -296,11 +296,11 @@ fn only_game_media_may_be_reached_through_a_link() {
     assert!(plan_sandbox(declaration(), &[f.member()], seed).is_err());
 }
 
-/// The plan binds the real file, not the link. A link re-pointed after the
-/// plan cannot swap in other content: what is prepared is the file that was
-/// planned, and a planned file that itself changed is refused.
+/// The plan binds the real file and remembers the library path. A link
+/// re-pointed after the plan is refused with a plain reason; it can never
+/// swap in other content. A planned file that itself changed is refused too.
 #[test]
-fn a_link_re_pointed_after_the_plan_never_swaps_in_other_content() {
+fn a_link_re_pointed_after_the_plan_is_refused_and_never_swaps_in_other_content() {
     let f = Fixture::new();
     let real = f.source.canonicalize().unwrap();
     let links = links();
@@ -309,10 +309,33 @@ fn a_link_re_pointed_after_the_plan_never_swaps_in_other_content() {
     let mut member = f.member();
     member.source = linked.clone();
     let plan = plan_sandbox(declaration(), &[member], ProfileSeed::Empty).unwrap();
+    // Prepared while the link was right, re-pointed just before the start.
+    let prepared = f.manager.prepare(&plan).unwrap();
     let other = links.path().join("other.d88");
     host_fs::write(&other, b"a different disk altogether!!").unwrap();
     host_fs::remove_file(&linked).unwrap();
     symlink(&other, &linked).unwrap();
+    let command = f.command(&prepared, "exit 0");
+    let refusal = prepared.spawn(command).err().expect("refused");
+    assert!(
+        matches!(
+            refusal,
+            SafeLaunchSandboxError::UnsafeMediaPolicy {
+                reason: LINK_CHANGED
+            }
+        ),
+        "{refusal:?}"
+    );
+    assert!(refusal.to_string().contains("press Play again"));
+    // Planning is refused the same way while the link leads elsewhere.
+    assert!(f.manager.prepare(&plan).is_err());
+    // A link that became an ordinary file is no longer the game planned.
+    host_fs::remove_file(&linked).unwrap();
+    host_fs::write(&linked, b"entirely synthetic disk bytes").unwrap();
+    assert!(f.manager.prepare(&plan).is_err());
+    // Put back: the planned file is prepared, byte for byte.
+    host_fs::remove_file(&linked).unwrap();
+    symlink(&real, &linked).unwrap();
     let prepared = f.manager.prepare(&plan).unwrap();
     assert_eq!(
         host_fs::read(&prepared.mappings()[0].scratch_path).unwrap(),
@@ -322,6 +345,167 @@ fn a_link_re_pointed_after_the_plan_never_swaps_in_other_content() {
     // The planned file itself is replaced: refused before any copy is used.
     host_fs::write(&real, b"replaced after the plan was made").unwrap();
     assert!(f.manager.prepare(&plan).is_err());
+}
+
+/// One session of a linked game with the kept working copy: returns what the
+/// stand-in emulator found on the disk it was given, after appending to it.
+fn linked_session(f: &Fixture, linked: &Path, store: &KeptDisks) -> Vec<u8> {
+    let mut member = f.member();
+    member.source = linked.to_path_buf();
+    let plan = plan_sandbox(declaration(), &[member], ProfileSeed::Empty).unwrap();
+    let mut prepared = f.manager.prepare(&plan).unwrap();
+    // The disposable copy is the original's verified bytes.
+    assert_eq!(
+        host_fs::read(&prepared.mappings()[0].scratch_path).unwrap(),
+        b"entirely synthetic disk bytes"
+    );
+    prepared.use_persistent_copies(store, "Test").unwrap();
+    let mapping = prepared.mappings()[0].clone();
+    let kept = mapping.kept_disk.clone().expect("a kept disk");
+    assert!(kept.starts_with(store.root()));
+    // The emulator is given a name EmuWiz made, which leads to the kept disk.
+    assert_eq!(mapping.scratch_path.file_name().unwrap(), "disk.d88");
+    assert_eq!(host_fs::read_link(&mapping.scratch_path).unwrap(), kept);
+    assert!(mapping.scratch_path.starts_with(store.root()));
+    assert!(!mapping.scratch_path.starts_with(prepared.workspace_path()));
+    let found = host_fs::read(&mapping.scratch_path).unwrap();
+    let workspace = prepared.workspace_path().to_owned();
+    let command = f.command(&prepared, "printf ' +save' >> \"$1\"");
+    assert_eq!(command.arguments[0], mapping.scratch_path.as_os_str());
+    let mut process = prepared.spawn(command).unwrap();
+    let report = wait(&mut process.process);
+    assert!(report.status.as_ref().unwrap().success());
+    // The workspace goes; the kept copy stays.
+    assert_eq!(process.cleanup_outcome(), CleanupOutcome::Removed);
+    assert!(!workspace.exists());
+    assert!(kept.exists());
+    found
+}
+
+#[test]
+fn a_linked_games_save_is_there_in_the_next_session_and_the_original_is_unchanged() {
+    let f = Fixture::new();
+    let real = f.source.canonicalize().unwrap();
+    let before = capture(&real, MAX_MEMBER_BYTES).unwrap();
+    let links = links();
+    let linked = links.path().join("Game.d88");
+    symlink(&real, &linked).unwrap();
+    let store = KeptDisks::at(
+        links
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("data/game-working"),
+    );
+    assert_eq!(
+        linked_session(&f, &linked, &store),
+        b"entirely synthetic disk bytes"
+    );
+    assert_eq!(
+        linked_session(&f, &linked, &store),
+        b"entirely synthetic disk bytes +save"
+    );
+    assert_eq!(
+        linked_session(&f, &linked, &store),
+        b"entirely synthetic disk bytes +save +save"
+    );
+    // The original: same bytes, size, times and inode as before.
+    assert_eq!(capture(&real, MAX_MEMBER_BYTES).unwrap(), before);
+    assert!(
+        host_fs::symlink_metadata(&linked)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn a_replaced_original_stops_the_linked_game_and_keeps_the_saved_copy() {
+    let f = Fixture::new();
+    let real = f.source.canonicalize().unwrap();
+    let links = links();
+    let linked = links.path().join("Game.d88");
+    symlink(&real, &linked).unwrap();
+    let store = KeptDisks::at(
+        links
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("data/game-working"),
+    );
+    linked_session(&f, &linked, &store);
+    // The original is replaced by other content.
+    host_fs::remove_file(&real).unwrap();
+    host_fs::write(&real, b"another disk under the same name").unwrap();
+    let mut member = f.member();
+    member.source = linked.clone();
+    let plan = plan_sandbox(declaration(), &[member], ProfileSeed::Empty).unwrap();
+    let mut prepared = f.manager.prepare(&plan).unwrap();
+    let refusal = prepared.use_persistent_copies(&store, "Test").unwrap_err();
+    assert!(
+        matches!(
+            refusal,
+            SafeLaunchSandboxError::LinkedSaveCopy {
+                original_changed: true,
+                ..
+            }
+        ),
+        "{refusal:?}"
+    );
+    assert!(refusal.to_string().contains("has not been touched"));
+    // Nothing was handed over, and the saved copy is as the game left it.
+    assert!(prepared.mappings()[0].kept_disk.is_none());
+    let status = crate::launch::game_working_copy::kept_status_for_row(
+        store.root(),
+        &linked,
+        &real,
+        &|_| Ok(Vec::new()),
+    );
+    let crate::launch::game_working_copy::RowKeptStatus::OriginalChanged { disk, .. } = &status
+    else {
+        panic!("{status:?}");
+    };
+    assert_eq!(
+        host_fs::read(disk).unwrap(),
+        b"entirely synthetic disk bytes +save"
+    );
+    assert_eq!(
+        host_fs::read(&real).unwrap(),
+        b"another disk under the same name"
+    );
+}
+
+/// Owner instruction 10 (2026-12-05): an ordinary library disk is protected
+/// and keeps its saves exactly like a linked one.
+#[test]
+fn an_ordinary_games_save_is_there_in_the_next_session_and_the_original_is_unchanged() {
+    let f = Fixture::new();
+    let before = capture(&f.source, MAX_MEMBER_BYTES).unwrap();
+    // A manager opened on an explicit base keeps disks under that base,
+    // never in the person's data folder.
+    let store = f.manager.disk_copies().unwrap();
+    assert!(store.root().starts_with(f.temp.path()));
+    assert_eq!(
+        linked_session(&f, &f.source, &store),
+        b"entirely synthetic disk bytes"
+    );
+    assert_eq!(
+        linked_session(&f, &f.source, &store),
+        b"entirely synthetic disk bytes +save"
+    );
+    assert_eq!(capture(&f.source, MAX_MEMBER_BYTES).unwrap(), before);
+}
+
+/// Without the adapter's call nothing is kept: a launcher that has not been
+/// moved to kept copies behaves exactly as before.
+#[test]
+fn preparing_alone_keeps_nothing() {
+    let f = Fixture::new();
+    let prepared = f.manager.prepare(&f.plan()).unwrap();
+    assert!(prepared.mappings().iter().all(|mapping| {
+        mapping.kept_disk.is_none() && mapping.scratch_path.starts_with(prepared.workspace_path())
+    }));
+    assert!(!f.manager.disk_copies().unwrap().root().exists());
 }
 
 #[test]

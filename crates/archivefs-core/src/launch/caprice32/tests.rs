@@ -97,6 +97,25 @@ impl Fixture {
     }
 }
 
+/// The game's kept working disk: the last argument, inside the manager's
+/// store, under a name EmuWiz made (never the library file's own name).
+fn kept_disk(f: &Fixture, arguments: &[OsString]) -> PathBuf {
+    let disk = PathBuf::from(arguments.last().unwrap());
+    assert!(
+        disk.starts_with(f.manager.disk_copies().unwrap().root()),
+        "{}",
+        disk.display()
+    );
+    assert_eq!(disk.file_stem().unwrap(), "disk");
+    assert_ne!(disk, f.media.path);
+    disk
+}
+
+/// Caprice32's Save dialog is told to open in the kept disk's folder.
+fn save_dialog_folder(kept: &Path) -> OsString {
+    format!("file.dsk_path={}/", kept.parent().unwrap().display()).into()
+}
+
 fn wait(process: &mut SandboxedProcess) -> &super::super::process_spawn::ProcessExitReport {
     let until = Instant::now() + Duration::from_secs(10);
     while process.process.poll().is_none() {
@@ -163,12 +182,15 @@ fn verified_dsk_uses_scratch_and_the_exact_argv() {
     );
     let prepared = plan.prepare(&f.manager, &f.profile, &f.media).unwrap();
     let root = prepared.workspace_path();
+    let kept = kept_disk(&f, &prepared.command_preview().arguments);
     assert_eq!(
         prepared.command_preview().arguments,
         vec![
             OsString::from("--cfg_file"),
             root.join("config/caprice32.cfg").into_os_string(),
-            root.join("media/primary-00.dsk").into_os_string(),
+            OsString::from("-O"),
+            save_dialog_folder(&kept),
+            kept.clone().into_os_string(),
         ]
     );
     assert_eq!(
@@ -214,7 +236,7 @@ fn spaces_unicode_and_shell_metacharacters_stay_inert_single_argv_tokens() {
         let arguments = &prepared.command_preview().arguments;
         // The scratch name is generated; the hostile source name never reaches
         // argv and no token is split or interpreted.
-        assert_eq!(arguments.len(), 3, "{name}");
+        assert_eq!(arguments.len(), 5, "{name}");
         assert!(
             arguments
                 .iter()
@@ -225,11 +247,7 @@ fn spaces_unicode_and_shell_metacharacters_stay_inert_single_argv_tokens() {
                 .iter()
                 .all(|a| !a.to_string_lossy().contains("etc-passwd"))
         );
-        assert!(
-            arguments[2]
-                .to_string_lossy()
-                .ends_with("media/primary-00.dsk")
-        );
+        assert_eq!(kept_disk(&f, arguments).file_name().unwrap(), "disk.dsk");
         assert!(!f.temp.path().join("pwned").exists());
     }
 }
@@ -961,16 +979,144 @@ fn the_verified_disk_directory_becomes_the_autocmd_argument_before_the_media() {
     );
     let prepared = plan.prepare(&f.manager, &f.profile, &f.media).unwrap();
     let root = prepared.workspace_path();
+    let kept = kept_disk(&f, &prepared.command_preview().arguments);
     assert_eq!(
         prepared.command_preview().arguments,
         vec![
             OsString::from("--cfg_file"),
             root.join("config/caprice32.cfg").into_os_string(),
             OsString::from("--autocmd=run\"720D"),
-            root.join("media/primary-00.dsk").into_os_string(),
+            OsString::from("-O"),
+            save_dialog_folder(&kept),
+            kept.clone().into_os_string(),
         ]
     );
     // A tape never gets a guessed command.
     let tape = Fixture::new(Caprice32MediaFormat::Cdt);
     assert_eq!(tape.plan().autostart(), None);
+}
+
+/// Owner instruction 2026-12-05 (instructions 4 and 8): a game on a linked
+/// disk must be able to save, and the linked original is never modified.
+#[test]
+fn a_linked_disk_is_played_from_its_kept_copy_and_the_save_is_there_next_time() {
+    let mut f = Fixture::new(Caprice32MediaFormat::Dsk);
+    let real = f.media.path.canonicalize().unwrap();
+    let before = std::fs::read(&real).unwrap();
+    let modified = std::fs::metadata(&real).unwrap().modified().unwrap();
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("Game.dsk");
+    symlink(&real, &link).unwrap();
+    f.media.path = link.clone();
+    let store = crate::launch::safe_launch_sandbox::KeptDisks::at(
+        links
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("data/game-working"),
+    );
+    // One start: the disk Caprice32 is given.
+    let session = |f: &Fixture| {
+        let prepared = f
+            .plan()
+            .prepare_keeping_saves_in(&f.manager, &f.profile, &f.media, Some(&store))
+            .unwrap();
+        assert!(
+            !prepared
+                .command
+                .arguments
+                .iter()
+                .any(|argument| Path::new(argument) == real || Path::new(argument) == link),
+            "the original is never handed over"
+        );
+        prepared
+            .command
+            .arguments
+            .iter()
+            .map(PathBuf::from)
+            .find(|argument| argument.starts_with(store.root()))
+            .expect("the kept copy is the disk the emulator is given")
+    };
+    let disk = session(&f);
+    assert_eq!(std::fs::read(&disk).unwrap(), before);
+    // The game saves onto its disk; the emulator is closed.
+    let mut saved = before.clone();
+    *saved.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&disk, &saved).unwrap();
+    // Next start: the same disk, with the save.
+    assert_eq!(session(&f), disk);
+    assert_eq!(std::fs::read(&disk).unwrap(), saved);
+    // The original: same bytes, same time; the link is still a link.
+    assert_eq!(std::fs::read(&real).unwrap(), before);
+    assert_eq!(
+        std::fs::metadata(&real).unwrap().modified().unwrap(),
+        modified
+    );
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // The original is replaced: not started, and the saved disk is kept.
+    std::fs::remove_file(&real).unwrap();
+    let mut other = before.clone();
+    other.extend_from_slice(&before);
+    std::fs::write(&real, &other).unwrap();
+    assert_eq!(std::fs::read(&disk).unwrap(), saved);
+}
+
+/// Owner instructions 10 and 12 (2026-12-05): an ordinary library disk is
+/// played from its kept working copy, and Caprice32's own Save dialog (the
+/// only way Caprice32 writes a disk) opens in that copy's folder. A disk the
+/// player saved there is the one opened next time.
+#[test]
+fn an_ordinary_disk_is_kept_and_caprice32s_save_dialog_opens_on_it() {
+    let f = Fixture::new(Caprice32MediaFormat::Dsk);
+    let before = std::fs::read(&f.media.path).unwrap();
+    let store = f.manager.disk_copies().unwrap();
+    assert!(store.root().starts_with(f.temp.path()));
+    let disk = |f: &Fixture| {
+        let prepared = f.prepare();
+        let arguments = &prepared.command.arguments;
+        assert!(
+            !arguments
+                .iter()
+                .any(|argument| Path::new(argument) == f.media.path)
+        );
+        let kept = PathBuf::from(arguments.last().unwrap());
+        assert!(kept.starts_with(store.root()), "{}", kept.display());
+        let at = arguments
+            .iter()
+            .position(|argument| argument == "-O")
+            .expect("the Save dialog's folder is set");
+        assert_eq!(
+            arguments[at + 1].to_str().unwrap(),
+            format!("file.dsk_path={}/", kept.parent().unwrap().display())
+        );
+        kept
+    };
+    let kept = disk(&f);
+    // The player saves the disk from Caprice32's F1 menu onto that file.
+    let mut saved = before.clone();
+    *saved.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&kept, &saved).unwrap();
+    assert_eq!(disk(&f), kept);
+    assert_eq!(std::fs::read(&kept).unwrap(), saved);
+    assert_eq!(std::fs::read(&f.media.path).unwrap(), before);
+}
+
+/// A tape keeps its disposable copy: nothing is kept for it.
+#[test]
+fn a_tape_keeps_its_disposable_copy() {
+    let f = Fixture::new(Caprice32MediaFormat::Cdt);
+    let prepared = f.prepare();
+    assert!(prepared.sandbox.mappings().iter().all(|mapping| {
+        mapping.kept_disk.is_none()
+            && mapping
+                .scratch_path
+                .starts_with(prepared.sandbox.workspace_path())
+    }));
+    assert!(!prepared.command.arguments.iter().any(|a| a == "-O"));
+    assert!(!f.manager.disk_copies().unwrap().root().exists());
 }

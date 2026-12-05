@@ -23,6 +23,18 @@ struct Amiberry {
     sandbox: tempfile::TempDir,
 }
 
+/// Drive 0 holds the game's kept working disk (owner instructions 8 and 10,
+/// 2026-12-05): inside this test's own store, under a name EmuWiz made.
+fn assert_kept_disk(emu: &Amiberry, disk: &str) {
+    let disk = Path::new(disk);
+    assert!(
+        disk.starts_with(emu.sandbox.path().join("emuwiz/game-working")),
+        "{}",
+        disk.display()
+    );
+    assert!(disk.ends_with("disk.adf"), "{}", disk.display());
+}
+
 /// A stand-in that logs its argv, HOME and scratch config, then writes into
 /// the disk it was handed (as a game saving would).
 fn stand_in(log: &Path) -> String {
@@ -155,15 +167,15 @@ fn a_verified_adf_plays_a_private_copy_with_a_scratch_config_and_isolated_home()
     let log = fs::read_to_string(&emu.log).unwrap();
     let lines: Vec<_> = log.lines().collect();
     assert_eq!(
-        lines[..5],
+        lines[..3],
         [
             "--config",
             workspace.join("config/amiberry.uae").to_str().unwrap(),
             AMIBERRY_DRIVE0_FLAG,
-            workspace.join("media/primary-00.adf").to_str().unwrap(),
-            AMIBERRY_NO_GUI_FLAG,
         ]
     );
+    assert_kept_disk(&emu, lines[3]);
+    assert_eq!(lines[4], AMIBERRY_NO_GUI_FLAG);
     let home = lines[5].strip_prefix("HOME=").expect("HOME logged");
     assert_eq!(Path::new(home), workspace.as_path());
     let config = fs::read_to_string(emu.log.with_extension("log.config")).unwrap();
@@ -172,7 +184,7 @@ fn a_verified_adf_plays_a_private_copy_with_a_scratch_config_and_isolated_home()
         let line = format!("{key}={value}");
         assert!(config.lines().any(|l| l == line), "{line}");
     }
-    assert!(config.contains("floppy0wp=true\n"));
+    assert!(config.contains("floppy0wp=false\n"));
     assert!(!config.contains(original.to_str().unwrap()));
     // The stand-in wrote into its disk; the original and profile are untouched.
     assert_eq!(fs::read(&original).unwrap(), disk_before);
@@ -253,20 +265,16 @@ fn an_unidentified_adf_tried_anyway_plays_a_private_copy_with_the_display_choice
         })
         .expect("launched");
     wait(&mut launched.process, Duration::from_secs(10));
-    let workspace = launched.workspace.clone();
     let log = fs::read_to_string(&emu.log).unwrap();
     let lines: Vec<_> = log.lines().collect();
     assert_eq!(lines[2], AMIBERRY_DRIVE0_FLAG);
-    assert_eq!(
-        lines[3],
-        workspace.join("media/primary-00.adf").to_str().unwrap()
-    );
+    assert_kept_disk(&emu, lines[3]);
     let config = fs::read_to_string(emu.log.with_extension("log.config")).unwrap();
     for (key, value) in every_display_choice().amiberry_settings() {
         let line = format!("{key}={value}");
         assert!(config.lines().any(|l| l == line), "{line}");
     }
-    assert!(config.contains("floppy0wp=true\n"));
+    assert!(config.contains("floppy0wp=false\n"));
     assert_eq!(fs::read(&original).unwrap(), disk_before);
     // Still no catalogue identity afterwards: nothing was recorded.
     assert!(lab.identity("amiga", "speedball.adf").is_err());
@@ -548,8 +556,8 @@ fn real_amiberry_runs_the_private_session_without_touching_originals() {
         "scratch config not loaded"
     );
     assert!(
-        log.contains("primary-00_save.adf"),
-        "private disk not in drive 0"
+        log.contains("game-working"),
+        "the game's kept working disk is not in drive 0"
     );
     assert!(!log.contains(original.to_str().unwrap()));
     assert_eq!(fs::read(&original).unwrap(), disk_before);

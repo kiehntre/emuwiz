@@ -138,6 +138,13 @@ pub struct ScratchPathMapping {
     pub original: SourceProvenance,
     pub scratch_path: PathBuf,
     pub scratch_identity: CapturedFileIdentity,
+    /// Set for a disk game's primary medium once the emulator is to be given
+    /// the game's kept disk instead of the disposable scratch copy (see
+    /// [`PreparedSandbox::use_persistent_copies`]): the kept file itself, in
+    /// EmuWiz's kept copies, outside the workspace and never removed with
+    /// it. `scratch_path` is then a private link to it under a name EmuWiz
+    /// made, which is what the emulator is given.
+    pub kept_disk: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +152,13 @@ struct PlannedMember {
     role: MediaRole,
     source: SourceProvenance,
     name: OsString,
+    /// The library path, when the media was reached through a library link.
+    /// `source` is then the real file the link gate resolved it to.
+    linked_row: Option<PathBuf>,
+    /// The library row of the primary game medium, linked or not: what its
+    /// kept working copy is recorded under. `None` for everything else
+    /// (firmware and other secondary files, config, state).
+    library_row: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +181,13 @@ impl SandboxPlan {
     }
     pub fn revalidate_sources(&self) -> Result<(), SafeLaunchSandboxError> {
         for member in &self.members {
+            // A linked game must still lead to the file that was planned.
+            if let Some(row) = &member.linked_row {
+                match crate::launch::linked_content::linked_real_file(row) {
+                    Some(Ok(real)) if real == member.source.original_path => {}
+                    _ => return Err(policy(LINK_CHANGED)),
+                }
+            }
             verify_source(&member.source)?;
         }
         Ok(())
@@ -216,6 +237,14 @@ pub enum SafeLaunchSandboxError {
         source: io::Error,
     },
     SpawnFailed(io::Error),
+    /// A disk game's kept disk cannot be used. `reason` is a plain
+    /// sentence for the player.
+    LinkedSaveCopy {
+        reason: String,
+        /// The original changed or was replaced; the player chooses what
+        /// happens to the kept copy.
+        original_changed: bool,
+    },
 }
 
 impl std::fmt::Display for SafeLaunchSandboxError {
@@ -232,6 +261,14 @@ impl std::fmt::Display for SafeLaunchSandboxError {
                 f,
                 "Protected launch needs {required_bytes} temporary bytes; only {available_bytes} available. Original media will not be launched."
             ),
+            Self::UnsafeMediaPolicy {
+                reason: LINK_CHANGED,
+            } => write!(f, "{LINK_CHANGED}."),
+            Self::LinkedSaveCopy { reason, .. } => write!(
+                f,
+                "{}. The original was not changed.",
+                reason.trim_end_matches('.')
+            ),
             _ => write!(
                 f,
                 "Protected launch refused: {self:?}. No fallback to original media."
@@ -240,6 +277,9 @@ impl std::fmt::Display for SafeLaunchSandboxError {
     }
 }
 impl std::error::Error for SafeLaunchSandboxError {}
+
+/// A linked game's link no longer leads to the file that was checked.
+pub const LINK_CHANGED: &str = "this game's link changed since it was checked; press Play again";
 
 fn policy(reason: &'static str) -> SafeLaunchSandboxError {
     SafeLaunchSandboxError::UnsafeMediaPolicy { reason }
@@ -423,13 +463,19 @@ pub fn plan_sandbox(
         // shared link gate resolves it to. Config and state inputs stay
         // strict. The emulator only ever sees the scratch copy.
         let resolved;
+        let mut linked_row = None;
+        let mut library_row = None;
         let member_source = if matches!(
             member.role,
             MediaRole::PrimaryMedia | MediaRole::SecondaryMedia
         ) {
+            if member.role == MediaRole::PrimaryMedia {
+                library_row = Some(member.source.clone());
+            }
             match crate::launch::linked_content::linked_real_file(&member.source) {
                 Some(Ok(real)) => {
                     resolved = real;
+                    linked_row = Some(member.source.clone());
                     resolved.as_path()
                 }
                 Some(Err(_)) => {
@@ -462,6 +508,8 @@ pub fn plan_sandbox(
             role: member.role,
             source,
             name: format!("{prefix}-{index:02}.{}", member.suffix).into(),
+            linked_row,
+            library_row,
         });
     }
     if matches!(seed, ProfileSeed::Empty)
@@ -503,6 +551,8 @@ pub fn plan_sandbox(
             role: MediaRole::Config,
             source,
             name: plan.config_name.clone(),
+            linked_row: None,
+            library_row: None,
         });
     }
     plan.revalidate_sources()?;
@@ -562,6 +612,48 @@ pub struct CleanupReport {
 struct ManagerInner {
     root: PathBuf,
     directory: File,
+    /// Where disk games' kept working copies live.
+    disk_copies: DiskCopiesPlace,
+}
+
+/// Where a game's kept disk is made and found again: the root of EmuWiz's
+/// kept copies (see [`crate::launch::game_working_copy`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptDisks {
+    root: PathBuf,
+    /// Whether EmuWiz's own Rename History is read to find a renamed game's
+    /// copy again. Off for a manager on an explicit base.
+    rename_history: bool,
+}
+
+impl KeptDisks {
+    /// Kept disks under `root`, without Rename History.
+    #[must_use]
+    pub fn at(root: PathBuf) -> Self {
+        Self {
+            root,
+            rename_history: false,
+        }
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+fn no_rename_history(_: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(Vec::new())
+}
+
+enum DiskCopiesPlace {
+    /// EmuWiz's data folder: every manager made by
+    /// [`SandboxManager::from_environment`].
+    DataFolder,
+    /// Beside the workspaces of an explicitly placed manager, so that a
+    /// manager opened on a private base (tests) never reaches the person's
+    /// data folder.
+    Under(PathBuf),
 }
 
 #[derive(Clone)]
@@ -574,6 +666,36 @@ impl SandboxManager {
     /// preexisting nonprivate or symlinked directories; never chmods them.
     /// Startup cleanup is scoped to this root and returned for diagnostics.
     pub fn open(base: &Path) -> Result<(Self, CleanupReport), SafeLaunchSandboxError> {
+        Self::open_keeping_disks(
+            base,
+            DiskCopiesPlace::Under(base.join("emuwiz/game-working")),
+        )
+    }
+
+    /// Where disk games' kept disks live for launches prepared by this
+    /// manager: EmuWiz's kept copies (`game_working_copy`).
+    pub fn disk_copies(&self) -> Result<KeptDisks, SafeLaunchSandboxError> {
+        match &self.inner.disk_copies {
+            DiskCopiesPlace::Under(root) => Ok(KeptDisks {
+                root: root.clone(),
+                rename_history: false,
+            }),
+            DiskCopiesPlace::DataFolder => crate::launch::game_working_copy::root()
+                .map(|root| KeptDisks {
+                    root,
+                    rename_history: true,
+                })
+                .map_err(|reason| SafeLaunchSandboxError::LinkedSaveCopy {
+                    reason,
+                    original_changed: false,
+                }),
+        }
+    }
+
+    fn open_keeping_disks(
+        base: &Path,
+        disk_copies: DiskCopiesPlace,
+    ) -> Result<(Self, CleanupReport), SafeLaunchSandboxError> {
         let init = || -> io::Result<Self> {
             let parent = fs::absolute(base, true)?;
             let emuwiz = fs::mkdir(&parent, OsStr::new("emuwiz"), true)?;
@@ -585,6 +707,7 @@ impl SandboxManager {
                 inner: Arc::new(ManagerInner {
                     root: base.join("emuwiz/launch"),
                     directory,
+                    disk_copies,
                 }),
             })
         };
@@ -602,7 +725,7 @@ impl SandboxManager {
             match fs::absolute(&base, true) {
                 Ok(file) => {
                     fs::private(&file, true).map_err(|e| unsafe_path(&base, e))?;
-                    return Self::open(&base);
+                    return Self::open_keeping_disks(&base, DiskCopiesPlace::DataFolder);
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(unsafe_path(&base, e)),
@@ -612,7 +735,7 @@ impl SandboxManager {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
-        Self::open(&base)
+        Self::open_keeping_disks(&base, DiskCopiesPlace::DataFolder)
     }
 
     pub fn root(&self) -> &Path {
@@ -1028,6 +1151,7 @@ impl PreparedSandbox {
                 original: member.source.clone(),
                 scratch_path: dest_path,
                 scratch_identity,
+                kept_disk: None,
             });
         }
         self.revalidate()
@@ -1049,6 +1173,27 @@ impl PreparedSandbox {
         }
         self.plan.revalidate_sources()?;
         for mapping in &self.mappings {
+            if let Some(kept) = &mapping.kept_disk {
+                // A kept disk holds the player's saves, so its content is
+                // not the original's. It must still be the very file that
+                // was opened for this launch, never the original itself, and
+                // what the emulator is given must still lead to it.
+                let file = open_source(kept)?;
+                let observed = CapturedFileIdentity::capture(
+                    &file.metadata().map_err(|e| unsafe_path(kept, e))?,
+                );
+                if observed != mapping.scratch_identity
+                    || (observed.device == mapping.original.original_identity.device
+                        && observed.inode == mapping.original.original_identity.inode)
+                    || std::fs::read_link(&mapping.scratch_path).ok().as_ref() != Some(kept)
+                {
+                    return Err(drift(
+                        &mapping.scratch_path,
+                        VerificationFailureReason::ScratchContentMismatch,
+                    ));
+                }
+                continue;
+            }
             let scratch = open_source(&mapping.scratch_path)?;
             fs::private(&scratch, false).map_err(|e| unsafe_path(&mapping.scratch_path, e))?;
             let observed = capture(&mapping.scratch_path, MAX_MEMBER_BYTES)?;
@@ -1064,6 +1209,54 @@ impl PreparedSandbox {
             }
         }
         Ok(())
+    }
+
+    /// For a disk game: hands the emulator the game's kept disk instead of
+    /// the disposable scratch copy, so that what the game saves onto its disk
+    /// is there again next time. Call it after every check an adapter makes
+    /// on the scratch copy (which is the original's verified bytes) and
+    /// before building argv from [`Self::mappings`].
+    ///
+    /// The original is never handed over and never written. Only the primary
+    /// game medium is kept; firmware and everything else stay disposable.
+    /// The kept disk lives in EmuWiz's kept copies, outside the workspace,
+    /// and is not removed with it. `emulator` is recorded with the kept
+    /// folder: it is what "is this disk in use" looks for.
+    pub fn use_persistent_copies(
+        &mut self,
+        disks: &KeptDisks,
+        emulator: &str,
+    ) -> Result<(), SafeLaunchSandboxError> {
+        use crate::launch::game_working_copy::{KeptRefusal, keep_disk_for_row, names_in_history};
+        self.revalidate()?;
+        let history: crate::launch::game_working_copy::History = if disks.rename_history {
+            &names_in_history
+        } else {
+            &no_rename_history
+        };
+        for (mapping, member) in self.mappings.iter_mut().zip(&self.plan.members) {
+            let Some(row) = &member.library_row else {
+                continue;
+            };
+            let kept = keep_disk_for_row(
+                &disks.root,
+                row,
+                &mapping.original.original_path,
+                emulator,
+                history,
+            )
+            .map_err(|refusal| SafeLaunchSandboxError::LinkedSaveCopy {
+                original_changed: matches!(refusal, KeptRefusal::OriginalChanged { .. }),
+                reason: refusal.reason().to_owned(),
+            })?;
+            let file = open_source(&kept.disk)?;
+            mapping.scratch_identity = CapturedFileIdentity::capture(
+                &file.metadata().map_err(|e| unsafe_path(&kept.disk, e))?,
+            );
+            mapping.scratch_path = kept.handed;
+            mapping.kept_disk = Some(kept.disk);
+        }
+        self.revalidate()
     }
 
     /// Bytes of the validated scratch config (empty without a seed), bounded.

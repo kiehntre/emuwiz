@@ -155,22 +155,6 @@ pub fn preflight_amiberry_launch(
     // through here: the executable, profile and Kickstart stay strict.
     match crate::launch::linked_content::linked_file_identity(&request.selected_content) {
         Some(linked) => {
-            // Amiberry runs outside any sandbox with the person's own
-            // profile, and it writes a game's saves straight into a plain
-            // disk image (ADF, and what an ADZ or DMS unpacks to) or hard
-            // disk file. A linked original must never be written, and EmuWiz
-            // has not proven a write barrier for Amiberry, so only the
-            // preservation format it cannot write (IPF) is started from a
-            // link.
-            if request.media_format != AmiberryMediaFormat::Ipf {
-                return Err(error(
-                    AmiberryLaunchPreflightErrorKind::ContentUnavailable,
-                    "this disk is linked into the library, and Amiberry could write the game's \
-                     saves into the original, which EmuWiz never allows. Play it in FS-UAE \
-                     (which keeps disk changes in its own save file), or copy the disk into the \
-                     library instead of linking it",
-                ));
-            }
             let current = linked.map_err(|detail| {
                 error(
                     AmiberryLaunchPreflightErrorKind::ContentUnavailable,
@@ -278,6 +262,29 @@ pub fn spawn_amiberry(
     })
 }
 
+/// This route starts Amiberry outside any sandbox with the person's own
+/// profile, which names the media by its library path. Amiberry writes a
+/// game's saves straight into a plain disk image (measured, 8.5.0: an ADF is
+/// written in place, with or without its write-protect option) or hard-disk
+/// file, and a linked original is never written. So only the preservation
+/// format it cannot write (IPF) is started from a link here. A linked ADF is
+/// played through the ADF route (`amiberry_adf`), which hands Amiberry the
+/// game's kept working copy instead.
+fn refuse_linked_writable_media(
+    request: &AmiberryLaunchRequest,
+) -> Result<(), AmiberryLaunchPreflightError> {
+    if request.media_format != AmiberryMediaFormat::Ipf
+        && crate::launch::linked_content::linked_file_identity(&request.selected_content).is_some()
+    {
+        return Err(error(
+            AmiberryLaunchPreflightErrorKind::ContentUnavailable,
+            "this disk is linked into the library, and started this way Amiberry could write \
+             the game's saves into the original, which EmuWiz never allows. Nothing was started",
+        ));
+    }
+    Ok(())
+}
+
 pub fn preflight_and_launch_amiberry(
     request: &AmiberryLaunchRequest,
     identity: &CanonicalIdentityStatus,
@@ -285,6 +292,7 @@ pub fn preflight_and_launch_amiberry(
     current_kickstart: &AmiberryKickstartEvidence,
     current_ipf_backend_available: bool,
 ) -> Result<LaunchedAmiberryProcess, AmiberryLaunchExecutionError> {
+    refuse_linked_writable_media(request)?;
     let command = preflight_amiberry_launch(
         request,
         identity,
@@ -435,20 +443,24 @@ mod tests {
             .expect("the link is usable");
         let mut machine = fixture.machine.clone();
         machine.floppy_mounts = vec![writable];
-        let error = preflight_amiberry_launch(
-            &refused,
-            &fixture.identity,
-            &machine,
-            &fixture.kickstart,
-            false,
-        )
-        .unwrap_err();
+        let error = refuse_linked_writable_media(&refused).unwrap_err();
         assert_eq!(
             error.kind,
             AmiberryLaunchPreflightErrorKind::ContentUnavailable
         );
         assert!(error.detail.contains("write"), "{}", error.detail);
-        assert!(error.detail.contains("FS-UAE"), "{}", error.detail);
+        assert!(matches!(
+            preflight_and_launch_amiberry(
+                &refused,
+                &fixture.identity,
+                &machine,
+                &fixture.kickstart,
+                false,
+            ),
+            Err(AmiberryLaunchExecutionError::Preflight(_))
+        ));
+        // The same disk that is not linked is not refused by this rule.
+        assert!(refuse_linked_writable_media(&fixture.request).is_ok());
         assert_eq!(fs::read(&real).unwrap(), before);
         // A linked IPF (which Amiberry cannot write) is started.
         let link = library.join("disk one.ipf");
