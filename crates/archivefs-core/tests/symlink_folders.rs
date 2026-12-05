@@ -613,3 +613,122 @@ fn an_incomplete_ps3_game_folder_is_reported_and_not_listed() {
     );
     assert!(!f.p("source/ps3/Broken Game/PS3_GAME/PARAM.SFO").exists());
 }
+
+/// A synthetic PlayStation 3 package (header + metadata table).
+fn ps3_package(content_id: &str, drm: u32, content: u32) -> Vec<u8> {
+    let mut metadata = Vec::new();
+    for (id, value) in [(0x1_u32, drm), (0x2, content), (0x3, 0x4E)] {
+        metadata.extend_from_slice(&id.to_be_bytes());
+        metadata.extend_from_slice(&4_u32.to_be_bytes());
+        metadata.extend_from_slice(&value.to_be_bytes());
+    }
+    let payload = 64_u64;
+    let data_offset = 0xC0 + metadata.len() as u64;
+    let mut bytes = vec![0_u8; 0xC0];
+    bytes[..4].copy_from_slice(&[0x7f, b'P', b'K', b'G']);
+    bytes[4..6].copy_from_slice(&0x8000_u16.to_be_bytes());
+    bytes[6..8].copy_from_slice(&1_u16.to_be_bytes());
+    bytes[8..12].copy_from_slice(&0xC0_u32.to_be_bytes());
+    bytes[12..16].copy_from_slice(&3_u32.to_be_bytes());
+    bytes[16..20].copy_from_slice(&0xC0_u32.to_be_bytes());
+    bytes[20..24].copy_from_slice(&1_u32.to_be_bytes());
+    bytes[24..32].copy_from_slice(&(data_offset + payload).to_be_bytes());
+    bytes[32..40].copy_from_slice(&data_offset.to_be_bytes());
+    bytes[40..48].copy_from_slice(&payload.to_be_bytes());
+    bytes[0x30..0x30 + content_id.len()].copy_from_slice(content_id.as_bytes());
+    bytes.extend(metadata);
+    bytes.extend(std::iter::repeat_n(0xAB_u8, payload as usize));
+    bytes
+}
+
+/// A synthetic PlayStation 4 package header.
+fn ps4_package(content_id: &str) -> Vec<u8> {
+    let mut bytes = vec![0_u8; 0x400];
+    bytes[..4].copy_from_slice(&[0x7f, b'C', b'N', b'T']);
+    bytes[0x40..0x40 + content_id.len()].copy_from_slice(content_id.as_bytes());
+    bytes
+}
+
+/// The packages of one game are one library entry, grouped by the title ID
+/// each package states itself (the file names here say nothing), together
+/// with an extracted folder of the same game. Other games stay separate and
+/// no file is touched.
+#[test]
+fn packages_of_one_game_are_one_entry_with_its_game_folder() {
+    use archivefs_core::ps3_packages::PackageGroupState;
+    let f = Fixture::new();
+    fs::create_dir_all(f.p("source/ps3")).unwrap();
+    fs::create_dir_all(f.p("source/ps4")).unwrap();
+    let write = |name: &str, bytes: Vec<u8>| fs::write(f.p(name), bytes).unwrap();
+    write(
+        "source/ps3/b.pkg",
+        ps3_package("UP0001-NPUB00001_00-GAME000000000001", 3, 5),
+    );
+    write(
+        "source/ps3/a.pkg",
+        ps3_package("UP0001-NPUB00001_00-EPISODE000000002", 3, 4),
+    );
+    write(
+        "source/ps3/c.pkg",
+        ps3_package("UP0001-NPUB00002_00-GAME000000000001", 2, 5),
+    );
+    let folder = ps4_game(&f, "source/ps4/Plain Game", "CUSA00001", "gd");
+    write(
+        "source/ps4/x.pkg",
+        ps4_package("EP0001-CUSA00001_00-GAME000000000001"),
+    );
+    write(
+        "source/ps4/y.pkg",
+        ps4_package("EP0001-CUSA00009_00-GAME000000000001"),
+    );
+    write(
+        "source/ps4/z.pkg",
+        ps4_package("EP0001-CUSA00009_00-PATCH00000000001"),
+    );
+
+    let discovery = scan(&f.config(&["source"]));
+    let rows = names(&discovery);
+    assert_eq!(
+        rows,
+        vec![
+            f.p("source/ps3/b.pkg"),
+            f.p("source/ps3/c.pkg"),
+            folder.clone(),
+            f.p("source/ps4/y.pkg"),
+        ],
+        "{rows:?}"
+    );
+    let group = |title: &str| {
+        discovery
+            .package_groups
+            .iter()
+            .find(|group| group.title_id == title)
+            .unwrap_or_else(|| panic!("no group for {title}"))
+    };
+    // The base game is the entry, not whichever file sorts first.
+    assert_eq!(group("NPUB00001").row, f.p("source/ps3/b.pkg"));
+    assert_eq!(group("NPUB00001").folded, vec![f.p("source/ps3/a.pkg")]);
+    assert_eq!(
+        group("NPUB00001").state,
+        Some(PackageGroupState::ReadyToInstall)
+    );
+    // A game whose licence file is not there is said to be so.
+    assert_eq!(
+        group("NPUB00002").state,
+        Some(PackageGroupState::LicenceMissing)
+    );
+    // The extracted folder is the entry; its package belongs to it.
+    assert_eq!(group("CUSA00001").row, folder);
+    assert_eq!(group("CUSA00001").folded, vec![f.p("source/ps4/x.pkg")]);
+    assert_eq!(group("CUSA00009").folded, vec![f.p("source/ps4/z.pkg")]);
+    // Every package is still on disk, unchanged.
+    for name in [
+        "ps3/a.pkg",
+        "ps3/b.pkg",
+        "ps3/c.pkg",
+        "ps4/x.pkg",
+        "ps4/z.pkg",
+    ] {
+        assert!(f.p(&format!("source/{name}")).is_file(), "{name}");
+    }
+}

@@ -6652,6 +6652,30 @@ pub struct ArchiveScanDiscovery {
     /// (their insides are not games); reported so the folder does not just
     /// vanish. Nothing is repaired or created.
     pub incomplete_game_folders: Vec<IncompleteGameFolder>,
+    /// PlayStation packages grouped by the title ID each states in its own
+    /// header: one library entry per game. See [`PackageGroupRow`].
+    pub package_groups: Vec<PackageGroupRow>,
+}
+
+/// The packages of one PlayStation game (base game, game data, updates) and,
+/// when there is one, its extracted game folder: ONE library entry (`row`).
+/// The other packages are not listed as games of their own, except a package
+/// that already had a library entry before this scan, which keeps it (its
+/// favourites, history and choices are never dropped by grouping). The files
+/// themselves are never touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageGroupRow {
+    /// The library entry: the game folder when there is one, otherwise the
+    /// base-game package, otherwise the first package.
+    pub row: PathBuf,
+    pub platform: &'static str,
+    pub title_id: String,
+    /// Packages of this game that are part of `row`'s entry, not entries.
+    pub folded: Vec<PathBuf>,
+    /// Packages of this game that keep an entry they already had.
+    pub kept: Vec<PathBuf>,
+    /// PlayStation 3 only: what can be done with the packages as they are.
+    pub state: Option<ps3_packages::PackageGroupState>,
 }
 
 /// An extracted game folder with required items missing.
@@ -6856,6 +6880,7 @@ impl<'a> ArchiveScanner<'a> {
             )?;
         }
         self.fold_linked_rows(&mut discovery);
+        self.group_package_rows(&mut discovery, fingerprints, &fingerprint_map);
         discovery.skipped_files.sort_by(|left, right| {
             left.path
                 .cmp(&right.path)
@@ -6875,6 +6900,135 @@ impl<'a> ArchiveScanner<'a> {
             discovery.archives.len()
         );
         Ok(discovery)
+    }
+
+    /// Groups PlayStation 3 and 4 package rows by the title ID each package
+    /// states in its own header (never by file name), together with an
+    /// extracted game folder of the same title, so one game is one entry.
+    /// A package on storage that is remote, or that cannot be read as a
+    /// package, is left as it is.
+    fn group_package_rows(
+        &self,
+        discovery: &mut ArchiveScanDiscovery,
+        fingerprints: &[(i64, ScanFingerprint)],
+        fingerprint_map: &HashMap<(i64, PathBuf), &ScanFingerprint>,
+    ) {
+        use std::collections::BTreeMap;
+        let had_row = |path: &Path| {
+            self.config
+                .source_folders
+                .iter()
+                .enumerate()
+                .any(|(index, source)| {
+                    fingerprints.get(index).is_some_and(|(id, _)| {
+                        path.strip_prefix(source).is_ok_and(|relative| {
+                            fingerprint_map.contains_key(&(*id, relative.to_path_buf()))
+                        })
+                    })
+                })
+        };
+        let resolver = scan_links::LinkResolver::live(None);
+        // (platform, title ID) -> packages, in path order.
+        let mut packages: BTreeMap<(&'static str, String), Vec<PathBuf>> = BTreeMap::new();
+        let mut ps3_facts = Vec::new();
+        let mut rows: Vec<&Archive> = discovery
+            .archives
+            .iter()
+            .filter(|archive| {
+                archive.kind == ArchiveKind::DirectGameImage
+                    && archive
+                        .path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("pkg"))
+            })
+            .collect();
+        rows.sort_by(|left, right| left.path.cmp(&right.path));
+        for archive in rows {
+            let path = &archive.path;
+            let linked = scan_links::runs_through_link(path);
+            if !linked && resolver.is_remote(path) {
+                continue;
+            }
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            let roots = if linked {
+                scan_links::library_link_roots(path)
+            } else {
+                safe_read::TrustedRoots::from_paths([parent])
+            };
+            match archive.identity.platform.as_deref() {
+                Some("PS3") => {
+                    let mut licence_folders = vec![parent.join("exdata")];
+                    if let Some(above) = parent.parent() {
+                        licence_folders.push(above.join("exdata"));
+                    }
+                    if let Ok(fact) = ps3_packages::observe_package(path, &roots, &licence_folders)
+                    {
+                        if let Some(title_id) = fact.title_id.clone() {
+                            packages
+                                .entry(("PS3", title_id))
+                                .or_default()
+                                .push(path.clone());
+                        }
+                        ps3_facts.push(fact);
+                    }
+                }
+                Some("PS4") => {
+                    if let Some((_, title_id)) =
+                        ps3_packages::observe_ps4_package_title(path, &roots)
+                    {
+                        packages
+                            .entry(("PS4", title_id))
+                            .or_default()
+                            .push(path.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (ps3_groups, _) = ps3_packages::group_packages(ps3_facts);
+        let mut folded_rows = std::collections::HashSet::new();
+        for ((platform, title_id), members) in packages {
+            let ps3_group = ps3_groups
+                .iter()
+                .find(|group| platform == "PS3" && group.title_id == title_id);
+            // The entry: a game folder of this title (a base game before an
+            // update or add-on), else the base-game package, else the first.
+            let folder = discovery
+                .game_folders
+                .iter()
+                .filter(|(_, game)| game.platform == platform && game.title_id == title_id)
+                .min_by_key(|(path, game)| (game.content != GameFolderContent::Game, path.clone()))
+                .map(|(path, _)| path.clone());
+            let row = folder
+                .or_else(|| {
+                    ps3_group
+                        .and_then(|group| group.games.iter().map(|fact| fact.path.clone()).min())
+                })
+                .unwrap_or_else(|| members[0].clone());
+            let (kept, folded): (Vec<PathBuf>, Vec<PathBuf>) = members
+                .into_iter()
+                .filter(|member| *member != row)
+                .partition(|member| had_row(member));
+            folded_rows.extend(folded.iter().cloned());
+            discovery.package_groups.push(PackageGroupRow {
+                row,
+                platform,
+                title_id,
+                folded,
+                kept,
+                state: ps3_group.map(ps3_packages::PackageGroup::state),
+            });
+        }
+        if !folded_rows.is_empty() {
+            discovery
+                .archives
+                .retain(|archive| !folded_rows.contains(&archive.path));
+            discovery
+                .linked_rows
+                .retain(|row| !folded_rows.contains(&row.link));
+        }
     }
 
     pub fn mount_plans(&self) -> Result<Vec<MountPlan>> {
