@@ -647,6 +647,15 @@ pub struct FoundChecksum {
     /// Another, different rule fits the same place in every copy too: these
     /// copies cannot tell which is right, so neither is offered for use.
     pub ambiguous: bool,
+    /// Ambiguous in a way no further copy can settle: the rule is kept
+    /// inside its own range and is of a kind (an exclusive-or, or a sum of
+    /// whole words coming to a fixed total) that holds just the same
+    /// wherever in the range it is kept. Only the person can say where.
+    pub unplaceable: bool,
+    /// Unplaceable, and kept at the edge of its range: the usual place for
+    /// a checksum, which is a suggestion and not proof. Never offered as
+    /// matching; the person may still choose it, told what is assumed.
+    pub assumed_place: bool,
     /// Where the covered range starts (or ends) cannot be told exactly: the
     /// bytes between these positions are blank in every copy. The widest
     /// range is used.
@@ -914,7 +923,15 @@ pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
         )
     });
     found.truncate(MAX_FOUND);
-    if found.iter().any(|f| f.ambiguous) {
+    if found.iter().any(|f| f.unplaceable) {
+        findings.limits.push(
+            "Some rules found fit wherever in their range the checksum would be kept. More \
+             copies cannot show the position: if the game has such a checksum and you know \
+             where it is, use \"Describe a checksum by hand\"."
+                .into(),
+        );
+    }
+    if found.iter().any(|f| f.ambiguous && !f.unplaceable) {
         findings.limits.push(
             "Some places fit more than one checksum rule in every copy. EmuWiz does not pick one: \
              add another copy, made after a different change, to tell them apart."
@@ -950,6 +967,8 @@ fn found(checksum: TemplateChecksum, weak: bool, uncertain: Option<Span>) -> Fou
         checksum,
         weak,
         ambiguous: false,
+        unplaceable: false,
+        assumed_place: false,
         uncertain,
         notes: Vec::new(),
     }
@@ -1418,6 +1437,21 @@ fn dedupe(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
     kept
 }
 
+/// Whether a rule kept inside its own range says the same thing at every
+/// word of that range: the exclusive-or of all its words, or the sum of all
+/// its words (each as wide as the checksum), is a fixed value.
+fn place_free(c: &TemplateChecksum) -> bool {
+    match c.algorithm {
+        Algorithm::Xor8 | Algorithm::Xor16 | Algorithm::Xor32 => {
+            matches!(c.finish, Finish::None | Finish::Invert | Finish::Xor(_))
+        }
+        Algorithm::Sum8 | Algorithm::Words16 | Algorithm::Words32 => {
+            matches!(c.finish, Finish::Total(_))
+        }
+        _ => false,
+    }
+}
+
 /// Marks places that more than one different rule with evidence of its own
 /// fits.
 fn mark_ambiguous(copies: &[&[u8]], mut kept: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
@@ -1446,7 +1480,58 @@ fn mark_ambiguous(copies: &[&[u8]], mut kept: Vec<FoundChecksum>) -> Vec<FoundCh
             places.push(f.checksum.at);
         }
     }
+    // Rules of a kind that holds at every word of the range (see
+    // `place_free`): two of them, each kept inside the other's range, are
+    // one fact seen from two places, whatever their exact edges.
+    let free: Vec<(usize, Algorithm, ByteOrder, u64, u64, u64)> = kept
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| inside(&f.checksum) && place_free(&f.checksum))
+        .map(|(index, f)| {
+            let c = &f.checksum;
+            (index, c.algorithm, c.order, c.at, c.start, c.end)
+        })
+        .collect();
+    let mut unplaceable = vec![false; kept.len()];
+    for a in &free {
+        unplaceable[a.0] = free.iter().any(|b| {
+            (a.1, a.2) == (b.1, b.2)
+                && a.3 != b.3
+                && (a.4..a.5).contains(&b.3)
+                && (b.4..b.5).contains(&a.3)
+        });
+    }
+    // The same fact seen from the edge of the range (the rule kept just
+    // before or after what it covers): the usual place for a checksum, but
+    // a suggestion only. It is as ambiguous as the others; the person may
+    // still choose it, told what is assumed.
+    let embedded: Vec<(Algorithm, ByteOrder, u64)> = free
+        .iter()
+        .filter(|a| unplaceable[a.0])
+        .map(|a| (a.1, a.2, a.3))
+        .collect();
     for f in &mut kept {
+        let c = &f.checksum;
+        let at_edge = c.at + c.width() as u64 == c.start || c.at == c.end;
+        if at_edge
+            && place_free(c)
+            && embedded
+                .iter()
+                .any(|e| (e.0, e.1) == (c.algorithm, c.order) && (c.start..c.end).contains(&e.2))
+        {
+            f.ambiguous = true;
+            f.unplaceable = true;
+            f.assumed_place = true;
+            f.notes.push(
+                "This kind of rule fits wherever in its range the checksum is kept, so its \
+                 position is not verified and more copies cannot settle it. Choosing it \
+                 assumes the usual place, at the edge of the range. If the game keeps it \
+                 elsewhere, describe the checksum by hand instead."
+                    .into(),
+            );
+        }
+    }
+    for (index, f) in kept.iter_mut().enumerate() {
         let shared_place = by_place
             .get(&(f.checksum.at, f.checksum.width()))
             .is_some_and(|n| *n > 1)
@@ -1455,8 +1540,17 @@ fn mark_ambiguous(copies: &[&[u8]], mut kept: Vec<FoundChecksum>) -> Vec<FoundCh
             && by_range
                 .get(&range_key(&f.checksum))
                 .is_some_and(|places| places.len() > 1);
-        if shared_place || any_place {
+        if shared_place || any_place || unplaceable[index] {
             f.ambiguous = true;
+        }
+        if unplaceable[index] && !f.assumed_place {
+            f.unplaceable = true;
+            f.notes.push(
+                "This rule holds just the same wherever in its range the checksum is kept, so \
+                 more copies cannot show where the game keeps it. If you know the position, \
+                 describe the checksum by hand."
+                    .into(),
+            );
         }
     }
     kept
@@ -1754,6 +1848,8 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
             checksum,
             weak: false,
             ambiguous: false,
+            unplaceable: false,
+            assumed_place: false,
             // Relative to the first slot covered.
             uncertain: uncertain.map(|span| {
                 let by = (first as i64 - out_first as i64) as u64;

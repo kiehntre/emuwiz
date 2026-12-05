@@ -906,7 +906,19 @@ fn checksums(ui: &mut egui::Ui, creator: &mut Creator) {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(one.checksum.summary())
                                 .on_hover_text(one.checksum.describe());
-                            if one.ambiguous {
+                            if one.assumed_place {
+                                status_badge(
+                                    ui,
+                                    "Position assumed, not verified",
+                                    StatusTone::Warning,
+                                );
+                            } else if one.unplaceable {
+                                status_badge(
+                                    ui,
+                                    "Position cannot be found from copies",
+                                    StatusTone::Warning,
+                                );
+                            } else if one.ambiguous {
                                 status_badge(
                                     ui,
                                     "Another rule fits too: add a copy",
@@ -922,11 +934,23 @@ fn checksums(ui: &mut egui::Ui, creator: &mut Creator) {
                                 status_badge(ui, "Matches every copy", StatusTone::Success);
                             }
                             if ui
-                                .add_enabled(!one.ambiguous, egui::Button::new("Use this").small())
-                                .on_disabled_hover_text(
-                                    "These copies fit more than one rule here, so EmuWiz does \
-                                     not choose: add a copy made after a different change.",
+                                .add_enabled(
+                                    !one.ambiguous || one.assumed_place,
+                                    egui::Button::new(if one.assumed_place {
+                                        "Use the assumed position"
+                                    } else {
+                                        "Use this"
+                                    })
+                                    .small(),
                                 )
+                                .on_disabled_hover_text(if one.unplaceable {
+                                    "This rule fits wherever in its range the checksum is kept, \
+                                     so more copies cannot settle it. If you know the position, \
+                                     use \"Describe a checksum by hand\" below."
+                                } else {
+                                    "These copies fit more than one rule here, so EmuWiz does \
+                                     not choose: add a copy made after a different change."
+                                })
                                 .clicked()
                             {
                                 chosen = Some(index);

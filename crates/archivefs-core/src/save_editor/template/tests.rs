@@ -1692,6 +1692,148 @@ fn erased_bytes_after_the_used_slots_are_not_counted_as_slots() {
     assert_eq!((repeat.count, repeat.stride), (2, 0x200), "{found:#?}");
 }
 
+/// Copies of a save whose bytes 0x40..0x100 change at every save and are
+/// protected by `rule`, kept inside that range.
+fn embedded(rule: &checksum::TemplateChecksum) -> Vec<Vec<u8>> {
+    (1u32..=5)
+        .map(|save| {
+            let mut bytes = vec![0u8; 0x400];
+            let fresh = noise(500 + save);
+            bytes[0x40..0x100].copy_from_slice(&fresh[..0xC0]);
+            rule.put(&mut bytes);
+            assert!(rule.ok(&bytes));
+            bytes
+        })
+        .collect()
+}
+
+/// What an embedded rule of a kind that fits at every word of its range
+/// must give: candidates at several places, none offered for use, each
+/// marked as something copies cannot settle, and the person pointed at the
+/// manual option instead of being asked for more copies.
+fn assert_unplaceable(rule: &checksum::TemplateChecksum) {
+    let copies = embedded(rule);
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let findings = checksum::find(&views).unwrap();
+    let same: Vec<&checksum::FoundChecksum> = findings
+        .found
+        .iter()
+        .filter(|f| f.checksum.algorithm == rule.algorithm && f.checksum.order == rule.order)
+        .filter(|f| (0x40..0x100).contains(&f.checksum.at))
+        .collect();
+    // Seen from the edge of the range the rule stays offered, saying what
+    // it assumes; kept inside the range it cannot be placed.
+    let (same, at_edge): (Vec<_>, Vec<_>) =
+        same.into_iter().partition(|f| f.checksum.gap.is_some());
+    for f in &at_edge {
+        assert!(f.ambiguous && f.unplaceable && f.assumed_place, "{f:#?}");
+        assert!(
+            f.notes.iter().any(|note| note.contains("by hand")),
+            "{f:#?}"
+        );
+    }
+    // Nothing of this kind is offered as matching, and no further copy is
+    // asked for where none can help.
+    assert!(same.iter().all(|f| !f.assumed_place));
+    assert!(
+        !findings
+            .limits
+            .iter()
+            .any(|limit| limit.contains("add another copy"))
+            || findings.found.iter().any(|f| f.ambiguous && !f.unplaceable),
+        "{:?}",
+        findings.limits
+    );
+    let mut places: Vec<u64> = same.iter().map(|f| f.checksum.at).collect();
+    places.sort_unstable();
+    places.dedup();
+    assert!(
+        places.len() >= 2 && places.contains(&rule.at),
+        "{findings:#?}"
+    );
+    for f in &same {
+        assert!(f.ambiguous && f.unplaceable, "{f:#?}");
+        assert!(
+            f.notes.iter().any(|note| note.contains("by hand")),
+            "{f:#?}"
+        );
+    }
+    assert!(
+        findings
+            .limits
+            .iter()
+            .any(|limit| limit.contains("by hand")),
+        "{:?}",
+        findings.limits
+    );
+    // Five more copies change nothing about it.
+    let mut more = copies.clone();
+    more.extend((6u32..=10).map(|save| {
+        let mut bytes = vec![0u8; 0x400];
+        let fresh = noise(500 + save);
+        bytes[0x40..0x100].copy_from_slice(&fresh[..0xC0]);
+        rule.put(&mut bytes);
+        bytes
+    }));
+    let views: Vec<&[u8]> = more.iter().map(Vec::as_slice).collect();
+    let again = checksum::find(&views).unwrap();
+    assert!(
+        again
+            .found
+            .iter()
+            .filter(|f| f.checksum.algorithm == rule.algorithm)
+            .filter(|f| (0x40..0x100).contains(&f.checksum.at) && f.checksum.gap.is_some())
+            .all(|f| f.ambiguous && f.unplaceable),
+        "{again:#?}"
+    );
+    // Described by hand, with its position, the rule is usable as it is.
+    let mut edited = copies[0].clone();
+    edited[0x50] ^= 0x5A;
+    assert!(!rule.ok(&edited));
+    rule.put(&mut edited);
+    assert!(rule.ok(&edited));
+}
+
+/// Limit, established with synthetic saves only (no real game of this kind
+/// has been tested): an exclusive-or checksum kept inside the range it
+/// covers cannot be located from copies.
+#[test]
+fn an_embedded_exclusive_or_checksum_cannot_be_placed_from_copies() {
+    use checksum::{Algorithm, Finish};
+    let mut rule = design(
+        Algorithm::Xor16,
+        ByteOrder::Little,
+        Finish::None,
+        0x60,
+        0x40..0x100,
+    );
+    // Kept inside its range, counted as zero when worked out.
+    rule.gap = Some(checksum::Span {
+        start: 0x60,
+        end: 0x62,
+    });
+    assert_unplaceable(&rule);
+}
+
+/// The same limit for a sum of whole words that comes to a fixed total.
+#[test]
+fn an_embedded_whole_word_sum_checksum_cannot_be_placed_from_copies() {
+    use checksum::{Algorithm, Finish};
+    let mut rule = design(
+        Algorithm::Words16,
+        ByteOrder::Little,
+        Finish::Total(0),
+        0x60,
+        0x40..0x100,
+    );
+    // Kept inside its range, counted as zero when worked out.
+    rule.gap = Some(checksum::Span {
+        start: 0x60,
+        end: 0x62,
+    });
+    assert_unplaceable(&rule);
+}
+
 /// The six real Dragon Warrior copies of the acceptance journey (three gold
 /// saves, then three with a second journal; ignored by default,
 /// EMUWIZ_REAL_DW_SIX_COPIES names their folder).
@@ -1707,7 +1849,9 @@ fn real_six_copies_give_the_journal_checksum_for_both_journals() {
         .filter(|path| path.extension().is_some_and(|e| e == "srm"))
         .collect();
     names.sort();
-    assert_eq!(names.len(), 6, "{names:?}");
+    // Six, or more once further gold saves were added before them; the
+    // last one has both journals in use.
+    assert!(names.len() >= 6, "{names:?}");
     let copies: Vec<Vec<u8>> = names.iter().map(|name| fs::read(name).unwrap()).collect();
     let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
     let started = std::time::Instant::now();
@@ -1736,7 +1880,7 @@ fn real_six_copies_give_the_journal_checksum_for_both_journals() {
     );
     let journals: Vec<u64> = first
         .checksum
-        .in_use(&copies[5])
+        .in_use(copies.last().unwrap())
         .iter()
         .map(|slot| slot.at)
         .collect();
