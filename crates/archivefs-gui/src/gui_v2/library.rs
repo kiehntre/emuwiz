@@ -29,6 +29,10 @@ use std::{
 
 pub(crate) const UNKNOWN_PLATFORM: &str = "Unknown system";
 /// Status for preservation-only media; Play is never offered for it.
+/// An installed game whose installer says it is there.
+pub(crate) const INSTALLED_PLAYABLE_STATUS: &str = "Playable (installed)";
+/// An installed game whose installer's folder could not be read just now.
+pub(crate) const INSTALLED_UNCHECKED_STATUS: &str = "Could not be checked";
 pub(crate) const PRESERVATION_ONLY_STATUS: &str = "Preservation-only · not offered for play";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -189,6 +193,9 @@ pub(super) struct Game {
     pub storage: Option<FolderState>,
     pub screenscraper:
         Option<archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
+    /// An installed game whose installer's folder could not be read at the
+    /// last look: it stays listed, and is not offered for play until it can.
+    pub installed_unchecked: bool,
     pub(super) search: String,
 }
 
@@ -277,6 +284,7 @@ impl Game {
             attention,
             storage: None,
             screenscraper: None,
+            installed_unchecked: false,
             search,
         }
     }
@@ -315,6 +323,22 @@ impl Game {
         self.archive.is_installed_game()
     }
 
+    /// The badge of an installed game.
+    pub fn installed_status(&self) -> &'static str {
+        if self.installed_unchecked {
+            INSTALLED_UNCHECKED_STATUS
+        } else {
+            INSTALLED_PLAYABLE_STATUS
+        }
+    }
+
+    /// Not started through the Library's file checks: a preservation-only
+    /// record is never played, and an installed game is started by its
+    /// installer from Game details. No launch check ever reads either.
+    pub fn no_file_launch(&self) -> bool {
+        self.is_preservation_only() || self.is_installed_game()
+    }
+
     /// A preservation-only record (an RZX gameplay recording): shown and
     /// kept, never offered for play.
     pub fn is_preservation_only(&self) -> bool {
@@ -325,6 +349,8 @@ impl Game {
     pub fn status(&self) -> &'static str {
         if self.is_preservation_only() {
             PRESERVATION_ONLY_STATUS
+        } else if self.is_installed_game() {
+            self.installed_status()
         } else if self.attention {
             "Needs attention"
         } else if self.inspection_incomplete && self.dat_exact.is_none() {
@@ -519,6 +545,9 @@ pub(super) struct Library {
     pub retired_reasons: HashMap<i64, archivefs_core::catalogue_supersession::Retirement>,
     /// What the identity classification needs beyond the rows themselves.
     pub identity_context: IdentityContext,
+    /// What is stored about each installed game (hidden and no-longer-
+    /// installed ones included), by Library row id.
+    pub installed: HashMap<i64, archivefs_core::InstalledGameRow>,
     /// What One per Game reads. Absent until a library is loaded.
     pub edition_sources: Option<std::sync::Arc<super::one_per_game::Sources>>,
 }

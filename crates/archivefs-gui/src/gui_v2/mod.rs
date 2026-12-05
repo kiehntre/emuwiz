@@ -1206,6 +1206,21 @@ impl App {
             _ => route.clone(),
         };
         self.moved_game = (resolved != route).then(|| resolved.game()).flatten();
+        // Every page that works on a game's file (checks, identity review,
+        // launch tasks, cheats) is closed to an installed game: it opens the
+        // game's own details instead.
+        let resolved = match resolved.game() {
+            Some(id)
+                if !matches!(resolved, Route::Game(_) | Route::BrowsePlayGame(_))
+                    && self
+                        .library
+                        .game(id)
+                        .is_some_and(|game| game.is_installed_game()) =>
+            {
+                Route::Game(id)
+            }
+            _ => resolved,
+        };
         if matches!(resolved, Route::ReviewIdentity(_)) {
             // Re-read what is recorded each time the review is opened, so a
             // check or setup done elsewhere is reflected on return.

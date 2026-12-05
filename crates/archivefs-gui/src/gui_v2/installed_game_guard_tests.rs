@@ -134,3 +134,159 @@ fn one_per_game_never_treats_an_installed_game_as_a_version_to_set_aside() {
         "One per Game",
     );
 }
+
+/// A library database with one ordinary PS3 file and what RPCS3 has
+/// installed, read the way Blue reads it.
+struct InstalledLibrary {
+    path: std::path::PathBuf,
+}
+
+impl InstalledLibrary {
+    const ROOT: &'static str = "/profiles/rpcs3/dev_hdd0/game";
+
+    fn new() -> Self {
+        Self {
+            path: super::tests::own_library_database(),
+        }
+    }
+
+    fn look(&self, listed: bool, titles: &[(&str, &str)]) {
+        use archivefs_core::launch::installed_game::{
+            InstalledFolderReport, InstalledGameIdentity, InstalledGameRecord, InstallerKind,
+        };
+        let report = InstalledFolderReport {
+            install_root: Self::ROOT.into(),
+            listed,
+            complete: true,
+            records: titles
+                .iter()
+                .map(|(title_id, title)| InstalledGameRecord {
+                    identity: InstalledGameIdentity {
+                        installer: InstallerKind::Rpcs3,
+                        platform: "PS3".into(),
+                        stable_id: (*title_id).into(),
+                    },
+                    title: Some((*title).into()),
+                    version: None,
+                    install_folder: std::path::Path::new(Self::ROOT).join(title_id),
+                    startable: Ok(()),
+                })
+                .collect(),
+            not_judged: Vec::new(),
+        };
+        archivefs_core::Database::open_existing(&self.path)
+            .unwrap()
+            .sync_installed_game_folders(InstallerKind::Rpcs3, &[report])
+            .unwrap();
+    }
+
+    fn load(&self) -> Library {
+        super::backend::load_library_with_catalogues(&self.path, &Default::default()).unwrap()
+    }
+}
+
+fn titles(library: &Library, filter: &super::library::Filter) -> Vec<String> {
+    library
+        .filter(filter)
+        .into_iter()
+        .map(|index| library.games[index].title.clone())
+        .collect()
+}
+
+#[test]
+fn installed_games_are_in_the_main_library_views_searches_and_the_ps3_filter() {
+    let fixture = InstalledLibrary::new();
+    fixture.look(
+        true,
+        &[("NPEB00747", "Alpha Quest"), ("NPUB30196", "Beta Run")],
+    );
+    let library = fixture.load();
+    assert_eq!(library.games.len(), 2);
+    let game = library
+        .games
+        .iter()
+        .find(|game| game.title == "Alpha Quest")
+        .unwrap();
+    assert!(game.is_installed_game());
+    assert_eq!(game.status(), "Playable (installed)");
+    assert!(!game.attention);
+    // Counted under its system, found by the system filter and by search.
+    assert_eq!(library.platforms.get(&game.platform), Some(&2));
+    let mut filter = super::library::Filter {
+        platform: game.platform.clone(),
+        ..Default::default()
+    };
+    assert_eq!(titles(&library, &filter), ["Alpha Quest", "Beta Run"]);
+    filter.search = "beta".into();
+    assert_eq!(titles(&library, &filter), ["Beta Run"]);
+    // Never kept back as an old location, although its folder is not one
+    // of the configured ones (and here does not even exist).
+    assert!(library.retired.is_empty() && library.historical.is_empty());
+    // And never among the rows the file tools read.
+    assert!(library.file_games().is_empty());
+    let stored = &library.installed[&game.archive.id];
+    assert_eq!(stored.identity.stable_id, "NPEB00747");
+}
+
+#[test]
+fn an_unreadable_profile_keeps_the_entry_as_could_not_be_checked_across_reloads() {
+    let fixture = InstalledLibrary::new();
+    fixture.look(true, &[("NPEB00747", "Alpha Quest")]);
+    let before = fixture.load().games[0].archive.id;
+    fixture.look(false, &[]);
+    let library = fixture.load();
+    assert_eq!(library.games.len(), 1);
+    let game = &library.games[0];
+    assert_eq!(game.archive.id, before);
+    assert_eq!(game.status(), "Could not be checked");
+    assert!(game.installed_unchecked);
+    // Readable again: the same entry, playable.
+    fixture.look(true, &[("NPEB00747", "Alpha Quest")]);
+    let library = fixture.load();
+    assert_eq!(library.games[0].archive.id, before);
+    assert_eq!(library.games[0].status(), "Playable (installed)");
+}
+
+#[test]
+fn remove_from_emuwiz_hides_the_entry_across_reloads_and_show_again_restores_it() {
+    use archivefs_core::launch::installed_game::{InstalledGameIdentity, InstallerKind};
+    let fixture = InstalledLibrary::new();
+    let both = [("NPEB00747", "Alpha Quest"), ("NPUB30196", "Beta Run")];
+    fixture.look(true, &both);
+    let before = fixture.load();
+    let alpha = before
+        .games
+        .iter()
+        .find(|game| game.title == "Alpha Quest")
+        .unwrap()
+        .archive
+        .id;
+    let identity = InstalledGameIdentity {
+        installer: InstallerKind::Rpcs3,
+        platform: "PS3".into(),
+        stable_id: "NPEB00747".into(),
+    };
+    let set = |hidden: bool| {
+        archivefs_core::Database::open_existing(&fixture.path)
+            .unwrap()
+            .set_installed_game_hidden(&identity, hidden)
+            .unwrap();
+    };
+    set(true);
+    // RPCS3 is looked at again; the game is still installed there.
+    fixture.look(true, &both);
+    let library = fixture.load();
+    assert_eq!(library.games.len(), 1);
+    assert_eq!(library.games[0].title, "Beta Run");
+    // Still known, as hidden, for "Hidden installed games".
+    assert!(library.installed[&alpha].hidden);
+    set(false);
+    let library = fixture.load();
+    assert_eq!(library.games.len(), 2);
+    assert!(
+        library
+            .game(alpha)
+            .is_some_and(|game| game.title == "Alpha Quest")
+    );
+    assert!(!library.installed[&alpha].hidden);
+}

@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
+use archivefs_core::InstalledCheck;
+use archivefs_core::launch::installed_game::InstalledGameIdentity;
 use archivefs_core::launch::process_spawn::{
     PreparedProcessCommand, WatchedProcess, spawn_watched_process,
 };
@@ -27,8 +29,9 @@ use archivefs_core::patch_manager::Rpcs3ProfileDiscoveryRoots;
 use eframe::egui::{self, RichText};
 
 use super::super::App;
-use super::super::library::Library;
+use super::super::library::{Game, Library};
 use super::super::routes::Route;
+use super::super::routes::Section;
 
 /// The most Library package rows whose headers one refresh reads.
 const MAX_PACKAGE_ROWS: usize = 4000;
@@ -71,6 +74,13 @@ pub(in crate::gui_v2) struct State {
     /// RPCS3 started by Play; only watched, never signalled.
     playing: Option<(String, Box<WatchedProcess>)>,
     message: Option<String>,
+    /// "Remove <title> from EmuWiz?" waiting for an answer.
+    confirm_remove: Option<(InstalledGameIdentity, String)>,
+    /// A "Remove from EmuWiz" or "Show again" being written to EmuWiz's own
+    /// library database on a worker.
+    changing: Option<Receiver<Result<(), String>>>,
+    /// The Library should be read again (an entry was hidden or shown).
+    reload: bool,
 }
 
 /// The PS3 package rows of the Library.
@@ -165,6 +175,18 @@ impl State {
                 }
             }
         }
+        if let Some(receiver) = self.changing.take() {
+            match receiver.try_recv() {
+                Ok(Ok(())) => self.reload = true,
+                Ok(Err(error)) => {
+                    self.message = Some(format!("EmuWiz could not save that: {error}"));
+                }
+                Err(TryRecvError::Empty) => self.changing = Some(receiver),
+                Err(TryRecvError::Disconnected) => {
+                    self.message = Some("EmuWiz could not save that.".into());
+                }
+            }
+        }
         if let Some((title_id, receiver)) = self.preparing.take() {
             match receiver.try_recv() {
                 Ok(Ok(command)) => match spawn_watched_process(&command) {
@@ -194,6 +216,61 @@ impl State {
 
     fn busy(&self) -> bool {
         self.preparing.is_some() || self.playing.is_some()
+    }
+
+    /// The RPCS3 profile whose game folder holds `install_folder`, once the
+    /// check has finished.
+    fn profile_of(&self, install_folder: &Path) -> Option<&Rpcs3InstalledProfile> {
+        let Scan::Ready(loaded) = &self.scan else {
+            return None;
+        };
+        let game_folder = install_folder.parent()?;
+        loaded.scan.profiles.iter().find(|profile| {
+            profile
+                .dev_hdd0
+                .as_deref()
+                .is_some_and(|dev_hdd0| dev_hdd0.join("game") == game_folder)
+        })
+    }
+
+    /// The Library's package rows for one title ID, once the check has
+    /// finished.
+    fn packages_of(&self, title_id: &str) -> &[LibraryRow] {
+        match &self.scan {
+            Scan::Ready(loaded) => loaded
+                .library
+                .get(title_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            _ => &[],
+        }
+    }
+
+    /// Writes "Remove from EmuWiz" (`hidden`) or "Show again" for one
+    /// installed game to EmuWiz's own library database, on a worker.
+    /// Nothing in RPCS3 is touched.
+    fn set_hidden(
+        &mut self,
+        context: &egui::Context,
+        identity: InstalledGameIdentity,
+        hidden: bool,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        self.changing = Some(receiver);
+        let context = context.clone();
+        crate::gui_v2::backend::spawn_worker(move || {
+            let result = archivefs_core::default_database_path()
+                .and_then(archivefs_core::Database::open_existing)
+                .and_then(|mut database| database.set_installed_game_hidden(&identity, hidden))
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+            context.request_repaint();
+        });
+    }
+
+    /// True once after an entry was hidden or shown: read the Library again.
+    fn take_reload(&mut self) -> bool {
+        std::mem::take(&mut self.reload)
     }
 
     /// Checks the title again on a worker and prepares RPCS3's command; the
@@ -463,14 +540,234 @@ fn show_profile(
     clicked
 }
 
+/// The line under an installed game's actions: why it has no file tools.
+pub(in crate::gui_v2) const NOT_ORGANISED: &str =
+    "This game is installed in RPCS3. EmuWiz does not move or rename installed games.";
+pub(in crate::gui_v2) const REMOVE_FROM_EMUWIZ: &str = "Remove from EmuWiz";
+/// The body of the "Remove <title> from EmuWiz?" question.
+pub(in crate::gui_v2) const REMOVE_BODY: &str = "The game stays installed in RPCS3 and its saves \
+     are not touched. EmuWiz just stops showing it. It comes back if you choose Show hidden \
+     installed games.";
+pub(in crate::gui_v2) const HIDDEN_HEADING: &str = "Hidden installed games";
+pub(in crate::gui_v2) const SHOW_AGAIN: &str = "Show again";
+
+/// The title of the question asked before an entry is hidden.
+pub(in crate::gui_v2) fn remove_title(title: &str) -> String {
+    format!("Remove {title} from EmuWiz?")
+}
+
+/// Whether Play can be offered for an installed game, or why not. Pure.
+pub(in crate::gui_v2) fn play_offer(
+    check: InstalledCheck,
+    scanned: bool,
+    profile: Option<&Rpcs3InstalledProfile>,
+) -> Result<(), String> {
+    match check {
+        InstalledCheck::Installed => {}
+        InstalledCheck::CouldNotBeChecked => {
+            return Err(
+                "RPCS3's game folder could not be read just now, so EmuWiz cannot tell whether \
+                 this game is still installed. Connect its storage, then refresh."
+                    .into(),
+            );
+        }
+        InstalledCheck::NotInstalled => {
+            return Err("RPCS3 no longer has this game installed.".into());
+        }
+    }
+    if !scanned {
+        return Err("Checking RPCS3…".into());
+    }
+    match profile {
+        None => Err("EmuWiz could not find the RPCS3 this game is installed in.".into()),
+        Some(profile) => profile.binding.as_ref().map(|_| ()).map_err(Clone::clone),
+    }
+}
+
 impl App {
     pub(in crate::gui_v2) fn rpcs3_installed_page(&mut self, ui: &mut egui::Ui) {
         let library = self.library.clone();
         let open = show(ui, &mut self.tools.rpcs3_installed, || {
             package_rows(&library)
         });
+        // Entries the player removed from EmuWiz, with the way back.
+        let hidden: Vec<_> = library
+            .installed
+            .values()
+            .filter(|row| row.hidden)
+            .collect();
+        if !hidden.is_empty() {
+            ui.separator();
+            ui.heading(HIDDEN_HEADING);
+            ui.label("These games are still installed in RPCS3. EmuWiz is not showing them.");
+            let idle = self.tools.rpcs3_installed.changing.is_none();
+            let mut sorted = hidden;
+            sorted.sort_by(|left, right| left.title.cmp(&right.title));
+            for row in sorted {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{} ({})", row.title, row.identity.stable_id));
+                    if ui
+                        .add_enabled(idle, egui::Button::new(SHOW_AGAIN))
+                        .clicked()
+                    {
+                        self.tools.rpcs3_installed.set_hidden(
+                            ui.ctx(),
+                            row.identity.clone(),
+                            false,
+                        );
+                    }
+                });
+            }
+        }
+        if self.tools.rpcs3_installed.take_reload() {
+            self.load(false);
+        }
         if let Some(id) = open {
             self.go(Route::Game(id));
+        }
+    }
+
+    /// Game details for an installed game. Nothing here reads, checks,
+    /// hashes or changes a file of the installation: the only actions are
+    /// Play (RPCS3 starts its own installed game), opening the folder,
+    /// collections, and "Remove from EmuWiz" (which hides the entry in
+    /// EmuWiz's own database and leaves RPCS3 alone).
+    pub(in crate::gui_v2) fn installed_game_detail(&mut self, ui: &mut egui::Ui, game: &Game) {
+        let id = game.archive.id;
+        let library = self.library.clone();
+        let Some(row) = library.installed.get(&id) else {
+            ui.label("EmuWiz has no record of this installed game. Refresh the game list.");
+            return;
+        };
+        {
+            let state = &mut self.tools.rpcs3_installed;
+            if matches!(state.scan, Scan::NotStarted) {
+                state.start(ui.ctx(), package_rows(&library));
+            }
+            state.poll();
+            if state.busy() || state.changing.is_some() || matches!(state.scan, Scan::Scanning(_)) {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        }
+        if self.tools.rpcs3_installed.take_reload() {
+            self.load(false);
+            self.go(Route::Section(Section::Games));
+            return;
+        }
+        super::super::title_fit::title_label(
+            ui,
+            &game.title,
+            crate::ui::theme::TextRole::PageTitle,
+            3,
+        );
+        ui.label(format!("{} · {}", game.platform, game.installed_status()));
+        ui.add_space(crate::ui::theme::SPACE_SM);
+
+        let state = &self.tools.rpcs3_installed;
+        let scanned = matches!(state.scan, Scan::Ready(_) | Scan::Failed(_));
+        let profile = state.profile_of(&row.install_folder).cloned();
+        let offer = play_offer(row.last_check, scanned, profile.as_ref());
+        let idle = !state.busy();
+        let playing = state
+            .playing
+            .as_ref()
+            .is_some_and(|(title_id, _)| *title_id == row.identity.stable_id);
+        let message = state.message.clone();
+        let packages: Vec<LibraryRow> = state.packages_of(&row.identity.stable_id).to_vec();
+
+        let mut open_folder = false;
+        ui.horizontal(|ui| {
+            let play = ui.add_enabled(
+                offer.is_ok() && idle,
+                egui::Button::new(RichText::new("Play").strong()).min_size(egui::vec2(180.0, 44.0)),
+            );
+            if play.clicked()
+                && let Some(profile) = &profile
+            {
+                self.tools
+                    .rpcs3_installed
+                    .play(ui.ctx(), profile, &row.identity.stable_id);
+            }
+            open_folder = ui.button("Open installation folder").clicked();
+        });
+        if playing {
+            ui.label("RPCS3 was started with this game.");
+        }
+        if let Err(reason) = &offer {
+            ui.label(RichText::new(reason).color(ui.visuals().warn_fg_color));
+        }
+        if let Some(message) = &message {
+            ui.label(RichText::new(message).color(ui.visuals().warn_fg_color));
+        }
+        if open_folder {
+            let job = self
+                .activity
+                .queue("Opening the game folder", Route::Game(id), false);
+            self.send(
+                job,
+                crate::gui_v2::backend::Command::OpenFolder(row.install_folder.clone()),
+            );
+        }
+        ui.add_space(crate::ui::theme::SPACE_SM);
+        self.collection_message(ui);
+        self.game_collection_actions(ui, id, &game.title);
+        self.collection_dialogs(ui.ctx());
+
+        ui.add_space(crate::ui::theme::SPACE_SM);
+        ui.heading("Where this game is");
+        match &profile {
+            Some(profile) => ui.label(format!("Installed in RPCS3 ({})", profile.label())),
+            None => ui.label("Installed in RPCS3"),
+        };
+        ui.label(
+            RichText::new(row.install_folder.display().to_string())
+                .small()
+                .color(crate::ui::theme::muted(ui)),
+        );
+        for package in &packages {
+            ui.label(format!("Package file: {}", package.path.display()));
+        }
+        ui.label(format!("Title ID: {}", row.identity.stable_id));
+
+        ui.add_space(crate::ui::theme::SPACE_SM);
+        ui.label(RichText::new(NOT_ORGANISED).color(crate::ui::theme::muted(ui)));
+        if ui
+            .add_enabled(
+                self.tools.rpcs3_installed.changing.is_none(),
+                egui::Button::new(REMOVE_FROM_EMUWIZ),
+            )
+            .clicked()
+        {
+            self.tools.rpcs3_installed.confirm_remove =
+                Some((row.identity.clone(), game.title.clone()));
+        }
+        if let Some((identity, title)) = self.tools.rpcs3_installed.confirm_remove.clone() {
+            let mut answer = None;
+            egui::Window::new(remove_title(&title))
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label(REMOVE_BODY);
+                    ui.horizontal(|ui| {
+                        if ui.button(REMOVE_FROM_EMUWIZ).clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            match answer {
+                Some(true) => {
+                    self.tools.rpcs3_installed.confirm_remove = None;
+                    self.tools
+                        .rpcs3_installed
+                        .set_hidden(ui.ctx(), identity, true);
+                }
+                Some(false) => self.tools.rpcs3_installed.confirm_remove = None,
+                None => {}
+            }
         }
     }
 }
@@ -569,6 +866,50 @@ mod tests {
                 PathBuf::from("/games/ps3/Other.pkg"),
                 PathBuf::from("/games/ps3/Away.pkg")
             ]
+        );
+    }
+
+    #[test]
+    fn installed_game_wording_is_the_agreed_wording() {
+        assert_eq!(
+            NOT_ORGANISED,
+            "This game is installed in RPCS3. EmuWiz does not move or rename installed games."
+        );
+        assert_eq!(remove_title("A Game"), "Remove A Game from EmuWiz?");
+        assert_eq!(
+            REMOVE_BODY,
+            "The game stays installed in RPCS3 and its saves are not touched. EmuWiz just stops \
+             showing it. It comes back if you choose Show hidden installed games."
+        );
+        assert_eq!(REMOVE_FROM_EMUWIZ, "Remove from EmuWiz");
+        assert_eq!(HIDDEN_HEADING, "Hidden installed games");
+        assert_eq!(SHOW_AGAIN, "Show again");
+    }
+
+    #[test]
+    fn play_is_offered_only_for_a_checked_installation_with_a_usable_rpcs3() {
+        let usable = profile(Ps3InstalledInventory::default(), None);
+        // Whatever the fixture's RPCS3 is, the offer follows it exactly.
+        assert_eq!(
+            play_offer(InstalledCheck::Installed, true, Some(&usable)).is_ok(),
+            usable.binding.is_ok()
+        );
+        let mut without = usable.clone();
+        without.binding = Err("RPCS3 is not installed.".into());
+        assert_eq!(
+            play_offer(InstalledCheck::Installed, true, Some(&without)),
+            Err("RPCS3 is not installed.".into())
+        );
+        // The profile's folder could not be read: never offered, with why.
+        let unchecked = play_offer(InstalledCheck::CouldNotBeChecked, true, Some(&usable));
+        assert!(unchecked.unwrap_err().contains("could not be read"));
+        assert!(play_offer(InstalledCheck::NotInstalled, true, Some(&usable)).is_err());
+        // Not offered while RPCS3 is still being looked for, or not found.
+        assert!(play_offer(InstalledCheck::Installed, false, None).is_err());
+        assert!(
+            play_offer(InstalledCheck::Installed, true, None)
+                .unwrap_err()
+                .contains("could not find")
         );
     }
 }

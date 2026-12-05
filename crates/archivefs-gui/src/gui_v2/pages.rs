@@ -2079,9 +2079,7 @@ impl App {
                                         if ui.button("Details").clicked() {
                                             self.go(Route::Game(game.archive.id));
                                         }
-                                        if !game.is_preservation_only()
-                                            && ui.button("Play").clicked()
-                                        {
+                                        if !game.no_file_launch() && ui.button("Play").clicked() {
                                             self.go(Route::Task {
                                                 section: Section::Launch,
                                                 game: game.archive.id,
@@ -2833,6 +2831,13 @@ impl App {
             }
             return;
         };
+        // An installed game has its own details: nothing below (the file
+        // checks, readiness, identity and advanced panels) may read, hash or
+        // offer a change to an installation.
+        if game.is_installed_game() {
+            self.installed_game_detail(ui, game);
+            return;
+        }
         self.imagery.note_opened(id);
         let latest_verification = self
             .verification
