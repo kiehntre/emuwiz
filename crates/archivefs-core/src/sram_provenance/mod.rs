@@ -547,15 +547,36 @@ impl PutBack {
             })
             .unwrap_or_default()
     }
+    /// Only the newest restore at each path counts (an older one was
+    /// replaced): while it stands, the bytes it published; once an Undo of
+    /// it started, only the bytes the Undo puts back (review of #780, C2).
     pub(super) fn from_receipts(receipts: &[crate::save_snapshots::SaveRestoreReceipt]) -> Self {
-        let mut put = std::collections::BTreeSet::new();
+        let mut newest: std::collections::BTreeMap<
+            &Path,
+            &crate::save_snapshots::SaveRestoreReceipt,
+        > = std::collections::BTreeMap::new();
         for receipt in receipts {
-            let path = receipt.target_binding.target_path.clone();
-            put.insert((path.clone(), receipt.post_restore_actual_sha256.clone()));
-            if receipt.rollback_eligible
-                && let Some(before) = &receipt.pre_restore_target_sha256
-            {
-                put.insert((path, before.clone()));
+            let path = receipt.target_binding.target_path.as_path();
+            let later = |kept: &crate::save_snapshots::SaveRestoreReceipt| {
+                (receipt.applied_unix_seconds, &receipt.receipt_path)
+                    > (kept.applied_unix_seconds, &kept.receipt_path)
+            };
+            if newest.get(path).is_none_or(|kept| later(kept)) {
+                newest.insert(path, receipt);
+            }
+        }
+        let mut put = std::collections::BTreeSet::new();
+        for (path, receipt) in newest {
+            let bytes = if crate::save_snapshots::single_file_restore_undone(receipt) {
+                receipt
+                    .pre_restore_target_sha256
+                    .clone()
+                    .filter(|_| !receipt.target_was_missing)
+            } else {
+                Some(receipt.post_restore_actual_sha256.clone())
+            };
+            if let Some(bytes) = bytes {
+                put.insert((path.to_path_buf(), bytes));
             }
         }
         Self(put)
@@ -567,6 +588,17 @@ impl PutBack {
     fn names(&self, path: &Path, sha256: &str) -> bool {
         self.0.contains(&(path.to_path_buf(), sha256.to_string()))
     }
+}
+
+/// For the restore engine's own test with real receipts: whether these
+/// receipts let save tracking trust `sha256` at `path`.
+#[cfg(test)]
+pub(crate) fn restore_put_back(
+    receipts: &[crate::save_snapshots::SaveRestoreReceipt],
+    path: &Path,
+    sha256: &str,
+) -> bool {
+    PutBack::from_receipts(receipts).names(path, sha256)
 }
 
 /// A recorded save as it applies to the file now: unchanged, or exactly the

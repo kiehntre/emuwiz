@@ -1305,6 +1305,12 @@ pub fn undo_single_file_restore_gated(
             SaveRestoreRefusal::DestinationChanged,
         ));
     }
+    // Recorded before the save is touched, so a restore that may have been
+    // undone never again counts as having put its bytes there (save
+    // tracking trusts identical bytes only from a restore that still
+    // stands; review of #780, C2). If this Undo then fails, the save only
+    // leaves tracking, the safe side.
+    mark_undone(receipt)?;
     if receipt.target_was_missing {
         fs::remove_file(target).map_err(|error| SaveRestoreError::Io {
             path: target.clone(),
@@ -1375,6 +1381,39 @@ pub fn undo_single_file_restore_gated(
         ));
     }
     Ok(())
+}
+
+fn undone_marker(receipt: &SaveRestoreReceipt) -> PathBuf {
+    receipt.receipt_path.with_extension("undone")
+}
+
+fn mark_undone(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
+    let marker = undone_marker(receipt);
+    if single_file_restore_undone(receipt) {
+        return Ok(());
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| SaveRestoreError::Io {
+            path: marker.clone(),
+            detail: format!("could not record the Undo: {error}"),
+        })?;
+    if let Some(parent) = marker.parent() {
+        sync_parent(parent).map_err(|error| SaveRestoreError::Io {
+            path: parent.to_path_buf(),
+            detail: error,
+        })?;
+    }
+    Ok(())
+}
+
+/// Whether an Undo of this restore was started (and so the restore may no
+/// longer stand). Kept beside the receipt; the receipt itself is unchanged.
+pub fn single_file_restore_undone(receipt: &SaveRestoreReceipt) -> bool {
+    fs::symlink_metadata(undone_marker(receipt)).is_ok_and(|metadata| metadata.is_file())
 }
 
 fn snapshot_file_path(snapshot: &SaveSnapshot) -> Result<PathBuf, SaveRestoreError> {
@@ -2101,6 +2140,55 @@ mod tests {
         undo_single_file_restore(&result.receipt, SaveQuiescenceRequirement::ConfirmedClosed)
             .unwrap();
         assert_eq!(fs::read(&source).unwrap(), b"changed");
+    }
+
+    /// Review of #780, C2: save tracking trusts identical bytes at a path
+    /// only from the newest restore there; while it stands, the bytes it
+    /// published; once undone, only the bytes its Undo put back.
+    #[test]
+    fn save_tracking_trusts_only_the_newest_restore_and_after_undo_only_what_undo_put_back() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("save.srm");
+        let hash = |bytes: &[u8]| {
+            let mut digest = Sha256::new();
+            digest.update(bytes);
+            hex_digest(digest)
+        };
+        fs::write(&source, b"first").unwrap();
+        let first = create_snapshot(&request(&source, &dir.path().join("snapshots"))).unwrap();
+        fs::write(&source, b"second").unwrap();
+        let second = create_snapshot(&request(&source, &dir.path().join("snapshots"))).unwrap();
+        fs::write(&source, b"played").unwrap();
+        let restore = |snapshot: &SaveSnapshot, now: u64| {
+            let binding = SaveTargetBinding::from_snapshot(snapshot);
+            let preflight = build_single_file_restore_preflight(
+                snapshot,
+                &binding,
+                SaveQuiescenceRequirement::ConfirmedClosed,
+            );
+            let mut options = restore_options(dir.path());
+            options.now_unix_seconds = now;
+            apply_single_file_restore(snapshot, &preflight, &options)
+                .unwrap()
+                .receipt
+        };
+        let older = restore(&first, 200);
+        let newer = restore(&second, 300);
+        let trusts = |receipts: &[SaveRestoreReceipt], bytes: &[u8]| {
+            crate::sram_provenance::restore_put_back(receipts, &source, &hash(bytes))
+        };
+        let both = [older.clone(), newer.clone()];
+        assert!(trusts(&both, b"second"), "the newest restore's bytes");
+        assert!(!trusts(&both, b"first"), "a superseded restore's bytes");
+        assert!(
+            !trusts(&both, b"played"),
+            "what it replaced, before any Undo"
+        );
+        undo_single_file_restore(&newer, SaveQuiescenceRequirement::ConfirmedClosed).unwrap();
+        assert!(single_file_restore_undone(&newer));
+        assert_eq!(fs::read(&source).unwrap(), b"first");
+        assert!(trusts(&both, b"first"), "what the Undo put back");
+        assert!(!trusts(&both, b"second"), "an undone restore's bytes");
     }
 
     #[test]
