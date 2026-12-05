@@ -135,6 +135,20 @@ pub struct ProbeResult {
     pub detail: String,
 }
 
+/// The detail of a probe that could not start a reader at all. The game is
+/// then tried as it was before the check existed, so the availability
+/// reads as available: this says it was not looked at.
+const NO_READER: &str = "Not probed: the check could not be started.";
+
+impl ProbeResult {
+    /// Nothing was asked of the storage because no reader could be
+    /// started. The availability is then not an answer from the storage,
+    /// and must not be shown as one.
+    pub fn reader_not_started(&self) -> bool {
+        self.detail == NO_READER
+    }
+}
+
 /// How readers are started and stopped. Production runs this executable
 /// again; tests run stand-ins.
 #[derive(Clone)]
@@ -622,12 +636,7 @@ impl SourceProber {
             // the game is tried as it was before this check existed. Only a
             // wait is at stake: nothing of the game is written by Play.
             Started::NoReader => {
-                return result(
-                    Availability::Available,
-                    0,
-                    true,
-                    "Not probed: the check could not be started.",
-                );
+                return result(Availability::Available, 0, true, NO_READER);
             }
         };
         let said = said(&run.output);
@@ -1152,7 +1161,7 @@ impl SourceProber {
         sizing: Sizing<'_>,
     ) -> Started {
         let started = Instant::now();
-        let slot = match self.ledger.reserve(mount) {
+        let slot = match self.ledger.reserve(budget_of(mount, path)) {
             Ok(slot) => slot,
             Err(full) => return Started::Refused(refusal_detail(full)),
         };
@@ -1176,6 +1185,18 @@ impl SourceProber {
                 if libc::getppid() as u32 != parent {
                     return Err(io::Error::from_raw_os_error(libc::ESRCH));
                 }
+                // Nothing of EmuWiz's own (a database, the display, a
+                // lock) stays open in a reader the kernel may keep: every
+                // descriptor above the standard three closes at exec. A
+                // kernel without the call leaves them as they were opened
+                // (close-on-exec already, as the standard library does).
+                const CLOSE_RANGE_CLOEXEC: libc::c_uint = 4;
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    libc::c_uint::MAX,
+                    CLOSE_RANGE_CLOEXEC,
+                );
                 Ok(())
             });
         }
@@ -1208,7 +1229,14 @@ impl SourceProber {
                 break false;
             }
             match child.try_wait() {
-                Ok(Some(_)) | Err(_) => break true,
+                Ok(Some(_)) => break true,
+                // Whether it ended cannot be told: it is not taken for
+                // finished. It is stopped like one that ran out of time,
+                // and that says nothing about the storage.
+                Err(_) => {
+                    cancelled = true;
+                    break false;
+                }
                 Ok(None) if started.elapsed() >= deadline => break false,
                 Ok(None) => std::thread::sleep(POLL),
             }
@@ -1252,20 +1280,77 @@ impl SourceProber {
     /// The kernel does not let even a killed process go while a FUSE server
     /// sits on its request: a thread of its own reaps it when it does end.
     /// It stays counted against its mount until it is reaped.
-    fn set_aside(&self, mut child: Child, mut slot: Slot) {
+    ///
+    /// One long-lived thread reaps them all. When it cannot be started the
+    /// reader waits, still counted, in [`UNREAPED`], and is handed over the
+    /// next time a reader is set aside: a slot is never lost for good.
+    fn set_aside(&self, child: Child, mut slot: Slot) {
         slot.set_stuck();
-        let slot = Arc::new(slot);
-        let held = Arc::clone(&slot);
-        let reaper = std::thread::Builder::new()
-            .name("source-probe-reap".into())
-            .spawn(move || {
-                let _ = child.wait();
-                drop(held);
-            });
-        if reaper.is_err() {
-            // Without a thread it stays counted, and is reaped with EmuWiz.
-            std::mem::forget(slot);
+        let mut waiting = UNREAPED.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.push((child, slot));
+        let mut reaper = REAPER.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..2 {
+            if reaper.is_none() {
+                let (sender, set_aside) = std::sync::mpsc::channel();
+                if std::thread::Builder::new()
+                    .name("source-probe-reap".into())
+                    .spawn(move || reap(set_aside))
+                    .is_ok()
+                {
+                    *reaper = Some(sender);
+                }
+            }
+            let Some(sender) = reaper.as_ref() else {
+                // No thread to be had now: they wait for the next try.
+                return;
+            };
+            while let Some(reader) = waiting.pop() {
+                if let Err(std::sync::mpsc::SendError(reader)) = sender.send(reader) {
+                    // The reaper is gone: a new one is started.
+                    waiting.push(reader);
+                    *reaper = None;
+                    break;
+                }
+            }
+            if waiting.is_empty() {
+                return;
+            }
         }
+    }
+}
+
+/// Whose budget a reader of `path` counts against: its mount's. A path on
+/// no listed mount (the mount table could not place it) counts against its
+/// own folder's, so that unrelated places of that kind do not use up one
+/// budget between them. The top bit keeps these apart from mount ids.
+fn budget_of(mount: Option<u64>, path: &Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    mount.or_else(|| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.parent().unwrap_or(path).hash(&mut hasher);
+        Some(hasher.finish() | 1 << 63)
+    })
+}
+
+/// Readers set aside, on their way to the reaper.
+static UNREAPED: Mutex<Vec<(Child, Slot)>> = Mutex::new(Vec::new());
+static REAPER: Mutex<Option<std::sync::mpsc::Sender<(Child, Slot)>>> = Mutex::new(None);
+
+/// The reaper: lets each set-aside reader go, and its slot with it, as soon
+/// as the kernel has let the reader end.
+fn reap(set_aside: std::sync::mpsc::Receiver<(Child, Slot)>) {
+    let mut held: Vec<(Child, Slot)> = Vec::new();
+    loop {
+        if held.is_empty() {
+            match set_aside.recv() {
+                Ok(reader) => held.push(reader),
+                Err(_) => return,
+            }
+        }
+        held.extend(set_aside.try_iter());
+        // An error says there is nothing left to wait for.
+        held.retain_mut(|(child, _)| matches!(child.try_wait(), Ok(None)));
+        std::thread::sleep(POLL);
     }
 }
 
@@ -1874,6 +1959,11 @@ fn read_local(path: &Path, max: usize) -> Result<Vec<u8>, ReadRefusal> {
     };
     if metadata.is_dir() {
         return Err(refuse("That is a folder, not a file."));
+    }
+    // Read here with no deadline: only what cannot block. A pipe, socket
+    // or device (a FIFO waits for a writer for ever) is refused.
+    if !metadata.is_file() {
+        return Err(refuse("That is not a regular file."));
     }
     if metadata.len() > max as u64 {
         return Err(ReadRefusal::TooLarge {
@@ -2515,7 +2605,7 @@ mod tests {
         assert!(hung.mount_state_at(&remote).stalled());
         // With the budget spent nothing is asked, and it says so.
         let spent: Vec<_> = (1..MAX_PER_MOUNT)
-            .map(|_| hung.ledger.reserve(None).unwrap())
+            .map(|_| hung.ledger.reserve(budget_of(None, &file)).unwrap())
             .collect();
         assert_eq!(hung.stat_at(&file, true, &remote), Bounded::BudgetSpent);
         drop(spent);
@@ -2523,6 +2613,80 @@ mod tests {
         assert!(facts.change_evidence(Storage::Local).inode.is_some());
         assert!(facts.change_evidence(Storage::Remote).inode.is_none());
         assert_eq!(prober.stuck(), 0);
+    }
+
+    /// No reader could be started at all: nothing stays counted, a probe
+    /// says it was not looked at (never an answer from the storage), and a
+    /// read hands nothing over.
+    #[test]
+    fn a_reader_that_cannot_be_started_counts_nothing_and_is_not_an_answer() {
+        let prober =
+            SourceProber::new("/nonexistent/emuwiz-reader".into(), Vec::new()).with_own_ledger();
+        let result = prober.probe_on(Path::new("/x"), Storage::Remote, Some(1));
+        assert!(result.reader_not_started(), "{result:?}");
+        assert_eq!(prober.stuck(), 0);
+        assert!(matches!(
+            prober.read_on(Path::new("/x"), 4096, Storage::Remote, Some(1)),
+            Err(ReadRefusal::Storage(refused)) if refused.availability == Availability::Unavailable
+        ));
+        assert_eq!(prober.stuck(), 0);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("game.bin");
+        fs::write(&file, b"data").unwrap();
+        assert!(
+            !real()
+                .probe_on(&file, Storage::Remote, Some(1))
+                .reader_not_started()
+        );
+    }
+
+    #[test]
+    fn a_reader_that_hands_over_more_than_was_asked_for_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let much = "x".repeat(16 + READ_SLACK + 4096);
+        let read =
+            says(dir.path(), &much, false).read_on(Path::new("/x"), 16, Storage::Remote, Some(1));
+        let Err(ReadRefusal::Storage(refused)) = read else {
+            panic!("{read:?}");
+        };
+        assert_eq!(
+            refused.detail,
+            "The reader handed over more than was asked for."
+        );
+    }
+
+    /// With readers set aside all over, storage that has stuck readers of
+    /// its own is not asked, and the refusal says both counts.
+    #[test]
+    fn the_refusal_for_the_whole_process_cap_says_both_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let prober = says(dir.path(), "", false);
+        let mut held = Vec::new();
+        for mount in 0..(MAX_ALIVE / MAX_PER_MOUNT) as u64 {
+            for _ in 0..MAX_PER_MOUNT {
+                let mut slot = prober.ledger.reserve(Some(mount)).unwrap();
+                slot.set_stuck();
+                held.push(slot);
+            }
+        }
+        let mut own = prober.ledger.reserve(Some(99)).unwrap();
+        own.set_stuck();
+        let result = prober.probe_on(Path::new("/x"), Storage::Remote, Some(99));
+        assert_eq!(result.availability, Availability::NotChecked);
+        assert_eq!(
+            result.detail,
+            format!(
+                "Not checked: 1 earlier checks of this storage, and {} of all storage, have not ended.",
+                MAX_ALIVE + 1
+            )
+        );
+        // Storage with no stuck reader of its own is still asked.
+        assert_ne!(
+            prober
+                .probe_on(Path::new("/x"), Storage::Remote, Some(100))
+                .availability,
+            Availability::NotChecked
+        );
     }
 
     #[test]

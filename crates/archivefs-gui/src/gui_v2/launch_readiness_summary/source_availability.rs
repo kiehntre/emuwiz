@@ -57,6 +57,11 @@ pub(crate) struct SourceCheck {
     result: Option<(ProbeResult, Instant)>,
     /// The generation a worker is out for.
     in_flight: Option<u64>,
+    /// The mount that worker is asking.
+    in_flight_mount: Option<u64>,
+    /// The mount a path is on: a check of one mount never waits behind a
+    /// check of another that has hung.
+    mount_of: fn(&Path) -> Option<u64>,
     /// The shown game wants an answer while a worker is out for another:
     /// asked for (with this to wake) as soon as that one is back.
     queued: Option<egui::Context>,
@@ -87,6 +92,7 @@ impl Default for SourceCheck {
                 }) as Prober),
             );
             check.mount_answer = shared_mount_answer;
+            check.mount_of = |path| crate::storage_gate::watch().place(path).mount_id;
             check.shared = true;
             check
         };
@@ -113,6 +119,8 @@ impl SourceCheck {
             generation: 0,
             result: None,
             in_flight: None,
+            in_flight_mount: None,
+            mount_of: |_| None,
             queued: None,
             classify,
             prober,
@@ -121,6 +129,13 @@ impl SourceCheck {
             tx,
             rx,
         }
+    }
+
+    /// Which mount a path is on comes from `mount_of`.
+    #[cfg(test)]
+    pub(crate) fn with_mounts(mut self, mount_of: fn(&Path) -> Option<u64>) -> Self {
+        self.mount_of = mount_of;
+        self
     }
 
     /// The mount's remembered answer comes from `mount_answer`.
@@ -234,11 +249,14 @@ impl SourceCheck {
         if self.in_flight == Some(self.generation) {
             return;
         }
-        if self.in_flight.is_some() {
-            // One probe out at a time: this game's waits for it.
+        let mount = (self.mount_of)(&path);
+        if self.in_flight.is_some() && self.in_flight_mount == mount {
+            // One probe out at a time on a mount: this game's waits for it.
             self.queued = Some(repaint.clone());
             return;
         }
+        // A probe out on another mount (a hung one, perhaps) is not waited
+        // for: its answer is for another game and is dropped when it comes.
         let (generation, tx, repaint) = (self.generation, self.tx.clone(), repaint.clone());
         let spawned = std::thread::Builder::new()
             .name("source-availability".into())
@@ -260,6 +278,7 @@ impl SourceCheck {
             });
         if spawned.is_ok() {
             self.in_flight = Some(self.generation);
+            self.in_flight_mount = mount;
         }
     }
 
@@ -585,6 +604,40 @@ pub(crate) mod tests {
         assert_eq!(started.load(Ordering::SeqCst), 2);
     }
 
+    /// A game on healthy storage is not kept waiting behind a check of
+    /// another mount that has hung (it used to queue for the hung check's
+    /// whole deadline).
+    #[test]
+    fn a_game_on_another_mount_is_asked_while_a_hung_check_is_still_out() {
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let prober: Prober = Arc::new(move |path: &Path| {
+            if path.starts_with("/hung") {
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            }
+            ProbeResult {
+                detail: path.display().to_string(),
+                ..result(Availability::Available)
+            }
+        });
+        let mut check = SourceCheck::with_prober(prober)
+            .with_mounts(|path| Some(u64::from(path.starts_with("/hung"))));
+        let context = egui::Context::default();
+        assert_eq!(
+            check.poll(Path::new("/hung/a.zip"), Some(&context)),
+            Answer::Pending
+        );
+        // The hung check is still out; the healthy mount answers at once.
+        let healthy = Path::new("/healthy/b.zip");
+        let asked = Instant::now();
+        let Answer::Known(answer) = settle(&mut check, healthy) else {
+            panic!("the healthy game waited for the hung check");
+        };
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        assert_eq!(answer.detail, healthy.display().to_string());
+        release.send(()).unwrap();
+    }
+
     #[test]
     fn a_probe_that_fails_answers_and_frees_the_slot() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -626,6 +679,14 @@ pub(crate) mod tests {
             assert!(
                 dispatch < at(later),
                 "{later} comes before the probe reader"
+            );
+        }
+        // The other helpers that read storage hold no writer registration
+        // either.
+        for helper in ["pdf_render::HELPER_ARGUMENT", "disc_check::HELPER_ARGUMENT"] {
+            assert!(
+                at(helper) < at("writer_gate::register_at_startup()"),
+                "{helper} is dispatched after the writer registration"
             );
         }
         // And only there: no second, later dispatch.
