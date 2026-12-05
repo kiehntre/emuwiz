@@ -122,7 +122,7 @@ pub(super) fn emuwiz_snes9x_roots(keys: Vec<String>) -> Vec<PersistentStateRoot>
         else {
             return Vec::new();
         };
-        archivefs_core::launch::snes9x_saves::state_roots(&roots, keys.into_iter())
+        archivefs_core::launch::snes9x_saves::state_roots(&roots, keys)
     }
 }
 

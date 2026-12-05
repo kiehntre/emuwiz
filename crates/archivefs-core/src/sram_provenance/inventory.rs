@@ -191,6 +191,7 @@ pub(super) fn project_adopted(
 }
 /// How a record's warning about an origin that is not current begins.
 pub(crate) const NEEDS_REVIEW: &str = "SRAM origin needs review: ";
+#[cfg(test)]
 pub(super) fn project(
     result: &mut PersistentStateInventory,
     receipts: Vec<Receipt>,
