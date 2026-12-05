@@ -234,12 +234,27 @@ pub(crate) fn project(
     summary
 }
 
+/// Card headline for a game whose link target cannot be reached.
+pub(super) const LINK_TARGET_UNAVAILABLE_HEADLINE: &str = "This game is not available right now";
+/// What follows the reason on the card: nothing was lost, and what to do.
+pub(super) const LINK_TARGET_UNAVAILABLE_NEXT_STEP: &str = "Nothing was changed: this game's \
+     identity, details and saves are kept. Connect the drive or put the folder back, then press \
+     Recheck readiness.";
+
 /// A readiness check that stopped with an error is shown as that error, not
 /// as the generic "changed since this result": rechecking a game whose file
 /// is missing otherwise repeats that sentence forever without saying why.
 /// The answer stays stale, so Play stays unavailable.
 pub(super) fn describe_check_error(summary: &mut GameReadinessSummary, error: &str) {
     if summary.freshness != ReadinessFreshness::Stale {
+        return;
+    }
+    if error == crate::selected_evidence_page::LINK_TARGET_UNAVAILABLE {
+        summary.headline = LINK_TARGET_UNAVAILABLE_HEADLINE.into();
+        summary.explanation = format!(
+            "{} {LINK_TARGET_UNAVAILABLE_NEXT_STEP}",
+            crate::selected_evidence_page::LINK_TARGET_UNAVAILABLE
+        );
         return;
     }
     summary.headline = "EmuWiz couldn't check this game".into();
@@ -2314,6 +2329,50 @@ pub(crate) mod tests {
         let before = current.headline.clone();
         describe_check_error(&mut current, "boom");
         assert_eq!(current.headline, before);
+    }
+
+    /// Owner 2026-12-05: an unavailable link target is a plain refusal with
+    /// the reason and the next step, never the raw error or a path.
+    #[test]
+    fn an_unavailable_link_target_is_explained_in_plain_words() {
+        let mut summary = project(
+            &plan(vec![candidate(
+                LaunchReadiness::Ready,
+                FirmwareReadiness::NotRequired,
+                vec![],
+                vec![],
+                CandidatePreference::SoleEligible,
+                Some("/game.iso"),
+            )]),
+            ReadinessFreshness::Stale,
+        );
+        describe_check_error(
+            &mut summary,
+            crate::selected_evidence_page::LINK_TARGET_UNAVAILABLE,
+        );
+        assert_eq!(summary.headline, "This game is not available right now");
+        assert_eq!(
+            summary.explanation,
+            "This game's link leads to a place that is not available right now. The drive it is \
+             on may not be connected, or the folder may have been moved. Nothing was changed: \
+             this game's identity, details and saves are kept. Connect the drive or put the \
+             folder back, then press Recheck readiness."
+        );
+        assert!(
+            !summary
+                .explanation
+                .contains("The check stopped with this error")
+        );
+        // Play stays unavailable and the card offers the recheck it names.
+        assert_eq!(summary.status, ReadinessPresentationState::Stale);
+        assert_eq!(
+            summary.primary_action,
+            Some(ReadinessAction::RecheckReadiness)
+        );
+        assert_eq!(
+            action_label(ReadinessAction::RecheckReadiness),
+            "Recheck readiness"
+        );
     }
 
     #[test]

@@ -639,6 +639,34 @@ pub(crate) fn gather_selected_evidence(
     gather_selected_evidence_with_platform(path, None, no_intro_source)
 }
 
+/// What the readiness card says when a game's link (or a linked folder above
+/// it) leads to a place that cannot be reached right now. The whole message
+/// is this sentence, so the card can show it as it is instead of a raw
+/// "could not open <path>" error.
+pub(crate) const LINK_TARGET_UNAVAILABLE: &str = "This game's link leads to a place that is not \
+     available right now. The drive it is on may not be connected, or the folder may have been \
+     moved.";
+
+/// `Some` when `path` is reached through a link and nothing answers there:
+/// the target is missing, or its storage is not connected. Only rows that
+/// involve a link pay for the extra look, and it runs on the identity
+/// worker, never on the interface thread. Other failures (permission, a
+/// link loop) keep their own error.
+fn unavailable_link_target(path: &Path) -> Option<String> {
+    if !archivefs_core::scan_links::runs_through_link(path) {
+        return None;
+    }
+    let error = std::fs::metadata(path).err()?;
+    // ENOTCONN, EIO, ENODEV, ESTALE, EHOSTDOWN, ETIMEDOUT: a mount that has
+    // gone away or does not answer.
+    let storage_gone = matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTCONN | libc::EIO | libc::ENODEV | libc::ESTALE | libc::EHOSTDOWN)
+    ) || error.kind() == std::io::ErrorKind::TimedOut;
+    (error.kind() == std::io::ErrorKind::NotFound || storage_gone)
+        .then(|| LINK_TARGET_UNAVAILABLE.to_string())
+}
+
 /// How far into a selected file the *fast* structural pass reads. Every
 /// header detector this module dispatches to touches only the first few
 /// hundred bytes to at most ~0x8000; 1 MiB is a wide margin that keeps the
@@ -702,6 +730,9 @@ pub(crate) fn gather_selected_evidence_fast(
     path: &Path,
     platform_hint: Option<&str>,
 ) -> Result<SelectedEvidenceReport, String> {
+    if let Some(reason) = unavailable_link_target(path) {
+        return Err(reason);
+    }
     let cdi_before = if platform_hint.is_some_and(|value| value.eq_ignore_ascii_case("Dreamcast")) {
         cdi_snapshot_stamp(path)?
     } else {
@@ -958,6 +989,9 @@ pub(crate) fn gather_selected_evidence_with_platform(
     platform_hint: Option<&str>,
     no_intro_source: Option<&ImportedNoIntroSource>,
 ) -> Result<SelectedEvidenceReport, String> {
+    if let Some(reason) = unavailable_link_target(path) {
+        return Err(reason);
+    }
     let cdi_before = if platform_hint.is_some_and(|value| value.eq_ignore_ascii_case("Dreamcast")) {
         cdi_snapshot_stamp(path)?
     } else {
@@ -2279,6 +2313,49 @@ mod tests {
         );
         assert_eq!(report.enrichment, SelectedEvidenceEnrichmentStatus::Pending);
         assert!(matches!(report.no_intro, NoIntroLookupResult::NotImported));
+    }
+
+    /// Owner 2026-12-05: an unavailable link target is refused in plain
+    /// words, not with a raw "could not open <path>" error.
+    #[test]
+    fn a_game_behind_a_link_whose_target_is_gone_is_refused_in_plain_words() {
+        let dir = FixtureDir::new();
+        // A folder link (an extracted game folder kept on another drive)
+        // and a file link, both leading nowhere.
+        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("Linked Game"))
+            .expect("folder link");
+        std::os::unix::fs::symlink(dir.path().join("gone.iso"), dir.path().join("Game.iso"))
+            .expect("file link");
+        for row in [
+            dir.path().join("Linked Game").join("CUSA00001"),
+            dir.path().join("Game.iso"),
+        ] {
+            for result in [
+                gather_selected_evidence_fast(&row, None),
+                gather_selected_evidence_with_platform(&row, None, None),
+            ] {
+                let reason = result.expect_err("nothing can be read through a dead link");
+                assert_eq!(reason, LINK_TARGET_UNAVAILABLE);
+                assert!(!reason.contains("could not open"));
+                assert!(!reason.contains(&*dir.path().to_string_lossy()));
+            }
+        }
+        // The links themselves are left exactly as they were.
+        assert!(dir.path().join("Linked Game").is_symlink());
+        assert!(dir.path().join("Game.iso").is_symlink());
+    }
+
+    /// A missing file that involves no link keeps its own error, and a link
+    /// that works is read as before.
+    #[test]
+    fn only_a_link_that_leads_nowhere_gets_the_unavailable_sentence() {
+        let dir = write_temp_rom("Real.gb", &gb_family_rom_bytes(0x00));
+        let missing = gather_selected_evidence_fast(&dir.path().join("Absent.gb"), None)
+            .expect_err("a missing file is an error");
+        assert_ne!(missing, LINK_TARGET_UNAVAILABLE);
+        std::os::unix::fs::symlink(dir.path().join("Real.gb"), dir.path().join("Linked.gb"))
+            .expect("file link");
+        assert!(unavailable_link_target(&dir.path().join("Linked.gb")).is_none());
     }
 
     #[test]
