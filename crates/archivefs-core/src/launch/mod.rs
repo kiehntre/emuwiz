@@ -190,6 +190,7 @@ pub mod rmg_command;
 pub mod rmg_execution;
 pub mod rpcs3_command;
 pub mod rpcs3_execution;
+pub mod rpcs3_packages;
 #[cfg(target_os = "linux")]
 pub mod safe_launch_sandbox;
 pub mod sameboy_command;
