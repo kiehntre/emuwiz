@@ -43,7 +43,7 @@ pub(crate) struct AdfLaunchInputs<R = FsUaeAdfLaunchRequest> {
     /// this disk, by profile id: shown on its card instead of a bare
     /// "not eligible".
     #[cfg(target_os = "linux")]
-    pub(crate) amiberry_refusals: Vec<(String, String)>,
+    pub(crate) amiberry_refusals: Vec<AmiberryRefused>,
 }
 
 /// The FS-UAE inputs for a zipped Amiga IPF disk set.
@@ -63,8 +63,19 @@ type CachedMedia = (PathBuf, Stamp, Instant, Option<LocalAdfMedia>);
 pub(crate) type AmiberryOffers = (
     Vec<StandaloneProfileInput>,
     Vec<(String, String, AmiberryAdfLaunchRequest)>,
-    Vec<(String, String)>,
+    Vec<AmiberryRefused>,
 );
+
+/// One Amiberry installation that will not start this disk, with its reason.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AmiberryRefused {
+    pub(crate) profile_id: String,
+    pub(crate) reason: String,
+    /// The reason is about the game file, not the installation or profile
+    /// (`AmiberryAdfRefusal::is_about_the_game_file`).
+    pub(crate) about_game_file: bool,
+}
 #[cfg(target_os = "linux")]
 type CachedAmiberryTrial = (PathBuf, String, Stamp, Instant, Option<AmiberryOffers>);
 
@@ -216,7 +227,7 @@ pub(crate) const UNIDENTIFIED_AMIBERRY_WARNING: &str = "Game not identified: no 
 pub(crate) fn warn_unidentified_tries(
     plan: &mut archivefs_core::launch::LaunchPlan,
     offers: &[(String, String, AmiberryAdfLaunchRequest)],
-    refusals: &[(String, String)],
+    refusals: &[AmiberryRefused],
 ) {
     use archivefs_core::launch::{
         LaunchBlockerKind, LaunchReadiness, LaunchTarget, LaunchWarning, LaunchWarningKind,
@@ -230,10 +241,15 @@ pub(crate) fn warn_unidentified_tries(
         else {
             continue;
         };
-        if let Some((_, reason)) = refusals.iter().find(|(id, _)| id == profile_id) {
+        if let Some(refused) = refusals.iter().find(|r| &r.profile_id == profile_id) {
             for blocker in &mut candidate.blockers {
                 if blocker.kind == LaunchBlockerKind::ProfileIneligible {
-                    blocker.detail = reason.clone();
+                    blocker.detail = refused.reason.clone();
+                    // A refused game file is not an emulator that needs
+                    // setting up (#753: "Emulator needed" on a multi-disk ADF).
+                    if refused.about_game_file {
+                        blocker.kind = LaunchBlockerKind::AmiberryContentFormatUnsupported;
+                    }
                 }
             }
         }
@@ -340,7 +356,11 @@ fn amiberry_offers(
             }
             Err(AmiberryAdfRefusal::KickstartNotReady(_)) => (true, FirmwareReadiness::Missing),
             Err(refusal) => {
-                refusals.push((profile.profile_id.clone(), refusal.reason()));
+                refusals.push(AmiberryRefused {
+                    profile_id: profile.profile_id.clone(),
+                    reason: refusal.reason(),
+                    about_game_file: refusal.is_about_the_game_file(),
+                });
                 (false, FirmwareReadiness::NotRequired)
             }
         };

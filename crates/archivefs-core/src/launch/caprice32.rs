@@ -101,6 +101,12 @@ impl Caprice32Machine {
     }
 
     /// System ROM files Caprice32 loads for this model from `rom_path`.
+    /// Whether this model's ROM set holds the disc ROM. A CPC 464 has none
+    /// (the real machine is tape only), so it cannot run disk games.
+    pub fn has_disc_rom(self) -> bool {
+        self.required_roms().contains(&DISC_ROM)
+    }
+
     pub fn required_roms(self) -> &'static [&'static str] {
         match self {
             Self::Cpc464 => &["cpc464.rom"],
@@ -238,7 +244,7 @@ const DISC_ROM: &str = "amsdos.rom";
 /// the paths are relative because the process runs in the workspace. The disc
 /// ROM is configured only for the models whose hash-bound ROM set includes it.
 pub fn isolated_config_seed(machine: Caprice32Machine) -> String {
-    let disc_rom = if machine.required_roms().contains(&DISC_ROM) {
+    let disc_rom = if machine.has_disc_rom() {
         format!("[rom]\nslot07={DISC_ROM}\n")
     } else {
         String::new()

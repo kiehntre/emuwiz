@@ -255,6 +255,39 @@ fn several_programs_on_path_must_be_chosen_between() {
     ));
 }
 
+/// Owner instruction 15 (#753): a CPC 464 choice has no disc ROM, so the
+/// setup names the models that can run disk games with the ROM files that
+/// are already there. Nothing is added or downloaded.
+#[test]
+fn a_cpc_464_choice_is_offered_the_models_whose_disc_rom_files_are_present() {
+    let f = Fixture::complete("exit 0");
+    assert!(!Caprice32Machine::Cpc464.has_disc_rom());
+    assert!(Caprice32Machine::Cpc664.has_disc_rom());
+    assert!(Caprice32Machine::Cpc6128.has_disc_rom());
+    let mut setup = f.setup();
+    setup.machine = Some(Caprice32Machine::Cpc464);
+    // This install has cpc464.rom, cpc6128.rom and amsdos.rom.
+    assert_eq!(
+        resolve_setup(&setup, None).disc_ready_machines,
+        vec![Caprice32Machine::Cpc6128]
+    );
+    let rom = f.program.parent().unwrap().join("rom");
+    std::fs::write(rom.join("cpc664.rom"), vec![0x42; 16384]).unwrap();
+    assert_eq!(
+        resolve_setup(&setup, None).disc_ready_machines,
+        vec![Caprice32Machine::Cpc6128, Caprice32Machine::Cpc664]
+    );
+    // Without the disc ROM file no model can run disk games: none offered.
+    std::fs::remove_file(rom.join("amsdos.rom")).unwrap();
+    assert!(resolve_setup(&setup, None).disc_ready_machines.is_empty());
+    // No program known: no rom folder to look in.
+    assert!(
+        resolve_setup(&Caprice32Setup::default(), Some(std::ffi::OsStr::new("")))
+            .disc_ready_machines
+            .is_empty()
+    );
+}
+
 #[test]
 fn a_missing_rom_is_a_named_blocker_and_firmware_is_missing() {
     let f = Fixture::complete("exit 0");

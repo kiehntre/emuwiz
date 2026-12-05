@@ -486,3 +486,33 @@ fn the_launched_copy_must_hash_to_the_catalogue_value() {
     assert!(!dat_digest_matches(bytes, "CRC32", "00000000"));
     assert!(!dat_digest_matches(bytes, "SHA-1", " "));
 }
+
+/// Owner instruction 15 (#753): a refused game file must not read as an
+/// emulator that still needs setting up. One row per refusal reason.
+#[test]
+fn each_refusal_says_whether_it_is_about_the_game_file_or_the_setup() {
+    use crate::dat::amiga_adf_identity::AmigaAdfIdentityRefusal as Identity;
+    use AmiberryAdfRefusal as R;
+    for (refusal, about_file) in [
+        (R::NotAdf, true),
+        (R::IdentityChanged, true),
+        (R::ContentMismatch, true),
+        (R::NotSingleFloppy("may be one disk of a set".into()), true),
+        (R::Identity(Identity::NotAdf), true),
+        (R::Identity(Identity::NotAmiga), true),
+        (R::Identity(Identity::FileChanged), true),
+        // Not the file: the catalogue, the installation, its profile.
+        (R::Identity(Identity::NoCurrentMatch), false),
+        (R::Identity(Identity::CatalogueStale), false),
+        (R::Database("locked".into()), false),
+        (R::ProfileNotFound, false),
+        (R::Profile("outside the reviewed subset".into()), false),
+        (R::OtherMedia("names another disk".into()), false),
+        (R::WrongMachine("CD32".into()), false),
+        (R::Changed, false),
+        (R::Preflight("refused".into()), false),
+        (R::Sandbox("no bwrap".into()), false),
+    ] {
+        assert_eq!(refusal.is_about_the_game_file(), about_file, "{refusal:?}");
+    }
+}

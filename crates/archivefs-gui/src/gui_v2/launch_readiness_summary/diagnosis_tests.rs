@@ -839,9 +839,11 @@ fn the_library_card_says_the_real_reason_a_game_file_was_refused() {
         "the discovered profile is not eligible",
     );
     let multi_disk = "This ADF may be one disk of a multi-disk set (disk numbers, or other disk images beside it that EmuWiz cannot rule out). Multi-disk games need an explicit disk set and are not started from one disk.";
+    let profile_reason = "Your Amiberry profile is set up as 'CD32'; an Amiga floppy game needs an ordinary Amiga model";
     let unverifiable =
         "Hallway.zip holds more than one file, so Mesen cannot be given one verified game.";
-    for (adapter, blockers, reason) in [
+    use ReadinessPresentationState as State;
+    for (adapter, blockers, reason, status) in [
         (
             "mesen",
             vec![
@@ -855,14 +857,28 @@ fn the_library_card_says_the_real_reason_a_game_file_was_refused() {
                 not_eligible.clone(),
             ],
             unverifiable,
+            State::Blocked,
         ),
+        // A refused game file: never "Emulator needed" (owner instruction
+        // 15: the badge reflects the actual problem).
+        (
+            "amiberry",
+            vec![LaunchBlocker::new(
+                LaunchBlockerKind::AmiberryContentFormatUnsupported,
+                multi_disk,
+            )],
+            multi_disk,
+            State::Blocked,
+        ),
+        // A profile Amiberry cannot be started with is a setup problem.
         (
             "amiberry",
             vec![LaunchBlocker::new(
                 LaunchBlockerKind::ProfileIneligible,
-                multi_disk,
+                profile_reason,
             )],
-            multi_disk,
+            profile_reason,
+            State::NeedsEmulator,
         ),
     ] {
         let mut candidate = blocked(&[], Some("/g/game.bin"), FirmwareReadiness::NotRequired);
@@ -880,6 +896,8 @@ fn the_library_card_says_the_real_reason_a_game_file_was_refused() {
         assert!(!card.reason.contains(".."), "{adapter}: {}", card.reason);
         assert!(!card.play_enabled, "{adapter}");
         assert_eq!(card.more_findings, 0, "{adapter}: one reason, said once");
+        assert_eq!(summary.status, status, "{adapter}: {reason}");
+        assert_eq!(card.badge, status_label(status), "{adapter}: {reason}");
     }
     // An Amiberry profile that is simply not eligible keeps the general words.
     let mut plain = blocked(&[], Some("/g/game.adf"), FirmwareReadiness::NotRequired);

@@ -291,6 +291,13 @@ const AMIBERRY_OWN_REASON: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+const AMIBERRY_REFUSES_FILE: Wording = Wording {
+    cause: Cause::FormatUnsupported,
+    title: "Amiberry will not start this game file as it is",
+    why: "That is the exact reason from EmuWiz's check of this game file. Your Amiberry setup is not what stops it, and your file was found and is unchanged. The Launch page shows the same reason on the Amiberry option.",
+    fix: Some(ReadinessAction::ReviewProblem),
+};
+
 /// An emulator's own reason for refusing this game file, where its setup
 /// gave one: the wording that leads and the reason to show with it. The
 /// Library card then says that reason, not a general "the emulator setup is
@@ -299,6 +306,9 @@ const AMIBERRY_OWN_REASON: Wording = Wording {
 fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wording, String)> {
     let wording = match blocker.kind {
         LaunchBlockerKind::MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
+        LaunchBlockerKind::AmiberryContentFormatUnsupported if adapter == Some("amiberry") => {
+            AMIBERRY_REFUSES_FILE
+        }
         LaunchBlockerKind::ProfileIneligible
             if adapter == Some("amiberry") && blocker.detail != PROFILE_NOT_ELIGIBLE =>
         {

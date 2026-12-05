@@ -12865,3 +12865,40 @@ fn gui_v2_history_undoes_an_rvz_conversion_after_a_restart() {
     assert_eq!(after[0].summary, "Converted Game.iso to RVZ");
     assert_eq!(after[0].undo, UndoStatus::AlreadyUndone);
 }
+
+/// At 1280x720 a Museum title's Details and Play buttons are on screen
+/// without scrolling (CI run 47481600700: "Details" was not drawn at all).
+#[test]
+fn museum_card_buttons_are_on_screen_at_1280x720() {
+    let mut seen = Vec::new();
+    for height in [720.0, 800.0, 900.0, 1000.0] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.library = Arc::new(Library::new(vec![archive(
+            41,
+            "Play From Museum",
+            Some("SNES"),
+        )]));
+        app.filter.select_platform("SNES".into());
+        app.router.current = Route::Section(Section::Museum);
+        let output = frame(&context, &mut app, [1280.0, height]);
+        for wanted in [
+            "Details",
+            "Play",
+            "Play From Museum",
+            "Open this platform in Games",
+        ] {
+            seen.push((height, wanted, text_bounds(&output, wanted)));
+        }
+    }
+    for wanted in ["Details", "Play"] {
+        let (_, _, bounds) = seen
+            .iter()
+            .find(|(height, text, _)| *height == 720.0 && *text == wanted)
+            .unwrap();
+        assert!(
+            bounds.iter().any(|rect| rect.max.y <= 720.0),
+            "{wanted} is not on screen at 1280x720: {seen:?}"
+        );
+    }
+}

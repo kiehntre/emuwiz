@@ -398,6 +398,45 @@ fn machine_label(machine: Caprice32Machine) -> &'static str {
     }
 }
 
+/// Said under the Model row while a model without a disc ROM is chosen, with
+/// the model to switch to when its ROM files are already there.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct NoDiscRomNote {
+    pub(super) text: String,
+    pub(super) offer: Option<Caprice32Machine>,
+}
+
+/// A CPC 464 has no disc ROM, so a disk game never starts on it. Say so
+/// where the model is chosen and offer a model that can, not a dead end
+/// (owner instruction 15, #753). `disc_ready` is
+/// `Caprice32Resolution::disc_ready_machines`. EmuWiz adds no ROM.
+pub(super) fn no_disc_rom_note(
+    machine: Option<Caprice32Machine>,
+    disc_ready: &[Caprice32Machine],
+) -> Option<NoDiscRomNote> {
+    let machine = machine.filter(|machine| !machine.has_disc_rom())?;
+    let chosen = machine_label(machine);
+    let why = format!(
+        "{chosen} cannot run disk games: it has no disc ROM. Its ROM set is {} alone, as on the real tape-only machine, so a disk (.dsk) game stops at \"Press PLAY then any key\". Tape (.cdt) games work.",
+        machine.required_roms().join(", ")
+    );
+    Some(match disc_ready.first() {
+        Some(&offer) => NoDiscRomNote {
+            text: format!(
+                "{why} For disk games use {}: its ROM files, the disc ROM included, are already in your Caprice32 rom folder.",
+                machine_label(offer)
+            ),
+            offer: Some(offer),
+        },
+        None => NoDiscRomNote {
+            text: format!(
+                "{why} For disk games choose CPC 6128 (needs cpc6128.rom and amsdos.rom) or CPC 664 (needs cpc664.rom and amsdos.rom); those files are not all in your Caprice32 rom folder yet. EmuWiz never supplies ROMs."
+            ),
+            offer: None,
+        },
+    })
+}
+
 /// What the setup panel is editing: the typed-in path and the last message.
 #[derive(Default)]
 pub(super) struct Panel {
@@ -646,6 +685,17 @@ pub(super) fn show_setup(ui: &mut egui::Ui, state: &mut StandaloneLaunchState, o
                         }
                     }
                 });
+                if let Some(note) = no_disc_rom_note(setup.machine, &resolution.disc_ready_machines)
+                {
+                    ui.colored_label(ui.visuals().warn_fg_color, note.text.as_str());
+                    if let Some(machine) = note.offer
+                        && ui
+                            .button(format!("Use {} for disk games", machine_label(machine)))
+                            .clicked()
+                    {
+                        edits.push(Edit::Machine(machine));
+                    }
+                }
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("System ROMs").strong());
                 match &resolution.rom_folder {
