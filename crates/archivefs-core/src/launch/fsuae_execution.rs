@@ -318,20 +318,23 @@ pub fn preflight_fsuae_launch(
 /// the command line it overrides the configuration file.
 pub const FSUAE_KEEP_FLOPPY_IMAGES_UNWRITTEN: &str = "--writable-floppy-images=0";
 
-/// A linked original is never written. FS-UAE runs unsandboxed with the
-/// person's own configuration, so for media reached through a library link:
-/// a floppy is started with [`FSUAE_KEEP_FLOPPY_IMAGES_UNWRITTEN`], and the
-/// game's saves stay in FS-UAE's save file for that disk (carried per game by
-/// `fsuae_disk_progress`); a hard-disk file, which FS-UAE writes in place, is
-/// refused. Media that are not linked are started exactly as before.
+/// A library disk image is never written, linked or not (owner instruction
+/// 10, 2026-12-05). FS-UAE runs unsandboxed with the person's own
+/// configuration, so every floppy is started with
+/// [`FSUAE_KEEP_FLOPPY_IMAGES_UNWRITTEN`], and the game's saves stay in
+/// FS-UAE's save file for that disk (carried per game by
+/// `fsuae_disk_progress`). A hard-disk file, which FS-UAE writes in place, is
+/// refused when it is linked; one that is not linked is started as before
+/// (hard-disk games are played from EmuWiz's working copy by the general
+/// launch route, `amiga_hdf_working_copy`).
 fn protect_linked_media(
     command: &mut FsUaeCommand,
     linked: bool,
 ) -> Result<(), FsUaeLaunchPreflightError> {
-    if !linked {
-        return Ok(());
-    }
     if command.selection.media_format == FsUaeMediaFormat::Hdf {
+        if !linked {
+            return Ok(());
+        }
         return Err(error(
             FsUaeLaunchPreflightErrorKind::ContentUnsupported,
             "this hard-disk file is linked into the library, and FS-UAE would write the game's \
@@ -409,15 +412,24 @@ mod linked_media_tests {
     }
 
     #[test]
-    fn media_that_are_not_linked_are_started_exactly_as_before() {
-        for (format, media) in [
-            (FsUaeMediaFormat::Adf, "--floppy-drive-0=/library/Game.adf"),
-            (FsUaeMediaFormat::Hdf, "--hard-drive-0=/library/Game.hdf"),
-        ] {
-            let before = command(format, media);
-            let mut after = before.clone();
-            protect_linked_media(&mut after, false).unwrap();
-            assert_eq!(after, before);
-        }
+    fn an_ordinary_floppy_is_kept_unwritten_too() {
+        let mut ordinary = command(FsUaeMediaFormat::Adf, "--floppy-drive-0=/library/Game.adf");
+        protect_linked_media(&mut ordinary, false).unwrap();
+        assert_eq!(
+            ordinary.arguments,
+            [
+                OsString::from("/profile/game.fs-uae"),
+                OsString::from("--floppy-drive-0=/library/Game.adf"),
+                OsString::from("--writable-floppy-images=0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hard_disk_file_that_is_not_linked_is_started_exactly_as_before() {
+        let before = command(FsUaeMediaFormat::Hdf, "--hard-drive-0=/library/Game.hdf");
+        let mut after = before.clone();
+        protect_linked_media(&mut after, false).unwrap();
+        assert_eq!(after, before);
     }
 }
