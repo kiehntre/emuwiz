@@ -97,9 +97,13 @@ struct Fixture {
     exe: PathBuf,
     zip: PathBuf,
     roots: MesenProfileDiscoveryRoots,
+    // Last, so it is released after everything above: other tests count the
+    // staged folders in the shared temporary directory.
+    _serial: std::sync::MutexGuard<'static, ()>,
 }
 
 fn fixture(member_name: &str, member_bytes: &[u8]) -> Fixture {
+    let serial = crate::launch::execution::tests::staging_serial();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let profile = root.join("config/Mesen2");
@@ -137,6 +141,7 @@ fn fixture(member_name: &str, member_bytes: &[u8]) -> Fixture {
         exe,
         zip,
         roots,
+        _serial: serial,
     }
 }
 
