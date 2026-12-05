@@ -69,13 +69,13 @@ pub const MAX_BACKUP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 
-const IN_USE: &str = "The game is running, or another program has its saved disk open. Close it \
+pub(super) const IN_USE: &str = "The game is running, or another program has its saved disk open. Close it \
                       and try again. Nothing was changed";
 
-const RUNNING: &str =
+pub(super) const RUNNING: &str =
     "This game's emulator is running. Close it and try again. Nothing was changed";
 
-const CANNOT_TELL: &str = "EmuWiz cannot tell whether this game's emulator is running, so the \
+pub(super) const CANNOT_TELL: &str = "EmuWiz cannot tell whether this game's emulator is running, so the \
                            saved disk was left as it is. Close the emulator and try again. \
                            Nothing was changed";
 
@@ -238,6 +238,10 @@ fn read_record(entry: &Path) -> Option<EarlierRecord> {
 }
 
 fn earlier_at(entry: PathBuf) -> Option<Earlier> {
+    // A hidden entry is one whose removal was interrupted: never listed.
+    if entry.file_name()?.to_str()?.starts_with('.') {
+        return None;
+    }
     let record = read_record(&entry)?;
     let copy = entry.join(COPY);
     std::fs::symlink_metadata(&copy)
@@ -583,6 +587,121 @@ pub fn use_again(
         ))
     })?;
     Ok(UsedAgain { folder, replaced })
+}
+
+/// What a removal freed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removed {
+    pub bytes: u64,
+}
+
+/// Why this earlier saved disk may not be removed, or `None`. Reads its
+/// record and the restore journals only.
+#[must_use]
+pub fn removal_refusal(root: &Path, earlier: &Earlier) -> Option<String> {
+    if earlier.record.kept_by_player {
+        return Some(
+            "You marked this earlier saved disk to keep. Untick Keep first if you want to \
+             remove it"
+                .into(),
+        );
+    }
+    let current = root.join(&earlier.record.key);
+    if earlier.record.undo_needed
+        || kept_copies::restore_unsettled(&current)
+        || a_restore_names(&current)
+    {
+        return Some(
+            "This earlier saved disk may still be needed to undo a restore, so it is not \
+             removed"
+                .into(),
+        );
+    }
+    None
+}
+
+/// "Remove this earlier saved disk": the player's own, confirmed, permanent
+/// removal of one moved-aside copy. Nothing calls this by itself and nothing
+/// is ever removed automatically.
+///
+/// Refused for a copy with the player's Keep mark, one a restore's Undo may
+/// need, and while anything has it open or the game's emulator is not known
+/// to be closed. The entry must be exactly a recorded entry under
+/// `<data>/game-working-earlier/<key>/`. It is renamed to a hidden
+/// `.<name>.removing` sibling first and deleted from there, and one line goes
+/// into that key's `journal.log`. There is no Undo. Backups of the kept
+/// folder are not touched.
+pub fn remove_earlier(
+    root: &Path,
+    entry: &Path,
+    observer: &dyn QuiescenceProvider,
+) -> Result<Removed, String> {
+    let all = earlier_root(root)?;
+    let key_folder = entry
+        .parent()
+        .filter(|parent| parent.parent() == Some(all.as_path()))
+        .filter(|parent| {
+            parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_key)
+        })
+        .ok_or("that is not an earlier saved disk EmuWiz keeps")?;
+    let name = entry
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|name| !name.starts_with('.'))
+        .ok_or("that is not an earlier saved disk EmuWiz keeps")?;
+    let earlier = std::fs::symlink_metadata(entry)
+        .is_ok_and(|about| about.is_dir())
+        .then(|| earlier_at(entry.to_path_buf()))
+        .flatten()
+        .ok_or("that earlier saved disk is no longer there, or its record cannot be read")?;
+    if let Some(reason) = removal_refusal(root, &earlier) {
+        return Err(reason);
+    }
+    let current = root.join(&earlier.record.key);
+    for folder in [earlier.copy.as_path(), current.as_path()] {
+        if !folder.exists() {
+            continue;
+        }
+        match kept_copies::folder_in_use(folder, observer) {
+            EmulatorQuiescence::Closed => {}
+            EmulatorQuiescence::Running => return Err(RUNNING.into()),
+            EmulatorQuiescence::CardInUse => return Err(IN_USE.into()),
+            EmulatorQuiescence::Unknown => return Err(CANNOT_TELL.into()),
+        }
+    }
+    let removing = key_folder.join(format!(".{name}.removing"));
+    crate::dat::rename_apply::rename_noreplace(entry, &removing)
+        .map_err(|error| format!("it could not be removed: {error}. Nothing was changed"))?;
+    let files: Vec<String> = earlier
+        .record
+        .files
+        .iter()
+        .map(|file| {
+            format!(
+                "{} {} bytes sha256 {}",
+                file.path.display(),
+                file.size,
+                file.sha256
+            )
+        })
+        .collect();
+    let noted = super::dosbox_overlay::journal(
+        key_folder,
+        &format!(
+            "removed by the player: earlier saved disk {name} ({} bytes; {})",
+            earlier.record.total_bytes,
+            files.join("; ")
+        ),
+    );
+    std::fs::remove_dir_all(&removing)
+        .map_err(|error| format!("{} could not be deleted: {error}", removing.display()))?;
+    noted?;
+    Ok(Removed {
+        bytes: earlier.record.total_bytes,
+    })
 }
 
 #[cfg(test)]

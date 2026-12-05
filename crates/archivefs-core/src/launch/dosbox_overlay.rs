@@ -43,6 +43,9 @@ use sha2::{Digest, Sha256};
 
 use crate::dat::rename_apply::{NoClobberError, rename_noreplace};
 use crate::launch::process_spawn::PreparedProcessCommand;
+use crate::save_snapshots::tree_restore::safety::{
+    DirectorySaveBinding, EmulatorQuiescence, QuiescenceProvider, ResolvedSaveGame,
+};
 
 /// The only places the pre-step's programs are looked for. Never searched on
 /// `PATH`.
@@ -697,6 +700,168 @@ impl GameOverlay {
         Ok(aside.or(copy_aside))
     }
 }
+
+/// The bytes in the files under `folder` (names and sizes only).
+#[must_use]
+pub fn bytes_in(folder: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).into_iter().flatten().flatten() {
+            match std::fs::symlink_metadata(entry.path()) {
+                Ok(about) if about.is_dir() => pending.push(entry.path()),
+                Ok(about) if about.is_file() => total = total.saturating_add(about.len()),
+                _ => {}
+            }
+        }
+    }
+    total
+}
+
+/// The running-emulator protection the kept disks use, for a DOS game's
+/// folder of kept changes, and the player's own removals.
+impl GameOverlay {
+    /// Why nothing of this game's kept changes may be moved or removed now,
+    /// or `None`: the shared process scan is asked about DOSBox, and anything
+    /// but "closed" refuses (running, or cannot tell). The same scan a
+    /// restore of a kept disk asks; not a second one.
+    #[must_use]
+    pub fn emulator_refusal(&self, observer: &dyn QuiescenceProvider) -> Option<String> {
+        use super::game_working_earlier::{CANNOT_TELL, IN_USE, RUNNING};
+        let binding = DirectorySaveBinding {
+            game: ResolvedSaveGame::Unique(format!(
+                "emuwiz-dos-changes-{}",
+                self.folder
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            )),
+            emulator: DOS_EMULATOR.into(),
+            profile: self.folder.to_string_lossy().into_owned(),
+            artifact_type: crate::save_snapshots::SaveArtifactType::SaveDirectory,
+        };
+        match observer.observe(&binding) {
+            EmulatorQuiescence::Closed => None,
+            EmulatorQuiescence::Running => Some(RUNNING.into()),
+            EmulatorQuiescence::CardInUse => Some(IN_USE.into()),
+            EmulatorQuiescence::Unknown => Some(CANNOT_TELL.into()),
+        }
+    }
+
+    /// [`Self::reset`], refused unless DOSBox is known to be closed.
+    pub fn reset_when_closed(
+        &self,
+        observer: &dyn QuiescenceProvider,
+    ) -> Result<Option<PathBuf>, String> {
+        match self.emulator_refusal(observer) {
+            Some(reason) => Err(reason),
+            None => self.reset(),
+        }
+    }
+
+    /// [`Self::use_again`], refused unless DOSBox is known to be closed.
+    pub fn use_again_when_closed(
+        &self,
+        earlier: &Path,
+        observer: &dyn QuiescenceProvider,
+    ) -> Result<Option<PathBuf>, String> {
+        match self.emulator_refusal(observer) {
+            Some(reason) => Err(reason),
+            None => self.use_again(earlier),
+        }
+    }
+
+    /// Unfinished copies of the game folder left by a copy that was
+    /// interrupted (EmuWiz closed or crashed while copying). They hold no
+    /// progress and are never played. One whose copy is running is not listed.
+    #[must_use]
+    pub fn unfinished_copies(&self) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> =
+            std::fs::read_dir(&self.folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| {
+                    entry.file_name().to_str().is_some_and(|name| {
+                        name.starts_with(super::dosbox_folder_copy::PARTIAL_PREFIX)
+                    }) && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                })
+                .map(|entry| entry.path())
+                .filter(|path| !super::dosbox_folder_copy::copy_is_running(path))
+                .collect();
+        found.sort();
+        found
+    }
+
+    fn remove_folder(&self, folder: &Path, what: &str) -> Result<u64, String> {
+        let name = folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|_| folder.parent() == Some(self.folder.as_path()))
+            .ok_or("that is not something EmuWiz keeps for this game")?;
+        let bytes = bytes_in(folder);
+        let removing = self.folder.join(format!(".{name}.removing"));
+        rename_noreplace(folder, &removing)
+            .map_err(|error| format!("it could not be removed: {error}. Nothing was changed"))?;
+        let noted = journal(
+            &self.folder,
+            &format!("removed by the player: {what} {name} ({bytes} bytes)"),
+        );
+        std::fs::remove_dir_all(&removing)
+            .map_err(|error| format!("{} could not be deleted: {error}", removing.display()))?;
+        // The small note beside a moved-aside copy goes with it.
+        let _ = std::fs::remove_file(aside_record(folder));
+        noted?;
+        Ok(bytes)
+    }
+
+    /// "Remove unfinished copy": the player's own, confirmed removal of one
+    /// of [`Self::unfinished_copies`]. Never one whose copy is running.
+    /// Returns the bytes freed.
+    pub fn remove_unfinished(&self, partial: &Path) -> Result<u64, String> {
+        if !self
+            .unfinished_copies()
+            .iter()
+            .any(|found| found == partial)
+        {
+            return Err(
+                "that unfinished copy is no longer there, or its copy is still running".into(),
+            );
+        }
+        self.remove_folder(partial, "unfinished copy")
+    }
+
+    /// "Remove earlier saved disk": the player's own, confirmed, permanent
+    /// removal of one of [`Self::earlier`]. Refused for one with the Keep
+    /// mark and unless DOSBox is known to be closed. Renamed to a hidden
+    /// `.removing` sibling, then deleted; one journal line; no Undo. Returns
+    /// the bytes freed.
+    pub fn remove_earlier(
+        &self,
+        earlier: &Path,
+        observer: &dyn QuiescenceProvider,
+    ) -> Result<u64, String> {
+        let found = self
+            .earlier()
+            .into_iter()
+            .find(|kept| kept.path == earlier)
+            .ok_or("those earlier changes are no longer there")?;
+        if found.kept_by_player {
+            return Err(
+                "You marked this earlier saved disk to keep. Untick Keep first if you want to \
+                 remove it"
+                    .into(),
+            );
+        }
+        if let Some(reason) = self.emulator_refusal(observer) {
+            return Err(reason);
+        }
+        self.remove_folder(earlier, "earlier saved disk")
+    }
+}
+
+/// The emulator label the shared process scan is asked about.
+pub const DOS_EMULATOR: &str = "DOSBox";
 
 /// Where the layers are kept.
 #[derive(Debug, Clone, PartialEq, Eq)]

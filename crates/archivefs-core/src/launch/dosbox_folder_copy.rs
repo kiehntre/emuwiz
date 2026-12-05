@@ -40,7 +40,7 @@ pub const COPY_FOLDER: &str = "copy";
 pub const MAX_ENTRIES: u64 = 200_000;
 
 /// Space that must stay free on the drive after the copy.
-pub const FREE_SPACE_RESERVE: u64 = 1024 * 1024 * 1024;
+pub const FREE_SPACE_RESERVE: u64 = 1_000_000_000;
 
 /// What the page says where neither way of layering works and there is no
 /// copy yet.
@@ -48,6 +48,55 @@ pub const HOW_TO: &str = "EmuWiz can keep its own copy of this game instead: use
                           game's DOSBox page";
 
 const CANCELLED: &str = "The copy was cancelled. Nothing was kept and the original was not changed";
+
+/// The copies this EmuWiz is making now, by their unfinished folder: such a
+/// folder is never offered for removal while its copy runs.
+static RUNNING_COPIES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn running_copies() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    RUNNING_COPIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Marks one copy as running until it is dropped.
+struct RunningCopy(PathBuf);
+
+impl RunningCopy {
+    fn start(stage: &Path) -> Self {
+        running_copies().push(stage.to_path_buf());
+        Self(stage.to_path_buf())
+    }
+}
+
+impl Drop for RunningCopy {
+    fn drop(&mut self) {
+        running_copies().retain(|stage| stage != &self.0);
+    }
+}
+
+/// The start of an unfinished copy's folder name: `copy.partial-<process
+/// id>-<time>`.
+pub const PARTIAL_PREFIX: &str = "copy.partial-";
+
+/// Whether the unfinished copy at `stage` is being made now: by this EmuWiz,
+/// or by another EmuWiz process that is still alive (its process id is in
+/// the folder's name). Then it is left alone.
+#[must_use]
+pub fn copy_is_running(stage: &Path) -> bool {
+    if running_copies().iter().any(|running| running == stage) {
+        return true;
+    }
+    stage
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(PARTIAL_PREFIX))
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|pid| pid.parse::<u32>().ok())
+        .is_some_and(|pid| {
+            pid != std::process::id() && Path::new("/proc").join(pid.to_string()).exists()
+        })
+}
 
 /// How much a game folder holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,8 +232,10 @@ impl CopyOffer {
     pub fn space_refusal(&self) -> Option<String> {
         (self.free_bytes < self.needed_bytes()).then(|| {
             format!(
-                "Not enough free space in {}: {} needed, {} free.",
+                "Not enough free space in {}: the copy needs {} and EmuWiz keeps 1 GB free, so {} is \
+                 needed. {} is free.",
                 self.destination.display(),
+                size_words(self.size.bytes),
                 size_words(self.needed_bytes()),
                 size_words(self.free_bytes)
             )
@@ -256,10 +307,11 @@ pub fn keep_copy(
         return Err(format!("{reason} Nothing was copied"));
     }
     let stage = overlay.folder.join(format!(
-        "{COPY_FOLDER}.partial-{}-{}",
+        "{PARTIAL_PREFIX}{}-{}",
         std::process::id(),
         super::dosbox_overlay::unix_seconds()
     ));
+    let _running = RunningCopy::start(&stage);
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&stage)

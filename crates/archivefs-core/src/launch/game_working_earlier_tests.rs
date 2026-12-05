@@ -459,3 +459,63 @@ fn an_undo_from_before_a_reset_is_never_applied_over_the_fresh_copy() {
     assert_eq!(fs::read(&fresh.disk).unwrap(), b"fresh progress");
     assert_eq!(everything(&aside.entry), earlier_before);
 }
+
+#[test]
+fn an_earlier_saved_disk_is_removed_only_by_the_player_and_never_a_kept_or_needed_one() {
+    let _serial = staging_serial();
+    let game = game(&[0x72; 4096]);
+    let kept = game.played(b"first");
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    let current = game.played(b"second");
+    let before = everything(&game.data);
+
+    // The player's Keep mark refuses, with the reason.
+    set_kept_by_player(&aside.entry, true).unwrap();
+    let refused = remove_earlier(&game.root, &aside.entry, &NoEmulator).unwrap_err();
+    assert!(refused.contains("Untick Keep"), "{refused}");
+    set_kept_by_player(&aside.entry, false).unwrap();
+    // So does a running emulator, and one the scan cannot identify.
+    let refused = remove_earlier(&game.root, &aside.entry, &EmulatorRuns).unwrap_err();
+    assert!(refused.contains("emulator is running"), "{refused}");
+    let refused = remove_earlier(&game.root, &aside.entry, &CannotTell).unwrap_err();
+    assert!(refused.contains("cannot tell"), "{refused}");
+    // Only a recorded entry exactly where earlier disks are kept: never the
+    // current saved disk, never a folder above.
+    assert!(remove_earlier(&game.root, &current.folder, &NoEmulator).is_err());
+    assert!(remove_earlier(&game.root, aside.entry.parent().unwrap(), &NoEmulator).is_err());
+    assert!(remove_earlier(&game.root, &aside.copy, &NoEmulator).is_err());
+    assert_eq!(everything(&game.data).len(), before.len());
+    assert!(aside.copy.exists());
+
+    // Confirmed by the player, with the emulator closed: gone for good, the
+    // freed bytes reported, one journal line, the current disk untouched.
+    let removed = remove_earlier(&game.root, &aside.entry, &NoEmulator).unwrap();
+    assert_eq!(removed.bytes, aside.record.total_bytes);
+    assert!(!aside.entry.exists());
+    assert!(earlier(&game.root, &aside.record.key).is_empty());
+    let journal = fs::read_to_string(aside.entry.parent().unwrap().join("journal.log")).unwrap();
+    assert!(
+        journal.contains("removed by the player: earlier saved disk"),
+        "{journal}"
+    );
+    assert!(journal.contains(&aside.record.files[0].sha256), "{journal}");
+    assert_eq!(fs::read(&game.keep().handed).unwrap(), b"second");
+}
+
+#[test]
+fn an_earlier_saved_disk_a_restore_may_need_is_not_removed() {
+    let _serial = staging_serial();
+    let game = game(&[0x73; 4096]);
+    let kept = game.played(b"progress");
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    // As recorded when a restore journal named the folder at the time.
+    let record_path = aside.entry.join(RECORD_NAME);
+    let mut record: EarlierRecord =
+        serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+    record.undo_needed = true;
+    fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let refused = remove_earlier(&game.root, &aside.entry, &NoEmulator).unwrap_err();
+    assert!(refused.contains("undo a restore"), "{refused}");
+    assert!(aside.copy.exists());
+}

@@ -21,6 +21,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+use archivefs_core::launch::dosbox_folder_copy::size_words;
 use archivefs_core::launch::dosbox_overlay;
 use archivefs_core::launch::game_working_copy::{
     self as kept, RowKeptStatus, keep_saved_for_row, kept_status_for_row, play_folder_for_row,
@@ -51,6 +52,76 @@ pub(crate) struct EarlierRow {
     /// Why it was set aside, in words.
     pub(crate) why: &'static str,
     pub(crate) kept_by_player: bool,
+    /// How much space it uses, when that is known.
+    pub(crate) bytes: Option<u64>,
+    /// Why it cannot be removed, when it cannot.
+    pub(crate) locked: Option<&'static str>,
+}
+
+pub(crate) const LOCKED_BY_KEEP: &str = "You marked this one to keep. Untick Keep to remove it.";
+pub(crate) const LOCKED_BY_UNDO: &str =
+    "This one may still be needed to undo a restore, so it cannot be removed.";
+pub(crate) const REMOVE_EARLIER_LABEL: &str = "Remove earlier saved disk";
+pub(crate) const REMOVE_UNFINISHED_LABEL: &str = "Remove unfinished copy";
+
+/// The title and body of "Remove earlier saved disk".
+pub(crate) fn remove_earlier_question(game: &str, row: &EarlierRow) -> (String, String) {
+    let size = row
+        .bytes
+        .map(|bytes| format!(" ({})", size_words(bytes)))
+        .unwrap_or_default();
+    (
+        format!("Remove this earlier saved disk of {game}?"),
+        format!(
+            "The earlier saved disk from {}{size} will be removed, with the progress on it. \
+             This cannot be undone. The original game and your current saved disk are not \
+             affected.",
+            when(row.unix_seconds)
+        ),
+    )
+}
+
+/// The title and body of "Remove unfinished copy".
+pub(crate) fn remove_unfinished_question(game: &str, bytes: u64) -> (String, String) {
+    (
+        format!("Remove the unfinished copy of {game}?"),
+        format!(
+            "An unfinished copy ({}) is left from a copy that did not finish. It holds no \
+             progress and is never played. It will be removed; this cannot be undone. The \
+             original game and your current saved disk are not affected.",
+            size_words(bytes)
+        ),
+    )
+}
+
+/// A removal's confirmation. `Some(true)`: the player pressed the button
+/// named `verb`; `Some(false)`: Cancel (which has the focus); `None`: open.
+pub(crate) fn confirm_removal(
+    ctx: &egui::Context,
+    question: &(String, String),
+    verb: &str,
+) -> Option<bool> {
+    let mut answer = None;
+    egui::Window::new(&question.0)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.label(&question.1);
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel");
+                if !ui.memory(|memory| memory.focused().is_some()) {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() {
+                    answer = Some(false);
+                }
+                if ui.button(verb).clicked() {
+                    answer = Some(true);
+                }
+            });
+        });
+    answer
 }
 
 const BY_RESET: &str = "set aside by Reset";
@@ -68,6 +139,14 @@ impl From<&Earlier> for EarlierRow {
                 Reason::ReplacedByEarlier => BY_EARLIER,
             },
             kept_by_player: earlier.record.kept_by_player,
+            bytes: Some(earlier.record.total_bytes),
+            locked: if earlier.record.kept_by_player {
+                Some(LOCKED_BY_KEEP)
+            } else if earlier.record.undo_needed {
+                Some(LOCKED_BY_UNDO)
+            } else {
+                None
+            },
         }
     }
 }
@@ -83,6 +162,8 @@ impl From<&dosbox_overlay::SetAside> for EarlierRow {
                 dosbox_overlay::SetAsideReason::ReplacedByEarlier => BY_EARLIER,
             },
             kept_by_player: aside.kept_by_player,
+            bytes: None,
+            locked: aside.kept_by_player.then_some(LOCKED_BY_KEEP),
         }
     }
 }
@@ -133,6 +214,8 @@ pub(crate) enum Action {
     Reset,
     UseAgain(PathBuf),
     Tick(PathBuf, bool),
+    /// The player's confirmed, permanent removal of one earlier saved disk.
+    Remove(PathBuf),
 }
 
 /// A choice made in the "Earlier saved disks" list.
@@ -140,6 +223,8 @@ pub(crate) enum Action {
 pub(crate) enum EarlierChoice {
     UseAgain(PathBuf),
     Tick(PathBuf, bool),
+    /// Asked for; the caller confirms before anything is removed.
+    Remove(PathBuf),
 }
 
 /// Where the kept disks are and how "is the emulator running" is answered.
@@ -189,6 +274,8 @@ fn act(disks: &Disks<'_>, row: &Path, real: &Path, action: &Action) -> Result<St
                 None => "That saved disk is in use again.".to_owned(),
             })
         }
+        Action::Remove(entry) => earlier::remove_earlier(disks.root, entry, disks.observer)
+            .map(|removed| format!("Removed. {} was freed.", size_words(removed.bytes))),
         Action::Tick(entry, keep) => earlier::set_kept_by_player(entry, *keep).map(|()| {
             if *keep {
                 "Marked to keep.".to_owned()
@@ -269,6 +356,8 @@ pub(crate) struct Panel {
     shown: Option<Shown>,
     note: Option<String>,
     confirm_reset: bool,
+    /// The earlier saved disk whose removal is being confirmed.
+    confirm_remove: Option<PathBuf>,
 }
 
 impl Panel {
@@ -385,13 +474,24 @@ pub(crate) fn show_earlier(
     let mut choice = None;
     ui.add_space(4.0);
     ui.label(EARLIER_TITLE);
+    let known: Vec<u64> = earlier.iter().filter_map(|kept| kept.bytes).collect();
+    if known.len() == earlier.len() {
+        ui.small(format!(
+            "They use {} in all. EmuWiz removes none of them by itself.",
+            size_words(known.iter().sum())
+        ));
+    }
     for kept in earlier {
         ui.horizontal(|ui| {
-            ui.label(format!(
-                "{}, {}",
-                when(kept.unix_seconds),
-                kept.why
-            ));
+            ui.label(match kept.bytes {
+                Some(bytes) => format!(
+                    "{}, {}, {}",
+                    when(kept.unix_seconds),
+                    kept.why,
+                    size_words(bytes)
+                ),
+                None => format!("{}, {}", when(kept.unix_seconds), kept.why),
+            });
             let mut tick = kept.kept_by_player;
             if ui
                 .add_enabled(enabled, egui::Checkbox::new(&mut tick, "Keep"))
@@ -406,6 +506,17 @@ pub(crate) fn show_earlier(
                 .clicked()
             {
                 choice = Some(EarlierChoice::UseAgain(kept.path.clone()));
+            }
+            if ui
+                .add_enabled(
+                    enabled && kept.locked.is_none(),
+                    egui::Button::new("Remove…"),
+                )
+                .on_hover_text("Asks first. Removing frees its space and cannot be undone.")
+                .on_disabled_hover_text(kept.locked.unwrap_or("Not while the game is running."))
+                .clicked()
+            {
+                choice = Some(EarlierChoice::Remove(kept.path.clone()));
             }
         });
     }
@@ -524,7 +635,24 @@ pub(crate) fn show(
     match show_earlier(ui, &earlier, idle) {
         Some(EarlierChoice::UseAgain(path)) => action = Some(Action::UseAgain(path)),
         Some(EarlierChoice::Tick(path, kept)) => action = Some(Action::Tick(path, kept)),
+        Some(EarlierChoice::Remove(path)) => panel.confirm_remove = Some(path),
         None => {}
+    }
+    if let Some(entry) = panel.confirm_remove.clone() {
+        match earlier.iter().find(|kept| kept.path == entry) {
+            None => panel.confirm_remove = None,
+            Some(kept) => {
+                let question = remove_earlier_question(&game_name(row), kept);
+                match confirm_removal(ui.ctx(), &question, REMOVE_EARLIER_LABEL) {
+                    Some(true) => {
+                        panel.confirm_remove = None;
+                        action = Some(Action::Remove(entry));
+                    }
+                    Some(false) => panel.confirm_remove = None,
+                    None => {}
+                }
+            }
+        }
     }
     if let Some(note) = &panel.note {
         ui.label(note);

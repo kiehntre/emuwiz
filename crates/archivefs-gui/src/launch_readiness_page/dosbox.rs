@@ -70,6 +70,10 @@ pub(crate) struct LinkedReady {
     pub(crate) replaced: Option<String>,
     /// How the game's changes are kept apart from the original.
     pub(crate) kept_by: KeptBy,
+    /// The space each earlier saved disk uses, measured when it was checked.
+    pub(crate) sizes: Vec<(PathBuf, u64)>,
+    /// Unfinished copies left by a copy that was interrupted, with sizes.
+    pub(crate) unfinished: Vec<(PathBuf, u64)>,
 }
 
 /// How a linked game's changes are kept apart from its original folder.
@@ -246,11 +250,34 @@ pub(crate) fn check_dosbox_game_in(
     if let Some(game) = linked {
         match linked_game_layer(&game, &review, bwrap, overlays) {
             Ok((changes, replaced, kept_by)) => {
+                use archivefs_core::launch::dosbox_overlay::bytes_in;
+                let sizes = changes.as_ref().map_or_else(Vec::new, |changes| {
+                    changes
+                        .earlier()
+                        .into_iter()
+                        .map(|aside| {
+                            let bytes = bytes_in(&aside.path);
+                            (aside.path, bytes)
+                        })
+                        .collect()
+                });
+                let unfinished = changes.as_ref().map_or_else(Vec::new, |changes| {
+                    changes
+                        .unfinished_copies()
+                        .into_iter()
+                        .map(|partial| {
+                            let bytes = bytes_in(&partial);
+                            (partial, bytes)
+                        })
+                        .collect()
+                });
                 linked_ready = Some(LinkedReady {
                     game,
                     changes,
                     replaced,
                     kept_by,
+                    sizes,
+                    unfinished,
                 });
             }
             Err(reason) => reasons.push(reason),
@@ -478,6 +505,8 @@ pub(crate) struct Panel {
     confirm_reset: bool,
     /// The copy of a linked game's folder being made now.
     copy_job: Option<copy::CopyJob>,
+    /// The removal whose confirmation is open.
+    confirm_remove: Option<Removal>,
 }
 
 impl Panel {
@@ -490,6 +519,7 @@ impl Panel {
             self.job = None;
             self.reset_note = None;
             self.confirm_reset = false;
+            self.confirm_remove = None;
             // A copy for the game that was on screen is not left running
             // unseen: it is cancelled and keeps nothing.
             if let Some(job) = self.copy_job.take() {
@@ -772,47 +802,17 @@ fn show_ready(ui: &mut egui::Ui, ready: &DosBoxReady, state: &mut StandaloneLaun
             match super::kept_disk::confirm_reset(ui.ctx(), &game, None) {
                 Some(true) => {
                     state.dosbox.confirm_reset = false;
-                    state.dosbox.reset_note = Some(reset_linked_changes(linked));
+                    state.dosbox.reset_note = Some(reset_linked_changes(
+                        linked,
+                        &archivefs_core::save_snapshots::history::default_closure_observer(),
+                    ));
                     check_again = true;
                 }
                 Some(false) => state.dosbox.confirm_reset = false,
                 None => {}
             }
         }
-        if let Some(changes) = &linked.changes {
-            let earlier: Vec<super::kept_disk::EarlierRow> = changes
-                .earlier()
-                .iter()
-                .map(super::kept_disk::EarlierRow::from)
-                .collect();
-            let outcome = match super::kept_disk::show_earlier(ui, &earlier, true) {
-                Some(super::kept_disk::EarlierChoice::UseAgain(earlier)) => {
-                    Some(changes.use_again(&earlier).map(|aside| match aside {
-                        Some(aside) => format!(
-                            "Those changes are in use again. The ones they replaced were moved \
-                             aside, not deleted: {}",
-                            aside.display()
-                        ),
-                        None => "Those changes are in use again.".to_owned(),
-                    }))
-                }
-                Some(super::kept_disk::EarlierChoice::Tick(earlier, kept)) => Some(
-                    changes
-                        .set_kept_by_player(&earlier, kept)
-                        .map(|()| "Noted.".to_owned()),
-                ),
-                None => None,
-            };
-            if let Some(outcome) = outcome {
-                state.dosbox.reset_note = Some(outcome.unwrap_or_else(|reason| {
-                    format!(
-                        "That could not be done: {}. Nothing was deleted.",
-                        reason.trim_end_matches('.')
-                    )
-                }));
-                check_again = true;
-            }
-        }
+        check_again |= show_kept_storage(ui, ready, linked, state);
     }
     check_again
 }
@@ -873,27 +873,165 @@ fn show_copy_offer(
         }
         check_again = ui.button("Check again").clicked();
     });
-    check_again
+    check_again | show_kept_storage(ui, ready, linked, state)
+}
+
+/// What is being removed, while its confirmation is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Removal {
+    Earlier(PathBuf),
+    Unfinished(PathBuf),
+}
+
+/// "Earlier saved disks" with their sizes, unfinished copies, and the
+/// player's own removals behind their confirmations. Returns whether to
+/// check again. Never shown while a game runs.
+fn show_kept_storage(
+    ui: &mut egui::Ui,
+    ready: &DosBoxReady,
+    linked: &LinkedReady,
+    state: &mut StandaloneLaunchState,
+) -> bool {
+    use super::kept_disk::{self, EarlierChoice, EarlierRow};
+    let Some(changes) = &linked.changes else {
+        return false;
+    };
+    if state.is_active() || state.dosbox.copy_job.is_some() {
+        return false;
+    }
+    let observer = archivefs_core::save_snapshots::history::default_closure_observer();
+    let game = kept_disk::game_name(&ready.review.game_directory);
+    let earlier: Vec<EarlierRow> = changes
+        .earlier()
+        .iter()
+        .map(|aside| EarlierRow {
+            bytes: linked
+                .sizes
+                .iter()
+                .find(|(path, _)| *path == aside.path)
+                .map(|(_, bytes)| *bytes),
+            ..EarlierRow::from(aside)
+        })
+        .collect();
+    let mut outcome = None;
+    match kept_disk::show_earlier(ui, &earlier, true) {
+        Some(EarlierChoice::UseAgain(earlier)) => {
+            outcome = Some(
+                changes
+                    .use_again_when_closed(&earlier, &observer)
+                    .map(|aside| match aside {
+                        Some(aside) => format!(
+                            "Those changes are in use again. The ones they replaced were moved \
+                             aside, not deleted: {}",
+                            aside.display()
+                        ),
+                        None => "Those changes are in use again.".to_owned(),
+                    }),
+            );
+        }
+        Some(EarlierChoice::Tick(earlier, kept)) => {
+            outcome = Some(
+                changes
+                    .set_kept_by_player(&earlier, kept)
+                    .map(|()| "Noted.".to_owned()),
+            );
+        }
+        Some(EarlierChoice::Remove(earlier)) => {
+            state.dosbox.confirm_remove = Some(Removal::Earlier(earlier));
+        }
+        None => {}
+    }
+    for (partial, bytes) in &linked.unfinished {
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "An unfinished copy of this game is left over ({}). It holds no progress.",
+                archivefs_core::launch::dosbox_folder_copy::size_words(*bytes)
+            ));
+            if ui.button("Remove…").clicked() {
+                state.dosbox.confirm_remove = Some(Removal::Unfinished(partial.clone()));
+            }
+        });
+    }
+    match state.dosbox.confirm_remove.clone() {
+        Some(Removal::Earlier(path)) => match earlier.iter().find(|row| row.path == path) {
+            None => state.dosbox.confirm_remove = None,
+            Some(row) => {
+                let question = kept_disk::remove_earlier_question(&game, row);
+                match kept_disk::confirm_removal(
+                    ui.ctx(),
+                    &question,
+                    kept_disk::REMOVE_EARLIER_LABEL,
+                ) {
+                    Some(true) => {
+                        state.dosbox.confirm_remove = None;
+                        outcome = Some(changes.remove_earlier(&path, &observer).map(freed));
+                    }
+                    Some(false) => state.dosbox.confirm_remove = None,
+                    None => {}
+                }
+            }
+        },
+        Some(Removal::Unfinished(path)) => {
+            match linked.unfinished.iter().find(|(found, _)| *found == path) {
+                None => state.dosbox.confirm_remove = None,
+                Some((_, bytes)) => {
+                    let question = kept_disk::remove_unfinished_question(&game, *bytes);
+                    match kept_disk::confirm_removal(
+                        ui.ctx(),
+                        &question,
+                        kept_disk::REMOVE_UNFINISHED_LABEL,
+                    ) {
+                        Some(true) => {
+                            state.dosbox.confirm_remove = None;
+                            outcome = Some(changes.remove_unfinished(&path).map(freed));
+                        }
+                        Some(false) => state.dosbox.confirm_remove = None,
+                        None => {}
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    let Some(outcome) = outcome else {
+        return false;
+    };
+    state.dosbox.reset_note = Some(outcome.unwrap_or_else(|reason| {
+        format!(
+            "That could not be done: {}. Nothing was deleted.",
+            reason.trim_end_matches('.')
+        )
+    }));
+    true
+}
+
+fn freed(bytes: u64) -> String {
+    format!(
+        "Removed. {} was freed.",
+        archivefs_core::launch::dosbox_folder_copy::size_words(bytes)
+    )
 }
 
 mod copy;
 
 pub(crate) const RESET_LABEL: &str = "Reset this game's changes";
 
-/// Where the copy goes later. Nothing in EmuWiz deletes a copy: Reset moves
-/// it to the earlier ones and the space stays in use.
-pub(crate) const COPY_REMOVAL: &str = "To stop using the copy later, use \"Reset this game's changes\" on this page: the copy then moves to \"Earlier saved disks\" here. That does not free its space; EmuWiz does not delete copies.";
+/// Where the copy goes later and what frees its space.
+pub(crate) const COPY_REMOVAL: &str = "To stop using the copy later, use \"Reset this game's changes\" on this page: the copy then moves to \"Earlier saved disks\" here, where \"Remove…\" frees its space. EmuWiz removes nothing by itself.";
 
 pub(crate) const COPY_EXPLANATION: &str = "This game's folder is linked into your library, so EmuWiz never changes it. This computer cannot layer changes over a linked folder, so the game is played from EmuWiz's own copy of the folder: what the game saves or changes goes into that copy and is there again next time. DOSBox runs in a sandbox and can read and change that copy and nothing else of yours.";
 
 pub(crate) const LINKED_EXPLANATION: &str = "This game's folder is linked into your library, so EmuWiz never changes it. DOSBox runs in a sandbox and sees the folder with a private layer on top: what the game saves or changes is kept by EmuWiz and is there again next time. The game can read this folder and nothing else of yours.";
 
 /// Moves the game's kept changes aside and says where they went.
-pub(crate) fn reset_linked_changes(linked: &LinkedReady) -> String {
+pub(crate) fn reset_linked_changes(
+    linked: &LinkedReady,
+    observer: &dyn archivefs_core::save_snapshots::tree_restore::safety::QuiescenceProvider,
+) -> String {
     let Some(changes) = &linked.changes else {
         return "This game has no kept changes.".into();
     };
-    match changes.reset() {
+    match changes.reset_when_closed(observer) {
         Ok(Some(kept)) => format!(
             "This game's changes were moved aside, not deleted: {}. It starts fresh next time.",
             kept.display()

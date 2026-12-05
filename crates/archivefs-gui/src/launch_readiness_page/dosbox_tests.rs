@@ -561,9 +561,11 @@ fn reset_moves_a_linked_games_changes_aside_and_says_where() {
         changes: Some(overlay.clone()),
         replaced: None,
         kept_by: KeptBy::Layer,
+        sizes: Vec::new(),
+        unfinished: Vec::new(),
     };
     assert!(linked.has_changes());
-    let note = reset_linked_changes(&linked);
+    let note = reset_linked_changes(&linked, &DosBoxClosed);
     assert!(note.contains("moved aside, not deleted"), "{note}");
     assert!(!linked.has_changes());
     let kept: Vec<_> = std::fs::read_dir(&overlay.folder)
@@ -586,7 +588,7 @@ fn reset_moves_a_linked_games_changes_aside_and_says_where() {
         "{note}"
     );
     assert_eq!(
-        reset_linked_changes(&linked),
+        reset_linked_changes(&linked, &DosBoxClosed),
         "This game has no kept changes."
     );
 }
@@ -689,7 +691,7 @@ fn a_computer_that_cannot_layer_changes_asks_once_then_plays_the_game_from_its_o
     // A save in the copy is kept; Reset moves the copy aside, not deleted.
     std::fs::write(kept.join("SAVE.DAT"), "level 3").unwrap();
     assert!(linked.has_changes());
-    let note = reset_linked_changes(linked);
+    let note = reset_linked_changes(linked, &DosBoxClosed);
     assert!(note.contains("moved aside, not deleted"), "{note}");
     let earlier = linked.changes.as_ref().unwrap().earlier();
     assert_eq!(earlier.len(), 1);
@@ -723,4 +725,166 @@ fn storage_that_does_not_answer_starts_no_copy() {
         linked_of(&check_without_layering(&f, &row)).kept_by,
         KeptBy::CopyOffered(_)
     ));
+}
+
+// --- the shared running-emulator protection, and the player's removals --------
+
+use archivefs_core::save_snapshots::tree_restore::safety::{
+    DirectorySaveBinding, EmulatorQuiescence, QuiescenceProvider,
+};
+
+/// The process scan's answer when DOSBox is closed.
+struct DosBoxClosed;
+impl QuiescenceProvider for DosBoxClosed {
+    fn observe(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+        assert_eq!(binding.emulator, "DOSBox");
+        EmulatorQuiescence::Closed
+    }
+    fn observe_under_card_lease(
+        &self,
+        binding: &DirectorySaveBinding,
+        _: &archivefs_core::memory_card_inventory::restore_guard::CardWriteLease,
+    ) -> EmulatorQuiescence {
+        self.observe(binding)
+    }
+}
+
+/// The process scan's answer `0`.
+struct DosBoxIs(EmulatorQuiescence);
+impl QuiescenceProvider for DosBoxIs {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        self.0
+    }
+    fn observe_under_card_lease(
+        &self,
+        _: &DirectorySaveBinding,
+        _: &archivefs_core::memory_card_inventory::restore_guard::CardWriteLease,
+    ) -> EmulatorQuiescence {
+        self.0
+    }
+}
+
+#[test]
+fn reset_use_again_and_removal_are_refused_unless_dosbox_is_known_to_be_closed() {
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let aliases = tempfile::tempdir().unwrap();
+    let row = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &row).unwrap();
+    let check = check_without_layering(&f, &row);
+    let overlay = linked_of(&check).changes.clone().unwrap();
+    std::fs::write(overlay.mount.upper.join("SAVE.DAT"), "level 3").unwrap();
+    let check = check_without_layering(&f, &row);
+    // Refused outright: its saves are in a layer this "computer" cannot mount.
+    assert!(matches!(check, DosBoxCheck::Refused(_)));
+
+    for (answer, words) in [
+        (EmulatorQuiescence::Running, "emulator is running"),
+        (EmulatorQuiescence::Unknown, "cannot tell whether"),
+    ] {
+        let refused = overlay.reset_when_closed(&DosBoxIs(answer)).unwrap_err();
+        assert!(refused.contains(words), "{refused}");
+        assert!(refused.contains("Nothing was changed"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(overlay.mount.upper.join("SAVE.DAT")).unwrap(),
+            "level 3"
+        );
+        assert!(overlay.earlier().is_empty());
+    }
+    // Closed: Reset works, and so does the rest.
+    let aside = overlay.reset_when_closed(&DosBoxClosed).unwrap().unwrap();
+    for answer in [EmulatorQuiescence::Running, EmulatorQuiescence::Unknown] {
+        assert!(
+            overlay
+                .use_again_when_closed(&aside, &DosBoxIs(answer))
+                .is_err()
+        );
+        assert!(overlay.remove_earlier(&aside, &DosBoxIs(answer)).is_err());
+        assert!(aside.join("SAVE.DAT").exists());
+    }
+    // The Keep tick refuses removal, with the reason.
+    overlay.set_kept_by_player(&aside, true).unwrap();
+    let refused = overlay.remove_earlier(&aside, &DosBoxClosed).unwrap_err();
+    assert!(refused.contains("Untick Keep"), "{refused}");
+    assert!(aside.join("SAVE.DAT").exists());
+    overlay.set_kept_by_player(&aside, false).unwrap();
+    // The player's confirmed removal: gone, its bytes reported, one line in
+    // the journal, nothing else touched.
+    assert_eq!(overlay.remove_earlier(&aside, &DosBoxClosed).unwrap(), 7);
+    assert!(!aside.exists());
+    assert!(overlay.earlier().is_empty());
+    let journal = std::fs::read_to_string(overlay.folder.join("journal.log")).unwrap();
+    assert!(
+        journal.contains("removed by the player: earlier saved disk"),
+        "{journal}"
+    );
+}
+
+#[test]
+fn an_unfinished_copy_is_listed_with_its_size_and_removed_only_when_asked() {
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let aliases = tempfile::tempdir().unwrap();
+    let row = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &row).unwrap();
+    let before = listing(&real);
+    let overlay = linked_of(&check_without_layering(&f, &row))
+        .changes
+        .clone()
+        .unwrap();
+    // Left by an EmuWiz that is gone (no such process), and one this EmuWiz
+    // would be making now if its process id were alive elsewhere.
+    let abandoned = overlay.folder.join("copy.partial-4194304999-1700000000");
+    std::fs::create_dir(&abandoned).unwrap();
+    std::fs::write(abandoned.join("GAME.EXE"), [0u8; 1234]).unwrap();
+    let running = overlay.folder.join("copy.partial-1-1700000000");
+    std::fs::create_dir(&running).unwrap();
+
+    // Checking again lists it with its size and removes nothing.
+    let check = check_without_layering(&f, &row);
+    let linked = linked_of(&check);
+    assert_eq!(linked.unfinished, vec![(abandoned.clone(), 1234)]);
+    assert!(abandoned.exists());
+    // A copy another live process is making is neither listed nor removable.
+    assert!(overlay.remove_unfinished(&running).is_err());
+    assert!(running.exists());
+    // Anything else in the folder is not an unfinished copy.
+    assert!(overlay.remove_unfinished(&overlay.mount.upper).is_err());
+
+    assert_eq!(overlay.remove_unfinished(&abandoned).unwrap(), 1234);
+    assert!(!abandoned.exists());
+    assert!(
+        linked_of(&check_without_layering(&f, &row))
+            .unfinished
+            .is_empty()
+    );
+    assert_eq!(listing(&real), before);
+}
+
+#[test]
+fn the_removal_questions_name_the_game_what_goes_and_what_stays() {
+    let row = super::super::kept_disk::EarlierRow {
+        path: PathBuf::from("/x"),
+        unix_seconds: 0,
+        why: "set aside by Reset",
+        kept_by_player: false,
+        bytes: Some(1_200_000_000),
+        locked: None,
+    };
+    let (title, body) = super::super::kept_disk::remove_earlier_question("Keen", &row);
+    assert_eq!(title, "Remove this earlier saved disk of Keen?");
+    assert!(
+        body.contains("(1.2 GB) will be removed, with the progress on it."),
+        "{body}"
+    );
+    assert!(body.contains("This cannot be undone."), "{body}");
+    assert!(
+        body.ends_with("The original game and your current saved disk are not affected."),
+        "{body}"
+    );
+    let (title, body) = super::super::kept_disk::remove_unfinished_question("Keen", 2_720);
+    assert_eq!(title, "Remove the unfinished copy of Keen?");
+    assert!(body.starts_with("An unfinished copy (2.7 KB)"), "{body}");
+    assert!(body.contains("It holds no progress"), "{body}");
+    assert!(body.contains("this cannot be undone"), "{body}");
 }

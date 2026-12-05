@@ -107,10 +107,11 @@ fn a_copy_that_does_not_fit_is_refused_in_plain_words() {
         free_bytes: 1_500_000_000,
     };
     let refusal = offer.space_refusal().expect("too little space");
-    // 1.2 GB for the game and 1 GiB that must stay free after it.
+    // 1.2 GB for the game and 1 GB that must stay free after it.
     assert_eq!(
         refusal,
-        "Not enough free space in /data/dos-overlays/k/copy: 2.2 GB needed, 1.5 GB free."
+        "Not enough free space in /data/dos-overlays/k/copy: the copy needs 1.2 GB and EmuWiz keeps \
+         1 GB free, so 2.2 GB is needed. 1.5 GB is free."
     );
     let roomy = CopyOffer {
         free_bytes: 1_200_000_000 + FREE_SPACE_RESERVE,
