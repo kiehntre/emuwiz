@@ -135,6 +135,19 @@ pub struct ProbeResult {
     pub detail: String,
 }
 
+/// The detail of a read refused because the file was replaced after it was
+/// listed, or changed while it was read.
+pub const CHANGED_WHILE_READ: &str =
+    "The file changed while it was being read. Nothing of it was used.";
+
+impl ReadRefusal {
+    /// The file was replaced after it was listed, or changed while it was
+    /// read: what was read is not the file, and nothing was handed over.
+    pub fn changed_while_read(&self) -> bool {
+        matches!(self, Self::Storage(refused) if refused.detail == CHANGED_WHILE_READ)
+    }
+}
+
 /// The detail of a probe that could not start a reader at all. The game is
 /// then tried as it was before the check existed, so the availability
 /// reads as available: this says it was not looked at.
@@ -662,9 +675,63 @@ impl SourceProber {
     pub fn read_bounded(&self, path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadRefusal> {
         let place = Mounts::live().place(path);
         if place.storage == Storage::Local {
-            return read_local(path, max_bytes);
+            return read_local(path, max_bytes).map(|(bytes, _)| bytes);
         }
         self.read_on(path, max_bytes, place.storage, place.mount_id)
+    }
+
+    /// The whole of `path`, at most `max` bytes, with the proof of what
+    /// was read: the file is opened once (by the child reader unless it is
+    /// on this computer's own disks, against the same budget and deadline
+    /// as [`read_bounded`](Self::read_bounded)), its state is taken from
+    /// that descriptor before and after the read, and the bytes are handed
+    /// over only when both agree and the bytes are all of the file. A file
+    /// replaced after it was listed, rewritten while it was read (also to
+    /// the same length) or cut short is refused
+    /// ([`ReadRefusal::changed_while_read`] for the first two), never
+    /// handed over as the file. The state returned is what the bytes were
+    /// read from: compare it with a later one to know the file is the same.
+    pub fn read_whole(&self, path: &Path, max: usize) -> Result<(Vec<u8>, FileState), ReadRefusal> {
+        let place = Mounts::live().place(path);
+        if place.storage == Storage::Local {
+            return read_local(path, max);
+        }
+        self.read_whole_on(path, max, place.storage, place.mount_id)
+    }
+
+    /// [`read_whole`](Self::read_whole) as if `path` were kept on `storage`.
+    pub fn read_whole_as(
+        &self,
+        path: &Path,
+        max: usize,
+        storage: Storage,
+    ) -> Result<(Vec<u8>, FileState), ReadRefusal> {
+        if storage == Storage::Local {
+            return read_local(path, max);
+        }
+        self.read_whole_on(path, max, storage, Mounts::live().place(path).mount_id)
+    }
+
+    fn read_whole_on(
+        &self,
+        path: &Path,
+        max: usize,
+        storage: Storage,
+        mount: Option<u64>,
+    ) -> Result<(Vec<u8>, FileState), ReadRefusal> {
+        let (bytes, state) = self.read_state_on(path, max, storage, mount)?;
+        // A reader that did not say what it read from proved nothing.
+        let state = state.ok_or_else(|| {
+            ReadRefusal::Storage(ProbeResult {
+                availability: Availability::Unavailable,
+                storage,
+                elapsed: Duration::ZERO,
+                bytes_read: 0,
+                reader_ended: true,
+                detail: "The file could not be read in full.".into(),
+            })
+        })?;
+        Ok((bytes, state))
     }
 
     /// A bounded read of `path` as if it were kept on `storage`: the read
@@ -678,7 +745,7 @@ impl SourceProber {
         storage: Storage,
     ) -> Result<Vec<u8>, ReadRefusal> {
         if storage == Storage::Local {
-            return read_local(path, max_bytes);
+            return read_local(path, max_bytes).map(|(bytes, _)| bytes);
         }
         self.read_on(
             path,
@@ -701,6 +768,17 @@ impl SourceProber {
         storage: Storage,
         mount: Option<u64>,
     ) -> Result<Vec<u8>, ReadRefusal> {
+        self.read_state_on(path, max_bytes, storage, mount)
+            .map(|(bytes, _)| bytes)
+    }
+
+    fn read_state_on(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+        storage: Storage,
+        mount: Option<u64>,
+    ) -> Result<(Vec<u8>, Option<FileState>), ReadRefusal> {
         let started = Instant::now();
         let refuse = |availability, reader_ended, detail: &str| {
             ReadRefusal::Storage(ProbeResult {
@@ -793,8 +871,21 @@ impl SourceProber {
                 "The storage delivered less of the file than it lists.",
             ));
         }
+        if said.changed {
+            return Err(refuse(Availability::Unavailable, true, CHANGED_WHILE_READ));
+        }
+        // What the reader read from must be what it read: all of it.
+        if let (Some(state), Some(bytes)) = (said.state, content)
+            && state.len != bytes.len() as u64
+        {
+            return Err(refuse(
+                Availability::Unavailable,
+                true,
+                "The file could not be read in full.",
+            ));
+        }
         match content {
-            Some(bytes) if bytes.len() <= max_bytes => Ok(bytes.to_vec()),
+            Some(bytes) if bytes.len() <= max_bytes => Ok((bytes.to_vec(), said.state)),
             Some(bytes) => Err(ReadRefusal::TooLarge {
                 size: bytes.len() as u64,
                 max: max_bytes,
@@ -1482,6 +1573,10 @@ struct Said {
     size: Option<u64>,
     /// A regular file whose read ended before its listed length.
     short: Option<u64>,
+    /// The file a whole read came from, as its descriptor showed it.
+    state: Option<FileState>,
+    /// Replaced after it was listed, or changed while it was read.
+    changed: bool,
     failed: bool,
     facts: Option<FileFacts>,
     /// A listing had more names than were asked for.
@@ -1518,6 +1613,22 @@ fn said(bytes: &[u8]) -> Said {
                 said.empty = size == "0";
                 said.size = size.parse().ok();
             }
+            Some(("state", state)) => {
+                let numbers: Vec<&str> = state.split(' ').collect();
+                said.state = (|| {
+                    let [dev, ino, len, mtime, mtime_ns, ctime, ctime_ns] = numbers[..] else {
+                        return None;
+                    };
+                    Some(FileState {
+                        dev: dev.parse().ok()?,
+                        ino: ino.parse().ok()?,
+                        len: len.parse().ok()?,
+                        mtime: (mtime.parse().ok()?, mtime_ns.parse().ok()?),
+                        ctime: (ctime.parse().ok()?, ctime_ns.parse().ok()?),
+                    })
+                })();
+                said.failed |= said.state.is_none();
+            }
             Some(("short", count)) => {
                 said.short = count.parse().ok();
                 said.failed |= said.short.is_none();
@@ -1538,6 +1649,7 @@ fn said(bytes: &[u8]) -> Said {
                 said.failed |= said.facts.is_none();
             }
             None if word == "folder" => said.folder = true,
+            None if word == "changed" => said.changed = true,
             // Listed, but not a regular file: no length to hold it to.
             None if word == "stream" => said.listed = true,
             None if word == "absent" => said.absent = true,
@@ -1911,37 +2023,29 @@ fn run_job(name: &str, arguments: &[&str], path: &Path) -> Result<(), String> {
 /// a line saying why not. Says the length, the bytes, then a closing line,
 /// so a reader stopped part-way is never taken for a short file.
 fn hand_over(path: &Path, max: usize) -> Result<(), String> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return say("absent"),
-        Err(_) => return say("unreadable"),
+    let whole = read_through_one_descriptor(
+        path,
+        max,
+        false,
+        |listed| match listed {
+            Some(length) => say(&format!("listed {length}")),
+            None => say("stream"),
+        },
+        || {},
+    )?;
+    let (bytes, state) = match whole {
+        Whole::Absent => return say("absent"),
+        Whole::Unreadable | Whole::NotRegular => return say("unreadable"),
+        Whole::Folder => return say("folder"),
+        Whole::TooLarge(size) => return say(&format!("too-large {size}")),
+        Whole::Short(read) => return say(&format!("short {read}")),
+        Whole::Changed => return say("changed"),
+        Whole::Read(bytes, state) => (bytes, state),
     };
-    if metadata.is_dir() {
-        return say("folder");
-    }
-    if metadata.len() > max as u64 {
-        return say(&format!("too-large {}", metadata.len()));
-    }
-    let regular = metadata.is_file();
-    if regular {
-        say(&format!("listed {}", metadata.len()))?;
-    } else {
-        say("stream")?;
-    }
-    let mut bytes = Vec::new();
-    let read = std::fs::File::open(path)
-        .and_then(|file| file.take(max as u64 + 1).read_to_end(&mut bytes));
-    if read.is_err() {
-        return say("unreadable");
-    }
-    if bytes.len() > max {
-        return say(&format!("too-large {}", bytes.len()));
-    }
-    // A regular file is all of its listed length or nothing: a read that
-    // ends early is never handed over as the whole file.
-    if regular && bytes.len() as u64 != metadata.len() {
-        return say(&format!("short {}", bytes.len()));
-    }
+    say(&format!(
+        "state {} {} {} {} {} {} {}",
+        state.dev, state.ino, state.len, state.mtime.0, state.mtime.1, state.ctime.0, state.ctime.1
+    ))?;
     say(&format!("bytes {}", bytes.len()))?;
     let mut out = io::stdout().lock();
     out.write_all(&bytes)
@@ -1950,8 +2054,136 @@ fn hand_over(path: &Path, max: usize) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// The file a whole read came from, as its open descriptor showed it both
+/// before and after the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileState {
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+    /// Seconds and nanoseconds since the epoch.
+    pub mtime: (i64, u32),
+    pub ctime: (i64, u32),
+}
+
+impl FileState {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            mtime: (metadata.mtime(), metadata.mtime_nsec() as u32),
+            ctime: (metadata.ctime(), metadata.ctime_nsec() as u32),
+        }
+    }
+}
+
+/// What reading a whole file through one descriptor came to.
+enum Whole {
+    Absent,
+    Unreadable,
+    Folder,
+    /// Not a regular file, where only regular files are read.
+    NotRegular,
+    TooLarge(u64),
+    /// The read ended at this many bytes, before the file's length.
+    Short(u64),
+    /// The file was replaced between listing and opening, or it changed
+    /// while it was read.
+    Changed,
+    Read(Vec<u8>, FileState),
+}
+
+/// Reads the whole of `path`, at most `max` bytes, and proves what was
+/// read: the file is opened once, its facts are taken from that descriptor
+/// before and after the read, and the bytes are handed over only when the
+/// two agree and the bytes are all of the file. So a file replaced between
+/// being listed and being opened, a file rewritten while it is read (also
+/// to the same length), and a file cut short are each refused, never
+/// handed over as the file.
+///
+/// `listed` is told the length the name is listed with before the file is
+/// opened (`None` for something that is not a regular file: a pipe has no
+/// length to hold it to, and is read only when `regular_only` is false).
+/// `read_done` runs between the read and the second look; production
+/// passes nothing.
+///
+/// Timestamps are as fine as the file system keeps them: a rewrite to the
+/// same length inside one timestamp tick is not seen.
+fn read_through_one_descriptor(
+    path: &Path,
+    max: usize,
+    regular_only: bool,
+    listed: impl FnOnce(Option<u64>) -> Result<(), String>,
+    read_done: impl FnOnce(),
+) -> Result<Whole, String> {
+    let named = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Whole::Absent),
+        Err(_) => return Ok(Whole::Unreadable),
+    };
+    if named.is_dir() {
+        return Ok(Whole::Folder);
+    }
+    let regular = named.is_file();
+    if !regular && regular_only {
+        return Ok(Whole::NotRegular);
+    }
+    if named.len() > max as u64 {
+        return Ok(Whole::TooLarge(named.len()));
+    }
+    listed(regular.then_some(named.len()))?;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Ok(Whole::Unreadable);
+    };
+    let Ok(before) = file.metadata() else {
+        return Ok(Whole::Unreadable);
+    };
+    let (named, before) = (FileState::of(&named), FileState::of(&before));
+    // Another file under the same name since it was listed.
+    if (named.dev, named.ino) != (before.dev, before.ino) {
+        return Ok(Whole::Changed);
+    }
+    if regular && before.len > max as u64 {
+        return Ok(Whole::TooLarge(before.len));
+    }
+    let mut bytes = Vec::new();
+    if (&mut file)
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Ok(Whole::Unreadable);
+    }
+    read_done();
+    let Ok(after) = file.metadata() else {
+        return Ok(Whole::Unreadable);
+    };
+    let after = FileState::of(&after);
+    if !regular {
+        if bytes.len() > max {
+            return Ok(Whole::TooLarge(bytes.len() as u64));
+        }
+        let len = bytes.len() as u64;
+        return Ok(Whole::Read(bytes, FileState { len, ..after }));
+    }
+    if before != after {
+        return Ok(Whole::Changed);
+    }
+    if bytes.len() > max {
+        return Ok(Whole::TooLarge(bytes.len() as u64));
+    }
+    // A regular file is all of its length or nothing: a read that ends
+    // early is never handed over as the whole file.
+    if bytes.len() as u64 != after.len {
+        return Ok(Whole::Short(bytes.len() as u64));
+    }
+    Ok(Whole::Read(bytes, after))
+}
+
 /// A bounded read of a file on this computer's own disks.
-fn read_local(path: &Path, max: usize) -> Result<Vec<u8>, ReadRefusal> {
+fn read_local(path: &Path, max: usize) -> Result<(Vec<u8>, FileState), ReadRefusal> {
     let refuse = |detail: &str| {
         ReadRefusal::Storage(ProbeResult {
             availability: Availability::Unavailable,
@@ -1962,38 +2194,18 @@ fn read_local(path: &Path, max: usize) -> Result<Vec<u8>, ReadRefusal> {
             detail: detail.into(),
         })
     };
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(refuse("The file is not there."));
-        }
-        Err(_) => return Err(refuse("The file could not be read.")),
-    };
-    if metadata.is_dir() {
-        return Err(refuse("That is a folder, not a file."));
-    }
     // Read here with no deadline: only what cannot block. A pipe, socket
     // or device (a FIFO waits for a writer for ever) is refused.
-    if !metadata.is_file() {
-        return Err(refuse("That is not a regular file."));
+    match read_through_one_descriptor(path, max, true, |_| Ok(()), || {}) {
+        Ok(Whole::Read(bytes, state)) => Ok((bytes, state)),
+        Ok(Whole::Absent) => Err(refuse("The file is not there.")),
+        Ok(Whole::Folder) => Err(refuse("That is a folder, not a file.")),
+        Ok(Whole::NotRegular) => Err(refuse("That is not a regular file.")),
+        Ok(Whole::TooLarge(size)) => Err(ReadRefusal::TooLarge { size, max }),
+        Ok(Whole::Changed) => Err(refuse(CHANGED_WHILE_READ)),
+        Ok(Whole::Short(_)) => Err(refuse("The file could not be read in full.")),
+        Ok(Whole::Unreadable) | Err(_) => Err(refuse("The file could not be read.")),
     }
-    if metadata.len() > max as u64 {
-        return Err(ReadRefusal::TooLarge {
-            size: metadata.len(),
-            max,
-        });
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(max as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|_| refuse("The file could not be read."))?;
-    if bytes.len() > max {
-        return Err(ReadRefusal::TooLarge {
-            size: bytes.len() as u64,
-            max,
-        });
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -2744,7 +2956,7 @@ mod tests {
             real().read_on(&file, 4096, Storage::Remote, None),
             too_large
         );
-        assert_eq!(read_local(&file, 4096), too_large);
+        assert_eq!(read_local(&file, 4096).map(|(bytes, _)| bytes), too_large);
         assert_eq!(
             real()
                 .read_on(&file, 5000, Storage::Remote, None)
@@ -2774,6 +2986,76 @@ mod tests {
         assert!(prober.read_deadline(4096) < prober.deadline + Duration::from_millis(10));
         assert!(prober.read_deadline(4 << 20) > prober.read_deadline(4096));
         assert_eq!(prober.read_deadline(MAX_READ_BYTES), READ_CEILING);
+    }
+
+    /// Regression: a whole read compared the bytes against a look at the
+    /// NAME taken before the file was opened, and never looked again. A
+    /// file replaced between being listed and being opened was handed over
+    /// as the file that was listed.
+    #[test]
+    fn a_file_replaced_between_listing_and_opening_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gamelist.xml");
+        fs::write(&file, b"<gameList>one</gameList>").unwrap();
+        let other = dir.path().join("other.xml");
+        // Same length, another file: only its identity tells them apart.
+        fs::write(&other, b"<gameList>two</gameList>").unwrap();
+        let whole = read_through_one_descriptor(
+            &file,
+            4096,
+            true,
+            |listed| {
+                assert_eq!(listed, Some(24));
+                fs::rename(&other, &file).unwrap();
+                Ok(())
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(matches!(whole, Whole::Changed), "the replacement was read");
+    }
+
+    /// Regression: nothing looked at the file after the read, so a file
+    /// rewritten while it was being read, to the same length, was handed
+    /// over as a complete, unchanged file.
+    #[test]
+    fn a_same_length_rewrite_during_the_read_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gamelist.xml");
+        fs::write(&file, b"<gameList>one</gameList>").unwrap();
+        let rewrite = || {
+            // Past the file system's timestamp tick.
+            std::thread::sleep(Duration::from_millis(50));
+            use std::io::{Seek, SeekFrom};
+            let mut same = fs::OpenOptions::new().write(true).open(&file).unwrap();
+            same.seek(SeekFrom::Start(10)).unwrap();
+            same.write_all(b"TWO").unwrap();
+            same.sync_all().unwrap();
+        };
+        let whole = read_through_one_descriptor(&file, 4096, true, |_| Ok(()), rewrite).unwrap();
+        assert!(matches!(whole, Whole::Changed), "the rewrite was not seen");
+        assert_eq!(fs::metadata(&file).unwrap().len(), 24);
+        // Left alone, the same file is read, with the state it was read from.
+        let Ok((bytes, state)) = read_local(&file, 4096) else {
+            panic!("not read");
+        };
+        assert_eq!(bytes, b"<gameList>TWO</gameList>");
+        assert_eq!(state, FileState::of(&fs::metadata(&file).unwrap()));
+        // And through the reader: the same bytes and the same state.
+        assert_eq!(
+            real().read_whole_as(&file, 4096, Storage::Remote).unwrap(),
+            (bytes, state)
+        );
+        // A refusal for change says so.
+        let refused = ReadRefusal::Storage(ProbeResult {
+            availability: Availability::Unavailable,
+            storage: Storage::Remote,
+            elapsed: Duration::ZERO,
+            bytes_read: 0,
+            reader_ended: true,
+            detail: CHANGED_WHILE_READ.into(),
+        });
+        assert!(refused.changed_while_read());
     }
 
     /// Regression: the deadline grew with the bytes ASKED for, so a small
