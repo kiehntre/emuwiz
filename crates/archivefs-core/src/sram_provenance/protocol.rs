@@ -538,7 +538,15 @@ pub(super) fn read(
                         };
                         return Err(why.into());
                     }
-                    if !t.read_paths.is_subset(&t.read_verified) {
+                    // A save no origin of this game names is noted, never
+                    // evidence (see `unrecorded`): it keeps the session from
+                    // being complete, and may make it "made before
+                    // tracking", but is not a read that failed verification.
+                    if !t
+                        .read_paths
+                        .iter()
+                        .all(|p| t.read_verified.contains(p) || t.unrecorded.contains(p))
+                    {
                         return Err("Historical SRAM lacked a complete verified read; probes alone establish no origin".into());
                     }
                     t.ended = true;
@@ -547,7 +555,10 @@ pub(super) fn read(
                 _ => return Err("Unexpected observer lifecycle event".into()),
             }
         }
-        if !t.complete() {
+        // Complete but for saves no origin names: no origin comes of it
+        // (`complete` stays false), and the session may be "made before
+        // tracking"; every other gap is a refusal.
+        if !t.complete() && !t.complete_but_unrecorded() {
             return Err("Incomplete observed cartridge lifecycle".into());
         }
         Ok(())

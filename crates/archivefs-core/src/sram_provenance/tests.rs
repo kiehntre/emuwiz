@@ -280,6 +280,29 @@ fn actual_native_witness_and_refusals() {
         );
     }
 }
+/// S1 in a real session: RetroArch reads a save no origin names and writes
+/// it back. The session's end must leave it "made before tracking" (so the
+/// save is offered for confirmation), never complete and never a failure.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn a_save_made_before_tracking_is_still_offered_when_the_session_ends() {
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let name = "made-before-tracking.srm";
+    std::fs::write(ctx.scope.saves.join(name), [7u8; 8192]).unwrap();
+    let transcript = observe_named(t.path(), ctx, "historical", Default::default(), name);
+    assert!(!transcript.complete());
+    assert!(
+        transcript.complete_but_unrecorded(),
+        "{:?}",
+        transcript.reason
+    );
+    assert!(capture::made_before_tracking(
+        &transcript,
+        &Default::default()
+    ));
+}
 /// Flatpak RetroArch 1.22 on a new profile opens the core, reads from it and
 /// closes it before opening it again to play. That session is witnessed;
 /// a core closed after its game-loading function was handed out is not.
