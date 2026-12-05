@@ -740,7 +740,7 @@ pub const PROFILES: &[Profile] = &[
     },
     Profile {
         notes: &[
-            "The console's 64 MiB of memory, by physical address, through xemu's own machine monitor (xemu 0.8.136).",
+            "The console's 64 MiB of memory, by physical address, through xemu's own machine monitor.",
             "xemu does not report frames and cannot step one frame: a search compares the game between one pause and the next.",
             "8-, 16- and 32-bit values can be changed and held through xemu's debugger; each change is checked against the running game and read back.",
         ],

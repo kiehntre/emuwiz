@@ -17,7 +17,7 @@ use super::super::standalone::run::{StandaloneArgs, StandaloneRun};
 use super::super::standalone::{Environment, SaveChoice, Waits};
 use super::super::verified_builds::installed_flatpak_commit;
 use super::super::xemu_backend::RETAIL_RAM;
-use super::{APP_ID, QemuImg, XemuEmulator, XemuFiles, XemuFlatpak};
+use super::{APP_ID, QemuImg, SILENT, XemuEmulator, XemuFiles, XemuFlatpak};
 use crate::patch_manager::{
     XemuGameRequest, XemuInstallationType, XemuProfileDiscoveryRoots, XemuSystemFileKind,
     discover_xemu_profiles, inspect_xemu_game,
@@ -164,13 +164,17 @@ pub fn start_for_player(
             },
             protect,
             extra_options: if options.test_display {
-                vec!["--env=LIBGL_ALWAYS_SOFTWARE=1".into()]
+                vec![
+                    "--env=LIBGL_ALWAYS_SOFTWARE=1".into(),
+                    format!("--env={}={}", SILENT.0, SILENT.1).into(),
+                ]
             } else {
                 Vec::new()
             },
         });
     }
     emulator.keyboard = options.test_display;
+    emulator.silent = options.test_display;
     let qemu_img = PathBuf::from("/usr/bin/qemu-img");
     if std::fs::metadata(&qemu_img).is_ok_and(|m| m.is_file()) {
         emulator.disk_tool = Some(Box::new(QemuImg { program: qemu_img }));
@@ -200,10 +204,12 @@ pub fn start_for_player(
 mod tests {
     use super::*;
 
-    /// Blue holds the session as `Box<dyn LaneSession + Send>`.
+    /// Blue holds the session as `Box<dyn LaneSession + Send>`: xemu's own
+    /// part must be sendable. (The whole run is, once the shared run's
+    /// keep-progress hook is `Send`: asked of its owner 2026-12-05.)
     #[test]
-    fn a_session_can_be_handed_to_another_thread() {
+    fn the_emulator_can_be_handed_to_another_thread() {
         fn is_send<T: Send>() {}
-        is_send::<StandaloneRun<XemuEmulator>>();
+        is_send::<XemuEmulator>();
     }
 }

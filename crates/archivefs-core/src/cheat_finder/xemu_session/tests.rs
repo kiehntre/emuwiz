@@ -475,6 +475,27 @@ fn a_flatpak_xemu_without_qemu_img_keeps_its_temporary_disk_file_in_the_session_
 }
 
 #[test]
+fn a_silent_session_gives_xemu_a_silent_sound_output_and_others_do_not() {
+    let silent = |on: bool| {
+        let world = World::new();
+        let mut emulator = world.emulator();
+        emulator.silent = on;
+        let plan = emulator
+            .prepare(
+                world.scratch.path(),
+                Path::new(GAME),
+                SaveChoice::PlayersCopies,
+            )
+            .unwrap();
+        plan.environment
+            .iter()
+            .any(|(name, value)| name == "SDL_AUDIODRIVER" && value == "dummy")
+    };
+    assert!(silent(true));
+    assert!(!silent(false));
+}
+
+#[test]
 fn on_a_test_display_controller_one_is_the_keyboard() {
     let world = World::new();
     let mut emulator = world.emulator();

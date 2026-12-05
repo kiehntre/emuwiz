@@ -47,6 +47,9 @@ use super::xemu_backend::{FRAME_NOTE, RETAIL_RAM, UPGRADED_RAM, XemuBackend};
 use super::xemu_qmp::Qmp;
 use super::xemu_work::XemuWork;
 
+/// SDL's own setting for a silent sound output.
+pub const SILENT: (&str, &str) = ("SDL_AUDIODRIVER", "dummy");
+
 /// xemu's Flatpak application id.
 pub const APP_ID: &str = "app.xemu.xemu";
 
@@ -101,7 +104,7 @@ impl DiskFormat {
 }
 
 /// The disk-image steps a session needs. All of them are `qemu-img`'s.
-pub trait DiskTool {
+pub trait DiskTool: Send {
     /// A new overlay at `overlay` whose read-only base is `base`.
     fn overlay(&self, base: &Path, format: DiskFormat, overlay: &Path) -> Result<(), String>;
     /// A complete new image at `merged` holding the base with the overlay's
@@ -295,6 +298,11 @@ pub struct XemuEmulator {
     /// Controller 1 is the keyboard (a session on a test display, driven
     /// only through that display).
     pub keyboard: bool,
+    /// No sound device is used (a session on a test display). xemu is told
+    /// to use SDL's silent output: with no output at all, a game waits for
+    /// its sound for ever (measured 2026-12-05: Robin Hood never left its
+    /// title screen in a sandbox without sound devices).
+    pub silent: bool,
     pub files: XemuFiles,
     /// `RETAIL_RAM` or `UPGRADED_RAM`.
     pub ram: u64,
@@ -319,6 +327,7 @@ impl XemuEmulator {
             expected_title_id,
             flatpak: None,
             keyboard: false,
+            silent: false,
             disk_tool: None,
             blank_hard_disk: None,
             disk: None,
@@ -446,6 +455,10 @@ impl StandaloneEmulator for XemuEmulator {
         let sockets = vec![monitor, debugger];
         let Some(flatpak) = &self.flatpak else {
             self.build = file_sha256(&self.executable).unwrap_or_default();
+            // (A Flatpak xemu is told through its own launch options.)
+            if self.silent {
+                environment.push((SILENT.0.into(), SILENT.1.into()));
+            }
             return Ok(LaunchPlan {
                 program: self.executable.clone(),
                 arguments: all,
