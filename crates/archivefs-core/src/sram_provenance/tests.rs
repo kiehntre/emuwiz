@@ -1146,6 +1146,50 @@ fn a_cheat_session_that_fails_its_closing_check_stays_visible_and_unlabelled() {
     );
 }
 
+/// Real-RetroArch regression (stock `~/.config/retroarch`, 2026-12-05): on a
+/// first run RetroArch 1.21.0 fills its settings file in as it starts and
+/// reads it again as it closes. That second read was refused as "differs
+/// from selected scope", so an ordinary Play, save and exit was never
+/// tracked. The selected file rewritten in place is still the selected file;
+/// another file put in its place is not.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn retroarch_rewriting_its_own_settings_and_reading_them_again_stays_tracked() {
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let settings = ctx.scope.configuration.clone();
+    let rewritten = observe_config(
+        t.path(),
+        ctx.clone(),
+        "settings-rewritten",
+        Default::default(),
+        "first-run.srm",
+        &settings,
+        &settings.stamp,
+    );
+    assert!(rewritten.complete(), "{:?}", rewritten.reason);
+    assert_eq!(rewritten.artifacts.len(), 1);
+    let settings = object(&settings.path).unwrap().0;
+    let replaced = observe_config(
+        t.path(),
+        ctx,
+        "settings-replaced",
+        Default::default(),
+        "replaced.srm",
+        &settings,
+        &settings.stamp,
+    );
+    assert!(!replaced.complete());
+    assert!(
+        replaced
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("differs from selected scope")),
+        "{:?}",
+        replaced.reason
+    );
+}
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn a_cheat_run_started_with_its_attested_settings_completes_its_observed_lifecycle() {

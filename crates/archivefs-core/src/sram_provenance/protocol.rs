@@ -380,8 +380,19 @@ pub(super) fn read(
                     }
                 }
                 11 if t.initialized && n == 80 => {
-                    let mut wire = Wire(&bytes);
-                    if wire.stamp()? != *config_stamp {
+                    let opened = Wire(&bytes).stamp()?;
+                    // RetroArch starts with exactly the settings proved at
+                    // launch. It may then rewrite that same file itself (a
+                    // first run fills it in as it starts) and read it again
+                    // as it closes: still the selected file, and what it
+                    // then says is judged against the launch settings when
+                    // the session ends. Another file in its place is not.
+                    let selected = if t.configured {
+                        opened.object(config_stamp)
+                    } else {
+                        opened == *config_stamp
+                    };
+                    if !selected {
                         return Err(
                             "Opened native configuration differs from selected scope".into()
                         );
