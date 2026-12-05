@@ -3,7 +3,7 @@
 //! No SSP, CHD, logical-track rewriting, filesystem rebuilding or launching.
 //! Preparation returns the same durable tree receipt used by the DCP adapter;
 //! publication/recovery/undo are patch_output_recovery::tree operations.
-use crate::optical_patch_tree::{Content, Contents, file_content, refuse};
+use crate::optical_patch_tree::{Content, Contents, file_content, refuse, require_free_space};
 use crate::patch_output_recovery::tree::{self, PreparedTreePatch, TreePatchPlan};
 use crate::saturn_disc_manifest::{
     SaturnDescriptorType, SaturnDiscManifest, SaturnManifestStatus, SaturnTrackMode,
@@ -11,17 +11,22 @@ use crate::saturn_disc_manifest::{
 };
 use crate::saturn_patch_readiness::SaturnPatchTarget;
 use crate::standalone_patch::{
-    PatchInspectionState, StandalonePatchApplyPlan, StandalonePatchFormat,
-    build_standalone_patch_apply_plan, inspect_standalone_patch, prepare_standalone_patch_output,
+    HeaderAdjustment, PatchInspectionState, StandalonePatchApplyPlan, StandalonePatchFormat,
+    build_standalone_patch_apply_plan_within, inspect_standalone_patch,
+    prepare_standalone_patch_output_within,
 };
 use std::cell::RefCell;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-pub const MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
+/// A whole CD set: a 700 MiB disc with room for multi-file and oversized sets.
+/// The tree is hashed and copied in bounded memory.
+pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_PATCH_BYTES: u64 = 128 * 1024 * 1024;
-pub const MAX_COMPONENT_BYTES: u64 = 512 * 1024 * 1024;
+/// One track file. The canonical appliers hold the file and its patched
+/// result in memory together, so an apply at this limit needs about 1.6 GiB.
+pub const MAX_COMPONENT_BYTES: u64 = crate::standalone_patch::MAX_OPTICAL_APPLY_BYTES;
 /// Exact caller-reviewed relationship, not a readiness label. In particular,
 /// an IPS patch has no embedded source identity; the caller must review it.
 #[derive(Clone, Debug)]
@@ -173,11 +178,13 @@ pub fn review_saturn_patch(
         return Err(refuse("patch changed during review"));
     }
     // Canonical source size/checksum and format constraints; no patch execution.
-    let patch_plan = build_standalone_patch_apply_plan(
+    let patch_plan = build_standalone_patch_apply_plan_within(
         &inspection,
         component,
         &destination.join(&target),
         destination,
+        HeaderAdjustment::None,
+        MAX_COMPONENT_BYTES,
     )
     .map_err(refuse)?;
     original.verify(&source, MAX_SOURCE_BYTES)?;
@@ -215,7 +222,8 @@ impl SaturnPatchPlan {
         // relocate the base; never accept the copied bytes as a new baseline.
         let mut plan = self.patch_plan.clone();
         plan.reviewed.base_path = staging.join(&self.target);
-        let output = prepare_standalone_patch_output(&plan).map_err(refuse)?;
+        let output =
+            prepare_standalone_patch_output_within(&plan, MAX_COMPONENT_BYTES).map_err(refuse)?;
         if output.bytes.len() as u64 != self.original.file(&self.target)?.size {
             return Err(refuse("patched component length changes optical layout"));
         }
@@ -304,6 +312,14 @@ impl SaturnPatchPlan {
         Ok(())
     }
     pub fn prepare(&self) -> io::Result<PreparedTreePatch> {
+        // The whole set is copied before anything is patched.
+        self.prepare_needing(self.original.size()?)
+    }
+    /// Refuses, before staging exists, when the folder that will hold the
+    /// staged copy (the destination's parent) lacks `bytes` of free space.
+    fn prepare_needing(&self, bytes: u64) -> io::Result<PreparedTreePatch> {
+        let parent = self.tree.destination().parent();
+        require_free_space(parent.ok_or_else(|| refuse("no parent"))?, bytes)?;
         let patched = RefCell::new(None);
         tree::prepare(
             &self.tree,

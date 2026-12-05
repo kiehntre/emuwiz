@@ -4366,6 +4366,7 @@ impl App {
         self.amiga_hdf_storage.render(ui);
         super::amiga_display::settings(self, ui);
         super::kept_copies::settings(self, ui);
+        super::play_history_settings::show(ui, &mut self.play_history);
         ui.label("Readable text and a permanent sidebar are on by default. The library view and current location are remembered separately from the legacy interface.");
         ui.separator();
         ui.label(theme::card_title("Beginner guidance"));

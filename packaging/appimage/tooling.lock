@@ -1,5 +1,18 @@
 # Immutable official AppImage packaging inputs for the V1 x86_64 artifact.
-# Update only as a deliberate packaging-toolchain change with fresh hashes.
+# Read by build-appimage.sh (verifies supplied tools) and fetch-tooling.sh
+# (downloads exactly these assets in the release workflow).
+#
+# Controlled update path (owner decision 2026-12-04: pin in CI, allow
+# controlled updates, no permanent freeze):
+#   - Change these lines only by a reviewed pull request.
+#   - Use a fixed upstream release tag; never "latest" or "continuous"
+#     (fetch-tooling.sh refuses URLs that are not the tagged official asset).
+#   - Take each SHA-256 from the upstream release's published asset digest
+#     (GitHub release API "digest" field) and confirm it by downloading the
+#     asset with packaging/appimage/fetch-tooling.sh into an empty directory.
+#   - Record the new version and checksum source in the PR description and
+#     docs/APPIMAGE_PACKAGING.md, then build the AppImage with the new pin
+#     before tagging a release.
 APPIMAGETOOL_VERSION=1.9.1
 APPIMAGETOOL_URL=https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
 APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0

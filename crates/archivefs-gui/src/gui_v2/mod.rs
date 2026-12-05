@@ -111,6 +111,7 @@ mod suggest;
 pub(crate) use pad_shell::mark_secret;
 mod amiga_display;
 mod amiga_hdf_storage;
+mod optical_patch_apply;
 mod pages;
 mod patch_composition;
 mod patch_package_preview;
@@ -128,6 +129,7 @@ mod rename_scope;
 pub(crate) use r2_rename::validate_selection_for_test;
 mod computer_play;
 mod kept_copies;
+mod play_history_settings;
 mod recently_played;
 mod recording_integrity;
 #[cfg(test)]
@@ -156,6 +158,7 @@ mod source_impact;
 mod sources_providers;
 #[cfg(test)]
 mod stale_inspection_tests;
+mod storage_recompress;
 mod storage_review;
 mod surprise_me;
 #[cfg(test)]
@@ -528,6 +531,8 @@ pub(super) struct App {
     retroarch_cheat_history: Box<history_retroarch_cheats::State>,
     /// Home's "Continue playing" row, from RetroArch's own history.
     recently_played: recently_played::State,
+    /// Settings: the play-history switch and "Clear play history".
+    play_history: play_history_settings::State,
     canonical_organisation_generation: u64,
     canonical_organisation_history:
         Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
@@ -690,6 +695,7 @@ impl App {
             duckstation_history: Default::default(),
             retroarch_cheat_history: Default::default(),
             recently_played: Default::default(),
+            play_history: Default::default(),
             canonical_organisation_generation: 0,
             canonical_organisation_history: Vec::new(),
             mods: ModsPageState::default(),
@@ -2490,6 +2496,10 @@ impl App {
                                     }
                                 }
                                 Payload::StorageReview(review) => self.storage_review_done(*review),
+                                Payload::Recompressed(done) => self.recompress_done(*done),
+                                Payload::RecompressUndone(message) => {
+                                    self.recompress_undone(message)
+                                }
                                 Payload::Reconciliation(view) => self.reconcile_done(view),
                                 Payload::ReconciliationHashes(run) => self.reconcile_hash_done(run),
                                 Payload::ReconciliationSupportCheck(run) => {
@@ -2678,6 +2688,7 @@ impl App {
                             if self.storage.job == Some(id) {
                                 self.storage_review_failed();
                             }
+                            self.recompress_failed(id, &error);
                             self.reconcile_failed(id, &error);
                             if self.multi.job == Some(id) {
                                 self.media_sets_failed();

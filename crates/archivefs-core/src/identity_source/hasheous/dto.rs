@@ -48,6 +48,29 @@ pub struct HashLookupResponse {
     pub signature: Option<SignatureResult>,
     #[serde(default)]
     pub signatures: Option<BTreeMap<String, Vec<SignatureResult>>>,
+    /// Hasheous's own name for the game. Display evidence only.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Other metadata providers' ids for this game, as mapped by Hasheous.
+    /// Used only to ask that provider for the same game by id; never as
+    /// identity evidence.
+    #[serde(default)]
+    pub metadata: Option<Vec<MetadataItem>>,
+}
+
+/// `Models.DataObjectItem_MetadataItem`: one provider's id for the game.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct MetadataItem {
+    /// `IGDB`, `TheGamesDb`, `SteamGridDb`, `ScreenScraper`, ...
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default, rename = "immutableId")]
+    pub immutable_id: Option<String>,
+    /// `Mapped`, `NotMapped` or `MappedWithErrors`.
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]

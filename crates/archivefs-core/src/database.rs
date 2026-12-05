@@ -76,6 +76,10 @@ mod collections_tests;
 mod collections_upgrade_tests;
 pub mod confirmed_folders;
 mod discovery_import;
+mod newer_schema;
+#[cfg(test)]
+#[path = "database/newer_schema_tests.rs"]
+mod newer_schema_tests;
 mod skip_counts;
 #[cfg(test)]
 #[path = "database/skip_counts_tests.rs"]
@@ -309,6 +313,12 @@ fn resolve_database_path(home: Option<OsString>) -> Result<PathBuf> {
 
 /// One forward-only schema migration. Applied in ascending `version` order;
 /// there are no down-migrations.
+///
+/// From schema 31 on, a description ends with its **minimum reader**,
+/// `" [min reader schema N]"`: the oldest schema whose EmuWiz can still read
+/// a database at this version (see [`newer_schema`]). A migration that only
+/// adds what older builds do not read keeps the previous migration's N; one
+/// that changes or removes anything they read uses its own version.
 struct Migration {
     version: i64,
     description: &'static str,
@@ -1531,6 +1541,10 @@ impl Database {
     /// obtains a write-capable connection. It is intended for advisory
     /// features whose safety contract requires the catalogue to remain
     /// byte-for-byte unchanged.
+    ///
+    /// A catalogue made by a newer EmuWiz is opened too when its migration
+    /// ledger says this build may read it (`newer_schema`); that connection
+    /// also has `query_only` on. Every other schema is refused.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if !path.is_file() {
@@ -1545,6 +1559,18 @@ impl Database {
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .map_err(|error| read_only_database_error(path, "read schema version", &error))?;
         let expected_version = latest_known_version(MIGRATIONS);
+        if current_version > expected_version {
+            // Made by a newer EmuWiz: readable only if it says this build
+            // may read it, and then never written (`newer_schema`).
+            newer_schema::check_readable(&connection, current_version, MIGRATIONS)?;
+            connection
+                .pragma_update(None, "query_only", true)
+                .map_err(|error| read_only_database_error(path, "set query_only", &error))?;
+            return Ok(Self {
+                connection,
+                path: path.to_path_buf(),
+            });
+        }
         if current_version != expected_version {
             return Err(ArchiveFsError::Database(format!(
                 "library database schema version {current_version} is not the required current version {expected_version}; refusing to migrate or repair it during a read-only operation"
@@ -2011,10 +2037,11 @@ fn classify_existing_database(path: &Path, migrations: &[Migration]) -> Result<E
         return Ok(ExistingDatabase::Current);
     }
     if version > latest {
-        return Err(ArchiveFsError::Database(format!(
-            "database schema version {version} is newer than the highest version ({latest}) \
-             this build of EmuWiz understands; refusing to open it automatically. Nothing was \
-             changed."
+        // Never opened for writing, whatever it allows readers.
+        return Err(ArchiveFsError::Database(newer_schema::write_refusal(
+            &connection,
+            version,
+            migrations,
         )));
     }
     if version == 0 {
@@ -4204,6 +4231,17 @@ fn system_time_to_unix_seconds(time: SystemTime) -> Option<i64> {
 }
 
 fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {
+    // A write through a read-only connection (plain SQLITE_READONLY; the
+    // extended codes mean other things, such as a database replaced).
+    if error
+        .sqlite_error()
+        .is_some_and(|sqlite| sqlite.extended_code == rusqlite::ffi::SQLITE_READONLY)
+    {
+        return ArchiveFsError::Database(format!(
+            "{context}: this library database is open read-only here, so it cannot be \
+             changed. Nothing was changed. ({error})"
+        ));
+    }
     ArchiveFsError::Database(format!("{context}: {error}"))
 }
 
