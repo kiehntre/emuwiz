@@ -767,13 +767,27 @@ pub struct DiscoveryEnvironment {
     pub desktop_file_roots: Vec<PathBuf>,
 }
 
+/// This user's Flatpak installation. Flatpak itself uses `FLATPAK_USER_DIR`
+/// when it is set (and absolute) and `$HOME/.local/share/flatpak` otherwise,
+/// so EmuWiz looks where the `flatpak` it starts will look.
+pub fn user_flatpak_root(flatpak_user_dir: Option<&OsStr>, home: Option<&OsStr>) -> PathBuf {
+    if let Some(dir) = flatpak_user_dir.map(PathBuf::from)
+        && dir.is_absolute()
+    {
+        return dir;
+    }
+    home.map(|home| PathBuf::from(home).join(".local/share/flatpak"))
+        .unwrap_or_else(|| PathBuf::from(".local/share/flatpak"))
+}
+
 impl DiscoveryEnvironment {
     /// Where Flatpak installs applications for this user and for the whole
     /// system, as [`Self::from_process_environment`] resolves them.
     pub fn process_flatpak_roots() -> (PathBuf, PathBuf) {
-        let user = std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join(".local/share/flatpak"))
-            .unwrap_or_else(|| PathBuf::from(".local/share/flatpak"));
+        let user = user_flatpak_root(
+            std::env::var_os("FLATPAK_USER_DIR").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        );
         (user, PathBuf::from("/var/lib/flatpak"))
     }
 
@@ -5429,6 +5443,27 @@ mod tests {
                 .display
                 .ends_with(".var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg")
         );
+    }
+
+    #[test]
+    fn the_users_flatpak_installation_is_where_flatpak_itself_looks() {
+        let home = OsStr::new("/home/someone");
+        assert_eq!(
+            user_flatpak_root(None, Some(home)),
+            PathBuf::from("/home/someone/.local/share/flatpak")
+        );
+        // FLATPAK_USER_DIR moves it, as it does for `flatpak run`.
+        assert_eq!(
+            user_flatpak_root(Some(OsStr::new("/data/flatpak")), Some(home)),
+            PathBuf::from("/data/flatpak")
+        );
+        // Flatpak ignores a relative or empty value; so does EmuWiz.
+        for ignored in ["", "relative/flatpak"] {
+            assert_eq!(
+                user_flatpak_root(Some(OsStr::new(ignored)), Some(home)),
+                PathBuf::from("/home/someone/.local/share/flatpak")
+            );
+        }
     }
 
     #[test]

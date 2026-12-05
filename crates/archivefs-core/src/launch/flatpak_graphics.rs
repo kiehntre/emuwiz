@@ -52,7 +52,10 @@ impl FlatpakGraphicsRoots {
             nvidia_module_version_file: PathBuf::from("/sys/module/nvidia/version"),
             flatpak_installations: vec![
                 PathBuf::from("/var/lib/flatpak"),
-                home.join(".local/share/flatpak"),
+                crate::emulator_environment::retroarch::user_flatpak_root(
+                    std::env::var_os("FLATPAK_USER_DIR").as_deref(),
+                    Some(home.as_os_str()),
+                ),
             ],
             arch: flatpak_arch().to_string(),
         }
