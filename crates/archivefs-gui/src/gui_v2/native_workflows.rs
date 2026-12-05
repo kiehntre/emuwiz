@@ -404,6 +404,7 @@ pub(super) fn offers_review_identity(input: &launch_readiness_page::LaunchReadin
             launch_readiness_page::IdentityUnknownReason::SystemNotChosen
                 | launch_readiness_page::IdentityUnknownReason::NotConfirmed
                 | launch_readiness_page::IdentityUnknownReason::FolderOnly(_)
+                | launch_readiness_page::IdentityUnknownReason::FolderOnlyNoRoute(_)
                 | launch_readiness_page::IdentityUnknownReason::SystemUnknown
                 | launch_readiness_page::IdentityUnknownReason::MediaConflict { .. },
         ) | launch_readiness_page::LaunchReadinessInput::DiscFilesUnresolved(_)
@@ -472,7 +473,9 @@ pub(super) fn identity_next_step(
             "Choose system",
             "Next step: Choose system sets the system for this game after you review its confirmation. Without a system EmuWiz cannot pick an emulator.",
         ),
-        Input::IdentityUnknown(Reason::FolderOnly(_) | Reason::SystemUnknown) => (
+        Input::IdentityUnknown(
+            Reason::FolderOnly(_) | Reason::FolderOnlyNoRoute(_) | Reason::SystemUnknown,
+        ) => (
             CHANGE_SYSTEM_PERMANENTLY,
             "Or change the system permanently: Review identity saves your choice for this game. It then outranks later automatic detection until you choose \"Use the detected system again\".",
         ),
@@ -1286,8 +1289,7 @@ impl NativeWorkflows {
                         );
                     if trial_systems.contains(&hint) && header_agrees {
                         ui.label(format!(
-                            "The file's own header says this is a {hint} game, and the folder name agrees. EmuWiz has no system recorded for it yet, so try it as {hint}; only {hint} can be remembered for this file."
-                        ));
+                            "The file's own header says this is {a_hint} game, and the folder name agrees. EmuWiz has no system recorded for it yet, so try it as {hint}; only {hint} can be remembered for this file.", a_hint = archivefs_core::platform::with_article(hint)));
                     } else if trial_systems.contains(&hint) {
                         ui.label(format!(
                             "The folder name suggests {hint} (a hint only, not identification). Nothing in the file confirms it; try it as {hint} first. Another system may not run it, and only {hint} can be remembered for this file."

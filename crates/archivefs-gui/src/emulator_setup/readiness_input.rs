@@ -546,10 +546,41 @@ impl ReadinessSources<'_> {
                         let changed = prepared_copy.is_none()
                             && (self.verified_then_changed)(path) == Some(platform);
                         let name = archivefs_core::platform::display_name_for(platform);
+                        // "Try anyway" is promised only where something
+                        // installed can give it: the same list the Launch
+                        // page offers from. Undecided until RetroArch's
+                        // cores have been looked at.
+                        let scanned = matches!(
+                            self.readiness.retroarch_profiles,
+                            RetroArchProfilesState::Ready(_)
+                        );
+                        // A prepared copy is tried as its own system only;
+                        // that lane is unchanged here.
+                        let tryable = changed
+                            || !scanned
+                            || prepared_copy.is_some()
+                            || match unverified_media::checked_trial_systems(
+                                path,
+                                Some(platform),
+                                &|system| {
+                                    crate::emulator_setup::beebjit::has_route(path, system)
+                                        || crate::emulator_setup::amiga_adf::has_route(path, system)
+                                        || archivefs_core::launch::planning::retroarch_core_installed_for(
+                                            system,
+                                            retroarch_environment,
+                                        )
+                                },
+                            ) {
+                                Ok(systems) => !systems.is_empty(),
+                                Err(Outcome::NotChecked(why)) => return not_checked(why),
+                                Err(_) => return LaunchReadinessInput::EvidenceNotLoaded,
+                            };
                         lane_reason = Some(if changed {
                             Reason::ChangedSinceVerified(name)
-                        } else {
+                        } else if tryable {
                             Reason::FolderOnly(name)
+                        } else {
+                            Reason::FolderOnlyNoRoute(name)
                         });
                     }
                     Outcome::Contradicted { recorded, content } => {
