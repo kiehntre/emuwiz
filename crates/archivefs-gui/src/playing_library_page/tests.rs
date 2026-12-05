@@ -2057,6 +2057,87 @@ mod esde {
         assert!(!link.is_symlink() && !link.exists(), "the link is removed");
     }
 
+    // Owner 2026-12-05 (3): when the storage ES-DE's lists live on cannot be
+    // shown to be there, Undo keeps every link and says why. Here the
+    // configured ES-DE folder is on a drive that is not mounted: its mount
+    // point is missing, then present but empty. Once it is back and no list
+    // names the link, the same Undo finishes.
+    #[test]
+    fn undo_keeps_every_link_while_es_des_storage_is_not_available() {
+        let (fixture, mut state) = library_and_esde_home("esde-storage-offline");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        let drive = fixture.path("es-de-drive");
+        state.esde_home_override = Some(drive.join("ES-DE"));
+
+        for mounted_empty in [false, true] {
+            if mounted_empty {
+                std::fs::create_dir_all(&drive).unwrap();
+            }
+            state.rollback_last();
+            let said = state
+                .apply_error()
+                .expect("the result explains")
+                .to_string();
+            assert!(
+                said.contains("Nothing removed yet: every link was kept"),
+                "{said}"
+            );
+            assert!(said.contains("is not available"), "{said}");
+            assert!(link.is_symlink(), "kept while the storage is not there");
+            assert!(state.applied().is_some(), "Undo stays available");
+        }
+
+        // The drive is back: ES-DE's folder is there and lists nothing.
+        std::fs::create_dir_all(drive.join("ES-DE/gamelists/psx")).unwrap();
+        std::fs::write(
+            drive.join("ES-DE/gamelists/psx/gamelist.xml"),
+            "<gameList>\n</gameList>\n",
+        )
+        .unwrap();
+        state.rollback_last();
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(!link.is_symlink() && !link.exists(), "the link is removed");
+    }
+
+    // Owner 2026-12-05 (4): a computer with RetroDECK only, where the
+    // standard ~/ES-DE was never set up. The missing ~/ES-DE (its home
+    // folder is there) must not hold every link back: Undo finishes.
+    #[test]
+    fn a_retrodeck_only_computer_does_not_keep_links_forever() {
+        let (fixture, mut state) = library_and_esde_home("esde-retrodeck-only");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        // Not named ES-DE, so the standard ~/ES-DE discovery also describes
+        // (in the folder holding it) is a different folder, and missing.
+        let retrodeck = fixture.path("retrodeck-only/retrodeck-es-de");
+        std::fs::create_dir_all(retrodeck.join("gamelists/psx")).unwrap();
+        std::fs::write(
+            retrodeck.join("gamelists/psx/gamelist.xml"),
+            "<gameList>\n</gameList>\n",
+        )
+        .unwrap();
+        state.esde_home_override = Some(retrodeck.clone());
+        // The standard ~/ES-DE described by discovery is not there, but the
+        // home folder that would hold it is.
+        let user_home = retrodeck.parent().unwrap();
+        assert!(!user_home.join("ES-DE").exists());
+        let lists = state.esde_gamelists().expect("the lists can be enumerated");
+        assert!(
+            lists.iter().any(|(path, _)| path.starts_with(&retrodeck)),
+            "{lists:?}"
+        );
+
+        state.rollback_last();
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(!link.is_symlink() && !link.exists(), "the link is removed");
+        assert!(
+            state
+                .esde_undo_summary()
+                .is_none_or(|s| !s.contains("kept")),
+            "{:?}",
+            state.esde_undo_summary()
+        );
+    }
+
     // A list cut off cleanly between two games looks tidy but is not an
     // inventory: the game its missing end named keeps its link.
     #[test]

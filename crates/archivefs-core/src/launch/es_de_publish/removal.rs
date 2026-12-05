@@ -977,7 +977,6 @@ pub fn es_de_profile_gamelists(
                 )
             };
             let written = matching::system_rom_path(profile, name)
-                .map(PathBuf::from)
                 .or_else(|reason| home_based_rom_root(profile, name).ok_or(reason))
                 .map_err(|reason| unknown(format!("cannot be worked out: {reason}")))?;
             let root = match fs::symlink_metadata(&written) {
