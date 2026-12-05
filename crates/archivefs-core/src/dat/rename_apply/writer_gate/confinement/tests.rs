@@ -286,6 +286,10 @@ fn evidence_that_changes_while_it_is_read_closes_the_gate() {
     std::fs::remove_file(f.peer().join("fd/11")).unwrap();
     // Another process took the PID.
     assert!(!f.confined_with(&[], || {
-        add_process(f.table.path(), "emuwiz", PEER, "999")
+        // The same PID with another start time is another process.
+        let stat = f.peer().join("stat");
+        let text = std::fs::read_to_string(&stat).unwrap();
+        assert!(text.contains(" 82 "));
+        std::fs::write(&stat, text.replace(" 82 ", " 999 ")).unwrap();
     }));
 }
