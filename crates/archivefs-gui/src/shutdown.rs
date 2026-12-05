@@ -8,10 +8,11 @@
 //! - The seal store's writer connection is closed first. Then the workers
 //!   that write the library database (the catalogue load and scan, a source
 //!   action) are waited for, briefly. One that has not finished is not
-//!   abandoned and not waited for with the window open: it is kept, the
-//!   window closes, and the process waits for it before it ends
-//!   ([`finish_before_exit`]). Its transaction commits or rolls back as it
-//!   would have; nothing unfinished is recorded as finished.
+//!   waited for with the window open: it is kept, the window closes, and
+//!   the process waits a few seconds more for it before it ends
+//!   ([`finish_before_exit`]). A worker still waiting for storage then is
+//!   left: its transaction was never committed, so SQLite rolls it back
+//!   whole at the next open. Nothing unfinished is recorded as finished.
 //! - Only when the window itself does not close (the interface thread is
 //!   held) does the process end by itself after a few more seconds. A
 //!   transaction still open then is rolled back by SQLite when the database
@@ -29,6 +30,11 @@ pub(crate) const WINDOW_WAIT: Duration = Duration::from_secs(2);
 /// process ends by itself.
 const FORCE_AFTER: Duration = Duration::from_secs(5);
 const SEAL_WAIT: Duration = Duration::from_secs(2);
+/// How long, after the window has closed, the process waits for a database
+/// worker before it ends without it. Storage that does not answer may never
+/// answer: an EmuWiz nobody can see must not stay behind holding the
+/// library's write lock.
+const EXIT_WAIT: Duration = Duration::from_secs(8);
 const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
 /// The signal that asked EmuWiz to close (0: none). Set only by the
@@ -122,10 +128,10 @@ pub(crate) fn join_within(worker: JoinHandle<()>, within: Duration) -> bool {
     true
 }
 
-/// After the window has closed, before the process ends: waits for the
-/// database workers that were still at work, so none is ended in the middle
-/// of a transaction, then closes the databases again (a worker may have
-/// opened one). Returns how many workers were waited for.
+/// After the window has closed, before the process ends: waits, for a few
+/// seconds in all, for the database workers that were still at work, then
+/// closes the databases again (a worker may have opened one). Returns how
+/// many workers were waited for.
 pub fn finish_before_exit() -> usize {
     let unfinished = std::mem::take(
         &mut *UNFINISHED
@@ -133,8 +139,23 @@ pub fn finish_before_exit() -> usize {
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
     let waited = unfinished.len();
+    let until = Instant::now() + EXIT_WAIT;
     for worker in unfinished {
-        let _ = worker.join();
+        while !worker.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if worker.is_finished() {
+            let _ = worker.join();
+        } else {
+            // Still waiting for storage that does not answer. The process
+            // ends without it: its open transaction was never committed, so
+            // SQLite rolls it back whole when the database is next opened,
+            // and the scan it belonged to is not recorded at all.
+            eprintln!(
+                "emuwiz: closing while a library update was still waiting for storage; \
+                 the update was not saved and can be run again"
+            );
+        }
     }
     close_databases();
     waited
