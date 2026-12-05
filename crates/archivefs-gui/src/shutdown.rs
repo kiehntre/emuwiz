@@ -89,11 +89,6 @@ pub(crate) fn attach(context: &egui::Context) {
         });
 }
 
-/// The stop signal received, if any: for tests and the closing log line.
-pub(crate) fn stop_signal() -> Option<i32> {
-    Some(STOP_SIGNAL.load(Ordering::SeqCst)).filter(|signal| *signal != 0)
-}
-
 /// The window is closing: databases are closed before anything is waited
 /// for. Call from the application's exit hook.
 pub(crate) fn window_closing() {

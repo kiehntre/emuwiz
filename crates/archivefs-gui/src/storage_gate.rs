@@ -9,7 +9,7 @@
 //! budget. Files on local disks are looked at in place, as they always were.
 
 use archivefs_core::source_availability::{
-    Availability, Bounded, FileFacts, Held, Permit, ProbeResult, Refused, StorageWatch,
+    Bounded, FileFacts, Held, Permit, ProbeResult, Refused, StorageWatch,
 };
 use eframe::egui;
 use std::path::Path;
@@ -216,11 +216,6 @@ pub(crate) fn source(path: &Path) -> Source {
     source_of(watch().probe(path, None))
 }
 
-/// For starting a game: an answer no older than `asked`.
-pub(crate) fn source_since(path: &Path, asked: Instant) -> Source {
-    source_of(watch().probe(path, Some(asked)))
-}
-
 /// Recheck: ask the storage again at the next look.
 pub(crate) fn recheck(path: &Path) {
     watch().forget(path);
@@ -229,96 +224,6 @@ pub(crate) fn recheck(path: &Path) {
 /// The words for a refusal: the same on every page.
 pub(crate) fn refusal_text(result: &ProbeResult) -> (&'static str, &'static str) {
     crate::gui_v2::launch_readiness_summary::source_availability::refusal(result.availability)
-}
-
-/// A press waiting for its game's storage to answer.
-#[derive(Clone)]
-struct Press {
-    asked: Instant,
-    refused: Option<ProbeResult>,
-}
-
-/// Holds a launch button to the storage's answer. `pressed`: the button
-/// was pressed this frame. Returns true in the one frame the game may be
-/// started: at once for a game on this computer's own disks, otherwise when
-/// its storage has answered a check taken at the press. Until then it says
-/// Checking beside the button; when the storage does not deliver the file
-/// it says so, with a Recheck, and nothing is started.
-pub(crate) fn gated_press(
-    ui: &mut egui::Ui,
-    id: impl std::hash::Hash,
-    path: &Path,
-    pressed: bool,
-) -> bool {
-    let id = egui::Id::new(("storage-gated-press", id, path));
-    let mut press: Option<Press> = ui.data(|data| data.get_temp(id));
-    if pressed {
-        press = Some(Press {
-            asked: Instant::now(),
-            refused: None,
-        });
-    }
-    let Some(mut waiting) = press else {
-        return false;
-    };
-    let mut start = false;
-    let mut keep = true;
-    if waiting.refused.is_none() {
-        match source_since(path, waiting.asked) {
-            Source::Open => {
-                start = true;
-                keep = false;
-            }
-            Source::Checking => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spinner();
-                    ui.label(CHECKING);
-                });
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(100));
-            }
-            Source::Refused(result) => waiting.refused = Some(result),
-        }
-    }
-    if let Some(result) = &waiting.refused {
-        let (headline, explanation) = refusal_text(result);
-        crate::ui::components::banner(
-            ui,
-            headline,
-            explanation,
-            crate::ui::components::StatusTone::Warning,
-        );
-        ui.label(result.detail.as_str());
-        if ui.button(RECHECK).clicked() {
-            recheck(path);
-            keep = false;
-        }
-    }
-    ui.data_mut(|data| {
-        if keep {
-            data.insert_temp(id, waiting);
-        } else {
-            data.remove::<Press>(id);
-        }
-    });
-    start
-}
-
-pub(crate) const CHECKING: &str = "Checking the game's storage";
-pub(crate) const RECHECK: &str = "Check storage again";
-
-/// For a page that draws its own notice: `Err` with the sentence to show
-/// when a game on `path` must not be started now. Never waits; asks the
-/// storage off this thread when it has no answer taken since `asked`.
-pub(crate) fn may_start(path: &Path, asked: Instant) -> Result<(), String> {
-    match source_since(path, asked) {
-        Source::Open => Ok(()),
-        Source::Checking => Err(format!("{CHECKING}. Press Play again in a moment.")),
-        Source::Refused(result) => {
-            let (headline, explanation) = refusal_text(&result);
-            Err(format!("{headline}. {explanation}"))
-        }
-    }
 }
 
 /// On a launch's own worker thread, before anything of the game is read:
@@ -341,9 +246,3 @@ pub(crate) fn before_launch_io(path: &Path) -> std::io::Result<()> {
 }
 
 const FRESH_FOR_LAUNCH: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Whether the availability says nothing was asked because the budget of
-/// readers is spent.
-pub(crate) fn budget_spent(result: &ProbeResult) -> bool {
-    result.availability == Availability::NotChecked
-}

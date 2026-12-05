@@ -256,6 +256,7 @@ fn unavailable() -> Guidance {
 }
 
 /// Whether the file is there and still agrees with the scan's size/mtime.
+#[cfg(test)]
 pub(super) fn file_state(game: &Game) -> (Option<std::fs::Metadata>, bool) {
     file_state_if(game, true)
 }
