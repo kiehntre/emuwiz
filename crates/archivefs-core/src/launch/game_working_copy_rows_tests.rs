@@ -191,6 +191,36 @@ fn the_emulator_is_given_a_name_emuwiz_made_never_the_library_files() {
     );
 }
 
+/// GitHub run 47489333104: an .xfd catalogued under another name reached
+/// Atari800 as `disk.dat`. The emulator chooses its loader by the name it is
+/// given, so the type the launcher verified wins over the library file's name.
+#[test]
+fn the_emulator_is_given_the_verified_media_type_whatever_the_library_file_is_called() {
+    let _serial = staging_serial();
+    let game = ordinary("Not an Atari 5200 title.dat", &[0x45; 2048]);
+    let keep = |kind| {
+        keep_disk_for_row_as(
+            &game.root,
+            &game.row,
+            &game.real,
+            "Atari800",
+            &no_history,
+            kind,
+        )
+        .unwrap()
+    };
+    let kept = keep(Some("xfd"));
+    assert_eq!(kept.handed.file_name().unwrap(), "disk.xfd");
+    assert_eq!(fs::read_link(&kept.handed).unwrap(), kept.disk);
+    // The same kept disk, not a second copy, whatever it is handed over as.
+    assert_eq!(keep(Some("XFD")).handed, kept.handed);
+    assert_eq!(keep(None).disk, kept.disk);
+    assert_eq!(keep(None).handed.file_name().unwrap(), "disk.dat");
+    // A type that is not a short plain extension is never put in a name.
+    assert_eq!(keep(Some("../x")).handed.file_name().unwrap(), "disk.dat");
+    assert_eq!(fs::read(&game.real).unwrap(), [0x45; 2048]);
+}
+
 #[test]
 fn the_row_note_is_a_note_and_lists_every_emulator_that_played_the_folder() {
     let _serial = staging_serial();

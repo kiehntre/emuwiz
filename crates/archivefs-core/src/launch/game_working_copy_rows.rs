@@ -311,15 +311,22 @@ impl From<String> for KeptRefusal {
     }
 }
 
-/// `disk.<type>`: the row's own extension when it is short and plain, else
-/// `img`.
-fn handed_name(real: &Path) -> String {
-    let kind = real
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .filter(|extension| {
-            (1..=8).contains(&extension.len())
-                && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+/// `disk.<type>`. `kind` is the media type the launcher verified from the
+/// file's contents (the extension its emulator must see); without one, the
+/// row's own extension when it is short and plain, else `img`. A library file
+/// may carry any extension: the emulator picks its loader by the name it is
+/// given, so a verified type always wins over the file's own name.
+fn handed_name(real: &Path, kind: Option<&str>) -> String {
+    let plain = |extension: &&str| {
+        (1..=8).contains(&extension.len())
+            && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    };
+    let kind = kind
+        .filter(plain)
+        .or_else(|| {
+            real.extension()
+                .and_then(|extension| extension.to_str())
+                .filter(plain)
         })
         .map_or_else(|| "img".to_owned(), str::to_ascii_lowercase);
     format!("disk.{kind}")
@@ -400,6 +407,20 @@ pub fn keep_disk_for_row(
     emulator: &str,
     history: History,
 ) -> Result<KeptDisk, KeptRefusal> {
+    keep_disk_for_row_as(root, row, real, emulator, history, None)
+}
+
+/// [`keep_disk_for_row`], handing the disk over as the media type `kind`
+/// (an extension without its dot) that the launcher verified, whatever the
+/// library file is called.
+pub fn keep_disk_for_row_as(
+    root: &Path,
+    row: &Path,
+    real: &Path,
+    emulator: &str,
+    history: History,
+    kind: Option<&str>,
+) -> Result<KeptDisk, KeptRefusal> {
     let (folder, disk) = match resolve(root, row, real, history)? {
         Resolved::Changed { folder, .. } => {
             return Err(KeptRefusal::OriginalChanged {
@@ -431,7 +452,7 @@ pub fn keep_disk_for_row(
             (folder, disk)
         }
     };
-    let handed = named_link(root, &disk, std::ffi::OsStr::new(&handed_name(real)))?;
+    let handed = named_link(root, &disk, std::ffi::OsStr::new(&handed_name(real, kind)))?;
     Ok(KeptDisk {
         folder,
         disk,

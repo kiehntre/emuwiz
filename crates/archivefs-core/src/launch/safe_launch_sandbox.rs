@@ -1227,7 +1227,9 @@ impl PreparedSandbox {
         disks: &KeptDisks,
         emulator: &str,
     ) -> Result<(), SafeLaunchSandboxError> {
-        use crate::launch::game_working_copy::{KeptRefusal, keep_disk_for_row, names_in_history};
+        use crate::launch::game_working_copy::{
+            KeptRefusal, keep_disk_for_row_as, names_in_history,
+        };
         self.revalidate()?;
         let history: crate::launch::game_working_copy::History = if disks.rename_history {
             &names_in_history
@@ -1238,12 +1240,21 @@ impl PreparedSandbox {
             let Some(row) = &member.library_row else {
                 continue;
             };
-            let kept = keep_disk_for_row(
+            // The emulator is given the disk under the media type the
+            // adapter planned for its scratch copy (verified from the file's
+            // contents), not under whatever the library file is called.
+            let kind = mapping
+                .scratch_path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(str::to_owned);
+            let kept = keep_disk_for_row_as(
                 &disks.root,
                 row,
                 &mapping.original.original_path,
                 emulator,
                 history,
+                kind.as_deref(),
             )
             .map_err(|refusal| SafeLaunchSandboxError::LinkedSaveCopy {
                 original_changed: matches!(refusal, KeptRefusal::OriginalChanged { .. }),
