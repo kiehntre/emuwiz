@@ -20,6 +20,7 @@ set -uo pipefail
 repo=${GITHUB_REPOSITORY:?}; pr=${PR_NUMBER:?}; head=${PR_HEAD_SHA:?}; limit=${ACCEL_WAIT_SECONDS:-1500}
 out() { echo "use=$1" >> "${GITHUB_OUTPUT:-/dev/stdout}"; echo "accelerated result: use=$1 ($2)"; exit 0; }
 [[ $limit =~ ^[0-9]+$ ]] || limit=1500
+grace=${ACCEL_STATUS_GRACE_SECONDS:-180}; [[ $grace =~ ^[0-9]+$ ]] || grace=180
 api() { gh api -H "Accept: application/vnd.github+json" "$@"; }
 state() { api "repos/$repo/commits/$head/statuses?per_page=100" --jq '[.[]|select(.context=="gitlab/codeql-accel")][0].state // "none"' 2>/dev/null || echo unknown; }
 want=$(api "repos/$repo/code-scanning/analyses?ref=refs/heads/main&per_page=50" \
@@ -30,6 +31,8 @@ tree=$(git rev-parse 'HEAD^{tree}') || out false "no checkout"
 start=$(date +%s)
 while :; do
   s=$(state)
+  # The scan is started after the push, so its "pending" status can arrive a little after this job starts.
+  if [[ $s == none ]] && (( $(date +%s) - start < grace )); then sleep 20; continue; fi
   case $s in pending|success) ;; *) out false "status gitlab/codeql-accel is $s" ;; esac
   while read -r sha ver nr; do
     [[ $sha =~ ^[0-9a-f]{40}$ && $ver == "$want" && $nr == "$rules" ]] || continue

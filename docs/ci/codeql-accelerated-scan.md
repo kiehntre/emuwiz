@@ -45,3 +45,12 @@ that for release-priority pull requests on these conditions:
 
 The label must be on the pull request before the push that should use the route:
 adding the label does not start a run.
+
+The job waits up to three minutes for the `gitlab/codeql-accel` status to appear,
+because the outside scan can only be started once the push exists. With no status
+after that, the native scan runs.
+
+Shown on a throwaway pull request (#771, closed unmerged): a deliberate
+`rust/cleartext-logging` finding, scanned on GitLab and uploaded, turned the
+required `CodeQL` check red about half an hour before the native scan of the same
+commit finished and reported the same alert.
