@@ -100,12 +100,29 @@ jobs:
       actions: read
       contents: read
       security-events: write
+      statuses: read
     steps:
       - uses: actions/checkout@v5
+      # Trial: a release-priority pull request may get an equivalent scan of this
+      # exact source uploaded early. If none arrives, or anything is unsure, the
+      # scan runs here as usual. See scripts/codeql-accelerated-result.sh.
+      - name: Use an accelerated scan result (release-priority pull requests only)
+        id: accel
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(github.event.pull_request.labels.*.name, 'release-priority')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: scripts/codeql-accelerated-result.sh
       - uses: github/codeql-action/init@v4
+        if: steps.accel.outputs.use != 'true'
         with:
           languages: rust
           build-mode: none
       - uses: github/codeql-action/analyze@v4
+        if: steps.accel.outputs.use != 'true'
         with:
           category: /language:rust

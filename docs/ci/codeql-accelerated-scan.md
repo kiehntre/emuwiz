@@ -1,0 +1,28 @@
+# Accelerated Rust CodeQL scan for release-priority pull requests (trial)
+
+Owner-approved trial, 2026-12-05. Nothing here changes a merge rule.
+
+The Rust CodeQL analysis takes about 50 minutes on a GitHub-hosted runner. For a
+pull request labelled `release-priority`, a maintainer may start the same analysis
+(same CodeQL version, same query suite) of the pull request's exact merge commit on
+a larger runner elsewhere and upload the findings to this repository's code
+scanning under `/language:rust`.
+
+What stays the same:
+
+- `Analyze (rust)` is still a required check, and GitHub's `CodeQL` check still
+  judges the findings. An uploaded scan that contains a new alert blocks the merge
+  exactly as a scan run here would.
+- Every push to `main` is still scanned here in full.
+
+What the job does differently on a labelled pull request:
+
+- If the commit status `gitlab/codeql-accel` on the pull request head is `pending`
+  or `success`, the job waits up to 40 minutes for an uploaded analysis whose commit
+  has the same source tree as its own checkout and the same CodeQL version as
+  main's latest Rust analysis. If one arrives, the job finishes without scanning.
+- In every other case (no status, an `error` or `failure` status, a different
+  tree or version, a timeout, any API error) the job runs its own scan.
+
+`scripts/codeql-accelerated-result.sh` holds that decision. To end the trial,
+revert the commit that added it and remove the label.
