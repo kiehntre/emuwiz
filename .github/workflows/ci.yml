@@ -441,7 +441,8 @@ jobs:
           fi
           log="$RUNNER_TEMP/dosbox-sandbox-unconfined.log"
           xvfb-run -a cargo test -p archivefs-core --lib launch::dosbox_ \
-            -- --nocapture --test-threads=1 2>&1 | tee "$log"
+            -- --nocapture --test-threads=1 \
+            --skip dosbox_execution::tests::linked:: 2>&1 | tee "$log"
           if grep -n 'SKIPPED' "$log"; then
             echo "::error::a DOSBox sandbox enforcement test was skipped"
             exit 1
@@ -468,9 +469,45 @@ jobs:
           set -o pipefail
           log="$RUNNER_TEMP/dosbox-sandbox.log"
           xvfb-run -a cargo test -p archivefs-core --lib launch::dosbox_ \
-            -- --nocapture --test-threads=1 2>&1 | tee "$log"
+            -- --nocapture --test-threads=1 \
+            --skip dosbox_execution::tests::linked:: 2>&1 | tee "$log"
           if grep -n 'SKIPPED' "$log"; then
             echo "::error::a DOSBox sandbox enforcement test was skipped"
+            exit 1
+          fi
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"
+      - name: Linked DOS games on a private writable layer, where this runner can layer one
+        timeout-minutes: 12
+        # A linked DOS game is played over a private writable layer: bubblewrap's
+        # own overlay (--overlay-src/--overlay) or, failing that, a mount step
+        # under /usr/bin/unshare. Whether either works depends on the installed
+        # bubblewrap and on this runner's user-namespace restriction, so it is
+        # probed here the way EmuWiz probes it, never assumed from a version.
+        # Where one works the linked chain tests must run and pass with no
+        # skip. Where neither works that is a notice, not a pass: EmuWiz
+        # refuses the game there with a plain reason. No AppArmor or sysctl
+        # setting is changed for this step.
+        env:
+          EMUWIZ_REQUIRE_SANDBOX: "1"
+          EMUWIZ_REQUIRE_DOS_OVERLAY: "1"
+        run: |
+          set -o pipefail
+          probe=$(mktemp -d)
+          mkdir "$probe/lower" "$probe/upper" "$probe/work"
+          if bwrap --ro-bind / / --overlay-src "$probe/lower" --overlay "$probe/upper" "$probe/work" "$probe/lower" true 2>"$RUNNER_TEMP/dos-overlay-probe.txt"; then
+            echo "::notice::linked DOS layer on ${{ matrix.os }}: bubblewrap's own overlay works ($(bwrap --version))"
+          elif /usr/bin/unshare --user --map-root-user --mount true 2>>"$RUNNER_TEMP/dos-overlay-probe.txt"; then
+            echo "::notice::linked DOS layer on ${{ matrix.os }}: bubblewrap's own overlay does not work ($(bwrap --version)); the unshare mount step does"
+          else
+            echo "::notice::linked DOS layer on ${{ matrix.os }}: neither bubblewrap's own overlay nor unshare works here; the linked chain tests were NOT run"
+            cat "$RUNNER_TEMP/dos-overlay-probe.txt"
+            exit 0
+          fi
+          log="$RUNNER_TEMP/dosbox-linked.log"
+          xvfb-run -a cargo test -p archivefs-core --lib launch::dosbox_execution::tests::linked:: \
+            -- --nocapture --test-threads=1 2>&1 | tee "$log"
+          if grep -n 'SKIPPED' "$log"; then
+            echo "::error::a linked DOS game test was skipped although this runner can layer changes"
             exit 1
           fi
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"
