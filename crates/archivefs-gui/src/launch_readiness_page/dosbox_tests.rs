@@ -479,8 +479,12 @@ fn a_linked_game_folder_is_reviewed_in_the_real_folder_and_never_offered_writabl
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// Refused in words, nothing changed: a link that leads nowhere, an unknown
+/// data folder, and a game that already has layered changes on a computer
+/// that can no longer layer them (a copy made then would leave that progress
+/// behind, so it is not offered).
 #[test]
-fn a_linked_game_that_cannot_get_its_layer_or_whose_link_is_broken_is_refused_in_words() {
+fn a_linked_game_whose_link_is_broken_or_whose_changes_cannot_be_kept_is_refused_in_words() {
     let f = fixture(CLEAN);
     let real = f.game.canonicalize().unwrap();
     let aliases = tempfile::tempdir().unwrap();
@@ -501,24 +505,34 @@ fn a_linked_game_that_cannot_get_its_layer_or_whose_link_is_broken_is_refused_in
             .any(|r| r.contains("folder is linked") && r.contains("data folder is unknown")),
         "{text:?}"
     );
-    // A sandbox that fails inside the overlay chain (and only there).
-    let failing = f.executable.with_file_name("bwrap-no-overlay");
-    executable(
-        &failing,
-        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --uid ] && exit 1; done\nexit 0\n",
-    );
-    let text = reasons(check_dosbox_game_in(
+    // The game has changes kept in a layer, and neither way of layering
+    // works now: refused, with the changes exactly where they were.
+    let check = check_dosbox_game_in(
         &link,
         &CanonicalIdentityStatus::Unknown,
         binding(&f),
         DosBoxHostAccess::none(),
-        &failing,
+        &f.bwrap_ok,
         Ok(overlays(&f)),
-    ));
+    );
+    let DosBoxCheck::Ready(ready) = &check else {
+        panic!("expected ready, got {check:?}");
+    };
+    let folder = archivefs_core::launch::dosbox_overlay::RealFolder::inspect(&real).unwrap();
+    let overlay = overlays(&f)
+        .open(&link, &folder, &ready.review.config_sha256)
+        .unwrap();
+    let save = overlay.mount.upper.join("SAVE.DAT");
+    std::fs::write(&save, "level 3").unwrap();
+    let text = reasons(check_without_layering(&f, &link));
     assert!(
-        text.iter().any(|r| r.contains("private writable layer")),
+        text.iter().any(|r| r.contains("folder is linked")
+            && r.contains("That is not possible here")
+            && r.contains("private writable layer")),
         "{text:?}"
     );
+    assert_eq!(std::fs::read_to_string(&save).unwrap(), "level 3");
+    assert!(archivefs_core::launch::dosbox_folder_copy::kept_copy(&overlay).is_none());
     // The link leads nowhere.
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(aliases.path().join("gone"), &link).unwrap();
@@ -532,9 +546,64 @@ fn a_linked_game_that_cannot_get_its_layer_or_whose_link_is_broken_is_refused_in
     ));
     assert!(
         text.iter()
-            .any(|r| r.contains("linked game cannot be used")),
+            .any(|r| r.contains("linked game cannot be used") && r.contains("Nothing was changed")),
         "{text:?}"
     );
+    assert_eq!(listing(&real), before);
+}
+
+/// A linked game with no kept changes that cannot get its layer is not
+/// refused: one working way of layering is enough, and where neither works
+/// its own copy is offered in GAME ID's words, with nothing copied yet.
+#[test]
+fn a_linked_game_that_cannot_get_its_layer_is_offered_its_own_copy_not_refused() {
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let aliases = tempfile::tempdir().unwrap();
+    let link = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let before = listing(&real);
+    // Only the mount step in front of the sandbox fails: the sandbox's own
+    // overlay still layers the changes, so the game is played layered.
+    let failing = f.executable.with_file_name("bwrap-no-mount-step");
+    executable(
+        &failing,
+        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --uid ] && exit 1; done\nexit 0\n",
+    );
+    let check = check_dosbox_game_in(
+        &link,
+        &CanonicalIdentityStatus::Unknown,
+        binding(&f),
+        DosBoxHostAccess::none(),
+        &failing,
+        Ok(overlays(&f)),
+    );
+    assert!(
+        matches!(linked_of(&check).kept_by, KeptBy::Layer),
+        "{:?}",
+        linked_of(&check).kept_by
+    );
+    // Neither way works: the copy is offered, in GAME ID's words (wording 3).
+    let check = check_without_layering(&f, &link);
+    let linked = linked_of(&check);
+    let KeptBy::CopyOffered(offer) = &linked.kept_by else {
+        panic!("expected the copy to be offered: {:?}", linked.kept_by);
+    };
+    assert_eq!(
+        offer.sentence(),
+        format!(
+            "On this computer EmuWiz cannot keep your changes separate from a linked folder, so \
+             it needs its own copy of this game to play it ({}, in {}). The original folder is \
+             never changed.",
+            archivefs_core::launch::dosbox_folder_copy::size_words(offer.size.bytes),
+            offer.destination.display()
+        )
+    );
+    // The button only copies, so it does not say "and play".
+    assert_eq!(copy::KEEP_LABEL, "Make a copy");
+    // Nothing is copied or started until the player presses it.
+    assert!(!offer.destination.exists());
+    assert!(!linked.has_changes());
     assert_eq!(listing(&real), before);
 }
 
@@ -578,7 +647,26 @@ fn reset_moves_a_linked_games_changes_aside_and_says_where() {
                 .starts_with("upper.reset-")
         })
         .collect();
+    // Reset makes one moved-aside folder and, beside it, that folder's small
+    // record (`<folder>.txt`: why it was moved, and the Keep tick). The
+    // run on ba8e38bf counted the record as a second set of changes.
+    let (kept, records): (Vec<_>, Vec<_>) =
+        kept.into_iter().partition(|entry| entry.path().is_dir());
     assert_eq!(kept.len(), 1);
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].file_name().to_string_lossy(),
+        format!("{}.txt", kept[0].file_name().to_string_lossy())
+    );
+    assert!(
+        std::fs::read_to_string(records[0].path())
+            .unwrap()
+            .lines()
+            .any(|line| line == "reason=reset")
+    );
+    let earlier = overlay.earlier();
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(earlier[0].path, kept[0].path());
     assert_eq!(
         std::fs::read_to_string(kept[0].path().join("SAVE.DAT")).unwrap(),
         "level 3"
