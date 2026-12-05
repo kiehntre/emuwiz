@@ -26,7 +26,7 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{
     ARCHIVE_SELECT, ArchiveFsError, Database, PersistedArchive, Result, db_error, now_utc_string,
-    persisted_archive_from_row,
+    persisted_archive_from_row, reserve_new_archive_id,
 };
 use crate::launch::installed_game::{
     InstalledFolderReport, InstalledGameIdentity, InstalledGameRecord, InstallerKind,
@@ -118,29 +118,6 @@ pub struct InstalledSyncOutcome {
     pub no_longer_installed: usize,
     pub could_not_be_checked: usize,
 }
-
-/// The two tables this module keeps. They hold no file contents. Until the
-/// migration that creates them has its schema number, only tests create
-/// them.
-#[cfg(test)]
-pub(crate) const INSTALLED_GAMES_SCHEMA: &str = "\
-CREATE TABLE installed_games (
-    archive_id    INTEGER PRIMARY KEY REFERENCES archives(id) ON DELETE CASCADE,
-    installer     TEXT NOT NULL,
-    platform      TEXT NOT NULL,
-    stable_id     TEXT NOT NULL,
-    last_check    TEXT NOT NULL,
-    last_check_at TEXT NOT NULL
-);
-CREATE INDEX installed_games_identity ON installed_games(installer, platform, stable_id);
-CREATE TABLE installed_game_hidden (
-    installer TEXT NOT NULL,
-    platform  TEXT NOT NULL,
-    stable_id TEXT NOT NULL,
-    hidden_at TEXT NOT NULL,
-    PRIMARY KEY (installer, platform, stable_id)
-);
-";
 
 fn path_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
@@ -387,11 +364,13 @@ impl Database {
                     archive_id
                 }
                 None => {
+                    // Never an id a kept record of a removed game still names.
+                    let archive_id = reserve_new_archive_id(&tx)?;
                     tx.execute(
-                        "INSERT INTO archives (source_folder_id, relative_path, \
+                        "INSERT INTO archives (id, source_folder_id, relative_path, \
                            absolute_path_cached, file_name_cached, archive_kind, display_name, \
                            normalized_name, first_seen_at, last_seen_at, created_at, updated_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8, ?8)",
+                         VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8, ?8)",
                         params![
                             source_id,
                             path_bytes(relative),
@@ -400,11 +379,11 @@ impl Database {
                             INSTALLED_GAME_ARCHIVE_KIND,
                             title,
                             title.to_lowercase(),
-                            now
+                            now,
+                            archive_id
                         ],
                     )
                     .map_err(|error| db_error("failed to add an installed game", error))?;
-                    let archive_id = tx.last_insert_rowid();
                     tx.execute(
                         "INSERT INTO installed_games (archive_id, installer, platform, \
                            stable_id, last_check, last_check_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",

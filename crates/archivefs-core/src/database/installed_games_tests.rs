@@ -2,29 +2,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::super::{MIGRATIONS, Migration, latest_known_version};
 use super::*;
 
 const ROOT: &str = "/profiles/rpcs3/dev_hdd0/game";
 
-/// Opens the library database. Until the migration that creates this
-/// module's two tables is numbered and added, they are created here.
 fn open(path: &Path) -> Database {
-    let database = Database::open_or_create(path).unwrap();
-    let present: i64 = database
-        .connection
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'installed_games'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    if present == 0 {
-        database
-            .connection
-            .execute_batch(INSTALLED_GAMES_SCHEMA)
-            .unwrap();
-    }
-    database
+    Database::open_or_create(path).unwrap()
 }
 
 fn identity(title_id: &str) -> InstalledGameIdentity {
@@ -554,4 +538,43 @@ fn a_game_is_taken_to_be_gone_only_when_the_listing_could_judge_it() {
         database.installed_game_roots().unwrap(),
         [PathBuf::from(ROOT)]
     );
+}
+
+#[test]
+fn the_migration_adds_both_tables_and_an_older_build_refuses_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite3");
+    let database = open(&path);
+    assert_eq!(database.schema_version().unwrap(), 31);
+    let tables: i64 = database
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('installed_games', 'installed_game_hidden')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 2);
+    // The build installed before this one knows the migrations up to 30.
+    // Meeting this database it refuses to read it and to write it, through
+    // the newer-schema check, and says nothing was changed.
+    let older: Vec<Migration> = MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= 30)
+        .map(|migration| Migration {
+            version: migration.version,
+            description: migration.description,
+            sql: migration.sql,
+        })
+        .collect();
+    assert_eq!(latest_known_version(&older), 30);
+    let read = super::super::newer_schema::check_readable(&database.connection, 31, &older)
+        .unwrap_err()
+        .to_string();
+    assert!(read.contains("needs at least schema 31"), "{read}");
+    assert!(read.contains("Nothing was changed"), "{read}");
+    let write = super::super::newer_schema::write_refusal(&database.connection, 31, &older);
+    assert!(write.contains("needs at least schema 31"), "{write}");
+    assert!(!write.contains("can show it"), "{write}");
 }

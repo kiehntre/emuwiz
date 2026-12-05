@@ -28,7 +28,14 @@ use std::sync::OnceLock;
 // Schema 30 reviewed: scan_run_skip_counts holds per-run, per-source totals
 // keyed by scan run and source only; it names no game, so an import's Undo
 // neither checks nor touches it.
-const REVIEWED_SCHEMA: i64 = 30;
+// Schema 31 reviewed: installed_games belongs to `archives` rows that only
+// `sync_installed_games` creates (kind 'installed_game', under a source that
+// is never configured), never to a row an import inserted, so an import's
+// Undo neither checks nor touches it; its cascade follows only the deletion
+// of such a row, which nothing does. installed_game_hidden is keyed by the
+// game's own identity and names no row id. New installed rows take their id
+// from the same allocator as `upsert_archive`.
+const REVIEWED_SCHEMA: i64 = 31;
 const MAX_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BATCH: usize = crate::ingestion::saved_discovery::MAX_SELECTED;
 
