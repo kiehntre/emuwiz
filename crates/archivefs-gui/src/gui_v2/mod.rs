@@ -213,6 +213,9 @@ pub fn run() -> eframe::Result<()> {
     // no thread, file or registration may exist before it sandboxes itself.
     #[cfg(target_os = "linux")]
     archivefs_core::launch::libretro_probe::dispatch_if_probe_child();
+    // So must the storage probe's reader: it runs against a deadline and
+    // needs no writer, seal, database or configuration state.
+    archivefs_core::source_availability::dispatch_if_probe_child();
     // `--version` needs no Undo or writer state: it registers only in the
     // per-user runtime registry (never the data directory, no seal store),
     // and without one it runs unregistered.
