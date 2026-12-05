@@ -4443,7 +4443,10 @@ fn parse_string_array(value: &str, line_number: usize) -> Result<Vec<String>> {
 /// Whether a stored `archive_kind` names a directory-shaped catalogue item
 /// (an extracted arcade set or ScummVM game folder) rather than a file.
 pub fn archive_kind_is_directory_item(kind: &str) -> bool {
-    matches!(kind, "arcade_set_directory" | "scummvm_directory")
+    matches!(
+        kind,
+        "arcade_set_directory" | "scummvm_directory" | "game_directory"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -4471,6 +4474,12 @@ pub enum ArchiveKind {
     /// files are never mounted, and the row implies detection, not launchability
     /// (a launch re-detects).
     ScummVmDirectory,
+    /// One extracted console game folder (PlayStation 3, PlayStation 4)
+    /// recognised from its own layout and its verified `PARAM.SFO` title ID.
+    /// The folder is the single catalogue item: scanning does not descend
+    /// into it, so its executables and assets never become games, and it is
+    /// never a mount input.
+    GameDirectory,
     /// A preservation-only media record: kept in the library with an
     /// import-time SHA-256 fingerprint, but never a game entry, never a DAT
     /// game match, and never a mount or launch input. Today only a structurally recognised ZX Spectrum RZX
@@ -4489,6 +4498,7 @@ impl ArchiveKind {
             "direct_game_image" => Some(Self::DirectGameImage),
             "arcade_set_directory" => Some(Self::ArcadeSetDirectory),
             "scummvm_directory" => Some(Self::ScummVmDirectory),
+            "game_directory" => Some(Self::GameDirectory),
             "preservation_recording" => Some(Self::PreservationRecording),
             _ => None,
         }
@@ -4504,6 +4514,7 @@ impl ArchiveKind {
             Self::DirectGameImage => "direct_game_image",
             Self::ArcadeSetDirectory => "arcade_set_directory",
             Self::ScummVmDirectory => "scummvm_directory",
+            Self::GameDirectory => "game_directory",
             Self::PreservationRecording => "preservation_recording",
         }
     }
@@ -4527,6 +4538,7 @@ impl ArchiveKind {
                 | Self::DirectGameImage
                 | Self::ArcadeSetDirectory
                 | Self::ScummVmDirectory
+                | Self::GameDirectory
                 | Self::PreservationRecording
         )
     }
@@ -4788,6 +4800,48 @@ impl Archive {
         Some(Self {
             path: path.to_path_buf(),
             kind: ArchiveKind::ScummVmDirectory,
+            identity,
+            health: ArchiveHealth::Pending,
+        })
+    }
+
+    /// One recognised extracted game folder. `row_path` is where the library
+    /// lists it (under a followed folder link, the path through the link);
+    /// `real` is the folder itself, already verified by the caller.
+    fn from_game_directory(
+        row_path: &Path,
+        real: &Path,
+        source_root: &Path,
+        game: &GameFolder,
+    ) -> Option<Self> {
+        let metadata = fs::symlink_metadata(real)
+            .ok()
+            .filter(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())?;
+        let mut identity = ArchiveIdentity::from_path(row_path, source_root, Some(&metadata));
+        identity.platform = Some(game.platform.into());
+        identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
+        // A folder named only by its title ID (`CUSA12345`) says nothing to
+        // a person: the game's own title, or the folder above, reads better.
+        let own_name = row_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if own_name.eq_ignore_ascii_case(&game.title_id) {
+            let better = game.title.clone().or_else(|| {
+                row_path
+                    .parent()
+                    .filter(|parent| *parent != source_root)
+                    .and_then(|parent| parent.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+            });
+            if let Some(title) = better.filter(|title| !title.trim().is_empty()) {
+                identity.display_name = title.trim().to_string();
+                identity.normalized_name = safe_mount_name(Path::new(title.trim())).to_lowercase();
+            }
+        }
+        Some(Self {
+            path: row_path.to_path_buf(),
+            kind: ArchiveKind::GameDirectory,
             identity,
             health: ArchiveHealth::Pending,
         })
@@ -6583,6 +6637,9 @@ pub struct ArchiveScanDiscovery {
     pub links: Vec<scan_links::LinkDiagnostic>,
     /// Links that became rows, with their resolved targets.
     pub linked_rows: Vec<scan_links::LinkedRow>,
+    /// Extracted game folders recognised in this scan, by row path: one
+    /// library row each (kind `game_directory`), never walked into.
+    pub game_folders: Vec<(PathBuf, GameFolder)>,
 }
 
 /// One nested filesystem found inside a source during discovery.
@@ -6983,6 +7040,13 @@ impl<'a> ArchiveScanner<'a> {
                 }
             };
             let mut child_directories = Vec::new();
+            // A marker folder seen in this listing (`PS3_GAME`, `sce_sys`)
+            // makes this folder a possible extracted game; what this listing
+            // adds is dropped again if the folder verifies as one.
+            let mut game_marker = None;
+            let rows_before = discovery.archives.len();
+            let linked_rows_before = discovery.linked_rows.len();
+            let area_rows_before = area.map(|index| discovery.nested_areas[index].archives);
             discovery.timings.filesystem_traversal_ns += traversal_started.elapsed().as_nanos();
             for entry in read_dir {
                 discovery.entries_seen = discovery.entries_seen.saturating_add(1);
@@ -7080,6 +7144,9 @@ impl<'a> ArchiveScanner<'a> {
                     continue;
                 }
                 if file_type.is_dir() {
+                    if depth > 0 && game_marker.is_none() {
+                        game_marker = game_folder_marker(&entry.file_name());
+                    }
                     if excluded_roots.contains(&path) {
                         debug!(
                             "not descending into explicitly configured child source {}",
@@ -7310,6 +7377,39 @@ impl<'a> ArchiveScanner<'a> {
                         directory.display()
                     ),
                 );
+            }
+            if let Some(platform) = game_marker
+                && let Some(game) = recognise_game_folder(&directory, platform)
+            {
+                // One game: the folder itself. Nothing inside it is a game,
+                // and nothing below it is walked.
+                let row_path = walk
+                    .as_ref()
+                    .map_or_else(|| directory.clone(), |walk| walk.alias(&directory));
+                if let Some(archive) =
+                    Archive::from_game_directory(&row_path, &directory, source_root, &game)
+                {
+                    discovery.archives.truncate(rows_before);
+                    discovery.linked_rows.truncate(linked_rows_before);
+                    if let (Some(index), Some(before)) = (area, area_rows_before) {
+                        discovery.nested_areas[index].archives = before + 1;
+                    }
+                    if let Some(walk) = &walk {
+                        discovery.linked_rows.push(scan_links::LinkedRow {
+                            link: row_path.clone(),
+                            stored_target: walk.stored_target.clone(),
+                            target: directory.clone(),
+                            existing_row: source_id.is_some_and(|id| {
+                                row_path.strip_prefix(source_root).is_ok_and(|relative| {
+                                    fingerprints.contains_key(&(id, relative.to_path_buf()))
+                                })
+                            }),
+                        });
+                    }
+                    discovery.game_folders.push((row_path, game));
+                    discovery.archives.push(archive);
+                    continue;
+                }
             }
             child_directories.reverse();
             directories.extend(child_directories);
@@ -7797,6 +7897,80 @@ fn non_archive_verdict_is_still_current(path: &Path, verdict: &str) -> bool {
     }
 }
 
+/// What kind of entry a recognised game folder is, read from its own
+/// `PARAM.SFO` `CATEGORY`. Only a base game is offered for Play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameFolderContent {
+    /// A playable base game.
+    Game,
+    /// An update (patch) for a game: not playable by itself.
+    Update,
+    /// Add-on content (DLC): not playable by itself.
+    AddOn,
+    /// The folder does not say, or says something EmuWiz does not know.
+    Unstated,
+}
+
+/// One extracted game folder recognised from its layout and verified title
+/// ID (see [`recognise_game_folder`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameFolder {
+    pub platform: &'static str,
+    pub title_id: String,
+    /// The game's own title, where its metadata carries one (descriptive
+    /// only: it never decides identity).
+    pub title: Option<String>,
+    pub content: GameFolderContent,
+}
+
+/// The directory names that mark a possible extracted game folder: seeing
+/// one in a folder's listing is what makes the scanner check that folder.
+fn game_folder_marker(name: &std::ffi::OsStr) -> Option<&'static str> {
+    match name.to_str()? {
+        "PS3_GAME" => Some("PS3"),
+        "sce_sys" => Some("PS4"),
+        _ => None,
+    }
+}
+
+/// Recognises `real` (a real folder: no link on its path) as one extracted
+/// game, using the existing identity readers and nothing else: a PlayStation 3
+/// disc folder (`PS3_GAME/PARAM.SFO` with a verified title ID and a real
+/// `USRDIR/EBOOT.BIN`) or a PlayStation 4 game folder (`sce_sys/param.sfo`
+/// with a verified `CUSA`-family title ID). Bounded: a few small reads,
+/// never a crawl. `None` for anything that does not verify.
+pub fn recognise_game_folder(real: &Path, platform: &str) -> Option<GameFolder> {
+    let report = game_identity::inspect_game_identity(real, Some(platform));
+    match platform {
+        "PS3" => Some(GameFolder {
+            platform: "PS3",
+            title_id: report.verified_ps3_title_id()?.to_string(),
+            title: None,
+            // A disc-layout folder (`PS3_GAME/`) is a game by its layout.
+            content: GameFolderContent::Game,
+        }),
+        "PS4" => {
+            let title_id = report.verified_ps4_title_id()?.to_string();
+            let observed = ps4_layout_evidence::observe_ps4_directory(real);
+            let content = match observed.category().map(str::trim) {
+                Some(category) if category.eq_ignore_ascii_case("gd") => GameFolderContent::Game,
+                Some(category) if category.to_ascii_lowercase().starts_with("gp") => {
+                    GameFolderContent::Update
+                }
+                Some(category) if category.eq_ignore_ascii_case("ac") => GameFolderContent::AddOn,
+                _ => GameFolderContent::Unstated,
+            };
+            Some(GameFolder {
+                platform: "PS4",
+                title_id,
+                title: observed.title().map(str::to_owned),
+                content,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn is_container_directory(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     CONTAINER_DIRECTORY_SUFFIXES
@@ -7888,7 +8062,9 @@ pub(crate) fn revalidate_archive_within(
     let identity = filesystem_identity(&metadata);
     let expected_shape = if matches!(
         archive.kind,
-        ArchiveKind::ArcadeSetDirectory | ArchiveKind::ScummVmDirectory
+        ArchiveKind::ArcadeSetDirectory
+            | ArchiveKind::ScummVmDirectory
+            | ArchiveKind::GameDirectory
     ) {
         metadata.is_dir()
     } else {

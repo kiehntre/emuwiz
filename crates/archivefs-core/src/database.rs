@@ -4189,6 +4189,7 @@ fn archive_kind_str(kind: ArchiveKind) -> &'static str {
         ArchiveKind::DirectGameImage => "direct_game_image",
         ArchiveKind::ArcadeSetDirectory => "arcade_set_directory",
         ArchiveKind::ScummVmDirectory => "scummvm_directory",
+        ArchiveKind::GameDirectory => "game_directory",
         ArchiveKind::PreservationRecording => "preservation_recording",
     }
 }
@@ -11999,7 +12000,9 @@ fn persist_one_folder(
             || !{
                 let directory = matches!(
                     archive.kind,
-                    ArchiveKind::ArcadeSetDirectory | ArchiveKind::ScummVmDirectory
+                    ArchiveKind::ArcadeSetDirectory
+                        | ArchiveKind::ScummVmDirectory
+                        | ArchiveKind::GameDirectory
                 );
                 crate::catalogue_health::observe_owned(
                     owner_root,

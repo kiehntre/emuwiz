@@ -407,3 +407,172 @@ fn a_game_that_is_a_folder_is_resolved_through_a_link_and_its_files_stay_inside_
     // The outside file and the game were never changed.
     assert_eq!(fs::read(&outside).unwrap(), rom(9));
 }
+
+/// A structurally valid `PARAM.SFO` holding text values.
+fn sfo(pairs: &[(&str, &str)]) -> Vec<u8> {
+    let mut keys = Vec::new();
+    let mut data = Vec::new();
+    let mut index = Vec::new();
+    for (key, value) in pairs {
+        let mut value = value.as_bytes().to_vec();
+        value.push(0);
+        index.extend_from_slice(&(keys.len() as u16).to_le_bytes());
+        index.extend_from_slice(&0x0204_u16.to_le_bytes());
+        index.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        index.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        index.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        keys.extend_from_slice(key.as_bytes());
+        keys.push(0);
+        data.extend_from_slice(&value);
+    }
+    let key_start = 20 + index.len() as u32;
+    let data_start = key_start + keys.len() as u32;
+    let mut bytes = b"\0PSF".to_vec();
+    bytes.extend_from_slice(&0x0001_0100_u32.to_le_bytes());
+    bytes.extend_from_slice(&key_start.to_le_bytes());
+    bytes.extend_from_slice(&data_start.to_le_bytes());
+    bytes.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+    bytes.extend(index);
+    bytes.extend(keys);
+    bytes.extend(data);
+    bytes
+}
+
+/// An extracted PlayStation 4 game as people keep them: `<Title>/<CUSA…>/`
+/// with `eboot.bin`, `sce_sys/param.sfo` and assets (one of which would be
+/// a game by itself anywhere else).
+fn ps4_game(f: &Fixture, title_folder: &str, title_id: &str, category: &str) -> PathBuf {
+    let game = f.p(title_folder).join(title_id);
+    fs::create_dir_all(game.join("sce_sys")).unwrap();
+    fs::create_dir_all(game.join("data/extras")).unwrap();
+    fs::write(game.join("eboot.bin"), b"not a real executable").unwrap();
+    fs::write(
+        game.join("sce_sys/param.sfo"),
+        sfo(&[
+            ("CATEGORY", category),
+            ("TITLE", "Synthetic Adventure"),
+            ("TITLE_ID", title_id),
+        ]),
+    )
+    .unwrap();
+    fs::write(game.join("bonus.gb"), rom(40)).unwrap();
+    fs::write(game.join("data/extras/hidden.gb"), rom(41)).unwrap();
+    game
+}
+
+#[test]
+fn an_extracted_game_folder_is_one_game_whether_plain_or_behind_a_folder_link() {
+    use archivefs_core::{ArchiveKind, GameFolderContent};
+    let f = Fixture::new();
+    // Plain, inside the source.
+    fs::create_dir_all(f.p("source/ps4")).unwrap();
+    let plain = ps4_game(&f, "source/ps4/Plain Game", "CUSA00001", "gd");
+    f.file("source/ps4/Loose.gb", 1);
+    // On another drive, behind a folder link; one base game and one update.
+    let linked_real = ps4_game(&f, "nvme/ps4x/Linked Game", "CUSA00002", "gd");
+    ps4_game(&f, "nvme/ps4x/Linked Game Update", "CUSA00002", "gp");
+    f.link("source/ps4-linked", f.p("nvme/ps4x"));
+    let linked_row = f.p("source/ps4-linked/Linked Game/CUSA00002");
+    let update_row = f.p("source/ps4-linked/Linked Game Update/CUSA00002");
+
+    let discovery = scan(&f.config(&["source"]));
+    let mut rows: Vec<_> = discovery
+        .archives
+        .iter()
+        .map(|archive| (archive.path.clone(), archive.kind))
+        .collect();
+    rows.sort();
+    let mut expected = vec![
+        (plain.clone(), ArchiveKind::GameDirectory),
+        (linked_row.clone(), ArchiveKind::GameDirectory),
+        (update_row.clone(), ArchiveKind::GameDirectory),
+    ];
+    expected.sort();
+    let folders: Vec<_> = rows
+        .iter()
+        .filter(|(_, kind)| *kind == ArchiveKind::GameDirectory)
+        .cloned()
+        .collect();
+    assert_eq!(folders, expected);
+    // Nothing inside a game folder is a game; the loose game beside it is.
+    assert!(
+        rows.iter()
+            .all(|(path, _)| !path.to_string_lossy().contains("bonus")
+                && !path.to_string_lossy().contains("hidden")),
+        "{rows:?}"
+    );
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    for archive in &discovery.archives {
+        if archive.kind == ArchiveKind::GameDirectory {
+            assert_eq!(archive.identity.platform.as_deref(), Some("PS4"));
+            // A folder named only by its title ID shows the game's title.
+            assert_eq!(archive.identity.display_name, "Synthetic Adventure");
+        }
+    }
+    // A base game is told apart from an update by the folder's own metadata.
+    let content = |row: &PathBuf| {
+        discovery
+            .game_folders
+            .iter()
+            .find(|(path, _)| path == row)
+            .map(|(_, game)| game.content)
+    };
+    assert_eq!(content(&plain), Some(GameFolderContent::Game));
+    assert_eq!(content(&linked_row), Some(GameFolderContent::Game));
+    assert_eq!(content(&update_row), Some(GameFolderContent::Update));
+    // The complete folder is still there, untouched, for the emulator.
+    assert!(linked_real.join("data/extras/hidden.gb").is_file());
+
+    // A folder that only looks like a game (no valid title ID) is walked as
+    // an ordinary folder.
+    fs::create_dir_all(f.p("source/ps4/Lookalike/sce_sys")).unwrap();
+    fs::write(f.p("source/ps4/Lookalike/sce_sys/param.sfo"), b"junk").unwrap();
+    f.file("source/ps4/Lookalike/Inside.gb", 2);
+    let discovery = scan(&f.config(&["source"]));
+    assert!(
+        discovery
+            .archives
+            .iter()
+            .any(|archive| archive.path.ends_with("Lookalike/Inside.gb"))
+    );
+}
+
+#[test]
+fn game_folders_are_saved_once_and_survive_their_drive_going_away() {
+    let f = Fixture::new();
+    ps4_game(&f, "nvme/ps4x/Linked Game", "CUSA00002", "gd");
+    f.link("source/ps4", f.p("nvme/ps4x"));
+    let config = f.config(&["source"]);
+    let mut db = Database::open_or_create(f.p("library.sqlite3")).unwrap();
+    scan_and_persist(&mut db, &config, "fixture").unwrap();
+    let listed = |db: &Database| {
+        let mut rows: Vec<_> = db
+            .load_archives()
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.id,
+                    row.absolute_path,
+                    row.archive_kind,
+                    row.last_verified_missing_at.is_some(),
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    let first = listed(&db);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].1, f.p("source/ps4/Linked Game/CUSA00002"));
+    assert_eq!(first[0].2, "game_directory");
+    assert!(!first[0].3);
+    // The drive goes away: the game is kept, not marked missing.
+    fs::rename(f.p("nvme"), f.p("nvme-away")).unwrap();
+    scan_and_persist(&mut db, &config, "fixture").unwrap();
+    assert_eq!(listed(&db), first);
+    // It returns: the same row, still one game.
+    fs::rename(f.p("nvme-away"), f.p("nvme")).unwrap();
+    scan_and_persist(&mut db, &config, "fixture").unwrap();
+    assert_eq!(listed(&db), first);
+}
