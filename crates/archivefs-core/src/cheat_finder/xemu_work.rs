@@ -154,7 +154,7 @@ impl<S: Read + Write> XemuWork<S> {
     /// [`CHECK_ID`]).
     pub fn self_check(&mut self) -> Result<(), String> {
         let answer = |e: BackendError| e.to_string();
-        let not_held = |_| "xemu does not hold this session's game".to_string();
+        let not_held = |e: BackendError| format!("xemu does not hold this session's game ({e})");
         self.backend.identity().map_err(not_held)?;
         let was_paused = self.backend.is_paused().map_err(answer)?;
         if was_paused {
@@ -462,10 +462,18 @@ impl<S: Read + Write> WorkSession for XemuWork<S> {
             if finder_session.is_empty() {
                 return Err("the session has no name".to_string());
             }
-            // Read only: finds the game's header again and checks it.
-            self.backend
-                .identity()
-                .map_err(|_| "xemu does not hold this session's game".to_string())?;
+            // Read only: finds the game's header again and checks it. The
+            // game is running while it is read, so one unlucky read is
+            // tried again before writing is closed for the session.
+            let mut held = self.backend.identity();
+            for _ in 0..2 {
+                if held.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                held = self.backend.identity();
+            }
+            held.map_err(|e| format!("xemu does not hold this session's game ({e})"))?;
             Ok(())
         })();
         match result {
