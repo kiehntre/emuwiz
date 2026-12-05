@@ -105,6 +105,7 @@ impl StandaloneEmulator for Script {
             session_file: scratch.join("card.ps2"),
             original: "/the/players/card.ps2".into(),
             label: "Memory card 1".into(),
+            left_by_itself: false,
         }]
     }
 
@@ -377,6 +378,9 @@ fn kept_progress_is_handed_over_after_the_emulator_stops_and_before_the_discard(
     let pid = pid_of(&session);
     let mut seen = Vec::new();
     let closed = session.close_keeping(&mut |progress: &Progress| {
+        // It had to be stopped: the keeper is told, so nothing is merged
+        // without the player.
+        assert!(!progress.left_by_itself);
         // The emulator no longer writes the card, and the card is still there.
         seen.push((
             alive(pid),
@@ -419,4 +423,44 @@ fn a_plain_close_keeps_nothing() {
     let session = start(tmp.path(), Script::new(WRITES_A_CARD)).unwrap();
     assert!(matches!(session.close().scratch, Discard::Removed { .. }));
     assert!(empty(tmp.path()));
+}
+
+#[test]
+fn only_an_emulator_that_left_by_itself_and_reported_success_counts_as_a_clean_exit() {
+    for (script, clean) in [
+        ("echo progress > card.ps2; : > ready; sleep 1; exit 0", true),
+        // A crash is never clean, although the emulator "left by itself".
+        (
+            "echo progress > card.ps2; : > ready; sleep 1; exit 3",
+            false,
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = start(tmp.path(), Script::new(script)).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut told = Vec::new();
+        let closed = session.close_keeping(&mut |progress: &Progress| {
+            told.push(progress.left_by_itself);
+            Ok(())
+        });
+        assert_eq!(told, [clean], "{script}");
+        assert_eq!(closed.quit_cleanly, clean, "{script}");
+    }
+}
+
+#[test]
+fn the_emulator_below_the_sessions_child_is_found_by_name_and_nothing_else_is() {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "sleep 30 & wait"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let found = descendants_named(child.id(), "sleep");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(descendants_named(child.id(), "no-such-program").is_empty());
+    assert!(descendants_named(std::process::id(), "sh").contains(&child.id()));
+    // Asked to terminate: that one process, and the shell then leaves.
+    ask_descendant_to_terminate(&child, "sleep").unwrap();
+    assert!(wait_for(&mut child, Duration::from_secs(5)));
+    assert!(ask_descendant_to_terminate(&child, "sleep").is_err());
 }

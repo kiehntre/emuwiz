@@ -42,6 +42,8 @@ pub struct FlatpakApp {
     pub flatpak: PathBuf,
     /// The player's real installation, e.g. `~/.local/share/flatpak`.
     pub user_dir: PathBuf,
+    /// The application is in the system-wide installation, not `user_dir`.
+    pub system: bool,
     /// For example `net.pcsx2.PCSX2`.
     pub app_id: String,
     /// The exact tested deployment, when the emulator pins one.
@@ -98,7 +100,8 @@ impl FlatpakApp {
         {
             return Err("the tested deployment is not a commit id".into());
         }
-        let mut options: Vec<OsString> = vec!["run".into(), "--user".into()];
+        let installation = if self.system { "--system" } else { "--user" };
+        let mut options: Vec<OsString> = vec!["run".into(), installation.into()];
         if let Some(commit) = &self.commit {
             options.push(format!("--commit={commit}").into());
         }

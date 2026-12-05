@@ -64,6 +64,7 @@ fn scene() -> Scene {
             links: root.join("data/links.json"),
             journals: root.join("data/card-changes"),
             recoveries: root.join("data/kept-progress"),
+            finder_sessions: None,
         },
     );
     let mut checker = DiscChecker::new(
@@ -1545,6 +1546,7 @@ fn waiting_cheat_finder_saves_are_kept_from_the_save_manager_and_newer_saves_sta
             session_file: session,
             original: ps2.card.clone(),
             label: "Memory card 1".into(),
+            left_by_itself: true,
         },
         &baseline,
         &keep::Keeping {

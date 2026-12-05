@@ -209,6 +209,13 @@ pub struct Progress {
     pub original: PathBuf,
     /// For people, e.g. "Memory card 1".
     pub label: String,
+    /// The emulator shut down in an orderly way before this was read: it
+    /// left by itself (or when asked politely) and reported success.
+    /// `false` when the session had to stop it, or it crashed: a save it was
+    /// still writing may then be cut short and still look whole, so nothing
+    /// is merged without the player.
+    /// Set at close; an emulator's own list says `false`.
+    pub left_by_itself: bool,
 }
 
 /// Puts one kept save back for the player. This is always an existing
@@ -251,6 +258,88 @@ pub trait StandaloneEmulator {
     /// A polite quit through the emulator's own interface.
     fn ask_to_quit(&mut self, _backend: &mut Self::Backend) -> Result<(), String> {
         Ok(())
+    }
+
+    /// The emulator's own program name (as the kernel shows it), when the
+    /// emulator shuts down in an orderly way on a termination request and
+    /// runs below the process the session started (inside a sandbox, where a
+    /// request to the sandbox itself would just kill it). The session then
+    /// sends that one request to that process, which must be its own
+    /// descendant, and waits.
+    fn quits_when_asked_to_terminate(&self) -> Option<&'static str> {
+        None
+    }
+}
+
+/// The process ids below `root` whose program name is `name`. Read from
+/// `/proc` now; a process that cannot be read is not one of them.
+fn descendants_named(root: u32, name: &str) -> Vec<u32> {
+    let parent_and_name = |pid: u32| -> Option<(u32, String)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // "pid (comm) state ppid ...": comm may hold spaces and brackets.
+        let (head, tail) = (stat.find('(')?, stat.rfind(')')?);
+        let comm = stat.get(head + 1..tail)?.to_string();
+        let ppid = stat
+            .get(tail + 1..)?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()?;
+        Some((ppid, comm))
+    };
+    let below = |mut pid: u32| {
+        // A parent chain is short; the bound only stops a loop.
+        for _ in 0..64 {
+            match parent_and_name(pid) {
+                Some((parent, _)) if parent == root => return true,
+                Some((parent, _)) if parent > 1 => pid = parent,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| parent_and_name(*pid).is_some_and(|(_, comm)| comm == name) && below(*pid))
+        .collect()
+}
+
+/// Asks the emulator process `name` below this session's own child to
+/// terminate (one request, which such an emulator answers with an orderly
+/// shutdown). `Err` when no such process was found.
+fn ask_descendant_to_terminate(child: &Child, name: &str) -> Result<(), String> {
+    let found = descendants_named(child.id(), name);
+    if found.is_empty() {
+        return Err(format!("no {name} process was found in this session"));
+    }
+    for pid in found {
+        // Looked at again right before: still that program, still ours.
+        if descendants_named(child.id(), name).contains(&pid) {
+            // SAFETY: a signal to a process id; no memory is involved.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Waits up to `wait` for the child to leave; says whether it left by itself
+/// **and** reported success. A crash, a kill or an unreadable status is not
+/// a clean exit.
+fn left_cleanly(child: &mut Child, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Err(_) => return false,
+            Ok(None) if Instant::now() >= deadline => return false,
+            Ok(None) => std::thread::sleep(POLL),
+        }
     }
 }
 
@@ -558,6 +647,12 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
         self.scratch.scratch()
     }
 
+    /// The saves this session plays on ([`StandaloneEmulator::progress`]).
+    pub fn progress(&mut self) -> Vec<Progress> {
+        let root = self.scratch.scratch();
+        self.emulator.progress(&root)
+    }
+
     /// True once the child has exited by itself. Sends nothing.
     pub fn child_exited(&mut self) -> bool {
         !matches!(self.child.child.try_wait(), Ok(None))
@@ -579,8 +674,19 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
     }
 
     fn close_with(mut self, keeper: Option<Keeper<'_>>) -> Closed {
-        let asked = self.emulator.ask_to_quit(&mut self.backend).is_ok();
-        let quit_cleanly = asked && wait_for(&mut self.child.child, self.waits.quit);
+        // An emulator that has already left (the player closed it) needs
+        // no asking: how it left decides.
+        let running = matches!(self.child.child.try_wait(), Ok(None));
+        let mut asked = !running || self.emulator.ask_to_quit(&mut self.backend).is_ok();
+        if running
+            && asked
+            && let Some(name) = self.emulator.quits_when_asked_to_terminate()
+        {
+            asked = ask_descendant_to_terminate(&self.child.child, name).is_ok();
+        }
+        // Clean only when it was asked, left within the wait and reported
+        // success: a crash or a forced stop is never called clean.
+        let quit_cleanly = asked && left_cleanly(&mut self.child.child, self.waits.quit);
         let root = self.scratch.scratch();
         let Self {
             mut emulator,
@@ -595,7 +701,8 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
         drop(backend);
         let mut not_kept = Vec::new();
         if let Some(keeper) = keeper {
-            for progress in emulator.progress(&root) {
+            for mut progress in emulator.progress(&root) {
+                progress.left_by_itself = quit_cleanly;
                 if let Err(why) = keeper(&progress) {
                     not_kept.push(format!("{}: {why}", progress.label));
                 }

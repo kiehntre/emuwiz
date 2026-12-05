@@ -57,6 +57,9 @@ pub(super) struct Folders {
     pub journals: PathBuf,
     /// Saves a Cheat Finder session with Keep Progress left waiting.
     pub recoveries: PathBuf,
+    /// Where Cheat Finder sessions have their folders: one that never
+    /// reached its close may still hold saves to offer.
+    pub finder_sessions: Option<PathBuf>,
 }
 
 impl Folders {
@@ -76,6 +79,9 @@ impl Folders {
             links: Links::default_path().map_err(text)?,
             journals: Places::standard().map_err(text)?.journals,
             recoveries: keep::default_records_dir()?,
+            finder_sessions: archivefs_core::cheat_finder::finder::default_scratch_parent()
+                .ok()
+                .and_then(|parent| std::fs::canonicalize(parent).ok()),
         })
     }
 }
@@ -1254,6 +1260,19 @@ fn kept_in(folders: &Folders, guard: &Guard, skipped: &mut Vec<saves::SkippedFol
         Ps2RestoreDiscovery::default()
     };
     let recoveries = if local(&folders.recoveries) {
+        // A session that was keeping progress and never reached its close:
+        // its saves join those waiting. No card is written.
+        if let Some(sessions) = &folders.finder_sessions
+            && local(&folders.card_backups)
+        {
+            for said in archivefs_core::cheat_finder::pine::player::offer_leftover_progress(
+                sessions,
+                &folders.places(),
+                &folders.recoveries,
+            ) {
+                log::info!("save manager: {said}");
+            }
+        }
         keep::waiting_recoveries(&folders.recoveries)
             .into_iter()
             .map(|listed| RecoveryRow {

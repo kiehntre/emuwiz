@@ -60,6 +60,7 @@ impl Rig {
                 session_file: root.join("session/Mcd001.ps2"),
                 original: root.join("players/Mcd001.ps2"),
                 label: "Memory card 1".into(),
+                left_by_itself: true,
             },
             root,
             _dir: dir,
@@ -631,4 +632,133 @@ fn the_earlier_save_stays_recoverable_after_playing_on_and_many_backups() {
     assert!(held.holds[0].lost().contains("no longer"));
     retention::delete_protected(&backups, held, &held.holds).unwrap();
     assert!(!held.backup.backup_file.exists());
+}
+
+#[test]
+fn after_a_shutdown_that_was_not_clean_nothing_is_merged_and_every_save_waits() {
+    let mut rig = Rig::new();
+    rig.progress.left_by_itself = false;
+    let before = rig.players();
+    let baseline = rig.baseline();
+    rig.session(&[(THIS_GAME, 1)]);
+    let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
+    assert!(said.contains("did not shut down normally"), "{said}");
+    assert!(!said.contains("Kept "), "{said}");
+    assert_eq!(rig.players(), before, "the player's card is not written");
+    let waiting = waiting_recoveries(&rig.root.join("records"));
+    assert_eq!(waiting.len(), 1);
+    let (recovery, _) = waiting[0].state.as_ref().unwrap();
+    let names: Vec<&str> = recovery
+        .remaining()
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(names, [THIS_GAME]);
+    assert!(recovery.kept_automatically.is_empty());
+    // The player's choice still keeps it, with Undo.
+    recover_saves(
+        &waiting[0].record,
+        &[THIS_GAME.to_string()],
+        &[],
+        &rig.keeping(&CLOSED, 1_001),
+    )
+    .unwrap();
+    assert_eq!(
+        rig.saves().get(THIS_GAME),
+        rig.session_saves().get(THIS_GAME)
+    );
+}
+
+#[test]
+fn a_card_that_changed_while_a_merge_was_prepared_is_not_overwritten() {
+    let rig = Rig::new();
+    let seen = card_sha256(&rig.progress.original).unwrap();
+    let candidate = rig.with(&rig.progress.original, &[(THIS_GAME, 1)]);
+    // The player's card gets another save after the merge read it.
+    rig.player_saves(&[(NEWER, 7)]);
+    let after = rig.players();
+    let refused = put_card(
+        &candidate,
+        &rig.progress.original,
+        Some(&seen),
+        &rig.keeping(&CLOSED, 1_000),
+    )
+    .unwrap_err();
+    assert!(refused.contains("changed while"), "{refused}");
+    assert_eq!(rig.players(), after, "the newer save is still there");
+    // Worked out from the card as it is now, it goes through.
+    let seen = card_sha256(&rig.progress.original).unwrap();
+    let candidate = rig.with(&rig.progress.original, &[(THIS_GAME, 1)]);
+    put_card(
+        &candidate,
+        &rig.progress.original,
+        Some(&seen),
+        &rig.keeping(&CLOSED, 1_001),
+    )
+    .unwrap();
+    assert!(rig.saves().contains_key(NEWER) && rig.saves().contains_key(THIS_GAME));
+}
+
+#[test]
+fn a_recovery_that_cannot_be_shown_still_holds_its_copy() {
+    let mut rig = Rig::new();
+    rig.progress.left_by_itself = false;
+    let baseline = rig.baseline();
+    rig.session(&[(THIS_GAME, 1)]);
+    keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
+    let records = rig.root.join("records");
+    let record = rig.record();
+    let held = recovery_holds(&records);
+    assert_eq!(held.len(), 1);
+    let copy = held[0].0.clone();
+    // The player's card cannot be read: the recovery cannot be shown.
+    let card = fs::read(&rig.progress.original).unwrap();
+    fs::remove_file(&rig.progress.original).unwrap();
+    assert!(waiting_recoveries(&records)[0].state.is_err());
+    assert_eq!(recovery_holds(&records), [(copy.clone(), record.clone())]);
+    fs::write(&rig.progress.original, card).unwrap();
+    // The record itself is damaged but still names its copy.
+    let mut loose: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    loose["saves"] = serde_json::json!("damaged");
+    fs::write(&record, serde_json::to_vec(&loose).unwrap()).unwrap();
+    assert!(load_recovery(&record).is_err());
+    assert_eq!(recovery_holds(&records), [(copy, record)]);
+}
+
+#[test]
+fn a_session_that_never_closed_has_its_saves_offered_and_is_not_removed_before() {
+    use crate::cheat_finder::leftovers::UNKEPT_PROGRESS;
+    let rig = Rig::new();
+    let before = rig.players();
+    let baseline = rig.baseline();
+    rig.session(&[(THIS_GAME, 1)]);
+    let folder = rig.root.join("session");
+    let note = write_intent(
+        &folder,
+        &Intent {
+            serial: SERIAL.into(),
+            cards: vec![IntentCard {
+                session_file: rig.progress.session_file.clone(),
+                original: rig.progress.original.clone(),
+                label: "Memory card 1".into(),
+                baseline,
+            }],
+        },
+    )
+    .unwrap();
+    assert_eq!(note, folder.join(UNKEPT_PROGRESS));
+    let said = offer_leftover(&folder, &rig.keeping(&CLOSED, 1_000))
+        .unwrap()
+        .unwrap();
+    assert!(said.contains("did not end normally"), "{said}");
+    assert_eq!(rig.players(), before, "the player's card is not written");
+    let waiting = waiting_recoveries(&rig.root.join("records"));
+    assert_eq!(waiting.len(), 1);
+    // Offered once: the note is put aside.
+    assert!(!note.exists());
+    assert_eq!(
+        offer_leftover(&folder, &rig.keeping(&CLOSED, 1_001)),
+        Ok(None)
+    );
+    assert_eq!(waiting_recoveries(&rig.root.join("records")).len(), 1);
 }

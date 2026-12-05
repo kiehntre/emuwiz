@@ -1940,3 +1940,44 @@ fn the_ps2_version_check_runs_fresh_keeps_nothing_and_closes_like_a_probe() {
     // The refusal for an unchecked build names the button, not a command.
     assert!(start.how_to_check.contains(CHECK_VERSION));
 }
+
+#[test]
+fn the_look_at_pcsx2_runs_off_the_interface_thread_and_keeps_the_players_choices() {
+    use archivefs_core::cheat_finder::pine::player::Readiness;
+    let ready = ps2_page(Readiness::Ready {
+        build: "b".repeat(64),
+    });
+    let found = ready.standalone.clone().unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (woke, woken) = std::sync::mpsc::channel::<()>();
+    let caller = std::thread::current().id();
+    let answer = (found.readiness.clone(), found.installs.clone(), true);
+    let mut page = ps2_page(Readiness::NotInstalled("not looked yet".into()));
+    let mut looking = Standalone::look(
+        PathBuf::from("/games/game.iso"),
+        Some(found.installs[1].config.clone()),
+        move || {
+            assert_ne!(std::thread::current().id(), caller);
+            wait.recv().unwrap();
+            answer
+        },
+        move || woke.send(()).unwrap(),
+    );
+    looking.keep_progress = true;
+    page.standalone = Some(looking);
+    // Still looking: nothing answers yet and nothing can be started.
+    page.standalone.as_mut().unwrap().poll();
+    assert!(page.standalone.as_ref().unwrap().looking.is_some());
+    assert_eq!(page.act(Action::Start), None);
+    assert_eq!(page.act(Action::CheckVersion), None);
+    go.send(()).unwrap();
+    woken.recv().unwrap();
+    let standalone = page.standalone.as_mut().unwrap();
+    standalone.poll();
+    assert!(standalone.looking.is_none());
+    assert_eq!(standalone.readiness, found.readiness);
+    assert_eq!(standalone.install, Some(1), "the earlier choice stays");
+    assert!(standalone.system_wide);
+    assert!(standalone.keep_progress);
+    assert!(page.act(Action::Start).is_some());
+}

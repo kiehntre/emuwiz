@@ -121,13 +121,7 @@ impl App {
             // the player's own PCSX2 (read-only look at what is installed).
             let standalone = (!matches!(availability, Availability::Search { .. })
                 && is_playstation_2(&platform))
-            .then(|| {
-                Standalone::new(
-                    content.clone(),
-                    archivefs_core::cheat_finder::pine::player::readiness(),
-                    archivefs_core::cheat_finder::pine::player::players_installs(),
-                )
-            });
+            .then(|| Standalone::look_at_players(content.clone(), None));
             let availability = match (&standalone, profiles::by_id(profiles::PCSX2_PROFILE_ID)) {
                 (Some(_), Some(profile)) => Availability::for_standalone(profile),
                 _ => availability,
@@ -148,6 +142,14 @@ impl App {
             }
         }
         ui.heading(format!("Find a value: {title}"));
+        // The look at the player's PCSX2 answers from its own thread.
+        if let Some(standalone) = self
+            .mods
+            .finder_page_mut()
+            .and_then(|page| page.standalone.as_mut())
+        {
+            standalone.poll();
+        }
         let Some(page) = self.mods.finder_page() else {
             return;
         };
@@ -402,7 +404,11 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
     if page.closing && !matches!(page.screen, Screen::Probed(_)) {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Closing the game…");
+            ui.label(if page.standalone.is_some() {
+                CLOSING_PCSX2
+            } else {
+                "Closing the game…"
+            });
         });
     } else if page.waiting && !matches!(page.screen, Screen::Starting | Screen::Probed(_)) {
         ui.horizontal(|ui| {
@@ -513,6 +519,10 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
     }
 }
 
+/// Shown while PCSX2 is asked to shut down and given time to do it.
+const CLOSING_PCSX2: &str = "Asking PCSX2 to close and waiting for it to finish writing its \
+    saves… This can take up to half a minute. Please do not close EmuWiz.";
+
 /// Said after a session that kept progress.
 const KEPT_PROGRESS_NEXT: &str = "Saves that are waiting for your choice, Undo for the saves \
     that were merged, and the memory card backups are in Save Manager, under Keep Progress.";
@@ -530,6 +540,18 @@ fn standalone_before(
     click: &mut impl FnMut(Action),
 ) {
     use archivefs_core::cheat_finder::pine::player::Readiness;
+    if standalone.looking.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Looking at your PCSX2…");
+        });
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+        return;
+    }
+    if standalone.system_wide {
+        ui.weak(archivefs_core::cheat_finder::pine::player::SYSTEM_WIDE_NOTE);
+    }
     match &standalone.readiness {
         Readiness::NotInstalled(why) => {
             ui.strong("PCSX2 (Flatpak) is needed for PS2 Cheat Finder");

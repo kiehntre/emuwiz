@@ -909,6 +909,16 @@ fn leftovers_out(given: Option<PathBuf>, remove: Option<(String, String)>, json:
             }
         };
     }
+    // A session that was keeping progress and never reached its close: its
+    // saves are put with those waiting for a decision before anything is
+    // listed for removal. No card is written.
+    if let (Ok(places), Ok(records)) = (Places::standard(), keep::default_records_dir()) {
+        for said in pcsx2_player::offer_leftover_progress(&parent, &places, &records) {
+            if !json {
+                say(&said);
+            }
+        }
+    }
     let listing = list_leftovers(&parent)?;
     if json {
         let left: Vec<_> = listing

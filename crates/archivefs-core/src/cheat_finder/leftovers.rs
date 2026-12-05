@@ -43,6 +43,11 @@ pub const LEFTOVER_MIN_AGE: Duration = Duration::from_secs(10 * 60);
 /// Most `session-*` entries of the scratch parent looked at.
 const PARENT_ENTRY_LIMIT: usize = 4096;
 
+/// The note a session leaves in its folder while it holds saves the player
+/// asked to keep that have not been kept or offered for recovery yet. A
+/// folder with it is never removed: the saves are offered first.
+pub const UNKEPT_PROGRESS: &str = "keep-progress.json";
+
 /// A leftover session folder that may be removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leftover {
@@ -200,6 +205,14 @@ fn remove_among(parent: &Path, name: &str, token: &str, among: Among) -> Result<
     if leftover.token != token {
         return Err(format!(
             "{name} no longer holds the listed token; list the leftovers again"
+        ));
+    }
+    if fs::symlink_metadata(leftover.folder.join(UNKEPT_PROGRESS)).is_ok() {
+        return Err(format!(
+            "{name} holds saves from a session that was keeping its progress, and they have not \
+             been offered to you yet, so it was not removed. Open the Save Manager in EmuWiz \
+             (Keep Progress), or run emuwiz-cli cheat-finder leftovers, and they are put with \
+             the saves waiting for your decision; then it can be removed."
         ));
     }
     let meta = held.metadata().map_err(|e| format!("{name}: {e}"))?;

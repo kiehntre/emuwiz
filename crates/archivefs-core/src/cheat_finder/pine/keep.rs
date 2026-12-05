@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cheat_finder::leftovers::UNKEPT_PROGRESS;
 use crate::cheat_finder::standalone::Progress;
 use crate::memory_card_manager::backup::{
     BackupKind, backup_card_reusing, load_backup, verify_backup,
@@ -45,8 +46,8 @@ use crate::memory_card_manager::backup::{
 use crate::memory_card_manager::restore::{self, Places, Restored};
 use crate::memory_card_manager::retention;
 use crate::memory_card_manager::{
-    CardHealth, export_save, import_save_into_copy, import_save_into_copy_replacing,
-    product_code_and_region, read_card_with_fingerprints,
+    CardError, CardHealth, export_save, import_save_into_copy, import_save_into_copy_replacing,
+    product_code_and_region, read_card_bytes, read_card_with_fingerprints, sha256_hex,
 };
 use crate::save_library::storage::Guard;
 use crate::save_snapshots::tree_restore::safety::QuiescenceProvider;
@@ -310,7 +311,16 @@ fn valid_serial(serial: &str) -> bool {
 /// is done it is removed again, unless it was an identical backup that was
 /// already there (after a failed restore it stays as an automatic backup). Then older automatic backups go under the
 /// retention policy.
-fn put_card(candidate: &Path, card: &Path, keeping: &Keeping<'_>) -> Result<Restored, String> {
+///
+/// `seen` is the SHA-256 of the player's card when `candidate` was worked out
+/// from it: if the card is anything else now, nothing is written, because
+/// putting `candidate` there would drop what changed in between.
+fn put_card(
+    candidate: &Path,
+    card: &Path,
+    seen: Option<&str>,
+    keeping: &Keeping<'_>,
+) -> Result<Restored, String> {
     let size = std::fs::metadata(candidate)
         .map_err(|e| format!("{}: {e}", candidate.display()))?
         .len();
@@ -325,6 +335,9 @@ fn put_card(candidate: &Path, card: &Path, keeping: &Keeping<'_>) -> Result<Rest
     .map_err(|e| e.to_string())?;
     let done = restore::preview(&backup.record_file(), Some(card), keeping.guard)
         .and_then(|preview| {
+            if seen.is_some() && preview.card_sha256() != seen {
+                return Err(CardError::Refused(CHANGED_MEANWHILE.into()));
+            }
             restore::restore_with(
                 &preview,
                 &keeping.places(),
@@ -347,15 +360,51 @@ fn put_card(candidate: &Path, card: &Path, keeping: &Keeping<'_>) -> Result<Rest
     done
 }
 
+/// Said when the session's saves wait because the emulator did not leave by
+/// itself.
+pub const STOPPED_BY_EMUWIZ: &str = " PCSX2 did not shut down normally (it crashed or had to be \
+    stopped), and a save it was still writing could be incomplete, so nothing was put on your \
+    card by itself: look at the saves and choose.";
+
+/// Said when the player's card changed while a change to it was prepared.
+pub const CHANGED_MEANWHILE: &str = "your card changed while this was being prepared, so nothing \
+    was written; try again";
+
+/// SHA-256 of the card file as it is now.
+fn card_sha256(card: &Path) -> Result<String, String> {
+    read_card_bytes(card)
+        .map(|bytes| sha256_hex(&bytes))
+        .map_err(|e| format!("{}: {e}", card.display()))
+}
+
 /// Every unresolved recovery's copy, with its record: these stay.
+///
+/// A recovery that cannot be shown (its card is unreadable now, or its
+/// record is damaged) holds its copy all the same: the copy is named in the
+/// record, read as leniently as it takes. Only a record the player closed, or
+/// one with every save recovered, lets go.
 pub fn recovery_holds(records: &Path) -> Vec<(PathBuf, PathBuf)> {
-    waiting_recoveries(records)
-        .into_iter()
-        .filter_map(|listed| {
-            listed
-                .state
-                .ok()
-                .map(|(recovery, _)| (recovery.session_backup, listed.record))
+    let Ok(entries) = std::fs::read_dir(records) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|e| e == "json")
+                && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        })
+        .filter_map(|record| {
+            let copy = match load_recovery(&record) {
+                Ok(recovery) if recovery.remaining().is_empty() => return None,
+                Ok(recovery) => recovery.session_backup,
+                Err(_) => {
+                    let text = std::fs::read(&record).ok()?;
+                    let loose: serde_json::Value = serde_json::from_slice(&text).ok()?;
+                    PathBuf::from(loose.get("session_backup")?.as_str()?)
+                }
+            };
+            Some((copy, record))
         })
         .collect()
 }
@@ -403,6 +452,9 @@ fn merge(
     names: &[String],
     keeping: &Keeping<'_>,
 ) -> Result<Kept, String> {
+    // Hashed before it is read: a card that changes from here on is refused
+    // at the write.
+    let seen = card_sha256(card)?;
     let (_, on_card) =
         read_card_with_fingerprints(card).map_err(|e| format!("{}: {e}", card.display()))?;
     let tag = format!("{}-kept-{}", stem(card), keeping.unix_seconds);
@@ -420,7 +472,7 @@ fn merge(
         current = next;
     }
     let (_, merged) = read_card_with_fingerprints(source).map_err(|e| e.to_string())?;
-    let done = put_card(&current, card, keeping)?;
+    let done = put_card(&current, card, Some(&seen), keeping)?;
     let undo = done.previous.as_ref().and_then(|previous| {
         let record = UndoRecord {
             card: card.to_path_buf(),
@@ -542,11 +594,9 @@ pub fn keep_progress(
         now.as_ref()
             .is_none_or(|now| conflicts(baseline, now, name))
     };
-    let (mine, mut waiting): (Vec<_>, Vec<_>) = comparison
-        .changed
-        .iter()
-        .cloned()
-        .partition(|s| comparison.trusted && s.this_game && !conflict(&s.name));
+    let (mine, mut waiting): (Vec<_>, Vec<_>) = comparison.changed.iter().cloned().partition(|s| {
+        progress.left_by_itself && comparison.trusted && s.this_game && !conflict(&s.name)
+    });
     let mut kept_text = String::new();
     let mut failure = String::new();
     let mut kept_automatically = Vec::new();
@@ -599,7 +649,9 @@ pub fn keep_progress(
             backup.backup_file.display()
         )
     })?;
-    let unreadable = if comparison.trusted {
+    let unreadable = if !progress.left_by_itself {
+        STOPPED_BY_EMUWIZ
+    } else if comparison.trusted {
         ""
     } else {
         " The session's card could not be read in full, so nothing on it was kept by itself."
@@ -619,6 +671,101 @@ pub fn keep_progress(
         record.display(),
         backup.backup_file.display()
     ))
+}
+
+/// What a session that keeps progress notes in its own folder at the start
+/// ([`UNKEPT_PROGRESS`]), so that its saves can still be offered if it never
+/// reaches its close (a crash, a power cut).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Intent {
+    pub serial: String,
+    pub cards: Vec<IntentCard>,
+}
+
+/// One card of an [`Intent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentCard {
+    pub session_file: PathBuf,
+    pub original: PathBuf,
+    pub label: String,
+    pub baseline: Baseline,
+}
+
+/// Leaves the note in the session folder.
+pub fn write_intent(session_folder: &Path, intent: &Intent) -> Result<PathBuf, String> {
+    let path = session_folder.join(UNKEPT_PROGRESS);
+    write_private(&path, intent)?;
+    Ok(path)
+}
+
+/// A session folder that was left behind still holds saves the player asked
+/// to keep: every changed save on its cards is put with the saves waiting for
+/// the player's decision (a verified recovery copy and a record; the player's
+/// own card is not touched, and nothing is merged, because the session did
+/// not end by itself). Then the note is put aside, so the folder may be
+/// removed. Says what was found; `Ok(None)`: the folder has no such note.
+pub fn offer_leftover(folder: &Path, keeping: &Keeping<'_>) -> Result<Option<String>, String> {
+    let note = folder.join(UNKEPT_PROGRESS);
+    match std::fs::symlink_metadata(&note) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(format!("{} is not a plain file", note.display())),
+        Err(_) => return Ok(None),
+    }
+    let text = std::fs::read(&note).map_err(|e| format!("{}: {e}", note.display()))?;
+    let intent: Intent =
+        serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", note.display()))?;
+    let inside = std::fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let mut said = Vec::new();
+    for card in &intent.cards {
+        match std::fs::symlink_metadata(&card.session_file) {
+            Err(_) => {
+                said.push(format!("{}: the session's card is gone.", card.label));
+                continue;
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(format!(
+                    "{} is not a plain file",
+                    card.session_file.display()
+                ));
+            }
+            Ok(_) => {}
+        }
+        if !std::fs::canonicalize(&card.session_file).is_ok_and(|real| real.starts_with(&inside)) {
+            return Err(format!(
+                "{} is not inside the session folder",
+                card.session_file.display()
+            ));
+        }
+        let progress = Progress {
+            session_file: card.session_file.clone(),
+            original: card.original.clone(),
+            label: card.label.clone(),
+            left_by_itself: false,
+        };
+        let keeping = Keeping {
+            serial: intent.serial.clone(),
+            work: keeping.work.clone(),
+            card_backups: keeping.card_backups.clone(),
+            journals: keeping.journals.clone(),
+            records: keeping.records.clone(),
+            guard: keeping.guard,
+            quiescence: keeping.quiescence,
+            space: keeping.space,
+            keep_automatic: keeping.keep_automatic,
+            unix_seconds: keeping.unix_seconds,
+        };
+        said.push(keep_progress(&progress, &card.baseline, &keeping)?);
+    }
+    // Only now: everything it held is in the Save Manager.
+    let aside = folder.join(format!(
+        "keep-progress.offered-{}.json",
+        keeping.unix_seconds
+    ));
+    std::fs::rename(&note, &aside).map_err(|e| format!("{}: {e}", note.display()))?;
+    Ok(Some(format!(
+        "A Cheat Finder session that was keeping progress did not end normally. {}",
+        said.join(" ")
+    )))
 }
 
 /// Where recovery records are kept: beside the saved cheats.
@@ -866,7 +1013,7 @@ pub fn replace_whole_card(
     }
     let recovery = load_recovery(record)?;
     let source = recovery_copy(&recovery)?;
-    let done = put_card(&source, &recovery.card, keeping)?;
+    let done = put_card(&source, &recovery.card, None, keeping)?;
     let mut updated = recovery;
     updated.recovered = updated.saves.iter().map(|s| s.name.clone()).collect();
     let kept = Kept {
@@ -1136,6 +1283,7 @@ pub fn undo_saves(
     }
     let before = card_before(&undo).ok_or_else(|| UndoState::BackupGone.words().to_string())?;
     let (_, then) = read_card_with_fingerprints(&before).map_err(|e| e.to_string())?;
+    let seen = card_sha256(&undo.card)?;
     let (_, now) = read_card_with_fingerprints(&undo.card)
         .map_err(|e| format!("{}: {e}", undo.card.display()))?;
     if let Some(deleted) = then
@@ -1184,7 +1332,7 @@ pub fn undo_saves(
                 .into(),
         );
     }
-    let done = put_card(&current, &undo.card, keeping)?;
+    let done = put_card(&current, &undo.card, Some(&seen), keeping)?;
     let mut updated = undo.clone();
     updated.undone.extend(names.iter().cloned());
     let kept = Kept {

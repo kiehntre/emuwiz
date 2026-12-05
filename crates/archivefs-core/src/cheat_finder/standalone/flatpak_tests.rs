@@ -2,6 +2,7 @@ use super::*;
 
 fn app(scratch: &Path) -> FlatpakApp {
     FlatpakApp {
+        system: false,
         flatpak: "/usr/bin/flatpak".into(),
         user_dir: "/home/player/.local/share/flatpak".into(),
         app_id: "org.example.Emulator".into(),
@@ -31,6 +32,11 @@ fn the_whole_method_is_in_the_launch() {
     let run = texts(&plan.arguments);
     assert_eq!(plan.program, PathBuf::from("/usr/bin/flatpak"));
     assert_eq!(&run[..2], ["run", "--user"]);
+    let mut system_wide = app(scratch);
+    system_wide.system = true;
+    let plan = system_wide.plan(scratch, Vec::new(), Vec::new()).unwrap();
+    assert!(plan.arguments.iter().any(|a| a == "--system"));
+    assert!(!plan.arguments.iter().any(|a| a == "--user"));
     for option in [
         "--nofilesystem=host:reset",
         "--nofilesystem=home",

@@ -118,9 +118,114 @@ pub(super) struct Standalone {
     pub keep_progress: bool,
     /// The next start is the compatibility check of the installed build.
     pub checking: bool,
+    /// The look at what is installed is still running on its own thread;
+    /// until it answers nothing can be started.
+    pub looking: Option<Looking>,
+    /// The PCSX2 that would run is the system-wide Flatpak installation
+    /// (supported, but only unit-tested so far: the page says so).
+    pub system_wide: bool,
 }
 
+/// What a look at the player's PCSX2 found.
+type Looked = (
+    archivefs_core::cheat_finder::pine::player::Readiness,
+    Vec<archivefs_core::cheat_finder::pine::player::PlayersInstall>,
+    // The PCSX2 that would run is the system-wide Flatpak installation.
+    bool,
+);
+
+/// A look at the player's PCSX2 running on its own thread (it reads files,
+/// so never on the interface thread), and the installation the player had
+/// chosen before it began.
+#[derive(Debug, Clone)]
+pub(super) struct Looking {
+    answer: std::sync::Arc<std::sync::OnceLock<Looked>>,
+    chosen: Option<PathBuf>,
+}
+
+impl PartialEq for Looking {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.answer, &other.answer)
+    }
+}
+
+impl Eq for Looking {}
+
 impl Standalone {
+    /// Starts looking at the player's PCSX2 with `look`, on its own thread.
+    /// `chosen`: the installation the player chose before, kept if it is
+    /// still there. `wake` is called when the answer is in.
+    pub(super) fn look(
+        content: PathBuf,
+        chosen: Option<PathBuf>,
+        look: impl FnOnce() -> Looked + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let answer = std::sync::Arc::new(std::sync::OnceLock::new());
+        let slot = std::sync::Arc::clone(&answer);
+        let started = std::thread::Builder::new()
+            .name("cheat-finder-pcsx2-look".into())
+            .spawn(move || {
+                let _ = slot.set(look());
+                wake();
+            });
+        let mut page = Self::new(
+            content,
+            archivefs_core::cheat_finder::pine::player::Readiness::NotInstalled(
+                "EmuWiz could not look at what is installed".into(),
+            ),
+            Vec::new(),
+        );
+        // No thread: the page says so, and "Check again" asks once more.
+        page.looking = started.is_ok().then_some(Looking { answer, chosen });
+        page
+    }
+
+    /// The look at the real PCSX2 ([`Self::look`]).
+    pub(super) fn look_at_players(content: PathBuf, chosen: Option<PathBuf>) -> Self {
+        use archivefs_core::cheat_finder::pine::player::{
+            players_installs, readiness, uses_system_wide_flatpak,
+        };
+        Self::look(
+            content,
+            chosen,
+            || (readiness(), players_installs(), uses_system_wide_flatpak()),
+            || {},
+        )
+    }
+
+    /// Takes the look's answer once it is in. Never waits.
+    pub(super) fn poll(&mut self) {
+        let Some(looking) = &self.looking else {
+            return;
+        };
+        let Some((readiness, installs, system_wide)) = looking.answer.get().cloned() else {
+            return;
+        };
+        let chosen = looking.chosen.clone();
+        let (fresh, keep_progress) = (self.fresh, self.keep_progress);
+        *self = Self::new(self.content.clone(), readiness, installs);
+        self.system_wide = system_wide;
+        // The player's choices stay theirs.
+        self.fresh = fresh;
+        self.keep_progress = keep_progress;
+        if let Some(chosen) = chosen {
+            self.install = self
+                .installs
+                .iter()
+                .position(|i| i.config == chosen)
+                .or(self.install);
+        }
+    }
+
+    /// The installation the player has chosen, by its settings folder.
+    fn chosen_config(&self) -> Option<PathBuf> {
+        self.install
+            .and_then(|i| self.installs.get(i))
+            .map(|i| i.config.clone())
+            .or_else(|| self.looking.as_ref().and_then(|l| l.chosen.clone()))
+    }
+
     pub(super) fn new(
         content: PathBuf,
         readiness: archivefs_core::cheat_finder::pine::player::Readiness,
@@ -134,6 +239,8 @@ impl Standalone {
             fresh: false,
             keep_progress: false,
             checking: false,
+            looking: None,
+            system_wide: false,
         }
     }
 
@@ -879,6 +986,15 @@ impl FinderPage {
                 self.order = Some(o);
                 None
             }
+            // Nothing starts while the look at the emulator is running.
+            (Action::Start | Action::CheckVersion, Screen::Before)
+                if self
+                    .standalone
+                    .as_ref()
+                    .is_some_and(|s| s.looking.is_some()) =>
+            {
+                None
+            }
             (Action::Start, Screen::Before) => {
                 let profile = self.profile?;
                 if let Some(standalone) = &mut self.standalone {
@@ -920,25 +1036,26 @@ impl FinderPage {
                     mode: Mode::Probe,
                 })
             }
+            // "Check again" before a session: look at the emulator again.
+            (Action::StartAgain, Screen::Before) if self.standalone.is_some() => {
+                self.standalone = self.standalone.take().map(|s| {
+                    let chosen = s.chosen_config();
+                    let (fresh, keep_progress) = (s.fresh, s.keep_progress);
+                    let mut again = Standalone::look_at_players(s.content, chosen);
+                    again.fresh = fresh;
+                    again.keep_progress = keep_progress;
+                    again
+                });
+                None
+            }
             (Action::StartAgain, Screen::Closed { .. }) => {
                 let availability = self.availability.clone();
                 // The check may have passed: look at the emulator again.
+                // On its own thread; the player's choice of installation
+                // stays theirs.
                 let standalone = self.standalone.take().map(|s| {
-                    let chosen = s.install.and_then(|i| s.installs.get(i).cloned());
-                    let mut again = Standalone::new(
-                        s.content,
-                        archivefs_core::cheat_finder::pine::player::readiness(),
-                        archivefs_core::cheat_finder::pine::player::players_installs(),
-                    );
-                    // The player's choice of installation stays theirs.
-                    if let Some(chosen) = chosen {
-                        again.install = again
-                            .installs
-                            .iter()
-                            .position(|i| i.config == chosen.config)
-                            .or(again.install);
-                    }
-                    again
+                    let chosen = s.chosen_config();
+                    Standalone::look_at_players(s.content, chosen)
                 });
                 *self = Self::new(self.game, availability);
                 self.standalone = standalone;

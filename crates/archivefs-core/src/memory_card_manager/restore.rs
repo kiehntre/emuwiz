@@ -259,6 +259,12 @@ impl RestorePreview {
         self.now.is_none()
     }
 
+    /// SHA-256 of the card as this preview read it (the restore is bound to
+    /// it); nothing if no card is there.
+    pub fn card_sha256(&self) -> Option<&str> {
+        self.now.as_ref().map(|now| now.sha256.as_str())
+    }
+
     /// The person was shown [`Self::folders_to_make`] and agreed.
     pub fn confirm_folders(&mut self) {
         self.folders_confirmed = true;

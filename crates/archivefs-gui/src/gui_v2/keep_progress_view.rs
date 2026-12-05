@@ -170,6 +170,12 @@ fn save_line(
     }
 }
 
+/// What the player can do about a recovery that cannot be shown.
+pub(crate) const UNREADABLE_RECOVERY_NEXT: &str = "The session's memory card is still kept, and \
+    EmuWiz will not remove it by itself. If your own card is missing or damaged, you can put the \
+    whole session card in its place with “Restore to…” in the memory card backups below. Once your card can be \
+    read again, the saves are offered here one by one.";
+
 /// Draws one recovery. Returns what the player asked for, if anything.
 pub(crate) fn recovery_card(
     ui: &mut egui::Ui,
@@ -190,6 +196,30 @@ pub(crate) fn recovery_card(
                     format!("This recovery cannot be read: {why}. Nothing was changed."),
                 )
                 .on_hover_text(record.display().to_string());
+                ui.label(UNREADABLE_RECOVERY_NEXT);
+                // Only a record that can be read can be closed.
+                if row.discard_removes.is_ok() {
+                    if action_button(ui, "Discard…", ActionStyle::Destructive, idle).clicked() {
+                        choice.confirm_discard = true;
+                    }
+                    if choice.confirm_discard {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!(
+                                "Stop offering these saves? Your card is not changed. {}",
+                                discard_words(&row.discard_removes)
+                            ));
+                            if action_button(ui, "Discard", ActionStyle::Destructive, idle)
+                                .clicked()
+                            {
+                                asked = Some(RecoveryAction::Discard(record.clone()));
+                                choice.confirm_discard = false;
+                            }
+                            if action_button(ui, "Cancel", ActionStyle::Quiet, true).clicked() {
+                                choice.confirm_discard = false;
+                            }
+                        });
+                    }
+                }
                 return;
             }
         };

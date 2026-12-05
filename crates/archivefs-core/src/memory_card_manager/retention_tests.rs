@@ -223,3 +223,61 @@ fn the_backup_an_undo_needs_stays_until_the_card_moves_on() {
         .unwrap();
     assert!(free.holds.is_empty() && free.automatic_and_free());
 }
+
+#[test]
+fn a_backup_the_card_was_restored_from_stays_and_an_unfinished_or_unreadable_change_holds_what_it_may_need()
+ {
+    let world = World::new();
+    let card = world.card("Mcd001.ps2", 1);
+    let target = world.card("Mcd001-new.ps2", 2);
+    let other = world.automatic(&world.card("Mcd002.ps2", 3), 10);
+    let (backup, _) = backup_card_reusing(
+        &target,
+        &world.places.backups,
+        BackupKind::Automatic,
+        &PLENTY,
+    )
+    .unwrap();
+    let guard = Guard::default();
+    let preview = restore::preview(&backup.record_file(), Some(&card), &guard).unwrap();
+    let done = restore::restore_with(&preview, &world.places, &guard, &Closed).unwrap();
+    let previous = done.previous.unwrap();
+    let holds_of = |file: &Path| {
+        survey(&world.places, &[])
+            .into_iter()
+            .find(|u| u.backup.backup_file == file)
+            .unwrap()
+            .holds
+    };
+
+    // Restored from: it stays, whatever the retention.
+    assert_eq!(
+        holds_of(&backup.backup_file),
+        [Hold::RestoredFrom(done.journal.clone())]
+    );
+    assert!(holds_of(&other.backup_file).is_empty());
+    prune(&world.places.backups, &survey(&world.places, &[]), 0);
+    assert!(backup.backup_file.exists());
+
+    // The same change, not finished: both backups it names are held.
+    let finished = fs::read_to_string(&done.journal).unwrap();
+    assert!(finished.contains("\"Published\""), "{finished}");
+    fs::write(
+        &done.journal,
+        finished.replacen("\"Published\"", "\"Publishing\"", 1),
+    )
+    .unwrap();
+    let unfinished = Hold::Unfinished(done.journal.clone());
+    assert!(holds_of(&previous).contains(&unfinished));
+    assert!(holds_of(&backup.backup_file).contains(&unfinished));
+    assert!(holds_of(&other.backup_file).is_empty());
+
+    // A journal that says nothing readable holds every backup.
+    fs::write(&done.journal, "not a journal").unwrap();
+    for file in [&previous, &backup.backup_file, &other.backup_file] {
+        assert_eq!(holds_of(file), [unfinished.clone()], "{}", file.display());
+    }
+    let uses = survey(&world.places, &[]);
+    assert!(prune(&world.places.backups, &uses, 0).is_empty());
+    assert!(delete(&world.places.backups, &uses[0]).is_err());
+}
