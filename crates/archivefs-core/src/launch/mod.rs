@@ -474,8 +474,8 @@ pub use mesen_command::{
     MesenCommandSelection, build_mesen_command_plan,
 };
 pub use mesen_execution::{
-    MesenLaunchPreflightError, MesenLaunchPreflightErrorKind, MesenLaunchRequest,
-    preflight_mesen_launch, spawn_mesen,
+    LaunchedMesenProcess, MesenLaunchPreflightError, MesenLaunchPreflightErrorKind,
+    MesenLaunchRequest, preflight_and_launch_mesen, preflight_mesen_launch, spawn_mesen,
 };
 pub use mgba_command::{
     MGBA_SUPPORTED_PLATFORM_IDS, MgbaCommand, MgbaCommandPlan, MgbaCommandSelection,
@@ -691,6 +691,8 @@ pub mod dolphin_profile_composition;
 
 /// NES/FDS media and firmware launch gates.
 pub mod mesen_nes;
+/// Zipped NES cartridges for native Mesen: native or verified-header route.
+pub mod mesen_nes_zip;
 
 pub mod nkit_readiness;
 

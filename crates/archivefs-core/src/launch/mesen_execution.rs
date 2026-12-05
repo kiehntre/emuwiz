@@ -9,6 +9,7 @@
 use crate::launch::mesen_command::{
     MESEN_DO_NOT_SAVE_SETTINGS, MESEN_SUPPORTED_PLATFORM_IDS, direct_mesen_extension,
 };
+use crate::launch::mesen_nes_zip::{MesenNesCatalogueEvidence, MesenNesRoute};
 use crate::launch::planning::CanonicalIdentityStatus;
 use crate::launch::process_spawn::{
     self, CapturedFileIdentity, PreparedProcessCommand, WatchedProcess,
@@ -89,6 +90,18 @@ pub fn preflight_mesen_launch(
     r: &MesenLaunchRequest,
     roots: &MesenProfileDiscoveryRoots,
     identity: &CanonicalIdentityStatus,
+) -> Result<PreparedProcessCommand, MesenLaunchPreflightError> {
+    preflight(r, roots, identity, None)
+}
+
+/// The checks of [`preflight_mesen_launch`]; `staged` names the route that
+/// prepared an extracted zipped NES file, which decides how that file (never
+/// the ZIP) is held to the media and identity contract.
+fn preflight(
+    r: &MesenLaunchRequest,
+    roots: &MesenProfileDiscoveryRoots,
+    identity: &CanonicalIdentityStatus,
+    staged: Option<&MesenNesRoute>,
 ) -> Result<PreparedProcessCommand, MesenLaunchPreflightError> {
     if !r.selected_content_path.is_absolute() {
         return Err(err(
@@ -201,18 +214,40 @@ pub fn preflight_mesen_launch(
     crate::launch::mesen_nes::validate_mesen_profile_binding(&p, roots, &b.executable)
         .map_err(|e| err(MesenLaunchPreflightErrorKind::ConfigurationChanged, e))?;
     if r.expected_platform_id == "NES" {
-        super::mesen_nes::validate_mesen_nes_media(&r.selected_content_path)
-            .map_err(|e| err(MesenLaunchPreflightErrorKind::ContentFormatUnsupported, e))?;
-        let report = crate::game_identity::inspect_catalogued_game_identity(
-            &r.selected_content_path,
-            Some("NES"),
-        );
-        let (fresh, _) = super::evidence_bridge::canonical_identity_from_game_report(&report);
-        if &fresh != identity {
-            return Err(err(
-                MesenLaunchPreflightErrorKind::IdentityMismatch,
-                "fresh NES/FDS content identity differs from the authorized game",
-            ));
+        // A headerless file is accepted only on the native route, held to
+        // the bound profile's own database; everything else, including a
+        // file built with a catalogue header, to the shared iNES parser.
+        match staged {
+            Some(MesenNesRoute::Native) => {
+                super::mesen_nes_zip::check_native_staged_nes(&r.selected_content_path, &p)
+            }
+            _ => super::mesen_nes::validate_mesen_nes_media(&r.selected_content_path),
+        }
+        .map_err(|e| err(MesenLaunchPreflightErrorKind::ContentFormatUnsupported, e))?;
+        if let Some(MesenNesRoute::VerifiedHeader {
+            headered_sha256, ..
+        }) = staged
+        {
+            // The whole file is the catalogue's; the cartridge data after
+            // the header is the authorized game.
+            super::mesen_nes_zip::check_verified_header_staged_nes(
+                &r.selected_content_path,
+                headered_sha256,
+                &x.game_key,
+            )
+            .map_err(|e| err(MesenLaunchPreflightErrorKind::IdentityMismatch, e))?;
+        } else {
+            let report = crate::game_identity::inspect_catalogued_game_identity(
+                &r.selected_content_path,
+                Some("NES"),
+            );
+            let (fresh, _) = super::evidence_bridge::canonical_identity_from_game_report(&report);
+            if &fresh != identity {
+                return Err(err(
+                    MesenLaunchPreflightErrorKind::IdentityMismatch,
+                    "fresh NES/FDS content identity differs from the authorized game",
+                ));
+            }
         }
         let firmware = super::mesen_nes::inspect_mesen_nes_firmware(&p, &r.selected_content_path);
         if !matches!(
@@ -248,6 +283,198 @@ pub fn preflight_mesen_launch(
         working_directory: None,
     })
 }
+/// A started Mesen, with the private extracted copy of a zipped NES game it
+/// was given. Never signalled by EmuWiz (Mesen ignores SIGTERM anyway): the
+/// person closes Mesen. The copy is removed only after [`Self::poll`] has
+/// seen the process exit; dropped while Mesen still runs, the copy is kept.
+pub struct LaunchedMesenProcess {
+    /// Diagnostic only.
+    pub pid: u32,
+    watched: WatchedProcess,
+    staged: Option<crate::zip_cartridge_stage::StagedCartridge>,
+}
+
+impl Drop for LaunchedMesenProcess {
+    fn drop(&mut self) {
+        // Never delete the copy while Mesen may still be reading it.
+        if self.watched.is_running()
+            && let Some(staged) = self.staged.take()
+        {
+            staged.keep();
+        }
+    }
+}
+
+impl LaunchedMesenProcess {
+    /// Non-blocking; safe every frame. Once the exit is seen, the extracted
+    /// copy (if any) is removed.
+    pub fn poll(&mut self) -> Option<&process_spawn::ProcessExitReport> {
+        if self.watched.poll().is_some() {
+            self.staged = None;
+        }
+        self.watched.poll()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.watched.is_running()
+    }
+
+    pub fn exit_report(&self) -> Option<&process_spawn::ProcessExitReport> {
+        self.watched.exit_report()
+    }
+
+    /// The extracted file Mesen was given, while it is kept.
+    pub fn staged_path(&self) -> Option<&Path> {
+        self.staged.as_ref().map(|staged| staged.path())
+    }
+}
+
+/// Every check, then Mesen. A zipped NES cartridge is first extracted to a
+/// private folder and prepared by its route ([`super::mesen_nes_zip`]);
+/// `catalogue` is asked only for a headerless member. Any other content is
+/// preflighted exactly as [`preflight_mesen_launch`] does.
+pub fn preflight_and_launch_mesen(
+    r: &MesenLaunchRequest,
+    roots: &MesenProfileDiscoveryRoots,
+    identity: &CanonicalIdentityStatus,
+    catalogue: impl FnOnce() -> MesenNesCatalogueEvidence,
+) -> Result<LaunchedMesenProcess, MesenLaunchPreflightError> {
+    let (command, staged) = if is_zipped_nes(r) {
+        let (command, staged) = prepare_zipped_nes(r, roots, identity, catalogue)?;
+        (command, Some(staged))
+    } else {
+        (preflight_mesen_launch(r, roots, identity)?, None)
+    };
+    let watched = spawn_mesen(&command).map_err(|error| {
+        err(
+            MesenLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
+            format!("Mesen could not start: {error}"),
+        )
+    })?;
+    Ok(LaunchedMesenProcess {
+        pid: watched.pid,
+        watched,
+        staged,
+    })
+}
+
+fn is_zipped_nes(r: &MesenLaunchRequest) -> bool {
+    r.expected_platform_id == "NES"
+        && crate::zip_cartridge_stage::is_zipped_cartridge_request(&r.selected_content_path, "NES")
+}
+
+/// Extracts the single NES member, re-derives its identity, chooses the
+/// route, builds the verified-header file when that is the route, and
+/// preflights the extracted file.
+fn prepare_zipped_nes(
+    r: &MesenLaunchRequest,
+    roots: &MesenProfileDiscoveryRoots,
+    identity: &CanonicalIdentityStatus,
+    catalogue: impl FnOnce() -> MesenNesCatalogueEvidence,
+) -> Result<
+    (
+        PreparedProcessCommand,
+        crate::zip_cartridge_stage::StagedCartridge,
+    ),
+    MesenLaunchPreflightError,
+> {
+    use MesenLaunchPreflightErrorKind as K;
+    if !r.selected_content_path.is_absolute() {
+        return Err(err(
+            K::ContentPathNotAbsolute,
+            "selected content must be absolute",
+        ));
+    }
+    if file(&r.selected_content_path)? != r.content_identity {
+        return Err(err(
+            K::ContentChangedBeforeSpawn,
+            "content changed since authorization",
+        ));
+    }
+    match identity {
+        CanonicalIdentityStatus::Resolved(x)
+            if x.platform_id == "NES" && x.game_key == r.expected_game_key => {}
+        CanonicalIdentityStatus::Unknown => {
+            return Err(err(K::IdentityUnresolved, "identity unresolved"));
+        }
+        _ => {
+            return Err(err(
+                K::IdentityMismatch,
+                "identity changed since authorization",
+            ));
+        }
+    }
+    let profile = discover_mesen_profiles(roots)
+        .profiles
+        .into_iter()
+        .find(|p| p.profile_id == r.profile_id)
+        .ok_or_else(|| err(K::ProfileNotFound, "Mesen profile was not rediscovered"))?;
+    let staged = crate::zip_cartridge_stage::stage_zip_cartridge_for_launch_checked(
+        &r.selected_content_path,
+        "NES",
+        |_| true,
+    )
+    .map_err(|error| {
+        err(
+            K::ContentFormatUnsupported,
+            match error {
+                crate::zip_cartridge_stage::StageZipError::Refused(why) => why,
+                _ => "the game inside this archive could not be extracted".into(),
+            },
+        )
+    })?;
+    // The member itself, as extracted, must be the authorized game before
+    // anything is decided or written.
+    let report = crate::game_identity::inspect_catalogued_game_identity(staged.path(), Some("NES"));
+    if &super::evidence_bridge::canonical_identity_from_game_report(&report).0 != identity {
+        return Err(err(
+            K::IdentityMismatch,
+            "the game inside this archive differs from the authorized game",
+        ));
+    }
+    let member = super::mesen_nes::read(staged.path(), super::mesen_nes_zip::MAX_STAGED_NES_BYTES)
+        .map_err(|e| err(K::ContentFormatUnsupported, e))?;
+    let route = if member.starts_with(b"NES\x1a") {
+        MesenNesRoute::AsStored
+    } else {
+        let evidence = catalogue();
+        let dat = evidence
+            .headered_catalogue
+            .as_ref()
+            .map(super::mesen_nes_zip::load_headered_nes_dat)
+            .transpose()
+            .map_err(|e| err(K::ContentFormatUnsupported, e))?;
+        let db = super::mesen_nes_zip::read_mesen_nes_db(&profile).ok();
+        super::mesen_nes_zip::decide_mesen_nes_route(
+            &member,
+            db.as_ref(),
+            dat.as_ref(),
+            evidence.library_verified,
+        )
+        .map_err(|e| err(K::ContentFormatUnsupported, e))?
+    };
+    if let MesenNesRoute::VerifiedHeader {
+        header,
+        headered_sha256,
+    } = &route
+    {
+        super::mesen_nes_zip::write_verified_header(
+            staged.path(),
+            &member,
+            header,
+            headered_sha256,
+        )
+        .map_err(|e| err(K::ContentFormatUnsupported, e))?;
+    }
+    let staged_request = MesenLaunchRequest {
+        selected_content_path: staged.path().to_path_buf(),
+        content_identity: file(staged.path())?,
+        ..r.clone()
+    };
+    let command = preflight(&staged_request, roots, identity, Some(&route))?;
+    Ok((command, staged))
+}
+
 /// Starts the preflighted command with [`mesen_launch_environment`] set on
 /// the child only.
 pub fn spawn_mesen(command: &PreparedProcessCommand) -> std::io::Result<WatchedProcess> {

@@ -24,7 +24,7 @@ pub struct MesenNesReadiness {
     pub firmware_sha256: Option<String>,
     pub detail: String,
 }
-fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     let safe = open_bounded_read(path, &TrustedRoots::none()).map_err(|e| e.detail())?;
     if safe.len() > limit as u64 {
         return Err("file exceeds inspection bound".into());
