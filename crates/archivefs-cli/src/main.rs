@@ -11384,3 +11384,5 @@ mod test_environment_isolation {
         assert!(home.starts_with(root), "{home:?} escapes {root:?}");
     }
 }
+
+// CodeQL GitLab proof of concept 2026-12-05 (test PR, not for merge).
