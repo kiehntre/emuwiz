@@ -830,8 +830,9 @@ fn inspect_and_capture_content_identity(
             format!("{}: {io_error}", path.display()),
         )
     })?;
-    if metadata.file_type().is_symlink() {
-        // A library link: the game is read through it (never written), and
+    if metadata.file_type().is_symlink() || crate::scan_links::runs_through_link(path) {
+        // A library link (the file, or a followed folder above it): the game
+        // is read through it (never written), and
         // the identity bound is the opened target's, so the re-check before
         // spawn compares the game's bytes, not the link. The emulator is
         // still given the link path, so saves are named after it.
@@ -873,7 +874,7 @@ fn fresh_identity_status(
     // catalogue boundary" its own doc comment requires, not a filename
     // guess - the platform hint here is the caller's already-approved
     // identity, never derived from this path's name or extension.
-    let report = if fs::symlink_metadata(content_path).is_ok_and(|m| m.file_type().is_symlink()) {
+    let report = if crate::scan_links::runs_through_link(content_path) {
         crate::game_identity::inspect_catalogued_game_identity_in_roots(
             content_path,
             Some(&request.expected_platform_id),

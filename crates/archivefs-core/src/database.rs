@@ -12008,12 +12008,12 @@ fn persist_one_folder(
                     directory,
                 )
                 .is_present()
-                    || (!directory
-                        && crate::catalogue_health::owned_file_link(
-                            owner_root,
-                            owner_identity,
-                            &archive.path,
-                        ))
+                    || crate::catalogue_health::owned_link_row(
+                        owner_root,
+                        owner_identity,
+                        &archive.path,
+                        directory,
+                    )
             }
         {
             return Err(ArchiveFsError::Database(

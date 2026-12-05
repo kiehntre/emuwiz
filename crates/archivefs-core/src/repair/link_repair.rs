@@ -37,8 +37,12 @@ use crate::safe_read::TrustedRoots;
 pub const HELD_LINK_PREFIX: &str = ".emuwiz-held-link.";
 
 /// Whether a file name is a link held by a remove or retarget.
+///
+/// Also true for the hidden Undo tombstones the shared rename executor leaves
+/// when it rolls back a created link (`.emuwiz-undone-<dev>-<ino>`): a
+/// tombstone that could not be retired is never listed as a game either.
 pub fn is_held_link_name(name: &str) -> bool {
-    name.starts_with(HELD_LINK_PREFIX)
+    name.starts_with(HELD_LINK_PREFIX) || name.starts_with(".emuwiz-undone-")
 }
 
 /// One requested change: retarget `link` at `new_target`, or remove it.
@@ -254,7 +258,14 @@ fn run(
 fn roll_back(transaction: &mut RenameTransaction, journal_dir: &Path) -> Result<(), String> {
     let outcome = rollback_transaction(transaction, journal_dir, &AtomicBool::new(false))?;
     match outcome.result {
-        RollbackResult::FullyRolledBack => Ok(()),
+        RollbackResult::FullyRolledBack => {
+            // Undo of a created link renames it to a hidden tombstone rather
+            // than unlinking by name; retire those through the existing,
+            // proof-checked route. One that cannot be proved stays hidden
+            // (the scanner skips it) and does not undo the rollback.
+            crate::dat::rom_organisation::tombstones::retire_link_tombstones(transaction);
+            Ok(())
+        }
         other => Err(format!("rollback incomplete: {other:?}")),
     }
 }

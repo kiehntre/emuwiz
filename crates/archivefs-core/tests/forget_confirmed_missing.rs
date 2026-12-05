@@ -545,12 +545,24 @@ fn a_proven_duplicate_is_forgotten_with_its_receipt_and_undo_restores_it() {
 #[test]
 fn a_proven_duplicate_carrying_a_manual_choice_is_kept_for_review() {
     let (f, gone, now) = moved();
-    f.sql()
+    // The fixture's zip has no detected system, so it may carry no assignment
+    // row: make the manual choice exist either way.
+    let changed = f
+        .sql()
         .execute(
             "UPDATE platform_assignments SET source='manual' WHERE archive_id=?1",
             [gone],
         )
         .unwrap();
+    if changed == 0 {
+        f.sql()
+            .execute(
+                "INSERT INTO platform_assignments(archive_id, platform, source, is_current, assigned_at) \
+                 VALUES (?1, 'snes', 'manual', 1, '2026-12-04T00:00:00Z')",
+                [gone],
+            )
+            .unwrap();
+    }
     let plan =
         f.db.preview_forget_missing_with_proven_duplicates(&f.roots, proof(gone, now))
             .unwrap();

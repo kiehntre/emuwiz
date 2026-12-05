@@ -6308,6 +6308,16 @@ pub struct ArchiveStatus {
     pub state: MountState,
 }
 
+/// What following one link during a scan gave.
+enum Followed {
+    /// A file link: the stored target text and the real file.
+    File(PathBuf, PathBuf),
+    /// A folder link to walk.
+    Folder(scan_links::FolderWalk),
+    /// Not followed (a diagnostic says why).
+    No,
+}
+
 pub struct ArchiveScanner<'a> {
     config: &'a Config,
     /// Nested mounts whose cached observations may be reused (see
@@ -6320,6 +6330,12 @@ pub struct ArchiveScanner<'a> {
     /// Follows game-file links (see [`scan_links`]); shared by the whole scan
     /// so each remote mount is checked at most once.
     links: std::sync::Mutex<scan_links::LinkResolver>,
+    /// Whether links to folders are followed (see
+    /// [`scan_links::ScanLinkSettings`]).
+    follow_folder_links: bool,
+    /// Folders followed through a link in this scan, by device and inode,
+    /// with the link that was followed: one folder is walked once.
+    followed_folders: std::sync::Mutex<HashMap<(u64, u64), PathBuf>>,
 }
 
 // v2 records that stable direct-media classifications are reusable under the
@@ -6659,7 +6675,15 @@ impl<'a> ArchiveScanner<'a> {
             trusted_nested_areas: Vec::new(),
             listed_discs: HashMap::new(),
             links: std::sync::Mutex::new(scan_links::LinkResolver::live(None)),
+            follow_folder_links: scan_links::ScanLinkSettings::load().follow_folder_links,
+            followed_folders: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Follows links to folders (or not), overriding the saved setting.
+    pub fn with_folder_links(mut self, follow: bool) -> Self {
+        self.follow_folder_links = follow;
+        self
     }
 
     /// The bounded availability check used before a link is followed into a
@@ -6837,9 +6861,15 @@ impl<'a> ArchiveScanner<'a> {
         let root_mount = catalogue_health::directory_mount(source)
             .map(|mount| mount.mount_id)
             .map_err(|error| ArchiveFsError::io(source.to_path_buf(), error))?;
-        let mut directories = vec![(source.to_path_buf(), 0_usize, root_mount, None::<usize>)];
+        let mut directories = vec![(
+            source.to_path_buf(),
+            0_usize,
+            root_mount,
+            None::<usize>,
+            None::<std::sync::Arc<scan_links::FolderWalk>>,
+        )];
         let untrusted_fingerprints = HashMap::new();
-        while let Some((directory, depth, parent_mount, mut area)) = directories.pop() {
+        while let Some((directory, depth, parent_mount, mut area, walk)) = directories.pop() {
             discovery.timings.directories_visited += 1;
             let traversal_started = Instant::now();
             let before = match fs::symlink_metadata(&directory) {
@@ -6879,6 +6909,19 @@ impl<'a> ArchiveScanner<'a> {
                     continue;
                 }
             };
+            if depth > 0 && directory_mount.mount_id != parent_mount && walk.is_some() {
+                // A further filesystem inside a followed folder link is not
+                // walked (its ownership would have no root of its own).
+                discovery.record_error_in(
+                    area,
+                    directory.clone(),
+                    format!(
+                        "a separate drive inside a followed folder link is not scanned: {}",
+                        directory.display()
+                    ),
+                );
+                continue;
+            }
             if depth > 0 && directory_mount.mount_id != parent_mount {
                 discovery
                     .nested_boundaries
@@ -6921,6 +6964,10 @@ impl<'a> ArchiveScanner<'a> {
                 {
                     &untrusted_fingerprints
                 }
+                // Inside a followed folder the cache is trusted by the same
+                // rule as a plain folder (name, size and time to the
+                // nanosecond), except on a FUSE or network mount.
+                _ if walk.as_ref().is_some_and(|walk| walk.remote) => &untrusted_fingerprints,
                 _ => fingerprints,
             };
             let directory_device = directory_mount.mount_id;
@@ -6951,7 +6998,12 @@ impl<'a> ArchiveScanner<'a> {
                     }
                 };
                 let candidate_started = Instant::now();
-                let path = entry.path();
+                // Inside a followed folder link, the real entry is read and
+                // the game is listed under the link.
+                let real_path = entry.path();
+                let path = walk
+                    .as_ref()
+                    .map_or_else(|| real_path.clone(), |walk| walk.alias(&real_path));
                 let file_type = match entry.file_type() {
                     Ok(file_type) => file_type,
                     Err(error) => {
@@ -6972,9 +7024,32 @@ impl<'a> ArchiveScanner<'a> {
                 }
                 let mut linked = None;
                 if file_type.is_symlink() {
-                    match self.follow_link(&path, &mut discovery.links) {
-                        Some(row) => linked = Some(row),
-                        None => continue,
+                    match self.follow_link(&real_path, &path, &mut discovery.links) {
+                        Followed::File(stored, target) => linked = Some((stored, target)),
+                        Followed::Folder(folder) => {
+                            if depth >= MAX_SCAN_DEPTH {
+                                discovery.record_error_in(area, path.clone(), format!("source scan exceeded the {MAX_SCAN_DEPTH} directory depth limit at {}", path.display()));
+                                continue;
+                            }
+                            let mount = catalogue_health::directory_mount(&folder.target)
+                                .map(|mount| mount.mount_id)
+                                .unwrap_or(directory_device);
+                            child_directories.push((
+                                folder.target.clone(),
+                                depth + 1,
+                                mount,
+                                None,
+                                Some(std::sync::Arc::new(folder)),
+                            ));
+                            continue;
+                        }
+                        Followed::No => continue,
+                    }
+                } else if let Some(walk) = &walk {
+                    // A plain file inside a followed folder: its real path is
+                    // what the library row leads to.
+                    if file_type.is_file() {
+                        linked = Some((walk.stored_target.clone(), real_path.clone()));
                     }
                 }
                 let is_file = file_type.is_file() || linked.is_some();
@@ -6988,7 +7063,7 @@ impl<'a> ArchiveScanner<'a> {
                         // A link can be pointed at another file of the same
                         // size and time, which the stat envelope cannot show,
                         // so a linked file is always inspected afresh.
-                        if linked.is_some() {
+                        if file_type.is_symlink() {
                             &untrusted_fingerprints
                         } else {
                             fingerprints
@@ -7027,7 +7102,13 @@ impl<'a> ArchiveScanner<'a> {
                         discovery.record_error_in(area, path.clone(), format!("source scan exceeded the {MAX_SCAN_DEPTH} directory depth limit at {}", path.display()));
                         continue;
                     }
-                    child_directories.push((path, depth + 1, directory_device, area));
+                    child_directories.push((
+                        real_path,
+                        depth + 1,
+                        directory_device,
+                        area,
+                        walk.clone(),
+                    ));
                 } else if let Some(archive) = candidate {
                     if archive.identity.size_bytes.is_none() {
                         discovery.record_error_in(
@@ -7242,39 +7323,120 @@ impl<'a> ArchiveScanner<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    /// Follows a link met in a source folder. Returns its stored text and
-    /// resolved target when it leads to a regular file; otherwise records
-    /// why in `diagnostics` and returns `None`.
+    /// Follows the link at `real` (listed as `alias`). A file link gives the
+    /// row's target; a folder link, when following them is on and its games
+    /// are not already listed, gives the folder to walk. Anything else is
+    /// recorded as a diagnostic and never becomes a row.
     fn follow_link(
         &self,
-        link: &Path,
+        real: &Path,
+        alias: &Path,
         diagnostics: &mut Vec<scan_links::LinkDiagnostic>,
-    ) -> Option<(PathBuf, PathBuf)> {
-        let stored_target = fs::read_link(link).unwrap_or_default();
-        let outcome = {
+    ) -> Followed {
+        let stored_target = fs::read_link(real).unwrap_or_default();
+        let resolved = {
             let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
-            match links.resolve(link) {
-                Ok(resolved) if resolved.metadata.is_file() => {
-                    return Some((stored_target, resolved.target));
-                }
-                Ok(resolved) if resolved.metadata.is_dir() => {
+            links.resolve(real)
+        };
+        let outcome = match resolved {
+            Ok(resolved) if resolved.metadata.is_file() => {
+                return Followed::File(stored_target, resolved.target);
+            }
+            Ok(resolved) if resolved.metadata.is_dir() => {
+                if !self.follow_folder_links {
                     scan_links::LinkOutcome::LinkedFolder {
                         target: resolved.target,
                     }
+                } else {
+                    match self.folder_to_follow(real, alias, &resolved) {
+                        None => {
+                            diagnostics.push(scan_links::LinkDiagnostic {
+                                link: alias.to_path_buf(),
+                                stored_target: stored_target.clone(),
+                                outcome: scan_links::LinkOutcome::FollowedFolder {
+                                    target: resolved.target.clone(),
+                                },
+                            });
+                            let remote = self
+                                .links
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_remote(&resolved.target);
+                            return Followed::Folder(scan_links::FolderWalk {
+                                link: alias.to_path_buf(),
+                                stored_target,
+                                target: resolved.target,
+                                remote,
+                            });
+                        }
+                        Some(outcome) => outcome,
+                    }
                 }
-                Ok(resolved) => scan_links::LinkOutcome::NotAFile {
-                    target: resolved.target,
-                },
-                Err(cause) => scan_links::LinkOutcome::Broken { cause },
             }
+            Ok(resolved) => scan_links::LinkOutcome::NotAFile {
+                target: resolved.target,
+            },
+            Err(cause) => scan_links::LinkOutcome::Broken { cause },
         };
-        debug!("link not followed: {} ({outcome:?})", link.display());
+        debug!("link not followed: {} ({outcome:?})", alias.display());
         diagnostics.push(scan_links::LinkDiagnostic {
-            link: link.to_path_buf(),
+            link: alias.to_path_buf(),
             stored_target,
             outcome,
         });
+        Followed::No
+    }
+
+    /// Why a folder link must not be walked, or `None` to walk it: its folder
+    /// is, holds or is inside a configured source folder (its games are listed
+    /// from there); the link sits inside the folder it leads to (a loop); or
+    /// this scan already walked the same folder through another link.
+    fn folder_to_follow(
+        &self,
+        real: &Path,
+        alias: &Path,
+        resolved: &scan_links::Resolved,
+    ) -> Option<scan_links::LinkOutcome> {
+        use std::os::unix::fs::MetadataExt;
+        let target = &resolved.target;
+        let sources: Vec<PathBuf> = {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            self.config
+                .source_folders
+                .iter()
+                .filter_map(|source| links.resolve_path(source))
+                .collect()
+        };
+        if sources
+            .iter()
+            .any(|source| target.starts_with(source) || source.starts_with(target))
+        {
+            return Some(scan_links::LinkOutcome::FolderAlreadyListed {
+                target: target.clone(),
+                kept: None,
+            });
+        }
+        let real_parent = {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            real.parent().and_then(|parent| links.resolve_path(parent))
+        };
+        if real_parent.is_none_or(|parent| parent.starts_with(target)) {
+            return Some(scan_links::LinkOutcome::Broken {
+                cause: scan_links::BrokenLinkCause::Loop,
+            });
+        }
+        let key = (resolved.metadata.dev(), resolved.metadata.ino());
+        let mut followed = self
+            .followed_folders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(kept) = followed.get(&key) {
+            return Some(scan_links::LinkOutcome::FolderAlreadyListed {
+                target: target.clone(),
+                kept: Some(kept.clone()),
+            });
+        }
+        followed.insert(key, alias.to_path_buf());
         None
     }
 
@@ -7698,12 +7860,31 @@ pub(crate) fn revalidate_archive_within(
                 archive.identity.source_root.display()
             ))
         })?;
-    let metadata = root.metadata(&archive.path).map_err(|error| {
-        ArchiveFsError::Scanner(format!(
-            "archive path unsafe after scan: {}: {error}",
-            archive.path.display()
-        ))
-    })?;
+    let metadata = match root.metadata(&archive.path) {
+        Ok(metadata) if !metadata.file_type().is_symlink() => metadata,
+        // A row reached through library links (a file link, or a game in a
+        // followed folder link): every link checked again, the real object's
+        // metadata compared below exactly as for a plain file.
+        outcome => {
+            let mut links = scan_links::LinkResolver::live(None);
+            links.trust_mount_of(owner);
+            root.linked_metadata(
+                &archive.path,
+                &mut links,
+                catalogue_health::LINKED_ROOT_BUDGET,
+            )
+            .ok_or_else(|| {
+                ArchiveFsError::Scanner(format!(
+                    "archive path unsafe after scan: {}: {}",
+                    archive.path.display(),
+                    outcome.err().map_or_else(
+                        || "a link on the way cannot be followed safely".to_string(),
+                        |error| error.to_string()
+                    )
+                ))
+            })?
+        }
+    };
     let identity = filesystem_identity(&metadata);
     let expected_shape = if matches!(
         archive.kind,

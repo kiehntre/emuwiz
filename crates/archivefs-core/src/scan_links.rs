@@ -56,9 +56,22 @@ pub enum LinkOutcome {
     Broken {
         cause: BrokenLinkCause,
     },
-    /// The link leads to a folder. Linked folders are not followed.
+    /// The link leads to a folder that was not followed: following folder
+    /// links is switched off (see [`ScanLinkSettings`]).
     LinkedFolder {
         target: PathBuf,
+    },
+    /// The link leads to a folder that was followed: its games are listed at
+    /// paths under the link, read from `target`.
+    FollowedFolder {
+        target: PathBuf,
+    },
+    /// A folder link that was not followed because its games are already
+    /// listed: its folder is (or holds, or is inside) a configured source
+    /// folder or a folder this scan already followed through `kept`.
+    FolderAlreadyListed {
+        target: PathBuf,
+        kept: Option<PathBuf>,
     },
     /// The link leads to something that is neither a file nor a folder.
     NotAFile {
@@ -647,9 +660,100 @@ pub fn linked_game_binding(path: &Path) -> Result<TargetBinding, String> {
         .map_err(|refusal| format!("linked game file cannot be used: {}", refusal.detail()))
 }
 
+/// Whether any component of `path` (the file itself or a folder above it)
+/// is a symbolic link: a row reached through a file link or a followed
+/// folder link. Such rows are read through [`game_file_target`] /
+/// [`linked_game_binding`], which resolve every component.
+pub fn runs_through_link(path: &Path) -> bool {
+    path.ancestors()
+        .take_while(|ancestor| ancestor.parent().is_some())
+        .any(is_link)
+}
+
 /// Whether `path` itself is a symbolic link (not followed).
 pub fn is_link(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+/// Scanning options for links, kept in `scan_links.toml` in EmuWiz's config
+/// folder (`follow_folder_links = true`). A missing or unreadable file means
+/// the defaults: file links are always followed; folder links are followed
+/// only when switched on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanLinkSettings {
+    pub follow_folder_links: bool,
+}
+
+impl ScanLinkSettings {
+    pub const FILE: &'static str = "scan_links.toml";
+
+    pub fn load() -> Self {
+        crate::app_dirs::config_path(Self::FILE)
+            .ok()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .map(|text| Self::parse(&text))
+            .unwrap_or_default()
+    }
+
+    /// Reads `follow_folder_links = true|false`; anything else is ignored.
+    pub fn parse(text: &str) -> Self {
+        let mut settings = Self::default();
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if let Some((key, value)) = line.split_once('=')
+                && key.trim() == "follow_folder_links"
+            {
+                settings.follow_folder_links = value.trim() == "true";
+            }
+        }
+        settings
+    }
+
+    /// Writes the settings (owner-only file, replaced atomically).
+    pub fn save(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = crate::app_dirs::config_path(Self::FILE)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let temp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        writeln!(
+            file,
+            "# Follow links to game folders while scanning (their games are listed\n\
+             # under the link; removing the link never touches the folder).\n\
+             follow_folder_links = {}",
+            self.follow_folder_links
+        )?;
+        file.sync_all()?;
+        fs::rename(&temp, &path)
+    }
+}
+
+/// A followed folder link being walked: its games are read from `target` and
+/// listed under `link`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderWalk {
+    pub link: PathBuf,
+    pub stored_target: PathBuf,
+    pub target: PathBuf,
+    /// The folder is on a FUSE or network mount: its files are always
+    /// inspected afresh (inodes and times there are not reliable).
+    pub remote: bool,
+}
+
+impl FolderWalk {
+    /// The library path of a real path under the walked folder.
+    pub fn alias(&self, real: &Path) -> PathBuf {
+        match real.strip_prefix(&self.target) {
+            Ok(rest) if rest.as_os_str().is_empty() => self.link.clone(),
+            Ok(rest) => self.link.join(rest),
+            Err(_) => real.to_path_buf(),
+        }
+    }
 }
 
 /// One link that became (or would become) a library row, for the

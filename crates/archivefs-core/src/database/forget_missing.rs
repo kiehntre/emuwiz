@@ -714,7 +714,7 @@ impl Database {
                 .query_row(sql, [id], |r| r.get(0))
                 .map_err(|e| db_error("read kept state", e))?;
             if n > 0 {
-                kept.push(*what);
+                kept.push(what);
             }
         }
         Ok(kept)

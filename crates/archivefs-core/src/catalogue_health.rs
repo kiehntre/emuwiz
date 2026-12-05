@@ -19,7 +19,8 @@ pub(crate) use nested_area::{LiveArea, NestedBoundaryRecord, open_area, stable_i
 #[cfg(test)]
 pub(crate) use path_probe::test_mounts;
 pub(crate) use path_probe::{
-    BoundRoot, NestedState, directory_filesystem_type, directory_mount, mount_ids_are_unique,
+    BoundRoot, LINKED_ROOT_BUDGET, NestedState, directory_filesystem_type, directory_mount,
+    mount_ids_are_unique,
 };
 
 use serde::{Deserialize, Serialize};
@@ -315,23 +316,29 @@ pub(crate) fn observe_owned(
     bound.probe(path, directory)
 }
 
-/// A library row reached through a file link: the link itself sits inside
-/// the owned root with no linked folder on the way (the same strict lookup as
-/// for a plain file), and it leads to a regular file. The target is described
-/// by the scanner, which followed the link through [`crate::scan_links`].
-pub(crate) fn owned_file_link(root: &Path, identity: Option<(u64, u64)>, path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
+/// A library row reached through library links: a file link, or a game
+/// inside a followed folder link. Every link on the way is checked by
+/// [`path_probe::BoundRoot::probe_row`] (the link object reached with the strict
+/// owned lookup, remote storage only through the resolver's checks) and the
+/// real object must be the expected kind.
+pub(crate) fn owned_link_row(
+    root: &Path,
+    identity: Option<(u64, u64)>,
+    path: &Path,
+    directory: bool,
+) -> bool {
     if !path.starts_with(root) || path == root {
         return false;
     }
-    if parent != root && !observe_owned(root, identity, parent, true).is_present() {
+    let Some(bound) = path_probe::BoundRoot::open(root) else {
+        return false;
+    };
+    if Some(bound.identity) != identity {
         return false;
     }
-    observe_owned(root, identity, path, false).probe == FsProbe::Symlink
-        && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-        && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+    let mut links = crate::scan_links::LinkResolver::live(None);
+    links.trust_mount_of(root);
+    bound.probe_row(path, directory, &mut links).is_present()
 }
 
 impl PathObservation {
