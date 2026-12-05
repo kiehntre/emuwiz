@@ -428,6 +428,13 @@ fn discs_grouped_by_hand_are_confirmed_by_you_get_a_playlist_and_can_be_removed(
     // It is kept, not deleted: the player confirms again or removes it.
     assert_eq!(confirmations(&database_path), [order.to_vec()]);
 
+    // A disc whose track no longer fits its sheet cannot be confirmed.
+    let refused =
+        crate::gui_v2::confirm_as_the_page_does(&database_path, &catalogues, &order).unwrap_err();
+    assert!(refused.contains("incomplete or unsafe"), "{refused}");
+    assert_eq!(confirmations(&database_path), [order.to_vec()]);
+    // The track is put back with its right content.
+    std::fs::write(&track, &original).unwrap();
     // Confirm again with the file as it is now, then Remove confirmation.
     crate::gui_v2::confirm_as_the_page_does(&database_path, &catalogues, &order).unwrap();
     assert_eq!(shown().sets.len(), 1);
