@@ -328,7 +328,7 @@ fn discovery_refuses_what_it_cannot_compare_and_skips_shapes_too_small() {
         )
         .is_err()
     );
-    assert!(discovery::search(&[a.clone()], &[Clue::Is(1)], &Shape::ALL, 9).is_err());
+    assert!(discovery::search(std::slice::from_ref(&a), &[Clue::Is(1)], &Shape::ALL, 9).is_err());
     let c = Sample {
         name: "c".into(),
         bytes: save(1, 301, false),

@@ -21,7 +21,7 @@
 //! constant fits them all.
 
 use super::{
-    Algorithm, ByteOrder, ENCLOSING_WINDOW, Finish, FoundChecksum, MIN_COVERED, Span,
+    Algorithm, ByteOrder, ENCLOSING_WINDOW, Finish, FoundChecksum, Hit, MIN_COVERED, Span,
     TemplateChecksum, Totals, found, holds_data, shape, word,
 };
 use std::collections::HashMap;
@@ -382,15 +382,12 @@ const PAIRS: usize = 2;
 /// start for `before`, the end otherwise.
 struct Hits {
     before: bool,
-    list: Vec<(Range<usize>, Option<Range<usize>>)>,
+    list: Vec<Hit>,
 }
 
 /// Groups hits whose free edges no copy tells apart, widest first in each,
 /// with the span the edge may lie in.
-fn groups(
-    shared: &Shared,
-    hits: Hits,
-) -> Vec<(Vec<(Range<usize>, Option<Range<usize>>)>, Option<Span>)> {
+fn groups(shared: &Shared, hits: Hits) -> Vec<(Vec<Hit>, Option<Span>)> {
     let edge = |covered: &Range<usize>| {
         if hits.before {
             covered.start
@@ -400,7 +397,7 @@ fn groups(
     };
     let mut list = hits.list;
     list.sort_by_key(|(covered, _)| (covered.start, covered.end));
-    let mut out: Vec<Vec<(Range<usize>, Option<Range<usize>>)>> = Vec::new();
+    let mut out: Vec<Vec<Hit>> = Vec::new();
     for hit in list {
         match out.last_mut() {
             Some(group)
@@ -513,10 +510,12 @@ pub(super) fn find_sums(
         .collect();
     // Per compared pair: the running difference (or exclusive-or) of the two
     // copies, and where each value occurs.
-    let mut tables: HashMap<(usize, usize), (Vec<u64>, HashMap<u64, Vec<usize>>)> = HashMap::new();
+    // Per (start, word size): the running totals, and where each occurs.
+    type Table = (Vec<u64>, HashMap<u64, Vec<usize>>);
+    let mut tables: HashMap<(usize, usize), Table> = HashMap::new();
     let mut out = Vec::new();
     for &at in places {
-        if at % word_size != 0 || (at + width) % word_size != 0 {
+        if !at.is_multiple_of(word_size) || !(at + width).is_multiple_of(word_size) {
             continue;
         }
         let users = shared.users(at, width, order);
@@ -753,8 +752,9 @@ pub(super) fn find_crcs(
                     shared.follow_budget -= last - after;
                     let mut r = 0u64;
                     let mut list = Vec::new();
-                    for e in after..last {
-                        r = lin.feed(r, copies[a][e] ^ copies[b][e]);
+                    let pairs = copies[a][after..last].iter().zip(&copies[b][after..last]);
+                    for (e, (x, y)) in (after..last).zip(pairs) {
+                        r = lin.feed(r, x ^ y);
                         if r == need && e + 1 >= after + MIN_COVERED {
                             list.push((after..e + 1, None));
                         }

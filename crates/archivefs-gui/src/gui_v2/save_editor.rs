@@ -969,7 +969,7 @@ fn confirm_template(
         if let Some(game) = game
             && action_button(
                 ui,
-                &format!("Use it and link it to {game}"),
+                format!("Use it and link it to {game}"),
                 ActionStyle::Secondary,
                 idle,
             )

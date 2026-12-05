@@ -898,7 +898,7 @@ fn checksums(ui: &mut egui::Ui, creator: &mut Creator) {
             } else {
                 status_badge(
                     ui,
-                    &format!("Matches {matching} of {} copies", creator.copies.len()),
+                    format!("Matches {matching} of {} copies", creator.copies.len()),
                     StatusTone::Warning,
                 );
             }

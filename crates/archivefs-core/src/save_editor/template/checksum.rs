@@ -25,6 +25,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ops::Range;
 
+/// Bytes a checksum covers, and the bytes inside them counted as zero (the
+/// checksum itself, when it is kept inside what it covers).
+pub(super) type Hit = (Range<usize>, Option<Range<usize>>);
+
+/// A covered range, its zero gap, and where the repeat it belongs to was
+/// seen to hold its marker.
+type Settled = (Range<usize>, Option<Range<usize>>, Option<Span>);
+
 /// Checksums one template may describe.
 pub const MAX_CHECKSUMS: usize = 16;
 /// Save slots one checksum may be repeated for.
@@ -611,7 +619,7 @@ impl TemplateChecksum {
             ));
         }
         let word = self.algorithm.word() as u64;
-        if (self.end - self.start) % word != 0 {
+        if !(self.end - self.start).is_multiple_of(word) {
             return refuse(format!(
                 "checksum “{name}” adds up {word}-byte words, so it must cover a whole number \
                  of them"
@@ -1104,13 +1112,9 @@ fn find_sum(
                     finish.apply(totals.value(algorithm, covered, zero), mask) == *stored
                 })
             };
-            let mut tried: Vec<(
-                Form,
-                Vec<usize>,
-                Box<dyn Fn(usize) -> (Range<usize>, Option<Range<usize>>)>,
-            )> = Vec::new();
+            let mut tried: Vec<(Form, Vec<usize>, Box<dyn Fn(usize) -> Hit>)> = Vec::new();
             // Before: [s, at).
-            if at % word_size == 0 && at >= MIN_COVERED {
+            if at.is_multiple_of(word_size) && at >= MIN_COVERED {
                 let starts: Vec<usize> = if free_ranges {
                     lookup(totals[key].sum[at / word_size].wrapping_sub(target))
                         .iter()
@@ -1124,7 +1128,7 @@ fn find_sum(
             }
             // After: [at + width, e).
             let after = at + width;
-            if after % word_size == 0 && after + MIN_COVERED <= end {
+            if after.is_multiple_of(word_size) && after + MIN_COVERED <= end {
                 let ends: Vec<usize> = if free_ranges {
                     lookup(totals[key].sum[after / word_size].wrapping_add(target))
                         .iter()
@@ -1137,7 +1141,7 @@ fn find_sum(
                 tried.push((Form::After, ends, Box::new(move |e| (after..e, None))));
             }
             // Around, counting itself as zero: [s, e) with s close before.
-            if at % word_size == 0 && after % word_size == 0 {
+            if at.is_multiple_of(word_size) && after.is_multiple_of(word_size) {
                 let own = totals[key].sum(&place);
                 let mut pairs = Vec::new();
                 let starts: Vec<usize> = if free_ranges {
@@ -1178,9 +1182,9 @@ fn find_sum(
                 ));
             }
             for (form, keys, range_of) in tried {
-                let mut hits: Vec<(Range<usize>, Option<Range<usize>>)> = keys
+                let mut hits: Vec<Hit> = keys
                     .into_iter()
-                    .map(|key| range_of(key))
+                    .map(range_of)
                     .filter(|(covered, zero)| {
                         agrees(covered, zero.as_ref())
                             && shape(algorithm, order, finish, at, covered.clone(), zero.clone())
@@ -1210,11 +1214,7 @@ fn find_sum(
 /// Hits whose free edge differs only across bytes blank in every copy
 /// describe the same checksum: one candidate each, widest range, with the
 /// span its edge could lie in.
-fn blank_runs(
-    totals: &[Totals],
-    form: Form,
-    hits: Vec<(Range<usize>, Option<Range<usize>>)>,
-) -> Vec<(Range<usize>, Option<Range<usize>>, Option<Span>)> {
+fn blank_runs(totals: &[Totals], form: Form, hits: Vec<Hit>) -> Vec<Settled> {
     let edge = |covered: &Range<usize>| match form {
         Form::Before => covered.start,
         Form::After | Form::Around => covered.end,
@@ -1223,7 +1223,7 @@ fn blank_runs(
         let (a, b) = (a.min(b), a.max(b));
         totals.iter().all(|t| t.sum(&(a..b)) == 0)
     };
-    let mut groups: Vec<Vec<(Range<usize>, Option<Range<usize>>)>> = Vec::new();
+    let mut groups: Vec<Vec<Hit>> = Vec::new();
     for hit in hits {
         match groups.last_mut() {
             Some(group)
@@ -1628,7 +1628,8 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
             let m = (a.0.max(b.0), a.1.min(b.1), a.2.max(b.2), a.3.min(b.3));
             (m.0 <= m.1 && m.2 <= m.3).then_some(m)
         };
-        let mut best: Option<(u64, Vec<usize>, (i64, i64, i64, i64))> = None;
+        type Pick = (u64, Vec<usize>, (i64, i64, i64, i64));
+        let mut best: Option<Pick> = None;
         for (a, &first_member) in members.iter().enumerate() {
             for &second_member in &members[a + 1..] {
                 let first_at = found[first_member].checksum.at;
@@ -1834,7 +1835,7 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
         for &member in &members {
             let at = found[member].checksum.at;
             if at >= checksum.at
-                && (at - checksum.at) % stride == 0
+                && (at - checksum.at).is_multiple_of(stride)
                 && (at - checksum.at) / stride < u64::from(count)
             {
                 used[member] = true;

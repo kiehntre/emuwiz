@@ -321,12 +321,14 @@ impl Template {
     /// which bytes it reads and writes. Names, labels and notes are left out,
     /// so renaming a value is not a change the person has to accept again.
     pub fn material_digest(&self) -> String {
+        /// Position, size, order, encoding, bits and kind of one value.
+        type FieldFacts<'a> = (u64, u8, ByteOrder, Encoding, Option<Bits>, &'a Kind);
         #[derive(Serialize)]
         struct Material<'a> {
             version: u32,
             size: u64,
             markers: &'a [Marker],
-            fields: Vec<(u64, u8, ByteOrder, Encoding, Option<Bits>, &'a Kind)>,
+            fields: Vec<FieldFacts<'a>>,
             // Left out when empty, so templates without checksums keep the
             // digest they were accepted with. Names are not material.
             #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -422,7 +424,7 @@ fn text(what: &str, value: &str, most: usize, required: bool) -> Result<(), Temp
 
 fn marker_bytes(marker: &Marker) -> Result<Vec<u8>, TemplateError> {
     let hex = marker.hex.trim();
-    if hex.is_empty() || hex.len() % 2 != 0 || hex.len() / 2 > MAX_MARKER_BYTES {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || hex.len() / 2 > MAX_MARKER_BYTES {
         return refuse(format!(
             "required bytes at position {} must be 1 to {MAX_MARKER_BYTES} bytes of hexadecimal",
             marker.at
