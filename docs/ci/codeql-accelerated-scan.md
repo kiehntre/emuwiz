@@ -18,7 +18,7 @@ What stays the same:
 What the job does differently on a labelled pull request:
 
 - If the commit status `gitlab/codeql-accel` on the pull request head is `pending`
-  or `success`, the job waits up to 40 minutes for an uploaded analysis whose commit
+  or `success`, the job waits up to 25 minutes for an uploaded analysis whose commit
   has the same source tree as its own checkout and the same CodeQL version as
   main's latest Rust analysis. If one arrives, the job finishes without scanning.
 - In every other case (no status, an `error` or `failure` status, a different
@@ -26,3 +26,22 @@ What the job does differently on a labelled pull request:
 
 `scripts/codeql-accelerated-result.sh` holds that decision. To end the trial,
 revert the commit that added it and remove the label.
+
+## What this trusts (owner decision 2026-12-05)
+
+Without this route, `Analyze (rust)` can only pass through a scan run by GitHub
+Actions. With it, for a labelled pull request, the check can also pass when a
+commit status and a findings upload exist for the exact merge commit. Whoever
+holds a credential that can post commit statuses and upload code-scanning
+results could therefore satisfy it without a genuine scan. The owner accepted
+that for release-priority pull requests on these conditions:
+
+- the result must be for the same source tree, the same CodeQL version and the
+  same number of rules as `main`'s own latest Rust scan (the rule count is a
+  completeness check, not proof that a scan was genuine);
+- every push to `main` is still scanned natively, and that scan must pass before
+  anything is installed;
+- any doubt or error falls back to the native scan.
+
+The label must be on the pull request before the push that should use the route:
+adding the label does not start a run.
