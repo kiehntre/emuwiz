@@ -131,9 +131,10 @@ fn symlinks_oversize_empty_and_unknown_machine_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("s");
     let cmd = command(dir.path(), "g.st", &[1u8; 1024]);
-    // Symlinked media.
+    // Media behind a link that leads nowhere (a usable library link is read
+    // through the shared link gate; see the test at the end of this file).
     let link = dir.path().join("link.st");
-    std::os::unix::fs::symlink(&cmd.selection.content_path, &link).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("gone.st"), &link).unwrap();
     let mut linked = cmd.clone();
     linked.selection.content_path = link;
     assert!(prepare_session(&linked, &root).is_err());
@@ -459,4 +460,22 @@ fn hardware_preferences_apply_only_to_the_machine_they_were_saved_for() {
     std::fs::write(&cfg, "[System]\nnModelType = 0\nnCpuFreq = 16\n").unwrap();
     assert!(!read_hardware_arguments(&cfg, HatariMachineModel::St).is_empty());
     assert!(read_hardware_arguments(&cfg, HatariMachineModel::Falcon).is_empty());
+}
+
+#[test]
+fn a_disk_reached_through_a_library_link_is_read_and_a_broken_link_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("Game (1990).st");
+    std::fs::write(&real, [7u8; 4096]).unwrap();
+    let library = dir.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    let link = library.join("Linked Game.st");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    // The private copy is made from the disk the link leads to.
+    assert_eq!(read_source(&link).unwrap(), vec![7u8; 4096]);
+    assert_eq!(std::fs::read(&real).unwrap(), vec![7u8; 4096]);
+    // The link leads nowhere: refused with the cause.
+    std::fs::remove_file(&real).unwrap();
+    let refusal = read_source(&link).unwrap_err();
+    assert!(refusal.contains("not there"), "{refusal}");
 }
