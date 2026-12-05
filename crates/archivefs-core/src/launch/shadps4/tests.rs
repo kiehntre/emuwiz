@@ -344,6 +344,39 @@ fn self_header_is_supported_only_without_encryption_compression_or_truncation() 
     fs::write(f.root.join("eboot.bin"), &self_image()[..60]).unwrap();
     assert!(inspect_shadps4_game(&f.root).is_err());
 }
+/// Accepting bytes after the stated end must not let a truncated or invalid
+/// executable through: each of these is refused.
+#[test]
+fn truncated_or_invalid_ps4_executables_are_still_refused() {
+    let f = Fixture::new();
+    let whole = self_image();
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut stated_larger = whole.clone();
+    stated_larger[16..20].copy_from_slice(&(whole.len() as u32 + 1).to_le_bytes());
+    cases.push(("stated size larger than the file", stated_larger));
+    cases.push(("cut short by one byte", whole[..whole.len() - 1].to_vec()));
+    let mut segment_beyond = whole.clone();
+    segment_beyond[48..56].copy_from_slice(&(whole.len() as u64).to_le_bytes());
+    cases.push(("segment beyond the stated size", segment_beyond));
+    let mut table_beyond = whole.clone();
+    table_beyond[24..26].copy_from_slice(&400u16.to_le_bytes());
+    cases.push(("segment table beyond the file", table_beyond));
+    let mut wrong_magic = whole.clone();
+    wrong_magic[0] ^= 0xff;
+    cases.push(("wrong magic", wrong_magic));
+    let mut wrong_inner = whole.clone();
+    wrong_inner[64] = 0;
+    cases.push(("no ELF inside", wrong_inner));
+    cases.push(("zero-length", Vec::new()));
+    cases.push(("header only", whole[..32].to_vec()));
+    cases.push(("SELF header and segment table only", whole[..64].to_vec()));
+    for (name, bytes) in cases {
+        fs::write(f.root.join("eboot.bin"), bytes).unwrap();
+        assert!(inspect_shadps4_game(&f.root).is_err(), "{name}");
+    }
+    fs::write(f.root.join("eboot.bin"), whole).unwrap();
+    assert!(inspect_shadps4_game(&f.root).is_ok());
+}
 /// shadPS4 installed and never started: no configuration file, or no user
 /// folder at all. Play is still planned (shadPS4 creates both itself); a
 /// configuration that appears afterwards makes the earlier preview stale.
