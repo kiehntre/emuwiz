@@ -36,6 +36,11 @@ pub const MAX_FOUND: usize = 50;
 /// Changed places [`find`] tries per algorithm; more means the copies differ
 /// too much to search them all.
 const MAX_PLACES: usize = 4096;
+/// Rules with a constant of the game's own kept for a closer look, as found
+/// place by place and again as found slot by slot. Copies that change in a
+/// regular pattern fit tens of thousands by chance; past this the rest are
+/// left out and the person is told.
+const MAX_CANDIDATES: usize = 1024;
 /// The shortest range a found checksum may cover.
 const MIN_COVERED: usize = 8;
 /// How far before a checksum a range counting it as zero may start.
@@ -786,6 +791,12 @@ pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
         .collect();
     let mut shared = solve::Shared::new(copies);
     let mut loose = Vec::new();
+    let mut flooded = false;
+    let mut keep = |into: &mut Vec<FoundChecksum>, more: Vec<FoundChecksum>, most: usize| {
+        let room = most.saturating_sub(into.len());
+        flooded |= more.len() > room;
+        into.extend(more.into_iter().take(room));
+    };
     let open = |width: usize, step: usize| -> Vec<usize> {
         let places = changed_places(copies, width, step);
         places[..places.len().min(MAX_PLACES)]
@@ -800,13 +811,15 @@ pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
                 continue;
             }
             let places = open(algorithm.width(), algorithm.word());
-            loose.extend(solve::find_sums(&shared, algorithm, order, &places));
+            let more = solve::find_sums(&shared, algorithm, order, &places);
+            keep(&mut loose, more, MAX_CANDIDATES);
         }
     }
     for family in solve::CRC_FAMILIES {
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let places = open(family.0.width(), 1);
-            loose.extend(solve::find_crcs(&mut shared, family, order, &places));
+            let more = solve::find_crcs(&mut shared, family, order, &places);
+            keep(&mut loose, more, MAX_CANDIDATES);
         }
     }
     // Folded at the distances those lie apart: one constant for every slot.
@@ -817,17 +830,19 @@ pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
         places[..places.len().min(MAX_PLACES)].to_vec()
     };
     let skip = |at: usize| settled.contains(&(at as u64));
+    let most = found.len() + MAX_CANDIDATES;
     for stride in solve::strides(size, &loose) {
-        found.extend(solve::find_folded(
-            copies,
-            stride,
-            &changed,
-            &skip,
-            &mut budget,
-            &mut cut,
-        ));
+        let more = solve::find_folded(copies, stride, &changed, &skip, &mut budget, &mut cut);
+        keep(&mut found, more, most);
     }
     found.extend(loose);
+    if flooded {
+        findings.limits.push(
+            "These copies fit a very large number of possible rules, so only some were looked \
+             at closely: add copies made after different changes."
+                .into(),
+        );
+    }
     if cut {
         findings.limits.push(
             "The copies differ in many places, so CRCs covering what follows a place were only \
@@ -873,6 +888,7 @@ pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
             Some(f)
         })
         .collect();
+    caution_nested(copies, &mut found);
     found.sort_by_key(|f| {
         (
             f.ambiguous,
@@ -1718,9 +1734,63 @@ fn repeated(copies: &[&[u8]], found: Vec<FoundChecksum>) -> Vec<FoundChecksum> {
     out
 }
 
-/// Bytes, at one position in every slot, that every slot in use holds in
-/// every copy, and that every slot not matching the rule in some copy lacks
-/// there. A slot without them is taken as not in use.
+/// A rule whose own stored bytes lie inside the range of another candidate
+/// that accounts for more of what changed between the copies is more likely
+/// a value the game keeps there (a copy of another value, say) than a
+/// checksum: copies a few changes apart let many such fit. It is still
+/// offered, with the caution, below the others.
+fn caution_nested(copies: &[&[u8]], found: &mut [FoundChecksum]) {
+    let changed: Vec<bool> = (0..copies[0].len())
+        .map(|at| copies.iter().any(|copy| copy[at] != copies[0][at]))
+        .collect();
+    let spans: Vec<Vec<Range<usize>>> = found
+        .iter()
+        .map(|f| f.checksum.slots().iter().map(|s| s.covered()).collect())
+        .collect();
+    let accounts_for: Vec<usize> = spans
+        .iter()
+        .map(|spans| {
+            spans
+                .iter()
+                .map(|span| changed[span.clone()].iter().filter(|c| **c).count())
+                .sum()
+        })
+        .collect();
+    for index in 0..found.len() {
+        if found[index].ambiguous {
+            continue;
+        }
+        let places: Vec<Range<usize>> = found[index]
+            .checksum
+            .slots()
+            .iter()
+            .map(|slot| slot.place())
+            .collect();
+        let nested = (0..found.len()).any(|other| {
+            other != index
+                && accounts_for[other] > accounts_for[index]
+                && places.iter().all(|place| {
+                    spans[other]
+                        .iter()
+                        .any(|span| span.start <= place.start && place.end <= span.end)
+                })
+        });
+        if nested {
+            found[index].weak = true;
+            found[index].notes.push(
+                "The bytes it is kept in lie inside the range of a larger checksum listed here. \
+                 If that one is right, this is more likely a value the game keeps than a \
+                 checksum."
+                    .into(),
+            );
+        }
+    }
+}
+
+/// Bytes, at one position in every slot, that every slot holds wherever it
+/// matches the rule (in every copy for the slots always in use), and that
+/// every slot lacks wherever it does not. A slot without them is taken as
+/// not in use.
 fn infer_marker(
     copies: &[&[u8]],
     first: &TemplateChecksum,
@@ -1735,15 +1805,29 @@ fn infer_marker(
     let reference = *in_use.first()?;
     let slot_base = |i: usize| (i - slots.start) as u64 * stride;
     let byte = |copy: &[u8], i: usize, at: usize| copy[at + slot_base(i) as usize];
+    let blank_in = |copy: &[u8], i: usize| {
+        let base = slot_base(i) as usize;
+        let span = &copy[low + base..high + base];
+        span.iter().all(|b| *b == span[0])
+    };
     let good: Vec<bool> = (low..high)
         .map(|at| {
             if place.contains(&at) {
                 return false;
             }
             let value = byte(copies[0], reference, at);
+            // Held by every slot that is in use in every copy, and by every
+            // other slot wherever it matches the rule (a slot that is in use
+            // in later copies only, or holds other data, still has it); a
+            // copy's slot whose bytes are all one value shows nothing.
             let held = in_use
                 .iter()
-                .all(|&i| copies.iter().all(|copy| byte(copy, i, at) == value));
+                .all(|&i| copies.iter().all(|copy| byte(copy, i, at) == value))
+                && slots.clone().all(|i| {
+                    copies.iter().zip(0..).all(|(copy, c)| {
+                        !matches[i][c] || blank_in(copy, i) || byte(copy, i, at) == value
+                    })
+                });
             let lacked = slots.clone().all(|i| {
                 copies
                     .iter()
@@ -1779,4 +1863,57 @@ fn infer_marker(
         .map(|i| format!("{:02x}", byte(copies[0], reference, i)))
         .collect();
     Some(Marker { at: at as u64, hex })
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    /// A slot first used in a later copy holds data of its own. The marker
+    /// telling used slots from unused ones must be bytes every used slot
+    /// holds, never the first slot's own data (found with the real Dragon
+    /// Warrior saves, where the second journal was left out of the fix-up).
+    #[test]
+    fn a_marker_is_what_every_used_slot_holds_not_one_slots_data() {
+        let stride = 0x100usize;
+        let slot = |own: u8, used: bool| {
+            let mut bytes = vec![own; stride];
+            bytes[..2].fill(0);
+            if used {
+                bytes[0x10..0x14].copy_from_slice(b"SLOT");
+            }
+            bytes
+        };
+        // Slot 0 always in use; slot 1 from the second copy on, leftover
+        // data before; slot 2 never.
+        let copy = |second_used: bool| {
+            [
+                slot(0x11, true),
+                slot(if second_used { 0x22 } else { 0x77 }, second_used),
+                slot(0x99, false),
+            ]
+            .concat()
+        };
+        let copies = [copy(false), copy(true), copy(true), copy(true)];
+        let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+        let first = TemplateChecksum {
+            name: "Checksum".into(),
+            at: 0,
+            start: 2,
+            end: stride as u64,
+            gap: None,
+            algorithm: Algorithm::Sum16,
+            order: ByteOrder::Little,
+            finish: Finish::Offset(0x4638),
+            repeat: None,
+        };
+        let matches = vec![vec![true; 4], vec![false, true, true, true], vec![false; 4]];
+        let marker =
+            infer_marker(&views, &first, stride as u64, 0..3, &[0], &matches).expect("a marker");
+        assert_eq!(
+            (marker.at, marker.hex.as_str()),
+            (0x10, "534c4f54"),
+            "{marker:?}"
+        );
+    }
 }

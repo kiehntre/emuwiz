@@ -1483,6 +1483,187 @@ fn checksums_with_a_constant_of_the_games_own_are_found_per_slot() {
     }
 }
 
+/// Copies whose changes follow a regular pattern (every changed byte
+/// differing by the same amount) fit tens of thousands of rules by chance.
+/// The search still ends and says that it left some out. Known limit: the
+/// real rule may not be among those listed; what matters is that no rule
+/// fitting by chance is offered for use.
+#[test]
+fn a_regular_change_pattern_stays_bounded() {
+    use checksum::{Algorithm, Finish};
+    let stride = 0x200;
+    let rule = design(
+        Algorithm::Sum16,
+        ByteOrder::Little,
+        Finish::Offset(0x4638),
+        0x40,
+        0x42..0x40 + 0x200,
+    );
+    let played = |used: [Option<u8>; 3], save: u8| {
+        let mut bytes = designed(&rule, stride, used, Some(0xFF));
+        for (index, level) in used.into_iter().enumerate() {
+            if level.is_none() {
+                continue;
+            }
+            let base = 0x40 + index * stride;
+            for (i, byte) in bytes[base + 0x80..base + 0xC0].iter_mut().enumerate() {
+                *byte = (i as u8).wrapping_mul(31) ^ save.wrapping_mul(97) ^ index as u8;
+            }
+            let mut slot = rule.clone();
+            slot.at += (index * stride) as u64;
+            slot.start += (index * stride) as u64;
+            slot.end += (index * stride) as u64;
+            slot.put(&mut bytes);
+        }
+        bytes
+    };
+    let copies = [
+        played([Some(1), None, None], 1),
+        played([Some(2), Some(5), None], 2),
+        played([Some(3), Some(6), None], 3),
+        played([Some(4), Some(8), None], 4),
+    ];
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let findings = checksum::find(&views).unwrap();
+    assert!(
+        findings
+            .limits
+            .iter()
+            .any(|limit| limit.contains("very large number of possible rules")),
+        "{:?}",
+        findings.limits
+    );
+    assert!(findings.found.len() <= checksum::MAX_FOUND);
+    for f in &findings.found {
+        assert!(
+            f.ambiguous || (f.checksum.at == rule.at && f.checksum.start == rule.start),
+            "offered for use: {}",
+            f.checksum.describe()
+        );
+    }
+}
+
+/// A total the game keeps of a few of its own bytes looks like a small
+/// checksum. Its bytes lie inside the range of the save's real checksum, so it
+/// is listed after it, with a caution (found with real Dragon Warrior saves,
+/// where such a rule was offered first and an edit left the real checksum
+/// stale).
+#[test]
+fn a_rule_inside_a_larger_checksum_is_cautioned_and_listed_after_it() {
+    use checksum::{Algorithm, Finish};
+    let rule = design(
+        Algorithm::Sum16,
+        ByteOrder::Little,
+        Finish::Offset(0x4638),
+        0x40,
+        0x42..0x40 + 0x200,
+    );
+    let copies: Vec<Vec<u8>> = [(1u8, 0u8), (2, 122), (3, 126), (4, 131)]
+        .into_iter()
+        .map(|(save, gold)| {
+            let mut bytes = designed(&rule, 0x200, [Some(save), None, None], Some(0xFF));
+            let fresh = noise(700 + save as u32);
+            bytes[0x40 + 0x100..0x40 + 0x140].copy_from_slice(&fresh[..0x40]);
+            // Sixteen bytes of the game's own, and its 16-bit total of
+            // them kept just before, alone among blank bytes.
+            bytes[0x40 + 0x80..0x40 + 0xC0].fill(0);
+            let block = noise(900 + gold as u32);
+            bytes[0x40 + 0x90..0x40 + 0xA0].copy_from_slice(&block[..16]);
+            let total: u16 = block[..16].iter().map(|b| *b as u16).sum();
+            bytes[0x40 + 0x80..0x40 + 0x82].copy_from_slice(&total.to_le_bytes());
+            rule.put(&mut bytes);
+            bytes
+        })
+        .collect();
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let findings = checksum::find(&views).unwrap();
+    let listed: Vec<String> = findings
+        .found
+        .iter()
+        .map(|f| {
+            format!(
+                "weak {} ambiguous {} {}",
+                f.weak,
+                f.ambiguous,
+                f.checksum.describe()
+            )
+        })
+        .collect();
+    let first = &findings.found[0];
+    assert!(
+        first.checksum.at == rule.at && !first.weak && !first.ambiguous,
+        "{listed:#?}"
+    );
+    let inside: Vec<&checksum::FoundChecksum> = findings
+        .found
+        .iter()
+        .filter(|f| (0x42..0x240).contains(&f.checksum.at) && !f.ambiguous)
+        .collect();
+    assert!(!inside.is_empty(), "{listed:#?}");
+    for f in inside {
+        assert!(
+            f.weak && f.notes.iter().any(|note| note.contains("larger checksum")),
+            "{listed:#?}"
+        );
+    }
+}
+
+/// The three real Dragon Warrior saves holding 0, 122 and 126 gold (ignored
+/// by default; EMUWIZ_REAL_DW_GOLD_COPIES names their folder): the journal's
+/// checksum is listed first, and every rule inside its range is cautioned.
+#[test]
+#[ignore = "needs real save copies: set EMUWIZ_REAL_DW_GOLD_COPIES"]
+fn real_gold_copies_list_the_journal_checksum_first() {
+    let Ok(dir) = std::env::var("EMUWIZ_REAL_DW_GOLD_COPIES") else {
+        return;
+    };
+    let mut names: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "srm"))
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 3, "{names:?}");
+    let copies: Vec<Vec<u8>> = names.iter().map(|name| fs::read(name).unwrap()).collect();
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let findings = checksum::find(&views).unwrap();
+    let listed: Vec<String> = findings
+        .found
+        .iter()
+        .map(|f| {
+            format!(
+                "weak {} ambiguous {} {}",
+                f.weak,
+                f.ambiguous,
+                f.checksum.describe()
+            )
+        })
+        .collect();
+    eprintln!("{listed:#?}");
+    let first = &findings.found[0];
+    assert!(
+        first.checksum.at == 0 && first.checksum.start == 2 && !first.weak && !first.ambiguous,
+        "{listed:#?}"
+    );
+    // An edit of the gold fixed up by it is a save the game's own rule
+    // (0x4638 plus the bytes of the journal) accepts.
+    let mut edited = copies[2].clone();
+    edited[446] = 0xF4;
+    edited[447] = 0x01;
+    first.checksum.put(&mut edited);
+    let expected = 0x4638u32 + edited[2..0x400].iter().map(|b| *b as u32).sum::<u32>();
+    assert_eq!(
+        u16::from_le_bytes([edited[0], edited[1]]),
+        expected as u16,
+        "{listed:#?}"
+    );
+    for f in &findings.found[1..] {
+        if !f.ambiguous && f.checksum.at >= 2 {
+            assert!(f.weak, "{listed:#?}");
+        }
+    }
+}
+
 /// Copies with changes but no checksum: nothing is offered, constant or
 /// not.
 #[test]
@@ -1623,6 +1804,19 @@ fn real_dragon_warrior_journals_are_found_as_one_seeded_sum() {
                 slot.ok(copy) && documented(slot.at as usize, copy),
                 "{slot:?}"
             );
+        }
+        // Every journal the game itself accepts is one the template checks
+        // and fixes up (journal 2, started later, included).
+        for base in [0usize, 0x400] {
+            let used = copy[base + 2..base + 0x400]
+                .iter()
+                .any(|b| *b != copy[base + 2]);
+            if used && documented(base, copy) {
+                assert!(
+                    checksum.in_use(copy).iter().any(|s| s.at as usize == base),
+                    "journal at {base:#x} not covered: {checksum:?}"
+                );
+            }
         }
     }
     // Journal 1's name, changed and fixed up, is still the game's own sum.
