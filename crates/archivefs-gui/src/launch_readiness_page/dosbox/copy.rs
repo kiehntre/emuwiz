@@ -63,7 +63,7 @@ impl CopyJob {
         let (worker_copied, worker_total, worker_cancel) =
             (copied.clone(), total.clone(), cancel.clone());
         let ctx = ctx.clone();
-        crate::gui_v2::backend::spawn_worker(move || {
+        std::thread::spawn(move || {
             let repaint = ctx.clone();
             let result = available(&file).and_then(|()| {
                 dosbox_folder_copy::keep_copy(

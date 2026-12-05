@@ -785,6 +785,22 @@ fn reset_use_again_and_removal_are_refused_unless_dosbox_is_known_to_be_closed()
         let refused = overlay.reset_when_closed(&DosBoxIs(answer)).unwrap_err();
         assert!(refused.contains(words), "{refused}");
         assert!(refused.contains("Nothing was changed"), "{refused}");
+        let on_page = LinkedReady {
+            game: archivefs_core::launch::locate_linked_dosbox_game(&row)
+                .unwrap()
+                .unwrap(),
+            changes: Some(overlay.clone()),
+            replaced: None,
+            kept_by: KeptBy::Layer,
+            sizes: Vec::new(),
+            unfinished: Vec::new(),
+        };
+        let note = reset_linked_changes(&on_page, &DosBoxIs(answer));
+        if answer == EmulatorQuiescence::Unknown {
+            assert_eq!(note, CANNOT_TELL_RESET);
+        } else {
+            assert!(note.contains("emulator is running"), "{note}");
+        }
         assert_eq!(
             std::fs::read_to_string(overlay.mount.upper.join("SAVE.DAT")).unwrap(),
             "level 3"
@@ -871,11 +887,16 @@ fn the_removal_questions_name_the_game_what_goes_and_what_stays() {
         bytes: Some(1_200_000_000),
         locked: None,
     };
-    let (title, body) = super::super::kept_disk::remove_earlier_question("Keen", &row);
+    let (title, body) = super::super::kept_disk::remove_earlier_question("Keen", &row, false);
     assert_eq!(title, "Remove this earlier saved disk of Keen?");
     assert!(
-        body.contains("(1.2 GB) will be removed, with the progress on it."),
+        body.contains("(1.2 GB) and the progress on it will be removed permanently."),
         "{body}"
+    );
+    let (_, only) = super::super::kept_disk::remove_earlier_question("Keen", &row, true);
+    assert!(
+        only.ends_with("It is the only earlier saved disk for this game."),
+        "{only}"
     );
     assert!(body.contains("This cannot be undone."), "{body}");
     assert!(
@@ -884,7 +905,10 @@ fn the_removal_questions_name_the_game_what_goes_and_what_stays() {
     );
     let (title, body) = super::super::kept_disk::remove_unfinished_question("Keen", 2_720);
     assert_eq!(title, "Remove the unfinished copy of Keen?");
-    assert!(body.starts_with("An unfinished copy (2.7 KB)"), "{body}");
+    assert!(
+        body.starts_with("An unfinished copy of this game (2.7 KB)"),
+        "{body}"
+    );
     assert!(body.contains("It holds no progress"), "{body}");
-    assert!(body.contains("this cannot be undone"), "{body}");
+    assert!(body.contains("Removing it cannot be undone."), "{body}");
 }

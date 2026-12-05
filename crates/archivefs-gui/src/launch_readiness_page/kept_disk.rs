@@ -65,7 +65,11 @@ pub(crate) const REMOVE_EARLIER_LABEL: &str = "Remove earlier saved disk";
 pub(crate) const REMOVE_UNFINISHED_LABEL: &str = "Remove unfinished copy";
 
 /// The title and body of "Remove earlier saved disk".
-pub(crate) fn remove_earlier_question(game: &str, row: &EarlierRow) -> (String, String) {
+pub(crate) fn remove_earlier_question(
+    game: &str,
+    row: &EarlierRow,
+    only_one: bool,
+) -> (String, String) {
     let size = row
         .bytes
         .map(|bytes| format!(" ({})", size_words(bytes)))
@@ -73,10 +77,15 @@ pub(crate) fn remove_earlier_question(game: &str, row: &EarlierRow) -> (String, 
     (
         format!("Remove this earlier saved disk of {game}?"),
         format!(
-            "The earlier saved disk from {}{size} will be removed, with the progress on it. \
-             This cannot be undone. The original game and your current saved disk are not \
-             affected.",
-            when(row.unix_seconds)
+            "The earlier saved disk from {}{size} and the progress on it will be removed \
+             permanently. This cannot be undone. The original game and your current saved disk \
+             are not affected.{}",
+            when(row.unix_seconds),
+            if only_one {
+                " It is the only earlier saved disk for this game."
+            } else {
+                ""
+            }
         ),
     )
 }
@@ -86,8 +95,12 @@ pub(crate) fn remove_unfinished_question(game: &str, bytes: u64) -> (String, Str
     (
         format!("Remove the unfinished copy of {game}?"),
         format!(
-            "An unfinished copy ({}) is left from a copy that did not finish. It holds no \
-             progress and is never played. It will be removed; this cannot be undone. The \
+            // "Holds no progress" is a fact of the code, not a guess: an
+            // unfinished copy is only ever written by the copy itself, a
+            // game is only ever started from the folder named `copy`, and a
+            // copy gets that name by one rename after its last file.
+            "An unfinished copy of this game ({}) was left behind when a copy did not finish. \
+             It holds no progress and is never played. Removing it cannot be undone. The \
              original game and your current saved disk are not affected.",
             size_words(bytes)
         ),
@@ -512,7 +525,7 @@ pub(crate) fn show_earlier(
                     enabled && kept.locked.is_none(),
                     egui::Button::new("Remove…"),
                 )
-                .on_hover_text("Asks first. Removing frees its space and cannot be undone.")
+                .on_hover_text("You will be asked to confirm. Removing frees the space and cannot be undone.")
                 .on_disabled_hover_text(kept.locked.unwrap_or("Not while the game is running."))
                 .clicked()
             {
@@ -642,7 +655,7 @@ pub(crate) fn show(
         match earlier.iter().find(|kept| kept.path == entry) {
             None => panel.confirm_remove = None,
             Some(kept) => {
-                let question = remove_earlier_question(&game_name(row), kept);
+                let question = remove_earlier_question(&game_name(row), kept, earlier.len() == 1);
                 match confirm_removal(ui.ctx(), &question, REMOVE_EARLIER_LABEL) {
                     Some(true) => {
                         panel.confirm_remove = None;

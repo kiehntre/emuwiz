@@ -956,7 +956,7 @@ fn show_kept_storage(
         Some(Removal::Earlier(path)) => match earlier.iter().find(|row| row.path == path) {
             None => state.dosbox.confirm_remove = None,
             Some(row) => {
-                let question = kept_disk::remove_earlier_question(&game, row);
+                let question = kept_disk::remove_earlier_question(&game, row, earlier.len() == 1);
                 match kept_disk::confirm_removal(
                     ui.ctx(),
                     &question,
@@ -1016,8 +1016,10 @@ mod copy;
 
 pub(crate) const RESET_LABEL: &str = "Reset this game's changes";
 
+pub(crate) const CANNOT_TELL_RESET: &str = "EmuWiz could not move the changes aside, because it cannot tell whether this game's emulator is still running. The saved disk was left exactly as it is: nothing was changed or deleted. Close the emulator, then try again.";
+
 /// Where the copy goes later and what frees its space.
-pub(crate) const COPY_REMOVAL: &str = "To stop using the copy later, use \"Reset this game's changes\" on this page: the copy then moves to \"Earlier saved disks\" here, where \"Remove…\" frees its space. EmuWiz removes nothing by itself.";
+pub(crate) const COPY_REMOVAL: &str = "To stop using the copy later, choose Reset this game's changes on this page. The copy then moves to Earlier saved disks, where Remove… frees its space. EmuWiz removes nothing by itself.";
 
 pub(crate) const COPY_EXPLANATION: &str = "This game's folder is linked into your library, so EmuWiz never changes it. This computer cannot layer changes over a linked folder, so the game is played from EmuWiz's own copy of the folder: what the game saves or changes goes into that copy and is there again next time. DOSBox runs in a sandbox and can read and change that copy and nothing else of yours.";
 
@@ -1037,6 +1039,7 @@ pub(crate) fn reset_linked_changes(
             kept.display()
         ),
         Ok(None) => "This game has no kept changes.".into(),
+        Err(reason) if reason.contains("cannot tell whether") => CANNOT_TELL_RESET.into(),
         Err(reason) => format!(
             "The changes could not be moved aside: {}. Nothing was deleted.",
             reason.trim_end_matches('.')

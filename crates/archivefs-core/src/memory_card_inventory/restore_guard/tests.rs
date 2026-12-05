@@ -1149,3 +1149,30 @@ fn the_computer_emulators_are_recognised_by_their_measured_names_and_by_nothing_
         );
     }
 }
+
+/// An emulator that has no Flatpak (Atari800, Caprice32) carries an id that
+/// nothing can contain: an unrelated `flatpak run`, or a launcher with an
+/// empty argument, is never taken for it.
+#[test]
+fn an_emulator_without_a_flatpak_is_not_matched_by_an_unrelated_flatpak_run() {
+    let world = World::new();
+    let unrelated = fake_proc(&[
+        ("310", "bwrap", "flatpak run org.example.Other", None),
+        (
+            "311",
+            "flatpak",
+            "flatpak run  com.blitterstudio.amiberry",
+            None,
+        ),
+        ("312", "bwrap", "bwrap --args 41 -- other", None),
+    ]);
+    for label in ["Atari800", "Caprice32"] {
+        let mut binding = ps2_card_binding(&world.card, "SAVE");
+        binding.emulator = label.into();
+        assert_eq!(
+            ProcScanQuiescence::with_root(unrelated.path().to_path_buf()).observe(&binding),
+            EmulatorQuiescence::Closed,
+            "{label}"
+        );
+    }
+}
