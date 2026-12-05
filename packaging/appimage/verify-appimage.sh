@@ -34,7 +34,12 @@ CHECKSUM=${CHECKSUM:-"$ARTIFACT.sha256"}
 CHECKSUM="$(realpath -e -- "$CHECKSUM")"
 [[ "$(basename -- "$CHECKSUM")" == 'EmuWiz-x86_64.AppImage.sha256' ]] ||
     die "checksum name must be EmuWiz-x86_64.AppImage.sha256"
-sha256sum --check --status "$CHECKSUM" || die "AppImage checksum does not verify"
+# Compare the recorded digest with this exact artifact, whether the checksum
+# line names it by basename (published form) or by path.
+EXPECTED="$(awk 'NR == 1 {print $1}' "$CHECKSUM")"
+[[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]] || die "checksum file does not start with a SHA-256 digest"
+ACTUAL="$(sha256sum -- "$ARTIFACT" | awk '{print $1}')"
+[[ "$ACTUAL" == "$EXPECTED" ]] || die "AppImage checksum does not verify"
 
 TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/emuwiz-appimage-verify.XXXXXXXX")"
 cleanup() {

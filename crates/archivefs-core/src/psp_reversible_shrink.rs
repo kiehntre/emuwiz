@@ -51,7 +51,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-mod bounded;
+pub(crate) mod bounded;
 pub mod diagnostics;
 pub use diagnostics::{
     CONFIGURE_HINT, DiagnosticsPlacement, DiagnosticsRoot, DiagnosticsSource, DiagnosticsUsage,

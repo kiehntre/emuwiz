@@ -218,6 +218,21 @@ fn render_manifest(ui: &mut egui::Ui, evidence: &Evidence) {
         ui.label("Read-only verifier: no fix, conversion, header rewrite, or source mutation is available here.");
     });
     render_patch_readiness_boundary(ui, evidence);
+    if patchable(evidence) {
+        super::optical_patch_apply::show_saturn(ui, &manifest.source_descriptor);
+    }
+}
+
+/// Whether the patch workflow is offered at all. Core reviews everything
+/// again for the chosen patch; this only hides a workflow that must refuse.
+fn patchable(evidence: &Evidence) -> bool {
+    let manifest = &evidence.manifest;
+    evidence.optical.refusals.is_empty()
+        && manifest.descriptor_type == SaturnDescriptorType::Cue
+        && matches!(
+            manifest.status,
+            SaturnManifestStatus::Complete | SaturnManifestStatus::CompleteWithWarnings
+        )
 }
 
 fn render_patch_readiness_boundary(ui: &mut egui::Ui, evidence: &Evidence) {
@@ -235,11 +250,13 @@ fn render_patch_readiness_boundary(ui: &mut egui::Ui, evidence: &Evidence) {
                 ui.colored_label(crate::ui::theme::warning(ui), reason);
             }
             for limit in &optical.limits { ui.label(limit); }
-            ui.label("No patch selected");
-            ui.label("Choose a patch to preview its source identity, target, and preservation impact.");
-            ui.label("Status: Not ready");
-            ui.label("Why: a patch must identify an exact Saturn source and an explicit target before preview is possible.");
-            ui.label("Apply is unavailable: this feature is read-only and never rebuilds or mutates Saturn media.");
+            if patchable(evidence) {
+                ui.label("This disc passed the layout check. Choose a patch below to preview it against this exact disc; nothing is applied until you confirm the Preview.");
+            } else {
+                ui.label("Status: Not ready");
+                ui.label("Why: patching needs a complete CUE set that passes the layout check above.");
+                ui.label("Apply is unavailable: EmuWiz never rebuilds or mutates Saturn media it cannot fully verify.");
+            }
             ui.collapsing("Advanced readiness details", |ui| {
                 ui.monospace(format!("Manifest fingerprint: {}", evidence.fingerprint));
                 ui.label(format!("Components bound: {}", manifest.components.len()));

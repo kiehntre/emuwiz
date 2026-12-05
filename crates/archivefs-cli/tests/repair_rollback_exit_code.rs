@@ -780,3 +780,162 @@ fn chd_undo_that_restores_originals_but_cannot_remove_the_chd_says_so() {
 #[cfg(target_os = "linux")]
 #[path = "repair_rollback_exit_code/chd_journal_faults.rs"]
 mod chd_journal_faults;
+
+// ---------------------------------------------------------------------------
+// Lossless recompression (ISO to RVZ) Undo. Like a CHD conversion it writes an
+// output journal and, when asked, a second one that moves the original into
+// quarantine. `repair rollback` on the output journal must restore and prove
+// the original first, and keep the verified output when it cannot. Each Undo
+// is a spawned CLI: a restart with only the journals on disk.
+
+mod lossless_recompress_undo {
+    use super::*;
+    use archivefs_core::lossless_recompress::{
+        RecompressRoute, RecompressSourceMode, RecompressTool, execute_recompress, plan_recompress,
+        sandbox_usable,
+    };
+    use archivefs_core::repair::execute::RepairExecutionOptions;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// rom-converto's argument shape; "compresses" with gzip behind a marker.
+    const FAKE_TOOL: &str = r#"#!/bin/sh
+set -eu
+shift
+if [ "$1" = "--version" ]; then echo "rom-converto 0.15.0"; exit 0; fi
+op=$3; in=$6; out=$7
+[ ! -e "$out" ] || exit 1
+case "$op" in
+  compress) { printf 'FAKERVZ\n'; gzip -c "$in"; } > "$out" ;;
+  decompress) tail -c +9 "$in" | gzip -dc > "$out" ;;
+  *) exit 64 ;;
+esac
+"#;
+
+    fn iso_bytes() -> Vec<u8> {
+        let mut bytes: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 249) as u8).collect();
+        bytes[0x18..0x1c].fill(0);
+        bytes[0x1c..0x20].copy_from_slice(&[0xc2, 0x33, 0x9f, 0x3d]);
+        bytes
+    }
+
+    struct Recompressed {
+        dir: tempfile::TempDir,
+        output_id: String,
+    }
+
+    impl Recompressed {
+        fn new(mode: RecompressSourceMode) -> Option<Self> {
+            if !sandbox_usable() {
+                eprintln!("bubblewrap cannot start here; skipping");
+                return None;
+            }
+            let dir = temp();
+            let tool = dir.path().join("fake-rom-converto-cli");
+            std::fs::write(&tool, FAKE_TOOL).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let tool = RecompressTool::probe(&tool).unwrap();
+            std::fs::create_dir(dir.path().join("games")).unwrap();
+            let iso = dir.path().join("games/Game.iso");
+            std::fs::write(&iso, iso_bytes()).unwrap();
+            let plan = plan_recompress(
+                &iso,
+                &dir.path().join("games/Game.rvz"),
+                RecompressRoute::GameCubeIsoToRvz,
+                &tool,
+                mode,
+                None,
+            )
+            .unwrap();
+            let (receipt, transaction) = execute_recompress(
+                &plan,
+                &RepairExecutionOptions {
+                    trusted: TrustedRoots::from_paths([dir.path()]),
+                    journal_dir: dir.path().join("journal"),
+                    audit_cache:
+                        archivefs_core::dat::sources::audit_cache::AuditCacheConfig::Disabled,
+                },
+                Some(&dir.path().join("quarantine")),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+            drop(transaction);
+            Some(Self {
+                dir,
+                output_id: receipt.transaction_id,
+            })
+        }
+        fn iso(&self) -> PathBuf {
+            self.dir.path().join("games/Game.iso")
+        }
+        fn rvz(&self) -> PathBuf {
+            self.dir.path().join("games/Game.rvz")
+        }
+        fn undo(&self, json: bool) -> Output {
+            let journal = self.dir.path().join("journal");
+            let mut args = vec![
+                "repair",
+                "rollback",
+                "--transaction",
+                self.output_id.as_str(),
+                "--journal-dir",
+                journal.to_str().unwrap(),
+            ];
+            if json {
+                args.push("--json");
+            }
+            run_cli(&args)
+        }
+        fn games(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(self.dir.path().join("games"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    #[test]
+    fn undo_with_the_original_kept_withdraws_only_the_compressed_copy() {
+        let Some(converted) = Recompressed::new(RecompressSourceMode::KeepSource) else {
+            return;
+        };
+        assert!(converted.rvz().is_file());
+        let output = converted.undo(false);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(stdout(&output).contains("Conversion undone"));
+        assert_eq!(converted.games(), ["Game.iso"]);
+        assert_eq!(std::fs::read(converted.iso()).unwrap(), iso_bytes());
+    }
+
+    #[test]
+    fn undo_restores_a_quarantined_original_before_the_copy_is_withdrawn() {
+        let Some(converted) = Recompressed::new(RecompressSourceMode::QuarantineSource) else {
+            return;
+        };
+        assert!(!converted.iso().exists() && converted.rvz().is_file());
+        let output = converted.undo(true);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(report["result"], "FullyRolledBack");
+        assert_eq!(report["lossless_recompress"], true);
+        assert_eq!(converted.games(), ["Game.iso"]);
+        assert_eq!(std::fs::read(converted.iso()).unwrap(), iso_bytes());
+    }
+
+    #[test]
+    fn undo_never_withdraws_the_copy_while_the_original_is_unproven() {
+        let Some(converted) = Recompressed::new(RecompressSourceMode::QuarantineSource) else {
+            return;
+        };
+        // Something else now occupies the original's path, so the original
+        // cannot be put back. A plain journal rollback would still remove the
+        // RVZ and leave the game with neither file in place.
+        std::fs::write(converted.iso(), FOREIGN).unwrap();
+        let rvz = std::fs::read(converted.rvz()).unwrap();
+        let output = converted.undo(false);
+        assert!(!output.status.success());
+        assert_eq!(std::fs::read(converted.rvz()).unwrap(), rvz);
+        assert_eq!(std::fs::read(converted.iso()).unwrap(), FOREIGN);
+    }
+}
