@@ -512,9 +512,33 @@ fn each_installation_is_compared_with_its_own_measured_values() {
         error.contains("savefiles_in_content_dir changed"),
         "{error}"
     );
-    // Where RetroArch would keep its folders elsewhere than measured, its
-    // folder values are not used: a left-out folder setting is refused.
-    let error = check_trimmed(&trimmed_rewritten(), Some(&native().without_folders())).unwrap_err();
+}
+
+/// Found by real acceptance 2026-12-05: with `XDG_CONFIG_HOME` set, RetroArch
+/// keeps its own folder, and so every default folder, there, and its normal
+/// rewrite on exit made tracking lapse ("cheat_database_path was left out
+/// and this RetroArch's own value for it is not known").
+#[test]
+fn measured_folders_move_with_retroarchs_own_folder() {
+    let elsewhere = "/somewhere/config/retroarch";
+    let rewritten = trimmed_rewritten().replace("~/.config/retroarch", elsewhere);
+    assert_ne!(rewritten, trimmed_rewritten());
+    let moved = native().in_config_folder(Path::new(elsewhere));
+    check_trimmed(&rewritten, Some(&moved)).unwrap();
+    // The values as measured are not this launch's: a real difference.
+    let error = check_trimmed(&rewritten, Some(&native())).unwrap_err();
+    assert!(error.contains("changed"), "{error}");
+    // A folder moved by the person, not by RetroArch, is still a change.
+    let cheats = rewritten.replace(
+        &format!("cheat_database_path = \"{elsewhere}/cheats\""),
+        "cheat_database_path = \"/other/cheats\"",
+    );
+    assert_ne!(cheats, rewritten);
+    let error = check_trimmed(&cheats, Some(&moved)).unwrap_err();
+    assert!(error.contains("cheat_database_path changed"), "{error}");
+    // A folder that is not a full path gives no folder values at all.
+    let unknown = native().in_config_folder(Path::new("relative/retroarch"));
+    let error = check_trimmed(&trimmed_rewritten(), Some(&unknown)).unwrap_err();
     assert!(error.contains("own value for it is not known"), "{error}");
 }
 

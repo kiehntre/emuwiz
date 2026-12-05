@@ -617,9 +617,9 @@ fn discover_scope(
     Ok((scope, found))
 }
 /// The sealed (or, with `measure`, newly measured) own settings values of
-/// the native RetroArch program at `executable`. Its folder defaults hold
-/// only where RetroArch keeps its folders as measured, under HOME's
-/// `.config`: not under another `XDG_CONFIG_HOME`.
+/// the native RetroArch program at `executable`, with its folder defaults
+/// placed where this launch's RetroArch keeps its own folder
+/// (`XDG_CONFIG_HOME`, when that is set).
 fn native_defaults(executable: &Path, measure: bool) -> Option<settings_check::Defaults> {
     let (program, _) = object(executable).ok()?;
     let store = store::Store::open(&catalogue_root().ok()?, measure).ok()?;
@@ -630,15 +630,17 @@ fn native_defaults(executable: &Path, measure: bool) -> Option<settings_check::D
         measure.then_some(&installation),
     )?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let as_measured = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        None => true,
-        Some(config) => home.is_some_and(|home| Path::new(&config) == home.join(".config")),
-    };
-    Some(if as_measured {
-        defaults
-    } else {
-        defaults.without_folders()
-    })
+    Some(
+        match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            None => defaults,
+            Some(config) if home.is_some_and(|home| Path::new(&config) == home.join(".config")) => {
+                defaults
+            }
+            // RetroArch keeps its folder, and so every default folder,
+            // under XDG_CONFIG_HOME when that is set.
+            Some(config) => defaults.in_config_folder(&Path::new(&config).join("retroarch")),
+        },
+    )
 }
 /// `defaults` gives the selected installation's own settings values for its
 /// program path, if known.

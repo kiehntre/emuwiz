@@ -124,10 +124,30 @@ impl Defaults {
         Ok(Self(found))
     }
 
-    /// The same without the defaults of folder settings, for a launch whose
-    /// RetroArch would place its own folders elsewhere than measured.
-    pub(super) fn without_folders(mut self) -> Self {
-        self.0.retain(|key, _| !PATHS.contains(&key.as_str()));
+    /// The same for a launch whose RetroArch keeps its own folder in
+    /// `config_folder` (`$XDG_CONFIG_HOME/retroarch`) rather than where it
+    /// was measured (`~/.config/retroarch`): RetroArch places every default
+    /// folder inside its own folder, so each measured folder moves with it.
+    /// A folder default measured anywhere else is not known for this launch
+    /// and is left out, as all are when `config_folder` is not a full path.
+    pub(super) fn in_config_folder(mut self, config_folder: &Path) -> Self {
+        const MEASURED: &str = "~/.config/retroarch";
+        let folder = config_folder.to_string_lossy();
+        let folder = folder.trim_end_matches('/');
+        let usable = config_folder.is_absolute() && !folder.is_empty();
+        self.0 = self
+            .0
+            .into_iter()
+            .filter_map(|(key, value)| {
+                if !PATHS.contains(&key.as_str()) || value.is_empty() {
+                    return Some((key, value));
+                }
+                let rest = value
+                    .strip_prefix(MEASURED)
+                    .filter(|rest| rest.is_empty() || rest.starts_with('/'))?;
+                usable.then(|| (key, format!("{folder}{rest}")))
+            })
+            .collect();
         self
     }
 }
