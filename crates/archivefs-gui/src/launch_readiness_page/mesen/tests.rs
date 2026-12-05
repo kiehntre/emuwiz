@@ -2,6 +2,7 @@ use super::*;
 use crate::emulator_setup::mesen::tests::{
     GOOD_SETTINGS, Layout, fds_disk, layout, nes_rom, plan_for, play_input, selection, snapshot_for,
 };
+use archivefs_core::launch::{LaunchBlockerKind, LaunchContentKind, LaunchContentRef};
 use std::os::unix::fs::PermissionsExt;
 
 /// A fake Mesen that exits at once. Only ever reached through a fully
@@ -202,4 +203,143 @@ fn the_version_check_reads_and_records_without_running_mesen() {
     let recorded = archivefs_core::launch::mesen_version::load_version_store(&store).unwrap();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].executable, layout.exe);
+}
+
+/// A zipped headerless NES dump (synthetic bytes, `.unh` member) and the
+/// plan readiness builds for it on the zipped-cartridge route.
+fn zipped_plan(layout: &Layout, data: &[u8]) -> (PathBuf, LaunchPlan) {
+    use std::io::Write as _;
+    let zip = layout.root.join("Game (USA).zip");
+    let mut writer = zip::write::ZipWriter::new(std::fs::File::create(&zip).unwrap());
+    writer
+        .start_file("Game (USA).unh", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(data).unwrap();
+    writer.finish().unwrap();
+    let selection = selection(&zip);
+    assert!(
+        matches!(&selection.identity, CanonicalIdentityStatus::Resolved(id) if id.platform_id == "NES"),
+        "{:?}",
+        selection.identity
+    );
+    let snapshot = snapshot_for(&selection, layout.roots(), &layout.evidence("2.1.1"));
+    let inputs = snapshot.inputs().collect::<Vec<_>>();
+    let content = LaunchContentRef {
+        kind: Some(LaunchContentKind::Cartridge),
+        container: Some(LaunchContainerKind::PlainFile),
+        resolved_path: Some(zip.clone()),
+        requires_mount: false,
+        provenance: archivefs_core::launch::ZIPPED_CARTRIDGE_PROVENANCE.into(),
+    };
+    // The shared worker answers in the background; readiness waits for it.
+    let asked = std::time::Instant::now();
+    while !crate::emulator_setup::mesen::stages_zipped_nes(
+        &selection.identity,
+        &content,
+        Some(&zip),
+    ) {
+        assert!(asked.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut plan = archivefs_core::launch::build_launch_plan(
+        &selection.identity,
+        &content,
+        &inputs,
+        &archivefs_core::emulator_environment::retroarch::RetroArchEnvironmentReport {
+            format_version: 1,
+            profiles: vec![],
+            diagnostics: vec![],
+        },
+        &[],
+    );
+    snapshot.apply(&mut plan);
+    (zip, plan)
+}
+
+fn synthetic_member(kib: usize, seed: u8) -> Vec<u8> {
+    (0..kib * 1024)
+        .map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed) | 0x80)
+        .collect()
+}
+
+#[test]
+fn a_zipped_headerless_dump_in_mesens_database_is_offered_and_starts_from_a_private_copy() {
+    let layout = layout(GOOD_SETTINGS);
+    let data = synthetic_member(24, 7);
+    let crc = {
+        let mut crc = archivefs_core::identity_source::hashing::Crc32::new();
+        crc.update(&data);
+        crc.finish()
+    };
+    std::fs::write(
+        layout.profile.join("MesenNesDB.txt"),
+        format!("{crc:08X},NesNtsc,NROM,,,0,16,8,0,0,0,0,h,0,,0\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        &layout.exe,
+        format!(
+            "#!/bin/sh\nfor last; do :; done\nprintf '%s' \"$last\" > '{root}/given'\nwhile [ ! -e '{root}/release' ]; do sleep 0.02; done\n",
+            root = layout.root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&layout.exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (zip, plan) = zipped_plan(&layout, &data);
+    let candidate = plan.candidates[0].clone();
+    assert_eq!(
+        candidate.readiness,
+        LaunchReadiness::Ready,
+        "{:?}",
+        candidate.blockers
+    );
+    let zip_before = std::fs::read(&zip).unwrap();
+    let mut process = offer_for(&plan, &candidate)
+        .unwrap()
+        .unwrap()
+        .execute_with(layout.roots(), &layout.evidence("2.1.1"))
+        .unwrap();
+    let started = std::time::Instant::now();
+    let given = loop {
+        if let Ok(text) = std::fs::read_to_string(layout.root.join("given"))
+            && !text.is_empty()
+        {
+            break PathBuf::from(text);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(given.file_name().unwrap(), "Game (USA).nes");
+    assert_eq!(std::fs::read(&given).unwrap(), data);
+    assert!(process.poll().is_none() && given.exists());
+    std::fs::write(layout.root.join("release"), b"").unwrap();
+    while process.poll().is_none() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !given.exists(),
+        "the private copy goes once Mesen has exited"
+    );
+    assert_eq!(std::fs::read(&zip).unwrap(), zip_before);
+}
+
+#[test]
+fn a_zipped_dump_without_verified_cartridge_data_is_refused_plainly() {
+    let layout = layout(GOOD_SETTINGS);
+    std::fs::write(layout.profile.join("MesenNesDB.txt"), "").unwrap();
+    let (_, plan) = zipped_plan(&layout, &synthetic_member(16, 9));
+    let candidate = &plan.candidates[0];
+    assert_eq!(candidate.readiness, LaunchReadiness::Blocked);
+    assert_eq!(
+        candidate.blockers[0].kind,
+        LaunchBlockerKind::MesenContentFormatUnsupported
+    );
+    assert!(
+        candidate.blockers[0]
+            .detail
+            .starts_with(archivefs_core::launch::mesen_nes_zip::MESEN_NES_NO_VERIFIED_DATA),
+        "{}",
+        candidate.blockers[0].detail
+    );
 }

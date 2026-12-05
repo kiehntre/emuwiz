@@ -1589,7 +1589,8 @@ pub(crate) enum StandaloneProcess {
     Hatari(archivefs_core::launch::process_spawn::WatchedProcess),
     Beebjit(archivefs_core::launch::process_spawn::WatchedProcess),
     Snes9x(archivefs_core::launch::process_spawn::WatchedProcess),
-    Mesen(archivefs_core::launch::process_spawn::WatchedProcess),
+    /// Mesen, with a zipped NES game's private extracted copy, if any.
+    Mesen(archivefs_core::launch::LaunchedMesenProcess),
     SameBoy(archivefs_core::launch::LaunchedSameBoyProcess),
     Rmg(archivefs_core::launch::process_spawn::WatchedProcess),
     AmiberryCd(archivefs_core::launch::LaunchedAmiberryCdProcess),

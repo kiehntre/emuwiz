@@ -14,12 +14,17 @@
 //! extracts its libraries there on start, and keeps save data and battery
 //! files there); that is not prevented or proven absent.
 use super::*;
+use archivefs_core::launch::mesen_nes_zip::{
+    MESEN_NES_NO_VERIFIED_DATA, MesenNesCatalogueEvidence, mesen_nes_catalogue_evidence,
+};
 use archivefs_core::launch::mesen_version::{
     apply_version_evidence, current_evidence, is_supported, read_embedded_mesen_version,
     record_version_evidence, refresh_missing_evidence, store_path_from_environment,
 };
-use archivefs_core::launch::process_spawn::{CapturedFileIdentity, WatchedProcess};
-use archivefs_core::launch::{MesenLaunchRequest, preflight_mesen_launch, spawn_mesen};
+use archivefs_core::launch::process_spawn::CapturedFileIdentity;
+use archivefs_core::launch::{
+    LaunchedMesenProcess, MesenLaunchRequest, preflight_and_launch_mesen,
+};
 use archivefs_core::patch_manager::{
     MesenProfileDiscoveryRoots, discover_mesen_profiles, resolve_mesen_native_launch_binding,
 };
@@ -34,6 +39,15 @@ pub(crate) struct Request {
     plan: LaunchPlan,
     candidate: LaunchCandidate,
     content_identity: CapturedFileIdentity,
+}
+
+/// A zipped cartridge on the NES readiness route: Play extracts its single
+/// member and Core decides how Mesen may be given it.
+fn is_zipped_nes(candidate: &LaunchCandidate, path: &Path) -> bool {
+    candidate.content.provenance == archivefs_core::launch::ZIPPED_CARTRIDGE_PROVENANCE
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
 }
 
 fn is_fds(path: &Path) -> bool {
@@ -69,13 +83,13 @@ impl Request {
             .as_deref()
             .ok_or("No direct NES file path is available.")?;
         if !path.is_absolute()
-            || !path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("nes") || e.eq_ignore_ascii_case("fds"))
+            || !(is_zipped_nes(candidate, path)
+                || path.extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case("nes") || e.eq_ignore_ascii_case("fds")
+                }))
         {
             return Err(
-                "Mesen launch accepts only a direct .nes or .fds file; archives are unsupported."
-                    .into(),
+                "Mesen launch accepts only a .nes or .fds file, or a zipped NES cartridge.".into(),
             );
         }
         if is_fds(path) && candidate.firmware != FirmwareReadiness::Verified {
@@ -99,11 +113,19 @@ impl Request {
         )
     }
 
-    pub(crate) fn execute(self) -> Result<WatchedProcess, String> {
+    pub(crate) fn execute(self) -> Result<LaunchedMesenProcess, String> {
         let roots = MesenProfileDiscoveryRoots::from_environment()
             .map_err(|error| format!("Mesen setup could not be located: {error}"))?;
         let store = crate::emulator_setup::mesen::load_store()?;
-        self.execute_recording(roots, store, store_path_from_environment().ok().as_deref())
+        // A zipped game's library verification and catalogues are read only
+        // when its member is headerless (Core asks).
+        let zip = self.key().0;
+        self.execute_recording(
+            roots,
+            store,
+            store_path_from_environment().ok().as_deref(),
+            move || mesen_nes_catalogue_evidence(&zip),
+        )
     }
 
     #[cfg(test)]
@@ -111,8 +133,13 @@ impl Request {
         self,
         roots: MesenProfileDiscoveryRoots,
         store: &[archivefs_core::launch::version_probe::VersionEvidence],
-    ) -> Result<WatchedProcess, String> {
-        self.execute_recording(roots, store.to_vec(), None)
+    ) -> Result<LaunchedMesenProcess, String> {
+        self.execute_recording(
+            roots,
+            store.to_vec(),
+            None,
+            MesenNesCatalogueEvidence::default,
+        )
     }
 
     fn execute_recording(
@@ -120,20 +147,24 @@ impl Request {
         mut roots: MesenProfileDiscoveryRoots,
         store: Vec<archivefs_core::launch::version_probe::VersionEvidence>,
         store_path: Option<&Path>,
-    ) -> Result<WatchedProcess, String> {
+        catalogue: impl FnOnce() -> MesenNesCatalogueEvidence,
+    ) -> Result<LaunchedMesenProcess, String> {
         let request = self.launch_request(&mut roots, store, store_path)?;
         let identity =
             CanonicalIdentityStatus::Resolved(archivefs_core::launch::ResolvedIdentity {
                 platform_id: "NES".into(),
                 game_key: request.expected_game_key.clone(),
             });
-        let command = preflight_mesen_launch(&request, &roots, &identity).map_err(|error| {
-            format!(
-                "Mesen was not started: {}. Recheck this game and the Mesen setup.",
+        preflight_and_launch_mesen(&request, &roots, &identity, catalogue).map_err(|error| {
+            if error.detail == MESEN_NES_NO_VERIFIED_DATA {
                 error.detail
-            )
-        })?;
-        spawn_mesen(&command).map_err(|error| format!("Mesen could not start: {error}"))
+            } else {
+                format!(
+                    "Mesen was not started: {}. Recheck this game and the Mesen setup.",
+                    error.detail
+                )
+            }
+        })
     }
 
     /// The exact request Core preflights, built from a fresh rediscovery
@@ -363,12 +394,12 @@ pub(super) fn show_offer(
     }
 }
 
-pub(super) fn show_running(ui: &mut egui::Ui, process: &WatchedProcess) {
+pub(super) fn show_running(ui: &mut egui::Ui, process: &LaunchedMesenProcess) {
     ui.small(format!("Mesen running · PID {}", process.pid));
     ui.small("Starting the process does not prove the game ran.");
 }
 
-pub(super) fn show_exited(ui: &mut egui::Ui, process: &mut WatchedProcess) {
+pub(super) fn show_exited(ui: &mut egui::Ui, process: &mut LaunchedMesenProcess) {
     if let Some(report) = process.poll() {
         ui.label(super::exit_line("Mesen", report));
     }

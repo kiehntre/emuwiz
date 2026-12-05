@@ -96,6 +96,7 @@ pub(crate) fn selection(path: &Path) -> Selection {
             &archivefs_core::game_identity::inspect_catalogued_game_identity(path, Some("NES")),
         )
         .0,
+        verified: false,
     }
 }
 
@@ -366,6 +367,7 @@ fn a_file_mesen_cannot_open_as_stored_says_so_and_never_claims_it_is_missing() {
             platform_id: "NES".into(),
             game_key: "nes-test-key".into(),
         }),
+        verified: false,
     };
     let snapshot = gather(&selection, layout.roots(), &layout.evidence("2.1.1"));
     let inputs = snapshot.inputs().collect::<Vec<_>>();

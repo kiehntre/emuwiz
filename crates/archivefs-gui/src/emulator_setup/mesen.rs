@@ -27,6 +27,45 @@ pub(crate) const NOTHING_CHANGED: &str =
 pub(crate) struct Selection {
     pub path: PathBuf,
     pub identity: launch::CanonicalIdentityStatus,
+    /// The library holds a current verified catalogue match for this file.
+    /// Readiness only: Play reads the library again for a zipped game.
+    pub verified: bool,
+}
+
+/// Whether Play would hand Mesen a zipped NES cartridge's extracted member:
+/// a resolved NES identity, content on the zipped-cartridge route, and a ZIP
+/// holding exactly one member NES staging accepts. Every other standalone
+/// option on archived content stays RetroArch-only.
+pub(crate) fn stages_zipped_nes(
+    identity: &launch::CanonicalIdentityStatus,
+    content: &launch::LaunchContentRef,
+    focused: Option<&std::path::Path>,
+) -> bool {
+    matches!(identity, launch::CanonicalIdentityStatus::Resolved(resolved) if resolved.platform_id == "NES")
+        && content.provenance == launch::ZIPPED_CARTRIDGE_PROVENANCE
+        && content.resolved_path.as_deref() == focused
+        // Asked through the shared bounded worker: never a blocking archive
+        // read on the interface thread. Still checking is "not yet".
+        && focused.is_some_and(|path| {
+            crate::emulator_setup::media_checks::cartridge(path, "NES")
+                == crate::emulator_setup::media_checks::Checked::Known(Some(true))
+        })
+}
+
+/// Whether Mesen can be given `content` as Play would prepare it: a direct
+/// file by its own structure, a zipped NES cartridge by the zipped route's
+/// preview (Play decides again from the extracted file).
+fn media_check(
+    content: &std::path::Path,
+    profile: &patch_manager::MesenProfile,
+    verified: bool,
+) -> Result<(), String> {
+    if archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(content, "NES") == Some(true)
+    {
+        return launch::mesen_nes_zip::zipped_mesen_nes_preview(content, profile, verified);
+    }
+    launch::mesen_nes::validate_mesen_nes_media(content)
+        .map_err(|detail| format!("Media is unsupported: {detail}"))
 }
 #[derive(Clone)]
 struct Profile {
@@ -108,9 +147,10 @@ pub(crate) fn contract_blocker(
     store: &[VersionEvidence],
     failures: &std::collections::BTreeMap<std::path::PathBuf, String>,
     content: &std::path::Path,
+    verified: bool,
 ) -> Option<String> {
-    if let Err(detail) = launch::mesen_nes::validate_mesen_nes_media(content) {
-        return Some(format!("Media is unsupported: {detail}"));
+    if let Err(detail) = media_check(content, profile, verified) {
+        return Some(detail);
     }
     let binding = match patch_manager::resolve_mesen_native_launch_binding(profile) {
         Ok(binding) => binding,
@@ -184,9 +224,16 @@ fn gather_recording(
         .profiles
         .into_iter()
         .map(|profile| {
-            let media_ok = launch::mesen_nes::validate_mesen_nes_media(&selection.path).is_ok();
+            let media_ok = media_check(&selection.path, &profile, selection.verified).is_ok();
             let firmware = launch::mesen_nes::inspect_mesen_nes_firmware(&profile, &selection.path);
-            let blocker = contract_blocker(&profile, &roots, store, &failures, &selection.path);
+            let blocker = contract_blocker(
+                &profile,
+                &roots,
+                store,
+                &failures,
+                &selection.path,
+                selection.verified,
+            );
             Profile {
                 input: launch::StandaloneProfileInput {
                     adapter_id: "mesen",

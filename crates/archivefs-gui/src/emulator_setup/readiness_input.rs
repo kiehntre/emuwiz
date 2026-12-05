@@ -1914,6 +1914,7 @@ impl ReadinessSources<'_> {
                     crate::emulator_setup::mesen::Selection {
                         path: path.into(),
                         identity: identity_status.clone(),
+                        verified: (self.verified_system)(path) == Some("NES"),
                     },
                 );
                 standalone_profiles.extend(snapshot.inputs());
@@ -1929,13 +1930,28 @@ impl ReadinessSources<'_> {
             &remembered,
         );
         // Only RetroArch can launch a zipped cartridge; a standalone emulator
-        // would be handed the ZIP itself, which its preflight refuses.
+        // would be handed the ZIP itself, which its preflight refuses. Mesen
+        // is the one exception, for a zipped NES cartridge: its Play extracts
+        // the member and prepares it (`launch::mesen_nes_zip`).
         if archivefs_core::launch::is_staged_provenance(&content.provenance) {
+            let mesen_zip = crate::emulator_setup::mesen::stages_zipped_nes(
+                &identity_status,
+                &content,
+                focused,
+            );
             for candidate in &mut plan.candidates {
                 if matches!(
                     candidate.target,
                     archivefs_core::launch::LaunchTarget::Standalone { .. }
-                ) {
+                ) && !(mesen_zip
+                    && matches!(
+                        candidate.target,
+                        archivefs_core::launch::LaunchTarget::Standalone {
+                            adapter_id: "mesen",
+                            ..
+                        }
+                    ))
+                {
                     candidate.readiness = archivefs_core::launch::LaunchReadiness::Blocked;
                     candidate
                         .blockers
