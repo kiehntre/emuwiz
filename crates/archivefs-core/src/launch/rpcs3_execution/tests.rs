@@ -373,9 +373,9 @@ fn a_linked_iso_launches_from_its_real_file_with_the_same_save_identity() {
 #[test]
 fn a_game_folder_below_a_linked_system_folder_launches_like_the_unlinked_game() {
     // The owner's layout: one link at the system folder, the extracted game
-    // a real folder below it.
+    // (with dots in its name) a real folder below it.
     let ready = build_ready_fixture("linked-system-folder", |fixture| {
-        let content = fixture.path("real/ps3/Game Name (USA)");
+        let content = fixture.path("real/ps3/Game Name (USA) (v02.00)");
         ps3_folder(&content, PS3_TITLE_ID, true);
         content
     });
@@ -389,7 +389,7 @@ fn a_game_folder_below_a_linked_system_folder_launches_like_the_unlinked_game() 
     )
     .unwrap();
     let mut request = ready.request.clone();
-    request.selected_content_path = ready.fixture.path("library/ps3/Game Name (USA)");
+    request.selected_content_path = ready.fixture.path("library/ps3/Game Name (USA) (v02.00)");
     let linked = preflight_rpcs3_launch(&request, &ready.roots).expect("the linked game launches");
     assert_eq!(linked, unlinked);
     assert_eq!(linked.arguments, vec![real.clone().into_os_string()]);

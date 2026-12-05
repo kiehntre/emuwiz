@@ -109,7 +109,7 @@ pub(crate) fn inspect(
     if claims == 0 {
         return Err("No current C64 DAT identity remains.".into());
     }
-    let (bytes, file) = read_regular(path, MAX_CARTRIDGE_BYTES)?;
+    let (bytes, file) = read_cartridge(path, MAX_CARTRIDGE_BYTES)?;
     archivefs_core::disk_format::crt::verify_standard_8k_rom(path, &bytes)?;
     let sha256 = crate::gui_v2::vice_evidence::hex(&sha2::Sha256::digest(&bytes));
     let actual = [
@@ -142,6 +142,29 @@ pub(crate) fn inspect(
         file,
         catalogues,
     })
+}
+
+/// The cartridge's bytes: a row reached through a library link (a file link,
+/// or a followed folder link above it) is read through the shared link gate
+/// and bound to the opened target; any other row keeps [`read_regular`].
+fn read_cartridge(path: &Path, maximum: u64) -> Result<(Vec<u8>, CapturedFileIdentity), String> {
+    use archivefs_core::launch::linked_content;
+    if linked_content::linked_file_identity(path).is_none() {
+        return read_regular(path, maximum);
+    }
+    let (mut file, opened) = linked_content::open_content_file(path)?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(maximum + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let after = CapturedFileIdentity::capture(&file.metadata().map_err(|e| e.to_string())?);
+    let named = linked_content::linked_file_identity(path)
+        .ok_or("File changed while checking; refresh VICE readiness.")??;
+    if bytes.len() as u64 > maximum || opened != after || after != named {
+        return Err("File changed while checking; refresh VICE readiness.".into());
+    }
+    Ok((bytes, opened))
 }
 
 /// Nonblocking, no-follow bounded read; never opens a FIFO or imported command.

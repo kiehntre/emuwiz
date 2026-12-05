@@ -286,6 +286,46 @@ mod tests {
     }
 
     #[test]
+    fn a_library_link_to_the_game_launches_through_the_link_path() {
+        let fx = fixture();
+        let library = fx._dir.path().join("library");
+        fs::create_dir(&library).unwrap();
+        let link = library
+            .join("Linked Game")
+            .with_extension(fx.rom.extension().unwrap());
+        std::os::unix::fs::symlink(&fx.rom, &link).unwrap();
+        let before = fs::read(&fx.rom).unwrap();
+        let mut req = request(&fx);
+        req.selected_content_path = link.clone();
+        req.content_identity = crate::launch::linked_content::linked_file_identity(&link)
+            .expect("the row is a link")
+            .expect("the link is usable");
+        let command = preflight_rmg_launch(&req, &fx.roots, &identity("N64", "z64sha")).unwrap();
+        // The emulator is given the row (link) path, so anything it names
+        // after the game keeps the library name; the original is untouched.
+        assert_eq!(
+            command.arguments.last(),
+            Some(&link.clone().into_os_string())
+        );
+        assert_eq!(fs::read(&fx.rom).unwrap(), before);
+        // The link now leads to another file: refused.
+        let other = fx
+            ._dir
+            .path()
+            .join("Other")
+            .with_extension(fx.rom.extension().unwrap());
+        fs::write(&other, b"other-bytes").unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert!(preflight_rmg_launch(&req, &fx.roots, &identity("N64", "z64sha")).is_err());
+        // The link leads nowhere: refused with the cause.
+        fs::remove_file(&other).unwrap();
+        let error = preflight_rmg_launch(&req, &fx.roots, &identity("N64", "z64sha")).unwrap_err();
+        assert_eq!(error.kind, RmgLaunchPreflightErrorKind::ContentIsSymlink);
+        assert!(error.detail.contains("not there"), "{}", error.detail);
+    }
+
+    #[test]
     fn ready_request_produces_the_exact_argv() {
         let fx = fixture();
         let command =
