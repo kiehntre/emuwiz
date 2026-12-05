@@ -2225,9 +2225,14 @@ mod esde {
             "{most_readers} readers were held at once"
         );
         assert!(most_readers > 0, "the fixture did stall readers");
+        // A frame that waited for the storage could not end before the
+        // reader's deadline; anything shorter is the machine being busy,
+        // not the screen waiting (a fixed 200 ms failed at 200.4 ms on a
+        // loaded build host).
         assert!(
-            slowest_frame < std::time::Duration::from_millis(200),
-            "a frame took {slowest_frame:?} while storage was stalled"
+            slowest_frame < prober.deadline,
+            "a frame took {slowest_frame:?} while storage was stalled (reader deadline {:?})",
+            prober.deadline
         );
         assert!(link.is_symlink(), "previews change nothing");
 
