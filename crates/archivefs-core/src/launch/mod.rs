@@ -180,6 +180,7 @@ pub mod installation;
 mod installation_kinds_tests;
 pub mod installation_known;
 pub mod installation_support;
+pub mod installed_game;
 pub mod readiness;
 pub mod resource_grants;
 pub mod retroarch_command;
@@ -190,6 +191,7 @@ pub mod rmg_command;
 pub mod rmg_execution;
 pub mod rpcs3_command;
 pub mod rpcs3_execution;
+pub mod rpcs3_installed;
 pub mod rpcs3_packages;
 #[cfg(target_os = "linux")]
 pub mod safe_launch_sandbox;

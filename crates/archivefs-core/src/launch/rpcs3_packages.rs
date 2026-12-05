@@ -116,9 +116,10 @@ pub fn rpcs3_install_package_command(
     })
 }
 
-/// The title ID an installed title's own `PARAM.SFO` states. A bounded read
-/// of one real file inside the profile; `None` when it cannot be read.
-fn installed_title_id_from_sfo(folder: &Path) -> Option<String> {
+/// An installed title's own `PARAM.SFO`: one bounded read of one real file
+/// (a link is refused, never followed); `None` when it cannot be read or is
+/// not a `PARAM.SFO`.
+pub(crate) fn installed_param_sfo(folder: &Path) -> Option<crate::param_sfo::SfoObservation> {
     use std::io::Read;
     let file =
         crate::launch::process_spawn::open_regular_file_nonblocking(&folder.join("PARAM.SFO"))
@@ -127,9 +128,36 @@ fn installed_title_id_from_sfo(folder: &Path) -> Option<String> {
     file.take(crate::param_sfo::MAX_SFO_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    crate::param_sfo::parse_param_sfo(&bytes)?
+    crate::param_sfo::parse_param_sfo(&bytes)
+}
+
+/// The title ID an installed title's own `PARAM.SFO` states; `None` when it
+/// cannot be read.
+fn installed_title_id_from_sfo(folder: &Path) -> Option<String> {
+    installed_param_sfo(folder)?
         .get_text("TITLE_ID")
         .map(str::to_string)
+}
+
+/// `rpcs3 --no-gui <boot>`, for a boot file inside the RPCS3 profile the
+/// binding belongs to. Nothing outside that profile is shown to a Flatpak
+/// RPCS3. The caller has checked what `boot` is.
+pub(crate) fn rpcs3_boot_command(
+    binding: &Rpcs3LaunchBinding,
+    boot: PathBuf,
+) -> Result<PreparedProcessCommand, String> {
+    let arguments = binding
+        .installation
+        .wrap_arguments(
+            &VisibilityPlan::new(),
+            vec![OsString::from("--no-gui"), boot.into()],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(PreparedProcessCommand {
+        executable: binding.executable.clone(),
+        arguments,
+        working_directory: None,
+    })
 }
 
 /// The command that starts a title RPCS3 has installed, exactly as RPCS3
@@ -161,19 +189,7 @@ pub fn installed_ps3_title_play_command(
         }
         None => return Err("the installed game's PARAM.SFO could not be read".into()),
     }
-    let boot = folder.join("USRDIR").join("EBOOT.BIN");
-    let arguments = binding
-        .installation
-        .wrap_arguments(
-            &VisibilityPlan::new(),
-            vec![OsString::from("--no-gui"), boot.into()],
-        )
-        .map_err(|error| error.to_string())?;
-    Ok(PreparedProcessCommand {
-        executable: binding.executable.clone(),
-        arguments,
-        working_directory: None,
-    })
+    rpcs3_boot_command(binding, folder.join("USRDIR").join("EBOOT.BIN"))
 }
 
 /// What a PS3 package is to the player, in the words Blue shows. A package
