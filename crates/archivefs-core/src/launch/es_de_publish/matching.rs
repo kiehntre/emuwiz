@@ -75,6 +75,9 @@ fn identity(_: &Path) -> std::io::Result<Identity> {
 
 /// The verified, canonical ROM directory for one ES-DE system, or why there
 /// is none. Never the gamelist's directory.
+/// [`system_rom_root`]'s reason when the configured folder is not there.
+pub(super) const ROM_DIRECTORY_ABSENT: &str = "the ROM directory does not exist";
+
 pub(super) fn system_rom_root(
     profile: &EsDeProfile,
     es_de_system: &str,
@@ -114,7 +117,7 @@ pub(super) fn system_rom_root(
     };
     let text = root.to_str().ok_or("the ROM path is not valid UTF-8")?;
     let lexical = lexical_absolute(text).ok_or("the ROM path is relative or contains '..'")?;
-    let canonical = fs::canonicalize(&lexical).map_err(|_| "the ROM directory does not exist")?;
+    let canonical = fs::canonicalize(&lexical).map_err(|_| ROM_DIRECTORY_ABSENT)?;
     if !fs::metadata(&canonical).is_ok_and(|m| m.is_dir()) {
         return Err("the ROM path is not a directory");
     }

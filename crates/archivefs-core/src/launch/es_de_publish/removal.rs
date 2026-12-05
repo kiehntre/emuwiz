@@ -942,18 +942,24 @@ pub fn es_de_profile_gamelists(
             if !seen.insert(name) {
                 continue;
             }
-            let root = matching::system_rom_root(profile, name)
+            let root = match matching::system_rom_root(profile, name)
                 .or_else(|reason| home_based_rom_root(profile, name).ok_or(reason))
-                .map_err(|reason| {
-                    conflict(
+            {
+                Ok(root) => root,
+                // ES-DE defines far more systems than anyone has folders
+                // for: a game folder that is not there holds no list.
+                Err(matching::ROM_DIRECTORY_ABSENT) => continue,
+                Err(reason) => {
+                    return Err(conflict(
                         Path::new(&settings.display),
                         format!(
                             "ES-DE keeps its game lists inside the game folders \
-                         (LegacyGamelistFileLocation) and the game folder of \"{name}\" \
-                         cannot be worked out: {reason}"
+                             (LegacyGamelistFileLocation) and the game folder of \"{name}\" \
+                             cannot be worked out: {reason}"
                         ),
-                    )
-                })?;
+                    ));
+                }
+            };
             push(root.join("gamelist.xml"), Some(root));
         }
     }

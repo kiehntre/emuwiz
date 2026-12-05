@@ -2175,8 +2175,15 @@ fn lists_es_de_keeps_in_the_game_folders_are_checked() {
         ),
     )
     .unwrap();
-    let lists = es_de_profile_gamelists(&profile).unwrap();
+    // No game folder yet: nothing there to list, and not an error.
     let in_folder = roms.join("psx/gamelist.xml");
+    let lists = es_de_profile_gamelists(&profile).unwrap();
+    assert!(
+        !lists.iter().any(|(path, _)| *path == in_folder),
+        "{lists:?}"
+    );
+    std::fs::create_dir_all(roms.join("psx")).unwrap();
+    let lists = es_de_profile_gamelists(&profile).unwrap();
     let (_, root) = lists
         .iter()
         .find(|(path, _)| *path == in_folder)
@@ -2189,7 +2196,6 @@ fn lists_es_de_keeps_in_the_game_folders_are_checked() {
             .any(|(path, _)| *path == home.join("gamelists/psx/gamelist.xml"))
     );
 
-    std::fs::create_dir_all(roms.join("psx")).unwrap();
     std::fs::write(
         &in_folder,
         "<gameList>\n<game><path>./Played.cue</path></game>\n</gameList>\n",
