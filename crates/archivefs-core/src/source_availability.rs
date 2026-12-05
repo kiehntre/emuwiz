@@ -74,6 +74,13 @@ pub const MAX_PREFIX_BYTES: usize = 1024 * 1024;
 /// for this long, and for as long after it as any reader on it has not
 /// ended. A person's Recheck asks at once.
 const STALL_HOLD: Duration = Duration::from_secs(15);
+const JOB_MODE: &str = "job";
+/// A job's answer is small: a checksum, a yes or no, a sentence.
+const MAX_JOB_ANSWER: usize = 64 * 1024;
+/// A job over a whole file is given a second for every this many bytes the
+/// file is listed with, on top of the base deadline, up to the ceiling.
+const JOB_BYTES_PER_SECOND: f64 = 512.0 * 1024.0;
+const JOB_CEILING: Duration = Duration::from_secs(30 * 60);
 /// The program a live probe runs: the running image itself, whatever has
 /// since been put at the path it was started from.
 const RUNNING_IMAGE: &str = "/proc/self/exe";
@@ -533,7 +540,14 @@ impl SourceProber {
             reader_ended,
             detail: detail.into(),
         };
-        let run = match self.run_reader(&[], path, mount, self.deadline, MAX_ANSWER as usize) {
+        let run = match self.run_reader(
+            &[],
+            path,
+            mount,
+            self.deadline,
+            MAX_ANSWER as usize,
+            Sizing::Fixed,
+        ) {
             Started::Ran(run) => run,
             Started::Refused(detail) => {
                 return result(Availability::NotChecked, 0, true, detail.as_str());
@@ -639,6 +653,7 @@ impl SourceProber {
             mount,
             self.read_deadline(max_bytes),
             max_bytes + READ_SLACK,
+            Sizing::Read(max_bytes),
         ) {
             Started::Ran(run) => run,
             Started::Refused(detail) => {
@@ -775,7 +790,7 @@ impl SourceProber {
             OsString::from(STAT_MODE),
             if follow { "follow" } else { "no-follow" }.into(),
         ];
-        match self.ask(&mode, path, place, self.deadline, MAX_ANSWER as usize) {
+        match self.ask(&mode, path, place, self.deadline, MAX_ANSWER as usize, None) {
             Bounded::Answered((said, _)) => match said.facts {
                 Some(facts) => Bounded::Answered(facts),
                 None => Bounded::Unreadable("The storage could not be read.".into()),
@@ -815,7 +830,7 @@ impl SourceProber {
         }
         let mode = [OsString::from(LIST_MODE), max_names.to_string().into()];
         let cap = max_names * LIST_BYTES_PER_NAME + READ_SLACK;
-        match self.ask(&mode, path, place, self.read_deadline(cap), cap) {
+        match self.ask(&mode, path, place, self.read_deadline(cap), cap, None) {
             Bounded::Answered((said, Some(bytes))) => {
                 use std::os::unix::ffi::OsStringExt;
                 Bounded::Answered(Listing {
@@ -859,7 +874,7 @@ impl SourceProber {
         }
         let mode = [OsString::from(LINK_MODE)];
         let cap = MAX_LINK_BYTES + READ_SLACK;
-        match self.ask(&mode, path, place, self.deadline, cap) {
+        match self.ask(&mode, path, place, self.deadline, cap, None) {
             Bounded::Answered((_, Some(bytes))) => {
                 use std::os::unix::ffi::OsStringExt;
                 Bounded::Answered(PathBuf::from(OsString::from_vec(bytes)))
@@ -895,13 +910,95 @@ impl SourceProber {
         }
         let mode = [OsString::from(PREFIX_MODE), bytes.to_string().into()];
         let deadline = self.read_deadline(bytes);
-        match self.ask(&mode, path, place, deadline, bytes + READ_SLACK) {
+        match self.ask(
+            &mode,
+            path,
+            place,
+            deadline,
+            bytes + READ_SLACK,
+            Some(bytes),
+        ) {
             Bounded::Answered((_, Some(prefix))) => Bounded::Answered(prefix),
             Bounded::Answered((said, None)) if said.folder => {
                 Bounded::Unreadable("That is a folder, not a file.".into())
             }
             Bounded::Answered(_) => Bounded::Unreadable("The file could not be read.".into()),
             other => other.map(|_| unreachable!()),
+        }
+    }
+
+    /// The deadline for a job over a whole file listed with `size` bytes.
+    pub fn job_deadline(&self, size: u64) -> Duration {
+        (self.deadline + Duration::from_secs_f64(size as f64 / JOB_BYTES_PER_SECOND))
+            .min(JOB_CEILING.max(self.deadline))
+    }
+
+    /// Runs one of the named jobs ([`JOBS`]) over the file `path` and hands
+    /// over its small answer: a checksum, a yes or no, a refusal's words.
+    /// On this computer's own disks the job runs here. Anywhere else it
+    /// runs in the child reader, so the blocking reads are never inside
+    /// this process: against the same budget, stopped at a deadline that
+    /// grows with the file's listed size, and at once when `cancel` is set.
+    /// The file's bytes never cross the pipe, only the answer.
+    pub fn job_bounded(
+        &self,
+        name: &str,
+        arguments: &[&str],
+        path: &Path,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Bounded<Result<Vec<u8>, String>> {
+        let place = Mounts::live().place(path);
+        self.job_at(name, arguments, path, &place, cancel)
+    }
+
+    pub fn job_at(
+        &self,
+        name: &str,
+        arguments: &[&str],
+        path: &Path,
+        place: &Place,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Bounded<Result<Vec<u8>, String>> {
+        if place.storage == Storage::Local {
+            return match job(name, arguments, path) {
+                Some(answer) => Bounded::Answered(answer),
+                None => Bounded::Unreadable("There is no such job.".into()),
+            };
+        }
+        let mut mode = vec![OsString::from(JOB_MODE), name.into()];
+        mode.extend(arguments.iter().map(OsString::from));
+        let run = match self.run_reader(
+            &mode,
+            path,
+            place.mount_id,
+            self.deadline,
+            MAX_JOB_ANSWER + READ_SLACK,
+            Sizing::Job(cancel),
+        ) {
+            Started::Ran(run) => run,
+            Started::Refused(_) => return Bounded::BudgetSpent,
+            Started::NotStarted => return Bounded::NotStarted,
+        };
+        if run.cancelled {
+            return Bounded::NotStarted;
+        }
+        if !run.finished {
+            return Bounded::Stalled;
+        }
+        if run.overflowed {
+            return Bounded::Unreadable("The reader handed over more than was asked for.".into());
+        }
+        let (head, content) = split_content(&run.output);
+        let said = said(head);
+        if said.absent {
+            return Bounded::Absent;
+        }
+        match content {
+            Some([b'O', answer @ ..]) if !said.failed => Bounded::Answered(Ok(answer.to_vec())),
+            Some([b'E', why @ ..]) if !said.failed => {
+                Bounded::Answered(Err(String::from_utf8_lossy(why).into_owned()))
+            }
+            _ => Bounded::Unreadable("The storage could not be read.".into()),
         }
     }
 
@@ -914,8 +1011,16 @@ impl SourceProber {
         place: &Place,
         deadline: Duration,
         cap: usize,
+        asked_bytes: Option<usize>,
     ) -> Bounded<(Said, Option<Vec<u8>>)> {
-        let run = match self.run_reader(mode, path, place.mount_id, deadline, cap) {
+        let run = match self.run_reader(
+            mode,
+            path,
+            place.mount_id,
+            deadline,
+            cap,
+            asked_bytes.map_or(Sizing::Fixed, Sizing::Read),
+        ) {
             Started::Ran(run) => run,
             Started::Refused(_) => return Bounded::BudgetSpent,
             Started::NotStarted => return Bounded::NotStarted,
@@ -941,6 +1046,13 @@ impl SourceProber {
     /// takes in what it writes (at most `cap` bytes) while it runs, and
     /// stops it at `deadline`. A reader that will not end is set aside,
     /// still counted, until it does.
+    ///
+    /// `sizing`: how the deadline follows the size the reader says the file
+    /// is listed with. For a read of the file's content `deadline` allows
+    /// for all that was asked for; once the listed size is known it is the
+    /// one for what can actually come (the smaller of the two), so a small
+    /// file asked for with a large allowance is not waited for as if it
+    /// were large. For a job over the whole file it grows with that size.
     fn run_reader(
         &self,
         mode: &[OsString],
@@ -948,6 +1060,7 @@ impl SourceProber {
         mount: Option<u64>,
         deadline: Duration,
         cap: usize,
+        sizing: Sizing<'_>,
     ) -> Started {
         let started = Instant::now();
         let slot = match self.ledger.reserve(mount) {
@@ -990,10 +1103,30 @@ impl SourceProber {
             return Started::NotStarted;
         };
         let mut output = Output::new(child.stdout.take(), cap);
+        let mut deadline = deadline;
+        let mut sized = false;
+        let mut cancelled = false;
         let finished = loop {
             // Taken in as it comes: a reader with more to say than the
             // pipe holds would otherwise wait on the parent for ever.
             output.take_in();
+            if !sized && let Some(listed) = listed_size(&output.bytes) {
+                match sizing {
+                    Sizing::Fixed => {}
+                    Sizing::Read(asked) => {
+                        let coming = usize::try_from(listed).unwrap_or(usize::MAX).min(asked);
+                        deadline = deadline.min(self.read_deadline(coming));
+                    }
+                    Sizing::Job(_) => deadline = self.job_deadline(listed),
+                }
+                sized = true;
+            }
+            if let Sizing::Job(Some(cancel)) = sizing
+                && cancel.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                cancelled = true;
+                break false;
+            }
             match child.try_wait() {
                 Ok(Some(_)) | Err(_) => break true,
                 Ok(None) if started.elapsed() >= deadline => break false,
@@ -1001,8 +1134,12 @@ impl SourceProber {
             }
         };
         let elapsed = started.elapsed();
-        self.ledger
-            .record(mount, finished, "The storage did not answer in time.");
+        // A reader stopped because its answer is no longer wanted says
+        // nothing about the storage.
+        if !cancelled {
+            self.ledger
+                .record(mount, finished, "The storage did not answer in time.");
+        }
         let reader_ended = finished || self.put_away(&mut child);
         output.take_in();
         if !reader_ended {
@@ -1011,6 +1148,7 @@ impl SourceProber {
         let (output, overflowed) = output.into_bytes();
         Started::Ran(Run {
             finished,
+            cancelled,
             elapsed,
             reader_ended,
             output,
@@ -1069,8 +1207,21 @@ enum Started {
     NotStarted,
 }
 
+/// How a reader's deadline follows the listed size of its file.
+#[derive(Clone, Copy)]
+enum Sizing<'a> {
+    /// It does not.
+    Fixed,
+    /// A read of at most this many bytes of the content.
+    Read(usize),
+    /// A job over the whole file; stopped early when the flag is set.
+    Job(Option<&'a std::sync::atomic::AtomicBool>),
+}
+
 struct Run {
     finished: bool,
+    /// Stopped because the caller no longer wanted the answer.
+    cancelled: bool,
     elapsed: Duration,
     reader_ended: bool,
     output: Vec<u8>,
@@ -1166,6 +1317,21 @@ struct Said {
     more: bool,
     /// Not the kind of thing the question was about.
     not_that: bool,
+}
+
+/// The size the reader said the file is listed with, once its first line
+/// is in (it is said before anything of the file is read).
+fn listed_size(bytes: &[u8]) -> Option<u64> {
+    // Whole lines only; the reader's first line of its own decides.
+    let whole = &bytes[..bytes.iter().rposition(|byte| *byte == b'\n')?];
+    let line = whole
+        .split(|byte| *byte == b'\n')
+        .find(|line| line.starts_with(ANSWER.as_bytes()))?;
+    std::str::from_utf8(&line[ANSWER.len()..])
+        .ok()?
+        .strip_prefix("listed ")?
+        .parse()
+        .ok()
 }
 
 /// The reader's lines among what it wrote.
@@ -1335,6 +1501,14 @@ pub fn run_helper(arguments: &[OsString]) -> Result<(), String> {
             return say_names(Path::new(path), max);
         }
         [mode, path] if mode == LINK_MODE => return say_link(Path::new(path)),
+        [mode, name, arguments @ .., path] if mode == JOB_MODE => {
+            let arguments: Vec<&str> = arguments
+                .iter()
+                .map(|argument| argument.to_str().ok_or("wrong arguments"))
+                .collect::<Result<_, _>>()?;
+            let name = name.to_str().ok_or("wrong arguments")?;
+            return run_job(name, &arguments, Path::new(path));
+        }
         [mode, max, path] if mode == PREFIX_MODE => {
             let max = max
                 .to_str()
@@ -1478,6 +1652,69 @@ fn say_prefix(path: &Path, max: usize) -> Result<(), String> {
         return say("unreadable");
     }
     say_content(&bytes)
+}
+
+/// The jobs the child reader can run over a file, by name, with what each
+/// hands back. Each is the function the program already used on the path.
+///
+/// - `nkit <system>`: whether a GameCube or Wii disc may be launched as it
+///   is. Nothing on yes; the refusal's words on no.
+/// - `ipf-zip <system>`: one byte, whether every disk in the ZIP names the
+///   system in its own IPF header.
+/// - `zipped-disc <system>`: one byte, whether the ZIP holds one valid disc.
+/// - `hashes`: the whole file's CRC32, MD5 and SHA-1 with the fingerprint
+///   they describe ([`crate::identity_source::hashing::LocalHashes`], JSON).
+/// - `cheat-key`: SHA-256 (32 bytes), CRC32 and size (little-endian, 4 and
+///   8 bytes) of the whole file.
+pub const JOBS: [&str; 5] = ["nkit", "ipf-zip", "zipped-disc", "hashes", "cheat-key"];
+
+/// Runs the named job here. `None`: no such job, or wrong arguments.
+fn job(name: &str, arguments: &[&str], path: &Path) -> Option<Result<Vec<u8>, String>> {
+    Some(match (name, arguments) {
+        ("nkit", [system]) => {
+            crate::launch::nkit_readiness::check_raw_nkit_launch(system, path).map(|()| Vec::new())
+        }
+        ("ipf-zip", [system]) => Ok(vec![u8::from(
+            crate::launch::fsuae_ipf_zip::is_amiga_ipf_zip(path, system),
+        )]),
+        ("zipped-disc", [system]) => Ok(vec![u8::from(crate::launch::beebjit::is_zipped_disc(
+            path, system,
+        ))]),
+        ("hashes", []) => {
+            let root = path.parent().unwrap_or(path);
+            let trusted = crate::safe_read::TrustedRoots::from_paths([root]);
+            crate::identity_source::hashing::hash_file(path, &trusted, None)
+                .map_err(|refusal| refusal.detail())
+                .and_then(|hashes| serde_json::to_vec(&hashes).map_err(|error| error.to_string()))
+        }
+        ("cheat-key", []) => crate::cheat_finder::cheat_store::GameKey::of_file(path).map(|key| {
+            let mut answer = key.sha256.to_vec();
+            answer.extend(key.crc32.to_le_bytes());
+            answer.extend(key.size.to_le_bytes());
+            answer
+        }),
+        _ => return None,
+    })
+}
+
+/// The reader for a job: says the file's listed size first (the deadline
+/// follows it), then the job's answer, marked as found or refused.
+fn run_job(name: &str, arguments: &[&str], path: &Path) -> Result<(), String> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return say("absent"),
+        Err(_) => return say("unreadable"),
+    };
+    say(&format!(
+        "listed {}",
+        if metadata.is_dir() { 0 } else { metadata.len() }
+    ))?;
+    let mut answer = match job(name, arguments, path).ok_or("wrong arguments")? {
+        Ok(found) => [b"O".as_slice(), &found].concat(),
+        Err(why) => [b"E".as_slice(), why.as_bytes()].concat(),
+    };
+    answer.truncate(MAX_JOB_ANSWER);
+    say_content(&answer)
 }
 
 /// The reader for a bounded read: the whole file, at most `max` bytes, or
@@ -1921,6 +2158,77 @@ mod tests {
         assert_eq!(prober.stuck(), 0);
     }
 
+    /// A whole-file job (here the cheat key: SHA-256, CRC32, size) runs in
+    /// the reader, hands back only its answer, gives the same answer as the
+    /// function run in place, and on a file whose read never comes is
+    /// stopped at the deadline for the file's listed size, or at once when
+    /// its answer is no longer wanted.
+    #[test]
+    fn a_job_runs_in_the_reader_and_a_stalled_one_is_stopped_at_its_deadline() {
+        use sha2::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let place = |storage, mount_id| Place {
+            storage,
+            mount_id,
+            absent: false,
+            through_link: false,
+        };
+        let remote = place(Storage::Remote, Some(41));
+        let file = dir.path().join("game.bin");
+        let bytes = vec![5u8; 300_000];
+        fs::write(&file, &bytes).unwrap();
+        let mut prober = real().with_readers_the_kernel_keeps(Duration::from_millis(50));
+        let Bounded::Answered(Ok(answer)) = prober.job_at("cheat-key", &[], &file, &remote, None)
+        else {
+            panic!("no answer");
+        };
+        assert_eq!(answer.len(), 44);
+        assert_eq!(answer[..32], sha2::Sha256::digest(&bytes)[..]);
+        assert_eq!(answer[36..], 300_000u64.to_le_bytes());
+        assert_eq!(
+            prober.job_at("cheat-key", &[], &file, &place(Storage::Local, None), None),
+            Bounded::Answered(Ok(answer))
+        );
+        // A refusal's words come back as the job's own answer.
+        assert!(matches!(
+            prober.job_at("nkit", &["GameCube"], &file, &remote, None),
+            Bounded::Answered(_)
+        ));
+        assert_eq!(
+            prober.job_at("no-such-job", &[], &file, &remote, None),
+            Bounded::Unreadable("The storage could not be read.".into())
+        );
+        assert_eq!(prober.stuck(), 0);
+
+        // Listed, and its read never comes.
+        let pipe = stalling(dir.path());
+        prober.deadline = Duration::from_millis(1000);
+        let started = Instant::now();
+        assert_eq!(
+            prober.job_at("cheat-key", &[], &pipe, &remote, None),
+            Bounded::Stalled
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(prober.mount_state_at(&remote).stalled());
+        // No longer wanted: stopped at once, and that says nothing of the mount.
+        prober.forget_mount_at(&remote);
+        prober.deadline = Duration::from_secs(30);
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let started = Instant::now();
+        assert_eq!(
+            prober.job_at("cheat-key", &[], &pipe, &remote, Some(&cancel)),
+            Bounded::NotStarted
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!prober.mount_state_at(&remote).stalled());
+        drop(pipe_writer(&pipe));
+        let until = Instant::now() + Duration::from_secs(20);
+        while prober.stuck() > 0 {
+            assert!(Instant::now() < until, "a reader is still counted");
+            std::thread::sleep(POLL);
+        }
+    }
+
     #[test]
     fn bounded_stat_list_link_and_prefix_answer_through_the_reader() {
         let dir = tempfile::tempdir().unwrap();
@@ -2143,6 +2451,38 @@ mod tests {
         assert!(prober.read_deadline(4096) < prober.deadline + Duration::from_millis(10));
         assert!(prober.read_deadline(4 << 20) > prober.read_deadline(4096));
         assert_eq!(prober.read_deadline(MAX_READ_BYTES), READ_CEILING);
+    }
+
+    /// Regression: the deadline grew with the bytes ASKED for, so a small
+    /// stalled file asked for with a 16 MiB allowance was waited for as if
+    /// it were 16 MiB (about 20 s). It is refused at about the base deadline.
+    #[test]
+    fn a_small_stalled_file_asked_with_a_large_cap_is_refused_at_the_base_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        // Listed with no bytes; its read never comes.
+        let pipe = stalling(dir.path());
+        let mut prober = real().with_readers_the_kernel_keeps(Duration::from_millis(50));
+        prober.deadline = Duration::from_millis(1000);
+        let cap = 16 << 20;
+        // What the old code waited: several times the base deadline.
+        assert!(prober.read_deadline(cap) > prober.deadline + Duration::from_secs(8));
+        let started = Instant::now();
+        let read = prober.read_on(&pipe, cap, Storage::Remote, Some(6));
+        let took = started.elapsed();
+        assert!(
+            took < prober.deadline + Duration::from_secs(3),
+            "waited {took:?} for a file listed with no bytes"
+        );
+        let Err(ReadRefusal::Storage(result)) = read else {
+            panic!("{read:?}");
+        };
+        assert_eq!(result.availability, Availability::AgedOut, "{result:?}");
+        drop(pipe_writer(&pipe));
+        let until = Instant::now() + Duration::from_secs(20);
+        while prober.stuck() > 0 {
+            assert!(Instant::now() < until, "the reader is still counted");
+            std::thread::sleep(POLL);
+        }
     }
 
     #[test]

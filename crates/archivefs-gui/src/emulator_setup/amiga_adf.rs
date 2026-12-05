@@ -177,11 +177,9 @@ pub(crate) fn ipf_zip_inputs(zip: &Path, game_key: &str) -> Option<IpfZipLaunchI
         return None;
     }
     // Every disk in the ZIP must name the Amiga in its own IPF header. Read
-    // once for an unchanged ZIP, off this thread unless the ZIP is on this
-    // computer's own disks; nothing is offered until it is known.
-    if !*crate::storage_gate::found("amiga-ipf-zip", zip, 0, |zip| {
-        archivefs_core::launch::fsuae_ipf_zip::is_amiga_ipf_zip(zip, "Amiga")
-    })? {
+    // once for an unchanged ZIP, by the child reader unless the ZIP is on
+    // this computer's own disks; nothing is offered until it is known.
+    if !crate::storage_gate::job_says_yes("ipf-zip", &["Amiga"], zip)? {
         return None;
     }
     let now = stamp(&[zip]);

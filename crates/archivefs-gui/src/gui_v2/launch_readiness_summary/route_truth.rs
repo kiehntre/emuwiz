@@ -384,11 +384,13 @@ fn stamps_of(paths: &(Option<PathBuf>, Option<PathBuf>)) -> Stamps {
     }
 }
 
+/// On a worker thread: asked of the child reader, not looked at inside
+/// this process, unless the file is on this computer's own disks.
 fn stamp(path: &Path) -> Option<FileStamp> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let facts = crate::storage_gate::waiting(|| crate::storage_gate::facts(path))?;
     Some(FileStamp {
-        len: metadata.len(),
-        modified: metadata.modified().ok(),
+        len: facts.size,
+        modified: facts.modified_time(),
     })
 }
 

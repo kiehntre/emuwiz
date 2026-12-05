@@ -60,7 +60,12 @@ pub(crate) fn is_bbc_disc(path: &Path, platform: &str) -> bool {
         return false;
     }
     ask(path, platform, |path, platform| {
-        archivefs_core::launch::beebjit::is_zipped_disc(path, platform)
+        // Read by the child reader, not this process, unless the ZIP is on
+        // this computer's own disks.
+        crate::storage_gate::waiting(|| {
+            crate::storage_gate::job_says_yes("zipped-disc", &[platform], path)
+        })
+        .unwrap_or(false)
     })
 }
 

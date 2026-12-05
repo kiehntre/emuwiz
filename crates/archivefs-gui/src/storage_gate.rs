@@ -137,6 +137,30 @@ pub(crate) fn found<T: Send + Sync + 'static>(
     }
 }
 
+/// The answer of one of the child reader's named jobs over the file
+/// (`archivefs_core::source_availability::JOBS`): run in the child reader,
+/// never inside this process, unless the file is on this computer's own
+/// disks, and not run again while the file is unchanged. `None` until it
+/// is known, and when the storage is not answering.
+pub(crate) fn job(
+    name: &'static str,
+    arguments: &[&str],
+    path: &Path,
+) -> Option<Arc<Result<Vec<u8>, String>>> {
+    if MAY_WAIT.get() {
+        return watch().job_waiting(name, arguments, path, None).answered();
+    }
+    match watch().job(name, arguments, path) {
+        Held::Known(Bounded::Answered(found)) => Some(found),
+        _ => None,
+    }
+}
+
+/// A job that answers yes or no.
+pub(crate) fn job_says_yes(name: &'static str, arguments: &[&str], path: &Path) -> Option<bool> {
+    Some(matches!(&*job(name, arguments, path)?, Ok(answer) if answer.as_slice() == [1]))
+}
+
 /// [`found`], for a cheap look whose answer also depends on local state
 /// that can change while the file does not: looked at again every few
 /// seconds, with the held answer handed over meanwhile.

@@ -825,20 +825,29 @@ pub(crate) fn compute_selected_evidence_enrichment_from_sources(
     )],
     cancel: Option<&AtomicBool>,
 ) -> Result<SelectedEvidenceEnrichment, String> {
-    let trusted_root = path.parent().unwrap_or(path).to_path_buf();
-    let trusted = TrustedRoots::from_paths([trusted_root.as_path()]);
     // The whole-file checksums are held against the file's size, time and
     // (on local disks) inode: an unchanged file is hashed once, however
-    // often it is selected.
-    let hashes = crate::storage_gate::watch()
-        .found_waiting_ok("whole-file-hashes", path, 0, |path| {
-            hash_file(path, &trusted, cancel)
-        })
-        .map_err(|refusal| match refusal {
-            Some(refusal) => format!("could not hash {}: {}", path.display(), refusal.detail()),
-            None => format!("could not hash {}", path.display()),
-        })?;
-    Ok(enrichment_from_hashes((*hashes).clone(), sources))
+    // often it is selected. Off this computer's own disks the file is
+    // hashed by the child reader, which is stopped at a deadline that
+    // grows with the file's size (or when `cancel` is set): only the
+    // checksums come back, and no read is ever inside this process.
+    use archivefs_core::source_availability::Bounded;
+    let could_not = |why: &str| format!("could not hash {}: {why}", path.display());
+    let hashes: LocalHashes =
+        match crate::storage_gate::watch().job_waiting("hashes", &[], path, cancel) {
+            Bounded::Answered(answer) => match &*answer {
+                Ok(json) => {
+                    serde_json::from_slice(json).map_err(|error| could_not(&error.to_string()))?
+                }
+                Err(detail) => return Err(could_not(detail)),
+            },
+            other => {
+                return Err(could_not(
+                    other.refusal().unwrap_or("its storage did not answer"),
+                ));
+            }
+        };
+    Ok(enrichment_from_hashes(hashes, sources))
 }
 
 fn enrichment_from_hashes(

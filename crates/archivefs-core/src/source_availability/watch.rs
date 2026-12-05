@@ -566,7 +566,7 @@ impl StorageWatch {
             place.storage
         });
         let key = (kind, path.to_path_buf());
-        let mut state = self.state();
+        let state = self.state();
         let mut held = None;
         if let Some((held_also, held_evidence, found, at)) = state.found.get(&key)
             && *held_also == also
@@ -621,6 +621,154 @@ impl StorageWatch {
             return Held::Known(Bounded::NotStarted);
         }
         meanwhile(Held::Pending)
+    }
+
+    /// The answer of one of the reader's named jobs
+    /// ([`super::JOBS`]) over the file `path`, remembered against the
+    /// file's change evidence like [`found`](Self::found): an unchanged
+    /// file is not read again. On local disks the job runs here. Anywhere
+    /// else it runs in the child reader (never a read inside this
+    /// process), and this hands over [`Held::Pending`] until it is done.
+    pub fn job(
+        &self,
+        name: &'static str,
+        arguments: &[&str],
+        path: &Path,
+    ) -> Held<Bounded<Arc<Result<Vec<u8>, String>>>> {
+        let place = self.place(path);
+        let facts = match self.stat(path, true) {
+            Held::Pending => return Held::Pending,
+            Held::Known(Bounded::Answered(facts)) => facts,
+            Held::Known(other) => return Held::Known(other.map(|_| unreachable!())),
+        };
+        let (key, also, evidence) = self.job_key(name, arguments, path, &place, &facts);
+        if let Some(found) = self.job_held(&key, also, &evidence) {
+            return Held::Known(Bounded::Answered(found));
+        }
+        if in_place(&place) {
+            return Held::Known(
+                self.job_now(name, arguments, path, &LOCAL, None, key, also, evidence),
+            );
+        }
+        if let Err(refused) = self.admit(path, &place) {
+            return refused.bounded();
+        }
+        if !self.state().working.insert(key.clone()) {
+            return Held::Pending;
+        }
+        let watch = self.clone();
+        let arguments: Vec<String> = arguments
+            .iter()
+            .map(|argument| argument.to_string())
+            .collect();
+        let path = path.to_path_buf();
+        let working = key.clone();
+        // A thread of its own: it only waits for the child reader, which is
+        // stopped at its deadline, but a checksum of a large file may take
+        // long and must not hold one of the few shared workers.
+        let started = std::thread::Builder::new()
+            .name("storage-watch-job".into())
+            .spawn(move || {
+                let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+                let _ = watch.job_now(
+                    name,
+                    &arguments,
+                    &path,
+                    &place,
+                    None,
+                    key.clone(),
+                    also,
+                    evidence,
+                );
+                watch.state().working.remove(&key);
+                watch.wake();
+            });
+        if started.is_err() {
+            self.state().working.remove(&working);
+            return Held::Known(Bounded::NotStarted);
+        }
+        Held::Pending
+    }
+
+    /// [`job`](Self::job) for a worker thread that may wait: asked now, in
+    /// the child reader unless the file is on local disks, stopped at its
+    /// deadline or when `cancel` is set.
+    pub fn job_waiting(
+        &self,
+        name: &'static str,
+        arguments: &[&str],
+        path: &Path,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Bounded<Arc<Result<Vec<u8>, String>>> {
+        let place = self.place(path);
+        let facts = match self.stat_waiting(path, true) {
+            Bounded::Answered(facts) => facts,
+            other => return other.map(|_| unreachable!()),
+        };
+        let (key, also, evidence) = self.job_key(name, arguments, path, &place, &facts);
+        if let Some(found) = self.job_held(&key, also, &evidence) {
+            return Bounded::Answered(found);
+        }
+        let place = if in_place(&place) { LOCAL } else { place };
+        self.job_now(name, arguments, path, &place, cancel, key, also, evidence)
+    }
+
+    fn job_key(
+        &self,
+        name: &'static str,
+        arguments: &[&str],
+        path: &Path,
+        place: &Place,
+        facts: &FileFacts,
+    ) -> ((&'static str, PathBuf), u64, ChangeEvidence) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        arguments.hash(&mut hasher);
+        let evidence = facts.change_evidence(if in_place(place) {
+            Storage::Local
+        } else {
+            place.storage
+        });
+        ((name, path.to_path_buf()), hasher.finish(), evidence)
+    }
+
+    fn job_held(
+        &self,
+        key: &(&'static str, PathBuf),
+        also: u64,
+        evidence: &ChangeEvidence,
+    ) -> Option<Arc<Result<Vec<u8>, String>>> {
+        let state = self.state();
+        let (held_also, held_evidence, found, _) = state.found.get(key)?;
+        (*held_also == also && held_evidence == evidence)
+            .then(|| Arc::clone(found).downcast().ok())
+            .flatten()
+    }
+
+    /// Runs the job and remembers its answer. Only an answer is held: no
+    /// room to ask, or no answer in time, is asked again.
+    #[allow(clippy::too_many_arguments)]
+    fn job_now(
+        &self,
+        name: &'static str,
+        arguments: &[&str],
+        path: &Path,
+        place: &Place,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        key: (&'static str, PathBuf),
+        also: u64,
+        evidence: ChangeEvidence,
+    ) -> Bounded<Arc<Result<Vec<u8>, String>>> {
+        let answer = self
+            .0
+            .prober
+            .job_at(name, arguments, path, place, cancel)
+            .map(Arc::new);
+        self.0.jobs_run.fetch_add(1, Ordering::Relaxed);
+        if let Bounded::Answered(found) = &answer {
+            self.remember(key, also, evidence, Arc::clone(found) as Remembered);
+        }
+        answer
     }
 
     /// [`stat`](Self::stat) for a worker thread that may wait: asked now,

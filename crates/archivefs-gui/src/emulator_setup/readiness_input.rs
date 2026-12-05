@@ -1863,19 +1863,12 @@ impl ReadinessSources<'_> {
         }
         // The disc's header is read once for an unchanged disc (held by the
         // shared storage watch against its size, time and, on local disks,
-        // inode), and off this thread unless the disc is on this
-        // computer's own disks. Until it is known the route stays blocked.
+        // inode), and by the child reader, not this process, unless the
+        // disc is on this computer's own disks. Until it is known the
+        // route stays blocked.
         archivefs_core::launch::nkit_readiness::apply_with(&mut plan, |platform, path| {
-            let system = platform.to_string();
-            match crate::storage_gate::found(
-                "nkit-marker",
-                path,
-                crate::storage_gate::also(&platform),
-                move |path| {
-                    archivefs_core::launch::nkit_readiness::check_raw_nkit_launch(&system, path)
-                },
-            ) {
-                Some(answer) => (*answer).clone(),
+            match crate::storage_gate::job("nkit", &[platform], path) {
+                Some(answer) => (*answer).clone().map(|_| ()),
                 None => Err(NKIT_NOT_CHECKED_YET.into()),
             }
         });

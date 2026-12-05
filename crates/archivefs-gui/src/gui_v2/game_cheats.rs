@@ -126,16 +126,27 @@ impl GameCheats {
                 return;
             }
         }
-        // The key hashes the file: found once for an unchanged file, and
-        // off this thread unless the file is on this computer's own disks.
-        let Some(key) = crate::storage_gate::found("cheat-game-key", content, 0, |content| {
-            GameKey::of_file(content)
-        }) else {
+        // The key hashes the file: found once for an unchanged file, and by
+        // the child reader unless the file is on this computer's own disks.
+        let Some(key) = crate::storage_gate::job("cheat-key", &[], content) else {
             // Not known yet: looked at again on the next frame.
             self.for_file = None;
             return;
         };
-        match &*key {
+        let key = match &*key {
+            Ok(answer) if answer.len() == 44 => Ok(GameKey {
+                sha256: answer[..32].try_into().unwrap_or_default(),
+                crc32: u32::from_le_bytes(answer[32..36].try_into().unwrap_or_default()),
+                size: u64::from_le_bytes(answer[36..44].try_into().unwrap_or_default()),
+                basename_hint: content
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            }),
+            Ok(_) => Err("the game file could not be read".to_string()),
+            Err(error) => Err(error.clone()),
+        };
+        match &key {
             Ok(key) => {
                 match store.list(key) {
                     Ok(c) => self.cheats = c,
