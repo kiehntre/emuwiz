@@ -224,6 +224,7 @@ pub mod xemu_command;
 pub mod xemu_execution;
 pub mod xenia_command;
 pub mod xenia_execution;
+pub mod xenia_first_start;
 #[cfg(target_os = "linux")]
 mod xroar_bound_launch;
 pub mod xroar_command;

@@ -1492,9 +1492,19 @@ impl ArchiveFsApp {
             .map(|workflow| workflow.xenia_explicit_root.trim().to_string())
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
+        // The typed folder, plus the standard profile folder when Xenia has
+        // made it, plus the program chosen in Set up emulator.
         let roots = XeniaProfileDiscoveryRoots {
             explicit_configuration_roots: explicit_root.into_iter().collect(),
-        };
+            chosen_executable: self
+                .emulator_readiness
+                .emulator_setup_overrides
+                .executable(crate::emulator_setup_overrides::OverridableEmulator::Xenia)
+                .map(std::path::Path::to_path_buf),
+        }
+        .with_standard_profile(
+            archivefs_core::patch_manager::xenia_data_home_from_environment().as_deref(),
+        );
         let discovery = discover_xenia_profiles(&roots);
         self.history.record(HistoryEntry::new(
             ActivityAction::XeniaProfileScan,

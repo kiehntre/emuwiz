@@ -1613,26 +1613,26 @@ impl ReadinessSources<'_> {
         {
             standalone_profiles.push(profile);
         }
-        if let XeniaProfilesState::Ready(discovery) = &self.readiness.xenia_profiles {
-            let (title_id, media_id) = game_identity_report
-                .map(|report| {
-                    (
-                        report.verified_xex_title_id().map(str::to_owned),
-                        report.verified_xex_media_id().map(str::to_owned),
-                    )
-                })
-                .unwrap_or((None, None));
-            standalone_profiles.extend(discovery.profiles.iter().map(|profile| {
-                archivefs_core::launch::StandaloneProfileInput {
-                    adapter_id: "xenia",
-                    profile_id: profile.profile_id.clone(),
-                    profile_path: Some(profile.configuration_path.clone()),
-                    eligible: profile.eligible,
-                    firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
-                }
-            }));
-            let _ = (title_id, media_id);
-        }
+        // Xenia is found without a scan: its standard profile folder (when
+        // Xenia has made it), any folder already named in Cheats & Mods, and
+        // the program chosen in Set up emulator. Metadata of those few local
+        // paths only; nothing is searched for.
+        let (xenia_roots, xenia_discovery) = xenia_launch_discovery(
+            &self.readiness.xenia_profiles,
+            self.readiness
+                .emulator_setup_overrides
+                .executable(crate::emulator_setup_overrides::OverridableEmulator::Xenia),
+            archivefs_core::patch_manager::xenia_data_home_from_environment().as_deref(),
+        );
+        standalone_profiles.extend(xenia_discovery.profiles.iter().map(|profile| {
+            archivefs_core::launch::StandaloneProfileInput {
+                adapter_id: "xenia",
+                profile_id: profile.profile_id.clone(),
+                profile_path: Some(profile.configuration_path.clone()),
+                eligible: profile.eligible,
+                firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
+            }
+        }));
 
         // The focused game's verified media set(s), from the cached library
         // snapshot, for the shared multi-disc launch decision.
@@ -1737,23 +1737,12 @@ impl ReadinessSources<'_> {
                     }),
                 });
         let xenia_context =
-            if let XeniaProfilesState::Ready(discovery) = &self.readiness.xenia_profiles {
-                let roots = archivefs_core::patch_manager::XeniaProfileDiscoveryRoots {
-                    explicit_configuration_roots: discovery
-                        .profiles
-                        .iter()
-                        .map(|profile| profile.configuration_path.clone())
-                        .collect(),
-                };
-                game_identity_report.map(|report| launch_readiness_page::XeniaLaunchContext {
-                    discovery: discovery.clone(),
-                    roots,
-                    verified_xex_title_id: report.verified_xex_title_id().map(str::to_owned),
-                    verified_xex_media_id: report.verified_xex_media_id().map(str::to_owned),
-                })
-            } else {
-                None
-            };
+            game_identity_report.map(|report| launch_readiness_page::XeniaLaunchContext {
+                discovery: xenia_discovery,
+                roots: xenia_roots,
+                verified_xex_title_id: report.verified_xex_title_id().map(str::to_owned),
+                verified_xex_media_id: report.verified_xex_media_id().map(str::to_owned),
+            });
 
         let standalone_scans_complete = match &identity_status {
             archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity) => {
@@ -1768,13 +1757,10 @@ impl ReadinessSources<'_> {
                         self.readiness.pcsx2_launch_profiles,
                         Pcsx2LaunchProfilesState::Ready(_)
                     ),
-                    "Xbox360" => {
-                        matches!(self.readiness.xenia_profiles, XeniaProfilesState::Ready(_))
-                    }
                     // These lanes are already discovered synchronously by
                     // this read-only input builder using their existing
                     // adapter roots.
-                    "PSX" | "PSP" | "PS3" | "Xbox" => true,
+                    "PSX" | "PSP" | "PS3" | "Xbox" | "Xbox360" => true,
                     "Amiga" => amiga_whdload_context.is_some() || amiga_adf_scanned,
                     _ => true,
                 }
@@ -2275,6 +2261,93 @@ fn bbc_route_basis(
         identity_unverified
             .unwrap_or(crate::emulator_setup::unverified_media::SystemBasis::Verified)
     })
+}
+
+/// The Xenia folders and program a launch may use, and what is in them now:
+/// the standard profile folder of `data_home` when Xenia has made it, every
+/// folder a Cheats & Mods scan already found, and the program chosen in Set
+/// up emulator. Reads metadata of those paths only.
+pub(crate) fn xenia_launch_discovery(
+    scanned: &XeniaProfilesState,
+    chosen_executable: Option<&std::path::Path>,
+    data_home: Option<&std::path::Path>,
+) -> (
+    archivefs_core::patch_manager::XeniaProfileDiscoveryRoots,
+    archivefs_core::patch_manager::XeniaProfileDiscovery,
+) {
+    let explicit = match scanned {
+        XeniaProfilesState::Ready(discovery) => discovery
+            .profiles
+            .iter()
+            .map(|profile| profile.configuration_path.clone())
+            .collect(),
+        XeniaProfilesState::NotScanned => Vec::new(),
+    };
+    let roots = archivefs_core::patch_manager::XeniaProfileDiscoveryRoots {
+        explicit_configuration_roots: explicit,
+        chosen_executable: chosen_executable.map(std::path::Path::to_path_buf),
+    }
+    .with_standard_profile(data_home);
+    let discovery = archivefs_core::patch_manager::discover_xenia_profiles(&roots);
+    (roots, discovery)
+}
+
+#[cfg(all(test, unix))]
+mod xenia_launch_discovery_tests {
+    use super::xenia_launch_discovery;
+    use crate::emulator_setup::XeniaProfilesState;
+    use archivefs_core::patch_manager::resolve_xenia_launch_binding_with;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_never_started_xenia_has_no_profile_and_nothing_is_made() {
+        let home = tempfile::tempdir().unwrap();
+        let (roots, discovery) =
+            xenia_launch_discovery(&XeniaProfilesState::NotScanned, None, Some(home.path()));
+        assert!(roots.explicit_configuration_roots.is_empty());
+        assert!(discovery.profiles.is_empty());
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_standard_profile_and_the_chosen_appimage_give_a_launch_binding() {
+        let home = tempfile::tempdir().unwrap();
+        let data_home = home.path().canonicalize().unwrap();
+        let profile = data_home.join("Xenia");
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::write(profile.join("xenia-canary.config.toml"), b"").unwrap();
+        let appimage = data_home.join("Xenia.AppImage");
+        std::fs::write(&appimage, b"\x7fELF\x02\x01\x01\x00 not a real program").unwrap();
+        std::fs::set_permissions(&appimage, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Found without any scan and without typing a folder anywhere.
+        let (roots, discovery) = xenia_launch_discovery(
+            &XeniaProfilesState::NotScanned,
+            Some(&appimage),
+            Some(&data_home),
+        );
+        assert_eq!(roots.explicit_configuration_roots, vec![profile.clone()]);
+        assert_eq!(roots.chosen_executable.as_deref(), Some(appimage.as_path()));
+        assert_eq!(discovery.profiles.len(), 1);
+        assert!(discovery.profiles[0].eligible);
+        let binding = resolve_xenia_launch_binding_with(
+            &discovery.profiles[0],
+            roots.chosen_executable.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(binding.executable, appimage);
+
+        // Without a chosen program the profile is found but cannot start.
+        let (roots, discovery) =
+            xenia_launch_discovery(&XeniaProfilesState::NotScanned, None, Some(&data_home));
+        assert!(
+            resolve_xenia_launch_binding_with(
+                &discovery.profiles[0],
+                roots.chosen_executable.as_deref()
+            )
+            .is_err()
+        );
+    }
 }
 
 #[cfg(test)]

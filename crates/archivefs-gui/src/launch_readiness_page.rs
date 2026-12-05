@@ -5199,7 +5199,10 @@ fn launch_command_preview(
                     .profiles
                     .iter()
                     .find(|profile| &profile.profile_id == profile_id)?;
-                let binding = archivefs_core::patch_manager::resolve_xenia_launch_binding(profile);
+                let binding = archivefs_core::patch_manager::resolve_xenia_launch_binding_with(
+                    profile,
+                    context.roots.chosen_executable.as_deref(),
+                );
                 build_xenia_command_plan(
                     &identity,
                     context.verified_xex_title_id.as_deref(),
@@ -5648,8 +5651,11 @@ fn standalone_launch_request(
                 .profiles
                 .iter()
                 .find(|p| &p.profile_id == profile_id)?;
-            let binding =
-                archivefs_core::patch_manager::resolve_xenia_launch_binding(profile).ok()?;
+            let binding = archivefs_core::patch_manager::resolve_xenia_launch_binding_with(
+                profile,
+                context.roots.chosen_executable.as_deref(),
+            )
+            .ok()?;
             Some(StandaloneLaunchRequest::Xenia(
                 XeniaLaunchRequest {
                     offered_content:

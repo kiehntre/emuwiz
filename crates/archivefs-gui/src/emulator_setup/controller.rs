@@ -375,6 +375,22 @@ impl ArchiveFsApp {
                     .set_configuration_folder(emulator, None);
                 self.start_doctor_scan(context.clone());
             }
+            Some(emulator_setup_page::EmulatorSetupAction::StartXeniaOnce(executable)) => {
+                let started = archivefs_core::patch_manager::xenia_data_home_from_environment()
+                    .ok_or_else(|| "the home folder is unknown".to_string())
+                    .and_then(|data_home| {
+                        archivefs_core::launch::xenia_first_start::start_xenia_for_first_setup(
+                            &executable,
+                            &data_home,
+                        )
+                    });
+                if let Err(reason) = started {
+                    self.emulator_readiness.emulator_setup_page.reject(
+                        crate::emulator_setup_overrides::OverridableEmulator::Xenia,
+                        format!("Xenia was not started: {reason}."),
+                    );
+                }
+            }
             None => {}
         }
     }
