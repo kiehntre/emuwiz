@@ -156,6 +156,51 @@ pub(crate) fn job(
     }
 }
 
+/// [`found`] and [`job`] for an answer a DAT match or a checksum is shown
+/// from. On this computer's own disks it is held for the unchanged file. On
+/// storage that cannot show a replaced file (network, FUSE, archive mounts)
+/// it stands for `max_age` only, and is then found again from the file,
+/// with the held answer handed over meanwhile.
+pub(crate) fn found_proving<T: Send + Sync + 'static>(
+    kind: &'static str,
+    path: &Path,
+    also: u64,
+    max_age: std::time::Duration,
+    compute: impl FnOnce(&Path) -> T + Send + 'static,
+) -> Option<Arc<T>> {
+    if in_place(path) {
+        return found(kind, path, also, compute);
+    }
+    if MAY_WAIT.get() {
+        return Some(Arc::new(compute(path)));
+    }
+    match watch().found_within(kind, path, also, Some(max_age), compute) {
+        Held::Known(Bounded::Answered(found)) => Some(found),
+        _ => None,
+    }
+}
+
+/// See [`found_proving`].
+pub(crate) fn job_proving(
+    name: &'static str,
+    arguments: &[&str],
+    path: &Path,
+    max_age: std::time::Duration,
+) -> Option<Arc<Result<Vec<u8>, String>>> {
+    if in_place(path) {
+        return job(name, arguments, path);
+    }
+    if MAY_WAIT.get() {
+        return watch()
+            .job_waiting_if(name, arguments, path, None, |_, _, _| false)
+            .answered();
+    }
+    match watch().job_within(name, arguments, path, Some(max_age)) {
+        Held::Known(Bounded::Answered(found)) => Some(found),
+        _ => None,
+    }
+}
+
 /// A job that answers yes or no.
 pub(crate) fn job_says_yes(name: &'static str, arguments: &[&str], path: &Path) -> Option<bool> {
     Some(matches!(&*job(name, arguments, path)?, Ok(answer) if answer.as_slice() == [1]))

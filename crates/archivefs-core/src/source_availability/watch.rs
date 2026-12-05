@@ -642,6 +642,20 @@ impl StorageWatch {
         arguments: &[&str],
         path: &Path,
     ) -> Held<Bounded<JobAnswer>> {
+        self.job_within(name, arguments, path, None)
+    }
+
+    /// [`job`](Self::job) whose held answer stands for `max_age` only: an
+    /// older one is handed over while the job runs again. For storage that
+    /// cannot show a replaced file, where unchanged size and times are not
+    /// enough to keep an answer for as long as EmuWiz runs.
+    pub fn job_within(
+        &self,
+        name: &'static str,
+        arguments: &[&str],
+        path: &Path,
+        max_age: Option<Duration>,
+    ) -> Held<Bounded<JobAnswer>> {
         let place = self.place(path);
         let facts = match self.stat(path, true) {
             Held::Pending => return Held::Pending,
@@ -649,19 +663,27 @@ impl StorageWatch {
             Held::Known(other) => return Held::Known(other.map(|_| unreachable!())),
         };
         let (key, also, evidence) = self.job_key(name, arguments, path, &place, &facts);
-        if let Some(found) = self.job_held(&key, also, &evidence) {
-            return Held::Known(Bounded::Answered(found));
+        let held = self.job_held(&key, also, &evidence);
+        if let Some(found) = &held
+            && max_age.is_none_or(|max_age| self.found_age(&key) < max_age)
+        {
+            return Held::Known(Bounded::Answered(Arc::clone(found)));
         }
         if in_place(&place) {
             return Held::Known(
                 self.job_now(name, arguments, path, &LOCAL, None, key, also, evidence),
             );
         }
+        // What is held is handed over while it is found again.
+        let meanwhile = |otherwise: Held<Bounded<JobAnswer>>| match &held {
+            Some(found) => Held::Known(Bounded::Answered(Arc::clone(found))),
+            None => otherwise,
+        };
         if let Err(refused) = self.admit(path, &place) {
-            return refused.bounded();
+            return meanwhile(refused.bounded());
         }
         if !self.state().working.insert(key.clone()) {
-            return Held::Pending;
+            return meanwhile(Held::Pending);
         }
         let watch = self.clone();
         let arguments: Vec<String> = arguments
@@ -692,9 +714,17 @@ impl StorageWatch {
             });
         if started.is_err() {
             self.state().working.remove(&working);
-            return Held::Known(Bounded::NotStarted);
+            return meanwhile(Held::Known(Bounded::NotStarted));
         }
-        Held::Pending
+        meanwhile(Held::Pending)
+    }
+
+    /// How long ago the answer held under `key` was found.
+    fn found_age(&self, key: &(&'static str, PathBuf)) -> Duration {
+        self.state()
+            .found
+            .get(key)
+            .map_or(Duration::MAX, |(_, _, _, at)| at.elapsed())
     }
 
     /// [`job`](Self::job) for a worker thread that may wait: asked now, in

@@ -180,6 +180,47 @@ fn a_same_length_rewrite_is_read_again_even_with_its_modification_time_put_back(
     assert_eq!(watch.readers(), 0);
 }
 
+/// On storage that cannot show a replaced file, an answer a checksum is
+/// shown from stands for a limited time only: found again after it, with
+/// the held answer handed over meanwhile. With no limit it is held.
+#[test]
+fn an_aged_answer_is_found_again_and_handed_over_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("disk.adf");
+    fs::write(&file, b"first").unwrap();
+    let watch = watch(Path::new("/nowhere"), Duration::from_secs(30));
+    let age = Some(Duration::from_millis(200));
+    assert_eq!(
+        settle(|| watch.found_within("first", &file, 0, age, first_byte)),
+        Bounded::Answered(Arc::new(b'f'))
+    );
+    assert_eq!(watch.jobs_run(), 1);
+    // Young: held. No limit: held however old.
+    assert!(matches!(
+        watch.found_within("first", &file, 0, age, first_byte),
+        Held::Known(Bounded::Answered(_))
+    ));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(matches!(
+        watch.found("first", &file, 0, first_byte),
+        Held::Known(Bounded::Answered(_))
+    ));
+    assert_eq!(watch.jobs_run(), 1);
+    // Aged: handed over at once, and read again off this thread.
+    assert_eq!(
+        watch.found_within("first", &file, 0, age, first_byte),
+        Held::Known(Bounded::Answered(Arc::new(b'f')))
+    );
+    let until = Instant::now() + Duration::from_secs(20);
+    while watch.jobs_run() < 2 {
+        assert!(
+            Instant::now() < until,
+            "the aged answer was not found again"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn storage_that_stalls_after_a_good_answer_is_said_within_the_deadline_and_recovers() {
     let dir = tempfile::tempdir().unwrap();

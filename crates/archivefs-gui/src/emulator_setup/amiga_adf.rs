@@ -62,17 +62,23 @@ fn is_amiga_adf(path: &Path, platform: Option<&str>) -> bool {
 }
 
 /// The catalogue's decision for the ADF. Deciding it hashes the whole
-/// image, so it is decided once for an unchanged ADF and unchanged
-/// catalogue (the shared storage watch holds it against the file's size,
-/// time and, on local disks, inode), off this thread unless the ADF is on
-/// this computer's own disks. `None` while it is being decided, and when
-/// its storage is not answering.
+/// image, so on this computer's own disks it is decided once for an
+/// unchanged ADF and unchanged catalogue (the shared storage watch holds it
+/// against the file's size, times and inode). Elsewhere the storage cannot
+/// show a replaced image (every ADF has the same length), so the decision
+/// stands for [`IDENTITY_REUSE`] and is then decided again from the file,
+/// off this thread. `None` while it is first being decided, and when its
+/// storage is not answering.
 fn cached_decision(path: &Path) -> Option<Decision> {
     let (database, config) = default_adf_identity_paths()?;
     let catalogue = crate::storage_gate::also(&stamp(&[database.as_path(), config.as_path()]));
-    (*crate::storage_gate::found("amiga-adf-decision", path, catalogue, |path| {
-        current_adf_launch_decision(path).ok()
-    })?)
+    (*crate::storage_gate::found_proving(
+        "amiga-adf-decision",
+        path,
+        catalogue,
+        IDENTITY_REUSE,
+        |path| current_adf_launch_decision(path).ok(),
+    )?)
     .clone()
 }
 
@@ -81,7 +87,7 @@ fn cached_decision(path: &Path) -> Option<Decision> {
 fn cached_media(path: &Path) -> Option<LocalAdfMedia> {
     // Read by the child reader, not this process, unless the ADF is on
     // this computer's own disks.
-    let answer = crate::storage_gate::job("adf-media", &[], path)?;
+    let answer = crate::storage_gate::job_proving("adf-media", &[], path, IDENTITY_REUSE)?;
     LocalAdfMedia::from_answer(path, answer.as_ref().as_ref().ok()?)
 }
 
