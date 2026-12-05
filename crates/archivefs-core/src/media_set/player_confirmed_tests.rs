@@ -314,3 +314,220 @@ fn a_confirmed_set_is_named_from_what_its_file_names_share() {
     // Nothing shared: the first disc's own name.
     assert_eq!(name(&["first", "second"]), "first");
 }
+
+/// A library with two confirmed orders, backed up through the ordinary
+/// verified backup, after which the player has lost both confirmations.
+struct BackedUp {
+    root: tempfile::TempDir,
+    live: PathBuf,
+    backup: PathBuf,
+    store: PlayerConfirmedStore,
+    first: Vec<PathBuf>,
+    second: Vec<PathBuf>,
+}
+
+const RESTORE: &str = "RESTORE DATABASE";
+
+fn backed_up() -> BackedUp {
+    let root = tempfile::tempdir().unwrap();
+    let live = root.path().join("library.sqlite3");
+    drop(crate::Database::open_or_create(&live).unwrap());
+    let store = PlayerConfirmedStore::beside_database(&live);
+    let first = discs(root.path(), &["a1.chd", "a2.chd"]);
+    let second = discs(root.path(), &["b1.chd", "b2.chd"]);
+    for order in [&first, &second] {
+        store
+            .confirm(PlayerConfirmedOrder::capture(order).unwrap())
+            .unwrap();
+    }
+    let backup = crate::create_verified_library_backup(&live, "manual")
+        .unwrap()
+        .backup_path;
+    assert!(store.remove(&first).unwrap());
+    assert!(store.remove(&second).unwrap());
+    assert!(store.load().unwrap().is_empty());
+    BackedUp {
+        root,
+        live,
+        backup,
+        store,
+        first,
+        second,
+    }
+}
+
+fn restored(case: &BackedUp) -> crate::database::DatabaseRestoreReceipt {
+    let plan = crate::database::prepare_database_restore(&case.live, &case.backup).unwrap();
+    crate::database::restore_database(&plan, RESTORE)
+        .unwrap()
+        .receipt
+}
+
+fn saved(store: &PlayerConfirmedStore) -> Vec<Vec<PathBuf>> {
+    let mut saved: Vec<_> = store
+        .load()
+        .unwrap()
+        .iter()
+        .map(PlayerConfirmedOrder::disc_paths)
+        .collect();
+    saved.sort();
+    saved
+}
+
+#[test]
+fn a_library_backup_carries_the_confirmations_and_a_restore_brings_them_back() {
+    let case = backed_up();
+    // Beside the backup, owner-only, and never itself taken for a backup.
+    let sidecar = backup_sidecar_of(&case.backup);
+    assert_eq!(
+        fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(PlayerConfirmedStore::at(&sidecar).load().unwrap().len(), 2);
+    let upgrade_sidecar = backup_sidecar_of(
+        &case
+            .root
+            .path()
+            .join("library.sqlite3.schema-3-before-9.backup"),
+    );
+    fs::copy(&sidecar, &upgrade_sidecar).unwrap();
+    assert!(
+        crate::inspect_upgrade_backups(&case.live)
+            .unwrap()
+            .is_empty()
+    );
+    fs::remove_file(&upgrade_sidecar).unwrap();
+
+    let receipt = restored(&case);
+    assert!(
+        receipt
+            .message
+            .contains("2 confirmed disc orders restored."),
+        "{}",
+        receipt.message
+    );
+    assert_eq!(receipt.confirmations_added.len(), 2);
+    assert_eq!(
+        saved(&case.store),
+        [case.first.clone(), case.second.clone()]
+    );
+    // The restored confirmations are the same as were backed up, and count.
+    assert!(
+        case.store
+            .load()
+            .unwrap()
+            .iter()
+            .all(|order| order.changed_file().is_none())
+    );
+    // The backup's copy is still there, unchanged.
+    assert_eq!(PlayerConfirmedStore::at(&sidecar).load().unwrap().len(), 2);
+}
+
+#[test]
+fn a_restore_never_replaces_a_confirmation_the_player_has_now() {
+    let case = backed_up();
+    // Since the backup the player confirmed the first game the other way.
+    let mine: Vec<PathBuf> = case.first.iter().rev().cloned().collect();
+    case.store
+        .confirm(PlayerConfirmedOrder::capture(&mine).unwrap())
+        .unwrap();
+    let receipt = restored(&case);
+    assert!(
+        receipt.message.contains(
+            "1 confirmed disc order restored; 1 more were already in place and left as they are."
+        ),
+        "{}",
+        receipt.message
+    );
+    assert_eq!(saved(&case.store), [mine, case.second.clone()]);
+}
+
+#[test]
+fn a_restore_leaves_an_unreadable_confirmations_file_alone_and_says_so() {
+    let case = backed_up();
+    fs::write(case.store.path(), "not what EmuWiz wrote").unwrap();
+    let receipt = restored(&case);
+    assert!(
+        receipt
+            .message
+            .contains("The backup's confirmed disc orders were not restored"),
+        "{}",
+        receipt.message
+    );
+    assert!(receipt.message.contains("has not changed that file"));
+    assert!(receipt.confirmations_added.is_empty());
+    assert_eq!(
+        fs::read_to_string(case.store.path()).unwrap(),
+        "not what EmuWiz wrote"
+    );
+}
+
+#[test]
+fn rolling_a_restore_back_removes_the_confirmations_it_added() {
+    let case = backed_up();
+    let receipt = restored(&case);
+    let rolled = crate::database::rollback_database_restore(&receipt, RESTORE).unwrap();
+    assert!(
+        rolled
+            .message
+            .contains("2 confirmed disc orders that the restore had added were removed again."),
+        "{}",
+        rolled.message
+    );
+    assert!(rolled.confirmations_added.is_empty());
+    assert!(saved(&case.store).is_empty());
+}
+
+#[test]
+fn a_rollback_keeps_what_the_player_changed_or_added_since_the_restore() {
+    let case = backed_up();
+    let receipt = restored(&case);
+    // The player confirms the second game again in another order, and
+    // groups a third game the restore never knew.
+    let changed: Vec<PathBuf> = case.second.iter().rev().cloned().collect();
+    case.store
+        .confirm(PlayerConfirmedOrder::capture(&changed).unwrap())
+        .unwrap();
+    let later = discs(case.root.path(), &["c1.chd", "c2.chd"]);
+    case.store
+        .confirm(PlayerConfirmedOrder::capture(&later).unwrap())
+        .unwrap();
+
+    let rolled = crate::database::rollback_database_restore(&receipt, RESTORE).unwrap();
+    assert!(
+        rolled.message.contains(
+            "1 confirmed disc order that the restore had added was removed again; 1 was kept because it changed since."
+        ),
+        "{}",
+        rolled.message
+    );
+    let mut expected = vec![changed, later];
+    expected.sort();
+    assert_eq!(saved(&case.store), expected);
+}
+
+#[test]
+fn a_rollback_leaves_an_unreadable_confirmations_file_alone_and_says_so() {
+    let case = backed_up();
+    let receipt = restored(&case);
+    fs::write(case.store.path(), "not what EmuWiz wrote").unwrap();
+    let rolled = crate::database::rollback_database_restore(&receipt, RESTORE).unwrap();
+    assert_eq!(
+        rolled.state,
+        crate::database::DatabaseRestoreState::RolledBack
+    );
+    assert!(
+        rolled
+            .message
+            .contains("that the restore had added were left in place"),
+        "{}",
+        rolled.message
+    );
+    assert!(rolled.message.contains("has not changed that file"));
+    assert_eq!(
+        fs::read_to_string(case.store.path()).unwrap(),
+        "not what EmuWiz wrote"
+    );
+    // Still recorded, so nothing about them is forgotten.
+    assert_eq!(rolled.confirmations_added.len(), 2);
+}

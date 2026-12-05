@@ -570,6 +570,236 @@ impl PlayerConfirmedStore {
     }
 }
 
+/// Appended to a database backup's file name: the confirmations as they were
+/// when that backup was made. Never itself a database backup.
+pub const BACKUP_SIDECAR_SUFFIX: &str = ".player-confirmed-disc-orders.json";
+
+/// Where the confirmations that go with the database backup `backup` are kept.
+pub fn backup_sidecar_of(backup: &Path) -> PathBuf {
+    let mut name = backup.as_os_str().to_os_string();
+    name.push(BACKUP_SIDECAR_SUFFIX);
+    PathBuf::from(name)
+}
+
+/// Copies the confirmations belonging to the library database `database`
+/// beside its finished backup `backup`, owner-only and never over anything.
+/// `Ok(None)` when there are none to copy. An error never concerns the
+/// database backup itself, which is complete without this.
+pub fn back_up_confirmations(database: &Path, backup: &Path) -> Result<Option<usize>, String> {
+    let store = PlayerConfirmedStore::beside_database(database);
+    if matches!(
+        std::fs::symlink_metadata(store.path()),
+        Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Ok(None);
+    }
+    let orders = {
+        let parent = store
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or("the confirmed disc orders have no folder")?;
+        let _lock = StoreLock::acquire(&store.path.with_extension("lock"), parent)?;
+        store.load()?
+    };
+    if orders.is_empty() {
+        return Ok(None);
+    }
+    let count = orders.len();
+    let text = serde_json::to_string_pretty(&StoreFile {
+        version: STORE_VERSION,
+        orders,
+    })
+    .map_err(|error| format!("the confirmed disc orders could not be copied ({error})"))?;
+    crate::atomic_text::create_new_private(&backup_sidecar_of(backup), text.as_bytes()).map_err(
+        |error| {
+            format!("the confirmed disc orders could not be copied beside the backup ({error})")
+        },
+    )?;
+    Ok(Some(count))
+}
+
+/// What restoring the database backup `backup` did with the confirmations
+/// kept beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoredConfirmations {
+    /// The backup has no confirmations beside it.
+    NoneInBackup,
+    /// This many were put back; `kept` of the backup's were left as the
+    /// current file already has them (the current file always wins).
+    Restored { added: usize, kept: usize },
+    /// Nothing was changed, and why. The backup's copy is still at `sidecar`.
+    NotApplied { reason: String, sidecar: PathBuf },
+}
+
+impl RestoredConfirmations {
+    /// One plain sentence for the restore result; empty when there is
+    /// nothing to say.
+    pub fn sentence(&self) -> String {
+        let orders = |count: usize| {
+            if count == 1 {
+                "1 confirmed disc order".to_string()
+            } else {
+                format!("{count} confirmed disc orders")
+            }
+        };
+        match self {
+            Self::NoneInBackup => String::new(),
+            Self::Restored { added: 0, kept } => format!(
+                "Your {} from this backup were already in place; none was changed.",
+                orders(*kept)
+            ),
+            Self::Restored { added, kept: 0 } => format!("{} restored.", orders(*added)),
+            Self::Restored { added, kept } => format!(
+                "{} restored; {kept} more were already in place and left as they are.",
+                orders(*added)
+            ),
+            Self::NotApplied { reason, sidecar } => format!(
+                "The backup's confirmed disc orders were not restored: {reason} The backup's copy is still at {}.",
+                sidecar.display()
+            ),
+        }
+    }
+}
+
+/// The exact content of one saved confirmation, for telling later whether
+/// it is still as it was.
+fn fingerprint(order: &PlayerConfirmedOrder) -> String {
+    let bytes = serde_json::to_vec(order).unwrap_or_default();
+    Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// After the database backup `backup` was restored over `database`: puts
+/// back the confirmations kept beside that backup. Additive only: a
+/// confirmation naming a disc the current file already has an entry for is
+/// left as the current file has it, and an unreadable current file is left
+/// untouched. Also returns the fingerprint of each entry it added, for the
+/// restore's receipt: [`undo_restored_confirmations`] takes them.
+pub fn restore_confirmations(
+    database: &Path,
+    backup: &Path,
+) -> (RestoredConfirmations, Vec<String>) {
+    let sidecar = backup_sidecar_of(backup);
+    if matches!(
+        std::fs::symlink_metadata(&sidecar),
+        Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return (RestoredConfirmations::NoneInBackup, Vec::new());
+    }
+    let not_applied = |reason: String| {
+        (
+            RestoredConfirmations::NotApplied {
+                reason,
+                sidecar: sidecar.clone(),
+            },
+            Vec::new(),
+        )
+    };
+    let from_backup = match PlayerConfirmedStore::at(&sidecar).load() {
+        Ok(orders) => orders,
+        Err(reason) => return not_applied(reason),
+    };
+    let total = from_backup.len();
+    let mut added = Vec::new();
+    let saved = PlayerConfirmedStore::beside_database(database).change(|orders| {
+        for order in from_backup {
+            if !order
+                .discs
+                .iter()
+                .any(|disc| orders.iter().any(|saved| saved.names(&disc.path)))
+                && orders.len() < MAX_ORDERS
+            {
+                added.push(fingerprint(&order));
+                orders.push(order);
+            }
+        }
+        Ok(!added.is_empty())
+    });
+    match saved {
+        Ok(_) => (
+            RestoredConfirmations::Restored {
+                added: added.len(),
+                kept: total - added.len(),
+            },
+            added,
+        ),
+        Err(reason) => not_applied(reason),
+    }
+}
+
+/// What rolling a restore back did with the confirmations that restore had
+/// added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoneConfirmations {
+    /// The restore had added none.
+    NoneAdded,
+    /// `removed` were taken out again; `kept` stay because they are no
+    /// longer exactly as the restore added them (changed, confirmed again
+    /// or already removed by the player).
+    Undone { removed: usize, kept: usize },
+    /// Nothing was changed, and why.
+    NotApplied { reason: String },
+}
+
+impl UndoneConfirmations {
+    /// One plain sentence for the rollback result; empty when there is
+    /// nothing to say.
+    pub fn sentence(&self) -> String {
+        let orders = |count: usize| {
+            if count == 1 {
+                "1 confirmed disc order".to_string()
+            } else {
+                format!("{count} confirmed disc orders")
+            }
+        };
+        match self {
+            Self::NoneAdded => String::new(),
+            Self::Undone { removed, kept: 0 } => format!(
+                "{} that the restore had added {} removed again.",
+                orders(*removed),
+                if *removed == 1 { "was" } else { "were" }
+            ),
+            Self::Undone { removed, kept } => format!(
+                "{} that the restore had added {} removed again; {kept} {} kept because {} changed since.",
+                orders(*removed),
+                if *removed == 1 { "was" } else { "were" },
+                if *kept == 1 { "was" } else { "were" },
+                if *kept == 1 { "it" } else { "they" }
+            ),
+            Self::NotApplied { reason } => format!(
+                "The confirmed disc orders that the restore had added were left in place: {reason}"
+            ),
+        }
+    }
+}
+
+/// The undo of [`restore_confirmations`]: removes only the entries whose
+/// fingerprint is in `added` and that are therefore still exactly as that
+/// restore added them. Every other entry stays: those there before, those
+/// added later, and any the player changed or confirmed again since.
+pub fn undo_restored_confirmations(database: &Path, added: &[String]) -> UndoneConfirmations {
+    if added.is_empty() {
+        return UndoneConfirmations::NoneAdded;
+    }
+    let mut removed = 0;
+    let result = PlayerConfirmedStore::beside_database(database).change(|orders| {
+        let before = orders.len();
+        orders.retain(|order| !added.contains(&fingerprint(order)));
+        removed = before - orders.len();
+        Ok(removed > 0)
+    });
+    match result {
+        Ok(_) => UndoneConfirmations::Undone {
+            removed,
+            kept: added.len().saturating_sub(removed),
+        },
+        Err(reason) => UndoneConfirmations::NotApplied { reason },
+    }
+}
+
 /// An exclusive advisory lock on the store's own lock file, released when
 /// dropped or when the process ends.
 struct StoreLock {
