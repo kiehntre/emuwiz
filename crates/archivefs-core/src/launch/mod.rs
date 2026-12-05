@@ -96,6 +96,7 @@ pub mod dolphin_execution;
 pub mod dosbox_autoexec;
 pub mod dosbox_command;
 pub mod dosbox_execution;
+pub mod dosbox_overlay;
 pub mod dosbox_sandbox;
 pub mod dosbox_target;
 mod loose_disk_set;
@@ -342,7 +343,9 @@ pub use dosbox_command::{
 pub use dosbox_execution::{
     DosBoxLaunchExecutionError, DosBoxLaunchExitReport, DosBoxLaunchPreflightError,
     DosBoxLaunchPreflightErrorKind, DosBoxLaunchRequest, DosBoxLaunchSpawnError,
-    LaunchedDosBoxProcess, preflight_and_launch_dosbox, preflight_dosbox_launch, spawn_dosbox,
+    LaunchedDosBoxProcess, LinkedDosBoxGame, linked_dosbox_changes, locate_linked_dosbox_game,
+    preflight_and_launch_dosbox, preflight_dosbox_launch, probe_linked_dosbox,
+    probe_linked_dosbox_in, spawn_dosbox,
 };
 pub use dosbox_sandbox::{BWRAP_PATH, DosBoxHostAccess, DosBoxSandboxError, probe_sandbox};
 pub use duckstation_command::{

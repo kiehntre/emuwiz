@@ -386,19 +386,206 @@ fn a_missing_start_executable_has_a_named_refusal() {
     );
 }
 
+/// Name, size and modification time of everything in `folder`.
+fn listing(folder: &Path) -> Vec<(std::ffi::OsString, u64, std::time::SystemTime)> {
+    let mut entries: Vec<_> = std::fs::read_dir(folder)
+        .unwrap()
+        .flatten()
+        .map(|entry| {
+            let metadata = std::fs::symlink_metadata(entry.path()).unwrap();
+            (
+                entry.file_name(),
+                metadata.len(),
+                metadata.modified().unwrap(),
+            )
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+fn overlays(f: &Fixture) -> archivefs_core::launch::dosbox_overlay::OverlayStore {
+    archivefs_core::launch::dosbox_overlay::OverlayStore::at(
+        f._root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("data/dos-overlays"),
+    )
+}
+
 #[test]
-fn a_folder_below_a_linked_parent_is_refused_before_approval_is_offered() {
+fn a_linked_game_folder_is_reviewed_in_the_real_folder_and_never_offered_writable() {
     let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
     let aliases = tempfile::tempdir().unwrap();
-    let alias = aliases.path().join("linked-parent");
-    std::os::unix::fs::symlink(f.game.parent().unwrap(), &alias).unwrap();
-    let folder = alias.join(f.game.file_name().unwrap());
-    let text = reasons(check_dosbox_game(
-        &folder,
+    // A linked parent folder, and a link to the game folder itself.
+    let parent = aliases.path().join("linked-parent");
+    std::os::unix::fs::symlink(real.parent().unwrap(), &parent).unwrap();
+    let direct = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &direct).unwrap();
+    let before = listing(&real);
+    for row in [
+        parent.join(real.file_name().unwrap()),
+        direct.clone(),
+        direct.join("GAME.EXE"),
+    ] {
+        let check = check_dosbox_game_in(
+            &row,
+            &CanonicalIdentityStatus::Unknown,
+            binding(&f),
+            DosBoxHostAccess::none(),
+            &f.bwrap_ok,
+            Ok(overlays(&f)),
+        );
+        match &check {
+            // Where this computer can make the private layer, the game is
+            // offered for approval, reviewed in the real folder.
+            DosBoxCheck::Ready(ready) => {
+                let linked = ready.linked.as_ref().expect("a linked game");
+                assert_eq!(ready.review.game_directory, real);
+                assert_eq!(linked.game.folder.real, real);
+                assert!(!linked.has_changes());
+                let mut panel = Panel {
+                    key: Some((row.clone(), CanonicalIdentityStatus::Unknown)),
+                    result: Some(check.clone()),
+                    ..Panel::default()
+                };
+                assert!(panel.approve());
+                let Some(StandaloneLaunchRequest::DosBox(request)) = panel.request() else {
+                    panic!("expected a DOSBox request after approval");
+                };
+                assert_eq!(request.game_directory, real);
+                assert_eq!(request.linked.as_ref(), Some(&linked.game));
+            }
+            // Where it cannot, the game is refused in words: never the old
+            // "select the real folder" answer, never a writable original.
+            DosBoxCheck::Refused(text) => {
+                assert!(
+                    text.iter()
+                        .any(|r| r.contains("folder is linked")
+                            && r.contains("private writable layer")),
+                    "{text:?}"
+                );
+                eprintln!("NOTE: no unprivileged overlay here; the linked game was refused");
+            }
+        }
+    }
+    // Checking wrote nothing to the original and left no probe folder.
+    assert_eq!(listing(&real), before);
+    let left: Vec<_> = std::fs::read_dir(overlays(&f).root())
+        .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_linked_game_that_cannot_get_its_layer_or_whose_link_is_broken_is_refused_in_words() {
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let aliases = tempfile::tempdir().unwrap();
+    let link = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let before = listing(&real);
+    // The data folder is unknown: no layer can be kept, so no start.
+    let text = reasons(check_dosbox_game_in(
+        &link,
         &CanonicalIdentityStatus::Unknown,
         binding(&f),
         DosBoxHostAccess::none(),
         &f.bwrap_ok,
+        Err("EmuWiz's data folder is unknown".into()),
     ));
-    assert!(text.iter().any(|r| r.contains("symbolic link")), "{text:?}");
+    assert!(
+        text.iter()
+            .any(|r| r.contains("folder is linked") && r.contains("data folder is unknown")),
+        "{text:?}"
+    );
+    // A sandbox that fails inside the overlay chain (and only there).
+    let failing = f.executable.with_file_name("bwrap-no-overlay");
+    executable(
+        &failing,
+        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --uid ] && exit 1; done\nexit 0\n",
+    );
+    let text = reasons(check_dosbox_game_in(
+        &link,
+        &CanonicalIdentityStatus::Unknown,
+        binding(&f),
+        DosBoxHostAccess::none(),
+        &failing,
+        Ok(overlays(&f)),
+    ));
+    assert!(
+        text.iter().any(|r| r.contains("private writable layer")),
+        "{text:?}"
+    );
+    // The link leads nowhere.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(aliases.path().join("gone"), &link).unwrap();
+    let text = reasons(check_dosbox_game_in(
+        &link,
+        &CanonicalIdentityStatus::Unknown,
+        binding(&f),
+        DosBoxHostAccess::none(),
+        &f.bwrap_ok,
+        Ok(overlays(&f)),
+    ));
+    assert!(
+        text.iter()
+            .any(|r| r.contains("linked game cannot be used")),
+        "{text:?}"
+    );
+    assert_eq!(listing(&real), before);
+}
+
+#[test]
+fn reset_moves_a_linked_games_changes_aside_and_says_where() {
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let store = overlays(&f);
+    let row = f
+        ._root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &row).unwrap();
+    let game = archivefs_core::launch::locate_linked_dosbox_game(&row)
+        .unwrap()
+        .expect("a linked game folder");
+    let folder = archivefs_core::launch::dosbox_overlay::RealFolder::inspect(&real).unwrap();
+    let overlay = store.open(&row, &folder, "config").unwrap();
+    std::fs::write(overlay.mount.upper.join("SAVE.DAT"), "level 3").unwrap();
+    let linked = LinkedReady {
+        game,
+        changes: Some(overlay.clone()),
+        replaced: None,
+    };
+    assert!(linked.has_changes());
+    let note = reset_linked_changes(&linked);
+    assert!(note.contains("moved aside, not deleted"), "{note}");
+    assert!(!linked.has_changes());
+    let kept: Vec<_> = std::fs::read_dir(&overlay.folder)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("upper.reset-")
+        })
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(kept[0].path().join("SAVE.DAT")).unwrap(),
+        "level 3"
+    );
+    assert!(
+        note.contains(&kept[0].path().display().to_string()),
+        "{note}"
+    );
+    assert_eq!(
+        reset_linked_changes(&linked),
+        "This game has no kept changes."
+    );
 }

@@ -1,0 +1,701 @@
+//! A private, writable layer over a linked DOS game folder.
+//!
+//! A DOS game writes its saves and settings into its own folder. A linked
+//! game's folder is an original that EmuWiz never changes, so DOSBox is shown
+//! a merged view instead: the real folder underneath, read-only, and one
+//! folder per game under EmuWiz's own data folder on top. Everything the game
+//! writes, changes or deletes lands in that top folder and is there again the
+//! next time the game is played. The original keeps its listing, sizes, times
+//! and bytes.
+//!
+//! The merged view is the kernel's own overlay filesystem, mounted without
+//! privileges inside a private user and mount namespace that exists only for
+//! that DOSBox session ([`wrap_in_overlay`]). Nothing is copied.
+//!
+//! # Layout
+//!
+//! `<data folder>/dos-overlays/<key>/`, where `<key>` is the first 16 hex
+//! digits of the SHA-256 of the library path of the game folder:
+//!
+//! - `upper/`   what the game changed (the player's progress);
+//! - `work/`    the overlay's own scratch folder (same filesystem as `upper`);
+//! - `lower/`, `merged/` empty mount points, used only inside the session's
+//!   private namespace;
+//! - `row.txt`  which game this belongs to: the library path, the real folder
+//!   (path, device and inode) and the SHA-256 of its `dosbox.conf`;
+//! - `journal.log` one line for everything EmuWiz did to this folder.
+//!
+//! # Progress follows the game
+//!
+//! The library path alone would lose the player's progress when the game is
+//! renamed or moved in the library. So a layer is found again by what it
+//! belongs to: the same real folder (same path, or same device and inode), or
+//! the same library path with the same `dosbox.conf`. A layer that belongs to
+//! a different game is never used: it is set aside under a new name, never
+//! deleted. "Reset this game's changes" moves `upper/` aside the same way.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::dat::rename_apply::{NoClobberError, rename_noreplace};
+use crate::launch::process_spawn::PreparedProcessCommand;
+
+/// The only places the pre-step's programs are looked for. Never searched on
+/// `PATH`.
+pub const ENV_PATH: &str = "/usr/bin/env";
+pub const UNSHARE_PATH: &str = "/usr/bin/unshare";
+pub const SHELL_PATH: &str = "/usr/bin/sh";
+/// Named inside [`MOUNT_SCRIPT`] as well; a test keeps the two the same.
+pub const MOUNT_PATH: &str = "/usr/bin/mount";
+
+/// The whole pre-step, run by [`SHELL_PATH`] as root of a private user
+/// namespace, before the sandbox. It is a constant: no path, name or option
+/// is ever written into it. The four folders arrive as positional parameters
+/// and are only ever used quoted. `set -eu` ends it with a failure at the
+/// first step that fails, so the sandbox is never started over anything but
+/// the merged view.
+pub const MOUNT_SCRIPT: &str = r#"set -eu
+real="$1"
+lower="$2"
+options="$3"
+merged="$4"
+shift 4
+/usr/bin/mount --bind -- "$real" "$lower"
+/usr/bin/mount -o remount,bind,ro -- "$lower"
+/usr/bin/mount -t overlay -o "$options" -- overlay "$merged"
+exec "$@"
+"#;
+
+const RECORD_FILE: &str = "row.txt";
+const JOURNAL_FILE: &str = "journal.log";
+const STORE_FOLDER: &str = "dos-overlays";
+
+/// The four folders of one mounted layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayMount {
+    /// The original game folder. Bound read-only; never the upper layer.
+    pub real: PathBuf,
+    pub lower: PathBuf,
+    pub upper: PathBuf,
+    pub work: PathBuf,
+    pub merged: PathBuf,
+}
+
+/// Why `path` cannot be named in the overlay's option string, or `None`. The
+/// kernel and `mount` split that string at commas and colons and treat
+/// backslashes and quotes specially. Only EmuWiz's own folders are named
+/// there; the game's folder never is.
+fn option_refusal(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    text.chars()
+        .any(|c| matches!(c, ',' | ':' | '\\' | '"') || c.is_control())
+        .then(|| {
+            format!(
+                "EmuWiz's data folder path {text} contains a comma, colon, backslash, quote or \
+                 control character, which an overlay cannot be given"
+            )
+        })
+}
+
+fn absolute_and_plain(path: &Path, what: &str) -> Result<(), String> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(format!(
+            "{what} {} is not a plain absolute path",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Puts the pre-step in front of `sandbox` (the complete bubblewrap command):
+/// `env -i unshare --user --map-root-user --mount --propagation private --
+/// sh -c <MOUNT_SCRIPT> emuwiz-dos-overlay <real> <lower> <options> <merged>
+/// <sandbox...>`. Pure: nothing is created, mounted or started here.
+pub fn wrap_in_overlay(
+    mount: &OverlayMount,
+    sandbox: PreparedProcessCommand,
+) -> Result<PreparedProcessCommand, String> {
+    for (path, what) in [
+        (&mount.real, "the game folder"),
+        (&mount.lower, "the overlay folder"),
+        (&mount.upper, "the overlay folder"),
+        (&mount.work, "the overlay folder"),
+        (&mount.merged, "the overlay folder"),
+    ] {
+        absolute_and_plain(path, what)?;
+    }
+    let mut options = OsString::new();
+    for (name, path) in [
+        ("lowerdir=", &mount.lower),
+        (",upperdir=", &mount.upper),
+        (",workdir=", &mount.work),
+    ] {
+        if path.to_str().is_none() {
+            return Err(format!(
+                "EmuWiz's data folder path {} is not valid text, which an overlay cannot be given",
+                path.display()
+            ));
+        }
+        if let Some(why) = option_refusal(path) {
+            return Err(why);
+        }
+        options.push(name);
+        options.push(path.as_os_str());
+    }
+    options.push(",userxattr");
+    let mut arguments: Vec<OsString> = [
+        "-i",
+        UNSHARE_PATH,
+        "--user",
+        "--map-root-user",
+        "--mount",
+        "--propagation",
+        "private",
+        "--",
+        SHELL_PATH,
+        "-c",
+        MOUNT_SCRIPT,
+        "emuwiz-dos-overlay",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    arguments.push(mount.real.clone().into());
+    arguments.push(mount.lower.clone().into());
+    arguments.push(options);
+    arguments.push(mount.merged.clone().into());
+    arguments.push(sandbox.executable.into());
+    arguments.extend(sandbox.arguments);
+    Ok(PreparedProcessCommand {
+        executable: PathBuf::from(ENV_PATH),
+        arguments,
+        working_directory: sandbox.working_directory,
+    })
+}
+
+/// The original folder a layer belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealFolder {
+    pub path: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+}
+
+impl RealFolder {
+    /// `path` must be a real folder, not a link. Only `stat` is used.
+    pub fn inspect(path: &Path) -> Result<Self, String> {
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|error| format!("{} is unavailable: {error}", path.display()))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(format!("{} is not a real folder", path.display()));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
+/// What `row.txt` says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Record {
+    row: PathBuf,
+    real: RealFolder,
+    config_sha256: String,
+}
+
+impl Record {
+    fn render(&self) -> Result<String, String> {
+        let text = |path: &Path| {
+            path.to_str()
+                .filter(|text| !text.contains(['\n', '\r']))
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    format!(
+                        "{} cannot be recorded (its name is not plain text)",
+                        path.display()
+                    )
+                })
+        };
+        Ok(format!(
+            "row={}\nreal={}\ndevice={}\ninode={}\nconfig_sha256={}\n",
+            text(&self.row)?,
+            text(&self.real.path)?,
+            self.real.device,
+            self.real.inode,
+            self.config_sha256
+        ))
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+        };
+        Some(Self {
+            row: PathBuf::from(field("row")?),
+            real: RealFolder {
+                path: PathBuf::from(field("real")?),
+                device: field("device")?.parse().ok()?,
+                inode: field("inode")?.parse().ok()?,
+            },
+            config_sha256: field("config_sha256")?.to_owned(),
+        })
+    }
+
+    fn read(folder: &Path) -> Option<Self> {
+        let path = folder.join(RECORD_FILE);
+        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() > 64 * 1024 {
+            return None;
+        }
+        Self::parse(&std::fs::read_to_string(path).ok()?)
+    }
+
+    /// Whether this layer was made over `real`: the same folder by path, or
+    /// the same folder moved (same device and inode).
+    fn same_folder(&self, real: &RealFolder) -> bool {
+        self.real.path == real.path
+            || (self.real.device == real.device && self.real.inode == real.inode)
+    }
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn journal(folder: &Path, line: &str) -> Result<(), String> {
+    let path = folder.join(JOURNAL_FILE);
+    let failed =
+        |error: std::io::Error| format!("{} could not be written: {error}", path.display());
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(failed)?;
+    writeln!(
+        file,
+        "{} {}",
+        unix_seconds(),
+        line.replace(['\n', '\r'], " ")
+    )
+    .map_err(failed)?;
+    file.sync_all().map_err(failed)
+}
+
+/// Replaces EmuWiz's own `row.txt`: written and synced under a second name,
+/// then renamed over the old record.
+fn write_record(folder: &Path, rendered: &str) -> Result<(), String> {
+    let staged = folder.join(format!("{RECORD_FILE}.new"));
+    let failed =
+        |error: std::io::Error| format!("the overlay record could not be written: {error}");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&staged)
+        .map_err(failed)?;
+    file.write_all(rendered.as_bytes()).map_err(failed)?;
+    file.sync_all().map_err(failed)?;
+    std::fs::rename(&staged, folder.join(RECORD_FILE)).map_err(failed)
+}
+
+fn private_folder(path: &Path) -> Result<(), String> {
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = std::fs::symlink_metadata(path)
+                .map_err(|error| format!("{} is unavailable: {error}", path.display()))?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(format!("{} is not a real folder", path.display()));
+            }
+            Ok(())
+        }
+        Err(error) => Err(format!("{} could not be created: {error}", path.display())),
+    }
+}
+
+/// Moves `from` to a new name beside it that starts with `stem`, never onto
+/// anything that exists. Returns the new path.
+fn move_aside(from: &Path, stem: &str) -> Result<PathBuf, String> {
+    let parent = from
+        .parent()
+        .ok_or_else(|| format!("{} has no parent folder", from.display()))?;
+    let stamp = unix_seconds();
+    for attempt in 0..100 {
+        let name = if attempt == 0 {
+            format!("{stem}-{stamp}")
+        } else {
+            format!("{stem}-{stamp}-{attempt}")
+        };
+        let to = parent.join(name);
+        match rename_noreplace(from, &to) {
+            Ok(()) => return Ok(to),
+            Err(NoClobberError::DestinationExists) => {}
+            Err(error) => {
+                return Err(format!(
+                    "{} could not be moved aside: {error}",
+                    from.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "{} could not be moved aside: no free name",
+        from.display()
+    ))
+}
+
+fn has_entries(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// One game's layer, ready to mount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameOverlay {
+    pub folder: PathBuf,
+    pub mount: OverlayMount,
+}
+
+impl GameOverlay {
+    fn at(folder: PathBuf, real: &RealFolder) -> Self {
+        Self {
+            mount: OverlayMount {
+                real: real.path.clone(),
+                lower: folder.join("lower"),
+                upper: folder.join("upper"),
+                work: folder.join("work"),
+                merged: folder.join("merged"),
+            },
+            folder,
+        }
+    }
+
+    /// Whether the game has saved or changed anything yet.
+    #[must_use]
+    pub fn has_changes(&self) -> bool {
+        has_entries(&self.mount.upper)
+    }
+
+    /// "Reset this game's changes": moves everything the game changed aside
+    /// (`upper.reset-<time>` in the same folder) and starts an empty layer.
+    /// Nothing is deleted and the original is not involved. Returns where the
+    /// changes went, or `None` when there were none.
+    pub fn reset(&self) -> Result<Option<PathBuf>, String> {
+        if !self.has_changes() {
+            return Ok(None);
+        }
+        journal(&self.folder, "reset requested: moving upper aside")?;
+        let kept = move_aside(&self.mount.upper, "upper.reset")?;
+        private_folder(&self.mount.upper)?;
+        journal(
+            &self.folder,
+            &format!("reset: the game's changes were moved to {}", kept.display()),
+        )?;
+        Ok(Some(kept))
+    }
+}
+
+/// Where the layers are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayStore {
+    root: PathBuf,
+}
+
+impl OverlayStore {
+    /// `<EmuWiz data folder>/dos-overlays`.
+    pub fn in_data_dir() -> Result<Self, String> {
+        let data = crate::app_dirs::data_dir()
+            .map_err(|error| format!("EmuWiz's data folder is unknown: {error}"))?;
+        Ok(Self::at(data.join(STORE_FOLDER)))
+    }
+
+    #[must_use]
+    pub fn at(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn key(row: &Path) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        let digest = Sha256::digest(row.as_os_str().as_bytes());
+        digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Every layer folder with a readable record.
+    fn recorded(&self) -> Vec<(PathBuf, Record)> {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut found: Vec<_> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| Some((entry.path(), Record::read(&entry.path())?)))
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    }
+
+    /// The layer that already belongs to this game, wherever it is kept:
+    /// under the library path's own key when that one matches, otherwise the
+    /// one made over the same real folder (the same path first, then the most
+    /// recently used).
+    fn belonging(&self, row: &Path, real: &RealFolder, config_sha256: &str) -> Option<PathBuf> {
+        let own = self.root.join(Self::key(row));
+        if let Some(record) = Record::read(&own)
+            && (record.same_folder(real)
+                || (record.row == row && record.config_sha256 == config_sha256))
+        {
+            return Some(own);
+        }
+        let used = |folder: &Path| {
+            std::fs::metadata(folder.join("upper"))
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        };
+        self.recorded()
+            .into_iter()
+            .filter(|(folder, record)| *folder != own && record.same_folder(real))
+            .max_by_key(|(folder, record)| (record.real.path == real.path, used(folder)))
+            .map(|(folder, _)| folder)
+    }
+
+    /// Read-only: the game's layer when it has one. Nothing is created,
+    /// renamed or written.
+    #[must_use]
+    pub fn existing(
+        &self,
+        row: &Path,
+        real: &RealFolder,
+        config_sha256: &str,
+    ) -> Option<GameOverlay> {
+        self.belonging(row, real, config_sha256)
+            .map(|folder| GameOverlay::at(folder, real))
+    }
+
+    /// The game's layer, made ready to mount. A layer that belongs to this
+    /// game under another library path is brought over (renamed, journalled);
+    /// one at this library path that belongs to a different game is set aside
+    /// (renamed, journalled). Nothing is ever deleted, and a second empty
+    /// layer is never made beside one that matches.
+    pub fn open(
+        &self,
+        row: &Path,
+        real: &RealFolder,
+        config_sha256: &str,
+    ) -> Result<GameOverlay, String> {
+        absolute_and_plain(row, "the library path")?;
+        absolute_and_plain(&real.path, "the game folder")?;
+        if let Some(parent) = self.root.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("{} could not be created: {error}", parent.display()))?;
+        }
+        private_folder(&self.root)?;
+        let own = self.root.join(Self::key(row));
+        let record = Record {
+            row: row.to_path_buf(),
+            real: real.clone(),
+            config_sha256: config_sha256.to_owned(),
+        };
+        let rendered = record.render()?;
+        let belonging = self.belonging(row, real, config_sha256);
+        if belonging.as_ref() != Some(&own) && std::fs::symlink_metadata(&own).is_ok() {
+            // Something else is kept under this library path: another game's
+            // progress (or an unfinished folder). It stays, under a new name.
+            journal(
+                &own,
+                &format!(
+                    "set aside: {} now leads to {}, which is not the game this belongs to",
+                    row.display(),
+                    real.path.display()
+                ),
+            )?;
+            let name = own
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("overlay");
+            move_aside(&own, &format!("{name}.set-aside"))?;
+        }
+        match &belonging {
+            Some(folder) if *folder == own => {}
+            Some(folder) => {
+                journal(
+                    folder,
+                    &format!(
+                        "adopted: the same game folder {} is now at library path {}",
+                        real.path.display(),
+                        row.display()
+                    ),
+                )?;
+                rename_noreplace(folder, &own).map_err(|error| {
+                    format!(
+                        "this game's kept changes at {} could not be brought over: {error}",
+                        folder.display()
+                    )
+                })?;
+            }
+            None => {
+                private_folder(&own)?;
+                journal(
+                    &own,
+                    &format!("created for {} over {}", row.display(), real.path.display()),
+                )?;
+            }
+        }
+        let overlay = GameOverlay::at(own, real);
+        for folder in [
+            &overlay.mount.upper,
+            &overlay.mount.work,
+            &overlay.mount.lower,
+            &overlay.mount.merged,
+        ] {
+            private_folder(folder)?;
+        }
+        if Record::read(&overlay.folder).as_ref() != Some(&record) {
+            write_record(&overlay.folder, &rendered)?;
+        }
+        Ok(overlay)
+    }
+
+    /// Empty folders for one probe mount over `real`, inside the store so the
+    /// probe meets the same filesystem the game's layer would.
+    pub fn probe_folders(&self, real: &Path) -> Result<ProbeFolders, String> {
+        if let Some(parent) = self.root.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("{} could not be created: {error}", parent.display()))?;
+        }
+        private_folder(&self.root)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos());
+        let folder = self.root.join(format!(
+            "probe-{}-{}-{nanos}",
+            std::process::id(),
+            unix_seconds()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&folder)
+            .map_err(|error| format!("{} could not be created: {error}", folder.display()))?;
+        let probe = ProbeFolders {
+            mount: OverlayMount {
+                real: real.to_path_buf(),
+                lower: folder.join("lower"),
+                upper: folder.join("upper"),
+                work: folder.join("work"),
+                merged: folder.join("merged"),
+            },
+            folder,
+        };
+        for folder in [
+            &probe.mount.upper,
+            &probe.mount.work,
+            &probe.mount.lower,
+            &probe.mount.merged,
+        ] {
+            private_folder(folder)?;
+        }
+        Ok(probe)
+    }
+}
+
+/// The throw-away folders of one probe. Dropping removes exactly the empty
+/// folders this made (never recursively, never anything with content).
+#[derive(Debug)]
+pub struct ProbeFolders {
+    folder: PathBuf,
+    pub mount: OverlayMount,
+}
+
+impl Drop for ProbeFolders {
+    fn drop(&mut self) {
+        // The kernel leaves an empty `work/work` behind.
+        let _ = std::fs::remove_dir(self.mount.work.join("work"));
+        for folder in [
+            &self.mount.work,
+            &self.mount.upper,
+            &self.mount.lower,
+            &self.mount.merged,
+            &self.folder,
+        ] {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
+}
+
+/// Why the layer's own content stops this start, or `None`.
+///
+/// The folder review and the player's approval are about the original
+/// folder's `dosbox.conf` and start program. DOSBox is shown the merged view,
+/// so if the game's kept changes hold their own copy of either file (or took
+/// one away), what would start is not what was reviewed. DOS names ignore
+/// case, so names are compared that way.
+#[must_use]
+pub fn changes_replace_reviewed_file(
+    overlay: &GameOverlay,
+    reviewed_files: &[&Path],
+) -> Option<String> {
+    for file in reviewed_files {
+        let Ok(relative) = file.strip_prefix(&overlay.mount.real) else {
+            return Some(format!("{} is not inside the game folder", file.display()));
+        };
+        let names: Vec<_> = relative.components().collect();
+        let mut folders = vec![overlay.mount.upper.clone()];
+        for (index, name) in names.iter().enumerate() {
+            let Component::Normal(name) = name else {
+                return Some(format!("{} is not a plain path", file.display()));
+            };
+            let wanted = name.to_string_lossy().to_lowercase();
+            let last = index + 1 == names.len();
+            let mut below = Vec::new();
+            for folder in &folders {
+                let Ok(entries) = std::fs::read_dir(folder) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().to_lowercase() != wanted {
+                        continue;
+                    }
+                    let plain_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+                    if last || !plain_folder {
+                        return Some(format!(
+                            "this game's kept changes replace {} (kept as {}), so what would \
+                             start is not what was reviewed. Use \"Reset this game's changes\" \
+                             to set them aside, then check again",
+                            file.display(),
+                            entry.path().display()
+                        ));
+                    }
+                    below.push(entry.path());
+                }
+            }
+            folders = below;
+            if folders.is_empty() {
+                break;
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;
