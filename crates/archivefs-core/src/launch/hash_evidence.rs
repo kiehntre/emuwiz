@@ -55,8 +55,11 @@ const LOCAL_FILESYSTEMS: [i64; 6] = [
     0xF2F5_2010, // f2fs
 ];
 
-static EVIDENCE: Mutex<Option<HashMap<(u64, u64), (CapturedFileIdentity, [u8; 32])>>> =
-    Mutex::new(None);
+/// By (device, inode): the identity a file had when it was read in full,
+/// and the SHA-256 that read gave.
+type Evidence = HashMap<(u64, u64), (CapturedFileIdentity, [u8; 32])>;
+
+static EVIDENCE: Mutex<Option<Evidence>> = Mutex::new(None);
 
 #[cfg(test)]
 thread_local! {
