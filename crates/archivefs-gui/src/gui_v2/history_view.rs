@@ -1067,7 +1067,6 @@ fn is_retrodeck_export(transaction: &RenameTransaction) -> bool {
         .keys()
         .any(|key| key.starts_with("retrodeck_"))
 }
-use crate::playing_library_page::GAME_LIST_UNREADABLE;
 const MAME_UNDO_NOT_NOW: &str = "Undo could not be opened: another arcade job is running, or nothing this rebuild made is left to reverse. Nothing was changed.";
 const ORGANISATION_UNDO_RECHECK: &str = "Each file is checked again before it is moved back; anything that changed since is left alone and reported.";
 const ORGANISATION_UNDO_BUSY: &str = "Another organise or rename job is still running. Undo can start when it has finished; nothing was changed.";

@@ -36,6 +36,7 @@ use archivefs_core::dat::rename_apply::journal::{default_rename_transaction_dir,
 use archivefs_core::dat::rename_apply::model::{ObjectIdentity, ObjectKind};
 use archivefs_core::dat::rename_apply::model::{RenameTransaction, TransactionState};
 use archivefs_core::dat::rename_apply::preflight::DirectoryPolicy;
+#[cfg(test)]
 use archivefs_core::dat::rename_apply::rollback::rollback_transaction;
 use archivefs_core::emulator_environment::es_de::{EsDeEnvironmentReport, EsDeProfile};
 use archivefs_core::launch::es_de_export::{ES_DE_SYSTEM_MAP, es_de_system_for_platform};
@@ -1244,7 +1245,7 @@ impl PlayingLibraryPageState {
         // same links: those stay, so ES-DE is not left pointing at nothing.
         self.esde_undo_summary = None;
         let lists = match &self.romm_applied {
-            Some(transaction) => self.esde_gamelists(),
+            Some(_) => self.esde_gamelists(),
             None => return,
         };
         let also_keep = self
@@ -1447,7 +1448,7 @@ impl PlayingLibraryPageState {
         // cannot be dealt with safely, no link is touched.
         self.esde_undo_summary = None;
         let lists = match &self.applied {
-            Some(transaction) => self.esde_gamelists(),
+            Some(_) => self.esde_gamelists(),
             None => return,
         };
         let also_keep = self
@@ -1664,6 +1665,7 @@ impl PlayingLibraryPageState {
 
     /// What undoing `transaction` would do with ES-DE's game list: read-only.
     /// `Ok(None)` when the export never published one.
+    #[cfg(test)]
     pub(crate) fn esde_undo_preview(
         &self,
         transaction: &RenameTransaction,
@@ -2063,6 +2065,7 @@ pub(crate) enum UndoReviewState {
 
 impl UndoReviewState {
     /// The finished preview's text, once it is ready.
+    #[cfg(test)]
     pub(crate) fn ready_text(&self) -> Option<&Result<String, String>> {
         match self {
             Self::Ready { text, .. } => Some(text),

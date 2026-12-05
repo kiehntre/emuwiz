@@ -1372,7 +1372,11 @@ mod tests {
         ] {
             fs::write(&list, text).unwrap();
             let references = es_de_gamelist_references(&list, Some(&roms), &DirectReader).unwrap();
-            assert_eq!(references.unchecked_lists(), [list.clone()], "{what}");
+            assert_eq!(
+                references.unchecked_lists(),
+                std::slice::from_ref(&list),
+                "{what}"
+            );
             // The game only the missing end named, and one never named.
             assert!(references.references(&roms.join("Second.chd")), "{what}");
             assert!(
@@ -1408,7 +1412,11 @@ mod tests {
         for end in [60, 110, ES_DE_ALTERNATIVE_EMULATOR_WITH_GAME.len() - 12] {
             fs::write(&list, &ES_DE_ALTERNATIVE_EMULATOR_WITH_GAME[..end]).unwrap();
             let references = es_de_gamelist_references(&list, Some(&roms), &DirectReader).unwrap();
-            assert_eq!(references.unchecked_lists(), [list.clone()], "cut at {end}");
+            assert_eq!(
+                references.unchecked_lists(),
+                std::slice::from_ref(&list),
+                "cut at {end}"
+            );
         }
     }
 
@@ -1512,7 +1520,11 @@ mod tests {
         ] {
             fs::write(&list, &text).unwrap();
             let references = es_de_gamelist_references(&list, None, &DirectReader).unwrap();
-            assert_eq!(references.unchecked_lists(), [list.clone()], "{what}");
+            assert_eq!(
+                references.unchecked_lists(),
+                std::slice::from_ref(&list),
+                "{what}"
+            );
             assert!(
                 references.references(Path::new("/zz9/qq8/Other.chd")),
                 "{what}"
@@ -1581,7 +1593,7 @@ mod tests {
             b"<gameList>\n<game><path>./First.chd</path></game>\n</gameList>\n".to_vec()
         });
         let references = es_de_gamelist_references(&list, Some(roms), &short).unwrap();
-        assert_eq!(references.unchecked_lists(), [list.clone()]);
+        assert_eq!(references.unchecked_lists(), std::slice::from_ref(&list));
         assert!(references.references(second));
 
         // ES-DE saves the list (a new file moved into place) just after
@@ -1595,7 +1607,7 @@ mod tests {
             old
         });
         let references = es_de_gamelist_references(&list, Some(roms), &rewritten).unwrap();
-        assert_eq!(references.unchecked_lists(), [list.clone()]);
+        assert_eq!(references.unchecked_lists(), std::slice::from_ref(&list));
         assert!(references.references(second));
 
         // Rewritten in place to the same length while being read.
@@ -1613,7 +1625,7 @@ mod tests {
             old
         });
         let references = es_de_gamelist_references(&list, Some(roms), &in_place).unwrap();
-        assert_eq!(references.unchecked_lists(), [list.clone()]);
+        assert_eq!(references.unchecked_lists(), std::slice::from_ref(&list));
 
         // Settled again: an ordinary read checks it and frees what it does
         // not list.
@@ -1653,7 +1665,7 @@ mod tests {
             }
         }
         let unread = es_de_gamelist_references(&list, Some(&root), &Stalled).unwrap();
-        assert_eq!(unread.unchecked_lists(), [list.clone()]);
+        assert_eq!(unread.unchecked_lists(), std::slice::from_ref(&list));
         assert!(unread.references(&elsewhere), "another system's folder");
         assert_eq!(unread.unchecked_reason(&elsewhere), Some(list.as_path()));
         assert!(unread.references(&root.join("multi/Disc 1.cue")));
@@ -1738,7 +1750,7 @@ mod tests {
                 "attempt {attempt} was held up: {:?}",
                 started.elapsed()
             );
-            assert_eq!(references.unchecked_lists(), [list.clone()]);
+            assert_eq!(references.unchecked_lists(), std::slice::from_ref(&list));
             assert!(references.references(&elsewhere));
             assert!(
                 prober.stuck() <= MAX_PER_MOUNT,

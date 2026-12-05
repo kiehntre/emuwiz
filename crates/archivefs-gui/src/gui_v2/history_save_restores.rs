@@ -103,7 +103,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App) {
         state.receipts = list_single_file_restore_receipts(&dirs.receipt_root, &dirs.backup_root);
         state
             .receipts
-            .sort_by(|a, b| b.applied_unix_seconds.cmp(&a.applied_unix_seconds));
+            .sort_by_key(|receipt| std::cmp::Reverse(receipt.applied_unix_seconds));
         state.loaded = true;
         if finished {
             state.preview = None;

@@ -2318,14 +2318,12 @@ impl NameChoice {
     }
 }
 
-/// Whether a preview row can be undone. Only rows that change a file are
-/// journalled; every other row leaves the file exactly as it is.
 #[cfg(test)]
 thread_local! {
-    /// Test seam: a real Organisation record needs a catalogue binding the
-    /// journalled test fixtures do not have. With this set, only the
-    /// "is an Organisation record" gate is assumed; every folder, link and
-    /// file-identity check still runs. The gate itself is tested unset.
+    // Test seam: a real Organisation record needs a catalogue binding the
+    // journalled test fixtures do not have. With this set, only the
+    // "is an Organisation record" gate is assumed; every folder, link and
+    // file-identity check still runs. The gate itself is tested unset.
     pub(crate) static ASSUME_ORGANISATION_RECORD_FOR_TEST: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
@@ -2407,6 +2405,8 @@ pub(crate) fn recorded_organisation_root(
     Ok(root)
 }
 
+/// Whether a preview row can be undone. Only rows that change a file are
+/// journalled; every other row leaves the file exactly as it is.
 pub(crate) fn undo_availability(status: OrganisationStatus) -> &'static str {
     match status {
         OrganisationStatus::Suggested => "Undo: yes, from History after Apply",
