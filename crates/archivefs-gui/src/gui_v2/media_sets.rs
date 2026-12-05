@@ -581,8 +581,14 @@ pub(crate) fn picker_rows(
         .collect()
 }
 
+/// The page's Remove confirmation, without the window.
 #[cfg(test)]
-pub(crate) use remove_disc_order as remove_as_the_page_does;
+pub(crate) fn remove_as_the_page_does(
+    database: &std::path::Path,
+    discs: &[PathBuf],
+) -> Result<String, String> {
+    remove_disc_order(database, discs)
+}
 
 pub(super) fn headline(review: &MediaSetReview) -> String {
     let ready = review
