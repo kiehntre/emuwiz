@@ -378,7 +378,7 @@ fn nothing_of_a_game_is_read_or_checked_until_its_storage_has_answered() {
         });
     let context = egui::Context::default();
     let mut workflows = NativeWorkflows::new(context.clone());
-    workflows.source_check = Box::new(SourceCheck::with_prober(prober).into());
+    *workflows.source_check = SourceCheck::with_prober(prober).into();
 
     // Frame after frame while the storage says nothing: the card says what
     // it is waiting for, and each frame returns at once.
@@ -429,7 +429,7 @@ fn storage_that_does_not_answer_says_not_available_with_recheck_and_recovers() {
         });
     let context = egui::Context::default();
     let mut workflows = NativeWorkflows::new(context.clone());
-    workflows.source_check = Box::new(SourceCheck::with_prober(prober).into());
+    *workflows.source_check = SourceCheck::with_prober(prober).into();
     let settled = |workflows: &mut NativeWorkflows| {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
@@ -489,15 +489,13 @@ fn storage_that_stops_after_a_good_answer_closes_the_card_and_starts_no_reader()
     let context = egui::Context::default();
     let mut workflows = NativeWorkflows::new(context.clone());
     MOUNT_STOPPED.set(false);
-    workflows.source_check = Box::new(
-        SourceCheck::with_prober(prober)
-            .with_mount_answer(|_| {
-                MOUNT_STOPPED
-                    .get()
-                    .then(|| "A background read of this storage has not finished.".to_string())
-            })
-            .into(),
-    );
+    *workflows.source_check = SourceCheck::with_prober(prober)
+        .with_mount_answer(|_| {
+            MOUNT_STOPPED
+                .get()
+                .then(|| "A background read of this storage has not finished.".to_string())
+        })
+        .into();
     let until = Instant::now() + Duration::from_secs(10);
     while project(&mut workflows, &context, &path).headline == "Checking the game's storage" {
         assert!(Instant::now() < until);
