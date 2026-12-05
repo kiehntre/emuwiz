@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::launch::amiberry_command::{
     AmiberryCommand, AmiberryCommandPlan, AmiberryKickstartEvidence, AmiberryLaunchRequest,
-    build_amiberry_command_plan,
+    AmiberryMediaFormat, build_amiberry_command_plan,
 };
 use crate::launch::planning::CanonicalIdentityStatus;
 use crate::launch::process_spawn::{
@@ -155,6 +155,22 @@ pub fn preflight_amiberry_launch(
     // through here: the executable, profile and Kickstart stay strict.
     match crate::launch::linked_content::linked_file_identity(&request.selected_content) {
         Some(linked) => {
+            // Amiberry runs outside any sandbox with the person's own
+            // profile, and it writes a game's saves straight into a plain
+            // disk image (ADF, and what an ADZ or DMS unpacks to) or hard
+            // disk file. A linked original must never be written, and EmuWiz
+            // has not proven a write barrier for Amiberry, so only the
+            // preservation format it cannot write (IPF) is started from a
+            // link.
+            if request.media_format != AmiberryMediaFormat::Ipf {
+                return Err(error(
+                    AmiberryLaunchPreflightErrorKind::ContentUnavailable,
+                    "this disk is linked into the library, and Amiberry could write the game's \
+                     saves into the original, which EmuWiz never allows. Play it in FS-UAE \
+                     (which keeps disk changes in its own save file), or copy the disk into the \
+                     library instead of linking it",
+                ));
+            }
             let current = linked.map_err(|detail| {
                 error(
                     AmiberryLaunchPreflightErrorKind::ContentUnavailable,
@@ -408,9 +424,37 @@ mod tests {
         let real = fixture.request.selected_content.clone();
         let library = fixture.root.join("library");
         fs::create_dir(&library).unwrap();
-        let link = library.join("disk one.adf");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
         let before = fs::read(&real).unwrap();
+        // A linked plain disk image is refused: Amiberry could save into it.
+        let writable = library.join("disk one.adf");
+        std::os::unix::fs::symlink(&real, &writable).unwrap();
+        let mut refused = fixture.request.clone();
+        refused.selected_content = writable.clone();
+        refused.content_identity = crate::launch::linked_content::linked_file_identity(&writable)
+            .expect("the row is a link")
+            .expect("the link is usable");
+        let mut machine = fixture.machine.clone();
+        machine.floppy_mounts = vec![writable];
+        let error = preflight_amiberry_launch(
+            &refused,
+            &fixture.identity,
+            &machine,
+            &fixture.kickstart,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            AmiberryLaunchPreflightErrorKind::ContentUnavailable
+        );
+        assert!(error.detail.contains("write"), "{}", error.detail);
+        assert!(error.detail.contains("FS-UAE"), "{}", error.detail);
+        assert_eq!(fs::read(&real).unwrap(), before);
+        // A linked IPF (which Amiberry cannot write) is started.
+        let link = library.join("disk one.ipf");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        fixture.request.media_format = AmiberryMediaFormat::Ipf;
+        fixture.request.ipf_backend_available = true;
         // The profile names the row (link) path, so that is the path
         // Amiberry opens; the bound identity is the file it leads to.
         fixture.request.selected_content = link.clone();
@@ -424,7 +468,7 @@ mod tests {
             &fixture.identity,
             &fixture.machine,
             &fixture.kickstart,
-            false,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -443,7 +487,7 @@ mod tests {
             &fixture.identity,
             &fixture.machine,
             &fixture.kickstart,
-            false,
+            true,
         )
         .unwrap_err();
         assert_eq!(
