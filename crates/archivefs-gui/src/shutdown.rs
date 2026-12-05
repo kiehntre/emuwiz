@@ -35,6 +35,8 @@ const SEAL_WAIT: Duration = Duration::from_secs(2);
 /// answer: an EmuWiz nobody can see must not stay behind holding the
 /// library's write lock.
 const EXIT_WAIT: Duration = Duration::from_secs(8);
+/// The exit timer's allowance over the waits it backs up.
+const EXIT_MARGIN: Duration = Duration::from_secs(2);
 const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
 /// The signal that asked EmuWiz to close (0: none). Set only by the
@@ -80,18 +82,63 @@ pub(crate) fn attach(context: &egui::Context) {
             }
             context.send_viewport_cmd(egui::ViewportCommand::Close);
             context.request_repaint();
+            // Whatever happens next, the process ends: nothing the timer
+            // does can wait for anything.
+            end_process_after(FORCE_AFTER + SEAL_WAIT + EXIT_WAIT + EXIT_MARGIN);
             let until = Instant::now() + FORCE_AFTER;
             while Instant::now() < until {
                 if WINDOW_CLOSING.load(Ordering::SeqCst) {
-                    // The ordinary close is under way and ends the process.
+                    // The ordinary close is under way; it sets its own bound.
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            // The interface thread did not get to closing the window.
+            // The interface thread did not get to closing the window. The
+            // seal writer is closed (it waits a bounded time, and the timer
+            // above does not wait for it), then the process ends.
             close_databases();
-            // SAFETY: ends the process without running anything further.
-            unsafe { libc::_exit(128 + STOP_SIGNAL.load(Ordering::SeqCst)) };
+            end_process_after(Duration::ZERO);
+        });
+}
+
+/// Milliseconds after [`started`] at which the process ends by itself
+/// (`u64::MAX`: never).
+static ENDS_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static TIMER: AtomicBool = AtomicBool::new(false);
+
+fn started() -> Instant {
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(Instant::now)
+}
+
+/// The process ends no later than `after` from now, whatever any other
+/// thread is waiting for: a dedicated thread that only sleeps, reads an
+/// atomic and calls `_exit`. It takes no lock and touches no database, so
+/// a worker stuck on storage while holding the library's write lock cannot
+/// hold it. An earlier bound already set is kept.
+///
+/// What ending this way leaves: a transaction still open was never
+/// committed, so SQLite rolls it back whole when the database is next
+/// opened (as after a power cut), and with it the record of the operation
+/// it belonged to. Nothing unfinished is recorded as finished.
+pub(crate) fn end_process_after(after: Duration) {
+    let at = (started().elapsed() + after).as_millis() as u64;
+    ENDS_AT.fetch_min(at, Ordering::SeqCst);
+    if TIMER.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("exit-timer".into())
+        .spawn(|| {
+            loop {
+                if started().elapsed().as_millis() as u64 >= ENDS_AT.load(Ordering::SeqCst) {
+                    let signal = STOP_SIGNAL.load(Ordering::SeqCst);
+                    let code = if signal == 0 { 0 } else { 128 + signal };
+                    // SAFETY: ends the process without running anything further.
+                    unsafe { libc::_exit(code) };
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         });
 }
 
@@ -100,6 +147,9 @@ pub(crate) fn attach(context: &egui::Context) {
 pub(crate) fn window_closing() {
     WINDOW_CLOSING.store(true, Ordering::SeqCst);
     close_databases();
+    // Armed only now, with the seal writer closed: from here the process
+    // ends within the bound, whether or not a worker ever comes back.
+    end_process_after(WINDOW_WAIT + EXIT_WAIT + EXIT_MARGIN);
 }
 
 /// Closes the connections this process keeps open between operations. A
@@ -133,13 +183,17 @@ pub(crate) fn join_within(worker: JoinHandle<()>, within: Duration) -> bool {
 /// closes the databases again (a worker may have opened one). Returns how
 /// many workers were waited for.
 pub fn finish_before_exit() -> usize {
+    finish_within(EXIT_WAIT)
+}
+
+fn finish_within(wait: Duration) -> usize {
     let unfinished = std::mem::take(
         &mut *UNFINISHED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
     let waited = unfinished.len();
-    let until = Instant::now() + EXIT_WAIT;
+    let until = Instant::now() + wait;
     for worker in unfinished {
         while !worker.is_finished() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
@@ -186,5 +240,109 @@ mod tests {
         release.send(()).unwrap();
         assert!(finish_before_exit() >= 1);
         assert!(done.load(Ordering::SeqCst));
+    }
+
+    const STUCK_CHILD: &str = "EMUWIZ_TEST_STUCK_SCAN_DB";
+
+    /// The child of the test below: an EmuWiz whose scan holds the
+    /// library's write lock, in an open transaction, and never comes back.
+    #[test]
+    fn stuck_scan_child() {
+        let Some(database) = std::env::var_os(STUCK_CHILD) else {
+            return;
+        };
+        let (holding, held) = std::sync::mpsc::channel::<()>();
+        let scan = std::thread::spawn(move || {
+            let mut connection = rusqlite::Connection::open(database).unwrap();
+            let transaction = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            transaction
+                .execute("INSERT INTO scan_runs (status) VALUES ('running')", [])
+                .unwrap();
+            transaction
+                .execute("INSERT INTO games (name) VALUES ('half')", [])
+                .unwrap();
+            holding.send(()).unwrap();
+            // Storage that never answers.
+            loop {
+                std::thread::park();
+            }
+        });
+        held.recv().unwrap();
+        // The window closes; the process is then to end by itself.
+        assert!(!join_within(scan, Duration::from_millis(100)));
+        WINDOW_CLOSING.store(true, Ordering::SeqCst);
+        close_databases();
+        end_process_after(Duration::from_millis(600));
+        // What the launchers did before the bound existed: wait for the
+        // worker for as long as it takes.
+        loop {
+            std::thread::park();
+        }
+    }
+
+    /// Regression: closing EmuWiz while a scan was waiting for storage
+    /// left the process behind for as long as the storage stayed silent,
+    /// holding the library's write lock. It now ends within its bound, and
+    /// what the scan had written is rolled back whole: no half-written
+    /// rows, and no scan recorded, least of all as complete.
+    #[test]
+    fn closing_with_a_scan_stuck_in_its_transaction_ends_the_process_and_rolls_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("library.sqlite3");
+        {
+            let connection = rusqlite::Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE scan_runs (id INTEGER PRIMARY KEY, status TEXT NOT NULL);
+                     CREATE TABLE games (name TEXT NOT NULL);
+                     INSERT INTO scan_runs (status) VALUES ('complete');
+                     INSERT INTO games (name) VALUES ('before');",
+                )
+                .unwrap();
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shutdown::tests::stuck_scan_child",
+                "--nocapture",
+            ])
+            .env(STUCK_CHILD, &database)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let asked = Instant::now();
+        let ended = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if asked.elapsed() > Duration::from_secs(20) {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if ended.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the process was still there 20 s after its window closed");
+        }
+        // A new EmuWiz opens the library and writes to it at once.
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection.busy_timeout(Duration::from_millis(250)).unwrap();
+        let rows = |sql: &str| -> Vec<String> {
+            let mut statement = connection.prepare(sql).unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(rows("SELECT name FROM games"), ["before"]);
+        assert_eq!(rows("SELECT status FROM scan_runs"), ["complete"]);
+        connection
+            .execute("INSERT INTO games (name) VALUES ('after')", [])
+            .unwrap();
     }
 }
