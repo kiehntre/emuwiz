@@ -422,7 +422,7 @@ fn supported_choices(
 
 const AUTOMATIC_LINE: &str = "Automatic detection: EmuWiz uses whichever RetroArch can play the game. When more than one can (several native programs, or a native RetroArch and the Flatpak one), Play asks which to use instead of picking for you; choose one here to always use it.";
 const CHOICE_HELP: &str = "Choose a discovered native program, a verified AppImage or the Flatpak RetroArch. The installation and the settings shown under it are used together, for Play, its cores and its save folders. EmuWiz then uses only that installation: if it cannot play a game, EmuWiz says why and never switches to another one by itself. Emulator installations and settings are not changed.";
-const FLATPAK_NOTE: &str = "The Flatpak RetroArch keeps its own settings, cores and saves, apart from a native RetroArch's. It plays games, including games inside archives; cheats, trainers, the Cheat Finder, bezels and multi-disc playlists still need a native or AppImage RetroArch. Launcher scripts are never run.";
+const FLATPAK_NOTE: &str = "The Flatpak RetroArch keeps its own settings, cores and saves, apart from a native RetroArch's. It plays games, including games inside archives and multi-disc games with a playlist, uses its own Saturn cores, and takes per-game bezels; cheats, trainers and the Cheat Finder still need a native or AppImage RetroArch. Launcher scripts are never run.";
 
 /// The "Selected: ..." line for the saved choice `path`, named by the kind
 /// the listing found for it when there is one.
