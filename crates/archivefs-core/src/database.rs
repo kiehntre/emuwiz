@@ -2200,6 +2200,10 @@ fn upgrade_library_database_with_migrations(
             path.display()
         )));
     }
+    // The backup, its receipt and the migration chain are several steps: a
+    // closing EmuWiz waits for all of them instead of ending the process
+    // part way (see `exit_hold`). Nothing here reads game storage.
+    let _exit_hold = crate::exit_hold::hold();
     // Fail closed on identity: a symlink or special file is never upgraded, and
     // only one upgrade of a database may run at a time.
     let source_identity = backup_ownership::SourceIdentity::capture(path)?;
@@ -2319,6 +2323,7 @@ fn upgrade_library_database_with_migrations(
                 "migration finished at schema {migrated_version}, expected schema {to_version}"
             )));
         }
+        upgrade_stage("after-migration", path)?;
         Ok(())
     })();
 
@@ -11272,6 +11277,7 @@ fn scan_and_persist_folders_transaction(
                 )?;
             }
             for item in &report.items {
+                crate::exit_hold::progress();
                 if let Some(platform) = &item.platform_hint {
                     *ingestion_platform_counts
                         .entry(platform.clone())
@@ -11330,6 +11336,7 @@ fn scan_and_persist_folders_transaction(
         if let Some(Ok(arcade_sets)) = arcade_sets {
             arcade_ingestion.merge(&arcade_sets.diagnostics);
             for set in arcade_sets.sets {
+                crate::exit_hold::progress();
                 if settled_areas.is_dropped(&set.path) {
                     continue;
                 }
@@ -11593,6 +11600,7 @@ fn scan_and_persist_folders_transaction(
         // the row already says, is shown as needing a retry, and keeps no
         // fingerprint, so the next scan looks at the file again.
         for archive in &mut archives {
+            crate::exit_hold::progress();
             if !archive.identity.inspection_problems.is_empty() {
                 archive.health = crate::ArchiveHealth::RetryAvailable;
                 platform_assignment_warnings.push((
@@ -11607,6 +11615,7 @@ fn scan_and_persist_folders_transaction(
         }
         if let Some(platform) = folder.assigned_platform.as_deref() {
             for archive in &archives {
+                crate::exit_hold::progress();
                 if !source_assignment_is_compatible(archive, platform) {
                     platform_assignment_warnings.push((
                         archive.path.clone(),

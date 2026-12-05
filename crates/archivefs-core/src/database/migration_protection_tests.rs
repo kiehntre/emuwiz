@@ -408,6 +408,63 @@ fn an_interrupted_upgrade_keeps_the_original_and_verified_backup_evidence() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// Closing EmuWiz ends the process by itself after a few seconds, except
+/// while a section holds the exit. The upgrade holds it from before the
+/// backup until after the migration: asked at each boundary whether the
+/// process may be ended now, the exit timer is told no. So a close during an
+/// upgrade waits for it, and the library ends fully at the new schema with
+/// its verified backup and receipt, never in between. (What a real kill at
+/// these boundaries leaves is shown by
+/// `an_interrupted_upgrade_keeps_the_original_and_verified_backup_evidence`
+/// here and by `an_upgrade_interrupted_before_writing_changes_nothing_and_can_be_repeated`
+/// and `a_failure_inside_the_migration_rolls_back_whole_and_can_be_repeated`
+/// in `collections_upgrade_tests`.)
+#[test]
+fn a_closing_emuwiz_is_not_ended_anywhere_inside_an_upgrade() {
+    let root = temp_root("held-through-upgrade");
+    let db = root.join("library.sqlite3");
+    make_schema_seven(&db);
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = std::rc::Rc::clone(&asked);
+    let _guard = HookGuard::install(move |stage, path| {
+        seen.borrow_mut().push((
+            stage.to_string(),
+            crate::exit_hold::held(),
+            // The exit timer's own question, when its time has come.
+            crate::exit_hold::end_now_unless_held(),
+            user_version(path),
+        ));
+        Ok(())
+    });
+    let report = upgrade(&db).unwrap();
+    assert_eq!(
+        *asked.borrow(),
+        [
+            ("after-lock".to_string(), true, false, 7),
+            ("after-backup".to_string(), true, false, 7),
+            ("after-migration".to_string(), true, false, 8),
+        ]
+    );
+    // Waited for, the upgrade ends whole: the new schema, every row, and a
+    // verified backup of the old one with its receipt.
+    assert_eq!(user_version(&db), 8);
+    let rows: i64 = Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 3);
+    let found = inspect_upgrade_backups(&db).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].backup_path, report.backup_path);
+    assert!(matches!(
+        found[0].state,
+        UpgradeBackupState::Verified { .. }
+    ));
+    assert!(receipt_path_for(&found[0].backup_path).is_file());
+    assert_eq!(user_version(&found[0].backup_path), 7);
+    let _ = fs::remove_dir_all(root);
+}
+
 // ---- 5/6. rollback journal and WAL state --------------------------------------
 
 /// Builds `<dir>/library.sqlite3` plus a genuinely hot rollback journal: a

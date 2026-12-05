@@ -10,9 +10,12 @@
 //!   action) are waited for, briefly. One that has not finished is not
 //!   waited for with the window open: it is kept, the window closes, and
 //!   the process waits a few seconds more for it before it ends
-//!   ([`finish_before_exit`]). A worker still waiting for storage then is
-//!   left: its transaction was never committed, so SQLite rolls it back
-//!   whole at the next open. Nothing unfinished is recorded as finished.
+//!   ([`finish_before_exit`]). A scan that is still getting somewhere is
+//!   waited for to its end, as is a section that saves in several steps
+//!   (a library upgrade, a source change). A worker that has taken no step
+//!   for the bound, waiting for storage, is left: its transaction was never
+//!   committed, so SQLite rolls it back whole at the next open. Nothing
+//!   unfinished is recorded as finished.
 //! - Only when the window itself does not close (the interface thread is
 //!   held) does the process end by itself after a few more seconds. A
 //!   transaction still open then is rolled back by SQLite when the database
@@ -115,7 +118,9 @@ fn started() -> Instant {
 /// thread is waiting for: a dedicated thread that only sleeps, reads an
 /// atomic and calls `_exit`. It takes no lock and touches no database, so
 /// a worker stuck on storage while holding the library's write lock cannot
-/// hold it. An earlier bound already set is kept.
+/// hold it. An earlier bound already set is kept. The one thing waited for
+/// is a section that saves in several steps and holds the exit meanwhile
+/// ([`archivefs_core::exit_hold`]): it reads an atomic, takes no lock.
 ///
 /// What ending this way leaves: a transaction still open was never
 /// committed, so SQLite rolls it back whole when the database is next
@@ -130,8 +135,20 @@ pub(crate) fn end_process_after(after: Duration) {
     let _ = std::thread::Builder::new()
         .name("exit-timer".into())
         .spawn(|| {
+            let mut scan = Stepping::new();
             loop {
-                if started().elapsed().as_millis() as u64 >= ENDS_AT.load(Ordering::SeqCst) {
+                // Not while a scan is still getting somewhere: it is waited
+                // for, as it always was, and ended only once it has taken
+                // no step for the bound (storage that does not answer).
+                // Nor while a section that saves in several steps is at
+                // work (a library upgrade, a source change): it is waited
+                // for, as it always was. Such a section never waits for
+                // game storage, so this cannot hold the process for ever.
+                let stepping = scan.still();
+                if started().elapsed().as_millis() as u64 >= ENDS_AT.load(Ordering::SeqCst)
+                    && !stepping
+                    && archivefs_core::exit_hold::end_now_unless_held()
+                {
                     let signal = STOP_SIGNAL.load(Ordering::SeqCst);
                     let code = if signal == 0 { 0 } else { 128 + signal };
                     // SAFETY: ends the process without running anything further.
@@ -140,6 +157,37 @@ pub(crate) fn end_process_after(after: Duration) {
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
+}
+
+/// How long a scan may take no step before a closing EmuWiz stops waiting
+/// for it, in milliseconds.
+static QUIET_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(EXIT_WAIT.as_millis() as u64);
+
+/// Whether a library scan has taken a step lately
+/// ([`archivefs_core::exit_hold::progress`]). Reads one atomic.
+struct Stepping {
+    seen: u64,
+    at: Instant,
+}
+
+impl Stepping {
+    fn new() -> Self {
+        Self {
+            seen: archivefs_core::exit_hold::progress_count(),
+            at: Instant::now(),
+        }
+    }
+
+    /// True while the last step is no older than the quiet bound.
+    fn still(&mut self) -> bool {
+        let now = archivefs_core::exit_hold::progress_count();
+        if now != self.seen {
+            self.seen = now;
+            self.at = Instant::now();
+        }
+        self.at.elapsed() < Duration::from_millis(QUIET_MS.load(Ordering::SeqCst))
+    }
 }
 
 /// The window is closing: databases are closed before anything is waited
@@ -194,20 +242,27 @@ fn finish_within(wait: Duration) -> usize {
     );
     let waited = unfinished.len();
     let until = Instant::now() + wait;
+    let mut scan = Stepping::new();
     for worker in unfinished {
-        while !worker.is_finished() && Instant::now() < until {
+        // A scan that is still getting somewhere is waited for to its end,
+        // and so is a section that saves in several steps.
+        while !worker.is_finished()
+            && (Instant::now() < until || scan.still() || archivefs_core::exit_hold::held())
+        {
             std::thread::sleep(Duration::from_millis(20));
         }
         if worker.is_finished() {
             let _ = worker.join();
         } else {
-            // Still waiting for storage that does not answer. The process
-            // ends without it: its open transaction was never committed, so
-            // SQLite rolls it back whole when the database is next opened,
-            // and the scan it belonged to is not recorded at all.
+            // It has taken no step for the whole wait: most likely its
+            // storage is not answering. The process ends without it. A
+            // scan's open transaction was never committed, so SQLite rolls
+            // it back whole when the database is next opened, and the scan
+            // is not recorded at all.
             eprintln!(
-                "emuwiz: closing while a library update was still waiting for storage; \
-                 the update was not saved and can be run again"
+                "emuwiz: closed while a library task had stopped making progress, most likely \
+                 waiting for storage that is not answering. An unfinished scan was not saved \
+                 and can be run again."
             );
         }
     }
@@ -242,6 +297,119 @@ mod tests {
         assert!(done.load(Ordering::SeqCst));
     }
 
+    const HELD_CHILD: &str = "EMUWIZ_TEST_HELD_EXIT_DIR";
+
+    /// The child of the test below: its window has closed and its exit
+    /// timer is armed, while a section that saves in several steps (a
+    /// library upgrade, a source change) is still at work.
+    #[test]
+    fn held_exit_child() {
+        let Some(dir) = std::env::var_os(HELD_CHILD) else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        QUIET_MS.store(300, Ordering::SeqCst);
+        let hold = archivefs_core::exit_hold::hold();
+        WINDOW_CLOSING.store(true, Ordering::SeqCst);
+        end_process_after(Duration::from_millis(300));
+        std::fs::write(dir.join("armed"), b"").unwrap();
+        // Five times the bound: the section is still at its steps.
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::write(dir.join("finished-its-steps"), b"").unwrap();
+        drop(hold);
+        // Nothing holds the exit now; a worker that never comes back.
+        loop {
+            std::thread::park();
+        }
+    }
+
+    /// Regression: the exit timer ended the process a few seconds after
+    /// the window closed whatever was at work, so a library upgrade or a
+    /// source change could be cut between its steps. While such a section
+    /// holds the exit the process stays; once it lets go, the process ends.
+    #[test]
+    fn the_exit_timer_waits_for_a_held_section_and_ends_the_process_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "shutdown::tests::held_exit_child", "--nocapture"])
+            .env(HELD_CHILD, dir.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let asked = Instant::now();
+        let ended = loop {
+            if child.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if asked.elapsed() > Duration::from_secs(20) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if !ended {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the process was still there 20 s after the held section ended");
+        }
+        assert!(dir.path().join("armed").is_file());
+        assert!(
+            dir.path().join("finished-its-steps").is_file(),
+            "the process was ended while a section held the exit"
+        );
+    }
+
+    const BUSY_CHILD: &str = "EMUWIZ_TEST_BUSY_SCAN_DIR";
+
+    /// The child of the test below: an EmuWiz closed while a scan of
+    /// healthy storage is still at work, a step every few milliseconds.
+    #[test]
+    fn busy_scan_child() {
+        let Some(dir) = std::env::var_os(BUSY_CHILD) else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        QUIET_MS.store(300, Ordering::SeqCst);
+        let saved = dir.join("scan-saved");
+        let scan = std::thread::spawn(move || {
+            // Five times the bound, and never quiet for as long as it.
+            let until = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < until {
+                archivefs_core::exit_hold::progress();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::fs::write(saved, b"").unwrap();
+        });
+        assert!(!join_within(scan, Duration::from_millis(100)));
+        WINDOW_CLOSING.store(true, Ordering::SeqCst);
+        end_process_after(Duration::from_millis(300));
+        // What the launcher does after the window has closed.
+        finish_within(Duration::from_millis(300));
+        std::fs::write(dir.join("left-in-order"), b"").unwrap();
+        std::process::exit(0);
+    }
+
+    /// Regression: a closing EmuWiz ended a healthy scan that was simply
+    /// still busy once its bound had passed, and what the scan had found
+    /// was thrown away without a word. A scan that keeps taking steps is
+    /// now waited for to its end, and its work is saved.
+    #[test]
+    fn closing_during_a_scan_that_is_getting_somewhere_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "shutdown::tests::busy_scan_child", "--nocapture"])
+            .env(BUSY_CHILD, dir.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(
+            dir.path().join("scan-saved").is_file(),
+            "the process ended ({status}) before the scan had finished"
+        );
+        assert!(dir.path().join("left-in-order").is_file());
+    }
+
     const STUCK_CHILD: &str = "EMUWIZ_TEST_STUCK_SCAN_DB";
 
     /// The child of the test below: an EmuWiz whose scan holds the
@@ -263,6 +431,11 @@ mod tests {
             transaction
                 .execute("INSERT INTO games (name) VALUES ('half')", [])
                 .unwrap();
+            // It got somewhere, and then its storage stopped answering.
+            for _ in 0..10 {
+                archivefs_core::exit_hold::progress();
+                std::thread::sleep(Duration::from_millis(10));
+            }
             holding.send(()).unwrap();
             // Storage that never answers.
             loop {
@@ -270,6 +443,7 @@ mod tests {
             }
         });
         held.recv().unwrap();
+        QUIET_MS.store(600, Ordering::SeqCst);
         // The window closes; the process is then to end by itself.
         assert!(!join_within(scan, Duration::from_millis(100)));
         WINDOW_CLOSING.store(true, Ordering::SeqCst);
