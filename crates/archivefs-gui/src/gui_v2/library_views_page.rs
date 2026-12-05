@@ -106,7 +106,7 @@ impl App {
         ui.label("Saved views create managed symlinks to existing archives. They do not move ROMs, change platform or DAT evidence, or prove launch readiness.");
         let workflows = self
             .native_workflows
-            .get_or_insert_with(|| NativeWorkflows::new(ui.ctx().clone()));
+            .get_or_insert_with(|| Box::new(NativeWorkflows::new(ui.ctx().clone())));
         let state = &mut self.tools.library_views;
         if !state.started {
             state.refresh(ui.ctx());
@@ -310,7 +310,7 @@ mod tests {
 
     fn ready_app(context: &egui::Context) -> App {
         let mut app = super::super::tests::fixture(context);
-        app.native_workflows = Some(NativeWorkflows::new(context.clone()));
+        app.native_workflows = Some(Box::new(NativeWorkflows::new(context.clone())));
         app.tools.library_views.started = true;
         app.tools.library_views.ready = true;
         app
