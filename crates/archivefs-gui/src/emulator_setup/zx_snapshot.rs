@@ -64,21 +64,34 @@ impl Cache {
         resolve: impl FnOnce() -> Option<SnapshotEvidence> + Send + 'static,
     ) -> Option<SnapshotEvidence> {
         self.collect();
+        let in_place = crate::storage_gate::in_place(path);
         let current = self.cached.as_ref().filter(|c| {
             c.path == path
                 && c.stamp == stamp
-                && c.proof
-                    .as_ref()
-                    .is_none_or(|p| p.verify_read_guards().is_ok())
+                // The guards look at the file again, on this thread: only
+                // for a file on this computer's own disks. Elsewhere the
+                // stamp (asked off this thread) stands for it.
+                && (!in_place
+                    || c.proof
+                        .as_ref()
+                        .is_none_or(|p| p.verify_read_guards().is_ok()))
         });
         let proof = current.and_then(|c| c.proof.clone());
-        let refresh = current.is_none_or(|c| c.at.elapsed() >= Duration::from_secs(10));
+        // A snapshot on storage that may not answer is read again only when
+        // its stamp changes, never by the clock.
+        let refresh = current.is_none_or(|c| in_place && c.at.elapsed() >= Duration::from_secs(10));
         // Only one resolver may hash catalogues at a time. A selection change
         // discards the old result by key and schedules its replacement afterward.
         if refresh && self.pending.is_none() {
+            // Counted against the storage's reader budget; not started while
+            // the storage is not answering.
+            let Some(permit) = crate::storage_gate::permit(path) else {
+                return proof;
+            };
             let (sender, result) = mpsc::channel();
             let context = self.context.clone();
             std::thread::spawn(move || {
+                let _permit = permit;
                 let proof = resolve();
                 let _ = sender.send(proof);
                 if let Some(context) = context {
@@ -110,11 +123,7 @@ pub(crate) fn readiness(path: &Path) -> Option<SnapshotEvidence> {
     ];
     let stamp = stores
         .iter()
-        .map(|p| {
-            p.as_ref()
-                .and_then(|p| std::fs::symlink_metadata(p).ok())
-                .and_then(|m| Some((m.len(), m.modified().ok()?)))
-        })
+        .map(|p| p.as_ref().and_then(|p| crate::storage_gate::stamp(p)))
         .collect::<Stamp>();
     let selected = path.to_path_buf();
     CACHE.with(|cache| {

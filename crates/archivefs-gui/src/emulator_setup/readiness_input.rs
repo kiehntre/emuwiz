@@ -56,6 +56,10 @@ pub(crate) struct ReadinessSources<'a> {
     pub(crate) firmware_use: super::firmware_answers::FirmwareUse,
 }
 
+/// Shown on a GameCube or Wii route while the disc's header has not been
+/// read yet, or its storage is not answering.
+const NKIT_NOT_CHECKED_YET: &str = "EmuWiz has not been able to check this disc's format yet. Launch is offered once its storage has answered.";
+
 /// The file's own bytes could not be checked: nothing is started on that.
 fn not_checked(why: &'static str) -> launch_readiness_page::LaunchReadinessInput {
     launch_readiness_page::LaunchReadinessInput::IdentityUnknown(
@@ -1857,7 +1861,17 @@ impl ReadinessSources<'_> {
         if let Some(profiles) = &dolphin_launch_profiles {
             archivefs_core::launch::dolphin_binding_readiness::apply(&mut plan, profiles);
         }
-        archivefs_core::launch::nkit_readiness::inspect_and_apply(&mut plan);
+        // The disc's header is read once for an unchanged disc (held by the
+        // shared storage watch against its size, time and, on local disks,
+        // inode), and by the child reader, not this process, unless the
+        // disc is on this computer's own disks. Until it is known the
+        // route stays blocked.
+        archivefs_core::launch::nkit_readiness::apply_with(&mut plan, |platform, path| {
+            match crate::storage_gate::job("nkit", &[platform], path) {
+                Some(answer) => (*answer).clone().map(|_| ()),
+                None => Err(NKIT_NOT_CHECKED_YET.into()),
+            }
+        });
         // A zipped cartridge's launch is refused when RetroArch's save setup
         // would lose saves; show that same refusal here, before Play.
         // The findings were computed once on the RetroArch scan thread; this
