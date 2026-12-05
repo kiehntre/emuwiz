@@ -228,6 +228,34 @@ pub fn observe_package(
     })
 }
 
+/// Where a library row's package is really read from: the row itself, or,
+/// for a row reached through a library link, its real file (resolved through
+/// the link gate; `None` when it cannot be reached now).
+pub(crate) fn package_read_location(row: &Path) -> Option<PathBuf> {
+    if crate::scan_links::runs_through_link(row) {
+        crate::scan_links::linked_game_binding(row)
+            .ok()
+            .map(|binding| binding.target)
+    } else {
+        Some(row.to_path_buf())
+    }
+}
+
+/// [`observe_package`] for a library row: read at its real place (licence
+/// files are looked for beside the real package and in `exdata` there and
+/// one folder up), reported under the row's own path.
+pub fn observe_package_row(row: &Path) -> Result<PackageFact, String> {
+    let real = package_read_location(row).ok_or("the linked package cannot be reached now")?;
+    let parent = real.parent().ok_or("the package has no folder")?;
+    let mut licence_folders = vec![parent.join("exdata")];
+    if let Some(above) = parent.parent() {
+        licence_folders.push(above.join("exdata"));
+    }
+    let mut fact = observe_package(&real, &TrustedRoots::from_paths([parent]), &licence_folders)?;
+    fact.path = row.to_path_buf();
+    Ok(fact)
+}
+
 /// The packages that belong to a library entry, for its install panel: the
 /// entry's title ID and every package of that title found in the entry's own
 /// folder and the folder above it (two listings, never a crawl; at most
@@ -236,31 +264,12 @@ pub fn observe_package(
 /// `None` when the row states no title ID. Only header reads; nothing is
 /// changed. A package behind a link is read through the library link gate.
 pub fn packages_for_row(row: &Path) -> Option<(String, Vec<PackageFact>)> {
-    let roots_for = |path: &Path| {
-        if crate::scan_links::runs_through_link(path) {
-            crate::scan_links::library_link_roots(path)
-        } else {
-            TrustedRoots::from_paths(path.parent())
-        }
-    };
-    let licence_folders = |path: &Path| {
-        let mut folders = Vec::new();
-        if let Some(parent) = path.parent() {
-            folders.push(parent.join("exdata"));
-            if let Some(above) = parent.parent() {
-                folders.push(above.join("exdata"));
-            }
-        }
-        folders
-    };
     let is_package = |path: &Path| {
         path.extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("pkg"))
     };
     let title_id = if is_package(row) {
-        observe_package(row, &roots_for(row), &licence_folders(row))
-            .ok()?
-            .title_id?
+        observe_package_row(row).ok()?.title_id?
     } else {
         crate::game_identity::inspect_library_game_identity(row, Some("PS3"))
             .verified_ps3_title_id()?
@@ -283,7 +292,7 @@ pub fn packages_for_row(row: &Path) -> Option<(String, Vec<PackageFact>)> {
             if !is_package(&path) || facts.iter().any(|fact: &PackageFact| fact.path == path) {
                 continue;
             }
-            if let Ok(fact) = observe_package(&path, &roots_for(&path), &licence_folders(&path))
+            if let Ok(fact) = observe_package_row(&path)
                 && fact.title_id.as_deref() == Some(title_id.as_str())
             {
                 facts.push(fact);
@@ -303,8 +312,9 @@ pub fn packages_for_row(row: &Path) -> Option<(String, Vec<PackageFact>)> {
 /// header (`\x7FCNT`, content ID at 0x40). One small read; `None` for
 /// anything that is not such a package or does not state a title ID. Never
 /// taken from the file name.
-pub fn observe_ps4_package_title(path: &Path, trusted: &TrustedRoots) -> Option<(String, String)> {
-    let mut file = open_bounded_read(path, trusted).ok()?;
+pub fn observe_ps4_package_title(row: &Path) -> Option<(String, String)> {
+    let real = package_read_location(row)?;
+    let mut file = open_bounded_read(&real, &TrustedRoots::from_paths(real.parent())).ok()?;
     let header = file.read_exact_at(0, 0x64, 0x64)?;
     if header.get(..4)? != [0x7F, b'C', b'N', b'T'] {
         return None;

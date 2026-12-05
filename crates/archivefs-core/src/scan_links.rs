@@ -222,7 +222,7 @@ fn parse_mount_table(table: &str) -> Vec<Mount> {
         });
     }
     // Longest mount point first, so the first prefix match is the mount.
-    mounts.sort_by(|a, b| b.point.as_os_str().len().cmp(&a.point.as_os_str().len()));
+    mounts.sort_by_key(|mount| std::cmp::Reverse(mount.point.as_os_str().len()));
     mounts
 }
 

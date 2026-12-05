@@ -59,9 +59,10 @@ use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 use archivefs_core::emulator_environment::retroarch::{
     DiscoveryEnvironment, ProfileKind, ProfileScope,
 };
+#[cfg(test)]
+use archivefs_core::game_identity::inspect_catalogued_game_identity;
 use archivefs_core::game_identity::{
     GameIdentityReport, IdentityImageFormat, IdentityKind, IdentityStatus,
-    inspect_catalogued_game_identity,
 };
 use archivefs_core::patch_manager::{
     BrowserImportErrorKind, BrowserImportKind, BrowserImportLocalIdentity, BrowserImportOutcome,

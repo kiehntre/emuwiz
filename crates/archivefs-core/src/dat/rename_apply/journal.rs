@@ -646,6 +646,7 @@ pub fn remove_journal(dir: &Path, transaction_id: &str) -> Result<(), ArchiveFsE
     }
     // Removing an Undo record (and forgetting its seal) is a journal write:
     // never while an older, unsealing EmuWiz could be rewriting it.
+    super::writer_gate::protect(dir);
     super::writer_gate::check().map_err(ArchiveFsError::Config)?;
     match std::fs::remove_file(&path) {
         Ok(()) => {}
