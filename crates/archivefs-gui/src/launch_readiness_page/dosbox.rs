@@ -664,6 +664,7 @@ fn show_ready(ui: &mut egui::Ui, ready: &DosBoxReady, state: &mut StandaloneLaun
                 }
                 KeptBy::Copy(copy) => {
                     ui.label(COPY_EXPLANATION);
+                    ui.small(COPY_REMOVAL);
                     ui.label(
                         egui::RichText::new(format!("EmuWiz's copy is in: {}", copy.display()))
                             .small()
@@ -768,7 +769,7 @@ fn show_ready(ui: &mut egui::Ui, ready: &DosBoxReady, state: &mut StandaloneLaun
         // Owner instruction 11 (2026-12-05): Reset asks first.
         if state.dosbox.confirm_reset {
             let game = super::kept_disk::game_name(&ready.review.game_directory);
-            match super::kept_disk::confirm_reset(ui.ctx(), &game) {
+            match super::kept_disk::confirm_reset(ui.ctx(), &game, None) {
                 Some(true) => {
                     state.dosbox.confirm_reset = false;
                     state.dosbox.reset_note = Some(reset_linked_changes(linked));
@@ -850,18 +851,16 @@ fn show_copy_offer(
     ui.label(
         "What the game saves or changes then goes into that copy and is there again next time.",
     );
-    if let Some(refusal) = offer.space_refusal() {
-        widgets::banner(
-            ui,
-            "There is not enough free space for the copy",
-            &sentence(&refusal),
-            widgets::StatusTone::Blocked,
-        );
-        return ui.button("Check again").clicked();
+    ui.small(COPY_REMOVAL);
+    let short = offer.space_refusal();
+    if let Some(short) = &short {
+        ui.label(short);
     }
     let mut check_again = false;
     ui.horizontal(|ui| {
-        if ui.button(copy::KEEP_LABEL).clicked()
+        if ui
+            .add_enabled(short.is_none(), egui::Button::new(copy::KEEP_LABEL))
+            .clicked()
             && let Some(overlay) = &linked.changes
         {
             state.dosbox.reset_note = None;
@@ -880,6 +879,10 @@ fn show_copy_offer(
 mod copy;
 
 pub(crate) const RESET_LABEL: &str = "Reset this game's changes";
+
+/// Where the copy goes later. Nothing in EmuWiz deletes a copy: Reset moves
+/// it to the earlier ones and the space stays in use.
+pub(crate) const COPY_REMOVAL: &str = "To stop using the copy later, use \"Reset this game's changes\" on this page: the copy then moves to \"Earlier saved disks\" here. That does not free its space; EmuWiz does not delete copies.";
 
 pub(crate) const COPY_EXPLANATION: &str = "This game's folder is linked into your library, so EmuWiz never changes it. This computer cannot layer changes over a linked folder, so the game is played from EmuWiz's own copy of the folder: what the game saves or changes goes into that copy and is there again next time. DOSBox runs in a sandbox and can read and change that copy and nothing else of yours.";
 

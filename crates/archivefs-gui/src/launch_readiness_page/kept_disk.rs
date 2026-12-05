@@ -98,21 +98,31 @@ pub(crate) struct Shown {
     pub(crate) shared_with: Vec<PathBuf>,
 }
 
+/// "A", "A, B", or three names and "and N more".
+fn names_of(others: &[PathBuf]) -> String {
+    let mut names: Vec<String> = others.iter().take(3).map(|path| game_name(path)).collect();
+    if others.len() > 3 {
+        names.push(format!("and {} more", others.len() - 3));
+    }
+    names.join(", ")
+}
+
 /// What the page says when other library games play the same saved disk.
 pub(crate) fn shared_sentence(others: &[PathBuf]) -> Option<String> {
-    if others.is_empty() {
-        return None;
-    }
-    let names: Vec<String> = others
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect();
-    Some(format!(
-        "This saved disk is shared with: {}. These library games are the same file, so they \
-         have one saved disk: progress made in one is there in the others, and Reset here \
-         resets it for all of them.",
-        names.join(", ")
-    ))
+    (!others.is_empty()).then(|| {
+        format!(
+            "This saved disk is shared with: {}. These library games are the same file, so \
+             they have one saved disk. Progress made in one appears in the others. Reset here \
+             resets it for all of them.",
+            names_of(others)
+        )
+    })
+}
+
+/// The extra line of the Reset confirmation for a shared saved disk.
+pub(crate) fn shared_reset_line(others: &[PathBuf]) -> Option<String> {
+    (!others.is_empty())
+        .then(|| format!("This also resets the saved disk for {}.", names_of(others)))
 }
 
 /// What the player asked for.
@@ -340,7 +350,7 @@ pub(crate) fn when(unix_seconds: u64) -> String {
 
 /// The confirmation every Reset shows first. `Some(true)`: the player
 /// pressed Reset; `Some(false)`: Cancel; `None`: still open.
-pub(crate) fn confirm_reset(ctx: &egui::Context, game: &str) -> Option<bool> {
+pub(crate) fn confirm_reset(ctx: &egui::Context, game: &str, also: Option<&str>) -> Option<bool> {
     let mut answer = None;
     egui::Window::new(format!("Reset {game}'s changes?"))
         .collapsible(false)
@@ -348,6 +358,9 @@ pub(crate) fn confirm_reset(ctx: &egui::Context, game: &str) -> Option<bool> {
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             ui.label(RESET_BODY);
+            if let Some(also) = also {
+                ui.label(also);
+            }
             ui.horizontal(|ui| {
                 if ui.button("Reset").clicked() {
                     answer = Some(true);
@@ -440,8 +453,8 @@ pub(crate) fn show(
     if let Some(shown) = &panel.shown {
         if let Some(real) = &shown.linked_to {
             ui.small(format!(
-                "This game is a link to {}. The saved disk is kept for that file, which is \
-                 never changed.",
+                "This game is a link to {}. Its saved disk belongs to that file. The original \
+                 file is never changed.",
                 real.display()
             ));
         }
@@ -495,7 +508,11 @@ pub(crate) fn show(
         }
     }
     if panel.confirm_reset {
-        match confirm_reset(ui.ctx(), &game_name(row)) {
+        let also = panel
+            .shown
+            .as_ref()
+            .and_then(|shown| shared_reset_line(&shown.shared_with));
+        match confirm_reset(ui.ctx(), &game_name(row), also.as_deref()) {
             Some(true) => {
                 panel.confirm_reset = false;
                 action = Some(Action::Reset);

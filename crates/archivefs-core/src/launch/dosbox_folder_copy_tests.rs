@@ -77,8 +77,8 @@ fn the_player_is_told_the_size_and_the_place_before_anything_is_copied() {
     let sentence = offer.sentence();
     assert!(
         sentence.starts_with(
-            "This computer cannot layer changes over a linked folder, so EmuWiz will keep its \
-             own copy of this game (2.7 KB) in "
+            "On this computer EmuWiz cannot keep your changes separate from a linked folder, so \
+             it needs its own copy of this game to play it (2.7 KB, in "
         ),
         "{sentence}"
     );
@@ -107,9 +107,11 @@ fn a_copy_that_does_not_fit_is_refused_in_plain_words() {
         free_bytes: 1_500_000_000,
     };
     let refusal = offer.space_refusal().expect("too little space");
-    assert!(refusal.contains("not enough free space"), "{refusal}");
-    assert!(refusal.contains("1.2 GB"), "{refusal}");
-    assert!(refusal.contains("Nothing was copied"), "{refusal}");
+    // 1.2 GB for the game and 1 GiB that must stay free after it.
+    assert_eq!(
+        refusal,
+        "Not enough free space in /data/dos-overlays/k/copy: 2.2 GB needed, 1.5 GB free."
+    );
     let roomy = CopyOffer {
         free_bytes: 1_200_000_000 + FREE_SPACE_RESERVE,
         ..offer

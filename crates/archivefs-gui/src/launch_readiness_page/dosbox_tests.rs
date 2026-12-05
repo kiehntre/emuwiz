@@ -647,8 +647,8 @@ fn a_computer_that_cannot_layer_changes_asks_once_then_plays_the_game_from_its_o
     let sentence = offer.sentence();
     assert!(
         sentence.starts_with(
-            "This computer cannot layer changes over a linked folder, so EmuWiz will keep its \
-             own copy of this game ("
+            "On this computer EmuWiz cannot keep your changes separate from a linked folder, so \
+             it needs its own copy of this game to play it ("
         ),
         "{sentence}"
     );

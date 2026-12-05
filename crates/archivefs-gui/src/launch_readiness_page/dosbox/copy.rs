@@ -1,4 +1,4 @@
-//! "Keep a copy of this game": the copy of a linked DOS game's folder that
+//! "Make a copy": the copy of a linked DOS game's folder that
 //! EmuWiz makes on a computer that cannot layer changes over it.
 //!
 //! The copy runs on a worker, never on the interface thread: the original
@@ -17,7 +17,8 @@ use archivefs_core::launch::dosbox_folder_copy::{self, size_words};
 use archivefs_core::launch::dosbox_overlay::GameOverlay;
 use eframe::egui;
 
-pub(crate) const KEEP_LABEL: &str = "Keep a copy of this game";
+/// The button only copies; the game is started afterwards as usual.
+pub(crate) const KEEP_LABEL: &str = "Make a copy";
 
 /// Asks whether the storage holding `file` answers now. `Err` is a sentence.
 pub(crate) type Availability = Box<dyn FnOnce(&Path) -> Result<(), String> + Send>;

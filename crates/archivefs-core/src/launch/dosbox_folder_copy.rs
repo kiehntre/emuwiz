@@ -44,8 +44,8 @@ pub const FREE_SPACE_RESERVE: u64 = 1024 * 1024 * 1024;
 
 /// What the page says where neither way of layering works and there is no
 /// copy yet.
-pub const HOW_TO: &str = "EmuWiz can keep its own copy of this game instead: use \"Keep a copy \
-                          of this game\" on the game's DOSBox page";
+pub const HOW_TO: &str = "EmuWiz can keep its own copy of this game instead: use \"Make a copy\" on the \
+                          game's DOSBox page";
 
 const CANCELLED: &str = "The copy was cancelled. Nothing was kept and the original was not changed";
 
@@ -163,25 +163,30 @@ impl CopyOffer {
     #[must_use]
     pub fn sentence(&self) -> String {
         format!(
-            "This computer cannot layer changes over a linked folder, so EmuWiz will keep its \
-             own copy of this game ({}) in {}. The original folder is never changed.",
+            "On this computer EmuWiz cannot keep your changes separate from a linked folder, so \
+             it needs its own copy of this game to play it ({}, in {}). The original folder is \
+             never changed.",
             size_words(self.size.bytes),
             self.destination.display()
         )
     }
 
+    /// What the copy needs free: its size and the space that must stay free
+    /// after it.
+    #[must_use]
+    pub fn needed_bytes(&self) -> u64 {
+        self.size.bytes.saturating_add(FREE_SPACE_RESERVE)
+    }
+
     /// Why the copy cannot be made, when space is short.
     #[must_use]
     pub fn space_refusal(&self) -> Option<String> {
-        let needed = self.size.bytes.saturating_add(FREE_SPACE_RESERVE);
-        (self.free_bytes < needed).then(|| {
+        (self.free_bytes < self.needed_bytes()).then(|| {
             format!(
-                "There is not enough free space to keep a copy of this game: it needs {} and \
-                 {} must stay free, but only {} is free in {}. Nothing was copied",
-                size_words(self.size.bytes),
-                size_words(FREE_SPACE_RESERVE),
-                size_words(self.free_bytes),
-                self.destination.display()
+                "Not enough free space in {}: {} needed, {} free.",
+                self.destination.display(),
+                size_words(self.needed_bytes()),
+                size_words(self.free_bytes)
             )
         })
     }
@@ -248,7 +253,7 @@ pub fn keep_copy(
         free_bytes: free_bytes(&overlay.folder)?,
     };
     if let Some(reason) = offer.space_refusal() {
-        return Err(reason);
+        return Err(format!("{reason} Nothing was copied"));
     }
     let stage = overlay.folder.join(format!(
         "{COPY_FOLDER}.partial-{}-{}",

@@ -819,7 +819,7 @@ mod linked {
         };
         assert!(reason.contains("private writable layer"), "{reason}");
         // The player is told what can be done instead.
-        assert!(reason.contains("Keep a copy of this game"), "{reason}");
+        assert!(reason.contains("Make a copy"), "{reason}");
         // Nothing ran, nothing was written to the original, no layer was
         // made for the game and the probe's own folders are gone.
         assert_eq!(snapshot(&world.fixture.game_directory), original);

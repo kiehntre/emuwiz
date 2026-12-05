@@ -212,18 +212,28 @@ fn reset_is_refused_while_the_emulator_runs_and_the_saved_disk_is_as_it_was() {
 }
 
 #[test]
-fn a_saved_disk_shared_by_two_library_games_is_named_on_the_page() {
+fn a_saved_disk_shared_by_library_games_is_named_on_the_page_and_in_the_reset_question() {
     assert_eq!(shared_sentence(&[]), None);
-    let sentence = shared_sentence(&[PathBuf::from("/library/Game (alternate name).adf")]).unwrap();
-    assert!(
-        sentence.starts_with(
-            "This saved disk is shared with: /library/Game (alternate name).adf. These library \
-             games are the same file, so they have one saved disk"
-        ),
-        "{sentence}"
+    assert_eq!(shared_reset_line(&[]), None);
+    let one = [PathBuf::from("/library/Game (alternate name).adf")];
+    let other = game_name(&one[0]);
+    assert_eq!(
+        shared_sentence(&one).unwrap(),
+        format!(
+            "This saved disk is shared with: {other}. These library games are the same file, \
+             so they have one saved disk. Progress made in one appears in the others. Reset \
+             here resets it for all of them."
+        )
     );
-    assert!(
-        sentence.contains("Reset here resets it for all of them"),
-        "{sentence}"
+    assert_eq!(
+        shared_reset_line(&one).unwrap(),
+        format!("This also resets the saved disk for {other}.")
     );
+    // More than three others: three by name, the rest counted.
+    let five: Vec<PathBuf> = (1..=5)
+        .map(|n| PathBuf::from(format!("/library/Copy {n}.adf")))
+        .collect();
+    let line = shared_reset_line(&five).unwrap();
+    assert!(line.ends_with(", and 2 more."), "{line}");
+    assert!(!line.contains(&game_name(&five[3])), "{line}");
 }
