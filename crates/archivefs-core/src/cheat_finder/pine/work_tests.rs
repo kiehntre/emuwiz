@@ -9,7 +9,7 @@ const HEALTH: u32 = 0x0013_3918;
 fn rig() -> (tempfile::TempDir, PineWork<Fake>) {
     let tmp = tempfile::tempdir().unwrap();
     let backend = PineBackend::connect(Pine::new(Fake::new()), tmp.path().join("sstates")).unwrap();
-    (tmp, PineWork::new(backend, TESTED.into(), TESTED))
+    (tmp, PineWork::new(backend, TESTED.into(), true))
 }
 
 fn bound() -> (tempfile::TempDir, PineWork<Fake>) {
@@ -106,12 +106,12 @@ fn binding_needs_the_pcsx2_profile_the_tested_build_and_the_same_game() {
 
     let tmp = tempfile::tempdir().unwrap();
     let backend = PineBackend::connect(Pine::new(Fake::new()), tmp.path().join("s")).unwrap();
-    let mut other_build = PineWork::new(backend, "0".repeat(64), TESTED);
+    let mut other_build = PineWork::new(backend, "0".repeat(64), false);
     assert!(
         other_build
             .write_binding("s", PROFILE_ID)
             .unwrap_err()
-            .contains("not the build")
+            .contains("not been checked")
     );
 
     let (_tmp, mut work) = rig();
@@ -295,4 +295,25 @@ fn closing_writes_is_for_good_and_save_points_are_refused() {
     work.close_writes("the person stopped");
     let out = once(&mut work, &set(HEALTH, Value::U8(1)));
     assert!(matches!(out, WriteOutcome::Refused(_)), "{out:?}");
+}
+
+#[test]
+fn the_compatibility_check_tries_a_capture_and_a_change_and_puts_it_back() {
+    let (_tmp, mut work) = rig();
+    let path = work.backend().capture_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let memory = vec![0u8; super::super::EE_RAM as usize];
+    fake(&mut work).state = Some((path, super::super::fake::state_with(&memory)));
+    work.self_check().unwrap();
+    assert!(fake(&mut work).ram.iter().all(|b| *b == 0), "put back");
+
+    // A PCSX2 that answers changes without making them does not pass.
+    fake(&mut work).deaf = true;
+    assert!(work.self_check().unwrap_err().contains("read back"));
+    // Nor one whose capture never arrives.
+    fake(&mut work).deaf = false;
+    fake(&mut work).state = None;
+    work.backend()
+        .set_wait(std::time::Duration::from_millis(200));
+    assert!(work.self_check().unwrap_err().contains("memory capture"));
 }

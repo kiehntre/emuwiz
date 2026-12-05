@@ -377,6 +377,49 @@ fn wait_for(child: &mut Child, wait: Duration) -> bool {
 
 /// Stops this session's own child: told to stop, then killed. Only ever
 /// the `Child` this session spawned and still holds.
+/// Lines of the emulator's own output a failed start shows.
+const LAST_OUTPUT_LINES: usize = 20;
+
+/// The end of the emulator's log, for a start that failed after it ran: its
+/// last non-empty lines, each cut short, with anything that may be a
+/// credential removed. The log is opened without following a link (the
+/// emulator could have put one there). Empty when there is nothing to show.
+fn last_output(root: &Path) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join(LOG_NAME))
+    else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    if !meta.is_file() {
+        return String::new();
+    }
+    let from = meta.len().saturating_sub(64 * 1024);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(from)).is_err()
+        || file.take(64 * 1024).read_to_end(&mut bytes).is_err()
+    {
+        return String::new();
+    }
+    let text = super::kept_log::redact_credentials(&String::from_utf8_lossy(&bytes));
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.chars().take(300).collect())
+        .collect();
+    let tail = &lines[lines.len().saturating_sub(LAST_OUTPUT_LINES)..];
+    if tail.is_empty() {
+        return String::new();
+    }
+    format!(" Its last output:\n  {}", tail.join("\n  "))
+}
+
 fn stop(child: &mut Child, term: Duration) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
@@ -469,13 +512,21 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
         let deadline = Instant::now() + waits.connect;
         let backend = loop {
             if let Ok(Some(status)) = child.child.try_wait() {
-                return fail(scratch, format!("the emulator closed by itself ({status})"));
+                let said = last_output(&root);
+                return fail(
+                    scratch,
+                    format!("the emulator closed by itself ({status}).{said}"),
+                );
             }
             match emulator.connect(&root, deadline) {
                 Ok(backend) => break backend,
                 Err(why) if Instant::now() >= deadline => {
                     drop(child);
-                    return fail(scratch, format!("the emulator did not become ready: {why}"));
+                    let said = last_output(&root);
+                    return fail(
+                        scratch,
+                        format!("the emulator did not become ready: {why}.{said}"),
+                    );
                 }
                 Err(_) => std::thread::sleep(POLL * 4),
             }

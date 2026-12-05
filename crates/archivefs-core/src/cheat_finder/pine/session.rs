@@ -92,6 +92,9 @@ pub struct Pcsx2 {
     /// Further whole sections for the session's settings file: the
     /// player's control bindings, or a test's keyboard and renderer.
     pub settings_extra: String,
+    /// Cheat Finder has been checked on exactly `deployment`: values may
+    /// be changed. Otherwise the session can only run the check.
+    pub verified: bool,
     /// The player's own PCSX2 folders. With the cards, states and BIOS
     /// they are what the proof step requires to be out of reach before
     /// the game boots.
@@ -107,6 +110,7 @@ impl Pcsx2 {
         bios: PathBuf,
         expected: Expected,
     ) -> Self {
+        let verified = deployment == crate::launch::cheat_runtime_pcsx2::TESTED_DEPLOYMENT;
         Self {
             flatpak,
             flatpak_user_dir,
@@ -118,6 +122,7 @@ impl Pcsx2 {
             hide_devices: false,
             extra_options: Vec::new(),
             settings_extra: String::new(),
+            verified,
             protect: Vec::new(),
             brought: Vec::new(),
         }
@@ -223,6 +228,15 @@ impl StandaloneEmulator for Pcsx2 {
         }
         if !content.is_absolute() || !scratch.is_absolute() {
             return Err("the game and the session folder must be absolute paths".into());
+        }
+        // A Unix socket's path is at most 107 bytes: PCSX2 could not open
+        // its memory interface in a longer one.
+        if Self::socket(scratch).as_os_str().len() > 107 {
+            return Err(
+                "the session folder's path is too long for PCSX2's memory interface; choose a \
+                 shorter place for session folders"
+                    .into(),
+            );
         }
         let data = Self::data(scratch);
         let make = |folder: &Path| {
@@ -353,7 +367,7 @@ impl StandaloneEmulator for Pcsx2 {
         Ok(PineWork::new(
             backend,
             self.deployment.clone(),
-            crate::launch::cheat_runtime_pcsx2::TESTED_DEPLOYMENT,
+            self.verified,
         ))
     }
 

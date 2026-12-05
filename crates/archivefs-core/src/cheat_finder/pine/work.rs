@@ -95,8 +95,8 @@ pub struct PineWork<S> {
     backend: LiveMemory<S>,
     /// The Flatpak deployment this session started (64 hex digits).
     deployment: String,
-    /// The deployment writes were measured on.
-    tested_deployment: &'static str,
+    /// This exact deployment has been checked for changing values.
+    verified: bool,
     bound: Option<Bound>,
     lock: WriteLock,
     held: Vec<Held>,
@@ -105,20 +105,63 @@ pub struct PineWork<S> {
 }
 
 impl<S: Read + Write> PineWork<S> {
-    pub fn new(
-        backend: PineBackend<S>,
-        deployment: String,
-        tested_deployment: &'static str,
-    ) -> Self {
+    pub fn new(backend: PineBackend<S>, deployment: String, verified: bool) -> Self {
         Self {
             backend: LiveMemory(backend),
             deployment,
-            tested_deployment,
+            verified,
             bound: None,
             lock: WriteLock::Open,
             held: Vec::new(),
             proved: false,
         }
+    }
+
+    /// The compatibility check for a PCSX2 build: everything a session
+    /// relies on, tried once in a session of its own. PCSX2 names its game;
+    /// a memory capture arrives and is whole; live memory can be read; one
+    /// byte can be changed, read back changed in the same exchange, and put
+    /// back. Only for a fresh, disposable session: it changes game memory.
+    pub fn self_check(&mut self) -> Result<(), String> {
+        let text = |e: BackendError| format!("{e:?}");
+        let backend = &mut self.backend.0;
+        backend.same_game().map_err(text)?;
+        backend
+            .pause()
+            .map_err(|e| format!("memory capture: {}", text(e)))?;
+        backend.resume().map_err(text)?;
+        // A byte the game leaves alone for a moment, so that what is read
+        // back is this check's own change.
+        let spots = (0..64u32).map(|n| 0x0010_0000 + n * 0x0007_3210);
+        for address in spots {
+            let read = |backend: &mut PineBackend<S>| {
+                backend
+                    .read_live(u64::from(address), 1)
+                    .map(|reply| reply.bytes.first().copied())
+                    .map_err(text)
+            };
+            let Some(first) = read(backend)? else {
+                continue;
+            };
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if read(backend)? != Some(first) {
+                continue;
+            }
+            let (before, arrived) = backend
+                .pine()
+                .write_with_before(address, &[!first])
+                .map_err(text)?;
+            let (changed, restored) = backend
+                .pine()
+                .write_with_before(address, &before)
+                .map_err(text)?;
+            return if arrived && restored && before == [first] && changed == [!first] {
+                Ok(())
+            } else {
+                Err("a changed value did not read back as written".into())
+            };
+        }
+        Err("no still place in memory was found to try a change on".into())
     }
 
     pub fn backend(&mut self) -> &mut PineBackend<S> {
@@ -297,9 +340,10 @@ impl<S: Read + Write> WorkSession for PineWork<S> {
             if profile_id != PROFILE_ID || !profile_may_write(profile_id) {
                 return Err("changing values is not available for this machine".to_string());
             }
-            if self.deployment != self.tested_deployment {
+            if !self.verified {
                 return Err(
-                    "this PCSX2 is not the build changing values was measured on".to_string(),
+                    "this version of PCSX2 has not been checked for changing values yet"
+                        .to_string(),
                 );
             }
             if finder_session.is_empty() {
