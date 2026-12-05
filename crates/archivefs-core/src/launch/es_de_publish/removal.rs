@@ -914,7 +914,18 @@ pub fn es_de_profile_gamelists(
                 push(system.join("gamelist.xml"), root);
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        // No gamelists folder: ES-DE has written no list, but only when
+        // the ES-DE folder it belongs in is there. A missing folder alone
+        // proves nothing (owner 2026-12-05): the storage may be offline.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let dangling = fs::symlink_metadata(&folder).is_ok();
+            if dangling || !folder.parent().is_some_and(storage_is_there) {
+                return Err(conflict(
+                    &folder,
+                    "is missing and the storage it belongs on is not available",
+                ));
+            }
+        }
         Err(error) => return Err(conflict(&folder, format!("cannot be listed: {error}"))),
     }
     for locations in &profile.system_data {
@@ -942,28 +953,50 @@ pub fn es_de_profile_gamelists(
             if !seen.insert(name) {
                 continue;
             }
-            let root = match matching::system_rom_root(profile, name)
+            let unknown = |reason: String| {
+                conflict(
+                    Path::new(&settings.display),
+                    format!(
+                        "ES-DE keeps its game lists inside the game folders \
+                         (LegacyGamelistFileLocation) and the game folder of \"{name}\" {reason}"
+                    ),
+                )
+            };
+            let written = matching::system_rom_path(profile, name)
+                .map(PathBuf::from)
                 .or_else(|reason| home_based_rom_root(profile, name).ok_or(reason))
-            {
-                Ok(root) => root,
+                .map_err(|reason| unknown(format!("cannot be worked out: {reason}")))?;
+            let root = match fs::symlink_metadata(&written) {
                 // ES-DE defines far more systems than anyone has folders
-                // for: a game folder that is not there holds no list.
-                Err(matching::ROM_DIRECTORY_ABSENT) => continue,
-                Err(reason) => {
-                    return Err(conflict(
-                        Path::new(&settings.display),
-                        format!(
-                            "ES-DE keeps its game lists inside the game folders \
-                             (LegacyGamelistFileLocation) and the game folder of \"{name}\" \
-                             cannot be worked out: {reason}"
-                        ),
-                    ));
+                // for. A folder that is not there holds no list, but only
+                // when the storage it would be on is there (owner
+                // 2026-12-05): a missing folder alone proves nothing.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if written.parent().is_some_and(storage_is_there) {
+                        continue;
+                    }
+                    return Err(unknown(format!(
+                        "is missing and the storage it belongs on ({}) is not available",
+                        written.parent().unwrap_or(&written).display()
+                    )));
                 }
+                Err(error) => return Err(unknown(format!("cannot be checked: {error}"))),
+                Ok(_) => match fs::canonicalize(&written) {
+                    Ok(root) if root.is_dir() => root,
+                    _ => return Err(unknown("cannot be opened as a folder".to_string())),
+                },
             };
             push(root.join("gamelist.xml"), Some(root));
         }
     }
     Ok(lists)
+}
+
+/// Whether the folder that should hold a missing folder is itself there: it
+/// can be listed and holds something. An empty or missing parent is what an
+/// unmounted drive looks like, so it does not count.
+fn storage_is_there(parent: &Path) -> bool {
+    fs::read_dir(parent).is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
 }
 
 /// A system's game folder when ES-DE's `ROMDirectory` is its home-based

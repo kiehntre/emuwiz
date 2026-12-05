@@ -2156,6 +2156,28 @@ fn undo_checks_the_game_list_of_every_system_not_only_custom_ones() {
     assert!(!references.references(std::path::Path::new("/anywhere/nes/Other.nes")));
 }
 
+// Owner 2026-12-05: a missing gamelists folder is "no lists" only when the
+// ES-DE folder it belongs in is there; otherwise the storage may be offline.
+#[test]
+fn a_missing_gamelists_folder_proves_nothing_when_its_storage_is_not_there() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("ES-DE");
+    let mut profile = profile_with_psx_system(&home);
+    assert!(!home.join("gamelists").exists());
+    assert!(
+        es_de_profile_gamelists(&profile).is_ok(),
+        "ES-DE is there, no lists yet"
+    );
+
+    let offline = dir.path().join("unmounted/gamelists");
+    profile.gamelists_directory.path.display = offline.to_str().unwrap().to_string();
+    let error = es_de_profile_gamelists(&profile).unwrap_err().to_string();
+    assert!(error.contains("is not available"), "{error}");
+    // An empty mount point is no better.
+    std::fs::create_dir_all(offline.parent().unwrap()).unwrap();
+    assert!(es_de_profile_gamelists(&profile).is_err());
+}
+
 // Owner 2026-12-05: lists kept inside the game folders are checked, from
 // ES-DE's own configuration. Where a system's game folder cannot be worked
 // out, the lists cannot be enumerated and the caller keeps links.
@@ -2175,8 +2197,16 @@ fn lists_es_de_keeps_in_the_game_folders_are_checked() {
         ),
     )
     .unwrap();
-    // No game folder yet: nothing there to list, and not an error.
+    // The game storage is not there at all (an unmounted drive looks like
+    // this, as a missing or an empty folder): nothing is proven.
     let in_folder = roms.join("psx/gamelist.xml");
+    let error = es_de_profile_gamelists(&profile).unwrap_err().to_string();
+    assert!(error.contains("is not available"), "{error}");
+    std::fs::create_dir_all(&roms).unwrap();
+    let error = es_de_profile_gamelists(&profile).unwrap_err().to_string();
+    assert!(error.contains("is not available"), "{error}");
+    // The storage is there and this system simply has no folder: skipped.
+    std::fs::create_dir_all(roms.join("nes")).unwrap();
     let lists = es_de_profile_gamelists(&profile).unwrap();
     assert!(
         !lists.iter().any(|(path, _)| *path == in_folder),
