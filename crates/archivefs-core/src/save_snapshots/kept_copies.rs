@@ -181,6 +181,16 @@ fn binding(folder: &Path) -> DirectorySaveBinding {
     }
 }
 
+/// Whether anything is using the kept folder `folder` now, for the module that
+/// moves a kept folder aside (`launch::game_working_earlier`): the check a
+/// backup or a restore makes here, not a second one.
+pub(crate) fn folder_in_use(
+    folder: &Path,
+    observer: &dyn QuiescenceProvider,
+) -> EmulatorQuiescence {
+    KeptCopyUse::new(observer, None).observe(&binding(folder))
+}
+
 fn identity(folder: &Path) -> String {
     let id = folder.file_name().unwrap_or_default().to_string_lossy();
     format!("emuwiz-kept-copy-{id}")

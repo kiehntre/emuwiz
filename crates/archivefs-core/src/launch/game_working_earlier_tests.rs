@@ -4,8 +4,40 @@ use crate::launch::game_working_copy::{
     KeptDisk, RowKeptStatus, keep_disk_for_row, kept_status_for_row, play_folder_for_row,
     start_again_for_row,
 };
+use crate::save_snapshots::tree_restore::safety::DirectorySaveBinding;
 use sha2::{Digest, Sha256};
 use std::fs;
+
+/// The process scan says no emulator runs; the file leases are real.
+struct NoEmulator;
+impl QuiescenceProvider for NoEmulator {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        EmulatorQuiescence::Unknown
+    }
+    fn observe_under_card_lease(
+        &self,
+        _: &DirectorySaveBinding,
+        _: &CardWriteLease,
+    ) -> EmulatorQuiescence {
+        EmulatorQuiescence::Closed
+    }
+}
+
+/// The emulator runs, whether or not it has the disk open.
+struct EmulatorRuns;
+impl QuiescenceProvider for EmulatorRuns {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        EmulatorQuiescence::Running
+    }
+}
+
+/// An emulator the scan has no identity for.
+struct CannotTell;
+impl QuiescenceProvider for CannotTell {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        EmulatorQuiescence::Unknown
+    }
+}
 
 fn no_history(_: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(Vec::new())
@@ -79,7 +111,7 @@ fn reset_keeps_the_saved_disk_beside_the_kept_copies_and_the_game_starts_from_th
     let before = everything(&kept.folder);
     assert!(!before.is_empty());
 
-    let aside = reset(&game.root, &kept.folder, Reason::Reset).unwrap();
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
 
     // Moved whole, nothing deleted, and never inside the kept copies.
     assert!(!kept.folder.exists());
@@ -107,7 +139,7 @@ fn reset_keeps_the_saved_disk_beside_the_kept_copies_and_the_game_starts_from_th
 
     // The record says what was moved, exactly.
     let record = &aside.record;
-    assert_eq!(record.reason, Reason::Reset);
+    assert_eq!(record.reason, Reason::Reset, &NoEmulator);
     assert_eq!(
         record.key,
         kept.folder.file_name().unwrap().to_str().unwrap()
@@ -144,11 +176,11 @@ fn use_this_one_again_brings_back_the_exact_bytes_and_deletes_nothing() {
     let _serial = staging_serial();
     let game = game(&[0x62; 4096]);
     let kept = game.played(b"first playthrough");
-    let aside = reset(&game.root, &kept.folder, Reason::Reset).unwrap();
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
     let earlier_before = everything(&aside.entry);
     game.played(b"second playthrough");
 
-    let used = use_again(&game.root, &aside.entry).unwrap();
+    let used = use_again(&game.root, &aside.entry, &NoEmulator).unwrap();
 
     assert_eq!(used.folder, kept.folder);
     assert_eq!(fs::read(&game.keep().handed).unwrap(), b"first playthrough");
@@ -165,7 +197,7 @@ fn use_this_one_again_brings_back_the_exact_bytes_and_deletes_nothing() {
     assert_eq!(earlier(&game.root, &aside.record.key).len(), 2);
 
     // Undo: the replaced one is used again the same way.
-    use_again(&game.root, &replaced.entry).unwrap();
+    use_again(&game.root, &replaced.entry, &NoEmulator).unwrap();
     assert_eq!(
         fs::read(&game.keep().handed).unwrap(),
         b"second playthrough"
@@ -183,13 +215,43 @@ fn nothing_is_moved_while_the_saved_disk_is_open_for_writing() {
     // What a running emulator has.
     let open = fs::OpenOptions::new().write(true).open(&kept.disk).unwrap();
 
-    let refused = reset(&game.root, &kept.folder, Reason::Reset).unwrap_err();
+    let refused = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap_err();
 
     assert!(refused.contains("Nothing was changed"), "{refused}");
     assert_eq!(everything(&game.data), before);
     assert!(earlier_of_row(&game.root, &game.row).is_empty());
     drop(open);
-    reset(&game.root, &kept.folder, Reason::Reset).unwrap();
+    reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+}
+
+#[test]
+fn reset_and_use_again_are_refused_while_the_emulator_runs_and_work_once_it_has_closed() {
+    let _serial = staging_serial();
+    let game = game(&[0x69; 4096]);
+    let kept = game.played(b"first");
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    game.played(b"second");
+    let before = everything(&game.data);
+
+    // Running, with no file of the kept folder open: the disk is not inserted.
+    let refused = reset(&game.root, &kept.folder, Reason::Reset, &EmulatorRuns).unwrap_err();
+    assert!(refused.contains("emulator is running"), "{refused}");
+    assert!(refused.contains("Nothing was changed"), "{refused}");
+    let refused = use_again(&game.root, &aside.entry, &EmulatorRuns).unwrap_err();
+    assert!(refused.contains("emulator is running"), "{refused}");
+    assert_eq!(everything(&game.data), before);
+
+    // An emulator the scan cannot identify is refused too, never "closed".
+    let refused = reset(&game.root, &kept.folder, Reason::Reset, &CannotTell).unwrap_err();
+    assert!(refused.contains("cannot tell"), "{refused}");
+    let refused = use_again(&game.root, &aside.entry, &CannotTell).unwrap_err();
+    assert!(refused.contains("cannot tell"), "{refused}");
+    assert_eq!(everything(&game.data), before);
+
+    // Closed: both work.
+    use_again(&game.root, &aside.entry, &NoEmulator).unwrap();
+    assert_eq!(fs::read(&game.keep().handed).unwrap(), b"first");
+    reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
 }
 
 #[test]
@@ -217,7 +279,7 @@ fn nothing_is_moved_while_a_restore_of_the_kept_folder_is_unfinished() {
     ));
     let before = everything(&game.root);
 
-    let refused = reset(&game.root, &kept.folder, Reason::Reset).unwrap_err();
+    let refused = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap_err();
 
     assert!(refused.contains("has not finished"), "{refused}");
     assert_eq!(everything(&game.root), before);
@@ -229,13 +291,13 @@ fn the_keep_tick_is_recorded_and_the_copy_is_not_touched() {
     let _serial = staging_serial();
     let game = game(&[0x65; 4096]);
     let kept = game.played(b"progress");
-    let aside = reset(&game.root, &kept.folder, Reason::StartAgain).unwrap();
+    let aside = reset(&game.root, &kept.folder, Reason::StartAgain, &NoEmulator).unwrap();
     let copy_before = everything(&aside.copy);
 
     set_kept_by_player(&aside.entry, true).unwrap();
     let listed = earlier(&game.root, &aside.record.key);
     assert!(listed[0].record.kept_by_player);
-    assert_eq!(listed[0].record.reason, Reason::StartAgain);
+    assert_eq!(listed[0].record.reason, Reason::StartAgain, &NoEmulator);
     assert_eq!(listed[0].record.files, aside.record.files);
     assert_eq!(everything(&aside.copy), copy_before);
 
@@ -252,17 +314,17 @@ fn an_earlier_disk_that_is_not_what_was_recorded_is_not_used() {
     let _serial = staging_serial();
     let game = game(&[0x66; 4096]);
     let kept = game.played(b"progress");
-    let aside = reset(&game.root, &kept.folder, Reason::Reset).unwrap();
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
     let current = game.played(b"newer progress");
     fs::write(aside.copy.join("Game.adf"), b"progresS").unwrap();
 
-    let refused = use_again(&game.root, &aside.entry).unwrap_err();
+    let refused = use_again(&game.root, &aside.entry, &NoEmulator).unwrap_err();
 
     assert!(refused.contains("Nothing was changed"), "{refused}");
     assert_eq!(fs::read(&current.disk).unwrap(), b"newer progress");
     assert_eq!(earlier(&game.root, &aside.record.key).len(), 1);
     // Something that is not an earlier saved disk at all is refused too.
-    assert!(use_again(&game.root, &current.folder).is_err());
+    assert!(use_again(&game.root, &current.folder, &NoEmulator).is_err());
     assert_eq!(fs::read(&current.disk).unwrap(), b"newer progress");
 }
 
@@ -305,8 +367,8 @@ fn an_earlier_disk_used_again_is_played_even_after_starting_again_from_a_new_ori
     fs::write(&game.row, [0x68; 4096]).unwrap();
     start_again_for_row(&game.root, &game.row, &game.row, &no_history).unwrap();
     // The player later resets the old folder, then wants it back.
-    let aside = reset(&game.root, &first.folder, Reason::Reset).unwrap();
-    let used = use_again(&game.root, &aside.entry).unwrap();
+    let aside = reset(&game.root, &first.folder, Reason::Reset, &NoEmulator).unwrap();
+    let used = use_again(&game.root, &aside.entry, &NoEmulator).unwrap();
     assert!(used.replaced.is_none());
     play_folder_for_row(&game.root, &used.folder, &game.row, &game.row, &no_history).unwrap();
 

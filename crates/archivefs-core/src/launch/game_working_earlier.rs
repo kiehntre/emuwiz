@@ -19,10 +19,15 @@
 //!
 //! A kept folder is moved aside whole, with one rename, and only when
 //! - no restore or Undo of it is unfinished
-//!   (`save_snapshots::kept_copies::restore_unsettled`), and
-//! - nothing has any of its files open for writing: a `CardWriteLease` is
-//!   held on every file from before it is read until after the rename, the
-//!   lease `save_snapshots::kept_copies` takes for a backup.
+//!   (`save_snapshots::kept_copies::restore_unsettled`),
+//! - the check a backup or restore of a kept folder makes says nothing is
+//!   using it (`save_snapshots::kept_copies::folder_in_use`: a lease on
+//!   every file and the process scan for the emulator, also when the
+//!   emulator runs without this disk inserted). Anything but "closed"
+//!   refuses, "cannot tell" included, and
+//! - nothing opens one of its files for writing meanwhile: a
+//!   `CardWriteLease` is held on every file from before it is read until
+//!   after the rename.
 //!
 //! "Use this one again" copies an earlier disk back into place after moving
 //! the current one aside (flagged `undo_needed`). The earlier copy stays
@@ -39,6 +44,8 @@ use serde::{Deserialize, Serialize};
 use super::amiga_hdf_working_copy::ensure_private_dir;
 use super::game_working_copy::{self, digest_of};
 use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
+use crate::save_snapshots::kept_copies;
+use crate::save_snapshots::tree_restore::safety::{EmulatorQuiescence, QuiescenceProvider};
 
 /// The folder beside the kept copies that holds every earlier saved disk.
 pub const EARLIER_FOLDER: &str = "game-working-earlier";
@@ -61,6 +68,13 @@ const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 
 const IN_USE: &str = "The game is running, or another program has its saved disk open. Close it \
                       and try again. Nothing was changed";
+
+const RUNNING: &str =
+    "This game's emulator is running. Close it and try again. Nothing was changed";
+
+const CANNOT_TELL: &str = "EmuWiz cannot tell whether this game's emulator is running, so the \
+                           saved disk was left as it is. Close the emulator and try again. \
+                           Nothing was changed";
 
 /// Why a kept disk was moved aside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +329,7 @@ fn move_aside(
     folder: &Path,
     reason: Reason,
     undo_needed: bool,
+    observer: &dyn QuiescenceProvider,
 ) -> Result<Earlier, String> {
     let key = folder
         .file_name()
@@ -325,12 +340,18 @@ fn move_aside(
     if !std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) {
         return Err("this game has no saved disk to move aside".into());
     }
-    if crate::save_snapshots::kept_copies::restore_unsettled(folder) {
+    if kept_copies::restore_unsettled(folder) {
         return Err(
             "A restore of this game's saved disk has not finished. Open the game's Saves page \
              to finish or undo it. Nothing was changed"
                 .into(),
         );
+    }
+    match kept_copies::folder_in_use(folder, observer) {
+        EmulatorQuiescence::Closed => {}
+        EmulatorQuiescence::Running => return Err(RUNNING.into()),
+        EmulatorQuiescence::CardInUse => return Err(IN_USE.into()),
+        EmulatorQuiescence::Unknown => return Err(CANNOT_TELL.into()),
     }
     let listing = files_of(folder)?;
     // Held from before the files are read until after the folder has moved.
@@ -408,8 +429,16 @@ fn move_aside(
 /// from the original" where a disk is set aside: moves the kept folder
 /// `folder` aside whole. The next start makes a new copy of the original.
 /// The saved disk is kept, not deleted; [`use_again`] brings it back.
-pub fn reset(root: &Path, folder: &Path, reason: Reason) -> Result<Earlier, String> {
-    move_aside(root, folder, reason, false)
+///
+/// `observer` is the process scan (`save_snapshots::default_closure_observer`
+/// outside tests).
+pub fn reset(
+    root: &Path,
+    folder: &Path,
+    reason: Reason,
+    observer: &dyn QuiescenceProvider,
+) -> Result<Earlier, String> {
+    move_aside(root, folder, reason, false, observer)
 }
 
 /// Sets or clears the player's "Keep" tick on an earlier saved disk. Only
@@ -441,7 +470,11 @@ pub struct UsedAgain {
 ///
 /// Refuses, changing nothing, when the earlier copy is no longer exactly
 /// what its record says.
-pub fn use_again(root: &Path, entry: &Path) -> Result<UsedAgain, String> {
+pub fn use_again(
+    root: &Path,
+    entry: &Path,
+    observer: &dyn QuiescenceProvider,
+) -> Result<UsedAgain, String> {
     let chosen = earlier_at(entry.to_path_buf())
         .filter(|chosen| {
             is_key(&chosen.record.key)
@@ -507,7 +540,10 @@ pub fn use_again(root: &Path, entry: &Path) -> Result<UsedAgain, String> {
     }
     let folder = root.join(&chosen.record.key);
     let replaced = if std::fs::symlink_metadata(&folder).is_ok() {
-        Some(move_aside(root, &folder, Reason::ReplacedByEarlier, true).map_err(&give_up)?)
+        Some(
+            move_aside(root, &folder, Reason::ReplacedByEarlier, true, observer)
+                .map_err(&give_up)?,
+        )
     } else {
         None
     };
