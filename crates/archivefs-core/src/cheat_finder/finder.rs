@@ -18,10 +18,10 @@ use std::time::Duration;
 
 use archivefs_memscan::{
     Attr, BackendError, BackendReport, BankIdentity, ByteOrder, Cancellation, CandidateLimits,
-    CandidateSet, Capabilities, ContentIdentity, FrameBasis, FrameCount, InitialScan,
-    MemoryBackend, MemoryDomain, MemoryKind, Narrow, NoProgress, Provenance, ReadOptions,
-    ReadReply, Region, RegionId, ResultStage, ScanSpec, Snapshot, SnapshotOptions, Value,
-    ValueType, Writability, initial_scan, narrow, read_range, take_snapshot,
+    CandidateSet, Capabilities, CapabilityStatus, ContentIdentity, FrameBasis, FrameCount,
+    InitialScan, MemoryBackend, MemoryDomain, MemoryKind, Narrow, NoProgress, Provenance,
+    ReadOptions, ReadReply, Region, RegionId, ResultStage, ScanSpec, Snapshot, SnapshotOptions,
+    Value, ValueType, Writability, initial_scan, narrow, read_range, take_snapshot,
 };
 use serde_json::{Value as Json, json};
 
@@ -731,8 +731,29 @@ impl Search {
         Ok(())
     }
 
+    /// True for a backend that cannot pause its game (standalone PCSX2):
+    /// it holds memory still by a memory capture while the game keeps
+    /// running. Nothing said to a person may then say "paused".
+    fn by_capture(b: &dyn MemoryBackend) -> bool {
+        b.capabilities().pause == CapabilityStatus::Unsupported
+    }
+
     fn snapshot(&self, b: &mut dyn MemoryBackend) -> Result<Snapshot, String> {
+        // By capture: a new capture for every snapshot (an earlier one is
+        // old memory), let go of straight after, so reads are live again.
+        let by_capture = Self::by_capture(b);
+        if by_capture {
+            b.resume().map_err(|e| e.to_string())?;
+            b.pause().map_err(|e| e.to_string())?;
+            let taken = self.snapshot_held(b);
+            let _ = b.resume();
+            return taken;
+        }
         Self::ensure_paused(b)?;
+        self.snapshot_held(b)
+    }
+
+    fn snapshot_held(&self, b: &mut dyn MemoryBackend) -> Result<Snapshot, String> {
         let selection: Vec<RegionId> = b
             .regions()
             .iter()
@@ -808,6 +829,12 @@ impl Search {
                     json: json!({"event": "order", "order": word, "basis": "user_choice"}),
                 })
             }
+            Command::Play | Command::Pause if Self::by_capture(b) => Ok(Reply {
+                text: "The game keeps running here: it cannot be paused from Cheat Finder. Each \
+                       search takes a memory capture by itself (Capture Memory)."
+                    .into(),
+                json: json!({"event": "running", "held_still_by": "capture"}),
+            }),
             Command::Play => {
                 b.resume().map_err(|e| e.to_string())?;
                 Ok(Reply {

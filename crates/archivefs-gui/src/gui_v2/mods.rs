@@ -233,6 +233,23 @@ impl ModsPageState {
         false
     }
 
+    /// A game searched on the player's own standalone emulator (PS2 on
+    /// PCSX2) is offered the finder whatever RetroArch can do with it: the
+    /// page itself says what is installed and what is missing. Returns
+    /// whether `platform` is such a game.
+    pub(super) fn offer_finder_on_standalone(
+        &mut self,
+        game: i64,
+        platform: &str,
+        now: Instant,
+    ) -> bool {
+        let standalone = super::cheat_finder_page::screens::is_playstation_2(platform);
+        if standalone {
+            self.set_finder_offer(game, Some(true), now);
+        }
+        standalone
+    }
+
     fn finder_offered(&self, game: Option<i64>) -> bool {
         matches!((self.finder_offer, game), (Some((g, FinderOffer::Yes)), Some(id)) if g == id)
     }
@@ -345,6 +362,37 @@ impl ModsPageState {
             {
                 page.stopping();
             }
+        }
+    }
+
+    /// A click on the Cheat Finder page of a game that runs on a standalone
+    /// emulator: `lane` starts that emulator's session (on the lane's own
+    /// thread); it is called only when the page asks to start.
+    pub(super) fn finder_act_standalone(
+        &mut self,
+        action: super::cheat_finder_page::Action,
+        lane: impl FnOnce(u64) -> FinderLane,
+    ) {
+        use super::cheat_finder_page::Effect;
+        let Some(page) = &mut self.finder_page else {
+            return;
+        };
+        match page.act(action) {
+            Some(Effect::Start { .. }) => {
+                let started = self.start_finder_lane(lane);
+                if let Some(page) = &mut self.finder_page {
+                    match started {
+                        Ok(session) => page.started_as(session),
+                        Err(why) => page.refused(why),
+                    }
+                }
+            }
+            Some(effect) => self.apply_finder_effect(
+                effect,
+                |_, _| Err("This session is already running.".into()),
+                || {},
+            ),
+            None => {}
         }
     }
 
@@ -1289,6 +1337,21 @@ fn conflicts(
 mod tests {
     use super::*;
     use eframe::egui;
+
+    #[test]
+    fn a_ps2_game_is_offered_the_finder_without_a_retroarch_core() {
+        let now = Instant::now();
+        let mut state = ModsPageState::default();
+        state.tab = Tab::Cheats;
+        assert!(state.finder_offer_needed(7, now));
+        assert!(state.offer_finder_on_standalone(7, "Sony PlayStation 2", now));
+        assert!(state.finder_offered(Some(7)));
+        assert!(!state.finder_offer_needed(7, now));
+        // Any other machine still waits for the RetroArch check.
+        assert!(!state.offer_finder_on_standalone(8, "Game Boy", now));
+        assert!(!state.finder_offered(Some(8)));
+        assert!(state.finder_offer_needed(8, now));
+    }
 
     #[test]
     fn verified_game_seeds_cheatbase_without_inventing_region() {

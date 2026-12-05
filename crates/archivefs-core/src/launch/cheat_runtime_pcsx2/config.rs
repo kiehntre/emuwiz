@@ -78,6 +78,15 @@ impl Ini {
             })
     }
 
+    /// One section's lines as written, for carrying it whole into another
+    /// settings file.
+    pub(super) fn section(&self, section: &str) -> Option<&[String]> {
+        self.sections
+            .iter()
+            .find(|(s, _)| s.eq_ignore_ascii_case(section))
+            .map(|(_, lines)| lines.as_slice())
+    }
+
     pub(super) fn set(&mut self, section: &str, key: &str, value: &str) -> Result<(), String> {
         if value.contains(['\0', '\r', '\n']) {
             return Err("Unsafe setting value".into());

@@ -1835,3 +1835,149 @@ fn the_retroarch_file_is_planned_first_and_written_only_from_a_writable_plan() {
     ));
     assert!(!page.cht.as_ref().unwrap().can_write);
 }
+
+// ------------------------------------------------- standalone emulator (PS2)
+
+fn ps2_page(readiness: archivefs_core::cheat_finder::pine::player::Readiness) -> FinderPage {
+    let profile = profiles::by_id(profiles::PCSX2_PROFILE_ID).unwrap();
+    let mut page = FinderPage::new(7, Availability::for_standalone(profile));
+    let install = |label: &str, flatpak: bool, config: &str| {
+        archivefs_core::cheat_finder::pine::player::PlayersInstall {
+            label: label.into(),
+            flatpak,
+            config: PathBuf::from(config),
+            cards: Ok(vec![(1, PathBuf::from(config).join("memcards/Mcd001.ps2"))]),
+        }
+    };
+    page.standalone = Some(Standalone::new(
+        PathBuf::from("/games/game.iso"),
+        readiness,
+        vec![
+            install("PCSX2 (native or AppImage)", false, "/home/p/.config/PCSX2"),
+            install(
+                "PCSX2 (Flatpak)",
+                true,
+                "/home/p/.var/app/net.pcsx2.PCSX2/config/PCSX2",
+            ),
+        ],
+    ));
+    page
+}
+
+#[test]
+fn a_ps2_session_starts_with_what_the_player_chose() {
+    use archivefs_core::cheat_finder::pine::player::Readiness;
+    use archivefs_core::cheat_finder::standalone::SaveChoice;
+    let mut page = ps2_page(Readiness::Ready {
+        build: "a".repeat(64),
+    });
+    assert!(matches!(page.availability, Availability::Search { .. }));
+    // Two installations: none is used until the player chooses one, and
+    // then exactly that one's settings folder is the session's.
+    assert_eq!(page.standalone.as_ref().unwrap().start().config, None);
+    assert_eq!(page.act(Action::ChooseInstall(9)), None);
+    assert_eq!(page.standalone.as_ref().unwrap().install, None);
+    assert_eq!(page.act(Action::ChooseInstall(1)), None);
+    assert_eq!(
+        page.standalone.as_ref().unwrap().start().config,
+        Some(PathBuf::from(
+            "/home/p/.var/app/net.pcsx2.PCSX2/config/PCSX2"
+        ))
+    );
+    // The default: copies of the player's cards, progress not kept.
+    let start = page.standalone.as_ref().unwrap().start();
+    assert_eq!(start.player.saves, SaveChoice::PlayersCopies);
+    assert!(!start.player.keep_progress && !start.check_version && !start.player.blind);
+
+    assert_eq!(page.act(Action::SetKeepProgress(true)), None);
+    let start = page.standalone.as_ref().unwrap().start();
+    assert!(start.player.keep_progress);
+
+    // A fresh game never keeps progress, whatever was ticked before.
+    assert_eq!(page.act(Action::SetFresh(true)), None);
+    let start = page.standalone.as_ref().unwrap().start();
+    assert_eq!(start.player.saves, SaveChoice::Fresh);
+    assert!(!start.player.keep_progress);
+
+    assert_eq!(page.act(Action::SetFresh(false)), None);
+    let profile = page.profile.unwrap();
+    assert_eq!(
+        page.act(Action::Start),
+        Some(Effect::Start {
+            profile,
+            mode: Mode::Find
+        })
+    );
+    assert!(
+        page.standalone
+            .as_ref()
+            .unwrap()
+            .start()
+            .player
+            .keep_progress
+    );
+}
+
+#[test]
+fn the_ps2_version_check_runs_fresh_keeps_nothing_and_closes_like_a_probe() {
+    use archivefs_core::cheat_finder::pine::player::Readiness;
+    use archivefs_core::cheat_finder::standalone::SaveChoice;
+    let mut page = ps2_page(Readiness::CheckRequired {
+        build: "b".repeat(64),
+    });
+    page.act(Action::SetKeepProgress(true));
+    let profile = page.profile.unwrap();
+    assert_eq!(
+        page.act(Action::CheckVersion),
+        Some(Effect::Start {
+            profile,
+            mode: Mode::Probe
+        })
+    );
+    let start = page.standalone.as_ref().unwrap().start();
+    assert!(start.check_version && !start.player.keep_progress);
+    assert_eq!(start.player.saves, SaveChoice::Fresh);
+    // The refusal for an unchecked build names the button, not a command.
+    assert!(start.how_to_check.contains(CHECK_VERSION));
+}
+
+#[test]
+fn the_look_at_pcsx2_runs_off_the_interface_thread_and_keeps_the_players_choices() {
+    use archivefs_core::cheat_finder::pine::player::Readiness;
+    let ready = ps2_page(Readiness::Ready {
+        build: "b".repeat(64),
+    });
+    let found = ready.standalone.clone().unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (woke, woken) = std::sync::mpsc::channel::<()>();
+    let caller = std::thread::current().id();
+    let answer = (found.readiness.clone(), found.installs.clone(), true);
+    let mut page = ps2_page(Readiness::NotInstalled("not looked yet".into()));
+    let mut looking = Standalone::look(
+        PathBuf::from("/games/game.iso"),
+        Some(found.installs[1].config.clone()),
+        move || {
+            assert_ne!(std::thread::current().id(), caller);
+            wait.recv().unwrap();
+            answer
+        },
+        move || woke.send(()).unwrap(),
+    );
+    looking.keep_progress = true;
+    page.standalone = Some(looking);
+    // Still looking: nothing answers yet and nothing can be started.
+    page.standalone.as_mut().unwrap().poll();
+    assert!(page.standalone.as_ref().unwrap().looking.is_some());
+    assert_eq!(page.act(Action::Start), None);
+    assert_eq!(page.act(Action::CheckVersion), None);
+    go.send(()).unwrap();
+    woken.recv().unwrap();
+    let standalone = page.standalone.as_mut().unwrap();
+    standalone.poll();
+    assert!(standalone.looking.is_none());
+    assert_eq!(standalone.readiness, found.readiness);
+    assert_eq!(standalone.install, Some(1), "the earlier choice stays");
+    assert!(standalone.system_wide);
+    assert!(standalone.keep_progress);
+    assert!(page.act(Action::Start).is_some());
+}

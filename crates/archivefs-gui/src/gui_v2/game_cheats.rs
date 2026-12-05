@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use archivefs_core::cheat_finder::cheat_store::{
     self, CheatStore, Edit, GameKey, KIND_FREEZE, KIND_SET_ONCE, SavedCheat, Stage,
 };
-use archivefs_core::cheat_finder::play_cheats::SET_ONCE_IN_PLAY;
+use archivefs_core::cheat_finder::play_cheats::{SET_ONCE_IN_PLAY, ps2_key_if_saved};
 use eframe::egui;
 
 /// The largest game file looked at here (matches Play's limit).
@@ -106,7 +106,7 @@ impl GameCheats {
         };
         self.for_file = Some((content.to_path_buf(), size, time));
         let plain = meta.is_some_and(|m| m.file_type().is_file());
-        if !plain || size > MAX_GAME_BYTES {
+        if !plain {
             return;
         }
         let (_, store) = match open_store() {
@@ -124,7 +124,18 @@ impl GameCheats {
                 return;
             }
         }
-        match GameKey::of_file(content) {
+        // A cartridge is keyed by its whole file; a larger file only as a
+        // PlayStation 2 disc (serial and executable CRC, read bounded),
+        // the way Cheat Finder saved its cheats.
+        let key = if size <= MAX_GAME_BYTES {
+            GameKey::of_file(content)
+        } else {
+            match ps2_key_if_saved(&store, content) {
+                Some(key) => Ok(key),
+                None => return,
+            }
+        };
+        match key {
             Ok(key) => {
                 match store.list(&key) {
                     Ok(c) => self.cheats = c,

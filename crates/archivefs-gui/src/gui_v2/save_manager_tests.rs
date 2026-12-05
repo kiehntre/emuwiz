@@ -63,6 +63,8 @@ fn scene() -> Scene {
             exports: root.join("data/exports"),
             links: root.join("data/links.json"),
             journals: root.join("data/card-changes"),
+            recoveries: root.join("data/kept-progress"),
+            finder_sessions: None,
         },
     );
     let mut checker = DiscChecker::new(
@@ -1459,4 +1461,231 @@ fn an_unfinished_scan_offers_no_serial() {
 fn two_different_verified_serials_offer_neither() {
     let games = library_games(&[ps2_game_with_serials(&["SLES-50001", "SLUS-20001"], true)]);
     assert!(games[0].verified_codes.is_empty());
+}
+
+/// A PS2 card with one save named `BASLUS-00001TEST` (another game's), and
+/// `.psu` files of saves with other names made from it.
+struct Ps2Saves {
+    card: PathBuf,
+    build: PathBuf,
+    turn: std::cell::Cell<usize>,
+}
+
+impl Ps2Saves {
+    fn new(root: &Path) -> Self {
+        let players = root.join("players");
+        let build = root.join("build");
+        fs::create_dir_all(&players).unwrap();
+        fs::create_dir_all(&build).unwrap();
+        let card = players.join("Mcd001.ps2");
+        fs::write(&card, crate::pcsx2_page::ps2_inventory_fixture()).unwrap();
+        Self {
+            card,
+            build,
+            turn: Default::default(),
+        }
+    }
+
+    fn next(&self) -> usize {
+        let n = self.turn.get();
+        self.turn.set(n + 1);
+        n
+    }
+
+    /// A copy of `card` with a save named `name` (16 characters) added.
+    fn with(&self, card: &Path, name: &str) -> PathBuf {
+        use archivefs_core::memory_card_manager::{export_save, import_save_into_copy};
+        let n = self.next();
+        let psu = self.build.join(format!("{n}.psu"));
+        export_save(&self.card_template(), "BASLUS-00001TEST", &psu).unwrap();
+        let mut bytes = fs::read(&psu).unwrap();
+        bytes[0x40..0x50].copy_from_slice(name.as_bytes());
+        fs::write(&psu, bytes).unwrap();
+        let next = self.build.join(format!("{n}.ps2"));
+        import_save_into_copy(card, &psu, &next).unwrap();
+        next
+    }
+
+    fn card_template(&self) -> PathBuf {
+        let template = self.build.join("template.ps2");
+        if !template.exists() {
+            fs::write(&template, crate::pcsx2_page::ps2_inventory_fixture()).unwrap();
+        }
+        template
+    }
+
+    fn saves(&self) -> Vec<String> {
+        let (_, saves) =
+            archivefs_core::memory_card_manager::read_card_with_fingerprints(&self.card).unwrap();
+        saves.into_keys().collect()
+    }
+}
+
+#[test]
+fn waiting_cheat_finder_saves_are_kept_from_the_save_manager_and_newer_saves_stay() {
+    use archivefs_core::cheat_finder::pine::keep;
+    use archivefs_core::cheat_finder::standalone::Progress;
+    use archivefs_core::save_snapshots::tree_restore::safety::EmulatorQuiescence;
+    let mut scene = scene();
+    let ctx = scene.ctx.clone();
+    scene.state.emulators = Some(Arc::new(Emulators(EmulatorQuiescence::Closed)));
+    let folders = scene.state.folders.clone().unwrap();
+    let ps2 = Ps2Saves::new(&scene.root);
+    // A Cheat Finder session with Keep Progress: its card gained a save
+    // under a code that is not the disc's, so it waits.
+    let baseline = keep::Baseline::of(&ps2.card).unwrap();
+    let session = scene.root.join("session.ps2");
+    fs::copy(ps2.with(&ps2.card, "BASLUS-21000CLSS"), &session).unwrap();
+    fs::create_dir_all(&folders.recoveries).unwrap();
+    let work = scene.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let guard = Guard::default();
+    let closed = Emulators(EmulatorQuiescence::Closed);
+    let said = keep::keep_progress(
+        &Progress {
+            session_file: session,
+            original: ps2.card.clone(),
+            label: "Memory card 1".into(),
+            left_by_itself: true,
+        },
+        &baseline,
+        &keep::Keeping {
+            serial: "SCUS-97472".into(),
+            work,
+            card_backups: folders.card_backups.clone(),
+            journals: folders.journals.clone(),
+            records: folders.recoveries.clone(),
+            guard: &guard,
+            quiescence: &closed,
+            space: &archivefs_core::save_snapshots::tree_restore::safety::FilesystemSpace,
+            keep_automatic: 3,
+            unix_seconds: 1_000,
+        },
+    )
+    .unwrap();
+    assert!(
+        said.contains("BASLUS-21000CLSS") && said.contains("Waiting for your decision"),
+        "{said}"
+    );
+    // After the session the player saves another game on the real card.
+    let newer = ps2.with(&ps2.card, "BESLES-55555NEWR");
+    fs::copy(newer, &ps2.card).unwrap();
+
+    // As after a restart: a new page finds the recovery on disk.
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert_eq!(scene.state.kept.recoveries.len(), 1);
+    scene.state.tab = Tab::Recovery;
+    let text = draw(&mut scene, 1400.0);
+    // Drawing may start a look of its own; let it finish first.
+    wait(&mut scene.state, &ctx);
+    for part in [
+        "Cheat Finder saves (1)",
+        "waiting for your decision",
+        "BASLUS-21000CLSS",
+        "SLUS-21000, not SCUS-97472",
+        "Keep selected",
+        "Decide later",
+        "Discard…",
+        "Advanced: replace the whole card",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let record = scene.state.kept.recoveries[0].listed.record.clone();
+    assert_eq!(
+        scene.state.kept.recoveries[0].losses,
+        Ok(vec!["BESLES-55555NEWR".to_string()])
+    );
+
+    scene.state.act(
+        &ctx,
+        Act::Recovery(RecoveryAction::Keep {
+            record,
+            names: vec!["BASLUS-21000CLSS".into()],
+            session_copy: Vec::new(),
+        }),
+    );
+    wait(&mut scene.state, &ctx);
+    scene.state.poll(&ctx);
+    wait(&mut scene.state, &ctx);
+    let (good, said) = scene.state.message.clone().unwrap();
+    assert!(good && said.contains("Cheat Finder saves"), "{said}");
+    assert!(
+        said.contains("copy was removed"),
+        "the recovery copy goes: {said}"
+    );
+    assert_eq!(
+        ps2.saves(),
+        ["BASLUS-00001TEST", "BASLUS-21000CLSS", "BESLES-55555NEWR"],
+        "the kept save is added and the newer save stays"
+    );
+    assert!(scene.state.kept.recoveries.is_empty());
+
+    // The player saves yet another game: Undo of the whole card can no
+    // longer succeed, so it is not offered, but the kept save's own Undo is.
+    let later = ps2.with(&ps2.card, "BESLES-66666LATR");
+    fs::copy(later, &ps2.card).unwrap();
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.kept.undo_ok.is_empty());
+    assert_eq!(scene.state.kept.kept_saves.len(), 1);
+    scene.state.tab = Tab::Recovery;
+    let text = draw(&mut scene, 1400.0);
+    // Drawing may start a look of its own; let it finish first.
+    wait(&mut scene.state, &ctx);
+    for part in [
+        "Saves Keep Progress kept",
+        "Undo available",
+        "Undo selected",
+        "Undo of the whole card is not available",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    // No backup an Undo or a recovery needs offers Delete.
+    let held: Vec<_> = scene
+        .state
+        .kept
+        .holds
+        .iter()
+        .filter(|(_, holds)| !holds.is_empty())
+        .collect();
+    assert!(!held.is_empty());
+
+    let record = scene.state.kept.kept_saves[0].record.clone();
+    scene.state.act(
+        &ctx,
+        Act::Recovery(RecoveryAction::UndoSaves {
+            record,
+            names: vec!["BASLUS-21000CLSS".into()],
+            even_if_changed: Vec::new(),
+        }),
+    );
+    wait(&mut scene.state, &ctx);
+    scene.state.poll(&ctx);
+    wait(&mut scene.state, &ctx);
+    let (good, said) = scene.state.message.clone().unwrap();
+    assert!(good && said.starts_with("Undone"), "{said}");
+    assert_eq!(
+        ps2.saves(),
+        ["BASLUS-00001TEST", "BESLES-55555NEWR", "BESLES-66666LATR"],
+        "only the kept save is undone; both newer saves stay"
+    );
+    assert!(scene.state.kept.kept_saves.is_empty());
+
+    // A backup nothing holds can be deleted from Backups.
+    let free = scene
+        .state
+        .kept
+        .holds
+        .iter()
+        .find(|(_, holds)| holds.is_empty())
+        .map(|(file, _)| file.clone())
+        .unwrap();
+    scene.state.act(&ctx, Act::DeleteBackup(free.clone()));
+    wait(&mut scene.state, &ctx);
+    scene.state.poll(&ctx);
+    wait(&mut scene.state, &ctx);
+    let (good, said) = scene.state.message.clone().unwrap();
+    assert!(good && said.contains("freed"), "{said}");
+    assert!(!free.exists());
 }

@@ -1,7 +1,7 @@
 //! Process observations never waive an unresolved live holder.
 //!
-//! The scan answers "is a PS2 emulator running, or visibly holding the
-//! card?" from the processes it can read: executable, command line,
+//! The scan answers "is this binding's emulator running, or is anything
+//! visibly holding the file?" from the processes it can read: executable, command line,
 //! Flatpak/AppImage launch routes, Flatpak app scope, and descriptor tables.
 //! Any such evidence reports `Running`. Names are only ever used to refuse,
 //! never to clear a process.
@@ -122,6 +122,7 @@ impl ProcScanQuiescence {
             }) {
                 continue;
             }
+            let seen_before = report.emulator_processes.len();
             let mut identity_unreadable = false;
             let mut cgroup_unreadable = false;
             let mut descriptors_unreadable = false;
@@ -228,6 +229,20 @@ impl ProcScanQuiescence {
             if !dir.exists() {
                 continue;
             }
+            // For a PlayStation card: a RetroArch seen in full (identity,
+            // program file, cgroup, descriptors, memory map) that has only
+            // cores loaded which cannot open such a card is not counted.
+            // Anything less than that proof leaves it counted.
+            if who.playstation_cores_only
+                && report.emulator_processes.len() > seen_before
+                && !identity_unreadable
+                && !cgroup_unreadable
+                && !descriptors_unreadable
+                && fs::read_link(dir.join("exe")).is_ok()
+                && loaded_cores_cannot_use_playstation_cards(&dir)
+            {
+                report.emulator_processes.truncate(seen_before);
+            }
             if identity_unreadable || (descriptors_unreadable && cgroup_unreadable) {
                 report.unreadable_processes.push(pid);
             } else if descriptors_unreadable {
@@ -302,9 +317,10 @@ impl QuiescenceProvider for ProcScanQuiescence {
 }
 
 /// What counts as "the emulator is running" for one binding. Names are only
-/// ever used to refuse. A binding that names RetroArch, DuckStation, Dolphin,
-/// RPCS3 or PPSSPP gets that emulator's identity; every other binding keeps
-/// the PS2 identity the card restore was reviewed with.
+/// ever used to refuse. A binding gets the identity of the emulator it names
+/// (RetroArch, PCSX2 and those in [`EmulatorIdentity::other_emulator`]); a
+/// binding naming any other emulator has none, and its scan answers
+/// `Unknown`.
 struct EmulatorIdentity {
     names: &'static [&'static str],
     flatpak_id: &'static str,
@@ -328,7 +344,139 @@ struct EmulatorIdentity {
     /// A program started with `-L <something>_libretro.so` is a libretro
     /// front end running a core, whatever the program is called.
     libretro_core_argument: bool,
+    /// Asked for a PlayStation memory card: a RetroArch that provably has
+    /// only cores loaded that cannot open such a card is not this emulator.
+    /// See [`loaded_cores_cannot_use_playstation_cards`].
+    playstation_cores_only: bool,
 }
+
+/// Whether the libretro cores this process has loaded now (its memory map,
+/// not how it was started: a core can be changed from the menu) are known
+/// and none of them can open a PlayStation memory card. `false` whenever
+/// that is not proven: the map cannot be read, no core is loaded, or a
+/// loaded core is not one of the cores known to be for other machines (a
+/// PlayStation core, or any core this list does not name).
+///
+/// This is the state at one moment: the person can load another core from
+/// the menu afterwards. That is no different from an emulator started
+/// after any "closed" answer, and is covered the same way: the card lease
+/// and the open-card check hold for the whole write.
+fn loaded_cores_cannot_use_playstation_cards(process: &Path) -> bool {
+    let Ok(maps) = fs::read_to_string(process.join("maps")) else {
+        return false;
+    };
+    let mut cores = 0usize;
+    for line in maps.lines() {
+        // The mapped file is the last field; a path may hold spaces.
+        let Some(path) = line.splitn(6, char::is_whitespace).nth(5) else {
+            continue;
+        };
+        let path = path.trim().trim_end_matches(" (deleted)");
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let Some(core) = name.strip_suffix("_libretro.so") else {
+            continue;
+        };
+        cores += 1;
+        if !CORES_FOR_OTHER_MACHINES.contains(&core) {
+            return false;
+        }
+    }
+    cores > 0
+}
+
+/// Libretro cores (the file name before `_libretro.so`) that emulate
+/// machines without PlayStation memory cards. Only a core named here can
+/// clear a RetroArch for a PlayStation card; a PlayStation core, a new core
+/// or a renamed one is not here and keeps refusing.
+const CORES_FOR_OTHER_MACHINES: &[&str] = &[
+    "gambatte",
+    "sameboy",
+    "tgbdual",
+    "gearboy",
+    "mgba",
+    "gpsp",
+    "vba_next",
+    "vbam",
+    "snes9x",
+    "snes9x2002",
+    "snes9x2005",
+    "snes9x2010",
+    "bsnes",
+    "bsnes_hd_beta",
+    "bsnes_mercury_accuracy",
+    "bsnes_mercury_balanced",
+    "bsnes_mercury_performance",
+    "mesen",
+    "mesen-s",
+    "nestopia",
+    "fceumm",
+    "quicknes",
+    "genesis_plus_gx",
+    "genesis_plus_gx_wide",
+    "picodrive",
+    "blastem",
+    "mupen64plus_next",
+    "parallel_n64",
+    "melonds",
+    "melondsds",
+    "desmume",
+    "desmume2015",
+    "stella",
+    "stella2014",
+    "atari800",
+    "a5200",
+    "prosystem",
+    "handy",
+    "virtualjaguar",
+    "hatari",
+    "fuse",
+    "cap32",
+    "crocods",
+    "puae",
+    "puae2021",
+    "vice_x64",
+    "vice_x64sc",
+    "vice_x128",
+    "vice_xvic",
+    "vice_xplus4",
+    "vice_xpet",
+    "bluemsx",
+    "fmsx",
+    "o2em",
+    "vecx",
+    "mednafen_pce",
+    "mednafen_pce_fast",
+    "mednafen_supergrafx",
+    "mednafen_lynx",
+    "mednafen_ngp",
+    "mednafen_wswan",
+    "mednafen_vb",
+    "mednafen_saturn",
+    "mednafen_snes",
+    "mednafen_gba",
+    "yabause",
+    "yabasanshiro",
+    "kronos",
+    "flycast",
+    "dolphin",
+    "citra",
+    "ppsspp",
+    "opera",
+    "fbneo",
+    "fbalpha2012",
+    "mame",
+    "mame2000",
+    "mame2003",
+    "mame2003_plus",
+    "mame2010",
+    "dosbox_pure",
+    "dosbox_core",
+    "scummvm",
+];
 
 /// Programs that run a script named in their first argument.
 const SCRIPT_RUNNERS: &[&str] = &[
@@ -337,11 +485,19 @@ const SCRIPT_RUNNERS: &[&str] = &[
 
 const RETROARCH_PROCESS_NAMES: &[&str] = &["retroarch"];
 
+/// The binding name for "RetroArch, as far as it could have a PlayStation
+/// memory card": asked for card changes in place of plain `retroarch`, so a
+/// RetroArch playing something else does not stop them.
+pub const RETROARCH_FOR_PLAYSTATION_CARDS: &str = "retroarch playstation";
+
 impl EmulatorIdentity {
     /// The identity to look for, or `None` for an emulator this scan does
     /// not know: never another emulator's identity in its place.
     fn for_binding(binding: &DirectorySaveBinding) -> Option<Self> {
-        if binding.emulator.eq_ignore_ascii_case("retroarch") {
+        let playstation_cores_only = binding
+            .emulator
+            .eq_ignore_ascii_case(RETROARCH_FOR_PLAYSTATION_CARDS);
+        if binding.emulator.eq_ignore_ascii_case("retroarch") || playstation_cores_only {
             Some(Self {
                 names: RETROARCH_PROCESS_NAMES,
                 flatpak_id: "org.libretro.RetroArch",
@@ -349,6 +505,7 @@ impl EmulatorIdentity {
                 loose_suffix: true,
                 libretro_core_argument: true,
                 markers: &["retroarch", "libretro", "retrodeck"],
+                playstation_cores_only,
             })
         } else if let Some(identity) = Self::other_emulator(&binding.emulator) {
             Some(identity)
@@ -360,6 +517,7 @@ impl EmulatorIdentity {
                 loose_suffix: false,
                 libretro_core_argument: false,
                 markers: &[],
+                playstation_cores_only: false,
             })
         } else {
             None
@@ -422,6 +580,7 @@ impl EmulatorIdentity {
             loose_suffix: true,
             libretro_core_argument: false,
             markers,
+            playstation_cores_only: false,
         })
     }
 

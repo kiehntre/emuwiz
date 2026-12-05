@@ -126,6 +126,7 @@ mod rename_scope;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod computer_play;
+mod keep_progress_view;
 mod kept_copies;
 mod play_history_settings;
 mod recently_played;
