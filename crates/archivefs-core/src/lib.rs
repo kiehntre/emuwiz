@@ -578,6 +578,10 @@ pub mod gamecube_wii_boot_evidence;
 /// directory tree) and a bounded `.pkg` header observer.
 pub mod ps3_disc_evidence;
 
+/// What a PlayStation 3 `.pkg` says about itself (game, add-on data, licence
+/// need, sizes), package grouping by title, and incomplete extracted games.
+pub mod ps3_packages;
+
 /// Pure, read-only 3DO ("Opera" filesystem) boot/volume evidence.
 pub mod threedo_boot_evidence;
 
