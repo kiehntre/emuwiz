@@ -2141,6 +2141,58 @@ mod tests {
         assert!(!applies("ZX Spectrum", &cpc));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_c64_disk_is_saved_into_its_kept_copy_and_a_replaced_original_never_overwrites_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        let store = dir.path().join("store");
+        let library = dir.path().join("library");
+        fs::create_dir(&store).unwrap();
+        fs::create_dir(&library).unwrap();
+        let original = store.join("Real (1987).d64");
+        fs::write(&original, b"disk one").unwrap();
+        let modified = fs::metadata(&original).unwrap().modified().unwrap();
+        let link = library.join("Game.d64");
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        // What VICE is started with for the library row.
+        let start = || {
+            let mut arguments: Vec<OsString> = vec!["-autostart".into(), link.clone().into()];
+            redirect_vice_into(&root, &mut arguments, &|_| Ok(Vec::new())).unwrap();
+            PathBuf::from(arguments.last().unwrap())
+        };
+        // Session 1: VICE is handed EmuWiz's copy and the game saves into it.
+        let copy = start();
+        assert!(copy.starts_with(&root), "{}", copy.display());
+        assert_eq!(fs::read(&copy).unwrap(), b"disk one");
+        fs::write(&copy, b"disk one + save").unwrap();
+        // Session 2: the same copy, with the save.
+        assert_eq!(start(), copy);
+        assert_eq!(fs::read(&copy).unwrap(), b"disk one + save");
+        // The original and the link are as they were.
+        assert_eq!(fs::read(&original).unwrap(), b"disk one");
+        assert_eq!(
+            fs::metadata(&original).unwrap().modified().unwrap(),
+            modified
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // The link now leads to a different disk: that disk gets a copy of
+        // its own; the saved one is neither overwritten nor removed.
+        let other = store.join("Other (1988).d64");
+        fs::write(&other, b"another disk").unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let second = start();
+        assert_ne!(second, copy);
+        assert_eq!(fs::read(&second).unwrap(), b"another disk");
+        assert_eq!(fs::read(&copy).unwrap(), b"disk one + save");
+    }
+
     /// A library game, renamed and renamed back by EmuWiz itself.
     struct Renamed {
         dir: tempfile::TempDir,

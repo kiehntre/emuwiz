@@ -479,3 +479,57 @@ fn a_disk_reached_through_a_library_link_is_read_and_a_broken_link_is_refused() 
     let refusal = read_source(&link).unwrap_err();
     assert!(refusal.contains("not there"), "{refusal}");
 }
+
+#[test]
+fn a_linked_disk_keeps_its_saves_and_a_replaced_original_never_overwrites_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let saves = dir.path().join("saves");
+    let options = SessionOptions {
+        saves_root: Some(&saves),
+        ..SessionOptions::default()
+    };
+    let mut cmd = command(dir.path(), "Real (1990).st", &[5u8; 2048]);
+    let real = cmd.selection.content_path.clone();
+    let library = dir.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    let link = library.join("Linked Game.st");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    cmd.selection.content_path = link.clone();
+    let modified = std::fs::metadata(&real).unwrap().modified().unwrap();
+
+    // Session 1: the game saves onto the working disk, never the original.
+    let first = prepare_session_with(&cmd, &dir.path().join("s"), &options).unwrap();
+    let working = first.disk_copy.clone();
+    assert!(working.starts_with(&saves), "{}", working.display());
+    std::fs::set_permissions(&working, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&working, [6u8; 2048]).unwrap();
+    release_game_lock(first.save_dir.as_ref().unwrap());
+
+    // Session 2: the save is there again.
+    let second = prepare_session_with(&cmd, &dir.path().join("s"), &options).unwrap();
+    assert_eq!(second.disk_copy, working);
+    assert_eq!(std::fs::read(&working).unwrap(), vec![6u8; 2048]);
+    release_game_lock(second.save_dir.as_ref().unwrap());
+    assert_eq!(std::fs::read(&real).unwrap(), vec![5u8; 2048]);
+    assert_eq!(
+        std::fs::metadata(&real).unwrap().modified().unwrap(),
+        modified
+    );
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // The link now leads to a different disk: it gets its own working disk,
+    // and the first game's saved disk is neither overwritten nor removed.
+    let other = dir.path().join("Other (1991).st");
+    std::fs::write(&other, [9u8; 2048]).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let third = prepare_session_with(&cmd, &dir.path().join("s"), &options).unwrap();
+    assert_ne!(third.disk_copy, working);
+    assert_eq!(std::fs::read(&third.disk_copy).unwrap(), vec![9u8; 2048]);
+    assert_eq!(std::fs::read(&working).unwrap(), vec![6u8; 2048]);
+}
