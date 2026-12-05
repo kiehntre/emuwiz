@@ -25,8 +25,8 @@ const MAX_METADATA_ENTRIES: u32 = 64;
 /// What kind of content a package installs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum PackageClass {
-    /// A complete game (a PS3 game, or a PS1, PS2, PSP, minis or NEOGEO
-    /// classic sold for PS3): installing it gives something to play.
+    /// A complete game (a PS3 game, or a PSP, minis or NEOGEO title sold
+    /// for PS3): installing it gives something to play.
     Game,
     /// A PlayStation 1 classic sold for PS3. RPCS3 installs it but gives
     /// nothing to start (measured with RPCS3 0.0.42, 2026-12-05): it is
