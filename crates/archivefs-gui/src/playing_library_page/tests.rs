@@ -1990,29 +1990,69 @@ mod esde {
         );
     }
 
-    // Review of #779: an ES-DE that keeps its game lists inside the game
-    // folders cannot be checked, but an export EmuWiz never published to
-    // ES-DE was undone before that check existed and still is.
+    // Owner 2026-12-05: no publication record is not proof that ES-DE does
+    // not use a link. Lists ES-DE keeps inside the game folders are checked;
+    // when its lists cannot be located at all, every link is kept and the
+    // result says why.
     #[test]
-    fn an_unpublished_export_is_undone_when_es_des_lists_cannot_be_enumerated() {
-        let (fixture, mut state) = library_and_esde_home("esde-legacy-location-unpublished");
+    fn lists_inside_the_game_folders_are_checked_and_unlocatable_lists_keep_links() {
+        let (fixture, mut state) = library_and_esde_home("esde-legacy-location");
         let link = state.applied().unwrap().entries[0].destination_path.clone();
         let settings = fixture.path("es-de-home").join("settings/es_settings.xml");
+        let roms = fixture.path("es-de-roms");
         std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(roms.join("psx")).unwrap();
+        let legacy = "<bool name=\"LegacyGamelistFileLocation\" value=\"true\" />\n";
+        let rom_directory = format!(
+            "<string name=\"ROMDirectory\" value=\"{}\" />\n",
+            roms.display()
+        );
+
+        // The game folder cannot be worked out: nothing is removed.
+        std::fs::write(&settings, format!("<?xml version=\"1.0\"?>\n{legacy}")).unwrap();
+        assert!(state.esde_gamelists().is_err());
+        state.rollback_last();
+        let said = state
+            .apply_error()
+            .expect("the result explains")
+            .to_string();
+        assert!(
+            said.contains("Nothing removed yet: every link was kept"),
+            "{said}"
+        );
+        assert!(said.contains("LegacyGamelistFileLocation"), "{said}");
+        assert!(
+            link.is_symlink(),
+            "kept: ES-DE's lists could not be located"
+        );
+        assert!(state.applied().is_some(), "Undo stays available");
+
+        // The list inside the game folder names the link: it is kept.
         std::fs::write(
             &settings,
-            "<?xml version=\"1.0\"?>\n<bool name=\"LegacyGamelistFileLocation\" value=\"true\" />\n",
+            format!("<?xml version=\"1.0\"?>\n{rom_directory}{legacy}"),
         )
         .unwrap();
-        let refusal = state
-            .esde_gamelists()
-            .expect_err("fixture: the lists cannot be enumerated");
-        assert!(refusal.contains("LegacyGamelistFileLocation"), "{refusal}");
-
-        let preview = state.esde_undo_preview(state.applied().unwrap());
-        assert!(matches!(preview, Ok(None)), "{preview:?}");
+        let in_folder = roms.join("psx/gamelist.xml");
+        std::fs::write(
+            &in_folder,
+            format!(
+                "<gameList>\n<game><path>{}</path></game>\n</gameList>\n",
+                link.display()
+            ),
+        )
+        .unwrap();
         state.rollback_last();
+        assert!(
+            link.is_symlink(),
+            "kept: a list in the game folder names it"
+        );
+        let summary = state.esde_undo_summary().expect("a result").to_string();
+        assert!(summary.contains("Nothing removed yet"), "{summary}");
 
+        // ES-DE no longer lists it: the Undo finishes.
+        std::fs::write(&in_folder, "<gameList>\n</gameList>\n").unwrap();
+        state.rollback_last();
         assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
         assert!(!link.is_symlink() && !link.exists(), "the link is removed");
     }

@@ -853,8 +853,13 @@ const GAMELIST_FOLDERS_MAX: usize = 4096;
 /// An error means the lists cannot be checked reliably, and the caller keeps
 /// links rather than guess: the gamelists folder exists but cannot be
 /// listed, a path cannot be represented, there are more folders than the
-/// limit, or ES-DE keeps its lists inside the ROM folders
-/// (`LegacyGamelistFileLocation`).
+/// limit, or ES-DE keeps its lists inside the game folders
+/// (`LegacyGamelistFileLocation`) and one system's game folder cannot be
+/// worked out from ES-DE's own configuration.
+///
+/// With `LegacyGamelistFileLocation` on, ES-DE reads `gamelist.xml` in a
+/// system's game folder when there is one and its usual list otherwise, so
+/// both places are returned (owner 2026-12-05).
 pub fn es_de_profile_gamelists(
     profile: &crate::emulator_environment::es_de::EsDeProfile,
 ) -> Result<Vec<(PathBuf, Option<PathBuf>)>, EsDePublicationError> {
@@ -877,13 +882,7 @@ pub fn es_de_profile_gamelists(
             "ES-DE's settings path cannot be read reliably",
         ));
     }
-    if legacy_gamelist_location(Path::new(&settings.display))? {
-        return Err(conflict(
-            Path::new(&settings.display),
-            "ES-DE keeps its game lists inside the game folders (LegacyGamelistFileLocation), \
-             which EmuWiz does not check",
-        ));
-    }
+    let legacy = legacy_gamelist_location(Path::new(&settings.display))?;
     let folder = &profile.gamelists_directory.path;
     if folder.lossy {
         return Err(conflict(
@@ -930,7 +929,100 @@ pub fn es_de_profile_gamelists(
             matching::system_rom_root(profile, &locations.system_name).ok(),
         );
     }
+    if legacy {
+        let mut seen = std::collections::BTreeSet::new();
+        for system in &profile.systems {
+            let Some(name) = system.name.as_deref() else {
+                return Err(conflict(
+                    Path::new(&settings.display),
+                    "ES-DE keeps its game lists inside the game folders \
+                     (LegacyGamelistFileLocation) and one of its systems has no name",
+                ));
+            };
+            if !seen.insert(name) {
+                continue;
+            }
+            let root = matching::system_rom_root(profile, name)
+                .or_else(|reason| home_based_rom_root(profile, name).ok_or(reason))
+                .map_err(|reason| {
+                    conflict(
+                        Path::new(&settings.display),
+                        format!(
+                            "ES-DE keeps its game lists inside the game folders \
+                         (LegacyGamelistFileLocation) and the game folder of \"{name}\" \
+                         cannot be worked out: {reason}"
+                        ),
+                    )
+                })?;
+            push(root.join("gamelist.xml"), Some(root));
+        }
+    }
     Ok(lists)
+}
+
+/// A system's game folder when ES-DE's `ROMDirectory` is its home-based
+/// default (unset, or `~/...`), which is how a stock ES-DE is set up. Only
+/// for the ordinary `~/ES-DE` profile, where the home folder is the one that
+/// holds `ES-DE`; any other profile, or anything unusual, is `None` and the
+/// caller keeps links.
+fn home_based_rom_root(
+    profile: &crate::emulator_environment::es_de::EsDeProfile,
+    system: &str,
+) -> Option<PathBuf> {
+    use crate::emulator_environment::es_de::ProfileKind;
+    if profile.profile_kind != ProfileKind::Native
+        || profile.home_directory.path.lossy
+        || profile.settings_file.path.lossy
+    {
+        return None;
+    }
+    let mut definitions = profile
+        .systems
+        .iter()
+        .filter(|s| s.name.as_deref() == Some(system));
+    let raw = definitions.next()?.rom_path_raw.as_deref()?;
+    if definitions.any(|s| s.rom_path_raw.as_deref() != Some(raw)) {
+        return None;
+    }
+    let rest = raw.strip_prefix("%ROMPATH%")?.trim_start_matches('/');
+    let plain = |part: &str| {
+        !part.contains('%')
+            && Path::new(part)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+    };
+    if rest.is_empty() || !plain(rest) {
+        return None;
+    }
+    let user_home = Path::new(&profile.home_directory.path.display).parent()?;
+    let settings = Path::new(&profile.settings_file.path.display);
+    let text = match fs::read(settings) {
+        Ok(bytes) if bytes.len() as u64 <= SETTINGS_MAX_BYTES => String::from_utf8(bytes).ok()?,
+        Ok(_) => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return None,
+    };
+    let mut lines = text
+        .lines()
+        .filter(|line| line.contains("\"ROMDirectory\""));
+    let base = match (lines.next(), lines.next()) {
+        (None, _) => user_home.join("ROMs"),
+        (Some(line), None) => {
+            let value = line.split("value=\"").nth(1)?.split('"').next()?;
+            match value.trim_end_matches('/') {
+                "" | "~" if value.is_empty() => user_home.join("ROMs"),
+                value => {
+                    let below = value.strip_prefix("~/")?;
+                    if below.contains('&') || !plain(below) {
+                        return None;
+                    }
+                    user_home.join(below)
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some(base.join(rest))
 }
 
 /// Whether ES-DE's settings turn on `LegacyGamelistFileLocation`. A missing

@@ -1244,7 +1244,7 @@ impl PlayingLibraryPageState {
         // same links: those stay, so ES-DE is not left pointing at nothing.
         self.esde_undo_summary = None;
         let lists = match &self.romm_applied {
-            Some(transaction) => self.esde_gamelists_for(transaction),
+            Some(transaction) => self.esde_gamelists(),
             None => return,
         };
         let also_keep = self
@@ -1447,7 +1447,7 @@ impl PlayingLibraryPageState {
         // cannot be dealt with safely, no link is touched.
         self.esde_undo_summary = None;
         let lists = match &self.applied {
-            Some(transaction) => self.esde_gamelists_for(transaction),
+            Some(transaction) => self.esde_gamelists(),
             None => return,
         };
         let also_keep = self
@@ -1525,7 +1525,7 @@ impl PlayingLibraryPageState {
                 match transaction {
                     None => UndoReviewState::ready(Err("There is nothing to undo.".into())),
                     Some(transaction) => {
-                        match self.esde_gamelists_for(transaction).and_then(|lists| {
+                        match self.esde_gamelists().and_then(|lists| {
                             esde_gamelist_undo(
                                 &self.journal_dir,
                                 transaction,
@@ -1668,7 +1668,7 @@ impl PlayingLibraryPageState {
         &self,
         transaction: &RenameTransaction,
     ) -> Result<Option<String>, String> {
-        let lists = self.esde_gamelists_for(transaction)?;
+        let lists = self.esde_gamelists()?;
         Ok(esde_gamelist_undo(
             &self.journal_dir,
             transaction,
@@ -1679,26 +1679,6 @@ impl PlayingLibraryPageState {
         )
         .map_err(|error| error.message)?
         .map(|review| review.summary(UndoStage::Preview)))
-    }
-
-    /// [`Self::esde_gamelists`] for undoing `transaction`. When ES-DE's
-    /// lists cannot be enumerated at all (game lists kept inside the game
-    /// folders, or a folder that cannot be listed), an export that EmuWiz
-    /// never published to ES-DE is undone as before that check existed;
-    /// one it did publish is still refused (review of #779).
-    fn esde_gamelists_for(
-        &self,
-        transaction: &RenameTransaction,
-    ) -> Result<Vec<(PathBuf, Option<PathBuf>)>, String> {
-        self.esde_gamelists().or_else(|error| {
-            match archivefs_core::launch::es_de_publish::read_es_de_publication_record(
-                &self.journal_dir,
-                &transaction.transaction_id,
-            ) {
-                Ok(None) => Ok(Vec::new()),
-                _ => Err(error),
-            }
-        })
     }
 
     /// ES-DE's game lists on this computer, with their ROM folders, for the
@@ -3838,7 +3818,7 @@ fn undo_linked_export(
         Err(error) => {
             return (
                 Some(format!(
-                    "Nothing was undone: EmuWiz could not check ES-DE's game lists ({error})."
+                    "Nothing removed yet: every link was kept. EmuWiz could not find or check ES-DE's game lists ({error}), so it cannot tell whether ES-DE uses these links. Originals are untouched. Undo again from History rechecks."
                 )),
                 None,
             );

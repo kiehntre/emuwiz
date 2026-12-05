@@ -2156,27 +2156,79 @@ fn undo_checks_the_game_list_of_every_system_not_only_custom_ones() {
     assert!(!references.references(std::path::Path::new("/anywhere/nes/Other.nes")));
 }
 
-// Review B1: lists kept inside the ROM folders are not checked by EmuWiz,
-// so Undo must not trust the gamelists folder alone.
+// Owner 2026-12-05: lists kept inside the game folders are checked, from
+// ES-DE's own configuration. Where a system's game folder cannot be worked
+// out, the lists cannot be enumerated and the caller keeps links.
 #[test]
-fn undo_refuses_to_trust_lists_when_es_de_keeps_them_in_the_game_folders() {
+fn lists_es_de_keeps_in_the_game_folders_are_checked() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("ES-DE");
+    let roms = dir.path().join("ROMs");
     let profile = profile_with_psx_system(&home);
     let settings = std::path::PathBuf::from(&profile.settings_file.path.display);
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
     std::fs::write(
         &settings,
-        "<?xml version=\"1.0\"?>\n<bool name=\"LegacyGamelistFileLocation\" value=\"true\" />\n",
+        format!(
+            "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"{}\" />\n<bool name=\"LegacyGamelistFileLocation\" value=\"true\" />\n",
+            roms.display()
+        ),
     )
     .unwrap();
-    let error = es_de_profile_gamelists(&profile).unwrap_err().to_string();
-    assert!(error.contains("LegacyGamelistFileLocation"), "{error}");
+    let lists = es_de_profile_gamelists(&profile).unwrap();
+    let in_folder = roms.join("psx/gamelist.xml");
+    let (_, root) = lists
+        .iter()
+        .find(|(path, _)| *path == in_folder)
+        .unwrap_or_else(|| panic!("{lists:?}"));
+    assert_eq!(root.as_deref(), Some(roms.join("psx").as_path()));
+    // ES-DE falls back to its usual list when the folder has none.
+    assert!(
+        lists
+            .iter()
+            .any(|(path, _)| *path == home.join("gamelists/psx/gamelist.xml"))
+    );
 
+    std::fs::create_dir_all(roms.join("psx")).unwrap();
+    std::fs::write(
+        &in_folder,
+        "<gameList>\n<game><path>./Played.cue</path></game>\n</gameList>\n",
+    )
+    .unwrap();
+    let references = es_de_gamelist_references(&in_folder, root.as_deref(), &DirectReader).unwrap();
+    assert!(references.references(&roms.join("psx/Played.cue")));
+    assert!(!references.references(&roms.join("psx/Other.cue")));
+
+    // A stock ES-DE: ROMDirectory left at its home-based default, resolved
+    // only for the ordinary ~/ES-DE profile.
     std::fs::write(
         &settings,
-        "<bool name=\"LegacyGamelistFileLocation\" value=\"false\" />\n",
+        "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"~/ROMs\" />\n<bool name=\"LegacyGamelistFileLocation\" value=\"true\" />\n",
     )
     .unwrap();
-    assert!(es_de_profile_gamelists(&profile).is_ok());
+    assert!(
+        es_de_profile_gamelists(&profile).is_err(),
+        "not the ~/ES-DE profile"
+    );
+    let mut native = profile.clone();
+    native.profile_kind = crate::emulator_environment::es_de::ProfileKind::Native;
+    let lists = es_de_profile_gamelists(&native).unwrap();
+    assert!(
+        lists.iter().any(|(path, _)| *path == in_folder),
+        "{lists:?}"
+    );
+
+    // The game folder cannot be worked out: no enumeration, links are kept.
+    std::fs::write(
+        &settings,
+        "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"/a\" />\n<string name=\"ROMDirectory\" value=\"/b\" />\n<bool name=\"LegacyGamelistFileLocation\" value=\"true\" />\n",
+    )
+    .unwrap();
+    match es_de_profile_gamelists(&profile) {
+        Err(error) => assert!(
+            error.to_string().contains("LegacyGamelistFileLocation"),
+            "{error}"
+        ),
+        Ok(lists) => panic!("an ambiguous game folder was accepted: {lists:?}"),
+    }
 }
