@@ -284,6 +284,70 @@ fn a_profile_saved_from_amiberrys_own_window_is_chosen_beside_its_settings_file(
     );
 }
 
+/// Amiberry 8.5 saves a profile from its own window with the Kickstart
+/// named by file name alone, looked up in `~/Amiberry/ROMs` (measured
+/// 2026-12-05: `kickstart_rom_file=kick34005.A500`). #753 acceptance at
+/// 151ae17a refused it as "needs an absolute literal path".
+#[test]
+fn a_saved_profile_naming_its_kickstart_by_file_name_finds_it_in_amiberrys_roms_folder() {
+    let lab = lab();
+    let amiberry = lab.base.join("home/Amiberry");
+    let roms = amiberry.join("ROMs");
+    fs::create_dir_all(&roms).unwrap();
+    fs::copy(&lab.rom, roms.join("kick34005.A500")).unwrap();
+    let saved = amiberry.join("Configurations/MyA500.uae");
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    let body = "config_description=\nchipset_compatible=A500\nkickstart_rom_file=kick34005.A500\ngdb_port=2345\n";
+    fs::write(&saved, body).unwrap();
+
+    let reviewed = lab.review(&saved).unwrap();
+    let rom = roms.join("kick34005.A500");
+    assert_eq!(
+        reviewed.machine.kickstart_path.as_deref(),
+        Some(rom.as_path())
+    );
+    let config = reviewed.scratch_config();
+    assert!(
+        config.contains(&format!("kickstart_rom_file={}\n", rom.display())),
+        "{config}"
+    );
+    assert!(
+        !config.contains("kickstart_rom_file=kick34005.A500"),
+        "{config}"
+    );
+
+    // A missing ROM is a Kickstart step, as for an absolute path.
+    fs::remove_file(&rom).unwrap();
+    assert!(matches!(
+        lab.review(&saved),
+        Err(AmiberryAdfRefusal::KickstartNotReady(
+            AmigaKickstartState::Missing
+        ))
+    ));
+
+    // Outside Amiberry's Configurations folder, and for anything but a
+    // plain file name, an absolute path is still required.
+    let elsewhere = lab.profile("Other.uae", body);
+    for (profile, value) in [
+        (&elsewhere, "kick34005.A500"),
+        (&saved, "../ROMs/kick34005.A500"),
+        (&saved, "~/kick34005.A500"),
+        (&saved, "$HOME/kick34005.A500"),
+    ] {
+        fs::write(
+            profile,
+            format!("chipset_compatible=A500\nkickstart_rom_file={value}\n"),
+        )
+        .unwrap();
+        let refusal = lab.review(profile).unwrap_err();
+        assert!(
+            refusal.reason().contains("absolute literal path"),
+            "{value}: {}",
+            refusal.reason()
+        );
+    }
+}
+
 #[test]
 fn a_kickstart_step_is_reported_when_no_profile_can_run() {
     let lab = lab();
