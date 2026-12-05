@@ -147,15 +147,15 @@ impl SourceCheck {
 
     /// The mount stopped answering after this file's own check (or before
     /// one was made): the card says so now, and no reader is started.
-    fn note_mount(&mut self) {
+    fn note_mount(&mut self) -> bool {
         if self.storage == Storage::Local || self.prober.is_none() {
-            return;
+            return false;
         }
         let Some(path) = self.path.as_deref() else {
-            return;
+            return false;
         };
         let Some(detail) = (self.mount_answer)(path) else {
-            return;
+            return false;
         };
         match &mut self.result {
             // The file's own refusal keeps its words; it is as current as
@@ -175,6 +175,7 @@ impl SourceCheck {
                 ));
             }
         }
+        true
     }
 
     /// Every file is treated as remote-backed and answered by `prober`.
@@ -317,9 +318,9 @@ impl SourceCheck {
         }
         // A mount remembered as not answering refuses at once: only a
         // Recheck asks it again.
-        self.note_mount();
+        let refusing = self.note_mount();
         if let Some((result, at)) = &self.result
-            && *at + FRESH_FOR_PLAY >= asked
+            && (refusing || *at + FRESH_FOR_PLAY >= asked)
         {
             return Answer::Known(result.clone());
         }
