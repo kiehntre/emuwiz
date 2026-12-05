@@ -31,12 +31,20 @@ use eframe::egui;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use std::time::{Duration, Instant};
+
 /// Shown while a check is out.
 const CHECKING_PACKAGE: &str = "Checking this package…";
-/// Leads the reason when the package's storage is not delivering.
-const STORAGE_NOT_DELIVERING: &str =
-    "The storage this package is on is not delivering it right now, so it was not opened.";
-const CHECK_FAILED: &str = "The check itself failed. Nothing was changed; check again.";
+/// The package's storage is not delivering, or the check did not come back.
+const STORAGE_NOT_RESPONDING: &str = "This package could not be opened because the drive or \
+     folder it is on is not responding. Nothing was changed.";
+const CHECK_FAILED: &str = "EmuWiz could not check this package. Nothing was changed.";
+const NOTHING_CHANGED: &str = "Nothing was changed.";
+/// Heads the technical reason, on a line of its own under the sentence.
+const DETAILS: &str = "Details";
+/// How long the panel waits for a check: the shared reader's probe deadline
+/// and grace (4.5 s) and its longest bounded read (20 s), with a little room.
+const PATIENCE: Duration = Duration::from_secs(25);
 
 pub(crate) fn is_package(path: &Path) -> bool {
     path.extension()
@@ -115,16 +123,21 @@ struct Checked {
     /// Space and install folder, measured with the check when the package
     /// can be installed.
     preview: Option<Ps3InstallPreview>,
+    /// The package was not opened: the panel's own plain sentence and the
+    /// technical reason shown under "Details", instead of the status line.
+    refusal: Option<(String, Option<String>)>,
 }
 
 impl Checked {
-    fn could_not(reason: String) -> Self {
+    fn refused(sentence: impl Into<String>, detail: Option<String>) -> Self {
+        let sentence = sentence.into();
         Self {
             ps4: false,
-            fact: Err(reason.clone()),
-            emulator: Err(reason.clone()),
-            status: Ps3PackageStatus::CouldNotBeChecked(reason),
+            fact: Err(sentence.clone()),
+            emulator: Err(sentence.clone()),
+            status: Ps3PackageStatus::CouldNotBeChecked(sentence.clone()),
             preview: None,
+            refusal: Some((sentence, detail)),
         }
     }
 }
@@ -136,14 +149,16 @@ type Probe = dyn Fn(&Path) -> ProbeResult + Send + Sync;
 /// thread only. With a `probe`, a package whose storage is not delivering
 /// is refused before anything of it is opened here.
 fn check(row: &Path, probe: Option<&Probe>) -> Checked {
-    if let Some(reason) = crate::selected_evidence_page::unavailable_link_target(row) {
-        return Checked::could_not(reason);
-    }
     if let Some(probe) = probe {
         let answer = probe(row);
         if !answer.availability.playable() {
-            return Checked::could_not(format!("{STORAGE_NOT_DELIVERING} {}", answer.detail));
+            return Checked::refused(STORAGE_NOT_RESPONDING, Some(answer.detail));
         }
+    }
+    // Storage that answers: a dead link, a refused file or a link loop is
+    // said in the same plain words as on the readiness card.
+    if let Some(reason) = crate::selected_evidence_page::plain_refusal(row) {
+        return Checked::refused(format!("{reason} {NOTHING_CHANGED}"), None);
     }
     let fact = observe(row);
     let emulator = find_emulator();
@@ -164,6 +179,7 @@ fn check(row: &Path, probe: Option<&Probe>) -> Checked {
         emulator,
         status,
         preview,
+        refusal: None,
     }
 }
 
@@ -220,6 +236,9 @@ pub(crate) struct Controller {
     generation: u64,
     /// The current question has no answer yet.
     waiting: bool,
+    /// When the current question was asked; it is given up after `patience`.
+    asked: Instant,
+    patience: Duration,
     /// What the current question's answer is for.
     then: Then,
     /// The generation the one worker is out for.
@@ -251,6 +270,8 @@ impl Controller {
             playing: None,
             generation: 0,
             waiting: false,
+            asked: Instant::now(),
+            patience: PATIENCE,
             then: Then::Show,
             in_flight: None,
             queued: false,
@@ -266,6 +287,7 @@ impl Controller {
         self.generation += 1;
         self.then = then;
         self.waiting = true;
+        self.asked = Instant::now();
         self.send_worker(repaint);
     }
 
@@ -298,8 +320,39 @@ impl Controller {
             self.in_flight = Some(generation);
         } else {
             self.waiting = false;
-            self.checked = Some(Checked::could_not(CHECK_FAILED.into()));
+            self.checked = Some(Checked::refused(
+                CHECK_FAILED,
+                Some("The check could not be started.".into()),
+            ));
         }
+    }
+
+    /// A check that has not come back within `patience` is given up: the
+    /// panel says the storage is not responding and offers Check again.
+    /// Its worker cannot be stopped (it is inside a read); it stays the one
+    /// worker out, so no other is started until it ends, and whatever it
+    /// answers then is dropped. Nothing waiting on the check is started.
+    fn give_up_if_overdue(&mut self, repaint: &egui::Context) {
+        if !self.waiting {
+            return;
+        }
+        let waited = self.asked.elapsed();
+        if waited < self.patience {
+            repaint.request_repaint_after(self.patience - waited);
+            return;
+        }
+        self.generation += 1;
+        self.waiting = false;
+        self.queued = false;
+        self.then = Then::Show;
+        self.flow = Flow::Idle;
+        self.checked = Some(Checked::refused(
+            STORAGE_NOT_RESPONDING,
+            Some(format!(
+                "The check did not come back within {} seconds.",
+                self.patience.as_secs()
+            )),
+        ));
     }
 
     /// Takes in what came back. `Some` when the current question was
@@ -311,8 +364,9 @@ impl Controller {
                 self.in_flight = None;
             }
             if generation == self.generation && self.waiting {
-                self.checked =
-                    Some(checked.unwrap_or_else(|| Checked::could_not(CHECK_FAILED.into())));
+                self.checked = Some(checked.unwrap_or_else(|| {
+                    Checked::refused(CHECK_FAILED, Some("The check stopped unexpectedly.".into()))
+                }));
                 self.waiting = false;
                 answered = Some(std::mem::take(&mut self.then));
             }
@@ -343,6 +397,7 @@ impl Controller {
         if self.path.is_none() {
             return;
         }
+        self.give_up_if_overdue(&repaint);
         match answered {
             Some(Then::InstallResult) => {
                 let installed = self
@@ -415,7 +470,18 @@ impl Controller {
                     badge
                 },
             );
-            ui.label(checked.status.sentence());
+            match &checked.refusal {
+                Some((sentence, detail)) => {
+                    ui.label(sentence);
+                    if let Some(detail) = detail {
+                        ui.small(DETAILS);
+                        ui.small(detail);
+                    }
+                }
+                None => {
+                    ui.label(checked.status.sentence());
+                }
+            }
             if let Ps3PackageStatus::Incomplete(missing) = &checked.status {
                 for item in missing {
                     ui.label(item);
@@ -682,7 +748,7 @@ mod tests {
                 .push((row.to_path_buf(), std::thread::current().id()));
             count.fetch_add(1, Ordering::SeqCst);
             let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(30));
-            Checked::could_not(format!("checked {}", row.display()))
+            Checked::refused(format!("checked {}", row.display()), None)
         });
         (
             checker,
@@ -818,12 +884,13 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), vec![package.clone()]);
         assert!(!checked.ps4, "the header was not read");
         assert_eq!(
-            checked.status,
-            Ps3PackageStatus::CouldNotBeChecked(
-                "The storage this package is on is not delivering it right now, so it was not \
-                 opened. Listed, but its data did not arrive."
-                    .into()
-            )
+            checked.refusal,
+            Some((
+                "This package could not be opened because the drive or folder it is on is not \
+                 responding. Nothing was changed."
+                    .into(),
+                Some("Listed, but its data did not arrive.".into())
+            ))
         );
         assert!(checked.preview.is_none());
         // Storage that answers is read as before.
@@ -839,20 +906,76 @@ mod tests {
     }
 
     /// A package behind a link that leads nowhere gets the same plain
-    /// sentence as the readiness card, and the probe is not even asked.
+    /// sentence as the readiness card.
     #[test]
     fn a_package_behind_a_dead_link_is_refused_in_plain_words() {
         let folder = tempfile::tempdir().unwrap();
         let link = folder.path().join("Game.pkg");
         std::os::unix::fs::symlink(folder.path().join("gone.pkg"), &link).unwrap();
-        let probe = |_: &Path| -> ProbeResult { panic!("a dead link is not probed") };
-        let checked = check(&link, Some(&probe));
+        let checked = check(&link, None);
         assert_eq!(
-            checked.status,
-            Ps3PackageStatus::CouldNotBeChecked(
-                crate::selected_evidence_page::LINK_TARGET_UNAVAILABLE.into()
-            )
+            checked.refusal,
+            Some((
+                "The drive or folder this game is on cannot be reached. The drive may not be \
+                 connected, or the folder may have been moved. Nothing was changed."
+                    .into(),
+                None
+            ))
         );
         assert!(link.is_symlink());
+    }
+
+    /// MERCURY 2026-12-05: the panel never sits on "Checking this package…"
+    /// for ever. A check that does not come back in time is given up with
+    /// the plain sentence and Check again; asking again while that worker
+    /// is still stuck starts no second worker, and its late answer is
+    /// dropped.
+    #[test]
+    fn a_check_that_never_comes_back_is_given_up_and_no_second_worker_starts() {
+        let (checker, held) = held_checker();
+        let mut controller = Controller::with_checker(checker);
+        controller.patience = Duration::from_millis(40);
+        let ctx = egui::Context::default();
+        let package = PathBuf::from("/games/ps3/Game.pkg");
+        frame(&ctx, &mut controller, Some(&package));
+        assert!(controller.waiting);
+        std::thread::sleep(Duration::from_millis(60));
+        frame(&ctx, &mut controller, Some(&package));
+        assert!(!controller.waiting);
+        let stalled = Some((
+            "This package could not be opened because the drive or folder it is on is not \
+             responding. Nothing was changed."
+                .to_string(),
+            Some("The check did not come back within 0 seconds.".to_string()),
+        ));
+        assert_eq!(controller.checked.as_ref().unwrap().refusal, stalled);
+        // Check again while the first worker is still stuck: asked, but no
+        // second worker; it is given up the same way.
+        controller.ask(Then::Show, &ctx);
+        frame(&ctx, &mut controller, Some(&package));
+        std::thread::sleep(Duration::from_millis(60));
+        frame(&ctx, &mut controller, Some(&package));
+        assert_eq!(held.started.load(Ordering::SeqCst), 1);
+        assert!(controller.in_flight.is_some());
+        assert_eq!(controller.checked.as_ref().unwrap().refusal, stalled);
+        // The stuck worker ends at last: its answer is not shown, and the
+        // next Check again gets a worker of its own.
+        held.release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while controller.in_flight.is_some() {
+            assert!(Instant::now() < deadline, "the worker never ended");
+            std::thread::sleep(Duration::from_millis(5));
+            frame(&ctx, &mut controller, Some(&package));
+        }
+        assert_eq!(controller.checked.as_ref().unwrap().refusal, stalled);
+        controller.patience = Duration::from_secs(30);
+        controller.ask(Then::Show, &ctx);
+        held.release.send(()).unwrap();
+        frames_until(&ctx, &mut controller, &package, |c| !c.waiting);
+        assert_eq!(held.started.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            controller.checked.as_ref().unwrap().refusal,
+            Some(("checked /games/ps3/Game.pkg".into(), None))
+        );
     }
 }

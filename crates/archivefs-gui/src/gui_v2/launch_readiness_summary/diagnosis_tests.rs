@@ -247,7 +247,11 @@ fn a_stale_result_offers_recheck_and_will_not_reuse_the_old_approval() {
         Some(ReadinessAction::RecheckReadiness)
     );
     let text = text_of(&summary);
-    assert!(text.contains("Recheck readiness"));
+    assert_eq!(
+        action_label(ReadinessAction::RecheckReadiness),
+        "Check again"
+    );
+    assert!(text.contains("Check again"));
     assert!(text.contains("will not reuse an old approval"));
 }
 
