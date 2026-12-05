@@ -481,13 +481,13 @@ fn an_extracted_game_folder_is_one_game_whether_plain_or_behind_a_folder_link() 
         .iter()
         .map(|archive| (archive.path.clone(), archive.kind))
         .collect();
-    rows.sort();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
     let mut expected = vec![
         (plain.clone(), ArchiveKind::GameDirectory),
         (linked_row.clone(), ArchiveKind::GameDirectory),
         (update_row.clone(), ArchiveKind::GameDirectory),
     ];
-    expected.sort();
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
     let folders: Vec<_> = rows
         .iter()
         .filter(|(_, kind)| *kind == ArchiveKind::GameDirectory)
