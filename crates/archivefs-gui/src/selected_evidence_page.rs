@@ -651,7 +651,7 @@ pub(crate) const FILE_UNAVAILABLE: &str = "This game's file cannot be reached wh
 pub(crate) const NOT_ALLOWED_TO_READ: &str = "This game's file or folder is there, but your user \
      account is not allowed to read it.";
 pub(crate) const LINK_LEADS_BACK_TO_ITSELF: &str = "This game's link leads back to itself, so \
-     there is no file behind it to open.";
+     there is no game file behind it.";
 
 /// `Some` when the game's file or folder cannot be opened for one of the
 /// reasons above. One open, on the identity worker, never on the interface
@@ -2403,7 +2403,7 @@ mod tests {
         );
         assert_eq!(
             LINK_LEADS_BACK_TO_ITSELF,
-            "This game's link leads back to itself, so there is no file behind it to open."
+            "This game's link leads back to itself, so there is no game file behind it."
         );
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
         // A link that works is not refused.

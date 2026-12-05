@@ -263,7 +263,7 @@ fn plain_check_refusal(
         reasons::NOT_ALLOWED_TO_READ => (
             ReadinessPresentationState::MediaUnreadable,
             "EmuWiz is not allowed to open this game",
-            "Allow your account to read it, then choose Check again.",
+            "Give your account permission to read it, then choose Check again.",
         ),
         reasons::LINK_LEADS_BACK_TO_ITSELF => (
             ReadinessPresentationState::Blocked,
@@ -291,7 +291,7 @@ pub(super) fn describe_check_error(summary: &mut GameReadinessSummary, error: &s
     }
     summary.headline = "EmuWiz couldn't check this game".into();
     summary.explanation = format!(
-        "The check stopped with this error: {}. Nothing was changed. Fix the cause (for example reconnect the game's drive), then recheck.",
+        "The check stopped with this error: {}. Nothing was changed. Fix the cause (for example reconnect the game's drive), then choose Check again.",
         error.trim().trim_end_matches('.')
     );
 }
@@ -1148,7 +1148,7 @@ pub(crate) fn status_label(status: ReadinessPresentationState) -> &'static str {
         ReadinessPresentationState::MediaUnreadable => "Game file unreadable",
         ReadinessPresentationState::Blocked => "Needs attention",
         ReadinessPresentationState::NotAvailable => "Not available",
-        ReadinessPresentationState::Stale => "Check again",
+        ReadinessPresentationState::Stale => "Needs checking",
     }
 }
 
@@ -2431,16 +2431,16 @@ pub(crate) mod tests {
         assert_eq!(
             refusal.explanation,
             "This game's file or folder is there, but your user account is not allowed to read \
-             it. Nothing was changed: the game's identity, details and saves are kept. Allow \
-             your account to read it, then choose Check again."
+             it. Nothing was changed: the game's identity, details and saves are kept. Give \
+             your account permission to read it, then choose Check again."
         );
         let circle = refused(reasons::LINK_LEADS_BACK_TO_ITSELF);
         assert_eq!(circle.headline, "This game's link does not lead to a game");
         assert_eq!(status_label(circle.status), "Needs attention");
         assert_eq!(
             circle.explanation,
-            "This game's link leads back to itself, so there is no file behind it to open. \
-             Nothing was changed: the game's identity, details and saves are kept. Point the \
+            "This game's link leads back to itself, so there is no game file behind it. Nothing \
+             was changed: the game's identity, details and saves are kept. Point the \
              link at the game's real file or folder, then choose Check again."
         );
         for summary in [file, refusal, circle] {
