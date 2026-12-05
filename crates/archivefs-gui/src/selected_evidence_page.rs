@@ -655,9 +655,17 @@ pub(crate) const LINK_LEADS_BACK_TO_ITSELF: &str = "This game's link leads back 
 
 /// `Some` when the game's file or folder cannot be opened for one of the
 /// reasons above. One open, on the identity worker, never on the interface
-/// thread; nothing is read. Any other failure keeps its own error.
+/// thread; nothing is read. Any other failure keeps its own error. The open
+/// never waits: a named pipe or device at the game's path opens at once
+/// (and is then refused as a special file by the checks that follow)
+/// instead of holding the worker until something writes to it.
 pub(crate) fn plain_refusal(path: &Path) -> Option<&'static str> {
-    let error = std::fs::File::open(path).err()?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let error = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .err()?;
     // ENOTCONN, EIO, ENODEV, ESTALE, EHOSTDOWN, a timeout: a mount that has
     // gone away or does not answer.
     let storage_gone = matches!(
