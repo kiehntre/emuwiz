@@ -56,6 +56,9 @@ pub struct MesenProfileDiscoveryRoots {
     pub xdg_config_home: PathBuf,
     pub explicit_configuration_roots: Vec<PathBuf>,
     pub explicit_executables: Vec<PathBuf>,
+    /// Version text per executable path. Never guessed: filled only from
+    /// still-current explicit checks recorded by
+    /// `launch::mesen_version::apply_version_evidence`.
     pub known_version_outputs: BTreeMap<PathBuf, String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

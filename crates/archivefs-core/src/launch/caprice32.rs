@@ -20,8 +20,11 @@
 //! platform identity. Media is copied into an EmuWiz-owned disposable workspace
 //! and Caprice32 receives only the scratch path plus the isolated config.
 
+mod autostart;
 #[cfg(test)]
 mod tests;
+
+pub use autostart::{Caprice32Autostart, autostart_for_dsk};
 
 use std::ffi::OsStr;
 use std::fs;
@@ -52,7 +55,34 @@ pub const CLASSIFICATION: super::native_support::NativeAdapterClassification =
 pub const PLATFORM_ID: &str = "Amstrad CPC";
 pub const DISPOSABLE_SESSION_WARNING: &str = "Temporary Caprice32 session: disk and tape changes are discarded; persistent-save sessions are not supported.";
 
+/// Which CPCEMU disk container a `.dsk` file claims to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DskContainer {
+    /// Standard container: identifier `MV - CPCEMU Disk-File\r\nDisk-Info`
+    /// in current tools, `MV - CPCEMU / 04 Feb 96 ...` and similar in older
+    /// ones. Upstream Caprice32 (like every CPCEMU reader) compares only the
+    /// `MV - CPC` prefix; the rest of the identifier is free text.
+    Standard,
+    /// Extended container, identifier `EXTENDED CPC DSK File`.
+    Extended,
+}
+
+/// The one CPCEMU container signature check shared by the setup resolver,
+/// the launch planner and the autostart reader. Only the signature: track
+/// structure is validated where it is used (autostart walks it; upstream
+/// parses it at launch).
+pub fn dsk_container(header: &[u8]) -> Option<DskContainer> {
+    if header.starts_with(b"EXTENDED CPC DSK File") {
+        Some(DskContainer::Extended)
+    } else if header.starts_with(b"MV - CPC") {
+        Some(DskContainer::Standard)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Caprice32Machine {
     Cpc464,
     Cpc664,
@@ -194,21 +224,38 @@ impl From<std::io::Error> for Caprice32Error {
     }
 }
 
+/// Frames Caprice32 emulates before it types `--autocmd`: the value its own
+/// shipped configuration uses. Without it the command is typed while the
+/// CPC is still booting and is lost (#753 acceptance: stuck at `Ready`).
+const BOOT_TIME_FRAMES: u8 = 42;
+/// The disc ROM as Caprice32's own default configuration loads it (slot 7,
+/// from `rom_path`). A config file without it starts a CPC with no disc
+/// drive firmware: `run"NAME` then waits for a cassette.
+const DISC_ROM: &str = "amsdos.rom";
+
 /// The only seed accepted by the adapter (an INI file, as Caprice32 parses it).
 /// Every default-writable location is redirected to the workspace's `state/`;
-/// the paths are relative because the process runs in the workspace.
+/// the paths are relative because the process runs in the workspace. The disc
+/// ROM is configured only for the models whose hash-bound ROM set includes it.
 pub fn isolated_config_seed(machine: Caprice32Machine) -> String {
+    let disc_rom = if machine.required_roms().contains(&DISC_ROM) {
+        format!("[rom]\nslot07={DISC_ROM}\n")
+    } else {
+        String::new()
+    };
     format!(
-        "# EmuWiz Caprice32 disposable profile V2\n\
+        "# EmuWiz Caprice32 disposable profile V3\n\
          [system]\n\
          model={}\n\
+         boot_time={BOOT_TIME_FRAMES}\n\
          [file]\n\
          snap_path=state/\n\
          cart_path=state/\n\
          dsk_path=state/\n\
          tape_path=state/\n\
          printer_file=state/printer.dat\n\
-         sdump_dir=state\n",
+         sdump_dir=state\n\
+         {disc_rom}",
         machine.model_value()
     )
 }
@@ -271,6 +318,13 @@ impl FirmwareBinding {
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.roms.iter().map(|(path, _, _)| path.as_path())
     }
+
+    /// Each bound ROM with the SHA-256 and size it had when captured.
+    pub fn roms(&self) -> impl Iterator<Item = (&Path, &[u8; 32], u64)> {
+        self.roms
+            .iter()
+            .map(|(path, digest, size)| (path.as_path(), digest, *size))
+    }
 }
 
 fn prefix(source: &SourceProvenance, count: usize) -> Result<Vec<u8>, Caprice32Error> {
@@ -286,7 +340,10 @@ fn prefix(source: &SourceProvenance, count: usize) -> Result<Vec<u8>, Caprice32E
 fn validate_media(media: &Caprice32Media, source: &SourceProvenance) -> Result<(), Caprice32Error> {
     if media.platform_evidence != LocalEvidenceStrength::Verified
         || !matches!(&media.identity, CanonicalIdentityStatus::Resolved(id)
-            if id.platform_id == PLATFORM_ID && !id.game_key.trim().is_empty())
+            if id.platform_id == PLATFORM_ID
+                && !id.game_key.trim().is_empty()
+                // RetroArch's launch-only content key is never an identity.
+                && !id.game_key.starts_with(super::unverified_media::UNVERIFIED_KEY_PREFIX))
         || media.verified_source_sha256 != source.sha256
     {
         return Err(Caprice32Error::IdentityNotVerified);
@@ -294,12 +351,9 @@ fn validate_media(media: &Caprice32Media, source: &SourceProvenance) -> Result<(
     let header = prefix(source, 64)?;
     let size = source.original_identity.size;
     let valid = match media.format {
-        // CPCEMU's two authoritative container signatures. The parser remains
-        // upstream; these are only bounded attachment guards.
-        Caprice32MediaFormat::Dsk => {
-            header.starts_with(b"MV - CPCEMU Disk-File")
-                || header.starts_with(b"EXTENDED CPC DSK File")
-        }
+        // CPCEMU's two container signatures (`dsk_container`). The parser
+        // remains upstream; these are only bounded attachment guards.
+        Caprice32MediaFormat::Dsk => dsk_container(&header).is_some(),
         // CDT is a TZX-compatible container. Platform identity must already
         // be verified because the same signature is shared with Spectrum TZX.
         Caprice32MediaFormat::Cdt => header.starts_with(b"ZXTape!\x1a"),
@@ -321,6 +375,7 @@ pub struct Caprice32Plan {
     sandbox: SandboxPlan,
     executable_binding: ExecutableBinding,
     firmware: FirmwareBinding,
+    autostart: Option<Caprice32Autostart>,
 }
 
 impl Caprice32Plan {
@@ -335,6 +390,11 @@ impl Caprice32Plan {
     }
     pub fn firmware(&self) -> &FirmwareBinding {
         &self.firmware
+    }
+    /// Command typed after reset, from the disk's own AMSDOS directory.
+    /// `None` (always for tapes): the session stops at the BASIC prompt.
+    pub fn autostart(&self) -> Option<&Caprice32Autostart> {
+        self.autostart.as_ref()
     }
     pub fn firmware_readiness(&self) -> FirmwareReadiness {
         self.firmware.readiness()
@@ -379,6 +439,9 @@ impl Caprice32Plan {
             .find(|m| m.role == MediaRole::PrimaryMedia)
             .ok_or(Caprice32Error::IsolatedProfileRequired)?;
         let mut arguments = sandbox.config_arguments();
+        if let Some(autostart) = &self.autostart {
+            arguments.push(format!("--autocmd={}", autostart.command()).into());
+        }
         arguments.push(primary.scratch_path.clone().into_os_string());
         Ok(PreparedProcessCommand {
             executable: self.profile.executable.clone(),
@@ -448,12 +511,25 @@ pub fn plan_caprice32(
     if !seed_is_exact(config, &seed)? {
         return Err(Caprice32Error::IsolatedProfileRequired);
     }
+    let autostart = match media.format {
+        Caprice32MediaFormat::Dsk => {
+            // validate_media bounded the size; the bytes read must be the
+            // verified ones, or the directory is not this game's.
+            let bytes = prefix(sources[0], sources[0].original_identity.size as usize + 1)?;
+            if <[u8; 32]>::from(Sha256::digest(&bytes)) != sources[0].sha256 {
+                return Err(Caprice32Error::IdentityNotVerified);
+            }
+            autostart_for_dsk(&bytes)
+        }
+        _ => None,
+    };
     let plan = Caprice32Plan {
         profile: profile.clone(),
         media: media.clone(),
         sandbox,
         executable_binding,
         firmware,
+        autostart,
     };
     plan.fresh(profile, media)?;
     Ok(plan)

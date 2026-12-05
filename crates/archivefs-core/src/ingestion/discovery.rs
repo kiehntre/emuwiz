@@ -1062,7 +1062,7 @@ fn discover_direct_file(
         );
     };
 
-    if matches!(extension.as_str(), "st" | "stx") {
+    if matches!(extension.as_str(), "st" | "stx" | "msa") {
         return atari_st::discover(path, source_root);
     }
     if extension == "rdb" {

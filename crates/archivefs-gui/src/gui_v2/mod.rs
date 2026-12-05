@@ -87,6 +87,7 @@ mod mod_discovery;
 mod mods;
 mod mounts_page;
 mod multi_selection;
+mod museum_card;
 mod native_workflows;
 mod needs_attention_page;
 mod netplay_preview;
@@ -108,6 +109,7 @@ mod save_editor;
 mod saved_recheck;
 mod suggest;
 pub(crate) use pad_shell::mark_secret;
+mod amiga_display;
 mod amiga_hdf_storage;
 mod optical_patch_apply;
 mod pages;
@@ -547,6 +549,8 @@ pub(super) struct App {
     setup_actions: onboarding::SetupActions,
     welcome_dismissed: bool,
     beginner_hints_enabled: bool,
+    /// Amiga display choices applied when Amiberry starts a floppy game.
+    amiga_display: archivefs_core::launch::AmigaDisplaySettings,
     doctor_platform: Option<String>,
     /// Setup & Doctor's chosen game for its launch check.
     doctor_picker: doctor_launch_check::Picker,
@@ -703,6 +707,7 @@ impl App {
             setup_actions: Default::default(),
             welcome_dismissed: false,
             beginner_hints_enabled: true,
+            amiga_display: Default::default(),
             doctor_platform: None,
             doctor_picker: Default::default(),
             guidance: guidance::GuidanceState::default(),
@@ -1398,6 +1403,7 @@ impl App {
             welcome_dismissed: self.welcome_dismissed,
             cheat_tracking_dismissed: self.saves_states.cheat_tracking_dismissed.clone(),
             beginner_hints_enabled: self.beginner_hints_enabled,
+            amiga_display: self.amiga_display,
             auto_identify: self.auto_identify.enabled,
             document_roots: self.document_preferences.roots.clone(),
             document_associations: self.document_preferences.associations.clone(),
@@ -1415,6 +1421,7 @@ impl App {
         self.saves_states.cheat_tracking_dismissed = preferences.cheat_tracking_dismissed.clone();
         self.beginner_hints_enabled = preferences.beginner_hints_enabled;
         self.auto_identify.enabled = preferences.auto_identify;
+        self.amiga_display = preferences.amiga_display;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
         self.simple.set_ui_scale(preferences.ui_scale);
         self.document_preferences.roots = preferences.document_roots.clone();

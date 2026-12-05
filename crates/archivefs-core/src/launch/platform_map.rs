@@ -115,11 +115,13 @@ pub const LAUNCH_COMPATIBILITY: &[LaunchCompatibility] = &[
     },
     // A loose CPC disk plays from a private copy through RetroArch's
     // Caprice32 core, which keeps each game's saves with its copy
-    // (`computer_play::saves_kept_with_copy`). The standalone Caprice32
-    // adapter is not wired (#348).
+    // (`computer_play::saves_kept_with_copy`). Native Caprice32 (disposable
+    // DSK/CDT sessions for catalogue-verified games, see `caprice32_setup`)
+    // is an OPT-IN route beside it (`planning::OPT_IN_STANDALONE_ADAPTERS`):
+    // it never takes Play from the working RetroArch route.
     LaunchCompatibility {
         platform_id: "Amstrad CPC",
-        standalone_adapters: &[],
+        standalone_adapters: &["caprice32"],
         retroarch_core_hints: &["cap32"],
         confidence: MappingConfidence::Exact,
     },
@@ -855,7 +857,14 @@ mod tests {
         assert!(!retroarch_platform_matches(&cap32, "ZX Spectrum"));
         let row = launch_compatibility_for_platform("Amstrad CPC").expect("reviewed row");
         assert_eq!(row.retroarch_core_hints, &["cap32"]);
-        assert!(row.standalone_adapters.is_empty());
+        // The cap32 hint stays a real launch preference; native Caprice32 is
+        // an opt-in route beside it, never the automatic one.
+        assert_eq!(retroarch_launch_core_hints("Amstrad CPC"), &["cap32"]);
+        assert_eq!(row.standalone_adapters, &["caprice32"]);
+        assert_eq!(
+            platforms_for_standalone_adapter("caprice32"),
+            vec!["Amstrad CPC"]
+        );
     }
 
     #[test]

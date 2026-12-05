@@ -14,6 +14,11 @@ use super::profile_resolution::{
     select_for_launch,
 };
 
+/// The content refusal every standalone option gets for a game Play would
+/// serve from a temporary place (a zipped cartridge, a mounted archive).
+pub(crate) const ARCHIVE_NEEDS_RETROARCH: &str =
+    "a game inside an archive launches through RetroArch only";
+
 /// What the builder reads, borrowed. The app builds one from itself; nothing
 /// here is mutated and nothing is launched.
 pub(crate) struct ReadinessSources<'a> {
@@ -285,9 +290,46 @@ impl ReadinessSources<'_> {
             );
         }
 
-        // Read-only Atari ST setup/media projection has no typed launch request.
-        // Preserve stronger/conflicting identities and keep this separate from
-        // canonical game identity, verification and the executable Plan lane.
+        // An Atari ST disk with an exact TOSEC match proving a single-medium
+        // game takes the planner lane: the identity (AtariST + AtariStTitle)
+        // comes only from that catalogue match, and Hatari is a planner
+        // candidate whose Play request re-derives it at click time.
+        let hatari_dat = matches!(
+            identity_status,
+            archivefs_core::launch::CanonicalIdentityStatus::Unknown
+        )
+        .then(|| {
+            focused.and_then(|path| {
+                crate::emulator_setup::hatari_dat::launch_inputs(
+                    path,
+                    focused_record.and_then(|r| r.mount_plan.archive.identity.platform.as_deref()),
+                )
+            })
+        })
+        .flatten();
+        if let Some(inputs) = &hatari_dat {
+            identity_status = inputs.identity.clone();
+        }
+
+        // An Amstrad CPC disk or tape with an exact TOSEC single-medium match
+        // is a catalogue-verified game. Without one, nothing changes here and
+        // RetroArch's cap32 route keeps its own labelled launch-only key.
+        if matches!(
+            identity_status,
+            archivefs_core::launch::CanonicalIdentityStatus::Unknown
+        ) && let Some(identity) = focused.and_then(|path| {
+            crate::emulator_setup::amstrad_cpc::launch_identity(
+                path,
+                focused_record.and_then(|r| r.mount_plan.archive.identity.platform.as_deref()),
+            )
+        }) {
+            identity_status = identity;
+        }
+
+        // Otherwise the local Atari ST media route (labelled unverified, its
+        // own snapshot and typed request). Preserve stronger/conflicting
+        // identities; the snapshot itself refuses when the catalogue holds
+        // evidence about this disk that is not a verified game.
         if matches!(
             identity_status,
             archivefs_core::launch::CanonicalIdentityStatus::Unknown
@@ -295,6 +337,8 @@ impl ReadinessSources<'_> {
             && (path
                 .extension()
                 .and_then(|x| x.to_str())
+                // `.msa` keeps main's route (the unverified-media lane, where
+                // RetroArch's hatari core may already play it): #753 review.
                 .is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "st" | "stx"))
                 || selected_game_identity_report.is_some_and(|r| {
                     r.platform == archivefs_core::game_identity::IdentityPlatform::AtariST
@@ -538,6 +582,7 @@ impl ReadinessSources<'_> {
                             None,
                             &|system| {
                                 crate::emulator_setup::beebjit::has_route(path, system)
+                                    || crate::emulator_setup::amiga_adf::has_route(path, system)
                                     || archivefs_core::launch::planning::retroarch_core_installed_for(
                                         system,
                                         retroarch_environment,
@@ -946,6 +991,18 @@ impl ReadinessSources<'_> {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        #[allow(unused_mut)]
+        let mut amiberry_adf_requests = amiga_adf
+            .as_ref()
+            .map(|inputs| inputs.amiberry.clone())
+            .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        #[allow(unused_mut)]
+        let mut amiberry_refusals = amiga_adf
+            .as_ref()
+            .map(|inputs| inputs.amiberry_refusals.clone())
+            .unwrap_or_default();
         let (mut amiga_adf_profiles, amiga_adf_requests, mut amiga_adf_scanned) = match amiga_adf {
             Some(inputs) => (inputs.profiles, inputs.requests, true),
             None => (Vec::new(), Vec::new(), false),
@@ -967,14 +1024,52 @@ impl ReadinessSources<'_> {
             inputs.requests
         })
         .unwrap_or_default();
+        // "Try anyway" on an unidentified ADF the unverified lane settled as
+        // Amiga (the person confirmed the system): native Amiberry beside
+        // RetroArch PUAE, bound to the file's own content key and re-derived
+        // at the click; it carries the "game not identified" warning and
+        // records nothing (owner batch #753).
+        #[cfg(target_os = "linux")]
+        let amiberry_trial_routes: Vec<(String, String)> = match (&identity_status, focused) {
+            (archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved), Some(path))
+                if identity_unverified.is_some() && resolved.platform_id == "Amiga" =>
+            {
+                crate::emulator_setup::amiga_adf::unverified_amiberry_inputs(
+                    path,
+                    &resolved.game_key,
+                )
+            }
+            _ => None,
+        }
+        .map(|(profiles, requests, refusals)| {
+            amiberry_refusals.extend(refusals);
+            amiga_adf_profiles.extend(profiles);
+            amiga_adf_scanned = true;
+            let routes = requests
+                .iter()
+                .map(|(adapter, profile, _)| (adapter.clone(), profile.clone()))
+                .collect();
+            amiberry_adf_requests.extend(requests);
+            routes
+        })
+        .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let amiberry_trial_routes: Vec<(String, String)> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let has_amiberry_adf = !amiberry_adf_requests.is_empty();
+        #[cfg(not(target_os = "linux"))]
+        let has_amiberry_adf = false;
         let amiga_whdload_context = (!amiga_whdload_requests.is_empty()
             || !amiga_adf_requests.is_empty()
-            || !amiga_ipf_zip_requests.is_empty())
-        .then_some(launch_readiness_page::AmigaWHDLoadLaunchContext {
-            requests: amiga_whdload_requests,
-            adf: amiga_adf_requests,
-            ipf_zip: amiga_ipf_zip_requests,
-        });
+            || !amiga_ipf_zip_requests.is_empty()
+            || has_amiberry_adf)
+            .then_some(launch_readiness_page::AmigaWHDLoadLaunchContext {
+                requests: amiga_whdload_requests,
+                adf: amiga_adf_requests,
+                ipf_zip: amiga_ipf_zip_requests,
+                #[cfg(target_os = "linux")]
+                amiberry_adf: amiberry_adf_requests,
+            });
         if let Some(binding) = verified_whdload_content {
             content.kind = Some(archivefs_core::launch::LaunchContentKind::Whdload(binding));
         }
@@ -1150,6 +1245,7 @@ impl ReadinessSources<'_> {
                 .chain(flycast_standalone_profiles)
                 .chain(amiga_whdload_profiles)
                 .chain(amiga_adf_profiles)
+                .chain(hatari_dat.map(|inputs| inputs.profiles).unwrap_or_default())
                 .collect();
 
         if let Some(context) = &vice_context {
@@ -1549,6 +1645,10 @@ impl ReadinessSources<'_> {
         #[cfg(target_os = "linux")]
         standalone_profiles
             .extend(crate::launch_readiness_page::atari800::standalone_profile_input());
+        // Native Caprice32: the same, from the user's own Caprice32 setup.
+        #[cfg(target_os = "linux")]
+        standalone_profiles
+            .extend(crate::launch_readiness_page::caprice32::standalone_profile_input());
         let snes9x_roots =
             archivefs_core::patch_manager::Snes9xProfileDiscoveryRoots::from_environment();
         standalone_profiles.extend(
@@ -1832,6 +1932,7 @@ impl ReadinessSources<'_> {
                     crate::emulator_setup::mesen::Selection {
                         path: path.into(),
                         identity: identity_status.clone(),
+                        verified: (self.verified_system)(path) == Some("NES"),
                     },
                 );
                 standalone_profiles.extend(snapshot.inputs());
@@ -1847,19 +1948,34 @@ impl ReadinessSources<'_> {
             &remembered,
         );
         // Only RetroArch can launch a zipped cartridge; a standalone emulator
-        // would be handed the ZIP itself, which its preflight refuses.
+        // would be handed the ZIP itself, which its preflight refuses. Mesen
+        // is the one exception, for a zipped NES cartridge: its Play extracts
+        // the member and prepares it (`launch::mesen_nes_zip`).
         if archivefs_core::launch::is_staged_provenance(&content.provenance) {
+            let mesen_zip = crate::emulator_setup::mesen::stages_zipped_nes(
+                &identity_status,
+                &content,
+                focused,
+            );
             for candidate in &mut plan.candidates {
                 if matches!(
                     candidate.target,
                     archivefs_core::launch::LaunchTarget::Standalone { .. }
-                ) {
+                ) && !(mesen_zip
+                    && matches!(
+                        candidate.target,
+                        archivefs_core::launch::LaunchTarget::Standalone {
+                            adapter_id: "mesen",
+                            ..
+                        }
+                    ))
+                {
                     candidate.readiness = archivefs_core::launch::LaunchReadiness::Blocked;
                     candidate
                         .blockers
                         .push(archivefs_core::launch::LaunchBlocker::new(
                             archivefs_core::launch::LaunchBlockerKind::ContentNotResolved,
-                            "a game inside an archive launches through RetroArch only",
+                            ARCHIVE_NEEDS_RETROARCH,
                         ));
                 }
             }
@@ -1911,11 +2027,27 @@ impl ReadinessSources<'_> {
                         adapter_id,
                         profile_id,
                         ..
-                    } => ipf_zip_routes.contains(&(*adapter_id, profile_id.as_str())),
+                    } => {
+                        ipf_zip_routes.contains(&(*adapter_id, profile_id.as_str()))
+                            || amiberry_trial_routes.iter().any(|(adapter, profile)| {
+                                adapter == adapter_id && profile == profile_id
+                            })
+                    }
                     _ => false,
                 },
             );
         }
+        // After the unverified lane's own warning step: an Amiberry try on
+        // the library-platform local route gets its "game not identified"
+        // warning here, and a refused Amiberry shows its own reason.
+        #[cfg(target_os = "linux")]
+        crate::emulator_setup::amiga_adf::warn_unidentified_tries(
+            &mut plan,
+            amiga_whdload_context
+                .as_ref()
+                .map_or(&[][..], |context| context.amiberry_adf.as_slice()),
+            &amiberry_refusals,
+        );
         if let Some(probe) = &arcade_probe {
             crate::arcade_mame_probe::apply_warnings(&mut plan, probe);
         }

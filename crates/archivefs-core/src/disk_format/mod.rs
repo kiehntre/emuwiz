@@ -47,6 +47,7 @@ use serde::Serialize;
 use crate::platform::DetectionConfidence;
 use crate::safe_read::{SafeFile, TrustedRoots, open_bounded_read};
 
+pub mod atari_msa;
 pub mod atari_st;
 pub mod atari_stx;
 pub mod crt;
@@ -169,6 +170,9 @@ pub enum DiskFormat {
     AtariStRawFloppy,
     /// The Pasti (`.stx`) preservation container.
     AtariStPasti,
+    /// The Magic Shadow Archiver (`.msa`) Atari ST disk archive: header and
+    /// track-record chain validated, track data never decompressed.
+    AtariStMsa,
     /// A structurally valid raw Famicom Disk System side image.
     FamicomDiskSystem,
     /// A CPCEMU `.dsk` container (standard or extended), recognised from its
@@ -222,6 +226,7 @@ impl DiskFormat {
             Self::Commodore1541D64 => "Commodore 1541 D64 disk image",
             Self::AtariStRawFloppy => "Atari ST raw floppy image",
             Self::AtariStPasti => "Atari ST Pasti (STX) image",
+            Self::AtariStMsa => "Atari ST MSA disk archive",
             Self::FamicomDiskSystem => "Famicom Disk System image",
             Self::CpcEmuDsk => "CPCEMU DSK disk image",
             Self::SpectrumPlus3Disk => "ZX Spectrum +3 (+3DOS) disk image",
@@ -243,7 +248,7 @@ impl DiskFormat {
         match self {
             Self::OricMfm => "Oric",
             Self::Commodore1541D64 => "Commodore disk media",
-            Self::AtariStRawFloppy | Self::AtariStPasti => "AtariST",
+            Self::AtariStRawFloppy | Self::AtariStPasti | Self::AtariStMsa => "AtariST",
             Self::FamicomDiskSystem => "NES",
             // The bare CPCEMU container narrows towards Amstrad CPC (its
             // authoring system and dominant use) without settling it - see
@@ -277,6 +282,7 @@ impl DiskFormat {
             Self::OricMfm => true,
             Self::Commodore1541D64 | Self::AtariStRawFloppy | Self::CpcEmuDsk => false,
             Self::AtariStPasti
+            | Self::AtariStMsa
             | Self::FamicomDiskSystem
             | Self::SpectrumPlus3Disk
             | Self::SpectrumTrDosDisk
@@ -741,6 +747,7 @@ pub fn inspect_disk_format(
         "d64" => Adapter::Commodore1541D64,
         "st" => Adapter::AtariStRawFloppy,
         "stx" => Adapter::AtariStPasti,
+        "msa" => Adapter::AtariStMsa,
         "fds" => Adapter::FamicomDiskSystem,
         "dsk" => Adapter::CpcEmuDsk,
         "trd" => Adapter::SpectrumTrDos,
@@ -778,6 +785,7 @@ pub fn inspect_disk_format(
         Adapter::Commodore1541D64 => d64::inspect(&mut reader, context, cancel),
         Adapter::AtariStRawFloppy => atari_st::inspect(&mut reader, context, cancel),
         Adapter::AtariStPasti => atari_stx::inspect(&mut reader, context, cancel),
+        Adapter::AtariStMsa => atari_msa::inspect(&mut reader, context, cancel),
         Adapter::FamicomDiskSystem => fds::inspect(&mut reader, context, cancel),
         Adapter::CpcEmuDsk => {
             // A shared suffix selects candidates, never a platform.
@@ -814,6 +822,7 @@ enum Adapter {
     Commodore1541D64,
     AtariStRawFloppy,
     AtariStPasti,
+    AtariStMsa,
     FamicomDiskSystem,
     CpcEmuDsk,
     SpectrumTrDos,

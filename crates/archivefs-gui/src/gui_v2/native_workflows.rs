@@ -967,6 +967,7 @@ impl NativeWorkflows {
             };
             let has_route = |system: &str| {
                 crate::emulator_setup::beebjit::has_route(path, system)
+                    || crate::emulator_setup::amiga_adf::has_route(path, system)
                     || environment.is_some_and(|environment| {
                         archivefs_core::launch::planning::retroarch_core_installed_for(
                             system,
@@ -6353,7 +6354,8 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::Play
         | ReadinessAction::PlayWithoutCheats
         | ReadinessAction::ChooseEmulator
-        | ReadinessAction::TryAnyway => Some(Route::Task {
+        | ReadinessAction::TryAnyway
+        | ReadinessAction::SetUpEmulatorOnLaunchPage => Some(Route::Task {
             section: Section::Launch,
             game: game_id,
         }),

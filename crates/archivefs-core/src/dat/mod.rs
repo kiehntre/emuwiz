@@ -86,6 +86,7 @@ pub mod rename_plan;
 pub mod rom_organisation;
 pub mod set;
 pub mod sources;
+pub mod tosec_disk_identity;
 pub mod tosec_release_pack;
 pub mod tosec_system_projection;
 pub mod trusted_dtd;

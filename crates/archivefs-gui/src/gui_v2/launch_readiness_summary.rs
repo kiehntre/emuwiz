@@ -40,6 +40,11 @@ pub(crate) enum ReadinessPresentationState {
 pub(crate) enum ReadinessAction {
     Play,
     SetUpEmulator,
+    /// "Set up emulator" for an emulator whose setup panel is on the game's
+    /// Launch page (native Atari800 and Caprice32: machine, ROMs, version
+    /// check and consent are per-emulator setup shown beside the game), so
+    /// the button opens that page instead of the Emulators section.
+    SetUpEmulatorOnLaunchPage,
     CheckFirmware,
     ReviewIdentity,
     /// Identity unresolved though the system is known: open the evidence.
@@ -328,6 +333,8 @@ fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessIn
         blocker.kind == LaunchBlockerKind::RetroArchZippedSaveLocationUnsafe
             && blocker.detail == summary.explanation
     }));
+    // The option whose findings speak for the game (see below).
+    let mut speaking: Option<&LaunchCandidate> = None;
     let mut findings = match input {
         LaunchReadinessInput::IdentityConflicting => diagnosis::single(Cause::IdentityNotConfirmed),
         // Each reason already carries its own wording and next action.
@@ -360,7 +367,10 @@ fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessIn
                         })
                     })
                     .or_else(|| plan.candidates.iter().find(|c| !c.blockers.is_empty()))
-                    .map(findings_for)
+                    .map(|candidate| {
+                        speaking = Some(candidate);
+                        findings_for(candidate)
+                    })
                     .unwrap_or_default()
             }
         }
@@ -384,7 +394,12 @@ fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessIn
         && !zipped_save_refusal
         && let Some(fix) = findings[0].fix
     {
-        summary.primary_action = Some(fix);
+        // "Set up emulator" goes where that emulator's setup is: the
+        // Launch page for Atari800 and Caprice32 (#753 defect 4).
+        summary.primary_action = Some(match (fix, speaking) {
+            (ReadinessAction::SetUpEmulator, Some(candidate)) => setup_action_for(candidate),
+            _ => fix,
+        });
     }
     summary.findings = findings;
 }
@@ -823,6 +838,28 @@ fn project_plan(
         );
     }
 
+    // A file the emulator cannot open as it is stored: say that, in the
+    // emulator's own terms, not a generic "not ready" (#753 acceptance: the
+    // Mesen card read "Game file unavailable" for a file it found).
+    if let Some(refusal) = diagnosis::findings_for(candidate)
+        .into_iter()
+        .find(|finding| finding.cause == diagnosis::Cause::FormatUnsupported)
+    {
+        return with_details(
+            base(
+                ReadinessPresentationState::Blocked,
+                refusal.title,
+                refusal.why,
+                IdentitySummary::StrongLocal,
+                source_for(candidate),
+                firmware_for(candidate),
+                emulator_for(candidate),
+                Some(refusal.fix.unwrap_or(ReadinessAction::ReviewProblem)),
+            ),
+            details,
+        );
+    }
+
     if let Some(blocker) = candidate.blockers.first() {
         let needs_emulator = matches!(
             blocker.kind,
@@ -858,7 +895,7 @@ fn project_plan(
                 firmware_for(candidate),
                 emulator_for(candidate),
                 Some(if needs_emulator {
-                    ReadinessAction::SetUpEmulator
+                    setup_action_for(candidate)
                 } else {
                     ReadinessAction::ReviewProblem
                 }),
@@ -1129,10 +1166,28 @@ pub(crate) fn status_label(status: ReadinessPresentationState) -> &'static str {
     }
 }
 
+/// Adapters whose setup panel lives on the Launch page, not in Emulators.
+const LAUNCH_PAGE_SETUP_ADAPTERS: [&str; 2] = ["atari800", "caprice32"];
+
+/// Where "Set up emulator" takes a blocked candidate: its own setup panel on
+/// the Launch page when it has one there, otherwise the Emulators section.
+fn setup_action_for(candidate: &LaunchCandidate) -> ReadinessAction {
+    match &candidate.target {
+        LaunchTarget::Standalone { adapter_id, .. }
+            if LAUNCH_PAGE_SETUP_ADAPTERS.contains(adapter_id) =>
+        {
+            ReadinessAction::SetUpEmulatorOnLaunchPage
+        }
+        _ => ReadinessAction::SetUpEmulator,
+    }
+}
+
 pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
     match action {
         ReadinessAction::Play => "Play",
-        ReadinessAction::SetUpEmulator => "Set up emulator",
+        ReadinessAction::SetUpEmulator | ReadinessAction::SetUpEmulatorOnLaunchPage => {
+            "Set up emulator"
+        }
         ReadinessAction::CheckFirmware => "Check BIOS / Firmware",
         ReadinessAction::ReviewIdentity => "Review identity",
         ReadinessAction::VerifyIdentity => "Verify identity",
@@ -2414,6 +2469,59 @@ pub(crate) mod tests {
             ReadinessFreshness::Current,
         );
         assert_eq!(summary.primary_action, Some(ReadinessAction::SetUpEmulator));
+    }
+
+    /// #753 acceptance: "Set up emulator" for a blocked native Atari800 or
+    /// Caprice32 candidate opened the Emulators section, which has no setup
+    /// for them; their setup panel is on the game's Launch page.
+    #[test]
+    fn set_up_emulator_opens_the_launch_page_where_the_atari800_and_caprice32_setup_is() {
+        for adapter_id in ["atari800", "caprice32"] {
+            let mut blocked = candidate(
+                LaunchReadiness::Blocked,
+                FirmwareReadiness::Unknown,
+                vec![LaunchBlocker {
+                    kind: LaunchBlockerKind::ProfileIneligible,
+                    detail: "setup incomplete".into(),
+                }],
+                vec![],
+                CandidatePreference::SoleEligible,
+                Some("/game.atr"),
+            );
+            blocked.target = LaunchTarget::Standalone {
+                adapter_id,
+                profile_id: "unselected".into(),
+                profile_path: None,
+            };
+            let summary = project(&plan(vec![blocked]), ReadinessFreshness::Current);
+            assert_eq!(summary.status, ReadinessPresentationState::NeedsEmulator);
+            assert_eq!(
+                summary.primary_action,
+                Some(ReadinessAction::SetUpEmulatorOnLaunchPage),
+                "{adapter_id}"
+            );
+            assert_eq!(
+                action_label(ReadinessAction::SetUpEmulatorOnLaunchPage),
+                "Set up emulator"
+            );
+            assert_eq!(
+                crate::gui_v2::native_workflows::route_for_action(
+                    ReadinessAction::SetUpEmulatorOnLaunchPage,
+                    7
+                ),
+                Some(crate::gui_v2::routes::Route::Task {
+                    section: crate::gui_v2::routes::Section::Launch,
+                    game: 7,
+                })
+            );
+        }
+        // Every other emulator's setup stays in the Emulators section.
+        assert_eq!(
+            crate::gui_v2::native_workflows::route_for_action(ReadinessAction::SetUpEmulator, 7),
+            Some(crate::gui_v2::routes::Route::Section(
+                crate::gui_v2::routes::Section::Emulators
+            ))
+        );
     }
 
     /// The card's identity line is the page's identity wording. The launch

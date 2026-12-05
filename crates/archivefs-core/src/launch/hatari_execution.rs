@@ -324,6 +324,17 @@ fn authorised_media_sha256(identity: &CanonicalIdentityStatus) -> Option<String>
         _ => None,
     }
 }
+/// The DAT digest `(algorithm, hex)` a catalogue-verified identity names,
+/// e.g. `tosec-st-sha1:<hex>` -> `("sha1", "<hex>")`.
+fn authorised_dat_digest(identity: &CanonicalIdentityStatus) -> Option<(String, String)> {
+    let CanonicalIdentityStatus::Resolved(value) = identity else {
+        return None;
+    };
+    let rest = value.game_key.strip_prefix("tosec-st-")?;
+    let (algorithm, hex) = rest.split_once(':')?;
+    Some((algorithm.to_string(), hex.to_string()))
+}
+
 pub fn preflight_and_launch_hatari(
     request: &HatariLaunchRequest,
     roots: &HatariProfileDiscoveryRoots,
@@ -335,12 +346,16 @@ pub fn preflight_and_launch_hatari(
         HatariLaunchExecutionError::Spawn(std::io::Error::other(error.to_string()))
     })?;
     let expected = authorised_media_sha256(identity);
+    let dat_digest = authorised_dat_digest(identity);
     let saves_root = data_dir.join("hatari-saves");
     spawn_hatari_session(
         &command,
         &data_dir.join("hatari-sessions"),
         &crate::launch::hatari_session::SessionOptions {
             expected_sha256: expected.as_deref(),
+            expected_dat_digest: dat_digest
+                .as_ref()
+                .map(|(algorithm, hex)| (algorithm.as_str(), hex.as_str())),
             saves_root: Some(&saves_root),
             hardware: crate::launch::hatari_session::read_hardware_arguments(
                 &request.expected_config_path,
