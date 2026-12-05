@@ -28,7 +28,9 @@ use super::{
     ARCHIVE_SELECT, ArchiveFsError, Database, PersistedArchive, Result, db_error, now_utc_string,
     persisted_archive_from_row,
 };
-use crate::launch::installed_game::{InstalledGameIdentity, InstalledGameRecord, InstallerKind};
+use crate::launch::installed_game::{
+    InstalledFolderReport, InstalledGameIdentity, InstalledGameRecord, InstallerKind,
+};
 
 /// The stored `archive_kind` of an installed game's Library row.
 pub const INSTALLED_GAME_ARCHIVE_KIND: &str = "installed_game";
@@ -96,6 +98,13 @@ pub struct InstalledGameRow {
 pub enum InstalledInventory<'a> {
     /// The inventory was read: exactly these games are installed there.
     Read(&'a [InstalledGameRecord]),
+    /// The inventory was read in part: these games are installed, and a
+    /// game that is not among them is taken to be gone only when its stable
+    /// ID is not in `not_judged`; with `not_judged` absent, never.
+    Partial {
+        installed: &'a [InstalledGameRecord],
+        not_judged: Option<&'a [String]>,
+    },
     /// The inventory could not be read (the profile or its disk is away).
     /// This says nothing about what is installed.
     CouldNotBeRead,
@@ -272,7 +281,7 @@ impl Database {
                 install_root.display()
             )));
         }
-        let records = match inventory {
+        let (records, not_judged) = match inventory {
             InstalledInventory::CouldNotBeRead => {
                 if let Some((source_id, _)) = source {
                     outcome.could_not_be_checked = tx
@@ -291,7 +300,11 @@ impl Database {
                 })?;
                 return Ok(outcome);
             }
-            InstalledInventory::Read(records) => records,
+            InstalledInventory::Read(records) => (records, Some(&[] as &[String])),
+            InstalledInventory::Partial {
+                installed,
+                not_judged,
+            } => (installed, not_judged),
         };
         let source_id = match source {
             Some((id, _)) => id,
@@ -423,35 +436,110 @@ impl Database {
             listed.insert(archive_id);
         }
         // The inventory was read, and these are not in it any more.
-        let known: Vec<i64> = {
+        let known: Vec<(i64, String, String)> = {
             let mut statement = tx
                 .prepare(
-                    "SELECT g.archive_id FROM installed_games g, archives a \
+                    "SELECT g.archive_id, g.stable_id, g.last_check \
+                     FROM installed_games g, archives a \
                      WHERE a.id = g.archive_id AND a.source_folder_id = ?1 \
                        AND g.last_check <> 'not_installed'",
                 )
                 .map_err(|error| db_error("failed to prepare known installed games", error))?;
             statement
-                .query_map([source_id], |row| row.get(0))
+                .query_map([source_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
                 .map_err(|error| db_error("failed to query known installed games", error))?
                 .collect::<rusqlite::Result<_>>()
                 .map_err(|error| db_error("failed to read known installed games", error))?
         };
-        for archive_id in known {
+        for (archive_id, stable_id, last_check) in known {
             if listed.contains(&archive_id) {
                 continue;
             }
+            // Gone only when the listing could judge it; otherwise the
+            // entry stays, as "could not be checked".
+            let judged = not_judged.is_some_and(|ids| !ids.contains(&stable_id));
+            let check = if judged {
+                outcome.no_longer_installed += 1;
+                InstalledCheck::NotInstalled
+            } else if last_check == InstalledCheck::Installed.stored() {
+                outcome.could_not_be_checked += 1;
+                InstalledCheck::CouldNotBeChecked
+            } else {
+                continue;
+            };
             tx.execute(
                 "UPDATE installed_games SET last_check = ?2, last_check_at = ?3 \
                  WHERE archive_id = ?1",
-                params![archive_id, InstalledCheck::NotInstalled.stored(), now],
+                params![archive_id, check.stored(), now],
             )
-            .map_err(|error| db_error("failed to record an uninstalled game", error))?;
-            outcome.no_longer_installed += 1;
+            .map_err(|error| db_error("failed to record an installed game's check", error))?;
         }
         tx.commit()
             .map_err(|error| db_error("failed to commit the installed games update", error))?;
         Ok(outcome)
+    }
+
+    /// The folders of every installer whose games the Library knows.
+    pub fn installed_game_roots(&self) -> Result<Vec<PathBuf>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT path FROM source_folders WHERE source_role = ?1 ORDER BY id")
+            .map_err(|error| db_error("failed to prepare installed game folders", error))?;
+        let rows = statement
+            .query_map([INSTALLED_GAMES_SOURCE_ROLE], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .map_err(|error| db_error("failed to query installed game folders", error))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| db_error("failed to read installed game folders", error))?;
+        Ok(rows
+            .into_iter()
+            .map(|path| PathBuf::from(std::ffi::OsString::from_vec(path)))
+            .collect())
+    }
+
+    /// One whole look at an installer's game folders, as
+    /// [`Self::sync_installed_games`] for each. A folder the Library knows
+    /// that this look did not reach (its profile or disk is away, or the
+    /// installer is no longer found) is treated as unreadable: its entries
+    /// stay, as "could not be checked".
+    pub fn sync_installed_game_folders(
+        &mut self,
+        installer: InstallerKind,
+        folders: &[InstalledFolderReport],
+    ) -> Result<InstalledSyncOutcome> {
+        let mut total = InstalledSyncOutcome::default();
+        let mut add = |outcome: InstalledSyncOutcome| {
+            total.added += outcome.added;
+            total.refreshed += outcome.refreshed;
+            total.no_longer_installed += outcome.no_longer_installed;
+            total.could_not_be_checked += outcome.could_not_be_checked;
+        };
+        for folder in folders {
+            let inventory = if !folder.listed {
+                InstalledInventory::CouldNotBeRead
+            } else if folder.complete && folder.not_judged.is_empty() {
+                InstalledInventory::Read(&folder.records)
+            } else {
+                InstalledInventory::Partial {
+                    installed: &folder.records,
+                    not_judged: folder.complete.then_some(&folder.not_judged[..]),
+                }
+            };
+            add(self.sync_installed_games(&folder.install_root, installer, inventory)?);
+        }
+        for root in self.installed_game_roots()? {
+            if !folders.iter().any(|folder| folder.install_root == root) {
+                add(self.sync_installed_games(
+                    &root,
+                    installer,
+                    InstalledInventory::CouldNotBeRead,
+                )?);
+            }
+        }
+        Ok(total)
     }
 
     /// "Remove from EmuWiz" (`hidden` true) and "Show again" (`hidden`

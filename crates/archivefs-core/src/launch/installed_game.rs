@@ -60,3 +60,21 @@ pub struct InstalledGameRecord {
     /// `Err` is the plain reason it cannot be started.
     pub startable: Result<(), String>,
 }
+
+/// What one installer's game folder was found to hold, as the Library is
+/// told about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledFolderReport {
+    /// The folder the installer keeps its games in (for RPCS3,
+    /// `<dev_hdd0>/game`).
+    pub install_root: PathBuf,
+    /// The folder was there and could be listed. When false, nothing is
+    /// known: no game is added and none is taken to be gone.
+    pub listed: bool,
+    /// Every folder in it was looked at. When false, a game that is not in
+    /// `records` is not taken to be gone.
+    pub complete: bool,
+    pub records: Vec<InstalledGameRecord>,
+    /// Stable IDs (folder names) that are there but could not be judged.
+    pub not_judged: Vec<String>,
+}

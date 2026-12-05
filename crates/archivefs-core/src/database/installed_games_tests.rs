@@ -222,8 +222,23 @@ fn a_full_rescan_and_a_restart_keep_installed_rows_and_their_identity() {
     let scanned = database.load_archives().unwrap();
     assert_eq!(scanned.len(), 2);
     assert!(scanned.iter().all(|row| !row.is_installed_game()));
-    // The installer's folder never became a source folder.
-    assert_eq!(database.list_source_folders().unwrap().len(), 1);
+    // The installer's folder never became a source folder, and neither
+    // full scan was given it: it has no scan on record and is still outside
+    // the configuration.
+    let sources = database.list_source_folders().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].path, games);
+    let (scanned_at, outside_configuration): (Option<String>, bool) = database
+        .connection
+        .query_row(
+            "SELECT last_scan_at, removed_from_config_at IS NOT NULL \
+             FROM source_folders WHERE source_role = ?1",
+            [INSTALLED_GAMES_SOURCE_ROLE],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(scanned_at, None);
+    assert!(outside_configuration);
     // Nothing in the installation was written, renamed or removed.
     assert_eq!(snapshot(&install_root), before_files);
 }
@@ -351,6 +366,31 @@ fn remove_from_emuwiz_hides_by_identity_survives_rescans_and_show_again_restores
 }
 
 #[test]
+fn registering_the_configured_folders_never_returns_or_revives_the_installers_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut database = open(&dir.path().join("library.sqlite3"));
+    sync(&mut database, &[game("NPEB00747", "A Game")]);
+    let folder = dir.path().join("games");
+    fs::create_dir_all(&folder).unwrap();
+    // What every scan does first, twice over.
+    for _ in 0..2 {
+        let registered = database
+            .register_source_folders(std::slice::from_ref(&folder))
+            .unwrap();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].path, folder);
+    }
+    let listed = database.list_source_folders().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, folder);
+    // The installer's folder is still known, still outside the configuration.
+    let installers = database.installed_game_source_ids().unwrap();
+    assert_eq!(installers.len(), 1);
+    assert_ne!(installers[0], listed[0].id);
+    assert_eq!(library_titles(&database), ["A Game"]);
+}
+
+#[test]
 fn one_of_the_players_own_game_folders_is_never_listed_as_an_installation() {
     let dir = tempfile::tempdir().unwrap();
     let mut database = open(&dir.path().join("library.sqlite3"));
@@ -443,5 +483,75 @@ fn every_selection_of_library_rows_in_core_was_reviewed_for_installed_games() {
         "a statement that selects Library rows was added or removed: make sure it cannot plan \
          a change to an installed game (select by id or scanned source, or exclude \
          archive_kind 'installed_game'), then update REVIEWED_ROW_SELECTIONS"
+    );
+}
+
+fn report(
+    listed: bool,
+    complete: bool,
+    titles: &[&str],
+    not_judged: &[&str],
+) -> InstalledFolderReport {
+    InstalledFolderReport {
+        install_root: ROOT.into(),
+        listed,
+        complete,
+        records: titles.iter().map(|id| game(id, id)).collect(),
+        not_judged: not_judged.iter().map(|id| (*id).to_string()).collect(),
+    }
+}
+
+fn check_of(database: &Database, title_id: &str) -> InstalledCheck {
+    row_of(database, title_id).last_check
+}
+
+#[test]
+fn a_game_is_taken_to_be_gone_only_when_the_listing_could_judge_it() {
+    use InstalledCheck::{CouldNotBeChecked, Installed, NotInstalled};
+    let dir = tempfile::tempdir().unwrap();
+    let mut database = open(&dir.path().join("library.sqlite3"));
+    let all = ["NPEB00001", "NPEB00002", "NPEB00003"];
+    let look = |database: &mut Database, folders: &[InstalledFolderReport]| {
+        database
+            .sync_installed_game_folders(InstallerKind::Rpcs3, folders)
+            .unwrap()
+    };
+    assert_eq!(
+        look(&mut database, &[report(true, true, &all, &[])]).added,
+        3
+    );
+    // The folder could not be listed at all: nothing is said.
+    let outcome = look(&mut database, &[report(false, true, &[], &[])]);
+    assert_eq!(outcome.could_not_be_checked, 3);
+    assert_eq!(outcome.no_longer_installed, 0);
+    assert_eq!(library_titles(&database).len(), 3);
+    look(&mut database, &[report(true, true, &all, &[])]);
+    // The look did not reach the folder (RPCS3 or its disk not found).
+    let outcome = look(&mut database, &[]);
+    assert_eq!(outcome.could_not_be_checked, 3);
+    assert_eq!(library_titles(&database).len(), 3);
+    look(&mut database, &[report(true, true, &all, &[])]);
+    // One game's folder is there but could not be read; another is gone.
+    let outcome = look(
+        &mut database,
+        &[report(true, true, &["NPEB00001"], &["NPEB00002", "$locks"])],
+    );
+    assert_eq!(outcome.could_not_be_checked, 1);
+    assert_eq!(outcome.no_longer_installed, 1);
+    assert_eq!(check_of(&database, "NPEB00001"), Installed);
+    assert_eq!(check_of(&database, "NPEB00002"), CouldNotBeChecked);
+    assert_eq!(check_of(&database, "NPEB00003"), NotInstalled);
+    look(&mut database, &[report(true, true, &all, &[])]);
+    // The listing stopped early: a game it did not reach is not gone.
+    let outcome = look(&mut database, &[report(true, false, &["NPEB00001"], &[])]);
+    assert_eq!(outcome.no_longer_installed, 0);
+    assert_eq!(check_of(&database, "NPEB00002"), CouldNotBeChecked);
+    assert_eq!(check_of(&database, "NPEB00003"), CouldNotBeChecked);
+    assert_eq!(library_titles(&database).len(), 3);
+    // Every row kept its identity throughout.
+    assert_eq!(database.installed_game_rows().unwrap().len(), 3);
+    assert_eq!(
+        database.installed_game_roots().unwrap(),
+        [PathBuf::from(ROOT)]
     );
 }

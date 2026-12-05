@@ -223,6 +223,19 @@ fn folders_that_are_not_titles_are_skipped_by_rule_and_named() {
     assert!(skipped("NPEB00002").contains("does not state a title ID"));
     assert!(skipped("--help").contains("folder name"));
     assert_eq!(inventory.skipped.len(), 5, "{:?}", inventory.skipped);
+    // What the Library is told: the folder was listed in full, and the
+    // folders that are there but are not titles are named, not judged.
+    let report = inventory.library_report(&hdd);
+    assert_eq!(report.install_root, hdd.join("game"));
+    assert!(report.listed && report.complete);
+    assert!(report.not_judged.contains(&"NPEB00001".to_string()));
+    assert_eq!(report.not_judged.len(), 5);
+    // A folder that is not there was not listed: nothing is known.
+    assert!(
+        !installed_ps3_titles(&dir.path().join("absent"))
+            .library_report(&dir.path().join("absent"))
+            .listed
+    );
     // No install folder at all is an empty inventory, not an error.
     assert_eq!(
         installed_ps3_titles(&dir.path().join("absent")),

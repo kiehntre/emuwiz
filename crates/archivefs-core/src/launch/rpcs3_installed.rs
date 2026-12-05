@@ -160,6 +160,38 @@ pub struct Ps3InstalledInventory {
     pub skipped: Vec<String>,
     /// The listing stopped at [`MAX_INSTALLED_PS3_FOLDERS`].
     pub capped: bool,
+    /// The install folder itself was there and could be listed. When it is
+    /// false nothing is known about what is installed: an empty inventory
+    /// then is no evidence that a game was removed.
+    pub listed: bool,
+}
+
+impl Ps3InstalledInventory {
+    /// This install folder as the Library is told about it: the games that
+    /// can be played, and exactly what the listing could not judge.
+    pub fn library_report(
+        &self,
+        dev_hdd0: &Path,
+    ) -> crate::launch::installed_game::InstalledFolderReport {
+        crate::launch::installed_game::InstalledFolderReport {
+            install_root: dev_hdd0.join("game"),
+            listed: self.listed,
+            complete: !self.capped,
+            records: self
+                .titles
+                .iter()
+                .filter_map(InstalledPs3Title::record)
+                .collect(),
+            // A folder that is there but could not be listed as a title
+            // says nothing about the game of that name.
+            not_judged: self
+                .skipped
+                .iter()
+                .filter_map(|line| line.split_once(": "))
+                .map(|(name, _)| name.to_string())
+                .collect(),
+        }
+    }
 }
 
 /// A title ID as a `PARAM.SFO` states it: nine capital letters and digits
@@ -290,6 +322,7 @@ pub fn installed_ps3_titles(dev_hdd0: &Path) -> Ps3InstalledInventory {
     let Ok(listing) = fs::read_dir(dev_hdd0.join("game")) else {
         return inventory;
     };
+    inventory.listed = true;
     let mut names = Vec::new();
     for entry in listing.flatten() {
         if names.len() >= MAX_INSTALLED_PS3_FOLDERS {
