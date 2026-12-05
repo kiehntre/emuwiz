@@ -124,6 +124,12 @@ pub(super) fn native_installation(program_sha256: &str) -> String {
     format!("native:{program_sha256}")
 }
 
+/// The record key of an installed Flatpak RetroArch whose program (what its
+/// sandbox runs) has these bytes.
+pub(super) fn flatpak_installation(program_sha256: &str) -> String {
+    format!("flatpak:{program_sha256}")
+}
+
 /// Starts the installation in a disposable folder with [`PROBE_SETTINGS`]
 /// and reads RetroArch's own rewrite of them.
 pub(super) fn measure(installation: &Installation) -> Result<Defaults, String> {

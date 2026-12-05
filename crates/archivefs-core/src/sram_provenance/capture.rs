@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    emulator_environment::retroarch::ProfileKind,
+    emulator_environment::retroarch::{FLATPAK_APP_ID, ProfileKind, ProfileRef, ProfileScope},
     launch::{
         RetroArchCommand,
         process_spawn::{self, PreparedProcessCommand, ProcessExitReport, WatchedProcess},
@@ -12,10 +12,7 @@ use std::{
     io::Write,
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::{
-            fs::{FileExt, OpenOptionsExt, PermissionsExt},
-            net::UnixStream,
-        },
+        unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
     },
     sync::{
         Arc,
@@ -219,6 +216,9 @@ struct Prepared {
     /// The launch's own kind of core, which the scope is found for again
     /// at the end.
     core_stem: String,
+    /// The launch's own RetroArch profile, whose scope is found again at the
+    /// end.
+    profile: ProfileRef,
 }
 impl Prepared {
     fn new(
@@ -234,13 +234,23 @@ impl Prepared {
                 "Existing dynamic-loader overrides prevent trusted SRAM observation".into(),
             );
         }
+        let flatpak = command.selection.profile.profile_kind == ProfileKind::Flatpak;
+        // Play with cheats needs a native RetroArch (refused before this for
+        // a Flatpak); never observed through a sandbox.
+        if flatpak && cheats.is_some() {
+            return Err(UNSUPPORTED_LAUNCH.into());
+        }
         // A launch may measure the installation's own settings values.
         let (scope, defaults) = discover_scope(
             command.selection.profile,
             Some(&command.selection.core_stem),
             true,
         )?;
-        let launch_config = launch_settings(&command.arguments, &scope, cheats)?;
+        let launch_config = launch_settings(
+            retroarch_arguments(command.selection.profile, &command.arguments)?,
+            &scope,
+            cheats,
+        )?;
         // A game reached through a library link is identified through the
         // library's own link roots (AUTODAT's scan_links), which this build
         // does not have yet: until then it is not tracked, and says so.
@@ -285,12 +295,21 @@ impl Prepared {
         if cheats.is_some_and(|a| !a.game_sha256.eq_ignore_ascii_case(&cartridge.sha256)) {
             return Err("The cheat run's attestation names another game".into());
         }
-        let (executable, exe) = object(&command.executable)?;
+        // What runs: the native executable started, or the installed program
+        // a Flatpak sandbox runs (`flatpak` itself only starts it).
+        let (executable, exe) = if flatpak {
+            program_object(&scope.selected_executable)?
+        } else {
+            object(&command.executable)?
+        };
         let (core, library_file) = object(&command.selection.core_library)?;
         if scope.selected_executable != executable.path || scope.selected_core != core.path {
             return Err(
                 "Selected native installation/core changed during capture preparation".into(),
             );
+        }
+        if flatpak {
+            sandbox_sees_the_same_paths(&scope, &command.arguments)?;
         }
         let ctx = Context {
             cartridge,
@@ -411,6 +430,7 @@ impl Prepared {
             launch_home,
             defaults,
             core_stem: command.selection.core_stem.clone(),
+            profile: command.selection.profile,
             store,
             session,
             lease,
@@ -468,16 +488,7 @@ impl Prepared {
                 self.launch_home.as_deref(),
                 self.defaults.as_ref(),
             )?;
-            if discover_scope(
-                crate::emulator_environment::retroarch::ProfileRef {
-                    profile_kind: ProfileKind::Native,
-                    scope: crate::emulator_environment::retroarch::ProfileScope::User,
-                },
-                Some(&self.core_stem),
-                false,
-            )?
-            .0 != self.ctx.scope
-            {
+            if discover_scope(self.profile, Some(&self.core_stem), false)?.0 != self.ctx.scope {
                 return Err("Selected save configuration scope changed".into());
             }
             if let Some(attestation) = &self.cheats {
@@ -919,6 +930,89 @@ pub(super) fn cheat_tracking(
     })
 }
 
+/// The arguments RetroArch itself receives: all of them for a native
+/// launch; for a Flatpak launch those after `run [--filesystem=...]
+/// org.libretro.RetroArch`, the only shape EmuWiz plans (anything else is
+/// refused).
+pub(super) fn retroarch_arguments(
+    profile: ProfileRef,
+    arguments: &[OsString],
+) -> Result<&[OsString], String> {
+    if profile.profile_kind != ProfileKind::Flatpak {
+        return Ok(arguments);
+    }
+    let (_, rest) = flatpak_options(arguments)?;
+    Ok(rest)
+}
+
+/// A planned `flatpak run` command split into its `--filesystem=` options
+/// (`:ro` kept) and what follows the application id.
+fn flatpak_options(arguments: &[OsString]) -> Result<(Vec<&str>, &[OsString]), String> {
+    let refused = || "The Flatpak RetroArch command is not the one EmuWiz planned".to_string();
+    let at = arguments
+        .iter()
+        .position(|a| a == FLATPAK_APP_ID)
+        .ok_or_else(refused)?;
+    if arguments.first().is_none_or(|first| first != "run") {
+        return Err(refused());
+    }
+    let options = arguments[1..at]
+        .iter()
+        .map(|o| {
+            o.to_str()
+                .and_then(|t| t.strip_prefix("--filesystem="))
+                .ok_or_else(refused)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((options, &arguments[at + 1..]))
+}
+
+/// A Flatpak RetroArch sees its own data folder (`~/.var/app/<app id>`, the
+/// one holding its settings) and the folders its command grants at the same
+/// paths as the host. The observer compares the paths RetroArch opens with
+/// the settings file, save folder and core proved here, so each must be one
+/// of those: the settings inside the data folder, the core inside it or a
+/// granted folder, the save folder inside it or a folder granted read-write.
+pub(super) fn sandbox_sees_the_same_paths(
+    scope: &Scope,
+    arguments: &[OsString],
+) -> Result<(), String> {
+    let settings = &scope.configuration.path;
+    let data = settings
+        .ancestors()
+        .nth(3)
+        .filter(|data| {
+            settings.ends_with(
+                Path::new(".var/app")
+                    .join(FLATPAK_APP_ID)
+                    .join("config/retroarch/retroarch.cfg"),
+            ) && data.ends_with(Path::new(".var/app").join(FLATPAK_APP_ID))
+        })
+        .ok_or("The Flatpak RetroArch's settings are not in its own data folder")?;
+    let (options, _) = flatpak_options(arguments)?;
+    let granted = |path: &Path, writable: bool| {
+        options.iter().any(|option| {
+            let (folder, read_only) = match option.strip_suffix(":ro") {
+                Some(folder) => (folder, true),
+                None => (*option, false),
+            };
+            path.starts_with(folder) && (!writable || !read_only)
+        })
+    };
+    if !scope.selected_core.starts_with(data) && !granted(&scope.selected_core, false) {
+        return Err(
+            "The Flatpak RetroArch's core is not at the same place inside its sandbox".into(),
+        );
+    }
+    if !scope.saves.starts_with(data) && !granted(&scope.saves, true) {
+        return Err(
+            "The Flatpak RetroArch's save folder is not at the same place inside its sandbox"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Why observation does not apply to a launch at all, as opposed to failing.
 const UNSUPPORTED_LAUNCH: &str = "Automatic SRAM observation is not supported for this launch";
 
@@ -950,17 +1044,18 @@ pub(super) const TRACKED: &[(&str, &[&str])] = &[
     ("genesis_plus_gx", &["MegaDrive"]),
 ];
 
-/// Native RetroArch in the person's own profile, with a core and system
-/// listed in [`TRACKED`]: the only launches observed.
+/// Native RetroArch, or the user's own Flatpak RetroArch, in the person's own
+/// profile, with a core and system listed in [`TRACKED`]: the only launches
+/// observed.
 #[must_use]
 pub(super) fn observation_applies(
     kind: ProfileKind,
-    scope: crate::emulator_environment::retroarch::ProfileScope,
+    scope: ProfileScope,
     core_stem: &str,
     platform_id: &str,
 ) -> bool {
-    kind == ProfileKind::Native
-        && scope == crate::emulator_environment::retroarch::ProfileScope::User
+    matches!(kind, ProfileKind::Native | ProfileKind::Flatpak)
+        && scope == ProfileScope::User
         && TRACKED
             .iter()
             .any(|(core, platforms)| *core == core_stem && platforms.contains(&platform_id))
@@ -998,7 +1093,13 @@ pub(crate) fn prepare_attested(
                 Some(CheatTracking::Failed(why) | CheatTracking::Unsupported(why)) => why.clone(),
                 _ => reason,
             });
-            let unobserved = if command.selection.profile.profile_kind == ProfileKind::Native {
+            // Every launch of an installation that can be observed keeps the
+            // session coordination, observed or not.
+            let unobserved = if matches!(
+                command.selection.profile.profile_kind,
+                ProfileKind::Native | ProfileKind::Flatpak
+            ) && command.selection.profile.scope == ProfileScope::User
+            {
                 let result = (|| -> Result<_, String> {
                     let store = store::Store::open(&catalogue_root()?, true)?;
                     let lease = Lease::register(&store.root, &store::session_id()?)?;
@@ -1077,7 +1178,7 @@ fn spawn_observed(
     prepared: &PreparedProcessCommand,
     capture: process_spawn::OutputCapture,
 ) -> std::io::Result<(WatchedProcess, bool)> {
-    let (parent, child) = UnixStream::pair()?;
+    let (parent, child) = protocol::observer_pair()?;
     let child: File = OwnedFd::from(child).into();
     let mut cookie = 0u64;
     let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
@@ -1121,6 +1222,44 @@ fn spawn_observed(
             observation.ctx.core.path.clone().into_os_string(),
         ),
     ];
+    // A Flatpak RetroArch gets the observer through `flatpak run` options:
+    // its variables as `--env=` (`flatpak` itself is started without them,
+    // so the observer never loads into it) and the observer's own folder
+    // shown read-only. Messages then come from a descendant in its sandbox.
+    let flatpak = observation.profile.profile_kind == ProfileKind::Flatpak;
+    let (environment, sandboxed, launcher) = if flatpak {
+        let folder = observation
+            .library
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        match crate::launch::retroarch_command::flatpak_arguments_with_observer(
+            &prepared.arguments,
+            &folder,
+            &environment,
+        ) {
+            Ok(arguments) => (
+                Vec::new(),
+                Some(PreparedProcessCommand {
+                    executable: prepared.executable.clone(),
+                    arguments,
+                    working_directory: prepared.working_directory.clone(),
+                }),
+                protocol::Launcher::Sandboxed,
+            ),
+            Err(why) => {
+                super::diagnostic(format!(
+                    "The Flatpak RetroArch cannot be observed ({why}); automatic SRAM capture disabled"
+                ));
+                let Prepared { store, lease, .. } = observation;
+                return spawn_unobserved(Some((store, lease)), prepared, capture)
+                    .map(|watched| (watched, false));
+            }
+        }
+    } else {
+        (environment, None, protocol::Launcher::Direct)
+    };
+    let prepared = sandboxed.as_ref().unwrap_or(prepared);
     let pid = Arc::new(AtomicU32::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let (send, receive) = std::sync::mpsc::channel();
@@ -1140,6 +1279,7 @@ fn spawn_observed(
                 eligible,
                 reader_pid,
                 reader_stop,
+                launcher,
             );
             let _ = send.send(result);
         })?;
@@ -1190,6 +1330,7 @@ fn spawn_unobserved(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
 
     // Other libtest threads can fork between a local close and the next lease
     // registration. CLOEXEC closes those accidental copies only at exec. Run
