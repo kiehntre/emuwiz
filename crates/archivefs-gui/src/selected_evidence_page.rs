@@ -639,6 +639,46 @@ pub(crate) fn gather_selected_evidence(
     gather_selected_evidence_with_platform(path, None, no_intro_source)
 }
 
+/// Why a game cannot be checked, in plain words. Each is the whole error
+/// message of the identity pass, so the readiness card (and the PS3 package
+/// panel) can show it as it is instead of a raw "could not open <path>".
+/// A place that cannot be reached is never called missing or deleted.
+pub(crate) const LINK_TARGET_UNAVAILABLE: &str = "The drive or folder this game is on cannot be \
+     reached. The drive may not be connected, or the folder may have been moved.";
+/// No link is involved and nothing answers at the game's own path.
+pub(crate) const FILE_UNAVAILABLE: &str = "This game's file cannot be reached where EmuWiz last \
+     saw it. The drive may not be connected, or the file may have been moved or renamed.";
+pub(crate) const NOT_ALLOWED_TO_READ: &str = "This game's file or folder is there, but your user \
+     account is not allowed to read it.";
+pub(crate) const LINK_LEADS_BACK_TO_ITSELF: &str = "This game's link leads back to itself, so \
+     there is no game file behind it.";
+
+/// `Some` when the game's file or folder cannot be opened for one of the
+/// reasons above. One open, on the identity worker, never on the interface
+/// thread; nothing is read. Any other failure keeps its own error.
+pub(crate) fn plain_refusal(path: &Path) -> Option<&'static str> {
+    let error = std::fs::File::open(path).err()?;
+    // ENOTCONN, EIO, ENODEV, ESTALE, EHOSTDOWN, a timeout: a mount that has
+    // gone away or does not answer.
+    let storage_gone = matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTCONN | libc::EIO | libc::ENODEV | libc::ESTALE | libc::EHOSTDOWN)
+    ) || error.kind() == std::io::ErrorKind::TimedOut;
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        Some(LINK_LEADS_BACK_TO_ITSELF)
+    } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+        Some(NOT_ALLOWED_TO_READ)
+    } else if error.kind() == std::io::ErrorKind::NotFound || storage_gone {
+        Some(if archivefs_core::scan_links::runs_through_link(path) {
+            LINK_TARGET_UNAVAILABLE
+        } else {
+            FILE_UNAVAILABLE
+        })
+    } else {
+        None
+    }
+}
+
 /// How far into a selected file the *fast* structural pass reads. Every
 /// header detector this module dispatches to touches only the first few
 /// hundred bytes to at most ~0x8000; 1 MiB is a wide margin that keeps the
@@ -702,6 +742,9 @@ pub(crate) fn gather_selected_evidence_fast(
     path: &Path,
     platform_hint: Option<&str>,
 ) -> Result<SelectedEvidenceReport, String> {
+    if let Some(reason) = plain_refusal(path) {
+        return Err(reason.into());
+    }
     let cdi_before = if platform_hint.is_some_and(|value| value.eq_ignore_ascii_case("Dreamcast")) {
         cdi_snapshot_stamp(path)?
     } else {
@@ -958,6 +1001,9 @@ pub(crate) fn gather_selected_evidence_with_platform(
     platform_hint: Option<&str>,
     no_intro_source: Option<&ImportedNoIntroSource>,
 ) -> Result<SelectedEvidenceReport, String> {
+    if let Some(reason) = plain_refusal(path) {
+        return Err(reason.into());
+    }
     let cdi_before = if platform_hint.is_some_and(|value| value.eq_ignore_ascii_case("Dreamcast")) {
         cdi_snapshot_stamp(path)?
     } else {
@@ -2279,6 +2325,91 @@ mod tests {
         );
         assert_eq!(report.enrichment, SelectedEvidenceEnrichmentStatus::Pending);
         assert!(matches!(report.no_intro, NoIntroLookupResult::NotImported));
+    }
+
+    fn both_passes(row: &Path) -> [Result<SelectedEvidenceReport, String>; 2] {
+        [
+            gather_selected_evidence_fast(row, None),
+            gather_selected_evidence_with_platform(row, None, None),
+        ]
+    }
+
+    /// Owner 2026-12-05: an unavailable link target is refused in plain
+    /// words, not with a raw "could not open <path>" error.
+    #[test]
+    fn a_game_behind_a_link_whose_target_is_gone_is_refused_in_plain_words() {
+        let dir = FixtureDir::new();
+        // A folder link (an extracted game folder kept on another drive)
+        // and a file link, both leading nowhere.
+        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("Linked Game"))
+            .expect("folder link");
+        std::os::unix::fs::symlink(dir.path().join("gone.iso"), dir.path().join("Game.iso"))
+            .expect("file link");
+        for row in [
+            dir.path().join("Linked Game").join("CUSA00001"),
+            dir.path().join("Game.iso"),
+        ] {
+            for result in both_passes(&row) {
+                let reason = result.expect_err("nothing can be read through a dead link");
+                assert_eq!(
+                    reason,
+                    "The drive or folder this game is on cannot be reached. The drive may not \
+                     be connected, or the folder may have been moved."
+                );
+            }
+        }
+        // The links themselves are left exactly as they were.
+        assert!(dir.path().join("Linked Game").is_symlink());
+        assert!(dir.path().join("Game.iso").is_symlink());
+    }
+
+    /// A file that is not there, a file this account may not read and a link
+    /// that leads back to itself each get their own true sentence: never a
+    /// raw error or a path, and never "missing" or "deleted".
+    #[test]
+    fn a_missing_file_a_refused_file_and_a_link_loop_each_get_a_plain_sentence() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = write_temp_rom("Locked.gb", &gb_family_rom_bytes(0x00));
+        std::os::unix::fs::symlink(dir.path().join("Loop.gb"), dir.path().join("Loop.gb"))
+            .expect("a link to itself");
+        let locked = dir.path().join("Locked.gb");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut cases = vec![
+            (dir.path().join("Absent.gb"), FILE_UNAVAILABLE),
+            (dir.path().join("Loop.gb"), LINK_LEADS_BACK_TO_ITSELF),
+        ];
+        // An administrator account may read anything: nothing to refuse.
+        if std::fs::File::open(&locked).is_err() {
+            cases.push((locked.clone(), NOT_ALLOWED_TO_READ));
+        }
+        for (row, expected) in cases {
+            for result in both_passes(&row) {
+                let reason = result.expect_err("the game cannot be opened");
+                assert_eq!(reason, expected);
+                assert!(!reason.contains("could not open"));
+                assert!(!reason.contains("os error"));
+                assert!(!reason.contains(&*dir.path().to_string_lossy()));
+                assert!(!reason.contains("missing") && !reason.contains("deleted"));
+            }
+        }
+        assert_eq!(
+            FILE_UNAVAILABLE,
+            "This game's file cannot be reached where EmuWiz last saw it. The drive may not be \
+             connected, or the file may have been moved or renamed."
+        );
+        assert_eq!(
+            NOT_ALLOWED_TO_READ,
+            "This game's file or folder is there, but your user account is not allowed to read it."
+        );
+        assert_eq!(
+            LINK_LEADS_BACK_TO_ITSELF,
+            "This game's link leads back to itself, so there is no game file behind it."
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // A link that works is not refused.
+        std::os::unix::fs::symlink(&locked, dir.path().join("Linked.gb")).expect("file link");
+        assert!(plain_refusal(&dir.path().join("Linked.gb")).is_none());
+        assert!(plain_refusal(&locked).is_none());
     }
 
     #[test]
