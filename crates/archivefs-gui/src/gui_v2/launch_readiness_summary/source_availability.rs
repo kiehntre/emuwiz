@@ -26,8 +26,6 @@ use std::time::{Duration, Instant};
 
 /// A Play press accepts an answer this much older than itself.
 const FRESH_FOR_PLAY: Duration = Duration::from_secs(10);
-/// How often the shown game's answering storage is asked again.
-const LOOK_AGAIN: Duration = Duration::from_secs(10);
 
 pub(crate) type Prober = Arc<dyn Fn(&Path) -> ProbeResult + Send + Sync>;
 type Classifier = fn(&Path) -> Storage;
@@ -72,11 +70,6 @@ pub(crate) struct SourceCheck {
     mount_answer: MountAnswer,
     /// Recheck also forgets what the shared watch holds about the file.
     shared: bool,
-    /// While the shown game's storage is answering, it is asked again this
-    /// often (one small probe), so storage that stops after a good answer
-    /// is noticed by the card itself. Never once it has refused: then only
-    /// Recheck asks, so nothing piles up on storage that hangs.
-    look_again: Option<Duration>,
     tx: Sender<Finished>,
     rx: Receiver<Finished>,
 }
@@ -101,7 +94,6 @@ impl Default for SourceCheck {
             check.mount_answer = shared_mount_answer;
             check.mount_of = |path| crate::storage_gate::watch().place(path).mount_id;
             check.shared = true;
-            check.look_again = Some(LOOK_AGAIN);
             check
         };
         #[cfg(test)]
@@ -134,7 +126,6 @@ impl SourceCheck {
             prober,
             mount_answer: |_| None,
             shared: false,
-            look_again: None,
             tx,
             rx,
         }
@@ -144,12 +135,6 @@ impl SourceCheck {
     #[cfg(test)]
     pub(crate) fn with_mounts(mut self, mount_of: fn(&Path) -> Option<u64>) -> Self {
         self.mount_of = mount_of;
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn looking_again_every(mut self, every: Duration) -> Self {
-        self.look_again = Some(every);
         self
     }
 
@@ -306,18 +291,6 @@ impl SourceCheck {
             return Answer::Known(local);
         }
         self.note_mount();
-        if let (Some((result, at)), Some(repaint), Some(every)) =
-            (&self.result, repaint, self.look_again)
-            && result.availability.playable()
-        {
-            let age = at.elapsed();
-            if age >= every {
-                // The held answer stays on the card until the new one is in.
-                self.start(repaint);
-            } else {
-                repaint.request_repaint_after(every - age);
-            }
-        }
         match (&self.result, repaint) {
             (Some((result, _)), _) => Answer::Known(result.clone()),
             (None, Some(repaint)) => {
@@ -566,48 +539,6 @@ pub(crate) mod tests {
         assert_eq!(check.poll(other, Some(&context)), Answer::Pending);
         settle(&mut check, other);
         assert_eq!(count.load(Ordering::SeqCst), 3);
-    }
-
-    /// Regression: storage that stopped after a good answer left the card
-    /// reading Ready until the person pressed something.
-    #[test]
-    fn storage_that_stops_after_a_good_answer_is_noticed_by_the_card_itself() {
-        let delivering = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let count = Arc::new(AtomicUsize::new(0));
-        let (now, seen) = (Arc::clone(&delivering), Arc::clone(&count));
-        let prober: Prober = Arc::new(move |_: &Path| {
-            seen.fetch_add(1, Ordering::SeqCst);
-            result(if now.load(Ordering::SeqCst) {
-                Availability::Available
-            } else {
-                Availability::AgedOut
-            })
-        });
-        let mut check =
-            SourceCheck::with_prober(prober).looking_again_every(Duration::from_millis(40));
-        let path = Path::new("/remote/a.zip");
-        assert!(matches!(settle(&mut check, path), Answer::Known(r) if r.availability.playable()));
-        delivering.store(false, Ordering::SeqCst);
-        // Nobody presses anything: the card is only drawn.
-        let context = egui::Context::default();
-        let until = Instant::now() + Duration::from_secs(10);
-        let noticed = loop {
-            match check.poll(path, Some(&context)) {
-                // The held answer stays up while the storage is asked again.
-                Answer::Pending => panic!("the card went back to Checking"),
-                Answer::Known(r) if !r.availability.playable() => break true,
-                _ if Instant::now() > until => break false,
-                _ => std::thread::sleep(Duration::from_millis(5)),
-            }
-        };
-        assert!(noticed, "the card still says the game can be played");
-        // Once it has refused, it is not asked again without a Recheck.
-        let asked = count.load(Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(150));
-        for _ in 0..20 {
-            let _ = check.poll(path, Some(&context));
-        }
-        assert_eq!(count.load(Ordering::SeqCst), asked);
     }
 
     #[test]
