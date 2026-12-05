@@ -1,0 +1,319 @@
+//! Exception for an EmuWiz that the kernel shows cannot write here.
+//!
+//! A sandboxed test instance (a `bwrap` jail with the real filesystem bound
+//! read-only and a private scratch folder) registers inside its own scratch
+//! profile under its in-jail PID, so from outside it looks like an older,
+//! unregistered writer and closed the gate for every other EmuWiz of the user,
+//! the installed one included.
+//!
+//! Nothing the peer says about itself is believed: not a flag, not its name,
+//! not its environment, not its command line. The evidence is the kernel's:
+//! the peer's own mount table (`/proc/<pid>/mountinfo`), its capabilities and
+//! its open descriptors. The peer is excepted only when
+//!
+//! - it lives in another mount namespace whose root is this process's root
+//!   (so paths mean the same file in both);
+//! - it cannot change its mounts (no capabilities, no new privileges);
+//! - no writable mount of its namespace exposes any place this process keeps
+//!   Undo state in or is changing: the profile roots, every journal folder
+//!   and every game folder of the work in hand;
+//! - none of its open descriptors, nor its working directory, is in such a
+//!   place;
+//! - and all of that reads the same before and after.
+//!
+//! Every writable mount counts, reachable or shadowed: the check never tries
+//! to work out which mount is on top. Anything unreadable, unparsable or
+//! unexpected is "unknown", and unknown blocks as before. A process confined
+//! only by rules another process cannot see (Landlock, seccomp) shares this
+//! mount namespace and is never excepted here.
+
+use super::profile::{Environment, process_identity, read_bounded_text, resolved, roots};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+/// One line of a mount table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mount {
+    id: u64,
+    device: String,
+    /// The part of the filesystem this mount shows.
+    root: PathBuf,
+    point: PathBuf,
+    read_only: bool,
+    kind: String,
+    super_options: String,
+}
+
+/// `\040`-style escapes of mountinfo fields.
+fn unescape(field: &str) -> Option<PathBuf> {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let digits = field.get(i + 1..i + 4)?;
+            out.push(u8::from_str_radix(digits, 8).ok()?);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    use std::os::unix::ffi::OsStringExt;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+}
+
+/// Parses a whole mount table; one bad line makes the table unknown.
+fn parse(table: &str) -> Option<Vec<Mount>> {
+    let mut mounts = Vec::new();
+    for line in table.lines() {
+        let (left, right) = line.split_once(" - ")?;
+        let mut fields = left.split(' ');
+        let id = fields.next()?.parse().ok()?;
+        let _parent: u64 = fields.next()?.parse().ok()?;
+        let device = fields.next()?.to_string();
+        let root = unescape(fields.next()?)?;
+        let point = unescape(fields.next()?)?;
+        let options = fields.next()?;
+        let mut right = right.split(' ');
+        let kind = right.next()?.to_string();
+        let _source = right.next()?;
+        let super_options = right.next().unwrap_or_default().to_string();
+        if !root.is_absolute() || !point.is_absolute() || !device.contains(':') {
+            return None;
+        }
+        let mut read_only = None;
+        for option in options.split(',') {
+            match option {
+                "ro" => read_only = Some(true),
+                "rw" => read_only = Some(false),
+                _ => {}
+            }
+        }
+        mounts.push(Mount {
+            id,
+            device,
+            root,
+            point,
+            read_only: read_only?,
+            kind,
+            super_options,
+        });
+    }
+    (!mounts.is_empty()).then_some(mounts)
+}
+
+/// A place of this process as the kernel names it: the filesystem's device
+/// and the path inside that filesystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Place {
+    host: PathBuf,
+    device: String,
+    inside: PathBuf,
+}
+
+/// The mount a path of this process is on (the kernel's answer, not a guess
+/// from the table): the mount id of a descriptor opened on its nearest
+/// existing ancestor.
+fn mount_id_of(path: &Path) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut existing = path;
+    let file = loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(existing)
+        {
+            Ok(file) => break file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                existing = existing.parent()?;
+            }
+            Err(_) => return None,
+        }
+    };
+    std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+}
+
+fn place(host: &Path, own: &[Mount], mount_of: &dyn Fn(&Path) -> Option<u64>) -> Option<Place> {
+    let host = resolved(host)?;
+    let id = mount_of(&host)?;
+    let mount = own.iter().find(|mount| mount.id == id)?;
+    let inside = mount.root.join(host.strip_prefix(&mount.point).ok()?);
+    Some(Place {
+        host,
+        device: mount.device.clone(),
+        inside,
+    })
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// Whether a writable mount of the peer could reach `place`.
+fn exposes(mount: &Mount, place: &Place) -> Option<bool> {
+    if mount.read_only {
+        return Some(false);
+    }
+    // A layered filesystem writes into folders named in its options, on some
+    // other filesystem: compare those, as paths.
+    if mount.kind == "overlay" {
+        for option in mount.super_options.split(',') {
+            let Some((key, value)) = option.split_once('=') else {
+                continue;
+            };
+            if matches!(key, "upperdir" | "workdir" | "lowerdir") {
+                for folder in value.split(':') {
+                    let folder = unescape(folder)?;
+                    if !folder.is_absolute() {
+                        return None;
+                    }
+                    if overlaps(&folder, &place.host) || overlaps(&folder, &place.inside) {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        return Some(false);
+    }
+    Some(mount.device == place.device && overlaps(&mount.root, &place.inside))
+}
+
+/// `key:` line of `/proc/<pid>/status`.
+fn status(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
+        .map(|value| value.trim().to_string())
+}
+
+/// The peer cannot remount: it holds no capability and can gain none.
+fn powerless(process: &Path) -> Option<()> {
+    let text = read_bounded_text(&process.join("status"))?;
+    let zero = |key: &str| {
+        status(&text, key)
+            .is_some_and(|value| !value.is_empty() && value.bytes().all(|b| b == b'0'))
+    };
+    (zero("CapEff")
+        && zero("CapPrm")
+        && zero("CapInh")
+        && zero("CapAmb")
+        && status(&text, "NoNewPrivs").as_deref() == Some("1"))
+    .then_some(())
+}
+
+/// Everything read about the peer, compared before and after.
+#[derive(PartialEq, Eq)]
+struct Evidence {
+    identity: (String, (u64, u64)),
+    namespace: PathBuf,
+    root: (u64, u64),
+    mounts: Vec<Mount>,
+    handles: Vec<PathBuf>,
+}
+
+fn evidence(table: &Path, pid: u32) -> Option<Evidence> {
+    let process = table.join(pid.to_string());
+    let root = std::fs::metadata(process.join("root")).ok()?;
+    let mut handles = vec![std::fs::read_link(process.join("cwd")).ok()?];
+    for entry in std::fs::read_dir(process.join("fd")).ok()? {
+        handles.push(std::fs::read_link(entry.ok()?.path()).ok()?);
+    }
+    handles.sort();
+    powerless(&process)?;
+    Some(Evidence {
+        identity: process_identity(table, pid)?,
+        namespace: std::fs::read_link(process.join("ns/mnt")).ok()?,
+        root: (root.dev(), root.ino()),
+        mounts: parse(&read_bounded_text(&process.join("mountinfo"))?)?,
+        handles,
+    })
+}
+
+pub(super) struct Inspector<'a> {
+    /// The process table (`/proc`, or a test's fake one).
+    pub table: &'a Path,
+    pub own_pid: u32,
+    pub environment: &'a Environment,
+    /// Journal folders and game folders of the work in hand.
+    pub working: &'a [PathBuf],
+    pub mount_of: &'a dyn Fn(&Path) -> Option<u64>,
+}
+
+impl Inspector<'_> {
+    /// `Some` only when the kernel shows `pid` cannot write any place of ours.
+    pub(super) fn confined(&self, pid: u32, between: impl FnOnce()) -> Option<()> {
+        let own_process = self.table.join(self.own_pid.to_string());
+        let own = parse(&read_bounded_text(&own_process.join("mountinfo"))?)?;
+        let own_namespace = std::fs::read_link(own_process.join("ns/mnt")).ok()?;
+        let own_root = std::fs::metadata(own_process.join("root")).ok()?;
+        let before = evidence(self.table, pid)?;
+        // The same namespace proves nothing here (the profile proof covers
+        // that case); another root would make paths incomparable.
+        if before.namespace == own_namespace || before.root != (own_root.dev(), own_root.ino()) {
+            return None;
+        }
+        let mut places = Vec::new();
+        for host in roots(self.environment)?.iter().chain(self.working) {
+            places.push(place(host, &own, self.mount_of)?);
+        }
+        for mount in &before.mounts {
+            for place in &places {
+                if exposes(mount, place)? {
+                    return None;
+                }
+            }
+        }
+        for handle in &before.handles {
+            // Pipes, sockets and anonymous objects are not files of ours;
+            // "/memfd:name (deleted)" and the like never lie under a place.
+            if handle.is_absolute() && places.iter().any(|place| handle.starts_with(&place.host)) {
+                return None;
+            }
+        }
+        between();
+        (evidence(self.table, pid)? == before
+            && parse(&read_bounded_text(&own_process.join("mountinfo"))?)? == own)
+            .then_some(())
+    }
+}
+
+/// Journal folders and game folders this process is working on, remembered
+/// for the rest of its life: a peer that can write any of them conflicts.
+fn working() -> &'static std::sync::Mutex<Vec<PathBuf>> {
+    static WORKING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    &WORKING
+}
+
+/// Remembers a journal folder or game folder of the work in hand.
+pub(in crate::dat::rename_apply) fn protect(path: &Path) {
+    if !path.is_absolute() {
+        return;
+    }
+    if let Ok(mut guard) = working().lock()
+        && !guard.iter().any(|known| known == path)
+    {
+        guard.push(path.to_path_buf());
+    }
+}
+
+pub(super) fn verified_confined(table: &Path, pid: u32, environment: &Environment) -> bool {
+    let Ok(working) = working().lock().map(|guard| guard.clone()) else {
+        return false;
+    };
+    Inspector {
+        table,
+        own_pid: std::process::id(),
+        environment,
+        working: &working,
+        mount_of: &mount_id_of,
+    }
+    .confined(pid, || {})
+    .is_some()
+}
+
+#[cfg(test)]
+mod tests;

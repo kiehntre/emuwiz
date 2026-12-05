@@ -19,7 +19,15 @@
 
 use std::path::{Path, PathBuf};
 
+mod confinement;
 mod profile;
+
+/// Remembers a journal folder or a game folder this process is working on: an
+/// unregistered EmuWiz that could write there always closes the gate, however
+/// it is sandboxed.
+pub(super) fn protect(path: &Path) {
+    confinement::protect(path);
+}
 
 /// Alternate process-table root (default `/proc`). Set by test isolation and
 /// compiled only into test builds: an environment variable must never be able

@@ -17,7 +17,7 @@ use std::os::unix::{
 use std::path::{Component, Path, PathBuf};
 
 type Identity = (u64, u64);
-type Environment = Vec<(OsString, OsString)>;
+pub(super) type Environment = Vec<(OsString, OsString)>;
 
 fn identity(path: &Path) -> Option<Identity> {
     let m = std::fs::metadata(path).ok()?;
@@ -49,7 +49,7 @@ fn root_context(path: &Path) -> Option<RootContext> {
     })
 }
 
-fn process_identity(root: &Path, pid: u32) -> Option<(String, Identity)> {
+pub(super) fn process_identity(root: &Path, pid: u32) -> Option<(String, Identity)> {
     Some((start_time(root, pid)?, executable_identity(root, pid)?))
 }
 
@@ -58,6 +58,16 @@ fn read_bounded(path: &Path) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(1_048_577).read_to_end(&mut bytes).ok()?;
     (bytes.len() <= 1_048_576 && bytes.last() == Some(&0)).then_some(bytes)
+}
+
+/// A bounded text file of the process table (a mount table, a status).
+pub(super) fn read_bounded_text(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(4_194_305).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= 4_194_304)
+        .then(|| String::from_utf8(bytes).ok())
+        .flatten()
 }
 
 fn environment(path: &Path) -> Option<Environment> {
@@ -88,7 +98,7 @@ fn default_gui(path: &Path) -> Option<()> {
     .then_some(())
 }
 
-fn roots(env: &Environment) -> Option<Vec<PathBuf>> {
+pub(super) fn roots(env: &Environment) -> Option<Vec<PathBuf>> {
     let get = |key: &str| {
         env.iter()
             .find(|(k, _)| k == key)
@@ -131,7 +141,7 @@ fn roots(env: &Environment) -> Option<Vec<PathBuf>> {
 
 // Missing roots are resolved through their nearest existing ancestor. Permission
 // errors, dangling symlinks and ambiguous components never establish isolation.
-fn resolved(path: &Path) -> Option<PathBuf> {
+pub(super) fn resolved(path: &Path) -> Option<PathBuf> {
     if path
         .components()
         .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
@@ -290,6 +300,9 @@ pub(super) fn verified_isolated(root: &Path, pid: u32) -> bool {
         ours
     };
     isolated(root, pid, &ours, || {}).is_some()
+        // Or the kernel shows it cannot write anything of ours (a sandboxed
+        // instance): see `confinement`.
+        || super::confinement::verified_confined(root, pid, &ours)
 }
 
 #[cfg(test)]
