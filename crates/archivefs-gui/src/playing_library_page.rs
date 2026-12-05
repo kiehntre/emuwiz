@@ -2071,13 +2071,22 @@ impl UndoReviewState {
     }
 }
 
-/// How Undo reads ES-DE's game lists and the games' sheets.
-/// The shared bounded reader of #760 (one stuck budget for the whole app)
-/// goes here when that lands; until then files are read directly, in a
-/// background job, never on the screen's thread.
+/// How Undo reads ES-DE's game lists and the games' sheets: the shared
+/// bounded reader (#760), whose stuck readers count against the one budget
+/// the whole app shares. Tests read directly: the test program is not the
+/// reader's helper.
 pub(crate) fn game_file_reader()
 -> &'static dyn archivefs_core::launch::es_de_publish::GameFileReader {
-    &archivefs_core::launch::es_de_publish::DirectReader
+    #[cfg(test)]
+    {
+        &archivefs_core::launch::es_de_publish::DirectReader
+    }
+    #[cfg(not(test))]
+    {
+        static READER: std::sync::OnceLock<archivefs_core::source_availability::SourceProber> =
+            std::sync::OnceLock::new();
+        READER.get_or_init(archivefs_core::source_availability::SourceProber::live)
+    }
 }
 
 /// Which export an Undo preview is for.

@@ -558,6 +558,28 @@ impl GameFileReader for DirectReader {
     }
 }
 
+/// The shared bounded reader (#760): a file on storage that stalls is given
+/// up at a deadline, and its stuck reader counts against the one budget the
+/// whole app shares, so repeated previews never pile readers up.
+impl GameFileReader for crate::source_availability::SourceProber {
+    fn read_bounded(&self, path: &Path, max_bytes: u64) -> BoundedRead {
+        use crate::source_availability::{Availability, ReadRefusal};
+        let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        match crate::source_availability::SourceProber::read_bounded(self, path, max) {
+            Ok(bytes) => BoundedRead::Bytes(bytes),
+            Err(ReadRefusal::TooLarge { .. }) => {
+                BoundedRead::NotChecked("too large to check".into())
+            }
+            Err(ReadRefusal::Storage(result))
+                if result.availability == Availability::NotChecked =>
+            {
+                BoundedRead::Busy(result.detail)
+            }
+            Err(ReadRefusal::Storage(result)) => BoundedRead::NotChecked(result.detail),
+        }
+    }
+}
+
 /// The largest game list Undo reads (as when publishing).
 pub const GAMELIST_READ_MAX: u64 = 16 * 1024 * 1024;
 
