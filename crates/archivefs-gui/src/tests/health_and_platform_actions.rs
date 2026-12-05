@@ -1007,7 +1007,23 @@ fn poll_bulk_platform_action_failure_preserves_the_cached_row_and_selection() {
     assert!(app.library_ui.bulk_platform_action.is_none());
     let feedback = app.feedback.as_ref().unwrap();
     assert!(!feedback.succeeded);
-    assert!(feedback.message.contains("database is locked"));
+    // A busy library is said in plain words; the database's own text is
+    // kept as the details only.
+    assert!(
+        feedback.message.starts_with(
+            "EmuWiz could not save this because the library is busy with another task."
+        )
+    );
+    assert!(
+        feedback
+            .message
+            .contains("Nothing was changed, so your change was not saved.")
+    );
+    assert!(!feedback.message.contains("database is locked"));
+    assert_eq!(
+        feedback.more_information.as_deref(),
+        Some("database is locked")
+    );
     assert!(app.history.entries().any(|entry| entry.action
         == ActivityAction::BulkPlatformAssignment
         && entry.outcome == ActivityOutcome::Failed));

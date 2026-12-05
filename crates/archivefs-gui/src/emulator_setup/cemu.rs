@@ -51,9 +51,22 @@ impl Controller {
         self.inspection = None;
         self.context = None;
         self.error = None;
+        // Counted against the storage's reader budget; not started while
+        // the storage is not answering.
+        let permit = match crate::storage_gate::permit_for(&path, 0) {
+            Ok(permit) => permit,
+            Err(refused) => {
+                self.error = Some(format!(
+                    "{} Refresh Wii U readiness to try again.",
+                    refused.sentence()
+                ));
+                return;
+            }
+        };
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         std::thread::spawn(move || {
+            let _permit = permit;
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
