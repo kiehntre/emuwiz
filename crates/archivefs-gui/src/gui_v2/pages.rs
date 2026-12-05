@@ -2055,37 +2055,34 @@ impl App {
                                 continue;
                             };
                             ui.push_id(("museum-game", game.archive.id), |ui| {
-                                egui::Frame::group(ui.style()).show(ui, |ui| {
-                                    ui.set_width(card_width);
-                                    self.picture(
-                                        ui,
-                                        game,
-                                        Kind::Cover,
-                                        egui::vec2(card_width, 180.0),
-                                    );
-                                    ui.strong(&game.title);
-                                    let status = game.status();
-                                    let short_status =
-                                        if status.starts_with("Platform recognised ·") {
-                                            "Platform recognised"
-                                        } else {
-                                            status
-                                        };
-                                    ui.label(short_status).on_hover_text(status);
-                                    ui.horizontal(|ui| {
-                                        if ui.button("Details").clicked() {
-                                            self.go(Route::Game(game.archive.id));
-                                        }
-                                        if !game.is_preservation_only()
-                                            && ui.button("Play").clicked()
-                                        {
-                                            self.go(Route::Task {
-                                                section: Section::Launch,
-                                                game: game.archive.id,
-                                            });
-                                        }
-                                    });
-                                });
+                                let status = game.status();
+                                let click = super::museum_card::show(
+                                    ui,
+                                    card_width,
+                                    &game.title,
+                                    status,
+                                    !game.is_preservation_only(),
+                                    |ui| {
+                                        self.picture(
+                                            ui,
+                                            game,
+                                            Kind::Cover,
+                                            egui::vec2(card_width, 180.0),
+                                        );
+                                    },
+                                );
+                                match click {
+                                    Some(super::museum_card::Click::Details) => {
+                                        self.go(Route::Game(game.archive.id));
+                                    }
+                                    Some(super::museum_card::Click::Play) => {
+                                        self.go(Route::Task {
+                                            section: Section::Launch,
+                                            game: game.archive.id,
+                                        });
+                                    }
+                                    None => {}
+                                }
                             });
                             if column + 1 < columns {
                                 ui.add_space(16.0);
@@ -4395,6 +4392,7 @@ impl App {
         });
         self.setup_portability.render(ui);
         self.amiga_hdf_storage.render(ui);
+        super::amiga_display::settings(self, ui);
         super::kept_copies::settings(self, ui);
         super::play_history_settings::show(ui, &mut self.play_history);
         ui.label("Readable text and a permanent sidebar are on by default. The library view and current location are remembered separately from the legacy interface.");

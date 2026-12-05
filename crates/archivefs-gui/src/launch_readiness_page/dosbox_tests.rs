@@ -386,19 +386,617 @@ fn a_missing_start_executable_has_a_named_refusal() {
     );
 }
 
+/// Name, size and modification time of everything in `folder`.
+fn listing(folder: &Path) -> Vec<(std::ffi::OsString, u64, std::time::SystemTime)> {
+    let mut entries: Vec<_> = std::fs::read_dir(folder)
+        .unwrap()
+        .flatten()
+        .map(|entry| {
+            let metadata = std::fs::symlink_metadata(entry.path()).unwrap();
+            (
+                entry.file_name(),
+                metadata.len(),
+                metadata.modified().unwrap(),
+            )
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+fn overlays(f: &Fixture) -> archivefs_core::launch::dosbox_overlay::OverlayStore {
+    archivefs_core::launch::dosbox_overlay::OverlayStore::at(
+        f._root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("data/dos-overlays"),
+    )
+}
+
 #[test]
-fn a_folder_below_a_linked_parent_is_refused_before_approval_is_offered() {
+fn a_linked_game_folder_is_reviewed_in_the_real_folder_and_never_offered_writable() {
     let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
     let aliases = tempfile::tempdir().unwrap();
-    let alias = aliases.path().join("linked-parent");
-    std::os::unix::fs::symlink(f.game.parent().unwrap(), &alias).unwrap();
-    let folder = alias.join(f.game.file_name().unwrap());
-    let text = reasons(check_dosbox_game(
-        &folder,
+    // A linked parent folder, and a link to the game folder itself.
+    let parent = aliases.path().join("linked-parent");
+    std::os::unix::fs::symlink(real.parent().unwrap(), &parent).unwrap();
+    let direct = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &direct).unwrap();
+    let before = listing(&real);
+    for row in [
+        parent.join(real.file_name().unwrap()),
+        direct.clone(),
+        direct.join("GAME.EXE"),
+    ] {
+        let check = check_dosbox_game_in(
+            &row,
+            &CanonicalIdentityStatus::Unknown,
+            binding(&f),
+            DosBoxHostAccess::none(),
+            &f.bwrap_ok,
+            Ok(overlays(&f)),
+        );
+        match &check {
+            // Where this computer can make the private layer, the game is
+            // offered for approval, reviewed in the real folder.
+            DosBoxCheck::Ready(ready) => {
+                let linked = ready.linked.as_ref().expect("a linked game");
+                assert_eq!(ready.review.game_directory, real);
+                assert_eq!(linked.game.folder.real, real);
+                assert!(!linked.has_changes());
+                let mut panel = Panel {
+                    key: Some((row.clone(), CanonicalIdentityStatus::Unknown)),
+                    result: Some(check.clone()),
+                    ..Panel::default()
+                };
+                assert!(panel.approve());
+                let Some(StandaloneLaunchRequest::DosBox(request)) = panel.request() else {
+                    panic!("expected a DOSBox request after approval");
+                };
+                assert_eq!(request.game_directory, real);
+                assert_eq!(request.linked.as_ref(), Some(&linked.game));
+            }
+            // Where it cannot, the game is refused in words: never the old
+            // "select the real folder" answer, never a writable original.
+            DosBoxCheck::Refused(text) => {
+                assert!(
+                    text.iter()
+                        .any(|r| r.contains("folder is linked")
+                            && r.contains("private writable layer")),
+                    "{text:?}"
+                );
+                eprintln!("NOTE: no unprivileged overlay here; the linked game was refused");
+            }
+        }
+    }
+    // Checking wrote nothing to the original and left no probe folder.
+    assert_eq!(listing(&real), before);
+    let left: Vec<_> = std::fs::read_dir(overlays(&f).root())
+        .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Refused in words, nothing changed: a link that leads nowhere, an unknown
+/// data folder, and a game that already has layered changes on a computer
+/// that can no longer layer them (a copy made then would leave that progress
+/// behind, so it is not offered).
+#[test]
+fn a_linked_game_whose_link_is_broken_or_whose_changes_cannot_be_kept_is_refused_in_words() {
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let aliases = tempfile::tempdir().unwrap();
+    let link = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let before = listing(&real);
+    // The data folder is unknown: no layer can be kept, so no start.
+    let text = reasons(check_dosbox_game_in(
+        &link,
         &CanonicalIdentityStatus::Unknown,
         binding(&f),
         DosBoxHostAccess::none(),
         &f.bwrap_ok,
+        Err("EmuWiz's data folder is unknown".into()),
     ));
-    assert!(text.iter().any(|r| r.contains("symbolic link")), "{text:?}");
+    assert!(
+        text.iter()
+            .any(|r| r.contains("folder is linked") && r.contains("data folder is unknown")),
+        "{text:?}"
+    );
+    // The game has changes kept in a layer, and neither way of layering
+    // works now: refused, with the changes exactly where they were.
+    let check = check_dosbox_game_in(
+        &link,
+        &CanonicalIdentityStatus::Unknown,
+        binding(&f),
+        DosBoxHostAccess::none(),
+        &f.bwrap_ok,
+        Ok(overlays(&f)),
+    );
+    let DosBoxCheck::Ready(ready) = &check else {
+        panic!("expected ready, got {check:?}");
+    };
+    let folder = archivefs_core::launch::dosbox_overlay::RealFolder::inspect(&real).unwrap();
+    let overlay = overlays(&f)
+        .open(&link, &folder, &ready.review.config_sha256)
+        .unwrap();
+    let save = overlay.mount.upper.join("SAVE.DAT");
+    std::fs::write(&save, "level 3").unwrap();
+    let text = reasons(check_without_layering(&f, &link));
+    assert!(
+        text.iter().any(|r| r.contains("folder is linked")
+            && r.contains("That is not possible here")
+            && r.contains("private writable layer")),
+        "{text:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&save).unwrap(), "level 3");
+    assert!(archivefs_core::launch::dosbox_folder_copy::kept_copy(&overlay).is_none());
+    // The link leads nowhere.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(aliases.path().join("gone"), &link).unwrap();
+    let text = reasons(check_dosbox_game_in(
+        &link,
+        &CanonicalIdentityStatus::Unknown,
+        binding(&f),
+        DosBoxHostAccess::none(),
+        &f.bwrap_ok,
+        Ok(overlays(&f)),
+    ));
+    assert!(
+        text.iter()
+            .any(|r| r.contains("linked game cannot be used") && r.contains("Nothing was changed")),
+        "{text:?}"
+    );
+    assert_eq!(listing(&real), before);
+}
+
+/// A linked game with no kept changes that cannot get its layer is not
+/// refused: one working way of layering is enough, and where neither works
+/// its own copy is offered in GAME ID's words, with nothing copied yet.
+#[test]
+fn a_linked_game_that_cannot_get_its_layer_is_offered_its_own_copy_not_refused() {
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let aliases = tempfile::tempdir().unwrap();
+    let link = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let before = listing(&real);
+    // Only the mount step in front of the sandbox fails: the sandbox's own
+    // overlay still layers the changes, so the game is played layered.
+    let failing = f.executable.with_file_name("bwrap-no-mount-step");
+    executable(
+        &failing,
+        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --uid ] && exit 1; done\nexit 0\n",
+    );
+    let check = check_dosbox_game_in(
+        &link,
+        &CanonicalIdentityStatus::Unknown,
+        binding(&f),
+        DosBoxHostAccess::none(),
+        &failing,
+        Ok(overlays(&f)),
+    );
+    assert!(
+        matches!(linked_of(&check).kept_by, KeptBy::Layer),
+        "{:?}",
+        linked_of(&check).kept_by
+    );
+    // Neither way works: the copy is offered, in GAME ID's words (wording 3).
+    let check = check_without_layering(&f, &link);
+    let linked = linked_of(&check);
+    let KeptBy::CopyOffered(offer) = &linked.kept_by else {
+        panic!("expected the copy to be offered: {:?}", linked.kept_by);
+    };
+    assert_eq!(
+        offer.sentence(),
+        format!(
+            "On this computer EmuWiz cannot keep your changes separate from a linked folder, so \
+             it needs its own copy of this game to play it ({}, in {}). The original folder is \
+             never changed.",
+            archivefs_core::launch::dosbox_folder_copy::size_words(offer.size.bytes),
+            offer.destination.display()
+        )
+    );
+    // The button only copies, so it does not say "and play".
+    assert_eq!(copy::KEEP_LABEL, "Make a copy");
+    // Nothing is copied or started until the player presses it.
+    assert!(!offer.destination.exists());
+    assert!(!linked.has_changes());
+    assert_eq!(listing(&real), before);
+}
+
+#[test]
+fn reset_moves_a_linked_games_changes_aside_and_says_where() {
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let store = overlays(&f);
+    let row = f
+        ._root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &row).unwrap();
+    let game = archivefs_core::launch::locate_linked_dosbox_game(&row)
+        .unwrap()
+        .expect("a linked game folder");
+    let folder = archivefs_core::launch::dosbox_overlay::RealFolder::inspect(&real).unwrap();
+    let overlay = store.open(&row, &folder, "config").unwrap();
+    std::fs::write(overlay.mount.upper.join("SAVE.DAT"), "level 3").unwrap();
+    let linked = LinkedReady {
+        game,
+        changes: Some(overlay.clone()),
+        replaced: None,
+        kept_by: KeptBy::Layer,
+        sizes: Vec::new(),
+        unfinished: Vec::new(),
+    };
+    assert!(linked.has_changes());
+    let note = reset_linked_changes(&linked, &DosBoxClosed);
+    assert!(note.contains("moved aside, not deleted"), "{note}");
+    assert!(!linked.has_changes());
+    let kept: Vec<_> = std::fs::read_dir(&overlay.folder)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("upper.reset-")
+        })
+        .collect();
+    // Reset makes one moved-aside folder and, beside it, that folder's small
+    // record (`<folder>.txt`: why it was moved, and the Keep tick). The
+    // run on ba8e38bf counted the record as a second set of changes.
+    let (kept, records): (Vec<_>, Vec<_>) =
+        kept.into_iter().partition(|entry| entry.path().is_dir());
+    assert_eq!(kept.len(), 1);
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].file_name().to_string_lossy(),
+        format!("{}.txt", kept[0].file_name().to_string_lossy())
+    );
+    assert!(
+        std::fs::read_to_string(records[0].path())
+            .unwrap()
+            .lines()
+            .any(|line| line == "reason=reset")
+    );
+    let earlier = overlay.earlier();
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(earlier[0].path, kept[0].path());
+    assert_eq!(
+        std::fs::read_to_string(kept[0].path().join("SAVE.DAT")).unwrap(),
+        "level 3"
+    );
+    assert!(
+        note.contains(&kept[0].path().display().to_string()),
+        "{note}"
+    );
+    assert_eq!(
+        reset_linked_changes(&linked, &DosBoxClosed),
+        "This game has no kept changes."
+    );
+}
+
+// --- a computer that cannot layer changes: EmuWiz keeps its own copy ----------
+
+/// A linked game checked with a bubblewrap that runs the plain sandbox and
+/// fails both ways of layering, as on a computer that allows neither.
+fn check_without_layering(f: &Fixture, row: &Path) -> DosBoxCheck {
+    let no_layer = f.bwrap_ok.with_file_name("bwrap-no-layer");
+    executable(
+        &no_layer,
+        "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in --uid | --overlay-src) exit 1 ;; esac\ndone\nexit 0\n",
+    );
+    check_dosbox_game_in(
+        row,
+        &CanonicalIdentityStatus::Unknown,
+        binding(f),
+        DosBoxHostAccess::none(),
+        &no_layer,
+        Ok(overlays(f)),
+    )
+}
+
+fn linked_of(check: &DosBoxCheck) -> &LinkedReady {
+    match check {
+        DosBoxCheck::Ready(ready) => ready.linked.as_ref().expect("a linked game"),
+        DosBoxCheck::Refused(reasons) => panic!("refused: {reasons:?}"),
+    }
+}
+
+fn wait_for(job: &copy::CopyJob) -> String {
+    for _ in 0..2000 {
+        if let Some(outcome) = job.finished() {
+            return outcome;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the copy did not end");
+}
+
+#[test]
+fn a_computer_that_cannot_layer_changes_asks_once_then_plays_the_game_from_its_own_copy() {
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let aliases = tempfile::tempdir().unwrap();
+    let row = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &row).unwrap();
+    let before = listing(&real);
+
+    // The check does not refuse: it says what the copy takes and where it
+    // goes, and has copied nothing.
+    let check = check_without_layering(&f, &row);
+    let linked = linked_of(&check);
+    let KeptBy::CopyOffered(offer) = &linked.kept_by else {
+        panic!("expected the copy to be offered: {:?}", linked.kept_by);
+    };
+    let sentence = offer.sentence();
+    assert!(
+        sentence.starts_with(
+            "On this computer EmuWiz cannot keep your changes separate from a linked folder, so \
+             it needs its own copy of this game to play it ("
+        ),
+        "{sentence}"
+    );
+    assert!(sentence.contains(&offer.destination.display().to_string()));
+    assert!(!offer.destination.exists());
+    assert!(!linked.has_changes());
+    assert_eq!(listing(&real), before);
+
+    // The player confirms: the copy is made on a worker.
+    let overlay = linked
+        .changes
+        .clone()
+        .expect("the game's folder of kept changes");
+    let job = copy::CopyJob::start(
+        &egui::Context::default(),
+        overlay,
+        real.join("dosbox.conf"),
+        Box::new(|_| Ok(())),
+    );
+    let outcome = wait_for(&job);
+    assert!(outcome.contains("now keeps its own copy"), "{outcome}");
+    assert_eq!(listing(&real), before);
+
+    // Checked again: the game is on its copy, which holds what the original
+    // holds, and is not asked about again.
+    let check = check_without_layering(&f, &row);
+    let linked = linked_of(&check);
+    let KeptBy::Copy(kept) = &linked.kept_by else {
+        panic!("expected the kept copy: {:?}", linked.kept_by);
+    };
+    assert_eq!(kept, &offer.destination);
+    assert_eq!(linked.replaced, None);
+    assert_eq!(
+        std::fs::read(kept.join("dosbox.conf")).unwrap(),
+        std::fs::read(real.join("dosbox.conf")).unwrap()
+    );
+
+    // A save in the copy is kept; Reset moves the copy aside, not deleted.
+    std::fs::write(kept.join("SAVE.DAT"), "level 3").unwrap();
+    assert!(linked.has_changes());
+    let note = reset_linked_changes(linked, &DosBoxClosed);
+    assert!(note.contains("moved aside, not deleted"), "{note}");
+    let earlier = linked.changes.as_ref().unwrap().earlier();
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(earlier[0].path.join("SAVE.DAT")).unwrap(),
+        "level 3"
+    );
+    assert_eq!(listing(&real), before);
+}
+
+#[test]
+fn storage_that_does_not_answer_starts_no_copy() {
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let aliases = tempfile::tempdir().unwrap();
+    let row = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &row).unwrap();
+    let check = check_without_layering(&f, &row);
+    let linked = linked_of(&check);
+    let overlay = linked.changes.clone().unwrap();
+    let job = copy::CopyJob::start(
+        &egui::Context::default(),
+        overlay.clone(),
+        real.join("dosbox.conf"),
+        Box::new(|_| Err("The place this game is kept is not answering".into())),
+    );
+    let outcome = wait_for(&job);
+    assert!(outcome.contains("not answering"), "{outcome}");
+    assert!(!overlay.folder.join("copy").exists());
+    assert!(matches!(
+        linked_of(&check_without_layering(&f, &row)).kept_by,
+        KeptBy::CopyOffered(_)
+    ));
+}
+
+// --- the shared running-emulator protection, and the player's removals --------
+
+use archivefs_core::save_snapshots::tree_restore::safety::{
+    DirectorySaveBinding, EmulatorQuiescence, QuiescenceProvider,
+};
+
+/// The process scan's answer when DOSBox is closed.
+struct DosBoxClosed;
+impl QuiescenceProvider for DosBoxClosed {
+    fn observe(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+        assert_eq!(binding.emulator, "DOSBox");
+        EmulatorQuiescence::Closed
+    }
+    fn observe_under_card_lease(
+        &self,
+        binding: &DirectorySaveBinding,
+        _: &archivefs_core::memory_card_inventory::restore_guard::CardWriteLease,
+    ) -> EmulatorQuiescence {
+        self.observe(binding)
+    }
+}
+
+/// The process scan's answer `0`.
+struct DosBoxIs(EmulatorQuiescence);
+impl QuiescenceProvider for DosBoxIs {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        self.0
+    }
+    fn observe_under_card_lease(
+        &self,
+        _: &DirectorySaveBinding,
+        _: &archivefs_core::memory_card_inventory::restore_guard::CardWriteLease,
+    ) -> EmulatorQuiescence {
+        self.0
+    }
+}
+
+#[test]
+fn reset_use_again_and_removal_are_refused_unless_dosbox_is_known_to_be_closed() {
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let aliases = tempfile::tempdir().unwrap();
+    let row = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &row).unwrap();
+    let check = check_without_layering(&f, &row);
+    let overlay = linked_of(&check).changes.clone().unwrap();
+    std::fs::write(overlay.mount.upper.join("SAVE.DAT"), "level 3").unwrap();
+    let check = check_without_layering(&f, &row);
+    // Refused outright: its saves are in a layer this "computer" cannot mount.
+    assert!(matches!(check, DosBoxCheck::Refused(_)));
+
+    for (answer, words) in [
+        (EmulatorQuiescence::Running, "emulator is running"),
+        (EmulatorQuiescence::Unknown, "cannot tell whether"),
+    ] {
+        let refused = overlay.reset_when_closed(&DosBoxIs(answer)).unwrap_err();
+        assert!(refused.contains(words), "{refused}");
+        assert!(refused.contains("Nothing was changed"), "{refused}");
+        let on_page = LinkedReady {
+            game: archivefs_core::launch::locate_linked_dosbox_game(&row)
+                .unwrap()
+                .unwrap(),
+            changes: Some(overlay.clone()),
+            replaced: None,
+            kept_by: KeptBy::Layer,
+            sizes: Vec::new(),
+            unfinished: Vec::new(),
+        };
+        let note = reset_linked_changes(&on_page, &DosBoxIs(answer));
+        if answer == EmulatorQuiescence::Unknown {
+            assert_eq!(note, CANNOT_TELL_RESET);
+        } else {
+            assert!(note.contains("emulator is running"), "{note}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(overlay.mount.upper.join("SAVE.DAT")).unwrap(),
+            "level 3"
+        );
+        assert!(overlay.earlier().is_empty());
+    }
+    // Closed: Reset works, and so does the rest.
+    let aside = overlay.reset_when_closed(&DosBoxClosed).unwrap().unwrap();
+    for answer in [EmulatorQuiescence::Running, EmulatorQuiescence::Unknown] {
+        assert!(
+            overlay
+                .use_again_when_closed(&aside, &DosBoxIs(answer))
+                .is_err()
+        );
+        assert!(overlay.remove_earlier(&aside, &DosBoxIs(answer)).is_err());
+        assert!(aside.join("SAVE.DAT").exists());
+    }
+    // The Keep tick refuses removal, with the reason.
+    overlay.set_kept_by_player(&aside, true).unwrap();
+    let refused = overlay.remove_earlier(&aside, &DosBoxClosed).unwrap_err();
+    assert!(refused.contains("Untick Keep"), "{refused}");
+    assert!(aside.join("SAVE.DAT").exists());
+    overlay.set_kept_by_player(&aside, false).unwrap();
+    // The player's confirmed removal: gone, its bytes reported, one line in
+    // the journal, nothing else touched.
+    assert_eq!(overlay.remove_earlier(&aside, &DosBoxClosed).unwrap(), 7);
+    assert!(!aside.exists());
+    assert!(overlay.earlier().is_empty());
+    let journal = std::fs::read_to_string(overlay.folder.join("journal.log")).unwrap();
+    assert!(
+        journal.contains("removed by the player: earlier saved disk"),
+        "{journal}"
+    );
+}
+
+#[test]
+fn an_unfinished_copy_is_listed_with_its_size_and_removed_only_when_asked() {
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let aliases = tempfile::tempdir().unwrap();
+    let row = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &row).unwrap();
+    let before = listing(&real);
+    let overlay = linked_of(&check_without_layering(&f, &row))
+        .changes
+        .clone()
+        .unwrap();
+    // Left by an EmuWiz that is gone (no such process), and one this EmuWiz
+    // would be making now if its process id were alive elsewhere.
+    let abandoned = overlay.folder.join("copy.partial-4194304999-1700000000");
+    std::fs::create_dir(&abandoned).unwrap();
+    std::fs::write(abandoned.join("GAME.EXE"), [0u8; 1234]).unwrap();
+    let running = overlay.folder.join("copy.partial-1-1700000000");
+    std::fs::create_dir(&running).unwrap();
+
+    // Checking again lists it with its size and removes nothing.
+    let check = check_without_layering(&f, &row);
+    let linked = linked_of(&check);
+    assert_eq!(linked.unfinished, vec![(abandoned.clone(), 1234)]);
+    assert!(abandoned.exists());
+    // A copy another live process is making is neither listed nor removable.
+    assert!(overlay.remove_unfinished(&running).is_err());
+    assert!(running.exists());
+    // Anything else in the folder is not an unfinished copy.
+    assert!(overlay.remove_unfinished(&overlay.mount.upper).is_err());
+
+    assert_eq!(overlay.remove_unfinished(&abandoned).unwrap(), 1234);
+    assert!(!abandoned.exists());
+    assert!(
+        linked_of(&check_without_layering(&f, &row))
+            .unfinished
+            .is_empty()
+    );
+    assert_eq!(listing(&real), before);
+}
+
+#[test]
+fn the_removal_questions_name_the_game_what_goes_and_what_stays() {
+    let row = super::super::kept_disk::EarlierRow {
+        path: PathBuf::from("/x"),
+        unix_seconds: 0,
+        why: "set aside by Reset",
+        kept_by_player: false,
+        bytes: Some(1_200_000_000),
+        locked: None,
+    };
+    let (title, body) = super::super::kept_disk::remove_earlier_question("Keen", &row, false);
+    assert_eq!(title, "Remove this earlier saved disk of Keen?");
+    assert!(
+        body.contains("(1.2 GB) and the progress on it will be removed permanently."),
+        "{body}"
+    );
+    let (_, only) = super::super::kept_disk::remove_earlier_question("Keen", &row, true);
+    assert!(
+        only.ends_with("It is the only earlier saved disk for this game."),
+        "{only}"
+    );
+    assert!(body.contains("This cannot be undone."), "{body}");
+    assert!(
+        body.ends_with("The original game and your current saved disk are not affected."),
+        "{body}"
+    );
+    let (title, body) = super::super::kept_disk::remove_unfinished_question("Keen", 2_720);
+    assert_eq!(title, "Remove the unfinished copy of Keen?");
+    assert!(
+        body.starts_with("An unfinished copy of this game (2.7 KB)"),
+        "{body}"
+    );
+    assert!(body.contains("It holds no progress"), "{body}");
+    assert!(body.contains("Removing it cannot be undone."), "{body}");
 }

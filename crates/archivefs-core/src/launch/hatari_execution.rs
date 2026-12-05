@@ -99,11 +99,21 @@ pub fn preflight_hatari_launch(
             "selected content path must be absolute",
         ));
     }
-    let content_meta = regular_no_symlink(
-        &request.selected_content_path,
-        HatariLaunchPreflightErrorKind::ContentNotFound,
-        HatariLaunchPreflightErrorKind::ContentIsSymlink,
-    )?;
+    // A disk reached through a library link (the file itself, or a linked
+    // folder above it) is bound to the opened target through the shared link
+    // gate. Hatari never opens it: the session runs on a private copy read
+    // through the same gate. Only the game disk goes through here.
+    let current_content =
+        match crate::launch::linked_content::linked_file_identity(&request.selected_content_path) {
+            Some(linked) => linked.map_err(|detail| {
+                error(HatariLaunchPreflightErrorKind::ContentIsSymlink, detail)
+            })?,
+            None => CapturedFileIdentity::capture(&regular_no_symlink(
+                &request.selected_content_path,
+                HatariLaunchPreflightErrorKind::ContentNotFound,
+                HatariLaunchPreflightErrorKind::ContentIsSymlink,
+            )?),
+        };
     if hatari_media_format(&request.selected_content_path).is_none() {
         return Err(error(
             HatariLaunchPreflightErrorKind::ContentFormatUnsupported,
@@ -111,7 +121,7 @@ pub fn preflight_hatari_launch(
         ));
     }
     if let Some(expected) = request.expected_content_identity
-        && CapturedFileIdentity::capture(&content_meta) != expected
+        && current_content != expected
     {
         return Err(error(
             HatariLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
@@ -314,6 +324,17 @@ fn authorised_media_sha256(identity: &CanonicalIdentityStatus) -> Option<String>
         _ => None,
     }
 }
+/// The DAT digest `(algorithm, hex)` a catalogue-verified identity names,
+/// e.g. `tosec-st-sha1:<hex>` -> `("sha1", "<hex>")`.
+fn authorised_dat_digest(identity: &CanonicalIdentityStatus) -> Option<(String, String)> {
+    let CanonicalIdentityStatus::Resolved(value) = identity else {
+        return None;
+    };
+    let rest = value.game_key.strip_prefix("tosec-st-")?;
+    let (algorithm, hex) = rest.split_once(':')?;
+    Some((algorithm.to_string(), hex.to_string()))
+}
+
 pub fn preflight_and_launch_hatari(
     request: &HatariLaunchRequest,
     roots: &HatariProfileDiscoveryRoots,
@@ -325,12 +346,16 @@ pub fn preflight_and_launch_hatari(
         HatariLaunchExecutionError::Spawn(std::io::Error::other(error.to_string()))
     })?;
     let expected = authorised_media_sha256(identity);
+    let dat_digest = authorised_dat_digest(identity);
     let saves_root = data_dir.join("hatari-saves");
     spawn_hatari_session(
         &command,
         &data_dir.join("hatari-sessions"),
         &crate::launch::hatari_session::SessionOptions {
             expected_sha256: expected.as_deref(),
+            expected_dat_digest: dat_digest
+                .as_ref()
+                .map(|(algorithm, hex)| (algorithm.as_str(), hex.as_str())),
             saves_root: Some(&saves_root),
             hardware: crate::launch::hatari_session::read_hardware_arguments(
                 &request.expected_config_path,

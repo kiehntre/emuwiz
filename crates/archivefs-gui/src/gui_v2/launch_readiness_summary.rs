@@ -34,6 +34,8 @@ pub(crate) enum ReadinessPresentationState {
     SourceUnavailable,
     MediaUnreadable,
     Blocked,
+    /// The game's drive, folder or file cannot be reached right now.
+    NotAvailable,
     Stale,
 }
 
@@ -41,6 +43,11 @@ pub(crate) enum ReadinessPresentationState {
 pub(crate) enum ReadinessAction {
     Play,
     SetUpEmulator,
+    /// "Set up emulator" for an emulator whose setup panel is on the game's
+    /// Launch page (native Atari800 and Caprice32: machine, ROMs, version
+    /// check and consent are per-emulator setup shown beside the game), so
+    /// the button opens that page instead of the Emulators section.
+    SetUpEmulatorOnLaunchPage,
     CheckFirmware,
     ReviewIdentity,
     /// Identity unresolved though the system is known: open the evidence.
@@ -172,6 +179,32 @@ pub(crate) fn project(
             summary.details.extend(snapshot.details());
             summary
         }
+        LaunchReadinessInput::Switch(snapshot) if snapshot.is_checking() => checking_summary(),
+        LaunchReadinessInput::Switch(snapshot) => {
+            use crate::emulator_setup::ryujinx::Blocked;
+            let mut summary = project_plan(&snapshot.plan(), true, true);
+            let blocked = snapshot.blocked();
+            if blocked != Blocked::No {
+                summary.status = ReadinessPresentationState::Blocked;
+                summary.headline = match blocked {
+                    Blocked::NotInstalled => "Ryujinx is not installed",
+                    Blocked::KeysMissing => "Ryujinx needs your Switch keys",
+                    _ => "This Nintendo Switch game cannot start yet",
+                }
+                .into();
+                summary.explanation = snapshot.reason();
+                summary.identity = IdentitySummary::NeedsReview;
+                // Missing keys: the Launch page opens Ryujinx so they can be
+                // installed there. No emulator: the Emulators page installs it.
+                summary.primary_action = match blocked {
+                    Blocked::NotInstalled => Some(ReadinessAction::SetUpEmulator),
+                    Blocked::KeysMissing => Some(ReadinessAction::Play),
+                    _ => None,
+                };
+            }
+            summary.details.extend(snapshot.details());
+            summary
+        }
         LaunchReadinessInput::AtariSt(snapshot) => {
             let mut summary = project_plan(&snapshot.plan(), true, true);
             summary.status = ReadinessPresentationState::Blocked;
@@ -235,6 +268,43 @@ pub(crate) fn project(
     summary
 }
 
+/// Said after every plain refusal of a check: nothing was lost.
+const NOTHING_CHANGED: &str =
+    "Nothing was changed: the game's identity, details and saves are kept.";
+
+/// A check refused for a reason the player can act on: the badge, the
+/// headline (also the reason on the disabled Play button) and what to do.
+/// The button is always Check again.
+fn plain_check_refusal(
+    error: &str,
+) -> Option<(ReadinessPresentationState, &'static str, &'static str)> {
+    use crate::selected_evidence_page as reasons;
+    const NOT_AVAILABLE: &str = "This game is not available right now";
+    Some(match error {
+        reasons::LINK_TARGET_UNAVAILABLE => (
+            ReadinessPresentationState::NotAvailable,
+            NOT_AVAILABLE,
+            "Connect the drive or put the folder back, then choose Check again.",
+        ),
+        reasons::FILE_UNAVAILABLE => (
+            ReadinessPresentationState::NotAvailable,
+            NOT_AVAILABLE,
+            "Connect the drive or put the file back, then choose Check again.",
+        ),
+        reasons::NOT_ALLOWED_TO_READ => (
+            ReadinessPresentationState::MediaUnreadable,
+            "EmuWiz is not allowed to open this game",
+            "Give your account permission to read it, then choose Check again.",
+        ),
+        reasons::LINK_LEADS_BACK_TO_ITSELF => (
+            ReadinessPresentationState::Blocked,
+            "This game's link does not lead to a game",
+            "Point the link at the game's real file or folder, then choose Check again.",
+        ),
+        _ => return None,
+    })
+}
+
 /// A readiness check that stopped with an error is shown as that error, not
 /// as the generic "changed since this result": rechecking a game whose file
 /// is missing otherwise repeats that sentence forever without saying why.
@@ -243,9 +313,16 @@ pub(super) fn describe_check_error(summary: &mut GameReadinessSummary, error: &s
     if summary.freshness != ReadinessFreshness::Stale {
         return;
     }
+    if let Some((status, headline, next_step)) = plain_check_refusal(error) {
+        summary.status = status;
+        summary.headline = headline.into();
+        summary.explanation = format!("{error} {NOTHING_CHANGED} {next_step}");
+        summary.primary_action = Some(ReadinessAction::RecheckReadiness);
+        return;
+    }
     summary.headline = "EmuWiz couldn't check this game".into();
     summary.explanation = format!(
-        "The check stopped with this error: {}. Nothing was changed. Fix the cause (for example reconnect the game's drive), then recheck.",
+        "The check stopped with this error: {}. Nothing was changed. Fix the cause (for example reconnect the game's drive), then choose Check again.",
         error.trim().trim_end_matches('.')
     );
 }
@@ -303,6 +380,8 @@ fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessIn
         blocker.kind == LaunchBlockerKind::RetroArchZippedSaveLocationUnsafe
             && blocker.detail == summary.explanation
     }));
+    // The option whose findings speak for the game (see below).
+    let mut speaking: Option<&LaunchCandidate> = None;
     let mut findings = match input {
         LaunchReadinessInput::IdentityConflicting => diagnosis::single(Cause::IdentityNotConfirmed),
         // Each reason already carries its own wording and next action.
@@ -335,7 +414,10 @@ fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessIn
                         })
                     })
                     .or_else(|| plan.candidates.iter().find(|c| !c.blockers.is_empty()))
-                    .map(findings_for)
+                    .map(|candidate| {
+                        speaking = Some(candidate);
+                        findings_for(candidate)
+                    })
                     .unwrap_or_default()
             }
         }
@@ -359,7 +441,12 @@ fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessIn
         && !zipped_save_refusal
         && let Some(fix) = findings[0].fix
     {
-        summary.primary_action = Some(fix);
+        // "Set up emulator" goes where that emulator's setup is: the
+        // Launch page for Atari800 and Caprice32 (#753 defect 4).
+        summary.primary_action = Some(match (fix, speaking) {
+            (ReadinessAction::SetUpEmulator, Some(candidate)) => setup_action_for(candidate),
+            _ => fix,
+        });
     }
     summary.findings = findings;
 }
@@ -798,6 +885,28 @@ fn project_plan(
         );
     }
 
+    // A file the emulator cannot open as it is stored: say that, in the
+    // emulator's own terms, not a generic "not ready" (#753 acceptance: the
+    // Mesen card read "Game file unavailable" for a file it found).
+    if let Some(refusal) = diagnosis::findings_for(candidate)
+        .into_iter()
+        .find(|finding| finding.cause == diagnosis::Cause::FormatUnsupported)
+    {
+        return with_details(
+            base(
+                ReadinessPresentationState::Blocked,
+                refusal.title,
+                refusal.why,
+                IdentitySummary::StrongLocal,
+                source_for(candidate),
+                firmware_for(candidate),
+                emulator_for(candidate),
+                Some(refusal.fix.unwrap_or(ReadinessAction::ReviewProblem)),
+            ),
+            details,
+        );
+    }
+
     if let Some(blocker) = candidate.blockers.first() {
         let needs_emulator = matches!(
             blocker.kind,
@@ -833,7 +942,7 @@ fn project_plan(
                 firmware_for(candidate),
                 emulator_for(candidate),
                 Some(if needs_emulator {
-                    ReadinessAction::SetUpEmulator
+                    setup_action_for(candidate)
                 } else {
                     ReadinessAction::ReviewProblem
                 }),
@@ -1060,6 +1169,7 @@ pub(crate) fn status_tone(status: ReadinessPresentationState) -> crate::ui::comp
         ReadinessPresentationState::Ready => crate::ui::components::StatusTone::Success,
         ReadinessPresentationState::ReadyWithWarnings
         | ReadinessPresentationState::Checking
+        | ReadinessPresentationState::NotAvailable
         | ReadinessPresentationState::Stale => crate::ui::components::StatusTone::Warning,
         ReadinessPresentationState::NeedsEmulator
         | ReadinessPresentationState::NeedsFirmware
@@ -1100,14 +1210,33 @@ pub(crate) fn status_label(status: ReadinessPresentationState) -> &'static str {
         ReadinessPresentationState::SourceUnavailable => "Game file unavailable",
         ReadinessPresentationState::MediaUnreadable => "Game file unreadable",
         ReadinessPresentationState::Blocked => "Needs attention",
-        ReadinessPresentationState::Stale => "Check again",
+        ReadinessPresentationState::NotAvailable => "Not available",
+        ReadinessPresentationState::Stale => "Needs checking",
+    }
+}
+
+/// Adapters whose setup panel lives on the Launch page, not in Emulators.
+const LAUNCH_PAGE_SETUP_ADAPTERS: [&str; 2] = ["atari800", "caprice32"];
+
+/// Where "Set up emulator" takes a blocked candidate: its own setup panel on
+/// the Launch page when it has one there, otherwise the Emulators section.
+fn setup_action_for(candidate: &LaunchCandidate) -> ReadinessAction {
+    match &candidate.target {
+        LaunchTarget::Standalone { adapter_id, .. }
+            if LAUNCH_PAGE_SETUP_ADAPTERS.contains(adapter_id) =>
+        {
+            ReadinessAction::SetUpEmulatorOnLaunchPage
+        }
+        _ => ReadinessAction::SetUpEmulator,
     }
 }
 
 pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
     match action {
         ReadinessAction::Play => "Play",
-        ReadinessAction::SetUpEmulator => "Set up emulator",
+        ReadinessAction::SetUpEmulator | ReadinessAction::SetUpEmulatorOnLaunchPage => {
+            "Set up emulator"
+        }
         ReadinessAction::CheckFirmware => "Check BIOS / Firmware",
         ReadinessAction::ReviewIdentity => "Review identity",
         ReadinessAction::VerifyIdentity => "Verify identity",
@@ -1116,7 +1245,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::CheckGamesFolder => "Check games folder",
         ReadinessAction::ReviewProblem => "Review problem",
         ReadinessAction::ChooseEmulator => "Choose emulator",
-        ReadinessAction::RecheckReadiness => "Recheck readiness",
+        ReadinessAction::RecheckReadiness => "Check again",
         ReadinessAction::ReviewDiscSet => "Review multi-disc set",
         ReadinessAction::OpenActivity => "Open Activity",
         ReadinessAction::PlayWithoutCheats => "Play without cheats",
@@ -2317,6 +2446,105 @@ pub(crate) mod tests {
         assert_eq!(current.headline, before);
     }
 
+    fn refused(error: &str) -> GameReadinessSummary {
+        let mut summary = project(
+            &plan(vec![candidate(
+                LaunchReadiness::Ready,
+                FirmwareReadiness::NotRequired,
+                vec![],
+                vec![],
+                CandidatePreference::SoleEligible,
+                Some("/game.iso"),
+            )]),
+            ReadinessFreshness::Stale,
+        );
+        describe_check_error(&mut summary, error);
+        summary
+    }
+
+    /// Owner 2026-12-05, wording by the design owner: an unavailable link
+    /// target is a plain refusal with the reason and the next step, never
+    /// the raw error or a path. Badge "Not available", button "Check again".
+    #[test]
+    fn an_unavailable_link_target_is_explained_in_plain_words() {
+        let summary = refused(crate::selected_evidence_page::LINK_TARGET_UNAVAILABLE);
+        assert_eq!(summary.headline, "This game is not available right now");
+        assert_eq!(
+            summary.explanation,
+            "The drive or folder this game is on cannot be reached. The drive may not be \
+             connected, or the folder may have been moved. Nothing was changed: the game's \
+             identity, details and saves are kept. Connect the drive or put the folder back, \
+             then choose Check again."
+        );
+        assert_eq!(status_label(summary.status), "Not available");
+        // Play is not offered: the one action is Check again. (Play itself
+        // stays on screen, disabled, with the headline as its reason.)
+        assert_eq!(
+            summary.primary_action,
+            Some(ReadinessAction::RecheckReadiness)
+        );
+        assert_eq!(
+            action_label(ReadinessAction::RecheckReadiness),
+            "Check again"
+        );
+        assert_eq!(summary.freshness, ReadinessFreshness::Stale);
+    }
+
+    /// The other refusals a player can act on are each worded truthfully: a
+    /// file that cannot be reached is not called missing, and a permission
+    /// refusal or a link loop is not called unreachable.
+    #[test]
+    fn a_missing_file_a_permission_refusal_and_a_link_loop_are_each_explained() {
+        use crate::selected_evidence_page as reasons;
+        let file = refused(reasons::FILE_UNAVAILABLE);
+        assert_eq!(file.headline, "This game is not available right now");
+        assert_eq!(status_label(file.status), "Not available");
+        assert_eq!(
+            file.explanation,
+            "This game's file cannot be reached where EmuWiz last saw it. The drive may not be \
+             connected, or the file may have been moved or renamed. Nothing was changed: the \
+             game's identity, details and saves are kept. Connect the drive or put the file \
+             back, then choose Check again."
+        );
+        let refusal = refused(reasons::NOT_ALLOWED_TO_READ);
+        assert_eq!(refusal.headline, "EmuWiz is not allowed to open this game");
+        assert_eq!(status_label(refusal.status), "Game file unreadable");
+        assert_eq!(
+            refusal.explanation,
+            "This game's file or folder is there, but your user account is not allowed to read \
+             it. Nothing was changed: the game's identity, details and saves are kept. Give \
+             your account permission to read it, then choose Check again."
+        );
+        let circle = refused(reasons::LINK_LEADS_BACK_TO_ITSELF);
+        assert_eq!(circle.headline, "This game's link does not lead to a game");
+        assert_eq!(status_label(circle.status), "Needs attention");
+        assert_eq!(
+            circle.explanation,
+            "This game's link leads back to itself, so there is no game file behind it. Nothing \
+             was changed: the game's identity, details and saves are kept. Point the \
+             link at the game's real file or folder, then choose Check again."
+        );
+        for summary in [file, refusal, circle] {
+            assert_eq!(
+                summary.primary_action,
+                Some(ReadinessAction::RecheckReadiness)
+            );
+            assert!(!summary.explanation.contains("The check stopped"));
+            assert!(!summary.explanation.contains("missing"));
+            assert!(!summary.explanation.contains("deleted"));
+        }
+        assert!(
+            !refused(reasons::NOT_ALLOWED_TO_READ)
+                .explanation
+                .contains("reached")
+        );
+        assert!(
+            !refused(reasons::LINK_LEADS_BACK_TO_ITSELF)
+                .explanation
+                .contains("reached")
+        );
+    }
+
     #[test]
     fn missing_emulator_projects_to_setup_action() {
         let summary = project(
@@ -2389,6 +2617,59 @@ pub(crate) mod tests {
             ReadinessFreshness::Current,
         );
         assert_eq!(summary.primary_action, Some(ReadinessAction::SetUpEmulator));
+    }
+
+    /// #753 acceptance: "Set up emulator" for a blocked native Atari800 or
+    /// Caprice32 candidate opened the Emulators section, which has no setup
+    /// for them; their setup panel is on the game's Launch page.
+    #[test]
+    fn set_up_emulator_opens_the_launch_page_where_the_atari800_and_caprice32_setup_is() {
+        for adapter_id in ["atari800", "caprice32"] {
+            let mut blocked = candidate(
+                LaunchReadiness::Blocked,
+                FirmwareReadiness::Unknown,
+                vec![LaunchBlocker {
+                    kind: LaunchBlockerKind::ProfileIneligible,
+                    detail: "setup incomplete".into(),
+                }],
+                vec![],
+                CandidatePreference::SoleEligible,
+                Some("/game.atr"),
+            );
+            blocked.target = LaunchTarget::Standalone {
+                adapter_id,
+                profile_id: "unselected".into(),
+                profile_path: None,
+            };
+            let summary = project(&plan(vec![blocked]), ReadinessFreshness::Current);
+            assert_eq!(summary.status, ReadinessPresentationState::NeedsEmulator);
+            assert_eq!(
+                summary.primary_action,
+                Some(ReadinessAction::SetUpEmulatorOnLaunchPage),
+                "{adapter_id}"
+            );
+            assert_eq!(
+                action_label(ReadinessAction::SetUpEmulatorOnLaunchPage),
+                "Set up emulator"
+            );
+            assert_eq!(
+                crate::gui_v2::native_workflows::route_for_action(
+                    ReadinessAction::SetUpEmulatorOnLaunchPage,
+                    7
+                ),
+                Some(crate::gui_v2::routes::Route::Task {
+                    section: crate::gui_v2::routes::Section::Launch,
+                    game: 7,
+                })
+            );
+        }
+        // Every other emulator's setup stays in the Emulators section.
+        assert_eq!(
+            crate::gui_v2::native_workflows::route_for_action(ReadinessAction::SetUpEmulator, 7),
+            Some(crate::gui_v2::routes::Route::Section(
+                crate::gui_v2::routes::Section::Emulators
+            ))
+        );
     }
 
     /// The card's identity line is the page's identity wording. The launch

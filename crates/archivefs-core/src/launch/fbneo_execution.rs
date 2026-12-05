@@ -60,33 +60,59 @@ pub fn preflight_fbneo_launch(
             )],
         });
     }
-    let content_metadata =
-        fs::symlink_metadata(&request.selected_content).map_err(|_| FbneoLaunchPreflightError {
+    // A set reached through a library link (the archive itself, or a linked
+    // folder above it) is taken through the shared link gate, which names
+    // the cause when the link cannot be used. FBNeo is given the driver
+    // name only and finds the set through its own configured ROM paths.
+    let content = crate::launch::linked_content::resolve_launch_content(&request.selected_content)
+        .map_err(|detail| FbneoLaunchPreflightError {
             blockers: vec![LaunchBlocker::new(
                 LaunchBlockerKind::FbneoContentUnavailable,
-                "the selected FBNeo archive/content is no longer available",
+                detail,
             )],
         })?;
-    if content_metadata.file_type().is_symlink()
-        || (!content_metadata.is_file() && !content_metadata.is_dir())
-    {
-        return Err(FbneoLaunchPreflightError {
-            blockers: vec![LaunchBlocker::new(
-                LaunchBlockerKind::FbneoContentUnavailable,
-                "the selected FBNeo archive/content is not a regular file or directory",
-            )],
-        });
-    }
-    if let Some(expected) = request.expected_content_identity
-        && (!content_metadata.is_file()
-            || CapturedFileIdentity::capture(&content_metadata) != expected)
-    {
-        return Err(FbneoLaunchPreflightError {
-            blockers: vec![LaunchBlocker::new(
-                LaunchBlockerKind::FbneoContentUnavailable,
-                "the selected FBNeo archive/content changed since it was authorized",
-            )],
-        });
+    if let Some(bound) = content.bound {
+        if let Some(expected) = request.expected_content_identity
+            && (!fs::metadata(&content.real).is_ok_and(|metadata| metadata.is_file())
+                || bound != expected)
+        {
+            return Err(FbneoLaunchPreflightError {
+                blockers: vec![LaunchBlocker::new(
+                    LaunchBlockerKind::FbneoContentUnavailable,
+                    "the selected FBNeo archive/content changed since it was authorized",
+                )],
+            });
+        }
+    } else {
+        let content_metadata = fs::symlink_metadata(&request.selected_content).map_err(|_| {
+            FbneoLaunchPreflightError {
+                blockers: vec![LaunchBlocker::new(
+                    LaunchBlockerKind::FbneoContentUnavailable,
+                    "the selected FBNeo archive/content is no longer available",
+                )],
+            }
+        })?;
+        if content_metadata.file_type().is_symlink()
+            || (!content_metadata.is_file() && !content_metadata.is_dir())
+        {
+            return Err(FbneoLaunchPreflightError {
+                blockers: vec![LaunchBlocker::new(
+                    LaunchBlockerKind::FbneoContentUnavailable,
+                    "the selected FBNeo archive/content is not a regular file or directory",
+                )],
+            });
+        }
+        if let Some(expected) = request.expected_content_identity
+            && (!content_metadata.is_file()
+                || CapturedFileIdentity::capture(&content_metadata) != expected)
+        {
+            return Err(FbneoLaunchPreflightError {
+                blockers: vec![LaunchBlocker::new(
+                    LaunchBlockerKind::FbneoContentUnavailable,
+                    "the selected FBNeo archive/content changed since it was authorized",
+                )],
+            });
+        }
     }
     if request.set.resolution.archive_path != request.selected_content {
         return Err(FbneoLaunchPreflightError {

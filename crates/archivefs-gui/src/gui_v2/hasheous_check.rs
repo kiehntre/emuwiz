@@ -338,6 +338,7 @@ impl State {
             _ => Phase::Hashing(None),
         };
         let job = Job {
+            row_path: game.archive.absolute_path.clone(),
             basis: basis.clone(),
             lookup: Arc::clone(&self.lookup),
             roots: Arc::clone(&self.roots),
@@ -448,6 +449,9 @@ impl State {
 
 /// One click's background work.
 struct Job {
+    /// The game's library path: decides whether anything about it may be
+    /// sent at all (a linked game outside the game folders is not).
+    row_path: PathBuf,
     basis: Availability,
     lookup: Lookup,
     roots: Roots,
@@ -458,6 +462,17 @@ struct Job {
 
 impl Job {
     fn run(self) {
+        // A fingerprint SAVED earlier is sent without reading the file, so
+        // the check the reading path makes (in `sha1`, after the file is
+        // known to be an ordinary unchanged file) is made here for it:
+        // nothing about a linked game whose real place is outside the game
+        // folders is sent, unless its link is authorised for online lookups.
+        if matches!(self.basis, Availability::Saved { .. })
+            && let Err(reason) = archivefs_core::scan_links::online_lookup_allowed(&self.row_path)
+        {
+            self.send(Message::Refused(reason));
+            return;
+        }
         let message = match self.sha1() {
             Ok(sha1) if !self.cancel.load(Ordering::SeqCst) => {
                 Message::Answer((self.lookup)(&sha1))
@@ -490,7 +505,17 @@ impl Job {
             None => return Err(Message::Refused(UNAVAILABLE_FILE.into())),
         };
         let unchanged = || FileFingerprint::observe(&file.path).as_ref() == Some(&before);
-        let roots = (self.roots)();
+        let mut roots = (self.roots)();
+        // A linked game: nothing is fingerprinted for the lookup unless its
+        // real place is in a game folder or its link is authorised.
+        if archivefs_core::scan_links::runs_through_link(&file.path) {
+            if let Err(reason) = archivefs_core::scan_links::online_lookup_allowed(&file.path) {
+                return Err(Message::Refused(reason));
+            }
+            // Allowed by its real place or by an authorisation: read through
+            // the link gate.
+            roots = archivefs_core::scan_links::library_link_roots(&file.path);
+        }
         if let Some(platform) = &file.zip_platform {
             let rom = zip_rom::sole_rom_sha1(&file.path, platform, &roots, &self.cancel);
             return match rom {

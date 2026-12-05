@@ -301,7 +301,9 @@ pub(crate) fn show_gamer_launch_blocker(
             }
             // The Atari800 setup check also answers from a worker thread.
             #[cfg(target_os = "linux")]
-            if blocker.detail == launch_readiness_page::atari800::CHECKING {
+            if blocker.detail == launch_readiness_page::atari800::CHECKING
+                || blocker.detail == launch_readiness_page::caprice32::CHECKING
+            {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
             }

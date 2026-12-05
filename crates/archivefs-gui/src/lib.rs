@@ -43,7 +43,7 @@ use archivefs_core::diagnostics::profiles::{
     DiscoveredProfiles, LinuxEmulatorInstallationEvidence, PpssppReadinessAssessment,
     ProfileAssessmentReport, Rpcs3ReadinessAssessment, XemuReadinessAssessment,
     XeniaReadinessAssessment, assess_emulator_profiles, assess_ppsspp_readiness,
-    assess_rpcs3_readiness, assess_xemu_readiness, assess_xenia_readiness,
+    assess_rpcs3_readiness, assess_xemu_readiness, assess_xenia_readiness_with,
     discover_linux_emulator_installations, discover_managed_appimage_installations,
     managed_appimage_executable_for, managed_scan_targets, profile_destination_directories,
 };
@@ -59,9 +59,10 @@ use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 use archivefs_core::emulator_environment::retroarch::{
     DiscoveryEnvironment, ProfileKind, ProfileScope,
 };
+#[cfg(test)]
+use archivefs_core::game_identity::inspect_catalogued_game_identity;
 use archivefs_core::game_identity::{
     GameIdentityReport, IdentityImageFormat, IdentityKind, IdentityStatus,
-    inspect_catalogued_game_identity,
 };
 use archivefs_core::patch_manager::{
     BrowserImportErrorKind, BrowserImportKind, BrowserImportLocalIdentity, BrowserImportOutcome,

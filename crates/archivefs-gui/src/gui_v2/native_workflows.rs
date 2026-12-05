@@ -964,6 +964,7 @@ impl NativeWorkflows {
         self.app.launch_standalone.focus_dosbox_game(Some(path));
         self.app.emulator_readiness.flycast_gdi.show(ui, Some(path));
         self.app.emulator_readiness.vice.show(ui, Some(path));
+        self.app.emulator_readiness.ps3_package.show(ui, Some(path));
         self.app
             .emulator_readiness
             .xroar_cassette
@@ -1001,6 +1002,7 @@ impl NativeWorkflows {
             };
             let has_route = |system: &str| {
                 crate::emulator_setup::beebjit::has_route(path, system)
+                    || crate::emulator_setup::amiga_adf::has_route(path, system)
                     || environment.is_some_and(|environment| {
                         archivefs_core::launch::planning::retroarch_core_installed_for(
                             system,
@@ -1405,6 +1407,7 @@ impl NativeWorkflows {
     ) -> Option<Route> {
         self.app.emulator_readiness.flycast_gdi.show(ui, Some(path));
         self.app.emulator_readiness.vice.show(ui, Some(path));
+        self.app.emulator_readiness.ps3_package.show(ui, Some(path));
         self.app
             .emulator_readiness
             .xroar_cassette
@@ -4942,6 +4945,7 @@ impl NativeWorkflows {
             }
             launch_readiness_page::LaunchReadinessInput::AtariSt(_) => "AtariSt".into(),
             launch_readiness_page::LaunchReadinessInput::Bbc(_) => "Bbc".into(),
+            launch_readiness_page::LaunchReadinessInput::Switch(_) => "Switch".into(),
             launch_readiness_page::LaunchReadinessInput::DosBoxReview => "DosBoxReview".into(),
         }
     }
@@ -6581,7 +6585,8 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::Play
         | ReadinessAction::PlayWithoutCheats
         | ReadinessAction::ChooseEmulator
-        | ReadinessAction::TryAnyway => Some(Route::Task {
+        | ReadinessAction::TryAnyway
+        | ReadinessAction::SetUpEmulatorOnLaunchPage => Some(Route::Task {
             section: Section::Launch,
             game: game_id,
         }),

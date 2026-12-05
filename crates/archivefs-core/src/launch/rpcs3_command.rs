@@ -72,6 +72,13 @@ fn blocker(kind: LaunchBlockerKind, detail: impl Into<String>) -> LaunchBlocker 
 /// An extensionless path is accepted only as the latter shape; identity still
 /// must come from verified PS3 content and never from that path spelling.
 pub(crate) fn direct_ps3_content_is_supported(path: &std::path::Path) -> bool {
+    // A real folder is the extracted shape whatever its name: a game folder
+    // may contain dots ("... (v02.00)"), which is not a file extension.
+    // Followed on purpose: a preview may hold a linked row; the launch
+    // itself resolves the row and refuses a link at its own gate.
+    if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+        return true;
+    }
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_none_or(|extension| extension.eq_ignore_ascii_case("iso"))

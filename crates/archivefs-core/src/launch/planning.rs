@@ -459,6 +459,17 @@ fn build_standalone_candidates(
                         .is_some_and(|extension| extension.eq_ignore_ascii_case("atr"))
                 })
         })
+        // Native Caprice32 is given direct `.dsk`/`.cdt` images only. The
+        // suffix only scopes the route; identity is checked separately.
+        .filter(|profile| {
+            profile.adapter_id != "caprice32"
+                || content.resolved_path.as_deref().is_some_and(|path| {
+                    path.extension().is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("dsk")
+                            || extension.eq_ignore_ascii_case("cdt")
+                    })
+                })
+        })
         .map(|profile| {
             let mut blockers = Vec::new();
             let mut warnings = Vec::new();
@@ -771,7 +782,46 @@ fn build_retroarch_candidates(
 /// Standalone adapters added beside an already working route for the same
 /// platform. Becoming ready must never take over (or stall) the Play action
 /// of a game that another emulator already starts: see `apply_preference`.
-const OPT_IN_STANDALONE_ADAPTERS: &[&str] = &["atari800"];
+/// Native Mesen 2 and Caprice32 join Atari800 here: a game RetroArch already
+/// plays keeps that route, and the native emulator is used only when chosen
+/// or the sole route.
+const OPT_IN_STANDALONE_ADAPTERS: &[&str] = &["atari800", "mesen", "caprice32"];
+
+/// The reverse case: standalone adapters that were already the only Play
+/// route for their games before a catalogue identity let RetroArch cores
+/// join the plan. Native Hatari was the sole route for a loose `.st`/`.stx`
+/// disk (the local Hatari lane), so when one native Hatari candidate can
+/// start, a RetroArch core for the same game is an explicit choice, never
+/// the automatic one: verification must not turn one-click native Play into
+/// a question or a different emulator (#753 review S3).
+const INCUMBENT_STANDALONE_ADAPTERS: &[&str] = &["hatari"];
+
+/// Standalone adapters that are opt-in only for one content extension,
+/// because the adapter id is shared with routes that keep automatic Play.
+/// Native Amiberry for a verified single-disk ADF (#753) joined beside
+/// FS-UAE and RetroArch PUAE, which already played those disks: it must never
+/// take over or stall their Play. Amiberry's WHDLoad and CD32/CDTV routes
+/// (never `.adf` content) are unchanged.
+const OPT_IN_STANDALONE_ADAPTER_CONTENT: &[(&str, &str)] = &[("amiberry", "adf")];
+
+fn opt_in_standalone(candidate: &LaunchCandidate) -> bool {
+    let LaunchTarget::Standalone { adapter_id, .. } = &candidate.target else {
+        return false;
+    };
+    OPT_IN_STANDALONE_ADAPTERS.contains(adapter_id)
+        || OPT_IN_STANDALONE_ADAPTER_CONTENT
+            .iter()
+            .any(|(adapter, extension)| {
+                adapter == adapter_id
+                    && candidate
+                        .content
+                        .resolved_path
+                        .as_deref()
+                        .and_then(|path| path.extension())
+                        .and_then(|found| found.to_str())
+                        .is_some_and(|found| found.eq_ignore_ascii_case(extension))
+            })
+}
 
 /// Applies remembered-profile preference to standalone candidates, and
 /// surfaces [`LaunchWarningKind::MultipleEligibleProfiles`] when more than
@@ -817,13 +867,7 @@ fn apply_preference(candidates: &mut [LaunchCandidate], remembered: &[Remembered
     // that already has another ready route keeps it for Play; the native
     // route stays an explicit choice ("Use once" / a saved default), and it
     // becomes the automatic route only when there is no other route.
-    let opt_in = |candidate: &LaunchCandidate| {
-        matches!(
-            &candidate.target,
-            LaunchTarget::Standalone { adapter_id, .. }
-                if OPT_IN_STANDALONE_ADAPTERS.contains(adapter_id)
-        )
-    };
+    let opt_in = opt_in_standalone;
     // "Another route" is one that is ready, or one that only waits for the
     // person to pick between tied RetroArch cores. That tie is a question for
     // the person: a ready native route must not answer it by default.
@@ -843,6 +887,34 @@ fn apply_preference(candidates: &mut [LaunchCandidate], remembered: &[Remembered
             .into_iter()
             .filter(|&index| {
                 if opt_in(&candidates[index]) {
+                    candidates[index].preference = CandidatePreference::Undetermined;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect()
+    } else {
+        eligible_indices
+    };
+
+    let incumbent = |candidate: &LaunchCandidate| {
+        matches!(
+            &candidate.target,
+            LaunchTarget::Standalone { adapter_id, .. }
+                if INCUMBENT_STANDALONE_ADAPTERS.contains(adapter_id)
+        )
+    };
+    let eligible_indices: Vec<usize> = if eligible_indices
+        .iter()
+        .filter(|&&index| incumbent(&candidates[index]))
+        .count()
+        == 1
+    {
+        eligible_indices
+            .into_iter()
+            .filter(|&index| {
+                if matches!(candidates[index].target, LaunchTarget::RetroArchCore { .. }) {
                     candidates[index].preference = CandidatePreference::Undetermined;
                     false
                 } else {

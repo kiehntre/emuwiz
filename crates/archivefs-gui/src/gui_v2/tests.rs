@@ -193,6 +193,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         setup_actions: Default::default(),
         welcome_dismissed: false,
         beginner_hints_enabled: true,
+        amiga_display: Default::default(),
         doctor_platform: None,
         doctor_picker: Default::default(),
         guidance: super::guidance::GuidanceState::default(),
@@ -3497,6 +3498,7 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             },
             welcome_dismissed: false,
             beginner_hints_enabled: true,
+            amiga_display: Default::default(),
             auto_identify: true,
             document_roots: Vec::new(),
             document_associations: std::collections::BTreeMap::new(),
@@ -12542,6 +12544,36 @@ fn restoring_a_games_first_cheats_shows_them_on_its_card() {
         card.cheat_names_for_test(),
         vec!["Infinite lives".to_string()]
     );
+}
+
+#[test]
+fn amiga_display_choices_are_saved_in_blues_settings_and_read_back_by_the_launch() {
+    use archivefs_core::launch::{AmigaBorders, AmigaDisplaySettings, AmigaScaling};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("gui-v2.json");
+    let display = AmigaDisplaySettings {
+        aspect_correction: Some(false),
+        scaling: Some(AmigaScaling::WholeMultiples),
+        borders: Some(AmigaBorders::Cropped),
+        fullscreen: Some(true),
+    };
+    let preferences = Preferences {
+        amiga_display: display,
+        ..Default::default()
+    };
+    assert_eq!(save_and_reload(&path, &preferences).amiga_display, display);
+    assert_eq!(
+        archivefs_core::launch::amiga_display::load_amiga_display_from(&path),
+        display
+    );
+    // No choice: nothing is written, so a first-start save is unchanged.
+    let untouched = serde_json::to_value(Preferences::default()).unwrap();
+    assert!(untouched.get("amiga_display").is_none());
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = Backend::disconnected();
+    app.restore_preferences(preferences);
+    assert_eq!(app.saved_preferences().amiga_display, display);
 }
 
 /// A restore that worked, followed by a card that could not be read again

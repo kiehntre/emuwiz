@@ -118,6 +118,10 @@ mod editions;
 #[path = "database/gdi_disc_tests.rs"]
 mod gdi_disc_tests;
 mod preservation_fingerprint;
+mod tosec_disk_identity;
+#[cfg(test)]
+#[path = "database/tosec_disk_identity_tests.rs"]
+pub(crate) mod tosec_disk_identity_tests;
 pub use preservation_fingerprint::PreservationFreshness;
 mod disc_order;
 pub use dat_current::{
@@ -4216,6 +4220,7 @@ fn archive_kind_str(kind: ArchiveKind) -> &'static str {
         ArchiveKind::DirectGameImage => "direct_game_image",
         ArchiveKind::ArcadeSetDirectory => "arcade_set_directory",
         ArchiveKind::ScummVmDirectory => "scummvm_directory",
+        ArchiveKind::GameDirectory => "game_directory",
         ArchiveKind::PreservationRecording => "preservation_recording",
     }
 }
@@ -7787,8 +7792,11 @@ impl Database {
                 ) {
                     unsafe_probe = true;
                 }
+                // A link row not seen this run (its target unavailable or not
+                // checked) keeps its header platform: the link is not the game.
                 if current_source.as_deref() == Some("header_identity")
                     && probe != crate::emulator_environment::FsProbe::Missing
+                    && probe != crate::emulator_environment::FsProbe::Symlink
                     && !matches!(
                         probe,
                         crate::emulator_environment::FsProbe::IoError
@@ -12031,16 +12039,27 @@ fn persist_one_folder(
             .iter()
             .any(|root| archive.path.starts_with(root))
             || areas.is_dropped(&archive.path)
-            || !crate::catalogue_health::observe_owned(
-                owner_root,
-                owner_identity,
-                &archive.path,
-                matches!(
+            || !{
+                let directory = matches!(
                     archive.kind,
-                    ArchiveKind::ArcadeSetDirectory | ArchiveKind::ScummVmDirectory
-                ),
-            )
-            .is_present()
+                    ArchiveKind::ArcadeSetDirectory
+                        | ArchiveKind::ScummVmDirectory
+                        | ArchiveKind::GameDirectory
+                );
+                crate::catalogue_health::observe_owned(
+                    owner_root,
+                    owner_identity,
+                    &archive.path,
+                    directory,
+                )
+                .is_present()
+                    || crate::catalogue_health::owned_link_row(
+                        owner_root,
+                        owner_identity,
+                        &archive.path,
+                        directory,
+                    )
+            }
         {
             return Err(ArchiveFsError::Database(
                 "positive observation outside safe source ownership".into(),
@@ -12113,8 +12132,15 @@ fn persist_one_folder(
                 identity_platform,
                 IdentityPlatform::PlayStation2 | IdentityPlatform::Wii
             ) {
-                let report =
-                    inspect_catalogued_game_identity(&archive.path, effective_platform.as_deref());
+                // A game reached through a library link is read through it
+                // (read-only; see `TrustedRoots::with_library_links`).
+                let trusted =
+                    crate::safe_read::TrustedRoots::from_paths([&folder.path]).with_library_links();
+                let report = crate::game_identity::inspect_catalogued_game_identity_in_roots(
+                    &archive.path,
+                    effective_platform.as_deref(),
+                    &trusted,
+                );
                 database.persist_identity_report(outcome.archive_id, archive, Some(&report))?;
             } else {
                 // Never replay evidence after an effective platform change.
@@ -18063,6 +18089,7 @@ echo "$out"
             crate::launch::LaunchReadiness::Ready
         );
         let request = crate::launch::ScummVmLaunchRequest {
+            offered_content: None,
             selected_game_folder: game.clone(),
             expected_game_key: plan.game_key.clone().unwrap(),
             expected_executable: exe.clone(),
@@ -18075,6 +18102,7 @@ echo "$out"
         for folder in [&ambiguous, &unrelated] {
             let refused =
                 crate::launch::preflight_scummvm_launch(&crate::launch::ScummVmLaunchRequest {
+                    offered_content: None,
                     selected_game_folder: folder.clone(),
                     expected_game_key: "queen:queen".into(),
                     expected_executable: exe.clone(),

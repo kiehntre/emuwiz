@@ -137,6 +137,8 @@ mod tests {
             requests: vec![("fsuae".into(), request.profile.profile_id.clone(), request)],
             adf: vec![],
             ipf_zip: vec![],
+            #[cfg(target_os = "linux")]
+            amiberry_adf: Vec::new(),
         };
         let candidate = LaunchCandidate {
             target: LaunchTarget::Standalone {
