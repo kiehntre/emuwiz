@@ -344,6 +344,61 @@ fn self_header_is_supported_only_without_encryption_compression_or_truncation() 
     fs::write(f.root.join("eboot.bin"), &self_image()[..60]).unwrap();
     assert!(inspect_shadps4_game(&f.root).is_err());
 }
+/// shadPS4 installed and never started: no configuration file, or no user
+/// folder at all. Play is still planned (shadPS4 creates both itself); a
+/// configuration that appears afterwards makes the earlier preview stale.
+#[test]
+fn a_shadps4_that_was_never_started_is_usable_and_a_later_config_invalidates_the_preview() {
+    let f = Fixture::new();
+    let config = f.data.join("shadPS4/config.json");
+    fs::remove_file(&config).unwrap();
+    let without_config = f.profile();
+    assert!(
+        plan_shadps4_launch(
+            &without_config,
+            &f.game(),
+            &f.identity(),
+            Default::default()
+        )
+        .is_ok()
+    );
+    fs::write(&config, b"{}").unwrap();
+    assert!(!crate::launch::shadps4_profile::profile_is_fresh(
+        &without_config
+    ));
+    fs::remove_dir_all(f.data.join("shadPS4")).unwrap();
+    assert!(f.inspect(&f.exe, false).is_ok());
+    // Something else at the user folder's path is still refused.
+    std::os::unix::fs::symlink(f.dir.path(), f.data.join("shadPS4")).unwrap();
+    assert!(f.inspect(&f.exe, false).is_err());
+}
+/// The shape of a real retail dump (measured on the owner's Green Hell):
+/// bytes after the size the header states, and the original ELF's
+/// section-header offset, which lies beyond the SELF file.
+#[test]
+fn a_self_shaped_like_a_real_dump_is_accepted_and_a_shortened_one_is_refused() {
+    let f = Fixture::new();
+    let mut real_shaped = self_image();
+    let elf = 64;
+    real_shaped[elf + 40..elf + 48].copy_from_slice(&258_570_052u64.to_le_bytes());
+    real_shaped[elf + 58..elf + 60].copy_from_slice(&64u16.to_le_bytes());
+    real_shaped[elf + 60..elf + 62].copy_from_slice(&40u16.to_le_bytes());
+    let stated = real_shaped.len();
+    real_shaped.extend_from_slice(&[0xA5; 1860]);
+    fs::write(f.root.join("eboot.bin"), &real_shaped).unwrap();
+    assert_eq!(
+        f.game().representation(),
+        ShadPs4BootRepresentation::UnencryptedUncompressedSelf
+    );
+    // Shorter than the header states: truncated, refused.
+    fs::write(f.root.join("eboot.bin"), &real_shaped[..stated - 1]).unwrap();
+    assert!(inspect_shadps4_game(&f.root).is_err());
+    // A segment reaching into the trailing bytes is outside the image.
+    let mut beyond = real_shaped.clone();
+    beyond[48..56].copy_from_slice(&((stated - 64 + 1) as u64).to_le_bytes());
+    fs::write(f.root.join("eboot.bin"), &beyond).unwrap();
+    assert!(inspect_shadps4_game(&f.root).is_err());
+}
 #[test]
 fn conflicting_sfo_ids_filename_only_and_conflicting_canonical_identity_never_launch() {
     let f = Fixture::new();

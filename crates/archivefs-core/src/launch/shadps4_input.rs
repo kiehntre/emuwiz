@@ -176,7 +176,13 @@ fn inspect_boot_header(
         return Err(invalid());
     }
     let (elf_offset, representation) = if u32_at(bytes, 0) == 0x1d3d154f {
-        if bytes[4..10] != [0, 1, 1, 0x12, 1, 1] || u32_at(bytes, 16) as u64 != length {
+        // Measured on a real retail dump (Green Hell, CUSA26546): the file
+        // is 1,860 bytes longer than the size its header states, and shadPS4
+        // loads it. Bytes after the stated end are not part of the image, so
+        // a longer file is accepted; a shorter one is truncated and refused.
+        // Every segment must lie inside the stated size.
+        let stated = u32_at(bytes, 16) as u64;
+        if bytes[4..10] != [0, 1, 1, 0x12, 1, 1] || stated > length {
             return Err(invalid());
         }
         let count = u16_at(bytes, 24) as usize;
@@ -190,7 +196,7 @@ fn inspect_boot_header(
         }
         for segment in bytes[32..elf_offset].chunks_exact(32) {
             if u64_at(segment, 0) & 0xa != 0
-                || !fits(u64_at(segment, 8), u64_at(segment, 16), length)
+                || !fits(u64_at(segment, 8), u64_at(segment, 16), stated)
             {
                 return Err(invalid());
             }
@@ -218,11 +224,16 @@ fn inspect_boot_header(
         || count > 512
         || phoff < 64
         || !fits(phoff, count * 56, (bytes.len() - elf_offset) as u64)
-        || !fits(
-            u64_at(header, 40),
-            u16_at(header, 60) as u64 * u16_at(header, 58) as u64,
-            length.saturating_sub(elf_offset as u64),
-        )
+        // A SELF keeps the section-header offset of the ELF it was made
+        // from, which lies beyond the SELF file (measured on the same dump);
+        // the PS4 loader and shadPS4 read program headers only. A plain ELF
+        // must still hold its section table.
+        || representation == ShadPs4BootRepresentation::Ps4Elf
+            && !fits(
+                u64_at(header, 40),
+                u16_at(header, 60) as u64 * u16_at(header, 58) as u64,
+                length,
+            )
     {
         return Err(invalid());
     }
