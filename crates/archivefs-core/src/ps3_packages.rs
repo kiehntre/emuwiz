@@ -25,13 +25,16 @@ const MAX_METADATA_ENTRIES: u32 = 64;
 /// What kind of content a package installs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum PackageClass {
-    /// A complete game (a PS3 game, or a PS1, PS2, PSP, minis or NEOGEO
-    /// classic sold for PS3): installing it gives something to play.
+    /// A complete game (a PS3 game, or a PSP, minis or NEOGEO title sold
+    /// for PS3): installing it gives something to play.
     Game,
     /// A PlayStation 1 classic sold for PS3. RPCS3 installs it but gives
     /// nothing to start (measured with RPCS3 0.0.42, 2026-12-05): it is
     /// shown, never offered as ready to install and play.
     Ps1Classic,
+    /// A PlayStation 2 classic sold for PS3: the same (measured with RPCS3
+    /// 0.0.42, 2026-12-05: installed, no program to start).
+    Ps2Classic,
     /// Data for a game that must already be installed: an update, an
     /// episode or other add-on content. The package does not say which.
     GameData,
@@ -40,6 +43,14 @@ pub enum PackageClass {
     Other,
     /// The package does not say, or says something EmuWiz does not know.
     NotStated,
+}
+
+impl PackageClass {
+    /// A classic of an older console sold for PS3, which RPCS3 installs but
+    /// cannot start.
+    pub fn is_classic(self) -> bool {
+        matches!(self, Self::Ps1Classic | Self::Ps2Classic)
+    }
 }
 
 /// Whether installing needs a licence file (`.rap`).
@@ -89,8 +100,9 @@ fn class_of(content_type: u32) -> PackageClass {
     match content_type {
         // PS3 game, PS1 classic, PSP / PC Engine, PSP go, minis, NEOGEO,
         // PS2 classic, PSP remaster.
-        0x05 | 0x07 | 0x0E | 0x0F | 0x10 | 0x12 | 0x14 => PackageClass::Game,
+        0x05 | 0x07 | 0x0E | 0x0F | 0x10 | 0x14 => PackageClass::Game,
         0x06 => PackageClass::Ps1Classic,
+        0x12 => PackageClass::Ps2Classic,
         0x04 => PackageClass::GameData,
         // Theme, widget, licence, system module, avatar, memory card.
         0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x11 => PackageClass::Other,
@@ -279,7 +291,7 @@ pub fn packages_for_row(row: &Path) -> Option<(String, Vec<PackageFact>)> {
         }
     }
     let rank = |fact: &PackageFact| match fact.class {
-        PackageClass::Game | PackageClass::Ps1Classic => 0,
+        PackageClass::Game | PackageClass::Ps1Classic | PackageClass::Ps2Classic => 0,
         PackageClass::GameData => 1,
         PackageClass::Other | PackageClass::NotStated => 2,
     };
@@ -363,8 +375,8 @@ pub enum PackageGroupState {
     LicenceMissing,
     /// Only add-on or update data: the game itself is not here.
     GameMissing,
-    /// The game is a PlayStation 1 classic: RPCS3 can install it but cannot
-    /// start it.
+    /// The game is a PlayStation 1 or 2 classic: RPCS3 can install it but
+    /// cannot start it.
     NotPlayableInRpcs3,
 }
 
@@ -372,11 +384,7 @@ impl PackageGroup {
     pub fn state(&self) -> PackageGroupState {
         if self.games.is_empty() {
             PackageGroupState::GameMissing
-        } else if self
-            .games
-            .iter()
-            .all(|fact| fact.class == PackageClass::Ps1Classic)
-        {
+        } else if self.games.iter().all(|fact| fact.class.is_classic()) {
             PackageGroupState::NotPlayableInRpcs3
         } else if self
             .games
@@ -409,7 +417,9 @@ pub fn group_packages(facts: Vec<PackageFact>) -> (Vec<PackageGroup>, Vec<Packag
                 other: Vec::new(),
             });
         match fact.class {
-            PackageClass::Game | PackageClass::Ps1Classic => group.games.push(fact),
+            PackageClass::Game | PackageClass::Ps1Classic | PackageClass::Ps2Classic => {
+                group.games.push(fact)
+            }
             PackageClass::GameData => group.game_data.push(fact),
             PackageClass::Other | PackageClass::NotStated => group.other.push(fact),
         }
@@ -511,6 +521,8 @@ mod tests {
         let classic_fact = observe(&classic, &licences).unwrap();
         // A PlayStation 1 classic is told apart: never "ready to install".
         assert_eq!(classic_fact.class, PackageClass::Ps1Classic);
+        assert_eq!(class_of(0x12), PackageClass::Ps2Classic);
+        assert!(PackageClass::Ps2Classic.is_classic() && !PackageClass::Game.is_classic());
         let locked_fact = observe(&locked, &licences).unwrap();
         assert!(!locked_fact.licence_satisfied());
 
