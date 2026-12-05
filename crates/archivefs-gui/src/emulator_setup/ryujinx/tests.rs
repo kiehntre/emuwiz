@@ -127,7 +127,7 @@ fn missing_keys_say_what_to_do_and_offer_to_open_ryujinx_not_play() {
         panic!("Play must not be offered without keys");
     };
     assert_eq!(blocker.kind, GamerBlockerKind::EmulatorSetupIncomplete);
-    assert!(blocker.detail.contains("Actions → Install Keys"));
+    assert!(blocker.detail.contains("Actions > Install Keys"));
     let shown = panel_text(&snapshot);
     assert!(has_line(&shown, "Open Ryujinx to install keys"), "{shown}");
     assert!(!has_line(&shown, "Play in Ryujinx"), "{shown}");

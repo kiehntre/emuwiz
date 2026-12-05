@@ -203,7 +203,7 @@ fn a_never_started_ryujinx_is_found_and_asks_for_keys_in_plain_words() {
     };
     let explanation = refusal.explanation();
     assert!(
-        explanation.contains("Actions → Install Keys"),
+        explanation.contains("Actions > Install Keys"),
         "{explanation}"
     );
     assert!(

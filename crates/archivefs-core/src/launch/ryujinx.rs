@@ -41,7 +41,7 @@ pub const FLATPAK_APP_ID: &str = "io.github.ryubing.Ryujinx";
 /// Inside the profile folder. Checked for existence only.
 pub const KEYS_FILE: &str = "system/prod.keys";
 /// What a person does about missing keys, in Ryujinx's own words.
-pub const KEYS_HOW_TO: &str = "Open Ryujinx and choose Actions → Install Keys, then Actions → Install Firmware. EmuWiz never reads your keys or firmware; it only checks that the keys file is there.";
+pub const KEYS_HOW_TO: &str = "Open Ryujinx and choose Actions > Install Keys, then Actions > Install Firmware. EmuWiz never reads your keys or firmware; it only checks that the keys file is there.";
 
 const NATIVE_NAMES: [&str; 2] = ["Ryujinx", "ryujinx"];
 

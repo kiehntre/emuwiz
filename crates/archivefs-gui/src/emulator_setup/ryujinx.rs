@@ -203,7 +203,7 @@ impl Snapshot {
                 "Saves and settings stay in Ryujinx's own profile, never beside the game.".into(),
             );
             details.push(
-                "If Ryujinx asks for firmware, choose Actions → Install Firmware there.".into(),
+                "If Ryujinx asks for firmware, choose Actions > Install Firmware there.".into(),
             );
         }
         details
