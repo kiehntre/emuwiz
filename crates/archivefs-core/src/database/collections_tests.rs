@@ -1011,9 +1011,12 @@ fn a_game_that_cannot_be_reached_keeps_its_row_identity_and_membership_and_gets_
     let root = f.source.parent().unwrap().to_path_buf();
     let drive = root.join("drive");
     fs::create_dir_all(&drive).unwrap();
+    // A folder named for its system, as in an ordinary collection.
+    let games = f.source.join("gb");
+    fs::create_dir_all(&games).unwrap();
     fs::write(drive.join("Linked.gb"), game_boy_rom(1)).unwrap();
-    std::os::unix::fs::symlink(drive.join("Linked.gb"), f.source.join("Linked.gb")).unwrap();
-    fs::write(f.source.join("Plain.gb"), game_boy_rom(2)).unwrap();
+    std::os::unix::fs::symlink(drive.join("Linked.gb"), games.join("Linked.gb")).unwrap();
+    fs::write(games.join("Plain.gb"), game_boy_rom(2)).unwrap();
     scan_and_persist(&mut f.database, &f.config, "first").unwrap();
     let favourites_id = f.database.favourites_collection_id().unwrap();
     for name in ["Linked.gb", "Plain.gb"] {
@@ -1054,7 +1057,7 @@ fn a_game_that_cannot_be_reached_keeps_its_row_identity_and_membership_and_gets_
 
     // The drive goes away and the plain file with it.
     fs::rename(&drive, root.join("drive.away")).unwrap();
-    fs::rename(f.source.join("Plain.gb"), root.join("Plain.gb.away")).unwrap();
+    fs::rename(games.join("Plain.gb"), root.join("Plain.gb.away")).unwrap();
     scan_and_persist(&mut f.database, &f.config, "away").unwrap();
     let while_away = rows(&f.database);
     assert_eq!(favourites(&f.database), members);
@@ -1075,13 +1078,13 @@ fn a_game_that_cannot_be_reached_keeps_its_row_identity_and_membership_and_gets_
     assert!(!away_of("Linked.gb"));
     assert!(away_of("Plain.gb"));
     assert!(
-        f.source.join("Linked.gb").is_symlink(),
+        games.join("Linked.gb").is_symlink(),
         "the link is left alone"
     );
 
     // Both return.
     fs::rename(root.join("drive.away"), &drive).unwrap();
-    fs::rename(root.join("Plain.gb.away"), f.source.join("Plain.gb")).unwrap();
+    fs::rename(root.join("Plain.gb.away"), games.join("Plain.gb")).unwrap();
     scan_and_persist(&mut f.database, &f.config, "back").unwrap();
     assert_eq!(rows(&f.database), first);
     assert_eq!(favourites(&f.database), members);

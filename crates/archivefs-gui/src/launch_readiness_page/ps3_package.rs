@@ -142,13 +142,13 @@ impl Checked {
     }
 }
 
-/// Asks the shared bounded reader whether a file's storage is delivering.
-type Probe = dyn Fn(&Path) -> ProbeResult + Send + Sync;
-
 /// Everything the panel needs to know about a row. Runs on the worker
 /// thread only. With a `probe`, a package whose storage is not delivering
 /// is refused before anything of it is opened here.
-fn check(row: &Path, probe: Option<&Probe>) -> Checked {
+///
+/// `probe` asks the shared bounded reader whether a file's storage is
+/// delivering.
+fn check(row: &Path, probe: Option<&dyn Fn(&Path) -> ProbeResult>) -> Checked {
     if let Some(probe) = probe {
         let answer = probe(row);
         if !answer.availability.playable() {
