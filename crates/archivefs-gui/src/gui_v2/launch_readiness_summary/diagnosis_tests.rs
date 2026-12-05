@@ -826,3 +826,96 @@ fn a_missing_retroarch_core_is_named_and_keeps_its_fix() {
         "a standalone emulator names no RetroArch core"
     );
 }
+
+/// #753 acceptance (05ca84d5): a game its emulator refuses for a reason of
+/// its own showed "The emulator setup is incomplete…" on the Library card
+/// (Mesen, Amiberry) or nothing at all (Atari800, Caprice32, which refuse
+/// when Play is pressed). The card now leads with the real reason.
+#[test]
+fn the_library_card_says_the_real_reason_a_game_file_was_refused() {
+    const GENERIC: &str = "The emulator setup is incomplete";
+    let not_eligible = LaunchBlocker::new(
+        LaunchBlockerKind::ProfileIneligible,
+        "the discovered profile is not eligible",
+    );
+    let multi_disk = "This ADF may be one disk of a multi-disk set (disk numbers, or other disk images beside it that EmuWiz cannot rule out). Multi-disk games need an explicit disk set and are not started from one disk.";
+    let unverifiable =
+        "Hallway.zip holds more than one file, so Mesen cannot be given one verified game.";
+    for (adapter, blockers, reason) in [
+        (
+            "mesen",
+            vec![
+                LaunchBlocker::new(
+                    LaunchBlockerKind::MesenContentFormatUnsupported,
+                    format!(
+                        "{unverifiable} {}",
+                        crate::emulator_setup::mesen::NOTHING_CHANGED
+                    ),
+                ),
+                not_eligible.clone(),
+            ],
+            unverifiable,
+        ),
+        (
+            "amiberry",
+            vec![LaunchBlocker::new(
+                LaunchBlockerKind::ProfileIneligible,
+                multi_disk,
+            )],
+            multi_disk,
+        ),
+    ] {
+        let mut candidate = blocked(&[], Some("/g/game.bin"), FirmwareReadiness::NotRequired);
+        candidate.target = LaunchTarget::Standalone {
+            adapter_id: adapter,
+            profile_id: "default".into(),
+            profile_path: None,
+        };
+        candidate.blockers = blockers;
+        candidate.readiness = LaunchReadiness::Blocked;
+        let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
+        let card = compact(&summary, false);
+        assert!(card.reason.contains(reason), "{adapter}: {}", card.reason);
+        assert!(!card.reason.contains(GENERIC), "{adapter}: {}", card.reason);
+        assert!(!card.reason.contains(".."), "{adapter}: {}", card.reason);
+        assert!(!card.play_enabled, "{adapter}");
+        assert_eq!(card.more_findings, 0, "{adapter}: one reason, said once");
+    }
+    // An Amiberry profile that is simply not eligible keeps the general words.
+    let mut plain = blocked(&[], Some("/g/game.adf"), FirmwareReadiness::NotRequired);
+    plain.target = LaunchTarget::Standalone {
+        adapter_id: "amiberry",
+        profile_id: "default".into(),
+        profile_path: None,
+    };
+    plain.blockers = vec![not_eligible];
+    plain.readiness = LaunchReadiness::Blocked;
+    let summary = project(&plan(vec![plain]), ReadinessFreshness::Current);
+    assert!(compact(&summary, false).reason.contains(GENERIC));
+
+    // Atari800 and Caprice32 check the file when Play is pressed.
+    for said in [
+        "Atari800 was not started: Not a supported small ATR/XFD floppy envelope, or Atari800 would dispatch these bytes as another file type",
+        "Caprice32 was not started: the disk image is not a CPCEMU DSK",
+    ] {
+        let mut summary = summary_for(&[]);
+        let before = compact(&summary, false);
+        assert!(!before.reason.contains(said));
+        let mut tracker = AttemptTracker::default();
+        tracker.started();
+        tracker.finished(Some(7), Some(LaunchFailure::new(None, said.into())));
+        summary.attempt = tracker.for_game(7).cloned();
+        let card = compact(&summary, false);
+        assert!(card.reason.contains(said), "{}", card.reason);
+        assert_eq!(card.play_enabled, before.play_enabled, "Play is unchanged");
+    }
+    // A refused cheat launch does not speak for the game itself.
+    let mut summary = summary_for(&[]);
+    let before = compact(&summary, false).reason;
+    summary.attempt = Some(Attempt::CouldNotStart {
+        cause: StartFailure::CheatsRefused,
+        reason: "RetroArch was not started: the cheat file changed".into(),
+        technical: String::new(),
+    });
+    assert_eq!(compact(&summary, false).reason, before);
+}

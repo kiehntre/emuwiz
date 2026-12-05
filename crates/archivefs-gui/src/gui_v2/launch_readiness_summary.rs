@@ -453,6 +453,16 @@ fn identity_unknown_summary(reason: IdentityUnknownReason) -> GameReadinessSumma
             None,
             Some(ReadinessAction::TryAnyway),
         ),
+        IdentityUnknownReason::ChangedSinceVerified(_) => base(
+            ReadinessPresentationState::Blocked,
+            reason.banner_title(),
+            &reason.banner_body(),
+            IdentitySummary::NeedsReview,
+            SourceSummary::RecheckNeeded,
+            FirmwareSummary::Unknown,
+            None,
+            Some(ReadinessAction::CheckGamesFolder),
+        ),
         IdentityUnknownReason::SystemUnknown => base(
             ReadinessPresentationState::NeedsSystem,
             "The system for this game is not known",
@@ -1156,6 +1166,38 @@ fn setup_action_for(candidate: &LaunchCandidate) -> ReadinessAction {
     }
 }
 
+/// The native emulators of the #753 collection. Each has its own card on the
+/// Emulator Setup page, where its program is chosen.
+const NATIVE_SETUP_CARDS: [&str; 5] = ["atari800", "caprice32", "mesen", "hatari", "amiberry"];
+
+/// The Emulator Setup card "Set up emulator" should open at for this game,
+/// when one of the #753 native emulators is the emulator in question: no
+/// program was found or chosen for the game's system (no option at all), or
+/// the game's only option is that emulator. `None` leaves the page at its
+/// top, as before (#753 acceptance: the card was 27 wheel notches down).
+pub(crate) fn setup_card_for(input: &LaunchReadinessInput) -> Option<&'static str> {
+    let LaunchReadinessInput::Plan { plan, .. } = input else {
+        return None;
+    };
+    match plan.candidates.as_slice() {
+        [] => {
+            archivefs_core::launch::launch_compatibility_for_platform(plan.platform_id.as_deref()?)?
+                .standalone_adapters
+                .iter()
+                .copied()
+                .find(|adapter| NATIVE_SETUP_CARDS.contains(adapter))
+        }
+        [only] => match &only.target {
+            LaunchTarget::Standalone { adapter_id, .. } => NATIVE_SETUP_CARDS
+                .iter()
+                .copied()
+                .find(|card| card == adapter_id),
+            LaunchTarget::RetroArchCore { .. } => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
     match action {
         ReadinessAction::Play => "Play",
@@ -1371,12 +1413,18 @@ pub(crate) struct CompactReadiness {
 /// identity answer is not final yet.
 pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) -> CompactReadiness {
     use ReadinessPresentationState as State;
-    let reason = match summary.findings.first() {
-        Some(finding) => match &finding.missing {
+    let reason = match (&summary.attempt, summary.findings.first()) {
+        // A game refused when Play was pressed (Atari800's irregular or
+        // oversized ATR, a disk Caprice32's launch check turns down) says
+        // why here too, not only under Activity (#753 acceptance).
+        (Some(attempt), _) if attempt.refused_before_start() => {
+            format!("{} {}", attempt.title(), attempt.why())
+        }
+        (_, Some(finding)) => match &finding.missing {
             Some(missing) => format!("{}. {missing}. {}", finding.title, finding.why),
             None => format!("{}. {}", finding.title, finding.why),
         },
-        None => summary.explanation.clone(),
+        (_, None) => summary.explanation.clone(),
     };
     let fix = summary
         .primary_action
@@ -2443,6 +2491,82 @@ pub(crate) mod tests {
             ReadinessFreshness::Current,
         );
         assert_eq!(summary.primary_action, Some(ReadinessAction::SetUpEmulator));
+    }
+
+    /// #753 acceptance (05ca84d5, Caprice32 C8): a verified DSK whose header
+    /// was overwritten was refused as "System taken from the folder name",
+    /// with "confirm the system and it can be started" and nothing to
+    /// confirm. It now says the file changed since it was verified, and
+    /// neither message promises a confirmation the page may not have.
+    #[test]
+    fn a_file_changed_since_it_was_verified_says_so_and_promises_no_confirmation() {
+        use crate::launch_readiness_page::IdentityUnknownReason as R;
+        let changed = R::ChangedSinceVerified("Amstrad CPC");
+        for text in [changed.banner_body(), changed.blocker_text()] {
+            assert!(text.contains("changed since"), "{text}");
+            assert!(
+                text.contains("may not be a valid Amstrad CPC game file"),
+                "{text}"
+            );
+            assert!(text.contains("will not start it"), "{text}");
+        }
+        assert_eq!(
+            changed.banner_title(),
+            "This file has changed since it was verified"
+        );
+        // It is refused outright: no identity screen, no try.
+        assert!(!changed.has_identity_screen());
+        let summary = project(
+            &LaunchReadinessInput::IdentityUnknown(changed),
+            ReadinessFreshness::Current,
+        );
+        assert_eq!(summary.status, ReadinessPresentationState::Blocked);
+        assert_eq!(
+            summary.primary_action,
+            Some(ReadinessAction::CheckGamesFolder)
+        );
+        let card = compact(&summary, false);
+        assert!(!card.play_enabled);
+        assert!(card.reason.contains("changed"), "{}", card.reason);
+        for reason in [changed, R::FolderOnly("Amstrad CPC")] {
+            for text in [reason.banner_body(), reason.blocker_text()] {
+                let text = text.to_lowercase();
+                assert!(!text.contains("confirm the system"), "{text}");
+            }
+        }
+    }
+
+    /// #753 acceptance (05ca84d5): with no program found or chosen, "Set up
+    /// emulator" opened Emulator Setup at the top of its long page instead
+    /// of at the emulator's own card.
+    #[test]
+    fn set_up_emulator_names_the_native_emulators_card_when_no_program_is_set_up() {
+        for (platform, card) in [
+            ("Atari 8-bit", "atari800"),
+            ("Amstrad CPC", "caprice32"),
+            ("NES", "mesen"),
+            ("AtariST", "hatari"),
+            ("Amiga", "amiberry"),
+        ] {
+            let mut input = plan(vec![]);
+            if let LaunchReadinessInput::Plan { plan, .. } = &mut input {
+                plan.platform_id = Some(platform.into());
+            }
+            let summary = project(&input, ReadinessFreshness::Current);
+            assert_eq!(
+                summary.primary_action,
+                Some(ReadinessAction::SetUpEmulator),
+                "{platform}"
+            );
+            assert_eq!(setup_card_for(&input), Some(card), "{platform}");
+        }
+        // A system none of them plays, or a game with other options, keeps
+        // the page at its top.
+        assert_eq!(setup_card_for(&plan(vec![])), None);
+        assert_eq!(
+            setup_card_for(&LaunchReadinessInput::IdentityConflicting),
+            None
+        );
     }
 
     /// #753 acceptance: "Set up emulator" for a blocked native Atari800 or

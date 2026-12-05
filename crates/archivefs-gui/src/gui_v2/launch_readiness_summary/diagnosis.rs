@@ -281,6 +281,39 @@ pub(crate) fn single(cause: Cause) -> Vec<Finding> {
     }]
 }
 
+/// What the planner says of any profile it did not find eligible.
+const PROFILE_NOT_ELIGIBLE: &str = "the discovered profile is not eligible";
+
+const AMIBERRY_OWN_REASON: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "Amiberry will not start this game as things are",
+    why: "That is the exact reason from EmuWiz's check of this game file and your Amiberry profile. Your game file was found and is unchanged. The Launch page shows the same reason on the Amiberry option.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
+/// An emulator's own reason for refusing this game file, where its setup
+/// gave one: the wording that leads and the reason to show with it. The
+/// Library card then says that reason, not a general "the emulator setup is
+/// incomplete" (#753 acceptance: Mesen's unverifiable zip, Amiberry's ADF
+/// that may be one disk of a set).
+fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wording, String)> {
+    let wording = match blocker.kind {
+        LaunchBlockerKind::MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
+        LaunchBlockerKind::ProfileIneligible
+            if adapter == Some("amiberry") && blocker.detail != PROFILE_NOT_ELIGIBLE =>
+        {
+            AMIBERRY_OWN_REASON
+        }
+        _ => return None,
+    };
+    let reason = blocker
+        .detail
+        .trim_end_matches(crate::emulator_setup::mesen::NOTHING_CHANGED)
+        .trim()
+        .trim_end_matches('.');
+    (!reason.is_empty()).then(|| (wording, reason.to_owned()))
+}
+
 fn blocker_line(blocker: &LaunchBlocker) -> String {
     format!("{:?}: {}", blocker.kind, blocker.detail)
 }
@@ -309,8 +342,22 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
             by_cause.push((cause, wording, vec![line]));
         }
     };
+    let refusal = candidate
+        .blockers
+        .iter()
+        .find_map(|blocker| own_refusal(blocker, adapter));
     for blocker in &candidate.blockers {
-        let wording = specific(blocker.kind, adapter);
+        if let Some((refused, _)) = &refusal
+            && blocker.kind == LaunchBlockerKind::ProfileIneligible
+            && blocker.detail == PROFILE_NOT_ELIGIBLE
+        {
+            // The planner's general "not eligible" only repeats that refusal.
+            push(refused.cause, None, blocker_line(blocker));
+            continue;
+        }
+        let wording = own_refusal(blocker, adapter)
+            .map(|(wording, _)| wording)
+            .or_else(|| specific(blocker.kind, adapter));
         push(
             wording.map_or_else(|| classify(blocker.kind), |wording| wording.cause),
             wording,
@@ -352,9 +399,12 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
                 title,
                 why,
                 fix,
-                missing: (cause == Cause::EmulatorSetupIncomplete)
-                    .then(|| missing_core.clone())
-                    .flatten(),
+                missing: match &refusal {
+                    Some((refused, reason)) if refused.cause == cause => Some(reason.clone()),
+                    _ => (cause == Cause::EmulatorSetupIncomplete)
+                        .then(|| missing_core.clone())
+                        .flatten(),
+                },
                 technical,
             }
         })
@@ -546,6 +596,17 @@ fn unquoted(quoted: &str) -> Option<String> {
 }
 
 impl Attempt {
+    /// The last Play was declined, with a reason in words, before any
+    /// emulator ran. A refused cheat launch is not one: the game itself
+    /// still plays.
+    pub(crate) fn refused_before_start(&self) -> bool {
+        matches!(
+            self,
+            Self::CouldNotStart { cause, reason, .. }
+                if *cause != StartFailure::CheatsRefused && !reason.is_empty()
+        )
+    }
+
     pub(crate) fn title(&self) -> &'static str {
         match self {
             Self::CouldNotStart {

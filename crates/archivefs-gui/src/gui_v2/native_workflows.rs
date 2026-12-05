@@ -490,18 +490,37 @@ pub(super) const UNVERIFIED_LAUNCH_NEXT_STEP: &str = "Next step: Review identity
 
 /// The Launch page's scroller: the shared page-content scroller that brings a
 /// control into view when keyboard focus reaches it (see `simple_shell`).
+///
+/// It scrolls in the height the page has left. In a small window (1100x720
+/// with the "How do you play this game?" box above it) that was a one-row
+/// strip (#753 acceptance), so it is never given less than
+/// [`LAUNCH_LIST_MIN_HEIGHT`]: the page around it scrolls to reach the rest.
 pub(super) fn launch_scroll<R>(
     ui: &mut egui::Ui,
     game_id: i64,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    super::simple_shell::show_focus_reveal_scroll_entering(
-        ui,
-        ("v2_native_launch", game_id),
-        [true, true],
-        content,
+    let scroller = |ui: &mut egui::Ui| {
+        super::simple_shell::show_focus_reveal_scroll_entering(
+            ui,
+            ("v2_native_launch", game_id),
+            [true, true],
+            content,
+        )
+    };
+    if ui.available_height() >= LAUNCH_LIST_MIN_HEIGHT {
+        return scroller(ui);
+    }
+    ui.allocate_ui(
+        egui::vec2(ui.available_width(), LAUNCH_LIST_MIN_HEIGHT),
+        scroller,
     )
+    .inner
 }
+
+/// The least height the Launch page's readiness list is shown in: enough for
+/// a status row, its explanation and a button without scrolling inside it.
+pub(super) const LAUNCH_LIST_MIN_HEIGHT: f32 = 320.0;
 
 /// What the game page already knows about this entry before readiness runs.
 #[derive(Clone, Copy, Default)]
@@ -1579,6 +1598,14 @@ impl NativeWorkflows {
         }
         if action == ReadinessAction::LookUpOnline {
             self.lookup_online_requested = true;
+        }
+        if action == ReadinessAction::SetUpEmulator
+            && let Some(card) =
+                launch_readiness_summary::setup_card_for(&self.shown_launch_input().input)
+        {
+            // Emulator Setup opens at that emulator's card, once.
+            self.app.emulator_readiness.emulator_setup_focus =
+                Some(crate::EmulatorSetupFocus::Emulator(card.to_owned()));
         }
         if action == ReadinessAction::Play && !self.play_offered(game_id) {
             // Nothing is queued: the Launch page shows the checks, and Play

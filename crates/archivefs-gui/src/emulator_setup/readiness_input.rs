@@ -46,6 +46,10 @@ pub(crate) struct ReadinessSources<'a> {
     /// The system a current verified catalogue match gives exactly this
     /// unchanged file (see `unverified_media::Established`).
     pub(crate) verified_system: &'a dyn Fn(&Path) -> Option<&'static str>,
+    /// The system exactly this path was verified as, when the file has
+    /// plainly been changed since (`VerifiedSystem::changed_since_verified`).
+    /// Only words the refusal; it never allows a launch.
+    pub(crate) verified_then_changed: &'a dyn Fn(&Path) -> Option<&'static str>,
     /// A one-launch "Try anyway" system for exactly this path (in memory
     /// only; see `unverified_media`). Background workers never have one.
     pub(crate) system_trial: &'a dyn Fn(&Path) -> Option<&'static str>,
@@ -536,10 +540,17 @@ impl ReadinessSources<'_> {
                         identity_unverified = Some(basis);
                     }
                     Outcome::NeedsConfirmation(platform) => {
-                        lane_reason =
-                            Some(launch_readiness_page::IdentityUnknownReason::FolderOnly(
-                                archivefs_core::platform::display_name_for(platform),
-                            ));
+                        use launch_readiness_page::IdentityUnknownReason as Reason;
+                        // The same refusal, said as what happened: this is
+                        // not the file that was verified any more.
+                        let changed = prepared_copy.is_none()
+                            && (self.verified_then_changed)(path) == Some(platform);
+                        let name = archivefs_core::platform::display_name_for(platform);
+                        lane_reason = Some(if changed {
+                            Reason::ChangedSinceVerified(name)
+                        } else {
+                            Reason::FolderOnly(name)
+                        });
                     }
                     Outcome::Contradicted { recorded, content } => {
                         lane_reason = Some(

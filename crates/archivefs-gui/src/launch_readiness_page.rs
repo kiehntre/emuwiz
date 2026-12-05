@@ -165,6 +165,12 @@ pub(crate) enum IdentityUnknownReason {
     /// system's display name). The person must confirm the system first;
     /// a folder guess never becomes trusted platform identity by itself.
     FolderOnly(&'static str),
+    /// The file was verified as a game for this system (payload: its display
+    /// name) and has been changed since, so it is no longer that verified
+    /// file and nothing else says what it is. Refused exactly as
+    /// [`Self::FolderOnly`] would be; this only says what happened. No try is
+    /// offered: the file is restored, or scanned again as what it now is.
+    ChangedSinceVerified(&'static str),
     /// No system is recorded for this game at all, but its format is one that
     /// at least one system with an installed launch route lists, and its own
     /// bytes rule none of those out. The person may try it once as one of
@@ -236,7 +242,10 @@ impl IdentityUnknownReason {
             Self::AmigaHardDisk => format!("Amiga hard-disk image. {AMIGA_HDF_NOTE}"),
             Self::AmigaIpf => format!("Amiga IPF image. {AMIGA_IPF_NOTE}"),
             Self::FolderOnly(system) => format!(
-                "Only the folder name says this is a {system} game, and this file format is used by other systems too. Confirm the system on the identity screen to try launching it."
+                "Only the folder name says this is a {system} game, and this file format is used by other systems too. Review identity shows what EmuWiz knows and lets you choose the system yourself."
+            ),
+            Self::ChangedSinceVerified(system) => format!(
+                "This file has changed since EmuWiz verified it as a {system} game. It is no longer that verified file and may not be a valid {system} game file, so EmuWiz will not start it. Put the original file back, or rescan its folder so it is checked again."
             ),
             Self::SystemUnknown => {
                 "No system is recorded for this game. Try it once as a compatible system, or choose the system on the identity screen.".into()
@@ -263,6 +272,7 @@ impl IdentityUnknownReason {
             Self::AmigaHardDisk => "Amiga hard-disk image",
             Self::AmigaIpf => "Amiga IPF image",
             Self::FolderOnly(_) => "System taken from the folder name",
+            Self::ChangedSinceVerified(_) => "This file has changed since it was verified",
             Self::SystemUnknown => "System not known",
             Self::NoLaunchRoute(_) => "No emulator installed for this system",
             Self::MediaConflict { .. } => "The file says it is for another system",
@@ -306,9 +316,18 @@ impl IdentityUnknownReason {
             Self::FolderOnly(system) => format!(
                 "EmuWiz only knows this is a {system} game from the folder it is in, and this \
                  file format is shared with other systems, so it will not trust the folder on its \
-                 own. If it really is a {system} game, confirm the system and it can be started \
-                 with a \"game not identified\" warning. Your choice does not identify the game \
-                 or count as catalogue (DAT) verification."
+                 own. Where an emulator installed here can try it as a {system} game, that \
+                 choice is listed below and starts it once with a \"game not identified\" \
+                 warning; when nothing is listed, no installed emulator can try it. Your choice \
+                 does not identify the game or count as catalogue (DAT) verification."
+            ),
+            Self::ChangedSinceVerified(system) => format!(
+                "EmuWiz verified this file as a {system} game, and the file has been changed \
+                 since then. It is no longer that verified file, and it may not be a valid \
+                 {system} game file at all, so EmuWiz will not start it. If you did not mean \
+                 to change it, put the original file back. Otherwise rescan its folder so \
+                 EmuWiz checks the file as it is now. Nothing was started, and EmuWiz did \
+                 not change the file."
             ),
             Self::SystemUnknown => {
                 "EmuWiz has no system recorded for this game and the file does not say which \

@@ -1038,6 +1038,12 @@ impl ArchiveFsApp {
                 .filter(|(hinted, _)| hinted == path)
                 .and_then(|(path, system)| system.current_for(path))
         };
+        let verified_then_changed = |path: &Path| {
+            self.catalogued_verified_system
+                .as_ref()
+                .filter(|(hinted, _)| hinted == path)
+                .and_then(|(path, system)| system.changed_since_verified(path))
+        };
         let system_unknown = |path: &Path| {
             self.catalogued_row_health
                 .as_ref()
@@ -1068,6 +1074,7 @@ impl ArchiveFsApp {
             platform_hint: &platform_hint,
             platform_source: &platform_source,
             verified_system: &verified_system,
+            verified_then_changed: &verified_then_changed,
             system_trial: &system_trial,
             remembered_system:
                 &archivefs_core::launch::remembered_launch_system::remembered_launch_system,

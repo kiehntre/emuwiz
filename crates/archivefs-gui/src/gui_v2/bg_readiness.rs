@@ -527,6 +527,12 @@ pub(super) fn build_input(
             .filter(|_| p == archive.absolute_path)
             .and_then(|system| system.current_for(p))
     };
+    let verified_then_changed = |p: &Path| {
+        job.verified_system
+            .as_ref()
+            .filter(|_| p == archive.absolute_path)
+            .and_then(|system| system.changed_since_verified(p))
+    };
     let cheat_workflow = None;
     let is_arcade_set_directory =
         |p: &Path| archive.archive_kind == "arcade_set_directory" && p == archive.absolute_path;
@@ -548,6 +554,7 @@ pub(super) fn build_input(
             platform_hint: &platform_hint,
             platform_source: &platform_source,
             verified_system: &verified_system,
+            verified_then_changed: &verified_then_changed,
             system_trial: &|_| None,
             // A saved "Remember this launch choice" is the person's lasting
             // answer for this unchanged file, so the list shows it too.
