@@ -326,19 +326,38 @@ fn a_link_that_now_leads_to_another_game_is_refused() {
     );
 }
 
+/// A disc image whose own default.xex carries the expected title is
+/// launched in place: Xenia is given the image itself. A file merely named
+/// `.iso` is not a disc image and gets no identity, so it is refused.
 #[test]
-fn xbox_360_iso_is_refused() {
+fn an_xbox_360_disc_image_launches_in_place_and_a_file_only_named_iso_is_refused() {
     let ready = build_ready_fixture("xbox360-iso");
-    let iso = ready.fixture.write(
-        "games/game.iso",
+    let image = crate::xdvdfs_traversal::test_support::synthetic_single_root_file_image(
+        "default.xex",
         &xex_fixture(XEX_TITLE_ID_RAW, XEX_MEDIA_ID_RAW),
     );
+    let iso = ready.fixture.write("games/game.iso", &image);
     let mut request = ready.request.clone();
-    request.selected_content_path = iso;
+    request.selected_content_path = iso.clone();
+    let command = preflight_xenia_launch(&request, &ready.roots).unwrap();
+    assert_eq!(command.arguments, vec![iso.into_os_string()]);
+
+    let not_a_disc = ready.fixture.write(
+        "games/named.iso",
+        &xex_fixture(XEX_TITLE_ID_RAW, XEX_MEDIA_ID_RAW),
+    );
+    request.selected_content_path = not_a_disc;
     let error = preflight_xenia_launch(&request, &ready.roots).unwrap_err();
-    assert_eq!(
+    assert!(
+        matches!(
+            error.kind,
+            XeniaLaunchPreflightErrorKind::IdentityUnresolved
+                | XeniaLaunchPreflightErrorKind::XexIdentityUnavailable
+                | XeniaLaunchPreflightErrorKind::IdentityMismatch
+        ),
+        "{:?}: {}",
         error.kind,
-        XeniaLaunchPreflightErrorKind::ContentFormatUnsupported
+        error.detail
     );
 }
 

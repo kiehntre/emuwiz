@@ -289,8 +289,8 @@ fn mounted_zip_and_iso_content_are_rejected_not_treated_as_runnable() {
         LaunchBlockerKind::XeniaContentFormatUnsupported
     ));
 
-    // Xbox 360 ISO/disc-image parsing is not modeled by this build at all -
-    // refused as an unsupported format, never guessed at.
+    // A disc image is handed to Xenia as it is (Xenia opens it directly);
+    // its verified identity is the caller's, as for a loose .xex.
     let iso = candidate(Some(PathBuf::from("/games/Halo 3.iso")));
     let plan = build_xenia_command_plan(
         &resolved(),
@@ -299,11 +299,11 @@ fn mounted_zip_and_iso_content_are_rejected_not_treated_as_runnable() {
         &iso,
         &valid_binding("/opt/xenia/xenia_canary.exe"),
     );
-    assert!(plan.command.is_none());
-    assert!(has_blocker(
-        &plan,
-        LaunchBlockerKind::XeniaContentFormatUnsupported
-    ));
+    assert!(plan.blockers.is_empty());
+    assert_eq!(
+        plan.command.unwrap().arguments,
+        vec![std::ffi::OsString::from("/games/Halo 3.iso")]
+    );
 }
 
 #[test]

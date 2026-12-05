@@ -73,7 +73,7 @@ use crate::launch::planning::{
 use crate::launch::process_spawn::{self, CapturedFileIdentity, ProcessExitReport, WatchedProcess};
 use crate::launch::readiness::LaunchReadiness;
 use crate::launch::xenia_command::{
-    XENIA_SUPPORTED_PLATFORM_ID, XeniaCommand, build_xenia_command_plan, direct_xex_extension,
+    XENIA_SUPPORTED_PLATFORM_ID, XeniaCommand, build_xenia_command_plan,
 };
 use crate::patch_manager::{
     XeniaProfileDiscoveryRoots, discover_xenia_profiles, resolve_xenia_launch_binding,
@@ -328,7 +328,12 @@ pub fn preflight_xenia_launch(
             "the linked game leads somewhere else than when it was offered; check it again",
         ));
     }
-    let content_path = &launch_content.real;
+    // An Arcade / Games on Demand row is the title's content folder; Xenia
+    // is given the package file inside it that the shared recogniser
+    // verified. Everything below checks and binds that one file.
+    let launch_file = crate::launch::xenia_command::xenia_launch_file(&launch_content.real)
+        .unwrap_or_else(|| launch_content.real.clone());
+    let content_path = &launch_file;
     let content_identity = inspect_and_capture_content_identity(content_path)?;
 
     // --- 4: fresh identity re-inspection + verified XEX title/media ID ---
@@ -505,11 +510,11 @@ fn inspect_and_capture_content_identity(
             "content path is an outer archive/mount-input path, not direct content",
         ));
     }
-    if !direct_xex_extension(path) {
+    if crate::launch::xenia_command::xenia_launch_file(path).as_deref() != Some(path) {
         return Err(preflight_error(
             XeniaLaunchPreflightErrorKind::ContentFormatUnsupported,
-            "only a direct .xex file is supported by this native Xenia launch slice - Xbox 360 \
-             ISO, GOD containers, STFS packages, and ZIP-contained games are all refused",
+            "Xenia is given a .xex file, a disc image (.iso) or an Arcade / Games on Demand \
+             content package; ZIP-contained games are refused",
         ));
     }
     Ok(CapturedFileIdentity::capture(&metadata))
