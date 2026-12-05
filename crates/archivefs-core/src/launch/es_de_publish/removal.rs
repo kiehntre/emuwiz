@@ -414,11 +414,11 @@ struct UncheckedList {
 }
 
 impl UncheckedList {
-    /// Whether this list could reference `link`: always. Owner (2026-12-04):
-    /// a list that cannot be read, or is not understood, may hold absolute
-    /// or relative paths leading anywhere; a different folder, or a name not
-    /// found in its text, is no proof of independence. Every link is kept
-    /// until the list can be checked again.
+    /// Whether this list could reference `link`: always. Owner (2026-12-04,
+    /// 05): a list whose content cannot be read, or whose game paths cannot
+    /// all be accounted for, may hold absolute or relative paths leading
+    /// anywhere; a different folder, or a name not found in it, is no proof
+    /// of independence. Every link is kept until it can be checked again.
     fn could_reference(&self, _link: &Path) -> bool {
         true
     }
@@ -484,8 +484,74 @@ fn references_in(
     rom_root: Option<&Path>,
 ) -> Result<EsDeGamelistReferences, EsDePublicationError> {
     let xml = xml::inspect(text, gamelist_path)?;
+    Ok(references_from(
+        xml.paths.iter().map(String::as_str),
+        rom_root,
+    ))
+}
+
+/// What a game list's text points at. Only a complete document counts as
+/// an inventory: one `gameList` root, closed, with nothing malformed (the
+/// same check as before a list is written). Owner (2026-12-05): a list cut
+/// off, part-written or malformed is never one, however whole the paths
+/// still in it look: it is unchecked, and every link is kept.
+pub(super) fn references_of_text(
+    text: &str,
+    gamelist_path: &Path,
+    rom_root: Option<&Path>,
+) -> EsDeGamelistReferences {
+    references_in(text, gamelist_path, rom_root).unwrap_or_else(|_| EsDeGamelistReferences {
+        unchecked: vec![UncheckedList {
+            path: gamelist_path.to_path_buf(),
+        }],
+        ..Default::default()
+    })
+}
+
+/// What tells one state of a file from another: where it is, how long, and
+/// when it and its record last changed.
+#[cfg(unix)]
+fn file_state(path: &Path) -> Option<(u64, u64, u64, i64, i64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path).ok()?;
+    Some((
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    ))
+}
+
+#[cfg(not(unix))]
+fn file_state(path: &Path) -> Option<(u64, u64, u64, i64, i64, i64, i64)> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some((
+        0,
+        0,
+        metadata.len(),
+        modified.as_secs() as i64,
+        i64::from(modified.subsec_nanos()),
+        0,
+        0,
+    ))
+}
+
+/// What the written game paths of one list point at, resolved the same way
+/// from the paths a complete list was parsed into.
+fn references_from<'a>(
+    written_paths: impl Iterator<Item = &'a str>,
+    rom_root: Option<&Path>,
+) -> EsDeGamelistReferences {
     let mut references = EsDeGamelistReferences::default();
-    for written in &xml.paths {
+    for written in written_paths {
         let trimmed = written.trim();
         let absolute = if let Some(path) = matching::lexical_absolute(trimmed) {
             Some(path)
@@ -510,7 +576,7 @@ fn references_in(
             }
         }
     }
-    Ok(references)
+    references
 }
 
 /// What a bounded read of one file gave.
@@ -723,12 +789,22 @@ pub fn es_de_gamelist_references(
     {
         return Ok(EsDeGamelistReferences::default());
     }
+    // The file as it stood before the read and after it: a read that
+    // delivered fewer (or more) bytes than the file holds, or a file that
+    // was replaced or rewritten meanwhile (ES-DE saving it, say), is not a
+    // complete inventory.
+    let Some(before) = file_state(gamelist_path) else {
+        return Ok(unchecked());
+    };
     match reader.read_bounded(gamelist_path, GAMELIST_READ_MAX) {
+        BoundedRead::Bytes(bytes)
+            if bytes.len() as u64 != before.2 || file_state(gamelist_path) != Some(before) =>
+        {
+            Ok(unchecked())
+        }
         // Bytes that are not text cannot be searched faithfully: unread.
         BoundedRead::Bytes(bytes) => match String::from_utf8(bytes) {
-            Ok(text) => {
-                Ok(references_in(&text, gamelist_path, rom_root).unwrap_or_else(|_| unchecked()))
-            }
+            Ok(text) => Ok(references_of_text(&text, gamelist_path, rom_root)),
             Err(_) => Ok(unchecked()),
         },
         BoundedRead::NotChecked(_) | BoundedRead::Busy(_) => Ok(unchecked()),
@@ -1163,30 +1239,265 @@ mod tests {
         assert!(!kept.contains(&elsewhere.join("Unrelated.bin")));
     }
 
-    // Review S5: a list this parser does not accept (ES-DE writes an
-    // <alternativeEmulator> element before <gameList>) is not a reason to
-    // stop, and never a reason to treat its links as free: any link whose
-    // name appears in it, as written or XML-escaped, is referenced.
+    // Owner (2026-12-05): only a complete list is an inventory. Cut off
+    // cleanly between two games, with a path half written, or otherwise
+    // malformed, it keeps every link: the missing part could name any.
     #[test]
-    fn a_list_that_cannot_be_parsed_keeps_every_link() {
+    fn an_incomplete_list_is_never_an_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let roms = dir.path().join("roms/psx");
+        fs::create_dir_all(&roms).unwrap();
+        let list = dir.path().join("gamelist.xml");
+        let whole = "<?xml version=\"1.0\"?>\n<gameList>\n\t<game>\n\t\t<path>./First.chd</path>\n\t</game>\n\t<game>\n\t\t<path>./Second.chd</path>\n\t</game>\n</gameList>\n";
+        // Complete and valid: holds back what it lists, frees the rest.
+        fs::write(&list, whole).unwrap();
+        let references = es_de_gamelist_references(&list, Some(&roms), &DirectReader).unwrap();
+        assert!(references.unchecked_lists().is_empty());
+        assert!(references.references(&roms.join("First.chd")));
+        assert!(references.references(&roms.join("Second.chd")));
+        assert!(!references.references(&roms.join("Third.chd")));
+
+        let between_games = whole.find("\t<game>\n\t\t<path>./Second").unwrap();
+        let inside_a_path = whole.find("cond.chd").unwrap();
+        for (what, text) in [
+            ("cut off cleanly between two games", &whole[..between_games]),
+            ("cut off inside a path", &whole[..inside_a_path]),
+            (
+                "closing tag missing",
+                whole.trim_end().trim_end_matches("</gameList>"),
+            ),
+            (
+                "a second gameList",
+                "<gameList>\n<game><path>./First.chd</path></game>\n</gameList>\n<gameList />\n",
+            ),
+            ("empty file", ""),
+        ] {
+            fs::write(&list, text).unwrap();
+            let references = es_de_gamelist_references(&list, Some(&roms), &DirectReader).unwrap();
+            assert_eq!(references.unchecked_lists(), [list.clone()], "{what}");
+            // The game only the missing end named, and one never named.
+            assert!(references.references(&roms.join("Second.chd")), "{what}");
+            assert!(
+                references.references(Path::new("/zz9/qq8/Other.chd")),
+                "{what}"
+            );
+        }
+    }
+
+    /// Written by ES-DE itself (3.x, a system with an alternative emulator
+    /// chosen and no game metadata yet), byte for byte: the choice is its
+    /// own element before the root, and the empty root has a space.
+    const ES_DE_ALTERNATIVE_EMULATOR: &str = "<?xml version=\"1.0\"?>\n<alternativeEmulator>\n\t<label>Mednafen (Standalone)</label>\n</alternativeEmulator>\n<gameList />\n";
+
+    // Owner (2026-12-05): ES-DE's alternative-emulator layout is ordinary
+    // ES-DE, so it is a complete inventory like any other list and never
+    // holds an Undo back.
+    #[test]
+    fn es_de_alternative_emulator_lists_are_complete_inventories() {
+        let dir = tempfile::tempdir().unwrap();
+        let roms = dir.path().join("roms/saturn");
+        fs::create_dir_all(&roms).unwrap();
+        let list = dir.path().join("gamelist.xml");
+        // ES-DE's own file: it lists nothing, so it holds nothing back.
+        fs::write(&list, ES_DE_ALTERNATIVE_EMULATOR).unwrap();
+        let references = es_de_gamelist_references(&list, Some(&roms), &DirectReader).unwrap();
+        assert!(references.unchecked_lists().is_empty());
+        assert!(!references.references(&roms.join("Any.chd")));
+
+        // The same header with games, in ES-DE's layout: what it lists is
+        // held, the rest is free, and the label is never read as a game.
+        let with_games = ES_DE_ALTERNATIVE_EMULATOR.replace(
+            "<gameList />\n",
+            "<gameList>\n\t<game>\n\t\t<path>./Listed.chd</path>\n\t\t<name>Listed</name>\n\t\t<playcount>2</playcount>\n\t</game>\n\t<game>\n\t\t<path>/elsewhere/Absolute.chd</path>\n\t\t<name>Absolute</name>\n\t</game>\n</gameList>\n",
+        );
+        fs::write(&list, &with_games).unwrap();
+        let references = es_de_gamelist_references(&list, Some(&roms), &DirectReader).unwrap();
+        assert!(references.unchecked_lists().is_empty());
+        assert!(references.references(&roms.join("Listed.chd")));
+        assert!(references.references(Path::new("/elsewhere/Absolute.chd")));
+        assert!(!references.references(&roms.join("Free.chd")));
+        assert!(!references.references(&roms.join("Mednafen (Standalone)")));
+    }
+
+    // Undo takes its own entry out of such a list and leaves ES-DE's
+    // header, and everything else, exactly as it was.
+    #[test]
+    fn undo_in_an_alternative_emulator_list_keeps_the_header_byte_for_byte() {
         let dir = tempfile::tempdir().unwrap();
         let list = dir.path().join("gamelist.xml");
-        fs::write(
-            &list,
-            "<?xml version=\"1.0\"?>\n<alternativeEmulator>\n\t<label>Beetle PSX</label>\n</alternativeEmulator>\n<gameList>\n\t<game>\n\t\t<path>./Tom &amp; Jerry.chd</path>\n\t\t<name>Tom</name>\n\t</game>\n</gameList>\n",
-        )
-        .unwrap();
-        let references = es_de_gamelist_references(&list, None, &DirectReader).unwrap();
-        assert_eq!(references.unchecked_lists(), [list.clone()]);
-        // Not understood: no link is taken as independent of it, wherever
-        // it is and whether or not its text names it.
-        assert!(references.references(Path::new("/links/nes/Tom & Jerry.chd")));
-        assert!(references.references(Path::new("/zz9/qq8/Other.chd")));
-        assert_eq!(
-            references.unchecked_reason(Path::new("/zz9/qq8/Other.chd")),
-            Some(list.as_path())
+        let before = ES_DE_ALTERNATIVE_EMULATOR.replace(
+            "<gameList />\n",
+            "<gameList>\n\t<game>\n\t\t<path>./Mine.chd</path>\n\t\t<name>Mine</name>\n\t</game>\n</gameList>\n",
         );
-        assert!(!references.checked_references(Path::new("/links/nes/Tom & Jerry.chd")));
+        let published = before.replace("</gameList>", &format!("{C}</gameList>"));
+        fs::write(&list, &published).unwrap();
+        let removal = plan_es_de_gamelist_removal(&list, &[entry("/links/C.chd", "C")]).unwrap();
+        assert_eq!(removal.removed.len(), 1);
+        apply_es_de_gamelist_removal(&removal, &dir.path().join("before-undo.xml")).unwrap();
+        assert_eq!(fs::read_to_string(&list).unwrap(), before);
+    }
+
+    // The header is accepted only as ES-DE writes it, and only when the
+    // whole document is complete. Everything else stays unchecked: every
+    // link is kept.
+    #[test]
+    fn an_alternative_emulator_header_never_excuses_an_incomplete_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("gamelist.xml");
+        let header = "<?xml version=\"1.0\"?>\n<alternativeEmulator>\n\t<label>Mednafen (Standalone)</label>\n</alternativeEmulator>\n";
+        let games = "<gameList>\n\t<game>\n\t\t<path>./First.chd</path>\n\t</game>\n\t<game>\n\t\t<path>./Second.chd</path>\n\t</game>\n</gameList>\n";
+        let whole = format!("{header}{games}");
+        let between_games = whole.find("\t<game>\n\t\t<path>./Second").unwrap();
+        for (what, text) in [
+            ("cut off inside the header", whole[..40].to_string()),
+            ("the header and nothing else", header.to_string()),
+            (
+                "cut off cleanly between two games",
+                whole[..between_games].to_string(),
+            ),
+            (
+                "cut off inside a path",
+                whole[..whole.find("cond.chd").unwrap()].to_string(),
+            ),
+            (
+                "two headers",
+                format!("{header}{}{games}", &header[header.find("<alt").unwrap()..]),
+            ),
+            (
+                "the header after the list",
+                format!("{games}{}", &header[header.find("<alt").unwrap()..]),
+            ),
+            (
+                "a game inside the header",
+                whole.replace(
+                    "\t<label>Mednafen (Standalone)</label>\n",
+                    "\t<game><path>./Hidden.chd</path></game>\n",
+                ),
+            ),
+            (
+                "nesting inside the label",
+                whole.replace("Mednafen (Standalone)", "<path>./Hidden.chd</path>"),
+            ),
+            (
+                "an attribute on the header",
+                whole.replace("<alternativeEmulator>", "<alternativeEmulator x=\"1\">"),
+            ),
+            (
+                "another element before the list",
+                whole.replace("alternativeEmulator", "somethingElse"),
+            ),
+        ] {
+            fs::write(&list, &text).unwrap();
+            let references = es_de_gamelist_references(&list, None, &DirectReader).unwrap();
+            assert_eq!(references.unchecked_lists(), [list.clone()], "{what}");
+            assert!(
+                references.references(Path::new("/zz9/qq8/Other.chd")),
+                "{what}"
+            );
+        }
+        // Whole: checked.
+        fs::write(&list, &whole).unwrap();
+        let references = es_de_gamelist_references(&list, None, &DirectReader).unwrap();
+        assert!(references.unchecked_lists().is_empty());
+    }
+
+    /// Real-world acceptance, run by hand against COPIES of an actual
+    /// ES-DE's game lists: `EMUWIZ_TEST_ES_DE_GAMELISTS=<folder of
+    /// <system>/gamelist.xml copies>`. Every list ES-DE wrote must be a
+    /// complete inventory. Prints structure counts only, never a game.
+    #[test]
+    #[ignore = "needs copies of a real ES-DE's game lists"]
+    fn real_es_de_game_lists_are_all_complete_inventories() {
+        let folder = std::env::var_os("EMUWIZ_TEST_ES_DE_GAMELISTS").expect("the folder of copies");
+        let mut checked = 0;
+        for system in fs::read_dir(folder).unwrap() {
+            let list = system.unwrap().path().join("gamelist.xml");
+            let Ok(text) = fs::read_to_string(&list) else {
+                continue;
+            };
+            let system = list.parent().unwrap().file_name().unwrap().to_owned();
+            let xml = xml::inspect(&text, &list)
+                .unwrap_or_else(|error| panic!("{system:?} is not understood: {error}"));
+            let references = es_de_gamelist_references(&list, None, &DirectReader).unwrap();
+            assert!(references.unchecked_lists().is_empty(), "{system:?}");
+            println!(
+                "{system:?}: {} bytes, {} games, {} folders, {} other, alternative emulator: {}",
+                text.len(),
+                xml.games,
+                xml.folders,
+                xml.other_elements,
+                text.contains("<alternativeEmulator>")
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "no game list found");
+        println!("{checked} real game lists checked");
+    }
+
+    // A read that delivers less than the file holds, and a file rewritten
+    // while it is being read, are not complete inventories either, even
+    // when what arrived is itself a valid list.
+    #[test]
+    fn a_short_read_or_a_list_rewritten_meanwhile_keeps_every_link() {
+        struct Tampering(fn(&Path) -> Vec<u8>);
+        impl GameFileReader for Tampering {
+            fn read_bounded(&self, path: &Path, _: u64) -> BoundedRead {
+                BoundedRead::Bytes((self.0)(path))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("gamelist.xml");
+        let one = "<gameList>\n<game><path>./First.chd</path></game>\n</gameList>\n";
+        let two = "<gameList>\n<game><path>./First.chd</path></game>\n<game><path>./Second.chd</path></game>\n</gameList>\n";
+        let second = Path::new("/roms/psx/Second.chd");
+        let roms = Path::new("/roms/psx");
+
+        // The storage hands back a shorter, valid-looking list.
+        fs::write(&list, two).unwrap();
+        let short = Tampering(|_| {
+            b"<gameList>\n<game><path>./First.chd</path></game>\n</gameList>\n".to_vec()
+        });
+        let references = es_de_gamelist_references(&list, Some(roms), &short).unwrap();
+        assert_eq!(references.unchecked_lists(), [list.clone()]);
+        assert!(references.references(second));
+
+        // ES-DE saves the list (a new file moved into place) just after
+        // the old one was read.
+        fs::write(&list, one).unwrap();
+        let rewritten = Tampering(|path| {
+            let old = fs::read(path).unwrap();
+            let next = path.with_extension("new");
+            fs::write(&next, "<gameList>\n<game><path>./First.chd</path></game>\n<game><path>./Second.chd</path></game>\n</gameList>\n").unwrap();
+            fs::rename(&next, path).unwrap();
+            old
+        });
+        let references = es_de_gamelist_references(&list, Some(roms), &rewritten).unwrap();
+        assert_eq!(references.unchecked_lists(), [list.clone()]);
+        assert!(references.references(second));
+
+        // Rewritten in place to the same length while being read.
+        fs::write(&list, one).unwrap();
+        let in_place = Tampering(|path| {
+            let old = fs::read(path).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::write(
+                path,
+                String::from_utf8(old.clone())
+                    .unwrap()
+                    .replace("First", "Third"),
+            )
+            .unwrap();
+            old
+        });
+        let references = es_de_gamelist_references(&list, Some(roms), &in_place).unwrap();
+        assert_eq!(references.unchecked_lists(), [list.clone()]);
+
+        // Settled again: an ordinary read checks it and frees what it does
+        // not list.
+        let references = es_de_gamelist_references(&list, Some(roms), &DirectReader).unwrap();
+        assert!(references.unchecked_lists().is_empty());
+        assert!(references.references(Path::new("/roms/psx/Third.chd")));
+        assert!(!references.references(second));
     }
 
     // Owner (2026-12-04): a list that cannot be read at all could point

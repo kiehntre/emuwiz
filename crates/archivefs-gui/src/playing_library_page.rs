@@ -3879,7 +3879,60 @@ fn undo_linked_export(
     } else {
         UndoStage::Done
     };
-    (error, review.map(|review| review.summary(stage)))
+    // Completed, partial or nothing yet, from what the receipt now records.
+    let removed = transaction
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.state == archivefs_core::dat::rename_apply::model::EntryState::RolledBack
+        })
+        .count();
+    let left = transaction
+        .entries
+        .iter()
+        .filter(|entry| may_still_have_link(entry.state))
+        .count();
+    let summary = review.map(|review| {
+        let heading = undo_result_heading(removed, left, review.not_checked(), error.is_some());
+        format!("{heading} {}", review.summary(stage))
+    });
+    (error, summary)
+}
+
+/// The first words of an Undo result: completed, partial, or nothing
+/// removed yet, with whether a Recheck could finish it.
+fn undo_result_heading(removed: usize, left: usize, waiting: bool, failed: bool) -> String {
+    let links = |count: usize| {
+        if count == 1 {
+            "1 link".to_string()
+        } else {
+            format!("{count} links")
+        }
+    };
+    if failed {
+        return format!(
+            "Undo did not finish: {} removed, {} still in place.",
+            links(removed),
+            links(left)
+        );
+    }
+    if left == 0 {
+        return format!("Undo complete: {} removed.", links(removed));
+    }
+    let later = if waiting {
+        " Waiting: some could not be checked. Nothing needs repairing or deleting; use Undo again from History (it rechecks) once the list can be read."
+    } else {
+        " They stay while ES-DE uses them; Undo again from History when it no longer does."
+    };
+    if removed == 0 {
+        format!("Nothing removed yet: {} kept.{later}", links(left))
+    } else {
+        format!(
+            "Partly undone: {} removed, {} kept.{later}",
+            links(removed),
+            links(left)
+        )
+    }
 }
 
 /// Why the game-list half of an Undo stopped, and which lists it had

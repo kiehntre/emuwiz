@@ -174,7 +174,18 @@ pub(super) fn show_operations(
                 ui.colored_label(
                     theme::success(ui),
                     format!(
-                        "RetroDECK library partly undone. {} Undo is still available from this receipt.",
+                        "{} {} Undo is still available from this receipt; it checks again each time.",
+                        // Partial, or nothing removed yet: from the receipt.
+                        if state.retrodeck_applied.as_ref().is_some_and(|applied| {
+                            applied.entries.iter().any(|entry| {
+                                entry.state
+                                    == archivefs_core::dat::rename_apply::model::EntryState::RolledBack
+                            })
+                        }) {
+                            "RetroDECK library partly undone."
+                        } else {
+                            "RetroDECK library not undone yet: every link was kept."
+                        },
                         state.esde_undo_summary.as_deref().unwrap_or_default()
                     ),
                 );

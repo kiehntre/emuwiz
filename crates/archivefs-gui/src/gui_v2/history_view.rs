@@ -89,6 +89,13 @@ pub(super) enum Outcome {
     },
     /// Undone: the changes were reversed.
     Undone,
+    /// A link export undone in part: some links removed, the rest kept
+    /// (still used by a game list, or not yet checkable). Undo again
+    /// rechecks.
+    PartlyUndone {
+        removed: usize,
+        kept: usize,
+    },
     /// Interrupted, or an undo that did not finish; recovery state is recorded.
     NeedsAttention,
 }
@@ -102,6 +109,9 @@ impl Outcome {
                 format!("Stopped partway ({applied} of {total} done)")
             }
             Self::Undone => "Undone".into(),
+            Self::PartlyUndone { removed, kept } => {
+                format!("Partly undone ({removed} removed, {kept} kept)")
+            }
             Self::NeedsAttention => "Needs attention".into(),
         }
     }
@@ -217,9 +227,30 @@ fn is_link_operation(operation: &TransactionOperation) -> bool {
     )
 }
 
+/// A link export some of whose links an Undo already removed while the rest
+/// were kept: read from the receipt, so it is the same after a restart.
+fn partly_undone(transaction: &RenameTransaction) -> Option<Outcome> {
+    if transaction.state != TransactionState::Applied
+        || !transaction
+            .entries
+            .iter()
+            .all(|entry| is_link_operation(&entry.operation))
+    {
+        return None;
+    }
+    let removed = transaction
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::RolledBack)
+        .count();
+    let kept = applied_count(transaction);
+    (removed > 0 && kept > 0).then_some(Outcome::PartlyUndone { removed, kept })
+}
+
 fn outcome_of(transaction: &RenameTransaction, source: Source) -> Outcome {
     match transaction.state {
-        TransactionState::Applied | TransactionState::Finalised => Outcome::Completed,
+        TransactionState::Applied => partly_undone(transaction).unwrap_or(Outcome::Completed),
+        TransactionState::Finalised => Outcome::Completed,
         TransactionState::RolledBack
             if source == Source::DuplicateQuarantine && !transaction.is_fully_rolled_back() =>
         {
@@ -740,7 +771,7 @@ impl HistoryEntry {
             outcome: if owned {
                 match combined_phase {
                     Some(archivefs_core::launch::es_de_publish::operation::Phase::Completed) => {
-                        Outcome::Completed
+                        partly_undone(transaction).unwrap_or(Outcome::Completed)
                     }
                     Some(archivefs_core::launch::es_de_publish::operation::Phase::Restored) => {
                         Outcome::Undone
@@ -2241,6 +2272,13 @@ fn show_row(
                 }
                 (status @ UndoStatus::Available, _) => {
                     ui.strong(status.label());
+                    if let Outcome::PartlyUndone { kept, .. } = entry.outcome {
+                        ui.label(format!(
+                            "{} kept by the last Undo: a game list still used {}, or could not be checked. Undo again checks afresh and removes whatever no list needs; nothing has to be repaired or deleted first.",
+                            plural(kept, "link was", "links were"),
+                            if kept == 1 { "it" } else { "them" },
+                        ));
+                    }
                 }
                 (status @ UndoStatus::AlreadyUndone, _) => {
                     ui.label(status.label());

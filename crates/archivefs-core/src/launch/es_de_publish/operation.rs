@@ -525,7 +525,10 @@ fn restore_inner(
             });
         }
     };
-    let restore = if selective.is_some() {
+    let restore = if selective
+        .as_ref()
+        .is_some_and(|selective| selective.list != OwnList::PutBack)
+    {
         Ok(())
     } else {
         (|| {
@@ -644,9 +647,20 @@ struct SelectiveUndo {
     /// Kept sheets that could not be read (and why): their whole folder was
     /// kept.
     unreadable_sheets: Vec<(PathBuf, String)>,
-    /// Other game lists that could not be checked: links they could point
-    /// at were kept.
+    /// Game lists that could not be checked: every link was kept.
     unchecked: Vec<PathBuf>,
+    list: OwnList,
+}
+
+/// What a partial Undo does with the export's own game list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnList {
+    /// Changed since: only the entries EmuWiz added are taken out.
+    EntriesRemoved,
+    /// Unchanged since: it goes back whole, exactly as it was before.
+    PutBack,
+    /// Incomplete, malformed or unreadable: not touched.
+    LeftAsIs,
 }
 
 impl SelectiveUndo {
@@ -658,7 +672,19 @@ impl SelectiveUndo {
                 format!("{count} entries")
             }
         };
-        let mut text = if done {
+        let mut text = if self.list == OwnList::PutBack {
+            if done {
+                "ES-DE's game list was put back exactly as it was before this export".to_string()
+            } else {
+                "ES-DE's game list goes back to exactly how it was before this export".to_string()
+            }
+        } else if self.list == OwnList::LeftAsIs {
+            if done {
+                "ES-DE's game list was left exactly as it is".to_string()
+            } else {
+                "ES-DE's game list will be left exactly as it is".to_string()
+            }
+        } else if done {
             format!(
                 "ES-DE's list had changed since, so only what EmuWiz added was taken out: {} removed with {} links",
                 entries(self.removed),
@@ -721,15 +747,15 @@ impl SelectiveUndo {
         }
         for list in &self.unchecked {
             text.push_str(&format!(
-                "; ES-DE's list {} could not be checked, so links it could point at {} kept",
+                "; ES-DE's list {} could not be checked, so links it could point at {} kept until it can be",
                 list.display(),
                 if done { "were" } else { "will be" },
             ));
         }
-        text.push_str(if done {
-            ". Nothing else in the list was touched."
-        } else {
-            ". Nothing else in the list will be touched."
+        text.push_str(match (self.list, done) {
+            (OwnList::EntriesRemoved, true) => ". Nothing else in the list was touched.",
+            (OwnList::EntriesRemoved, false) => ". Nothing else in the list will be touched.",
+            _ => ".",
         });
         text
     }
@@ -804,9 +830,72 @@ fn selective_metadata_undo(
     if has_unresolved_es_de_gamelist_recovery(path) {
         return Ok(None);
     }
+    // Every link that may still exist, so a retried Undo (a link left
+    // RollbackFailed) is checked against the lists like any other.
+    let live: Vec<&Path> = transaction
+        .entries
+        .iter()
+        .filter(|entry| {
+            !matches!(
+                entry.state,
+                EntryState::Planned
+                    | EntryState::PreflightPassed
+                    | EntryState::Skipped
+                    | EntryState::RolledBack
+            )
+        })
+        .map(|entry| entry.destination_path.as_path())
+        .collect();
+    // The other system lists of the same ES-DE (RetroDECK's) can list the
+    // same links, by an absolute path too; one that cannot be checked keeps
+    // every link.
+    let with_siblings = |mut references: super::removal::EsDeGamelistReferences| {
+        for sibling in super::removal::sibling_gamelists(path)? {
+            references.extend(es_de_gamelist_references(&sibling, None, reader)?);
+        }
+        Ok::<_, EsDePublicationError>(references)
+    };
+    let finish = |references: super::removal::EsDeGamelistReferences,
+                  removed: usize,
+                  changed: usize,
+                  list: OwnList| {
+        let (keep, unreadable_sheets) = with_companions(
+            live.iter()
+                .filter(|link| references.references(link))
+                .map(|link| link.to_path_buf())
+                .collect(),
+            &live,
+            reader,
+        );
+        SelectiveUndo {
+            removed,
+            changed,
+            keep,
+            unreadable_sheets,
+            unchecked: references.unchecked_lists(),
+            list,
+        }
+    };
+    // This export's own list first, through the bounded reader. Content
+    // that cannot be read at all: the list is left exactly as it is and
+    // every link is kept, to be undone once it can be read.
+    let own = es_de_gamelist_references(path, None, reader)?;
+    if !own.unchecked_lists().is_empty() {
+        return Ok(Some(finish(with_siblings(own)?, 0, 0, OwnList::LeftAsIs)));
+    }
     let current = read_current(path)?;
     if current == metadata.previous_content || current.as_deref() == Some(after.as_str()) {
-        return Ok(None);
+        // As published (or already back): the whole list goes back as
+        // before. What it then lists, and what the other lists point at,
+        // still keeps its links.
+        let before = metadata
+            .previous_content
+            .as_deref()
+            .map_or_else(super::removal::EsDeGamelistReferences::default, |text| {
+                super::removal::references_of_text(text, path, None)
+            });
+        let undo = finish(with_siblings(before)?, 0, 0, OwnList::PutBack);
+        return Ok((!undo.keep.is_empty()).then_some(undo));
     }
     metadata
         .destination_evidence
@@ -826,43 +915,12 @@ fn selective_metadata_undo(
             &link_journal.with_extension(format!("retrodeck-gamelist-before-undo-{stamp}")),
         )?;
     }
-    let mut references = removal.references_after(None)?;
-    // The other system lists of the same ES-DE (RetroDECK's) can list the
-    // same links; one that cannot be checked keeps what it could point at.
-    for sibling in super::removal::sibling_gamelists(path)? {
-        references.extend(es_de_gamelist_references(&sibling, None, reader)?);
-    }
-    // Every link that may still exist, so a retried Undo (a link left
-    // RollbackFailed) is checked against the list like any other.
-    let live: Vec<&Path> = transaction
-        .entries
-        .iter()
-        .filter(|entry| {
-            !matches!(
-                entry.state,
-                EntryState::Planned
-                    | EntryState::PreflightPassed
-                    | EntryState::Skipped
-                    | EntryState::RolledBack
-            )
-        })
-        .map(|entry| entry.destination_path.as_path())
-        .collect();
-    let (keep, unreadable_sheets) = with_companions(
-        live.iter()
-            .filter(|link| references.references(link))
-            .map(|link| link.to_path_buf())
-            .collect(),
-        &live,
-        reader,
-    );
-    Ok(Some(SelectiveUndo {
-        removed: removal.removed.len(),
-        changed: removal.changed_since.len(),
-        keep,
-        unreadable_sheets,
-        unchecked: references.unchecked_lists(),
-    }))
+    Ok(Some(finish(
+        with_siblings(removal.references_after(None)?)?,
+        removal.removed.len(),
+        removal.changed_since.len(),
+        OwnList::EntriesRemoved,
+    )))
 }
 
 #[cfg(any(test, feature = "test-support"))]

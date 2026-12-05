@@ -479,34 +479,113 @@ fn edit_entry(list: &Path, link: &Path, extra: &str) -> String {
     edited
 }
 
-// Restored refusal half (review of 2ce54fa1): a RetroDECK list that cannot
-// be read as a game list stops Undo before anything changes. The links stay,
-// the list's bytes are untouched and the receipt is still found.
+// A RetroDECK list that is incomplete (cut off, part-written) is never
+// changed and never read as an inventory: every link stays, the list's
+// bytes are untouched and the receipt is still found (review of 2ce54fa1).
+// Owner 2026-12-05: that is a pending Undo, not a failure, and nobody has
+// to delete the list: once it is whole again, Undo finishes.
 #[test]
-fn retrodeck_direct_unreadable_list_blocks_undo_and_preserves_evidence() {
+fn retrodeck_direct_incomplete_list_keeps_every_link_until_it_is_whole_again() {
     let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
     let out = f.apply().unwrap();
+    let id = out.transaction.transaction_id.clone();
     let metadata = &f.projection.es_de_publication.gamelist_path;
+    let published = fs::read(metadata).unwrap();
     fs::write(metadata, b"<gameList><game>").unwrap();
-    let result = restore(
-        &f.journal,
-        &out.transaction.transaction_id,
-        &AtomicBool::new(false),
-    )
-    .unwrap();
-    assert_eq!(result.phase, Phase::RecoveryRequired, "{:?}", result.detail);
-    assert!(
+    let all_links = || {
         f.projection
             .playing_library_plan
             .operations
             .iter()
             .all(|op| op.destination_path.is_symlink())
+    };
+
+    let preview = restore_preview(&f.journal, &id).unwrap();
+    assert!(
+        preview.contains("will be left exactly as it is"),
+        "{preview}"
     );
+    assert!(preview.contains("could not be checked"), "{preview}");
+    assert!(all_links(), "a preview changes nothing");
+
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.phase, Phase::Completed, "{:?}", result.detail);
+    let detail = result.detail.unwrap();
+    assert!(detail.contains("was left exactly as it is"), "{detail}");
+    assert!(all_links());
     assert_eq!(fs::read(metadata).unwrap(), b"<gameList><game>");
     assert_eq!(discover(&f.journal).0.len(), 1);
-    // The preview says so too, and offers nothing.
-    let preview = restore_preview(&f.journal, &out.transaction.transaction_id).unwrap_err();
-    assert!(preview.contains("nothing has been changed"), "{preview}");
+    f.unchanged();
+
+    // Whole again (ES-DE finished writing it): Undo completes.
+    fs::write(metadata, &published).unwrap();
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.phase, Phase::Restored, "{:?}", result.detail);
+    f.no_links();
+    assert_eq!(fs::read_to_string(metadata).unwrap(), XML);
+    f.unchanged();
+}
+
+// Owner 2026-12-04/05: another system's list can name this export's link by
+// an absolute path, so it is consulted even when the export's own list is
+// exactly as published. Listed there: the link stays. That list cut off
+// cleanly between two games: every link stays. Free: Undo finishes.
+#[test]
+fn retrodeck_direct_undo_keeps_a_link_another_systems_list_names() {
+    let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
+    let out = f.apply().unwrap();
+    let id = out.transaction.transaction_id.clone();
+    let metadata = f.projection.es_de_publication.gamelist_path.clone();
+    let launcher = f.projection.games[0].launcher.destination_path.clone();
+    let other = metadata
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .join("snes/gamelist.xml");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    let naming = format!(
+        "<gameList>\n<game><path>{}</path></game>\n<game><path>./Other.sfc</path></game>\n</gameList>\n",
+        quick_xml::escape::escape(launcher.to_str().unwrap())
+    );
+    fs::write(&other, &naming).unwrap();
+
+    let plan = restore_preview_with(&f.journal, &id, &DirectReader).unwrap();
+    assert!(plan.keep.contains(&launcher), "{}", plan.text);
+    assert!(
+        plan.text.contains("goes back to exactly how it was"),
+        "{}",
+        plan.text
+    );
+
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.phase, Phase::Completed, "{:?}", result.detail);
+    let detail = result.detail.unwrap();
+    assert!(detail.contains("put back exactly as it was"), "{detail}");
+    assert!(
+        detail.contains("kept because ES-DE still lists"),
+        "{detail}"
+    );
+    assert!(launcher.is_symlink(), "the other list still names it");
+    assert_eq!(fs::read_to_string(&metadata).unwrap(), XML);
+    assert_eq!(fs::read_to_string(&other).unwrap(), naming);
+
+    // The other list now cut off cleanly before the game that named it.
+    let cut = "<gameList>\n<game><path>./Other.sfc</path></game>\n";
+    fs::write(&other, cut).unwrap();
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.phase, Phase::Completed, "{:?}", result.detail);
+    assert!(
+        result.detail.unwrap().contains("could not be checked"),
+        "an incomplete list is named"
+    );
+    assert!(launcher.is_symlink(), "an incomplete list frees nothing");
+    assert_eq!(fs::read_to_string(&other).unwrap(), cut);
+
+    // Complete, and no longer naming it: Undo finishes.
+    fs::write(&other, format!("{cut}</gameList>\n")).unwrap();
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.phase, Phase::Restored, "{:?}", result.detail);
+    f.no_links();
     f.unchanged();
 }
 

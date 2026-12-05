@@ -147,11 +147,13 @@ fn retrodeck_campaign_genuine_preview_block_confirmation_completion_uptodate_and
 // "changed XML keeps recovery available" test, whose refusal the owner's
 // rule supersedes; recovery rendering stays covered by the interrupted and
 // changed-output tests.)
-// Restored refusal half (review of 2ce54fa1): a RetroDECK list that cannot
-// be read as a game list stops Undo before anything changes; the receipt
-// stays listed and recovery is shown.
+// An incomplete RetroDECK list (review of 2ce54fa1) is never changed and
+// never read as an inventory: every link stays, its bytes are untouched and
+// the receipt stays listed. Owner 2026-12-05: that is a pending Undo, said
+// as such, not a failure; nobody has to delete the list, and once it is
+// whole again Undo finishes.
 #[test]
-fn retrodeck_campaign_unreadable_list_keeps_links_and_recovery_available() {
+fn retrodeck_campaign_incomplete_list_keeps_links_and_undo_stays_available() {
     use archivefs_core::launch::es_de_publish::operation::Phase;
     let fixture = Fixture::new("retrodeck-campaign-unreadable-list");
     let (mut state, source) = reviewed_profile_fixture(&fixture, true);
@@ -163,18 +165,23 @@ fn retrodeck_campaign_unreadable_list_keeps_links_and_recovery_available() {
         .es_de_publication
         .gamelist_path
         .clone();
+    let published = std::fs::read(&gamelist).unwrap();
     std::fs::write(&gamelist, "<gameList><game>").unwrap();
     state.preview_undo_now(UndoTarget::RetroDeck);
+    let preview = state
+        .undo_review(UndoTarget::RetroDeck)
+        .and_then(|review| review.ready_text())
+        .unwrap()
+        .as_ref()
+        .expect("a preview that says what is kept")
+        .clone();
     assert!(
-        state
-            .undo_review(UndoTarget::RetroDeck)
-            .and_then(|review| review.ready_text())
-            .unwrap()
-            .is_err(),
-        "no Undo offered"
+        preview.contains("will be left exactly as it is"),
+        "{preview}"
     );
+    assert!(preview.contains("could not be checked"), "{preview}");
     state.rollback_retrodeck();
-    assert_eq!(state.retrodeck_phase, Some(Phase::RecoveryRequired));
+    assert_eq!(state.retrodeck_phase, Some(Phase::Completed));
     assert_eq!(std::fs::read(&gamelist).unwrap(), b"<gameList><game>");
     assert!(
         state
@@ -188,8 +195,18 @@ fn retrodeck_campaign_unreadable_list_keeps_links_and_recovery_available() {
     assert_eq!(state.retrodeck_operations.len(), 1);
     let ctx = egui::Context::default();
     let (output, _) = render(&ctx, &mut state, campaign_input());
-    assert!(rendered_text_contains(&output, "Recover RetroDECK Library"));
-    assert_eq!(std::fs::read(source).unwrap(), b"test");
+    assert!(rendered_text_contains(&output, "not undone yet"));
+    assert!(rendered_text_contains(
+        &output,
+        "Roll back RetroDECK Library"
+    ));
+    assert_eq!(std::fs::read(&source).unwrap(), b"test");
+
+    // Whole again: Undo finishes.
+    std::fs::write(&gamelist, &published).unwrap();
+    state.rollback_retrodeck();
+    assert_eq!(state.retrodeck_phase, Some(Phase::Restored));
+    assert_eq!(std::fs::read(&source).unwrap(), b"test");
 }
 
 #[test]
@@ -293,7 +310,7 @@ fn retrodeck_campaign_entry_es_de_changed_is_kept_with_its_link() {
     let (output, _) = render(&ctx, &mut state, campaign_input());
     assert!(rendered_text_contains(
         &output,
-        "RetroDECK library partly undone"
+        "RetroDECK library not undone yet: every link was kept."
     ));
     assert_eq!(std::fs::read(source).unwrap(), b"test");
 }

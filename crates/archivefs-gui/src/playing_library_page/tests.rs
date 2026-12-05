@@ -1872,8 +1872,8 @@ mod esde {
     // Owner 2026-12-04 point 5 (replaces the full stop of 2ce54fa1): a list
     // that cannot be checked does not block Undo. It is left exactly as it
     // is, and every link it could point at is kept and named, ready for a
-    // later Undo. Here ES-DE wrote a shape this parser does not accept
-    // (<alternativeEmulator> before <gameList>) that names the link.
+    // later Undo. Here the list is not one complete document (a second
+    // root follows the first), and it names the link.
     #[test]
     fn an_unreadable_list_that_could_point_at_a_link_keeps_it_and_says_why() {
         let (fixture, mut state) = library_and_esde_home("esde-unreadable-names-it");
@@ -1882,7 +1882,7 @@ mod esde {
         let list = gamelist_path(&fixture.path("es-de-home"));
         std::fs::create_dir_all(list.parent().unwrap()).unwrap();
         let text = format!(
-            "<alternativeEmulator><label>x</label></alternativeEmulator>\n<gameList><game><path>./{name}</path><name>n</name></game></gameList>\n"
+            "<gameList><game><path>./{name}</path><name>n</name></game></gameList>\n<gameList />\n"
         );
         std::fs::write(&list, &text).unwrap();
 
@@ -1942,6 +1942,83 @@ mod esde {
         assert_eq!(std::fs::read(&list).unwrap(), b"<gameList><game>");
         let summary = state.esde_undo_summary().unwrap_or_default().to_string();
         assert!(summary.contains("Undo them later"), "{summary}");
+        // Pending, said as such; nobody is told to repair or delete the list.
+        assert!(
+            summary.starts_with("Nothing removed yet: 1 link kept."),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("Nothing needs repairing or deleting"),
+            "{summary}"
+        );
+
+        // The receipt still holds the link after a restart; once the list
+        // is whole, Undo again (it rechecks) completes.
+        std::fs::write(&list, "<gameList>\n</gameList>\n").unwrap();
+        state.rollback_last();
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(
+            !link.exists() && !link.is_symlink(),
+            "freed once the list is whole"
+        );
+    }
+
+    // Owner 2026-12-05: a system with an alternative emulator chosen is
+    // ordinary ES-DE. Its list (here ES-DE's own file, byte for byte) is
+    // understood, so the Undo completes.
+    #[test]
+    fn an_es_de_alternative_emulator_list_does_not_hold_undo_back() {
+        let (fixture, mut state) = library_and_esde_home("esde-alternative-emulator");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        let list = fixture
+            .path("es-de-home")
+            .join("gamelists/saturn/gamelist.xml");
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        let es_de = "<?xml version=\"1.0\"?>\n<alternativeEmulator>\n\t<label>Mednafen (Standalone)</label>\n</alternativeEmulator>\n<gameList />\n";
+        std::fs::write(&list, es_de).unwrap();
+
+        state.rollback_last();
+
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(!link.is_symlink() && !link.exists(), "the link is removed");
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            es_de,
+            "never edited"
+        );
+    }
+
+    // A list cut off cleanly between two games looks tidy but is not an
+    // inventory: the game its missing end named keeps its link.
+    #[test]
+    fn a_list_cut_off_between_two_games_keeps_links_until_it_is_whole() {
+        let (fixture, mut state) = library_and_esde_home("esde-truncated-between-games");
+        let link = state.applied().unwrap().entries[0].destination_path.clone();
+        let list = fixture
+            .path("es-de-home")
+            .join("gamelists/nes/gamelist.xml");
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        let whole = format!(
+            "<gameList>\n<game><path>./Other.nes</path></game>\n<game><path>{}</path></game>\n</gameList>\n",
+            link.display()
+        );
+        let cut = &whole[..whole.find("<game><path>/").unwrap()];
+        std::fs::write(&list, cut).unwrap();
+
+        state.rollback_last();
+        assert!(state.apply_error().is_none(), "{:?}", state.apply_error());
+        assert!(link.is_symlink(), "the missing end could name it");
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), cut);
+        let summary = state.esde_undo_summary().unwrap_or_default().to_string();
+        assert!(summary.starts_with("Nothing removed yet"), "{summary}");
+
+        // Whole again, and it does name the link: kept, as in use.
+        std::fs::write(&list, &whole).unwrap();
+        state.rollback_last();
+        assert!(link.is_symlink(), "ES-DE lists it");
+        let summary = state.esde_undo_summary().unwrap_or_default().to_string();
+        assert!(summary.contains("ES-DE still lists"), "{summary}");
+        assert!(!summary.contains("Waiting"), "{summary}");
     }
 
     /// Storage that does not answer, as the shared bounded reader reports
