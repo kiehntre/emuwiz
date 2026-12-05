@@ -644,12 +644,12 @@ mod selected_hasheous_tests {
                 .ok_or_else(|| "not allowed".to_string())
         };
         const CACHED: &str = "6b47bb75d16514b6a476aa0c73a683a2a4c18765";
-        let send = |path: &std::path::Path| selected_hasheous_sha1(path, Some(CACHED), &allowed);
+        let send = |path: &std::path::Path| selected_hasheous_sha1(path, Some(CACHED), allowed);
 
         assert_eq!(send(&library.join("Plain.gb")).as_deref(), Some(CACHED));
         assert_eq!(send(&link), None, "an unauthorised link was looked up");
         // Nothing cached: nothing to send, authorised or not.
-        assert_eq!(selected_hasheous_sha1(&link, None, &allowed), None);
+        assert_eq!(selected_hasheous_sha1(&link, None, allowed), None);
 
         grants.borrow_mut().authorise(&link).unwrap();
         assert_eq!(send(&link).as_deref(), Some(CACHED));

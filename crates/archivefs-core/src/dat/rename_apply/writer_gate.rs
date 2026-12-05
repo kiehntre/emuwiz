@@ -29,6 +29,17 @@ pub(super) fn protect(path: &Path) {
     confinement::protect(path);
 }
 
+/// Why a running EmuWiz is not shown by the kernel to be unable to write this
+/// process's profile, or the given journal and game folders (`None` when it
+/// is shown so). A diagnostic for acceptance probes: it decides nothing and
+/// reads only the process's mount table, privileges and open-file names.
+pub fn sandbox_diagnostic(pid: u32, folders: &[std::path::PathBuf]) -> Option<&'static str> {
+    for folder in folders {
+        confinement::protect(folder);
+    }
+    confinement::why_not_confined(pid)
+}
+
 /// Alternate process-table root (default `/proc`). Set by test isolation and
 /// compiled only into test builds: an environment variable must never be able
 /// to redirect or blind the production inspection.

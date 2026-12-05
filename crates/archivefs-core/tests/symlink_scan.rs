@@ -87,6 +87,62 @@ fn names(discovery: &ArchiveScanDiscovery) -> Vec<String> {
     names
 }
 
+/// A raw cartridge dump (`.bin`) is told from other `.bin` files by its size
+/// and bytes. A link to one kept outside the game folders is read at its real
+/// file and listed exactly as a plain copy is; a link to something that is
+/// not a cartridge is not listed, and a broken one is reported as broken
+/// (owner 2026-12-05: 12 of 12 linked Atari 2600 games were not listed).
+#[test]
+fn a_linked_cartridge_dump_is_listed_and_identified_like_a_plain_one() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.p("source/atari2600")).unwrap();
+    let dump = |tag: u8| {
+        let mut bytes = vec![tag; 4096];
+        bytes[0] = 0x78;
+        bytes
+    };
+    std::fs::write(f.p("source/atari2600/Plain.bin"), dump(1)).unwrap();
+    std::fs::write(f.p("elsewhere/Linked Real.bin"), dump(2)).unwrap();
+    f.link(
+        "source/atari2600/Linked.bin",
+        f.p("elsewhere/Linked Real.bin"),
+    );
+    // 1,000 bytes is no cartridge size.
+    std::fs::write(f.p("elsewhere/notes.bin"), vec![3; 1000]).unwrap();
+    f.link("source/atari2600/Notes.bin", f.p("elsewhere/notes.bin"));
+    f.link("source/atari2600/Gone.bin", f.p("elsewhere/gone.bin"));
+
+    let discovery = scan(&f.config(&["source"]));
+    assert_eq!(
+        names(&discovery),
+        vec![
+            f.p("source/atari2600/Linked.bin").display().to_string(),
+            f.p("source/atari2600/Plain.bin").display().to_string(),
+        ]
+    );
+    for row in &discovery.archives {
+        assert_eq!(
+            row.identity.platform.as_deref(),
+            Some("Atari2600"),
+            "{}",
+            row.path.display()
+        );
+    }
+    assert!(
+        discovery.links.iter().any(|d| {
+            d.link == f.p("source/atari2600/Gone.bin")
+                && matches!(d.outcome, LinkOutcome::Broken { .. })
+        }),
+        "{:?}",
+        discovery.links
+    );
+    assert_eq!(
+        discovery.scan_errors_total, 0,
+        "{:?}",
+        discovery.scan_errors
+    );
+}
+
 #[test]
 fn a_file_link_to_a_game_outside_the_sources_becomes_one_row_at_the_link_path() {
     let f = Fixture::new();
