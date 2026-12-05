@@ -1010,11 +1010,29 @@ pub(super) fn game_association(
         Some(GameAssociation::MatchedBySaveSerial)
     } else if state_name_match(record, library, names)
         == Some(FilenameMatch::Unique(game.archive.id))
+        || written_while_emuwiz_ran(record, game)
     {
         Some(GameAssociation::MatchedByFilename)
     } else {
         None
     }
+}
+
+/// A state named like this game's and written while EmuWiz ran this game
+/// (its verified key is in the run record). Still a file-name match: listed
+/// here, backed up without identity, always Try restore.
+fn written_while_emuwiz_ran(record: &PersistentStateRecord, game: &Game) -> bool {
+    use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
+    let Some(key) = archivefs_core::save_library::state_origin::run_candidate_key(record) else {
+        return false;
+    };
+    game.archive.identity_report.as_ref().is_some_and(|report| {
+        report.evidence.iter().any(|e| {
+            e.kind == IdentityKind::LooseRomSha256
+                && e.status == IdentityStatus::Verified
+                && e.value.as_deref() == Some(key)
+        })
+    })
 }
 
 fn verified_ps1_serials(game: &Game) -> impl Iterator<Item = &str> {

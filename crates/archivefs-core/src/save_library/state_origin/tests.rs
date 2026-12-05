@@ -490,6 +490,16 @@ fn only_a_state_emuwiz_saw_written_for_a_game_is_tied_to_it() {
     let tied = identity(&seen);
     assert_eq!(tied.len(), 1);
     assert_eq!(tied[0].value.as_deref(), Some(key.as_str()));
+    // Review of #780: named and timed like the game's state is a candidate.
+    // It never reads as verified, so it never joins a game as its own and
+    // its key never reaches a backup.
+    assert_eq!(
+        tied[0].status,
+        crate::game_identity::IdentityStatus::Candidate
+    );
+    let listed = inventory.records.iter().find(|r| r.path == seen).unwrap();
+    assert_eq!(run_candidate_key(listed), Some(key.as_str()));
+    assert!(!crate::save_state_compatibility::same_game(&tied, &tied));
     assert!(
         identity(&unseen).is_empty(),
         "a file name is never evidence"
