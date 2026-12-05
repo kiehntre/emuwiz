@@ -647,7 +647,7 @@ fn real_mesen_acceptance() {
                 .arg(out.join("shot.xwd"))
                 .status();
             writeln!(log, "screenshot={shot:?}").unwrap();
-            assert!(process.poll().is_none(), "Mesen still running after 14 s");
+            assert!(process.poll().is_none(), "Mesen exited before 14 s");
             assert!(staged.exists(), "copy kept while Mesen runs");
             // SAFETY: our own unreaped child; its PID cannot be reused yet.
             unsafe { libc::kill(process.pid as i32, libc::SIGKILL) };
