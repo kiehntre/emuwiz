@@ -7611,13 +7611,16 @@ pub(crate) fn cheat_lookups_may_go_online(workflow: &CheatWorkflowState) -> bool
     if !archivefs_core::scan_links::runs_through_link(path) {
         return true;
     }
-    // Asked on every frame by an automatic provider: remember the last answer.
-    static LAST: std::sync::Mutex<Option<(std::path::PathBuf, bool)>> = std::sync::Mutex::new(None);
+    // Asked on every frame by an automatic provider: the last answer is
+    // reused for a moment only, so a link pointed somewhere else is seen.
+    type Answer = (std::path::PathBuf, bool, std::time::Instant);
+    static LAST: std::sync::Mutex<Option<Answer>> = std::sync::Mutex::new(None);
     let mut last = LAST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((known, answer)) = last.as_ref()
+    if let Some((known, answer, when)) = last.as_ref()
         && known == path
+        && when.elapsed() < std::time::Duration::from_secs(2)
     {
         return *answer;
     }
@@ -7626,7 +7629,7 @@ pub(crate) fn cheat_lookups_may_go_online(workflow: &CheatWorkflowState) -> bool
         .is_some_and(|config| {
             archivefs_core::scan_links::may_go_online(path, &config.source_folders)
         });
-    *last = Some((path.clone(), answer));
+    *last = Some((path.clone(), answer, std::time::Instant::now()));
     answer
 }
 
