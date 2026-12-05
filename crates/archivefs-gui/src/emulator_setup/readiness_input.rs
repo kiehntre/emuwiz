@@ -972,6 +972,12 @@ impl ReadinessSources<'_> {
             .as_ref()
             .map(|inputs| inputs.amiberry.clone())
             .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        #[allow(unused_mut)]
+        let mut amiberry_refusals = amiga_adf
+            .as_ref()
+            .map(|inputs| inputs.amiberry_refusals.clone())
+            .unwrap_or_default();
         let (mut amiga_adf_profiles, amiga_adf_requests, mut amiga_adf_scanned) = match amiga_adf {
             Some(inputs) => (inputs.profiles, inputs.requests, true),
             None => (Vec::new(), Vec::new(), false),
@@ -1010,7 +1016,8 @@ impl ReadinessSources<'_> {
             }
             _ => None,
         }
-        .map(|(profiles, requests)| {
+        .map(|(profiles, requests, refusals)| {
+            amiberry_refusals.extend(refusals);
             amiga_adf_profiles.extend(profiles);
             amiga_adf_scanned = true;
             let routes = requests
@@ -2019,6 +2026,17 @@ impl ReadinessSources<'_> {
                 },
             );
         }
+        // After the unverified lane's own warning step: an Amiberry try on
+        // the library-platform local route gets its "game not identified"
+        // warning here, and a refused Amiberry shows its own reason.
+        #[cfg(target_os = "linux")]
+        crate::emulator_setup::amiga_adf::warn_unidentified_tries(
+            &mut plan,
+            amiga_whdload_context
+                .as_ref()
+                .map_or(&[][..], |context| context.amiberry_adf.as_slice()),
+            &amiberry_refusals,
+        );
         if let Some(probe) = &arcade_probe {
             crate::arcade_mame_probe::apply_warnings(&mut plan, probe);
         }

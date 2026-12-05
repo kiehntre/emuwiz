@@ -39,6 +39,11 @@ pub(crate) struct AdfLaunchInputs<R = FsUaeAdfLaunchRequest> {
     /// like `requests`. Never filled by the local-media or IPF routes.
     #[cfg(target_os = "linux")]
     pub(crate) amiberry: Vec<(String, String, AmiberryAdfLaunchRequest)>,
+    /// Why an Amiberry installation listed in `profiles` was refused for
+    /// this disk, by profile id: shown on its card instead of a bare
+    /// "not eligible".
+    #[cfg(target_os = "linux")]
+    pub(crate) amiberry_refusals: Vec<(String, String)>,
 }
 
 /// The FS-UAE inputs for a zipped Amiga IPF disk set.
@@ -52,11 +57,13 @@ type CachedIdentity = (PathBuf, Stamp, Instant, Option<Decision>);
 /// `None`: the catalogue could not be read, so nothing is known against it.
 type Decision = Result<AmigaAdfLaunchIdentity, AmigaAdfIdentityRefusal>;
 type CachedMedia = (PathBuf, Stamp, Instant, Option<LocalAdfMedia>);
-/// Amiberry's planner profiles and typed offers for one disk.
+/// Amiberry's planner profiles, typed offers, and refusal reasons (by
+/// profile id) for one disk.
 #[cfg(target_os = "linux")]
 pub(crate) type AmiberryOffers = (
     Vec<StandaloneProfileInput>,
     Vec<(String, String, AmiberryAdfLaunchRequest)>,
+    Vec<(String, String)>,
 );
 #[cfg(target_os = "linux")]
 type CachedAmiberryTrial = (PathBuf, String, Stamp, Instant, Option<AmiberryOffers>);
@@ -159,7 +166,8 @@ pub(crate) fn local_inputs_for(
         archivefs_core::launch::LOCAL_ADF_KEY_PREFIX,
         media.sha256
     );
-    collect(
+    #[allow(unused_mut)]
+    let mut inputs = collect(
         CanonicalIdentityStatus::Resolved(archivefs_core::launch::ResolvedIdentity {
             platform_id: "Amiga".into(),
             game_key: key,
@@ -175,7 +183,84 @@ pub(crate) fn local_inputs_for(
                 config.clone(),
             )
         },
-    )
+    );
+    // Amiberry for the same unidentified disk (owner #753: "Try anyway"
+    // through Amiberry for unidentified ADFs): the same offer as a try,
+    // bound to the disk's own `unverified:` key, re-derived at the click,
+    // warned as not identified (`warn_unidentified_tries`), never recorded.
+    #[cfg(target_os = "linux")]
+    if let Some(lane) = archivefs_core::launch::unverified_media::platform_media_identity_fresh(
+        &media.path,
+        "Amiga",
+    ) && let Some((profiles, requests, refusals)) =
+        unverified_amiberry_offers(&media.path, &lane.game_key, roots)
+    {
+        inputs.profiles.extend(profiles);
+        inputs.amiberry.extend(requests);
+        inputs.amiberry_refusals.extend(refusals);
+    }
+    inputs
+}
+
+/// The "game not identified" warning on an Amiberry offer for a disk with
+/// no catalogue identity, where no unverified-lane warning step ran (the
+/// library-platform local route). Never removes a blocker or touches a
+/// blocked candidate.
+#[cfg(target_os = "linux")]
+pub(crate) const UNIDENTIFIED_AMIBERRY_WARNING: &str = "Game not identified: no catalogue (DAT) entry matches this disk. EmuWiz checked that it is one Amiga floppy image and not part of a multi-disk set, and starts a private copy in Amiberry. Nothing is recorded as the game's identity, and it stops applying if the file changes.";
+
+/// Adds [`UNIDENTIFIED_AMIBERRY_WARNING`] to every usable Amiberry candidate
+/// whose offer is a "Try anyway" one, and shows each refused installation's
+/// own reason instead of the planner's generic "not eligible".
+#[cfg(target_os = "linux")]
+pub(crate) fn warn_unidentified_tries(
+    plan: &mut archivefs_core::launch::LaunchPlan,
+    offers: &[(String, String, AmiberryAdfLaunchRequest)],
+    refusals: &[(String, String)],
+) {
+    use archivefs_core::launch::{
+        LaunchBlockerKind, LaunchReadiness, LaunchTarget, LaunchWarning, LaunchWarningKind,
+    };
+    for candidate in &mut plan.candidates {
+        let LaunchTarget::Standalone {
+            adapter_id: "amiberry",
+            profile_id,
+            ..
+        } = &candidate.target
+        else {
+            continue;
+        };
+        if let Some((_, reason)) = refusals.iter().find(|(id, _)| id == profile_id) {
+            for blocker in &mut candidate.blockers {
+                if blocker.kind == LaunchBlockerKind::ProfileIneligible {
+                    blocker.detail = reason.clone();
+                }
+            }
+        }
+        let is_try = offers
+            .iter()
+            .any(|(_, id, request)| id == profile_id && request.unverified);
+        if !is_try
+            || candidate.readiness == LaunchReadiness::Blocked
+            || candidate
+                .warnings
+                .iter()
+                .any(|w| w.kind == LaunchWarningKind::IdentityUnverified)
+        {
+            continue;
+        }
+        candidate.warnings.push(LaunchWarning::new(
+            LaunchWarningKind::IdentityUnverified,
+            UNIDENTIFIED_AMIBERRY_WARNING,
+        ));
+        if candidate.readiness == LaunchReadiness::Ready {
+            candidate.readiness = LaunchReadiness::ReadyWithWarnings;
+        }
+    }
+    let count = |r: LaunchReadiness| plan.candidates.iter().filter(|c| c.readiness == r).count();
+    plan.summary.ready = count(LaunchReadiness::Ready);
+    plan.summary.ready_with_warnings = count(LaunchReadiness::ReadyWithWarnings);
+    plan.summary.blocked = count(LaunchReadiness::Blocked);
 }
 
 pub(crate) fn inputs_for(
@@ -217,7 +302,7 @@ fn collect_amiberry(
     database: &Path,
     config: &Path,
 ) {
-    let (profiles, requests) = amiberry_offers(roots, |profile| {
+    let (profiles, requests, refusals) = amiberry_offers(roots, |profile| {
         build_amiberry_adf_request(
             identity,
             content,
@@ -229,6 +314,7 @@ fn collect_amiberry(
     });
     inputs.profiles.extend(profiles);
     inputs.amiberry.extend(requests);
+    inputs.amiberry_refusals.extend(refusals);
 }
 
 /// Every existing Amiberry installation with a program, as a planner
@@ -242,6 +328,7 @@ fn amiberry_offers(
 ) -> AmiberryOffers {
     let mut profiles = Vec::new();
     let mut requests = Vec::new();
+    let mut refusals = Vec::new();
     for profile in discover_amiga_profiles(roots).profiles {
         if !is_usable_amiberry(&profile) {
             continue;
@@ -252,7 +339,10 @@ fn amiberry_offers(
                 (true, FirmwareReadiness::NotRequired)
             }
             Err(AmiberryAdfRefusal::KickstartNotReady(_)) => (true, FirmwareReadiness::Missing),
-            Err(_) => (false, FirmwareReadiness::NotRequired),
+            Err(refusal) => {
+                refusals.push((profile.profile_id.clone(), refusal.reason()));
+                (false, FirmwareReadiness::NotRequired)
+            }
         };
         profiles.push(StandaloneProfileInput {
             adapter_id: "amiberry",
@@ -262,7 +352,7 @@ fn amiberry_offers(
             firmware,
         });
     }
-    (profiles, requests)
+    (profiles, requests, refusals)
 }
 
 #[cfg(target_os = "linux")]
@@ -458,6 +548,8 @@ fn collect<R, E>(
         requests,
         #[cfg(target_os = "linux")]
         amiberry: Vec::new(),
+        #[cfg(target_os = "linux")]
+        amiberry_refusals: Vec::new(),
     }
 }
 

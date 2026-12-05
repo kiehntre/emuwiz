@@ -163,8 +163,13 @@ fn a_missing_kickstart_is_a_visible_firmware_blocker_not_play() {
     assert!(matches!(action, GamerPlayAction::BlockedTyped(_)));
 }
 
+/// #753 acceptance (owner): an unidentified ADF the library already records
+/// as Amiga (catalogue loaded, no match) took only FS-UAE's local-media
+/// route, so Amiberry was never offered. It is now offered there too, as the
+/// same "Try anyway" offer: bound to the disk's own key, warned as not
+/// identified, and Play starts it when it is the only Amiga emulator.
 #[test]
-fn the_local_media_route_never_offers_amiberry() {
+fn the_local_media_route_offers_amiberry_as_a_try_with_the_warning() {
     let mut lab = lab("amiga_model = A500", true);
     with_amiberry(&mut lab, true, false);
     let media = archivefs_core::launch::local_adf_media(&lab.adf).expect("plausible floppy");
@@ -175,8 +180,119 @@ fn the_local_media_route_never_offers_amiberry() {
         lab.database.clone(),
         lab.database.with_extension("toml"),
     );
-    assert!(inputs.amiberry.is_empty());
-    assert!(inputs.profiles.iter().all(|p| p.adapter_id != "amiberry"));
+    assert_eq!(inputs.amiberry.len(), 1);
+    assert!(inputs.amiberry[0].2.unverified);
+    let mut plan = build_launch_plan(
+        &inputs.identity,
+        &LaunchContentRef {
+            kind: None,
+            container: Some(LaunchContainerKind::PlainFile),
+            resolved_path: Some(lab.adf.clone()),
+            requires_mount: false,
+            provenance: "test loose ADF".into(),
+        },
+        &inputs.profiles,
+        &RetroArchEnvironmentReport {
+            format_version: 2,
+            profiles: Vec::new(),
+            diagnostics: Vec::new(),
+        },
+        &[],
+    );
+    warn_unidentified_tries(&mut plan, &inputs.amiberry, &inputs.amiberry_refusals);
+    let amiberry = plan
+        .candidates
+        .iter()
+        .find(|c| {
+            matches!(
+                c.target,
+                archivefs_core::launch::LaunchTarget::Standalone {
+                    adapter_id: "amiberry",
+                    ..
+                }
+            )
+        })
+        .expect("Amiberry offered");
+    assert!(amiberry.warnings.iter().any(|w| w.kind
+        == archivefs_core::launch::LaunchWarningKind::IdentityUnverified
+        && w.detail == UNIDENTIFIED_AMIBERRY_WARNING));
+    let input = LaunchReadinessInput::Plan {
+        plan: plan.clone(),
+        retroarch: None,
+        retroarch_scanned: true,
+        standalone_scans_complete: true,
+        dolphin: None,
+        pcsx2: None,
+        duckstation: None,
+        ppsspp: None,
+        rpcs3: None,
+        xemu: None,
+        xenia: None,
+        melonds: None,
+        cemu: None,
+        flycast: None,
+        xroar: None,
+        azahar: None,
+        vita3k: None,
+        vice: None,
+        amiga_whdload: Some(AmigaWHDLoadLaunchContext {
+            requests: Vec::new(),
+            adf: inputs.requests.clone(),
+            ipf_zip: Vec::new(),
+            amiberry_adf: inputs.amiberry.clone(),
+        }),
+        shadps4: None,
+    };
+    let GamerPlayAction::Launch(request) = gamer_play_action(&input) else {
+        panic!("expected Play through Amiberry");
+    };
+    assert!(matches!(
+        *request,
+        TypedLaunchRequest::Standalone(StandaloneLaunchRequest::AmiberryAdf(ref r)) if r.unverified
+    ));
+}
+
+/// A refused Amiberry try shows its own reason (here: a possible multi-disk
+/// set) on the card, not the planner's generic "not eligible".
+#[test]
+fn a_refused_amiberry_try_shows_its_own_reason() {
+    let mut lab = lab("amiga_model = A500", true);
+    let disk = lab.adf.with_file_name("Speedball (Disk 1 of 2).adf");
+    fs::rename(&lab.adf, &disk).unwrap();
+    lab.adf = disk;
+    with_amiberry(&mut lab, true, false);
+    let key =
+        archivefs_core::launch::unverified_media::platform_media_identity_fresh(&lab.adf, "Amiga")
+            .expect("the unverified lane's own key");
+    let (profiles, requests, refusals) =
+        unverified_amiberry_offers(&lab.adf, &key.game_key, &lab.roots).expect("listed");
+    assert!(requests.is_empty());
+    assert_eq!(refusals.len(), 1);
+    assert!(refusals[0].1.contains("multi-disk"), "{}", refusals[0].1);
+    let mut plan = build_launch_plan(
+        &CanonicalIdentityStatus::Resolved(key),
+        &LaunchContentRef {
+            kind: None,
+            container: Some(LaunchContainerKind::PlainFile),
+            resolved_path: Some(lab.adf.clone()),
+            requires_mount: false,
+            provenance: "test loose ADF".into(),
+        },
+        &profiles,
+        &RetroArchEnvironmentReport {
+            format_version: 2,
+            profiles: Vec::new(),
+            diagnostics: Vec::new(),
+        },
+        &[],
+    );
+    warn_unidentified_tries(&mut plan, &requests, &refusals);
+    let blocker = plan.candidates[0]
+        .blockers
+        .iter()
+        .find(|b| b.kind == archivefs_core::launch::LaunchBlockerKind::ProfileIneligible)
+        .expect("refused");
+    assert!(blocker.detail.contains("multi-disk"), "{}", blocker.detail);
 }
 
 /// The trial plan for an unidentified ADF the person confirmed as Amiga
