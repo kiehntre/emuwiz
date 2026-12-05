@@ -335,3 +335,42 @@ fn kept_changes_that_replace_a_reviewed_file_stop_the_start() {
     // A file outside the game folder is never accepted as reviewed.
     assert!(changes_replace_reviewed_file(&overlay, &[Path::new("/elsewhere/x")]).is_some());
 }
+
+/// Owner instruction 11 (2026-12-05): Reset keeps recoverable progress.
+#[test]
+fn reset_changes_can_be_brought_back_exactly_and_neither_action_deletes() {
+    let world = world();
+    let game = world.game("keen");
+    let overlay = world.store.open(&world.row("Keen"), &game, "c1").unwrap();
+    save(&overlay, "first");
+    let first = overlay.reset().unwrap().unwrap();
+    assert_eq!(
+        overlay
+            .earlier()
+            .iter()
+            .map(|kept| &kept.path)
+            .collect::<Vec<_>>(),
+        vec![&first]
+    );
+    assert_eq!(overlay.earlier()[0].reason, SetAsideReason::Reset);
+    overlay.set_kept_by_player(&first, true).unwrap();
+    assert!(overlay.earlier()[0].kept_by_player);
+    // Straight after a reset the layer is empty: bringing it back moves
+    // nothing aside.
+    assert_eq!(overlay.use_again(&first).unwrap(), None);
+    assert_eq!(saved(&overlay).as_deref(), Some("first"));
+    assert!(overlay.earlier().is_empty());
+    // With newer changes in place, those are moved aside, not lost.
+    let first = overlay.reset().unwrap().unwrap();
+    save(&overlay, "second");
+    let second = overlay.use_again(&first).unwrap().expect("moved aside");
+    assert_eq!(saved(&overlay).as_deref(), Some("first"));
+    assert!(overlay.use_again(&second).unwrap().is_some());
+    assert_eq!(saved(&overlay).as_deref(), Some("second"));
+    assert_eq!(overlay.earlier().len(), 1);
+    // Anything that is not one of this game's earlier changes is refused.
+    assert!(overlay.use_again(&overlay.mount.real).is_err());
+    assert!(overlay.use_again(&overlay.mount.upper).is_err());
+    assert_eq!(saved(&overlay).as_deref(), Some("second"));
+    assert!(journal_of(&overlay).contains("brought back"));
+}

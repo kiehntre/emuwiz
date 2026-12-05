@@ -361,6 +361,135 @@ pub(super) fn move_aside(from: &Path, stem: &str) -> Result<PathBuf, String> {
     ))
 }
 
+/// Why something was moved aside. Recorded so a later retention rule can
+/// tell the cases apart; nothing in EmuWiz deletes any of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetAsideReason {
+    /// "Reset this game's changes".
+    Reset,
+    /// "Start again from the original" after the original was replaced.
+    StartAgain,
+    /// It was current when an earlier one was brought back.
+    ReplacedByEarlier,
+}
+
+impl SetAsideReason {
+    const ALL: [Self; 3] = [Self::Reset, Self::StartAgain, Self::ReplacedByEarlier];
+
+    /// The word in the folder name (`<what>.<word>-<time>`) and the record.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Reset => "reset",
+            Self::StartAgain => "replaced",
+            Self::ReplacedByEarlier => "earlier",
+        }
+    }
+}
+
+/// Something a Reset, a replaced original or a brought-back earlier copy
+/// moved aside. It is never deleted, and it can be brought back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetAside {
+    pub path: PathBuf,
+    /// When it was moved aside (seconds since 1970).
+    pub unix_seconds: u64,
+    pub reason: SetAsideReason,
+    /// The player ticked "Keep" on it. Nothing acts on this yet; it is
+    /// recorded for the later retention rule (owner instruction 13).
+    pub kept_by_player: bool,
+}
+
+/// `<moved-aside folder>.txt`, beside it: `reason=` and `kept_by_player=`.
+fn aside_record(aside: &Path) -> PathBuf {
+    let mut name = aside.file_name().unwrap_or_default().to_os_string();
+    name.push(".txt");
+    aside.with_file_name(name)
+}
+
+fn write_aside_record(aside: &Path, reason: SetAsideReason, kept: bool) -> Result<(), String> {
+    let record = aside_record(aside);
+    let staged = record.with_extension("txt.new");
+    let failed =
+        |error: std::io::Error| format!("{} could not be written: {error}", record.display());
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&staged)
+        .map_err(failed)?;
+    file.write_all(format!("reason={}\nkept_by_player={kept}\n", reason.word()).as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(failed)?;
+    std::fs::rename(&staged, &record).map_err(failed)
+}
+
+/// [`move_aside`] under `<what>.<reason>`, with its record written.
+pub(super) fn move_aside_for(
+    from: &Path,
+    what: &str,
+    reason: SetAsideReason,
+) -> Result<PathBuf, String> {
+    let aside = move_aside(from, &format!("{what}.{}", reason.word()))?;
+    write_aside_record(&aside, reason, false)?;
+    Ok(aside)
+}
+
+/// The folders in `folder` that [`move_aside_for`] made for `what`, newest
+/// first.
+pub(super) fn set_aside_in(folder: &Path, what: &str) -> Vec<SetAside> {
+    let mut found: Vec<SetAside> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let rest = name.strip_prefix(what)?.strip_prefix('.')?;
+            let (reason, rest) = SetAsideReason::ALL.into_iter().find_map(|reason| {
+                Some((reason, rest.strip_prefix(reason.word())?.strip_prefix('-')?))
+            })?;
+            let unix_seconds = rest.split('-').next()?.parse().ok()?;
+            let path = entry.path();
+            if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+                return None;
+            }
+            let kept_by_player = std::fs::read_to_string(aside_record(&path))
+                .is_ok_and(|text| text.lines().any(|line| line == "kept_by_player=true"));
+            Some(SetAside {
+                path,
+                unix_seconds,
+                reason,
+                kept_by_player,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        b.unix_seconds
+            .cmp(&a.unix_seconds)
+            .then_with(|| b.path.cmp(&a.path))
+    });
+    found
+}
+
+/// The "Keep" tick on one moved-aside copy of `what` in `folder`.
+pub(super) fn set_kept_by_player(
+    folder: &Path,
+    what: &str,
+    aside: &Path,
+    kept: bool,
+) -> Result<(), String> {
+    let found = set_aside_in(folder, what)
+        .into_iter()
+        .find(|candidate| candidate.path == aside)
+        .ok_or("that earlier copy is no longer there")?;
+    write_aside_record(&found.path, found.reason, kept)?;
+    journal(
+        folder,
+        &format!("kept_by_player={kept} for {}", found.path.display()),
+    )
+}
+
 fn has_entries(folder: &Path) -> bool {
     std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some())
 }
@@ -401,13 +530,70 @@ impl GameOverlay {
             return Ok(None);
         }
         journal(&self.folder, "reset requested: moving upper aside")?;
-        let kept = move_aside(&self.mount.upper, "upper.reset")?;
+        let kept = move_aside_for(&self.mount.upper, "upper", SetAsideReason::Reset)?;
         private_folder(&self.mount.upper)?;
         journal(
             &self.folder,
             &format!("reset: the game's changes were moved to {}", kept.display()),
         )?;
         Ok(Some(kept))
+    }
+
+    /// The changes earlier Resets moved aside, newest first.
+    #[must_use]
+    pub fn earlier(&self) -> Vec<SetAside> {
+        set_aside_in(&self.folder, "upper")
+    }
+
+    /// The "Keep" tick on one of [`Self::earlier`].
+    pub fn set_kept_by_player(&self, earlier: &Path, kept: bool) -> Result<(), String> {
+        set_kept_by_player(&self.folder, "upper", earlier, kept)
+    }
+
+    /// "Use this one again": the game's current changes are moved aside
+    /// (exactly as Reset does) and the chosen earlier ones take their place.
+    /// Nothing is deleted. Returns where the current changes went.
+    pub fn use_again(&self, earlier: &Path) -> Result<Option<PathBuf>, String> {
+        if !self.earlier().iter().any(|kept| kept.path == earlier) {
+            return Err("those earlier changes are no longer there".into());
+        }
+        journal(
+            &self.folder,
+            &format!("bringing back {}", earlier.display()),
+        )?;
+        let aside = if self.has_changes() {
+            Some(move_aside_for(
+                &self.mount.upper,
+                "upper",
+                SetAsideReason::ReplacedByEarlier,
+            )?)
+        } else {
+            // An empty layer holds nothing of the player's; `remove_dir`
+            // refuses anything that is not an empty folder.
+            match std::fs::remove_dir(&self.mount.upper) {
+                Ok(()) => None,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(format!(
+                        "{} could not be replaced: {error}",
+                        self.mount.upper.display()
+                    ));
+                }
+            }
+        };
+        rename_noreplace(earlier, &self.mount.upper)
+            .map_err(|error| format!("{} could not be brought back: {error}", earlier.display()))?;
+        journal(
+            &self.folder,
+            &format!(
+                "brought back {}; to undo this, use again: {}",
+                earlier.display(),
+                aside
+                    .as_deref()
+                    .map_or_else(|| "(there were none)".into(), |p| p.display().to_string())
+            ),
+        )?;
+        Ok(aside)
     }
 }
 

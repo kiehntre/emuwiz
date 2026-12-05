@@ -431,6 +431,8 @@ pub(crate) struct Panel {
     approval: Option<archivefs_core::launch::UserApprovedDosBoxTarget>,
     /// What "Reset this game's changes" did, until the next check.
     reset_note: Option<String>,
+    /// The Reset confirmation is open.
+    confirm_reset: bool,
 }
 
 impl Panel {
@@ -442,6 +444,7 @@ impl Panel {
             self.result = None;
             self.job = None;
             self.reset_note = None;
+            self.confirm_reset = false;
         }
         self.focus = next;
     }
@@ -674,18 +677,66 @@ fn show_ready(ui: &mut egui::Ui, ready: &DosBoxReady, state: &mut StandaloneLaun
     }
     // Never while the game is running: its layer is in use then.
     if let Some(linked) = &ready.linked
-        && linked.has_changes()
         && !state.is_active()
-        && ui
-            .button(RESET_LABEL)
-            .on_hover_text(
-                "Moves everything this game saved or changed aside (nothing is deleted) and \
-                 starts it fresh next time. The original folder is not involved.",
-            )
-            .clicked()
     {
-        state.dosbox.reset_note = Some(reset_linked_changes(linked));
-        check_again = true;
+        if linked.has_changes()
+            && ui
+                .button(RESET_LABEL)
+                .on_hover_text(
+                    "Asks first. Everything this game saved or changed is moved aside (nothing \
+                     is deleted) and can be brought back. The original folder is not involved.",
+                )
+                .clicked()
+        {
+            state.dosbox.confirm_reset = true;
+        }
+        // Owner instruction 11 (2026-12-05): Reset asks first.
+        if state.dosbox.confirm_reset {
+            let game = super::kept_disk::game_name(&ready.review.game_directory);
+            match super::kept_disk::confirm_reset(ui.ctx(), &game) {
+                Some(true) => {
+                    state.dosbox.confirm_reset = false;
+                    state.dosbox.reset_note = Some(reset_linked_changes(linked));
+                    check_again = true;
+                }
+                Some(false) => state.dosbox.confirm_reset = false,
+                None => {}
+            }
+        }
+        if let Some(changes) = &linked.changes {
+            let earlier: Vec<super::kept_disk::EarlierRow> = changes
+                .earlier()
+                .iter()
+                .map(super::kept_disk::EarlierRow::from)
+                .collect();
+            let outcome = match super::kept_disk::show_earlier(ui, &earlier, true) {
+                Some(super::kept_disk::EarlierChoice::UseAgain(earlier)) => {
+                    Some(changes.use_again(&earlier).map(|aside| match aside {
+                        Some(aside) => format!(
+                            "Those changes are in use again. The ones they replaced were moved \
+                             aside, not deleted: {}",
+                            aside.display()
+                        ),
+                        None => "Those changes are in use again.".to_owned(),
+                    }))
+                }
+                Some(super::kept_disk::EarlierChoice::Tick(earlier, kept)) => Some(
+                    changes
+                        .set_kept_by_player(&earlier, kept)
+                        .map(|()| "Noted.".to_owned()),
+                ),
+                None => None,
+            };
+            if let Some(outcome) = outcome {
+                state.dosbox.reset_note = Some(outcome.unwrap_or_else(|reason| {
+                    format!(
+                        "That could not be done: {}. Nothing was deleted.",
+                        reason.trim_end_matches('.')
+                    )
+                }));
+                check_again = true;
+            }
+        }
     }
     check_again
 }

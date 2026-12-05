@@ -76,6 +76,7 @@ pub(crate) mod beebjit;
 #[cfg(target_os = "linux")]
 pub(crate) mod caprice32;
 pub(crate) mod hatari;
+pub(crate) mod kept_disk;
 pub(crate) mod launch_choice;
 pub(crate) mod mesen;
 pub(crate) mod openrct2;
@@ -1717,6 +1718,8 @@ pub(crate) struct StandaloneLaunchState {
     scummvm_profile: scummvm_profile::Choice,
     /// The DOSBox check and the user's approval for the game on screen.
     dosbox: dosbox::Panel,
+    /// The kept working disk of the disk game on screen.
+    kept_disk: kept_disk::Panel,
     tsugaru: tsugaru::Panel,
     amiberry_cd: amiberry_cd::Panel,
     vice_trainers: vice::trainers::Chooser,
@@ -6893,6 +6896,10 @@ pub(crate) fn show_standalone_launch_action(
         .is_some_and(|(p, a, _)| *p == path && *a == adapter);
     melonds_cheats::show_chooser(ui, state, &request);
     scummvm_profile::show_chooser(ui, state, &request);
+    #[cfg(target_os = "linux")]
+    if let StandaloneLaunchRequest::AmiberryAdf(adf) = &request {
+        kept_disk::show(ui, state, &adf.reviewed.request.selected_content, None);
+    }
     if same {
         // Cemu's owned lifecycle is rendered independently of readiness, so
         // Stop remains usable when this preview expires or becomes blocked.

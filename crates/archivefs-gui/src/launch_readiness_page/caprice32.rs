@@ -30,8 +30,19 @@ const PLATFORM_ID: &str = "Amstrad CPC";
 
 /// Shown wherever native Caprice32 Play is offered.
 pub(crate) const LIMITATION: &str = "TOSEC catalogue-verified Amstrad CPC disk or tape, started in native Caprice32 as a temporary session. Caprice32 is only started; EmuWiz cannot confirm the game runs.";
-/// cap32 writes saves into the disk image itself; that image is the private copy.
-pub(crate) const SAVE_CAVEAT: &str = "Caprice32 saves into the disk image itself. Here that image is a private copy for this session, so anything the game saves is discarded when Caprice32 closes; your original file is never changed.";
+/// Measured (Caprice32 4.6.0): a changed disk is written to its file only by
+/// the F1 menu's Save. EmuWiz starts Caprice32 on the game's kept working
+/// disk and opens that dialog in its folder.
+pub(crate) const SAVE_CAVEAT: &str = "Caprice32 does not write a game's saves to the disk file by itself. EmuWiz gives it a working disk it keeps for this game; your original file is never changed.";
+/// The step only the player can do, in Caprice32's own words. Shown strongly
+/// on a disk game's page and while it runs.
+pub(crate) const MANUAL_SAVE: &str = "To keep what the game saved, save the disk yourself before closing Caprice32: press F1, choose Load/Save, then Save, Drive A, select disk.dsk and confirm. EmuWiz keeps that disk for next time. Without this step Caprice32 discards the game's disk changes when it closes.";
+
+/// Whether the game is a disk (kept working disk) rather than a tape.
+fn is_disk(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("dsk"))
+}
 /// Shown before launch: the start command comes from the disk, or the user types it.
 pub(crate) const START_CAVEAT: &str = "EmuWiz types the RUN command it finds in the disk's own directory. If it finds none (always for tapes), Caprice32 waits at the BASIC prompt: type RUN\"name for a disk, or |TAPE then RUN\" for a tape.";
 pub(crate) const FIRMWARE_CAVEAT: &str = "The CPC system ROMs in Caprice32's rom folder are present, but EmuWiz cannot verify their contents.";
@@ -684,7 +695,7 @@ pub(super) fn show_setup(ui: &mut egui::Ui, state: &mut StandaloneLaunchState, o
                 if ui
                     .checkbox(
                         &mut acknowledged,
-                        "I understand each session is temporary: disk and tape changes are discarded",
+                        "I understand Caprice32 keeps a disk's changes only if I save the disk from its F1 menu (tape changes are always discarded)",
                     )
                     .changed()
                 {
@@ -724,7 +735,11 @@ pub(super) fn show_offer(
             ui.small(FIRMWARE_CAVEAT);
             ui.small(START_CAVEAT);
             ui.small(SAVE_CAVEAT);
-            ui.small(DISPOSABLE_SESSION_WARNING);
+            if is_disk(&request.path) {
+                super::kept_disk::show(ui, state, &request.path, Some(MANUAL_SAVE));
+            } else {
+                ui.small(DISPOSABLE_SESSION_WARNING);
+            }
             show_setup(ui, state, false);
             super::show_standalone_launch_action(
                 ui,
@@ -761,7 +776,10 @@ pub(super) fn show_running(ui: &mut egui::Ui, launched: &LaunchedCaprice32) {
         machine_label(launched.machine),
     ));
     ui.small(start_line(launched.autostart.as_ref()));
-    ui.small("Temporary session on private copies: disk and tape changes, including game saves, are discarded when it closes. Starting the process does not prove the game ran.");
+    ui.label(egui::RichText::new(MANUAL_SAVE).strong());
+    ui.small(
+        "Tape changes are always discarded. Starting the process does not prove the game ran.",
+    );
     show_skipped(ui, launched);
 }
 
