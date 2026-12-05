@@ -70,10 +70,13 @@ fn observe(row: &Path) -> Result<(PackageFact, PathBuf), String> {
     Ok((fact, real))
 }
 
-/// The title ID a Library package row states in its own header. One bounded
-/// header read; call it from a background worker.
+/// The title ID a Library package row states in its own header, read at the
+/// package's real place when the row is reached through a library link. One
+/// bounded header read; call it from a background worker.
 pub(crate) fn package_title_id(row: &Path) -> Option<String> {
-    observe(row).ok()?.0.title_id
+    archivefs_core::ps3_packages::observe_package_row(row)
+        .ok()?
+        .title_id
 }
 
 struct Checked {
