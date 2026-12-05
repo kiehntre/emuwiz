@@ -988,7 +988,12 @@ fn an_updated_program_is_rechecked_automatically_and_a_failing_one_blocks_with_i
 fn an_upgraded_setup_launches_on_the_first_click_without_a_button_press() {
     let fixture = upgraded_fixture();
     let launched = fixture.launch_checked(fake_check).unwrap();
-    assert!(launched.workspace.exists());
+    // The stand-in exits at once and its own exit watcher removes the
+    // workspace, so presence right now would race that designed cleanup:
+    // check where it was made, then that it was removed after the exit.
+    assert!(launched.workspace.starts_with(fixture.root().join("run")));
+    wait_for_outcome(&launched, |outcome| *outcome == CleanupOutcome::Removed);
+    assert!(!launched.workspace.exists());
     assert!(fixture.paths.version_evidence_file().is_file());
     assert!(format_one_reads(&fixture.paths.setup_file));
 }
