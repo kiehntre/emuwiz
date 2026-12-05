@@ -692,7 +692,7 @@ pub fn runs_through_link(path: &Path) -> bool {
         .any(is_link)
 }
 
-fn parent_runs_through_link(path: &Path) -> bool {
+pub(crate) fn parent_runs_through_link(path: &Path) -> bool {
     path.parent().is_some_and(runs_through_link)
 }
 

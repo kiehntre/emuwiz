@@ -1027,9 +1027,16 @@ fn linked_real_for_identity(path: &Path) -> Option<PathBuf> {
     if !crate::scan_links::runs_through_link(path) {
         return None;
     }
-    let real = if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
-        crate::scan_links::linked_game_folder(path).ok()?.real
-    } else if crate::launch::linked_media::DescriptorKind::of(path).is_some() {
+    // Resolved through the link gate only (never a plain stat through the
+    // link, which could enter an unchecked remote mount).
+    let real = if let Ok(folder) = crate::scan_links::linked_game_folder(path) {
+        folder.real
+    } else if crate::launch::linked_media::DescriptorKind::of(path).is_some()
+        || crate::scan_links::parent_runs_through_link(path)
+    {
+        // A disc sheet (its tracks are beside the real sheet), or any game
+        // file below a followed folder link (the strict readers refuse a
+        // link above the file, so the real file is what they are given).
         crate::scan_links::linked_game_binding(path).ok()?.target
     } else {
         return None;
