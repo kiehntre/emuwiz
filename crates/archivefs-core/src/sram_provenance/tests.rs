@@ -299,25 +299,55 @@ fn two_native_witnesses_survive_sealed_refresh_and_one_stale_artifact_is_refused
         })
     }));
 
-    // Restore and Undo put the recorded bytes back as a new file (new
-    // inode and times): still the recorded save (C2 acceptance 2026-12-05,
-    // after a restore the save dropped out of tracking).
+    // The recorded bytes back as a new file (new inode and times), as
+    // Restore and Undo write it (C2 acceptance 2026-12-05: after a restore
+    // the save dropped out of tracking). Owner 2026-12-05: identical bytes
+    // alone are not the recorded save; an EmuWiz restore record naming that
+    // path and those bytes is.
     let second = ctx.scope.saves.join("second.srm");
     let recorded = fs::read(&second).unwrap();
     let replacement = ctx.scope.saves.join(".second.srm.restoring");
     fs::write(&replacement, &recorded).unwrap();
     fs::rename(&replacement, &second).unwrap();
-    let mut restored = inventory_persistent_state(&roots);
-    inventory::project(&mut restored, store.receipts().unwrap(), Some(&ctx.scope));
-    let back = restored.records.iter().find(|r| r.path == second).unwrap();
-    let origin = back.sram_origin.as_ref().unwrap();
+    let origin_of = |put_back: &PutBack| {
+        let mut listed = inventory_persistent_state(&roots);
+        inventory::project_with(
+            &mut listed,
+            store.receipts().unwrap(),
+            Some(&ctx.scope),
+            put_back,
+        );
+        listed
+            .records
+            .into_iter()
+            .find(|r| r.path == second)
+            .and_then(|r| r.sram_origin)
+            .unwrap()
+    };
+    let alone = origin_of(&PutBack::default());
     assert_eq!(
-        origin.state,
+        alone.state,
+        OriginState::NeedsReview,
+        "identical bytes alone"
+    );
+    let sha = sha(&recorded);
+    let elsewhere = origin_of(&PutBack::of(&ctx.scope.saves.join("first.srm"), &sha));
+    assert_eq!(
+        elsewhere.state,
+        OriginState::NeedsReview,
+        "a record of another path"
+    );
+    let restored = origin_of(&PutBack::of(&second, &sha));
+    assert_eq!(
+        restored.state,
         OriginState::Associated,
         "{}",
-        origin.explanation
+        restored.explanation
     );
-    assert_eq!(super::as_now(&origin.artifact).unwrap(), origin.artifact);
+    assert_eq!(
+        super::as_now(&restored.artifact, &PutBack::default()).unwrap(),
+        restored.artifact
+    );
 
     fs::write(ctx.scope.saves.join("second.srm"), b"changed save bytes").unwrap();
     let mut stale = inventory_persistent_state(&roots);

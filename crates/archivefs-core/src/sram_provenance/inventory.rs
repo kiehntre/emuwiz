@@ -85,10 +85,13 @@ pub fn inventory_with_sram_origins(roots: &[PersistentStateRoot]) -> PersistentS
     }
     match store::Store::open(&root, false).and_then(|s| s.receipts()) {
         Ok(receipts) => {
-            project(&mut result, receipts, scope.as_ref().ok());
+            let put_back = PutBack::recorded();
+            project_with(&mut result, receipts, scope.as_ref().ok(), &put_back);
             if let Ok(store) = store::Store::open(&root, false) {
                 match adopt::live(&store) {
-                    Ok(adopted) => project_adopted(&mut result, adopted, scope.as_ref().ok()),
+                    Ok(adopted) => {
+                        project_adopted(&mut result, adopted, scope.as_ref().ok(), &put_back)
+                    }
                     Err(e) => result.warnings.push(format!(
                         "Confirmed saves need review: {e}. No confirmation was applied."
                     )),
@@ -137,10 +140,11 @@ pub(super) fn project_adopted(
     result: &mut PersistentStateInventory,
     adopted: Vec<adopt::AdoptionRecord>,
     scope: Option<&Scope>,
+    put_back: &PutBack,
 ) {
     for adoption in adopted {
         let valid = context_current(&adoption.context, scope)
-            .and_then(|()| as_now(&adoption.artifact).map(|_| ()));
+            .and_then(|()| as_now(&adoption.artifact, put_back).map(|_| ()));
         // As for an observed origin: an inventory record that says this
         // file is another verified game's is a conflict, never answered by
         // a confirmation.
@@ -192,6 +196,15 @@ pub(super) fn project(
     receipts: Vec<Receipt>,
     scope: Option<&Scope>,
 ) {
+    project_with(result, receipts, scope, &PutBack::default());
+}
+
+pub(super) fn project_with(
+    result: &mut PersistentStateInventory,
+    receipts: Vec<Receipt>,
+    scope: Option<&Scope>,
+    put_back: &PutBack,
+) {
     let mut by_path: BTreeMap<PathBuf, Vec<SramOrigin>> = BTreeMap::new();
     for receipt in receipts {
         if let Some(reason) = receipt.reason {
@@ -209,7 +222,7 @@ pub(super) fn project(
                 }
                 context_current(&origin.context, scope)?;
                 // Put back by a restore or its Undo: the same save.
-                origin.artifact = as_now(&origin.artifact)?;
+                origin.artifact = as_now(&origin.artifact, put_back)?;
                 Ok(())
             })();
             if let Err(e) = valid {

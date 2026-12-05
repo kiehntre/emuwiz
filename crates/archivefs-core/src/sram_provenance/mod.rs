@@ -525,13 +525,58 @@ fn object_file(path: &Path, mut file: File) -> Result<(Object, File), String> {
         file,
     ))
 }
-/// A recorded save as it applies to the file now: unchanged, or exactly
-/// the recorded bytes again in a new file. Restore and Undo put back bytes
-/// this game was recorded writing, at the same path, as a new file (new
-/// inode and times); that is still the recorded save, so tracking goes on
-/// (C2 acceptance 2026-12-05: after a restore the next Play was refused).
-/// Different bytes, a hard link or anything but a plain file is not.
-pub(super) fn as_now(object_expected: &Object) -> Result<Object, String> {
+/// Saves EmuWiz itself put back at a path, from the restore receipts the
+/// Saves page, the save editor and pre-cheat restores keep: the bytes a
+/// Restore published there, and the bytes its Undo puts back (the backup
+/// taken of them first). Owner 2026-12-05: identical contents alone never
+/// establish save ownership; only such a record does.
+#[derive(Debug, Default)]
+pub(super) struct PutBack(std::collections::BTreeSet<(PathBuf, String)>);
+impl PutBack {
+    /// From EmuWiz's own restore receipts. None in unit tests, which never
+    /// read the person's data folder.
+    pub(super) fn recorded() -> Self {
+        if cfg!(test) {
+            return Self::default();
+        }
+        crate::save_snapshots::default_single_file_restore_roots()
+            .map(|(backups, receipts)| {
+                Self::from_receipts(&crate::save_snapshots::list_single_file_restore_receipts(
+                    &receipts, &backups,
+                ))
+            })
+            .unwrap_or_default()
+    }
+    pub(super) fn from_receipts(receipts: &[crate::save_snapshots::SaveRestoreReceipt]) -> Self {
+        let mut put = std::collections::BTreeSet::new();
+        for receipt in receipts {
+            let path = receipt.target_binding.target_path.clone();
+            put.insert((path.clone(), receipt.post_restore_actual_sha256.clone()));
+            if receipt.rollback_eligible
+                && let Some(before) = &receipt.pre_restore_target_sha256
+            {
+                put.insert((path, before.clone()));
+            }
+        }
+        Self(put)
+    }
+    #[cfg(test)]
+    pub(super) fn of(path: &Path, sha256: &str) -> Self {
+        Self([(path.to_path_buf(), sha256.to_string())].into())
+    }
+    fn names(&self, path: &Path, sha256: &str) -> bool {
+        self.0.contains(&(path.to_path_buf(), sha256.to_string()))
+    }
+}
+
+/// A recorded save as it applies to the file now: unchanged, or exactly the
+/// recorded bytes again in a new file where an EmuWiz Restore or Undo
+/// record proves they were put back at that path ([`PutBack`]). Restore and
+/// Undo write a new file (new inode and times); without this the save left
+/// tracking (C2 acceptance 2026-12-05). Different bytes, bytes no restore
+/// record names there, a hard link or anything but a plain file are not
+/// the recorded save.
+pub(super) fn as_now(object_expected: &Object, put_back: &PutBack) -> Result<Object, String> {
     match current(object_expected) {
         Ok(()) => Ok(object_expected.clone()),
         Err(changed) => match object(&object_expected.path) {
@@ -539,7 +584,8 @@ pub(super) fn as_now(object_expected: &Object) -> Result<Object, String> {
                 if now.sha256 == object_expected.sha256
                     && now.stamp.size == object_expected.stamp.size
                     && now.stamp.links == 1
-                    && now.stamp.mode & libc::S_IFMT == libc::S_IFREG =>
+                    && now.stamp.mode & libc::S_IFMT == libc::S_IFREG
+                    && put_back.names(&now.path, &now.sha256) =>
             {
                 Ok(now)
             }

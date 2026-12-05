@@ -314,6 +314,7 @@ impl Prepared {
         // in any detail, the exact settings file included.
         let mut same_context = BTreeSet::new();
         let mut recorded_differently = BTreeSet::new();
+        let put_back = PutBack::recorded();
         for receipt in store.receipts()? {
             for mut origin in receipt.origins {
                 if origin.context == ctx {
@@ -333,7 +334,7 @@ impl Prepared {
                 if origin.context == ctx
                     && origin.state == OriginState::Associated
                     && !eligible.contains_key(&origin.artifact.path)
-                    && let Ok(now) = as_now(&origin.artifact)
+                    && let Ok(now) = as_now(&origin.artifact, &put_back)
                 {
                     origin.artifact = now;
                     eligible.insert(origin.artifact.path.clone(), origin);
@@ -351,7 +352,7 @@ impl Prepared {
             }
             if adopted.context == ctx
                 && !eligible.contains_key(&adopted.artifact.path)
-                && let Ok(now) = as_now(&adopted.artifact)
+                && let Ok(now) = as_now(&adopted.artifact, &put_back)
             {
                 let mut origin = adopted.origin();
                 origin.artifact = now;
