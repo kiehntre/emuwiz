@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::launch::fsuae_command::{
-    FsUaeCommand, build_fsuae_command_plan, resolve_fsuae_native_launch_binding,
+    FsUaeCommand, FsUaeMediaFormat, build_fsuae_command_plan, resolve_fsuae_native_launch_binding,
 };
 use crate::launch::input_projection::VerifiedIdentityFact;
 use crate::launch::planning::{
@@ -294,7 +294,11 @@ pub fn preflight_fsuae_launch(
             format!("FS-UAE command plan has {} blocker(s)", plan.blockers.len()),
         ));
     }
-    let command: FsUaeCommand = plan.command.expect("unblocked plan has a command");
+    let mut command: FsUaeCommand = plan.command.expect("unblocked plan has a command");
+    let linked =
+        crate::launch::linked_content::linked_file_identity(&request.selected_content_path)
+            .is_some();
+    protect_linked_media(&mut command, linked)?;
     if linked_or(&request.selected_content_path, file_identity)? != request.content_identity {
         return Err(error(
             FsUaeLaunchPreflightErrorKind::ContentChanged,
@@ -308,6 +312,112 @@ pub fn preflight_fsuae_launch(
     })
 }
 
+/// FS-UAE's own option that keeps a floppy image unwritten: what the Amiga
+/// writes goes to `<disk>.sdf` in FS-UAE's save folder instead (its default,
+/// which the person's own configuration could have switched off). Given on
+/// the command line it overrides the configuration file.
+pub const FSUAE_KEEP_FLOPPY_IMAGES_UNWRITTEN: &str = "--writable-floppy-images=0";
+
+/// A linked original is never written. FS-UAE runs unsandboxed with the
+/// person's own configuration, so for media reached through a library link:
+/// a floppy is started with [`FSUAE_KEEP_FLOPPY_IMAGES_UNWRITTEN`], and the
+/// game's saves stay in FS-UAE's save file for that disk (carried per game by
+/// `fsuae_disk_progress`); a hard-disk file, which FS-UAE writes in place, is
+/// refused. Media that are not linked are started exactly as before.
+fn protect_linked_media(
+    command: &mut FsUaeCommand,
+    linked: bool,
+) -> Result<(), FsUaeLaunchPreflightError> {
+    if !linked {
+        return Ok(());
+    }
+    if command.selection.media_format == FsUaeMediaFormat::Hdf {
+        return Err(error(
+            FsUaeLaunchPreflightErrorKind::ContentUnsupported,
+            "this hard-disk file is linked into the library, and FS-UAE would write the game's \
+             saves into the original, which EmuWiz never allows. Copy the file into the library \
+             instead of linking it",
+        ));
+    }
+    command
+        .arguments
+        .push(FSUAE_KEEP_FLOPPY_IMAGES_UNWRITTEN.into());
+    Ok(())
+}
+
 pub fn spawn_fsuae(command: &PreparedProcessCommand) -> std::io::Result<WatchedProcess> {
     process_spawn::spawn_watched_process(command)
+}
+
+#[cfg(test)]
+mod linked_media_tests {
+    use super::*;
+    use crate::launch::fsuae_command::FsUaeCommandSelection;
+    use std::ffi::OsString;
+
+    fn command(format: FsUaeMediaFormat, media: &str) -> FsUaeCommand {
+        FsUaeCommand {
+            executable: PathBuf::from("/usr/bin/fs-uae"),
+            arguments: vec!["/profile/game.fs-uae".into(), media.into()],
+            working_directory: None,
+            selection: FsUaeCommandSelection {
+                profile_id: "fs-uae:test".into(),
+                platform_id: "Amiga".into(),
+                verified_amiga_identity: "game".into(),
+                media_format: format,
+                content_path: PathBuf::from("/library/Game"),
+                profile_path: PathBuf::from("/profile/game.fs-uae"),
+            },
+        }
+    }
+
+    #[test]
+    fn a_linked_floppy_is_started_with_its_image_kept_unwritten() {
+        for format in [
+            FsUaeMediaFormat::Adf,
+            FsUaeMediaFormat::Adz,
+            FsUaeMediaFormat::Dms,
+            FsUaeMediaFormat::Ipf,
+        ] {
+            let mut linked = command(format, "--floppy-drive-0=/library/Game.adf");
+            protect_linked_media(&mut linked, true).unwrap();
+            assert_eq!(
+                linked.arguments,
+                [
+                    OsString::from("/profile/game.fs-uae"),
+                    OsString::from("--floppy-drive-0=/library/Game.adf"),
+                    OsString::from("--writable-floppy-images=0"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_linked_hard_disk_file_is_refused_because_fs_uae_would_write_the_original() {
+        let mut linked = command(FsUaeMediaFormat::Hdf, "--hard-drive-0=/library/Game.hdf");
+        let refusal = protect_linked_media(&mut linked, true).unwrap_err();
+        assert_eq!(
+            refusal.kind,
+            FsUaeLaunchPreflightErrorKind::ContentUnsupported
+        );
+        assert!(refusal.detail.contains("linked"), "{}", refusal.detail);
+        assert!(
+            refusal.detail.contains("Copy the file into the library"),
+            "{}",
+            refusal.detail
+        );
+    }
+
+    #[test]
+    fn media_that_are_not_linked_are_started_exactly_as_before() {
+        for (format, media) in [
+            (FsUaeMediaFormat::Adf, "--floppy-drive-0=/library/Game.adf"),
+            (FsUaeMediaFormat::Hdf, "--hard-drive-0=/library/Game.hdf"),
+        ] {
+            let before = command(format, media);
+            let mut after = before.clone();
+            protect_linked_media(&mut after, false).unwrap();
+            assert_eq!(after, before);
+        }
+    }
 }
