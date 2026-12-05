@@ -1289,6 +1289,31 @@ mod tests {
     /// own element before the root, and the empty root has a space.
     const ES_DE_ALTERNATIVE_EMULATOR: &str = "<?xml version=\"1.0\"?>\n<alternativeEmulator>\n\t<label>Mednafen (Standalone)</label>\n</alternativeEmulator>\n<gameList />\n";
 
+    /// Written by ES-DE 3.5.0 itself, byte for byte: an alternative
+    /// emulator chosen in its menu for a system whose list has one game (a
+    /// synthetic test disc).
+    const ES_DE_ALTERNATIVE_EMULATOR_WITH_GAME: &str = "<?xml version=\"1.0\"?>\n<alternativeEmulator>\n\t<label>DuckStation (Standalone)</label>\n</alternativeEmulator>\n<gameList>\n\t<game>\n\t\t<path>./EmuWiz Test Disc (Europe).cue</path>\n\t\t<name>EmuWiz Test Disc</name>\n\t\t<favorite>true</favorite>\n\t</game>\n</gameList>\n";
+
+    #[test]
+    fn es_de_own_alternative_emulator_list_with_a_game_is_understood() {
+        let dir = tempfile::tempdir().unwrap();
+        let roms = dir.path().join("roms/psx");
+        fs::create_dir_all(&roms).unwrap();
+        let list = dir.path().join("gamelist.xml");
+        fs::write(&list, ES_DE_ALTERNATIVE_EMULATOR_WITH_GAME).unwrap();
+        let references = es_de_gamelist_references(&list, Some(&roms), &DirectReader).unwrap();
+        assert!(references.unchecked_lists().is_empty());
+        assert!(references.references(&roms.join("EmuWiz Test Disc (Europe).cue")));
+        assert!(!references.references(&roms.join("Another Game.cue")));
+        assert!(!references.references(&roms.join("DuckStation (Standalone)")));
+        // Cut off anywhere, it is no longer an inventory.
+        for end in [60, 110, ES_DE_ALTERNATIVE_EMULATOR_WITH_GAME.len() - 12] {
+            fs::write(&list, &ES_DE_ALTERNATIVE_EMULATOR_WITH_GAME[..end]).unwrap();
+            let references = es_de_gamelist_references(&list, Some(&roms), &DirectReader).unwrap();
+            assert_eq!(references.unchecked_lists(), [list.clone()], "cut at {end}");
+        }
+    }
+
     // Owner (2026-12-05): ES-DE's alternative-emulator layout is ordinary
     // ES-DE, so it is a complete inventory like any other list and never
     // holds an Undo back.
