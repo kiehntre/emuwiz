@@ -1485,6 +1485,7 @@ fn gate_every_table_naming_an_archive_id_is_on_the_reviewed_list_with_touch_trig
             "dat_set_audit_results",
             "discovery_import_records",
             "game_collection_items",
+            "installed_games",
             "library_dat_identities",
             "library_dat_identity_history",
             "platform_assignments",

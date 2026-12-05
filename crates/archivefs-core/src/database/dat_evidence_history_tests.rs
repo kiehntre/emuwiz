@@ -118,7 +118,7 @@ fn upgrading_26_to_27_changes_no_existing_row_and_verifies_nothing() {
     let after = contents(&path);
     for (table, rows) in &before {
         if table == "schema_migrations" {
-            assert_eq!(after[table].len(), rows.len() + 4);
+            assert_eq!(after[table].len(), rows.len() + 5);
             continue;
         }
         assert_eq!(&after[table], rows, "{table} changed");

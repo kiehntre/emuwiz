@@ -12858,7 +12858,7 @@ mod tests {
         assert_eq!(report.to_version, 31);
         assert_eq!(
             report.applied_versions,
-            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
@@ -12869,7 +12869,7 @@ mod tests {
         assert_eq!(upgraded.load_archives().unwrap().len(), 1);
         assert_eq!(
             pending_schema_migration_versions(19).unwrap(),
-            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
         );
 
         let quick_check: String = upgraded
@@ -12892,7 +12892,7 @@ mod tests {
         assert_eq!(report.to_version, 31);
         assert_eq!(
             report.applied_versions,
-            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
