@@ -71,9 +71,10 @@ pub(crate) fn load_busy() -> String {
     format!("{LOAD_BUSY} {ADVICE}")
 }
 
-/// The process holding a lock on the file with this device and inode,
-/// read off the kernel's lock table (`/proc/locks`) given as `locks`.
-/// Processes waiting for a lock are not holders.
+/// The process holding a write lock on the file with this device and
+/// inode, read off the kernel's lock table (`/proc/locks`) given as
+/// `locks`. A reader's shared lock is not a writer at work, and a process
+/// waiting for a lock holds nothing, so neither is returned.
 pub(crate) fn lock_holder(locks: &str, device: (u32, u32), inode: u64) -> Option<u32> {
     let file = format!("{:02x}:{:02x}:{inode}", device.0, device.1);
     locks.lines().find_map(|line| {
@@ -81,8 +82,10 @@ pub(crate) fn lock_holder(locks: &str, device: (u32, u32), inode: u64) -> Option
         if fields.next()? == "->" {
             return None;
         }
-        let pid = fields.nth(2)?;
-        if fields.next()? == file {
+        let _advisory = fields.next()?;
+        let writes = fields.next()? == "WRITE";
+        let pid = fields.next()?;
+        if writes && fields.next()? == file {
             pid.parse().ok()
         } else {
             None
@@ -126,9 +129,19 @@ mod tests {
                      3: POSIX  ADVISORY  READ 500 00:2f:7 0 EOF\n\
                      3: -> POSIX  ADVISORY  WRITE 501 00:2f:7 0 EOF\n";
         assert_eq!(lock_holder(locks, (0xfc, 0), 12_751_482), Some(3_808_146));
-        assert_eq!(lock_holder(locks, (0, 0x2f), 7), Some(500));
+        // A reader's shared lock, or a process only waiting, is no writer.
+        assert_eq!(lock_holder(locks, (0, 0x2f), 7), None);
         assert_eq!(lock_holder(locks, (0xfc, 0), 1), None);
         assert_eq!(lock_holder("", (0xfc, 0), 1), None);
+    }
+
+    #[test]
+    fn a_reader_listed_before_the_writer_is_not_taken_for_the_writer() {
+        let locks = "1: POSIX  ADVISORY  READ 500 fc:00:42 1073741826 1073742335\n\
+                     2: POSIX  ADVISORY  WRITE 600 fc:00:42 1073741824 1073742335\n";
+        assert_eq!(lock_holder(locks, (0xfc, 0), 42), Some(600));
+        let readers = "1: POSIX  ADVISORY  READ 500 fc:00:42 1073741826 1073742335\n";
+        assert_eq!(lock_holder(readers, (0xfc, 0), 42), None);
     }
 
     const RAW: &str = "database error: failed to add the game: database is locked";

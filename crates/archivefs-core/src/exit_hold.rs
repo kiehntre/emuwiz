@@ -153,5 +153,80 @@ pub fn could_leave_library_inaccessible() -> bool {
     };
     writes
         .iter()
-        .any(|(_, database, before)| before.is_none() || stamp(database) != *before)
+        .any(|(_, database, before)| written_into(database, before))
+}
+
+/// Whether a transaction that began when the library file looked like
+/// `before` has started writing it, or may have.
+fn written_into(database: &Path, before: &Option<Stamp>) -> bool {
+    before.is_none() || stamp(database) != *before || journal_begun(&journal_of(database))
+}
+
+/// The rollback journal beside a library file. The library is opened in
+/// SQLite's default rollback-journal mode (EmuWiz never switches it to
+/// WAL), so this is the file SQLite plays back.
+fn journal_of(database: &Path) -> PathBuf {
+    let mut name = database.as_os_str().to_os_string();
+    name.push("-journal");
+    PathBuf::from(name)
+}
+
+/// Whether SQLite has made this journal one it would play back. It creates
+/// the journal with a header of zeros, which it ignores on the next open,
+/// and writes the real header (and syncs it) just before the first page
+/// goes into the library file, at a spill or at the commit. During that
+/// flush the library file is still unchanged, so its facts alone would let
+/// the process be ended with a live journal behind it. True for a header
+/// that is not all zeros and whenever the journal cannot be read; false
+/// when there is no journal or it is empty or zeroed. One local read.
+fn journal_begun(journal: &Path) -> bool {
+    use std::io::Read;
+    let mut file = match std::fs::File::open(journal) {
+        Ok(file) => file,
+        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+    };
+    let mut head = [0_u8; 8];
+    let mut read = 0;
+    while read < head.len() {
+        match file.read(&mut head[read..]) {
+            Ok(0) => break,
+            Ok(count) => read += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return true,
+        }
+    }
+    head[..read].iter().any(|byte| *byte != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_journal_with_a_written_header_holds_the_exit_and_a_zeroed_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.sqlite3");
+        std::fs::write(&library, b"library").unwrap();
+        let journal = journal_of(&library);
+        assert_eq!(journal, dir.path().join("library.sqlite3-journal"));
+        // The library file itself stays as it was throughout.
+        let before = stamp(&library);
+        assert!(before.is_some());
+        // No journal yet, an empty one, and the zeroed header SQLite
+        // starts with (and leaves behind when a small scan is ended).
+        assert!(!written_into(&library, &before));
+        std::fs::write(&journal, b"").unwrap();
+        assert!(!written_into(&library, &before));
+        std::fs::write(&journal, [0_u8; 512]).unwrap();
+        assert!(!written_into(&library, &before));
+        // The header SQLite writes just before the first page goes into
+        // the library file: the library file itself is still unchanged.
+        let mut live = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+        live.resize(512, 0);
+        std::fs::write(&journal, &live).unwrap();
+        assert!(written_into(&library, &before));
+        // A journal that cannot be read counts as begun.
+        assert!(journal_begun(dir.path()));
+        assert!(!journal_begun(&dir.path().join("none-journal")));
+    }
 }
