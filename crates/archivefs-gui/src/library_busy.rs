@@ -56,6 +56,60 @@ pub(crate) fn failed(raw: String, saved: Saved) -> crate::app::ActionFeedback {
     }
 }
 
+/// Heading and text of the Library page when the game list cannot be read
+/// because another EmuWiz that is still running holds the library file.
+/// Why that EmuWiz is taking long is not known here, so the drive is named
+/// only as something that can be the reason.
+pub(crate) const LOAD_HELD_HEADING: &str = "Another EmuWiz is still updating your library";
+pub(crate) const LOAD_HELD: &str = "An EmuWiz that is still running on this computer is saving a library update, so the game list cannot be read yet. If you closed EmuWiz during a scan, it is still finishing that scan in the background, and a drive that is not responding can keep it waiting. The library will open once it has finished: press Retry. Nothing is lost and your game files were not changed.";
+/// The same page when the library is busy and who holds it is not known.
+pub(crate) const LOAD_BUSY_HEADING: &str = "Your game library is busy";
+const LOAD_BUSY: &str = "EmuWiz could not read its saved game list because the library is busy with another task. This does not mean you have no games. Your game files were not changed.";
+
+/// The text under [`LOAD_BUSY_HEADING`].
+pub(crate) fn load_busy() -> String {
+    format!("{LOAD_BUSY} {ADVICE}")
+}
+
+/// The process holding a lock on the file with this device and inode,
+/// read off the kernel's lock table (`/proc/locks`) given as `locks`.
+/// Processes waiting for a lock are not holders.
+pub(crate) fn lock_holder(locks: &str, device: (u32, u32), inode: u64) -> Option<u32> {
+    let file = format!("{:02x}:{:02x}:{inode}", device.0, device.1);
+    locks.lines().find_map(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        if fields.next()? == "->" {
+            return None;
+        }
+        let pid = fields.nth(2)?;
+        if fields.next()? == file {
+            pid.parse().ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether another running EmuWiz holds a lock on this library file. False
+/// whenever that cannot be established. Reads the kernel's lock table and
+/// one local file's facts; nothing is opened or waited for.
+pub(crate) fn held_by_another_emuwiz(database: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(facts) = std::fs::metadata(database) else {
+        return false;
+    };
+    let device = (libc::major(facts.dev()), libc::minor(facts.dev()));
+    let Ok(locks) = std::fs::read_to_string("/proc/locks") else {
+        return false;
+    };
+    let Some(holder) = lock_holder(&locks, device, facts.ino()) else {
+        return false;
+    };
+    let name = |process: &str| std::fs::read_to_string(format!("/proc/{process}/comm")).ok();
+    holder != std::process::id()
+        && name(&holder.to_string()).is_some_and(|theirs| Some(theirs) == name("self"))
+}
+
 /// Whether this text is already the plain message.
 pub(crate) fn is_plain(message: &str) -> bool {
     message.starts_with(BUSY)
@@ -64,6 +118,18 @@ pub(crate) fn is_plain(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_holder_of_a_library_lock_is_read_off_the_lock_table() {
+        let locks = "1: POSIX  ADVISORY  WRITE 3808146 fc:00:12751482 1073741824 1073742335\n\
+                     2: FLOCK  ADVISORY  WRITE 77 fc:00:99 0 EOF\n\
+                     3: POSIX  ADVISORY  READ 500 00:2f:7 0 EOF\n\
+                     3: -> POSIX  ADVISORY  WRITE 501 00:2f:7 0 EOF\n";
+        assert_eq!(lock_holder(locks, (0xfc, 0), 12_751_482), Some(3_808_146));
+        assert_eq!(lock_holder(locks, (0, 0x2f), 7), Some(500));
+        assert_eq!(lock_holder(locks, (0xfc, 0), 1), None);
+        assert_eq!(lock_holder("", (0xfc, 0), 1), None);
+    }
 
     const RAW: &str = "database error: failed to add the game: database is locked";
 

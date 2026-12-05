@@ -10908,6 +10908,10 @@ pub(crate) fn scan_and_persist_folders_with_skipped(
     )
     .map_err(ArchiveFsError::Database)?;
     database.begin_catalogue_refresh()?;
+    // From here until the commit or rollback below: a closing EmuWiz does
+    // not end the process once this transaction has written into the
+    // library file (see `exit_hold`).
+    let _unfinished = crate::exit_hold::unfinished_write(database.path());
     let result =
         scan_and_persist_folders_transaction(database, folders, triggered_by, skipped, mount_root);
     match result {

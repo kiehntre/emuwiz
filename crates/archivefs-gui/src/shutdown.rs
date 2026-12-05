@@ -145,10 +145,17 @@ pub(crate) fn end_process_after(after: Duration) {
                 // for, as it always was. Such a section never waits for
                 // game storage, so this cannot hold the process for ever.
                 let stepping = scan.still();
-                if started().elapsed().as_millis() as u64 >= ENDS_AT.load(Ordering::SeqCst)
-                    && !stepping
-                    && archivefs_core::exit_hold::end_now_unless_held()
-                {
+                let due = started().elapsed().as_millis() as u64 >= ENDS_AT.load(Ordering::SeqCst);
+                // Nor once a scan's transaction has written into the
+                // library file: ending there would leave a library that
+                // cannot be opened until it is repaired by hand. That scan
+                // is waited for until its storage answers, as it was before
+                // there was a timer. One stat of the library file, no lock.
+                if due && !stepping && waiting_for_unfinished_write() {
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                if due && !stepping && archivefs_core::exit_hold::end_now_unless_held() {
                     let signal = STOP_SIGNAL.load(Ordering::SeqCst);
                     let code = if signal == 0 { 0 } else { 128 + signal };
                     // SAFETY: ends the process without running anything further.
@@ -158,6 +165,23 @@ pub(crate) fn end_process_after(after: Duration) {
             }
         });
 }
+
+/// Whether the process must stay because a transaction has already written
+/// into the library file. Says so once, on standard error.
+fn waiting_for_unfinished_write() -> bool {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !archivefs_core::exit_hold::could_leave_library_inaccessible() {
+        return false;
+    }
+    if !SAID.swap(true, Ordering::SeqCst) {
+        eprintln!("{STAYING}");
+    }
+    true
+}
+
+/// Said once when a closed EmuWiz stays behind for a scan that had begun
+/// saving.
+const STAYING: &str = "emuwiz: the window is closed, but a library scan had already begun saving and is waiting for storage that is not answering. EmuWiz keeps running in the background until that storage answers, so that the library is left whole; it then ends by itself. Until then another EmuWiz cannot open the library.";
 
 /// How long a scan may take no step before a closing EmuWiz stops waiting
 /// for it, in milliseconds.
@@ -247,7 +271,10 @@ fn finish_within(wait: Duration) -> usize {
         // A scan that is still getting somewhere is waited for to its end,
         // and so is a section that saves in several steps.
         while !worker.is_finished()
-            && (Instant::now() < until || scan.still() || archivefs_core::exit_hold::held())
+            && (Instant::now() < until
+                || scan.still()
+                || archivefs_core::exit_hold::held()
+                || waiting_for_unfinished_write())
         {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -421,16 +448,20 @@ mod tests {
         };
         let (holding, held) = std::sync::mpsc::channel::<()>();
         let scan = std::thread::spawn(move || {
-            let mut connection = rusqlite::Connection::open(database).unwrap();
+            let database = std::path::PathBuf::from(database);
+            let mut connection = rusqlite::Connection::open(&database).unwrap();
             let transaction = connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .unwrap();
+            let _unfinished = archivefs_core::exit_hold::unfinished_write(&database);
             transaction
                 .execute("INSERT INTO scan_runs (status) VALUES ('running')", [])
                 .unwrap();
             transaction
                 .execute("INSERT INTO games (name) VALUES ('half')", [])
                 .unwrap();
+            // Small enough to stay in memory: the library file is untouched.
+            assert!(!archivefs_core::exit_hold::could_leave_library_inaccessible());
             // It got somewhere, and then its storage stopped answering.
             for _ in 0..10 {
                 archivefs_core::exit_hold::progress();
@@ -454,6 +485,133 @@ mod tests {
         loop {
             std::thread::park();
         }
+    }
+
+    const SPILLED_CHILD: &str = "EMUWIZ_TEST_SPILLED_SCAN_DB";
+
+    /// The child of the test below: an EmuWiz whose scan has already
+    /// written pages into the library file when its storage stops
+    /// answering, and whose storage answers once `<library>.answer` exists.
+    #[test]
+    fn spilled_scan_child() {
+        let Some(database) = std::env::var_os(SPILLED_CHILD) else {
+            return;
+        };
+        let database = std::path::PathBuf::from(database);
+        let answer = database.with_extension("answer");
+        let (holding, held) = std::sync::mpsc::channel::<()>();
+        let library = database.clone();
+        let scan = std::thread::spawn(move || {
+            let mut connection = rusqlite::Connection::open(&library).unwrap();
+            // A scan that outgrows SQLite's memory: a handful of pages here.
+            connection.pragma_update(None, "cache_size", 4).unwrap();
+            let transaction = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let unfinished = archivefs_core::exit_hold::unfinished_write(&library);
+            transaction
+                .execute("INSERT INTO scan_runs (status) VALUES ('running')", [])
+                .unwrap();
+            let name = "x".repeat(900);
+            for _ in 0..2000 {
+                transaction
+                    .execute("INSERT INTO games (name) VALUES (?1)", [&name])
+                    .unwrap();
+                archivefs_core::exit_hold::progress();
+            }
+            // Pages are in the library file, before any commit.
+            assert!(archivefs_core::exit_hold::could_leave_library_inaccessible());
+            holding.send(()).unwrap();
+            // Storage that does not answer, until it does.
+            while !answer.exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            transaction
+                .execute(
+                    "UPDATE scan_runs SET status = 'complete' WHERE status = 'running'",
+                    [],
+                )
+                .unwrap();
+            transaction.commit().unwrap();
+            drop(unfinished);
+        });
+        held.recv().unwrap();
+        QUIET_MS.store(600, Ordering::SeqCst);
+        assert!(!join_within(scan, Duration::from_millis(100)));
+        WINDOW_CLOSING.store(true, Ordering::SeqCst);
+        close_databases();
+        end_process_after(Duration::from_millis(600));
+        loop {
+            std::thread::park();
+        }
+    }
+
+    /// A scan that has already written into the library file when its
+    /// storage stops answering is not ended with the window: ending it
+    /// there left a journal that had to be played back by hand before the
+    /// library opened again. The process stays until the storage answers,
+    /// the scan finishes through SQLite itself, and the library then opens
+    /// in a new, read-only connection with nothing to repair.
+    #[test]
+    fn closing_with_a_scan_that_has_begun_saving_waits_and_leaves_a_library_that_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("library.sqlite3");
+        {
+            let connection = rusqlite::Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE scan_runs (id INTEGER PRIMARY KEY, status TEXT NOT NULL);
+                     CREATE TABLE games (name TEXT NOT NULL);
+                     INSERT INTO scan_runs (status) VALUES ('complete');
+                     INSERT INTO games (name) VALUES ('before');",
+                )
+                .unwrap();
+        }
+        let said = dir.path().join("stderr.txt");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shutdown::tests::spilled_scan_child",
+                "--nocapture",
+            ])
+            .env(SPILLED_CHILD, &database)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&said).unwrap())
+            .spawn()
+            .unwrap();
+        // Well past its bound (0.6 s after a 0.6 s quiet), it is still there.
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(5) {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("the process ended ({status}) with pages already in the library file");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(std::fs::read_to_string(&said).unwrap().contains(STAYING));
+        // The storage answers.
+        std::fs::write(database.with_extension("answer"), b"").unwrap();
+        let answered = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if answered.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the process was still there 20 s after its storage answered");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Nothing to repair: a read-only connection, which cannot play a
+        // journal back, reads the library, and the scan is there whole.
+        let connection = rusqlite::Connection::open_with_flags(
+            &database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let count = |sql: &str| -> i64 { connection.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(count("SELECT count(*) FROM games"), 2001);
+        assert_eq!(
+            count("SELECT count(*) FROM scan_runs WHERE status = 'complete'"),
+            2
+        );
     }
 
     /// Regression: closing EmuWiz while a scan was waiting for storage
