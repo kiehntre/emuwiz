@@ -3577,6 +3577,21 @@ fn inspect_xbox360_content_identity(report: &mut GameIdentityReport) -> bool {
     } else {
         return false;
     };
+    // The recogniser's contract is a REAL folder, after the link gate: the
+    // library reading hands this function the resolved real path. In the
+    // strict reading a path that runs through a link, or a place reading
+    // is refused, has no header read at all (as for a PS3 or PS4 folder).
+    if !path_has_no_link_component(&folder) || crate::scan_links::read_refused(&folder).is_some() {
+        if metadata.is_dir() {
+            add_unavailable(
+                report,
+                IdentityStatus::Invalid,
+                "Xbox 360 content folder is reached through a link or lies where reading is refused",
+            );
+            return true;
+        }
+        return false;
+    }
     let recognised = crate::recognise_xbox360_content_folder(&folder)
         .filter(|(_, package)| metadata.is_dir() || *package == path);
     report.metadata_paths_inspected += 1;
@@ -3608,6 +3623,25 @@ fn inspect_xbox360_content_identity(report: &mut GameIdentityReport) -> bool {
         }
         None => false,
     }
+}
+
+/// An absolute, normal path none of whose components is a symbolic link.
+fn path_has_no_link_component(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return false;
+    }
+    let mut prefix = PathBuf::new();
+    path.components().all(|component| {
+        prefix.push(component);
+        std::fs::symlink_metadata(&prefix).is_ok_and(|metadata| !metadata.file_type().is_symlink())
+    })
 }
 
 /// Authoritative original-Xbox identity from a whole disc image
