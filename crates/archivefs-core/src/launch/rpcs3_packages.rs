@@ -272,6 +272,10 @@ pub fn ps3_package_status(
         PackageClass::Ps1Classic => Ps3PackageStatus::NotOfferedYet(
             "PS1 Classic: RPCS3 can install this package but cannot play PS1 Classics.".into(),
         ),
+        // Measured the same way: USRDIR/ISO.BIN.ENC and no EBOOT.BIN.
+        PackageClass::Ps2Classic => Ps3PackageStatus::NotOfferedYet(
+            "PS2 Classic: RPCS3 can install this package but cannot play PS2 Classics.".into(),
+        ),
         PackageClass::GameData if !game_installed => Ps3PackageStatus::Incomplete(vec![
             "the game this data belongs to (it is not installed in RPCS3)".into(),
         ]),
