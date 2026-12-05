@@ -76,6 +76,7 @@ mod collections_tests;
 mod collections_upgrade_tests;
 pub mod confirmed_folders;
 mod discovery_import;
+mod installed_games;
 mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]
@@ -94,6 +95,10 @@ pub use discovery_import::{
 };
 mod catalogue_health;
 mod nested_scan;
+pub use installed_games::{
+    INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
+    InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
+};
 pub use nested_scan::{NestedMountOutcome, NestedMountState};
 mod cue_revalidation;
 pub(crate) mod organisation_paths;
@@ -8120,10 +8125,18 @@ impl Database {
     /// assignment if any, with exact path bytes reconstructed into
     /// `PathBuf`s. For tests and future callers (CLI/GUI integration is a
     /// later stage).
+    ///
+    /// Installed games (rows of kind `installed_game`, whose files belong to
+    /// an emulator's installation) are never returned: every planner that
+    /// reads rows here is blind to them by construction. The Library asks
+    /// for them with [`Self::load_library_archives`].
     pub fn load_archives(&self) -> Result<Vec<PersistedArchive>> {
         let mut stmt = self
             .connection
-            .prepare(&format!("{ARCHIVE_SELECT} ORDER BY a.id"))
+            .prepare(&format!(
+                "{ARCHIVE_SELECT} WHERE a.archive_kind <> '{}' ORDER BY a.id",
+                installed_games::INSTALLED_GAME_ARCHIVE_KIND
+            ))
             .map_err(|error| db_error("failed to prepare load_archives", error))?;
 
         let rows = stmt
