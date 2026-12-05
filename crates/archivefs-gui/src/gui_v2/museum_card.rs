@@ -14,6 +14,36 @@ pub(super) enum Click {
     Play,
 }
 
+/// The cover's height when the window has room for it.
+pub(super) const COVER_HEIGHT: f32 = 180.0;
+/// A shorter cover than this is no picture at all; the grid scrolls instead.
+const MIN_COVER_HEIGHT: f32 = 64.0;
+
+/// The card's height around its cover, for a title on one line: the frame,
+/// the title, the status, the buttons and the spacing between them.
+pub(super) fn height_around_cover(ui: &egui::Ui) -> f32 {
+    let spacing = ui.spacing();
+    let line = ui.text_style_height(&egui::TextStyle::Body);
+    let button = spacing
+        .interact_size
+        .y
+        .max(line + 2.0 * spacing.button_padding.y);
+    egui::Frame::group(ui.style()).total_margin().sum().y
+        + 3.0 * spacing.item_spacing.y
+        + 2.0 * line
+        + button
+}
+
+/// The cover height that keeps a whole card, buttons included, inside
+/// `available` height. On a 1280x720 window the page above the grid leaves
+/// less than a full-height card, and Details and Play were below the visible
+/// area (#753): the cover gives way first, never the buttons.
+pub(super) fn cover_height(ui: &egui::Ui, available: f32) -> f32 {
+    (available - height_around_cover(ui))
+        .floor()
+        .clamp(MIN_COVER_HEIGHT, COVER_HEIGHT)
+}
+
 /// Draws the card; `picture` draws its cover. Play is offered only when
 /// `playable`.
 pub(super) fn show(
@@ -123,5 +153,53 @@ mod tests {
         assert!(title.min.y >= 180.0, "{title:?}");
         assert!(status.min.y >= title.max.y, "{status:?} {title:?}");
         assert!(details.min.y >= status.max.y, "{details:?} {status:?}");
+    }
+
+    /// What the grid does: the cover is sized from the height that is left.
+    fn card_in_window(height: f32) -> (f32, f32, Vec<(String, egui::Rect)>) {
+        let context = egui::Context::default();
+        let mut cover = 0.0;
+        let mut bottom = 0.0;
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, height),
+                )),
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    bottom = ui.max_rect().bottom();
+                    cover = cover_height(ui, ui.available_height());
+                    ui.horizontal(|ui| {
+                        show(ui, 240.0, "Solid Gold", "Ready to play", true, |ui| {
+                            ui.allocate_space(egui::vec2(240.0, cover));
+                        });
+                    });
+                });
+            },
+        );
+        (cover, bottom, text_rects(&output))
+    }
+
+    #[test]
+    fn a_short_window_shrinks_the_cover_and_keeps_the_buttons_in_view() {
+        let (cover, bottom, rects) = card_in_window(200.0);
+        assert!((MIN_COVER_HEIGHT..COVER_HEIGHT).contains(&cover), "{cover}");
+        for wanted in ["Details", "Play"] {
+            let rect = rects
+                .iter()
+                .find(|(text, _)| text == wanted)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("{wanted} not drawn: {rects:?}"));
+            assert!(rect.max.y <= bottom, "{wanted} {rect:?} below {bottom}");
+        }
+    }
+
+    #[test]
+    fn a_tall_window_keeps_the_full_cover() {
+        let (cover, _, _) = card_in_window(1000.0);
+        assert_eq!(cover, COVER_HEIGHT);
     }
 }

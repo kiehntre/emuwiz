@@ -2036,9 +2036,14 @@ impl App {
             / columns as f32)
             .max(160.0);
         let rows = games.len().div_ceil(columns);
+        // The grid has whatever height the page above it leaves. A card that
+        // is taller than that hides its Details and Play buttons below the
+        // grid's edge, so the cover is sized to keep a whole card in view.
+        let cover_height = super::museum_card::cover_height(ui, ui.available_height());
+        let row_height = cover_height + super::museum_card::height_around_cover(ui);
         egui::ScrollArea::vertical()
             .id_salt(("v2_museum_titles", &selected_platform))
-            .show_rows(ui, 300.0, rows, |ui, visible| {
+            .show_rows(ui, row_height, rows, |ui, visible| {
                 for row in visible {
                     ui.horizontal(|ui| {
                         for column in 0..columns {
@@ -2061,7 +2066,7 @@ impl App {
                                             ui,
                                             game,
                                             Kind::Cover,
-                                            egui::vec2(card_width, 180.0),
+                                            egui::vec2(card_width, cover_height),
                                         );
                                     },
                                 );
