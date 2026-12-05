@@ -134,6 +134,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         interacted: false,
         loaded: true,
         library_failure: None,
+        library_repair: Default::default(),
         notice: None,
         handoff_status: None,
         confirm_scan: false,

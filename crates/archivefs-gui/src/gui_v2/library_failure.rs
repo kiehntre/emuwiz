@@ -127,7 +127,17 @@ impl App {
         let held = crate::library_busy::is_busy(error)
             && archivefs_core::default_database_path()
                 .is_ok_and(|library| crate::library_busy::held_by_another_emuwiz(&library));
-        self.library_failure = Some(LibraryLoadFailure::from_parts(error, held));
+        let failure = LibraryLoadFailure::from_parts(error, held);
+        // An unfinished change left in the library is looked for on the
+        // repair worker, never here; schema mismatches are not that.
+        if !matches!(
+            failure.kind,
+            LibraryLoadFailureKind::UpgradeRequired { .. }
+                | LibraryLoadFailureKind::NewerThanThisBuild { .. }
+        ) {
+            self.library_repair.library_unavailable();
+        }
+        self.library_failure = Some(failure);
         // Files may have moved since the library that still shows was loaded.
         self.forget_zip_loose_results();
     }
@@ -145,6 +155,10 @@ impl App {
             return false;
         };
         let retained = self.loaded;
+        if self.library_repair.takes_over_failure() {
+            self.show_library_repair(ui);
+            return !retained;
+        }
         let mut choice = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             if retained {

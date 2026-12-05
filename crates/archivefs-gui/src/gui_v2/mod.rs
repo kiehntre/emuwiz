@@ -72,6 +72,7 @@ mod legacy;
 pub(crate) mod library;
 mod library_failure;
 mod library_reconciliation;
+mod library_repair;
 mod library_selection;
 mod library_views_page;
 mod local_artwork_folders;
@@ -474,6 +475,8 @@ pub(super) struct App {
     loaded: bool,
     /// Why the library could not load; `None` once a load succeeds.
     library_failure: Option<library_failure::LibraryLoadFailure>,
+    /// Guided repair of a library left with an unfinished change.
+    library_repair: library_repair::LibraryRepair,
     /// The current game a navigation was redirected to because the requested
     /// catalogue entry is from an older library location.
     moved_game: Option<i64>,
@@ -598,6 +601,7 @@ pub(super) struct App {
 impl App {
     fn new(context: egui::Context) -> Self {
         readable_style(&context);
+        let library_repair = library_repair::LibraryRepair::live(&context);
         let backend = Backend::start(context.clone());
         let mut app = Self {
             router: Router::default(),
@@ -643,6 +647,7 @@ impl App {
             interacted: false,
             loaded: false,
             library_failure: None,
+            library_repair,
             moved_game: None,
             review: Default::default(),
             game_dat_check: Default::default(),
@@ -950,6 +955,7 @@ impl App {
         let after = self.router.current.game();
         self.moved_game = (before != after).then_some(after).flatten();
         self.library_failure = None;
+        self.library_repair.library_loaded();
         self.problem_summary = None;
         self.missing.plan = None;
         self.loaded = true;
@@ -973,6 +979,13 @@ impl App {
         }
         // A database rollback or reconciliation holds the catalogue's
         // exclusion; a load or scan would only be refused by its locks.
+        if self.library_repair.working() {
+            self.notice = Some(Notice {
+                message: "Your library is being checked or repaired. It loads by itself when that has finished; nothing was started.".into(),
+                technical: "Refused: the library repair worker holds the catalogue.".into(),
+            });
+            return;
+        }
         if self.database_recovery.working() {
             self.notice = Some(Notice {
                 message: "A database recovery action is running. Load or scan again when it has finished; nothing was started.".into(),
@@ -2935,6 +2948,7 @@ impl eframe::App for App {
         // Every frame, whatever page is open, so a session's end is always
         // read and its slot emptied.
         self.poll_finder_and_report();
+        self.poll_library_repair();
         let mut reload_library = false;
         let mut reload_artwork = false;
         if let Some(workflows) = &mut self.native_workflows {

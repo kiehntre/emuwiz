@@ -608,3 +608,190 @@ fn review_a_cut_short_database_ends_untouched_or_exactly_recovered() {
     fs::write(&database, &cut).unwrap();
     review_untouched_or_recovered(&database, &receipt.recovery_dir, cut);
 }
+
+// ---- Classification, listing and undo (guided repair in Blue) --------------
+
+use super::journal_recovery::{
+    InterruptedWrite, UNDO_STOP_AFTER_JOURNAL, interrupted_write, journal_recoveries,
+    library_database_open_by, undo_journal_recovery,
+};
+
+#[test]
+fn an_interrupted_library_is_classified_listed_and_cleared_by_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    assert_eq!(
+        interrupted_write(&database).unwrap(),
+        InterruptedWrite::NeedsRecovery
+    );
+    assert!(library_database_open_by(&database).unwrap().is_empty());
+    assert!(journal_recoveries(&database).is_empty());
+    let prepared = prepare_journal_recovery(&database).unwrap();
+    let listed = journal_recoveries(&database);
+    assert_eq!(listed, vec![prepared.clone()]);
+    apply_journal_recovery(&database, &prepared.recovery_dir).unwrap();
+    assert_eq!(
+        interrupted_write(&database).unwrap(),
+        InterruptedWrite::None
+    );
+    assert_eq!(
+        journal_recoveries(&database)[0].state,
+        JournalRecoveryState::Applied
+    );
+    // A recovery folder of another library beside it is not listed.
+    let other = temp.path().join("other.sqlite3");
+    assert!(journal_recoveries(&other).is_empty());
+
+    // A writer still at work is told apart from an interrupted one.
+    let temp = tempfile::tempdir().unwrap();
+    let live = temp.path().join("library.sqlite3");
+    let writer = cut_off_write(&live);
+    assert_eq!(
+        interrupted_write(&live).unwrap(),
+        InterruptedWrite::WriterActive
+    );
+    assert_eq!(
+        library_database_open_by(&live).unwrap(),
+        vec![std::process::id()]
+    );
+    drop(writer);
+}
+
+#[test]
+fn undo_puts_back_the_exact_originals_and_keeps_the_repaired_library() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    let originals = library_files(temp.path());
+    let prepared = prepare_journal_recovery(&database).unwrap();
+    apply_journal_recovery(&database, &prepared.recovery_dir).unwrap();
+    // The library is used after the repair.
+    let db = Database::open_or_create(&database).unwrap();
+    drop(db);
+    Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE archives SET display_name = 'played' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    let repaired_and_used = fs::read(&database).unwrap();
+
+    let undone = undo_journal_recovery(&database, &prepared.recovery_dir).unwrap();
+    assert_eq!(undone.state, JournalRecoveryState::Undone);
+    // Byte for byte what the repair started from, journal included.
+    assert_eq!(library_files(temp.path()), originals);
+    assert_eq!(
+        interrupted_write(&database).unwrap(),
+        InterruptedWrite::NeedsRecovery
+    );
+    assert!(Database::open_or_create(&database).is_err());
+    // What was undone is kept, and the receipt says it had changed.
+    let undo = undone.undo.clone().unwrap();
+    assert!(undo.changed_since_recovery);
+    assert!(undo.undone_at.is_some());
+    assert!(undo.set_aside_dir.starts_with(&prepared.recovery_dir));
+    assert_eq!(
+        fs::read(undo.set_aside_dir.join("library.sqlite3")).unwrap(),
+        repaired_and_used
+    );
+    assert_eq!(
+        read_journal_recovery_receipt(&prepared.recovery_dir).unwrap(),
+        undone
+    );
+    // An undone recovery is neither re-applied nor undone twice.
+    let again = apply_journal_recovery(&database, &prepared.recovery_dir)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(again.contains("was undone"), "{again}");
+    let twice = undo_journal_recovery(&database, &prepared.recovery_dir)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(twice.contains("already been undone"), "{twice}");
+    assert_eq!(library_files(temp.path()), originals);
+    // A new repair gives the library back again.
+    let second = prepare_journal_recovery(&database).unwrap();
+    apply_journal_recovery(&database, &second.recovery_dir).unwrap();
+    assert_eq!(committed_rows(&database), ROWS as i64);
+}
+
+#[test]
+fn undo_refuses_while_the_library_is_open_and_before_a_repair_finished() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    let prepared = prepare_journal_recovery(&database).unwrap();
+    // Not applied yet: nothing to undo.
+    let error = undo_journal_recovery(&database, &prepared.recovery_dir)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("never completed"), "{error}");
+    apply_journal_recovery(&database, &prepared.recovery_dir).unwrap();
+    let repaired = library_files(temp.path());
+    let reader =
+        Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM archives", [], |row| row.get(0))
+        .unwrap();
+    let error = undo_journal_recovery(&database, &prepared.recovery_dir)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("open in a running program"), "{error}");
+    assert!(error.contains("Nothing was changed"), "{error}");
+    drop(reader);
+    assert_eq!(library_files(temp.path()), repaired);
+    assert_eq!(
+        read_journal_recovery_receipt(&prepared.recovery_dir)
+            .unwrap()
+            .state,
+        JournalRecoveryState::Applied
+    );
+    assert!(
+        !fs::read_dir(&prepared.recovery_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("before-undo"))
+    );
+}
+
+#[test]
+fn an_undo_cut_off_after_the_journal_went_back_is_finished_by_undoing_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    let originals = library_files(temp.path());
+    let prepared = prepare_journal_recovery(&database).unwrap();
+    apply_journal_recovery(&database, &prepared.recovery_dir).unwrap();
+    UNDO_STOP_AFTER_JOURNAL.with(|stop| stop.set(true));
+    let stopped = undo_journal_recovery(&database, &prepared.recovery_dir);
+    UNDO_STOP_AFTER_JOURNAL.with(|stop| stop.set(false));
+    assert!(stopped.is_err());
+    let receipt = read_journal_recovery_receipt(&prepared.recovery_dir).unwrap();
+    assert_eq!(receipt.state, JournalRecoveryState::Undoing);
+    // Halfway the library is never opened: the journal is live again.
+    assert_eq!(
+        fs::read(journal_of(&database)).unwrap(),
+        fs::read(
+            prepared
+                .recovery_dir
+                .join("original/library.sqlite3-journal")
+        )
+        .unwrap()
+    );
+    assert!(Database::open_or_create(&database).is_err());
+    assert!(
+        apply_journal_recovery(&database, &prepared.recovery_dir)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("was undone")
+    );
+    let finished = undo_journal_recovery(&database, &prepared.recovery_dir).unwrap();
+    assert_eq!(finished.state, JournalRecoveryState::Undone);
+    assert!(!finished.undo.unwrap().changed_since_recovery);
+    assert_eq!(library_files(temp.path()), originals);
+}
