@@ -1019,3 +1019,33 @@ fn an_undo_target_replaced_at_the_last_instant_is_swapped_back_untouched() {
 mod lease_regressions;
 #[path = "review_regressions.rs"]
 mod review_regressions;
+
+/// Found by MERCURY 2026-12-05 (code reading): an emulator the scan has no
+/// identity for was looked for as PCSX2, so it read "closed" while running
+/// with the file loaded and shut. It can never be called closed.
+#[test]
+fn an_emulator_the_scan_does_not_know_is_never_called_closed() {
+    let world = World::new();
+    let ask = |root: &Path, emulator: &str| {
+        let mut binding = ps2_card_binding(&world.card, "SAVE");
+        binding.emulator = emulator.into();
+        ProcScanQuiescence::with_root(root.to_path_buf()).observe(&binding)
+    };
+    // The emulator runs, does not hold the file, and is not PCSX2.
+    let running = fake_proc(&[("300", "cap32", "/usr/bin/cap32 disk.dsk", None)]);
+    for unknown in ["caprice32", "amiberry", "atari800", "something new", ""] {
+        assert_eq!(
+            ask(running.path(), unknown),
+            EmulatorQuiescence::Unknown,
+            "{unknown:?}"
+        );
+    }
+    // The known labels still answer for themselves.
+    for known in ["pcsx2", "PCSX2", "retroarch", "duckstation", "vice"] {
+        assert_eq!(
+            ask(running.path(), known),
+            EmulatorQuiescence::Closed,
+            "{known}"
+        );
+    }
+}
