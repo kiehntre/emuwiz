@@ -470,7 +470,119 @@ pub fn sandboxed_overlay_command(
     bwrap: &Path,
     overlay: &OverlayMount,
 ) -> Result<PreparedProcessCommand, DosBoxSandboxError> {
-    sandboxed_command_over(command, access, bwrap, Some(overlay))
+    sandboxed_command_over(
+        command,
+        access,
+        bwrap,
+        Some((overlay, OverlayMechanism::Unshare)),
+    )
+}
+
+/// How a linked game's layer of changes is put over its folder. Chosen for
+/// each start by trying it ([`choose_overlay_mechanism`]), never from the
+/// name or version of the system or of bubblewrap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayMechanism {
+    /// Bubblewrap mounts the overlay itself (`--overlay-src`, `--overlay`).
+    /// Needs no other program and works where only bubblewrap may make a
+    /// user namespace.
+    Bubblewrap,
+    /// The mount step in front of bubblewrap
+    /// ([`crate::launch::dosbox_overlay::wrap_in_overlay`]): needs
+    /// unrestricted unprivileged user namespaces.
+    Unshare,
+}
+
+impl OverlayMechanism {
+    /// The word recorded with the game's kept changes and shown in details.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Bubblewrap => "bubblewrap-overlay",
+            Self::Unshare => "unshare-overlay",
+        }
+    }
+}
+
+/// [`sandboxed_overlay_command`] by the chosen mechanism. Both use the same
+/// kept layer (`upper` and `work`), so a game's changes are the same
+/// whichever one a start uses. The real folder is only ever the read-only
+/// lower layer.
+pub fn sandboxed_overlay_command_by(
+    command: &DosBoxCommand,
+    access: &DosBoxHostAccess,
+    bwrap: &Path,
+    overlay: &OverlayMount,
+    mechanism: OverlayMechanism,
+) -> Result<PreparedProcessCommand, DosBoxSandboxError> {
+    sandboxed_command_over(command, access, bwrap, Some((overlay, mechanism)))
+}
+
+/// Bubblewrap's own overlay: `real` read-only below, `upper` writable above,
+/// shown at `destination`.
+fn bwrap_overlay_arguments(overlay: &OverlayMount, destination: &Path) -> Vec<OsString> {
+    vec![
+        "--overlay-src".into(),
+        overlay.real.clone().into(),
+        "--overlay".into(),
+        overlay.upper.clone().into(),
+        overlay.work.clone().into(),
+        destination.into(),
+    ]
+}
+
+/// Runs bubblewrap once with `true` and its own overlay over the throw-away
+/// folders in `overlay`. Proves that the installed bubblewrap knows the
+/// option and that this kernel lets it mount the overlay here. Nothing of
+/// the game is changed.
+pub fn probe_bwrap_overlay(bwrap: &Path, overlay: &OverlayMount) -> Result<(), DosBoxSandboxError> {
+    let unavailable = |why: String| DosBoxSandboxError::Unavailable(why);
+    let mut arguments = base_arguments();
+    arguments.extend(bwrap_overlay_arguments(overlay, &overlay.real));
+    arguments.push("--".into());
+    arguments.push("/usr/bin/true".into());
+    let output = Command::new(bwrap)
+        .args(&arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| unavailable(format!("{}: {error}", bwrap.display())))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(unavailable(format!(
+        "bubblewrap could not put its own overlay over {} ({}): {}",
+        overlay.real.display(),
+        output.status,
+        stderr.trim().chars().take(300).collect::<String>(),
+    )))
+}
+
+/// The first mechanism that works, in this order: bubblewrap's own overlay,
+/// then the mount step. `Err` (the mount step's reason) when neither does:
+/// this computer cannot layer changes over a linked folder.
+pub fn choose_overlay_mechanism<E>(
+    bwrap_overlay: impl FnOnce() -> Result<(), E>,
+    unshare_overlay: impl FnOnce() -> Result<(), E>,
+) -> Result<OverlayMechanism, E> {
+    if bwrap_overlay().is_ok() {
+        return Ok(OverlayMechanism::Bubblewrap);
+    }
+    unshare_overlay().map(|()| OverlayMechanism::Unshare)
+}
+
+/// [`choose_overlay_mechanism`] with the two real probes over the throw-away
+/// folders in `overlay`.
+pub fn probe_overlay_mechanism(
+    bwrap: &Path,
+    overlay: &OverlayMount,
+) -> Result<OverlayMechanism, DosBoxSandboxError> {
+    choose_overlay_mechanism(
+        || probe_bwrap_overlay(bwrap, overlay),
+        || probe_overlay_sandbox(bwrap, overlay),
+    )
 }
 
 /// The player's own user and group inside the sandbox when bubblewrap is
@@ -537,7 +649,7 @@ fn sandboxed_command_over(
     command: &DosBoxCommand,
     access: &DosBoxHostAccess,
     bwrap: &Path,
-    overlay: Option<&OverlayMount>,
+    overlay: Option<(&OverlayMount, OverlayMechanism)>,
 ) -> Result<PreparedProcessCommand, DosBoxSandboxError> {
     let game = command
         .working_directory
@@ -584,7 +696,7 @@ fn sandboxed_command_over(
     // appears inside the sandbox at the path it was given, so `-conf` and the
     // working directory still resolve.
     let real_game = std::fs::canonicalize(game).unwrap_or_else(|_| game.to_path_buf());
-    if let Some(overlay) = overlay
+    if let Some((overlay, _)) = overlay
         && (overlay.real != real_game || game != real_game)
     {
         return Err(DosBoxSandboxError::InvalidGrant(format!(
@@ -628,7 +740,7 @@ fn sandboxed_command_over(
     }
 
     let mut arguments = base_arguments();
-    if overlay.is_some() {
+    if matches!(overlay, Some((_, OverlayMechanism::Unshare))) {
         arguments.extend(player_identity_arguments());
     }
     if !command.executable.starts_with("/usr") {
@@ -646,13 +758,23 @@ fn sandboxed_command_over(
         arguments.push(key.into());
         arguments.push(value.into());
     }
-    arguments.push("--bind".into());
-    // A linked game: the merged view, never the real folder.
-    arguments.push(match overlay {
-        Some(overlay) => overlay.merged.clone().into(),
-        None => real_game.into(),
-    });
-    arguments.push(game.into());
+    // A linked game: the merged view or bubblewrap's own overlay, never the
+    // real folder as a writable bind.
+    match overlay {
+        Some((overlay, OverlayMechanism::Bubblewrap)) => {
+            arguments.extend(bwrap_overlay_arguments(overlay, game));
+        }
+        Some((overlay, OverlayMechanism::Unshare)) => {
+            arguments.push("--bind".into());
+            arguments.push(overlay.merged.clone().into());
+            arguments.push(game.into());
+        }
+        None => {
+            arguments.push("--bind".into());
+            arguments.push(real_game.into());
+            arguments.push(game.into());
+        }
+    }
     arguments.push("--chdir".into());
     arguments.push(game.into());
     arguments.push("--".into());
@@ -665,10 +787,10 @@ fn sandboxed_command_over(
         working_directory: Some(game.to_path_buf()),
     };
     match overlay {
-        Some(overlay) => {
+        Some((overlay, OverlayMechanism::Unshare)) => {
             wrap_in_overlay(overlay, sandbox).map_err(DosBoxSandboxError::InvalidGrant)
         }
-        None => Ok(sandbox),
+        Some((_, OverlayMechanism::Bubblewrap)) | None => Ok(sandbox),
     }
 }
 

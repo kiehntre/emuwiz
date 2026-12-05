@@ -1111,6 +1111,44 @@ fn a_linked_game_binds_the_merged_view_and_never_the_real_folder() {
     };
     assert_eq!(without_identity, expected);
 
+    // Bubblewrap's own overlay: bubblewrap itself with no step before it,
+    // the real folder only as the read-only lower layer, the kept changes
+    // above it, shown at the game folder's path. No writable bind at all.
+    let own = sandboxed_overlay_command_by(
+        &command,
+        &DosBoxHostAccess::none(),
+        Path::new(BWRAP_PATH),
+        &overlay,
+        OverlayMechanism::Bubblewrap,
+    )
+    .unwrap();
+    assert_eq!(own.executable, PathBuf::from(BWRAP_PATH));
+    let own_arguments = text(&own.arguments);
+    assert!(!own_arguments.iter().any(|a| a == "--bind" || a == "--uid"));
+    let upper = overlay.upper.to_string_lossy().into_owned();
+    let work = overlay.work.to_string_lossy().into_owned();
+    let layered: Vec<String> = [
+        "--overlay-src",
+        game_text.as_str(),
+        "--overlay",
+        upper.as_str(),
+        work.as_str(),
+        game_text.as_str(),
+    ]
+    .iter()
+    .map(|argument| (*argument).to_owned())
+    .collect();
+    assert!(
+        own_arguments.windows(6).any(|w| w == layered.as_slice()),
+        "{own_arguments:?}"
+    );
+    // Apart from how the game folder is put there, it is the unlinked
+    // sandbox, argument for argument.
+    let mut expected_own = plain_arguments.clone();
+    let bind_at = expected_own.iter().position(|a| a == "--bind").unwrap();
+    expected_own.splice(bind_at..bind_at + 3, layered);
+    assert_eq!(own_arguments, expected_own);
+
     // A layer made for another folder is refused.
     let mut other = overlay.clone();
     other.real = root.join("store/Other");
@@ -1123,4 +1161,33 @@ fn a_linked_game_binds_the_merged_view_and_never_the_real_folder() {
         ),
         Err(DosBoxSandboxError::InvalidGrant(_))
     ));
+}
+
+/// The way a linked game's changes are layered is chosen by trying, in this
+/// order; the mount step is not even tried when bubblewrap's own overlay
+/// works, and when neither works the reason is the mount step's.
+#[test]
+fn the_overlay_mechanism_is_the_first_one_that_works_here() {
+    let tried = std::cell::Cell::new(false);
+    assert_eq!(
+        choose_overlay_mechanism(
+            || Ok::<(), &str>(()),
+            || {
+                tried.set(true);
+                Ok(())
+            }
+        ),
+        Ok(OverlayMechanism::Bubblewrap)
+    );
+    assert!(!tried.get());
+    assert_eq!(
+        choose_overlay_mechanism(|| Err("no --overlay-src"), || Ok(())),
+        Ok(OverlayMechanism::Unshare)
+    );
+    assert_eq!(
+        choose_overlay_mechanism(|| Err("no --overlay-src"), || Err("no user namespace")),
+        Err("no user namespace")
+    );
+    assert_eq!(OverlayMechanism::Bubblewrap.word(), "bubblewrap-overlay");
+    assert_eq!(OverlayMechanism::Unshare.word(), "unshare-overlay");
 }

@@ -41,8 +41,8 @@ use crate::launch::dosbox_overlay::{
     GameOverlay, OverlayStore, RealFolder, changes_replace_reviewed_file,
 };
 use crate::launch::dosbox_sandbox::{
-    BWRAP_PATH, DosBoxHostAccess, DosBoxSandboxError, probe_overlay_sandbox, probe_sandbox,
-    sandboxed_command, sandboxed_overlay_command,
+    BWRAP_PATH, DosBoxHostAccess, DosBoxSandboxError, OverlayMechanism, probe_overlay_mechanism,
+    probe_sandbox, sandboxed_command, sandboxed_overlay_command_by,
 };
 use crate::launch::dosbox_target::DosBoxLaunchIdentity;
 use crate::launch::linked_content::{LaunchContent, resolve_launch_content};
@@ -159,8 +159,21 @@ pub fn probe_linked_dosbox_in(
     store: &OverlayStore,
     bwrap: &Path,
 ) -> Result<(), String> {
+    linked_dosbox_mechanism_in(linked, store, bwrap).map(|_| ())
+}
+
+/// How this computer can give `linked` its private writable layer now:
+/// bubblewrap's own overlay where the installed bubblewrap and the kernel
+/// allow it, else the mount step in front of bubblewrap. Found by trying
+/// each over throw-away folders, never from a system or version name. `Err`
+/// is a plain reason: neither works here.
+pub fn linked_dosbox_mechanism_in(
+    linked: &LinkedDosBoxGame,
+    store: &OverlayStore,
+    bwrap: &Path,
+) -> Result<OverlayMechanism, String> {
     let probe = store.probe_folders(&linked.folder.real)?;
-    probe_overlay_sandbox(bwrap, &probe.mount).map_err(|error| error.detail().to_owned())
+    probe_overlay_mechanism(bwrap, &probe.mount).map_err(|error| error.detail().to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -452,7 +465,9 @@ pub fn preflight_and_launch_dosbox(
 /// 1. the link is resolved again by the shared link gate and must lead to
 ///    exactly what was offered (an unavailable link stops here: nothing is
 ///    created, mounted or written, and the kept changes are not opened);
-/// 2. the sandbox and the overlay chain are probed over throw-away folders;
+/// 2. the sandbox is probed, and the way to layer the changes is chosen by
+///    trying each over throw-away folders (bubblewrap's own overlay, then the
+///    mount step);
 /// 3. the game's own layer is found (or brought over, or made);
 /// 4. the kept changes must not replace the reviewed `dosbox.conf` or start
 ///    program;
@@ -478,7 +493,7 @@ pub(crate) fn launch_linked_dosbox_in(
     }
     let command = preflight_dosbox_launch(request)?;
     probe_sandbox(bwrap).map_err(DosBoxLaunchSpawnError::Sandbox)?;
-    probe_linked_dosbox_in(linked, store, bwrap).map_err(refused)?;
+    let mechanism = linked_dosbox_mechanism_in(linked, store, bwrap).map_err(refused)?;
     let real = RealFolder::inspect(&now.real).map_err(refused)?;
     let overlay = store
         .open(&now.row, &real, &request.approval.config_sha256)
@@ -489,8 +504,15 @@ pub(crate) fn launch_linked_dosbox_in(
     ) {
         return Err(refused(reason));
     }
-    let prepared = sandboxed_overlay_command(&command, &request.host_access, bwrap, &overlay.mount)
-        .map_err(DosBoxLaunchSpawnError::Sandbox)?;
+    overlay.note_mechanism(mechanism.word()).map_err(refused)?;
+    let prepared = sandboxed_overlay_command_by(
+        &command,
+        &request.host_access,
+        bwrap,
+        &overlay.mount,
+        mechanism,
+    )
+    .map_err(DosBoxLaunchSpawnError::Sandbox)?;
     let watched = process_spawn::spawn_watched_process_closing_fds(&prepared)
         .map_err(DosBoxLaunchSpawnError::Spawn)?;
     Ok(LaunchedDosBoxProcess {

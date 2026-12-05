@@ -72,6 +72,7 @@ exec "$@"
 
 const RECORD_FILE: &str = "row.txt";
 const JOURNAL_FILE: &str = "journal.log";
+const MECHANISM_FILE: &str = "mechanism.txt";
 const STORE_FOLDER: &str = "dos-overlays";
 
 /// The four folders of one mounted layer.
@@ -513,6 +514,32 @@ impl GameOverlay {
             },
             folder,
         }
+    }
+
+    /// How the changes were layered over the game at its last start (the
+    /// word of `dosbox_sandbox::OverlayMechanism`), for the game's details.
+    #[must_use]
+    pub fn mechanism(&self) -> Option<String> {
+        let path = self.folder.join(MECHANISM_FILE);
+        std::fs::symlink_metadata(&path)
+            .is_ok_and(|about| about.is_file() && about.len() <= 64)
+            .then(|| std::fs::read_to_string(path).ok())
+            .flatten()
+            .map(|word| word.trim().to_owned())
+    }
+
+    /// Records how this start layers the changes. Journalled when it differs
+    /// from the last start's.
+    pub fn note_mechanism(&self, word: &str) -> Result<(), String> {
+        if self.mechanism().as_deref() == Some(word) {
+            return Ok(());
+        }
+        journal(&self.folder, &format!("changes are layered by: {word}"))?;
+        super::game_working_copy::replace(
+            &self.folder.join(MECHANISM_FILE),
+            format!("{word}\n").as_bytes(),
+        )
+        .map_err(|error| format!("how the changes are layered could not be recorded: {error}"))
     }
 
     /// Whether the game has saved or changed anything yet.
