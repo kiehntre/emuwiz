@@ -622,7 +622,9 @@ impl QuiescenceProvider for KeptCopyUse<'_> {
         let (Some(path), Some(lease)) = (paths.first(), leases.first()) else {
             return EmulatorQuiescence::Unknown;
         };
-        for emulator in [binding.emulator.as_str(), "VICE"] {
+        // FS-UAE too (owner 2026-12-05): a kept Amiga disk that is not in a
+        // drive just now is not held open, so only the scan can see it.
+        for emulator in [binding.emulator.as_str(), "VICE", "fs-uae"] {
             let scanned = DirectorySaveBinding {
                 emulator: emulator.into(),
                 profile: path.to_string_lossy().into_owned(),
