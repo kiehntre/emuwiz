@@ -98,7 +98,6 @@ impl ExecutableBinding {
 }
 
 fn hash_executable(path: &Path, identity: CapturedFileIdentity) -> io::Result<[u8; 32]> {
-    use sha2::{Digest, Sha256};
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -106,16 +105,9 @@ fn hash_executable(path: &Path, identity: CapturedFileIdentity) -> io::Result<[u
     if CapturedFileIdentity::capture(&file.metadata()?) != identity {
         return Err(io::Error::other("executable changed while binding"));
     }
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut remaining = identity.size;
-    while remaining > 0 {
-        let count = remaining.min(buffer.len() as u64) as usize;
-        file.read_exact(&mut buffer[..count])?;
-        hash.update(&buffer[..count]);
-        remaining -= count as u64;
-    }
-    Ok(hash.finalize().into())
+    // Read in full unless this run already read this very file and nothing
+    // can have written to it since (see `hash_evidence`).
+    super::hash_evidence::sha256_of_open_file(&mut file, identity)
 }
 
 /// A `PATH` or explicit entry that is a symlink, which the policy refuses.

@@ -1,3 +1,4 @@
+use super::super::hash_evidence;
 use super::super::{
     evidence_bridge::canonical_identity_from_game_report,
     installation::LaunchInstallation,
@@ -878,4 +879,164 @@ fn an_update_or_add_on_folder_is_refused_by_name() {
         let refusal = inspect_shadps4_game(&f.root).unwrap_err();
         assert!(refusal.detail.contains(word), "{}", refusal.detail);
     }
+}
+
+/// Files count as settled at once on this thread, so a test need not wait
+/// two seconds; put back when the test ends, pass or fail.
+struct Settled;
+impl Settled {
+    fn at_once() -> Self {
+        hash_evidence::set_test_settle(Some(Duration::ZERO));
+        hash_evidence::take_full_reads();
+        Self
+    }
+}
+impl Drop for Settled {
+    fn drop(&mut self) {
+        hash_evidence::set_test_settle(None);
+    }
+}
+
+/// Long enough for a later write to get a later timestamp.
+fn next_timestamp() {
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+#[test]
+fn unchanged_files_are_each_read_in_full_once_across_preview_and_launch_check() {
+    let f = Fixture::new();
+    // Without settled files (every fixture is brand new) nothing is reused:
+    // this is what every launch cost before, and still costs for a file
+    // touched in the last two seconds.
+    hash_evidence::take_full_reads();
+    let plan = f.plan();
+    assert!(preflight_shadps4_launch(&plan).is_ok());
+    let every_time = hash_evidence::take_full_reads();
+    assert!(every_time > 8, "{every_time}");
+
+    let _settled = Settled::at_once();
+    next_timestamp();
+    // The preview: the executable, the game's boot file, its PARAM.SFO and
+    // shadPS4's configuration are each read once, however many checks
+    // compare them.
+    let plan = f.plan();
+    let preview = hash_evidence::take_full_reads();
+    assert!((2..=4).contains(&preview), "{preview}");
+    // The check before the start, and a second preview, read none again.
+    assert!(preflight_shadps4_launch(&plan).is_ok());
+    assert_eq!(hash_evidence::take_full_reads(), 0);
+    assert!(f.plan().command_preview() == plan.command_preview());
+    assert_eq!(hash_evidence::take_full_reads(), 0);
+}
+
+#[test]
+fn a_file_rewritten_with_the_same_length_is_refused_and_never_trusted_from_memory() {
+    for executable in [true, false] {
+        let f = Fixture::new();
+        let _settled = Settled::at_once();
+        next_timestamp();
+        let plan = f.plan();
+        assert!(preflight_shadps4_launch(&plan).is_ok());
+        assert!(hash_evidence::take_full_reads() > 0);
+        let path = if executable {
+            f.exe.clone()
+        } else {
+            f.root.join("eboot.bin")
+        };
+        next_timestamp();
+        let original = fs::read(&path).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut bytes = original.clone();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        // Same inode, same length, and the modification time put back: the
+        // status-change time still moved.
+        let mut file = fs::File::options().write(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        hash_evidence::take_full_reads();
+        assert_eq!(
+            preflight_shadps4_launch(&plan).unwrap_err().kind,
+            Kind::ChangedAfterPreview,
+            "{}",
+            path.display()
+        );
+        // The executable is read in full again rather than believed; the
+        // game's boot file is refused on its identity before any read.
+        if executable {
+            assert!(hash_evidence::take_full_reads() >= 1);
+        }
+        assert_eq!(
+            launch_shadps4(&plan).err().unwrap().kind,
+            Kind::ChangedAfterPreview
+        );
+        // Put back byte for byte: it is still not the file that was
+        // previewed, and the preview is still refused.
+        next_timestamp();
+        fs::write(&path, &original).unwrap();
+        assert_eq!(
+            preflight_shadps4_launch(&plan).unwrap_err().kind,
+            Kind::ChangedAfterPreview
+        );
+        // A new preview of the restored files is accepted.
+        assert!(preflight_shadps4_launch(&f.plan()).is_ok());
+    }
+}
+
+#[test]
+fn a_file_replaced_by_another_file_of_the_same_bytes_or_other_bytes_is_refused() {
+    for change in [false, true] {
+        let f = Fixture::new();
+        let _settled = Settled::at_once();
+        next_timestamp();
+        let plan = f.plan();
+        assert!(preflight_shadps4_launch(&plan).is_ok());
+        // A new file moved over the executable: a new inode.
+        let mut bytes = fs::read(&f.exe).unwrap();
+        if change {
+            let last = bytes.len() - 1;
+            bytes[last] ^= 1;
+        }
+        let staged = f.dir.path().join("staged");
+        fs::write(&staged, &bytes).unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+        next_timestamp();
+        fs::rename(&staged, &f.exe).unwrap();
+        hash_evidence::take_full_reads();
+        assert_eq!(
+            launch_shadps4(&plan).err().unwrap().kind,
+            Kind::ChangedAfterPreview,
+            "changed bytes: {change}"
+        );
+        assert!(hash_evidence::take_full_reads() >= 1);
+    }
+}
+
+#[test]
+fn a_link_re_pointed_after_the_preview_is_refused_even_when_nothing_is_read_again() {
+    let f = Fixture::new();
+    let _settled = Settled::at_once();
+    next_timestamp();
+    let alias = f.dir.path().join("game-alias");
+    symlink(&f.root, &alias).unwrap();
+    let game = inspect_shadps4_game(&alias).unwrap();
+    let plan = plan_shadps4_launch(&f.profile(), &game, &f.identity(), Default::default()).unwrap();
+    assert!(preflight_shadps4_launch(&plan).is_ok());
+    // A byte-identical copy elsewhere, then the link is pointed at it.
+    let copy = f.dir.path().join("copy");
+    fs::create_dir_all(copy.join("sce_sys")).unwrap();
+    for name in ["eboot.bin", "sce_sys/param.sfo"] {
+        fs::copy(f.root.join(name), copy.join(name)).unwrap();
+    }
+    fs::remove_file(&alias).unwrap();
+    symlink(&copy, &alias).unwrap();
+    assert_eq!(
+        preflight_shadps4_launch(&plan).unwrap_err().kind,
+        Kind::ChangedAfterPreview
+    );
+    assert_eq!(
+        launch_shadps4(&plan).err().unwrap().kind,
+        Kind::ChangedAfterPreview
+    );
 }

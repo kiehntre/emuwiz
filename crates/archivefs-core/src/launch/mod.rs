@@ -139,6 +139,8 @@ pub mod pc8801_disk_saves;
 pub mod save_disk;
 pub use multidisc_launch::{MultiDiscLaunch, MultiDiscPlaylist, plan_multidisc_launch};
 #[cfg(target_os = "linux")]
+mod hash_evidence;
+#[cfg(target_os = "linux")]
 pub mod libretro_probe;
 pub mod linked_content;
 pub mod linked_media;
