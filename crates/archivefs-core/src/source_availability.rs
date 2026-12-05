@@ -40,8 +40,10 @@ const MAX_ANSWER: u64 = 1024;
 /// With this many readers on one mount not yet ended (running, or stopped
 /// and not let go by the kernel), no more are started on that mount.
 pub const MAX_PER_MOUNT: usize = 3;
-/// And with this many in all, none are started anywhere.
-const MAX_ALIVE: usize = 12;
+/// With this many readers set aside on all mounts together, a mount that
+/// has stuck readers of its own gets no more; one that has none is still
+/// checked.
+pub const MAX_ALIVE: usize = 12;
 /// The mode word that makes the reader hand over a file's content.
 const READ_MODE: &str = "read-bytes";
 /// The most a bounded read is ever asked for.
@@ -134,7 +136,15 @@ fn stop_reader(child: &mut Child) {
 /// every prober counts against the same caps.
 #[derive(Debug, Default)]
 struct Ledger {
-    alive: Mutex<HashMap<Option<u64>, usize>>,
+    mounts: Mutex<HashMap<Option<u64>, Count>>,
+}
+
+/// One mount's readers: all not yet ended, and of those the ones set aside
+/// because they would not end at their deadline.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Count {
+    alive: usize,
+    stuck: usize,
 }
 
 static LEDGER: LazyLock<Arc<Ledger>> = LazyLock::new(Arc::default);
@@ -144,43 +154,94 @@ static LEDGER: LazyLock<Arc<Ledger>> = LazyLock::new(Arc::default);
 struct Slot {
     ledger: Arc<Ledger>,
     mount: Option<u64>,
+    stuck: bool,
+}
+
+/// Why a reader was not started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Full {
+    /// Readers on this mount not yet ended, and of those set aside.
+    here: Count,
+    /// Readers set aside on every mount.
+    stuck_everywhere: usize,
 }
 
 impl Ledger {
     /// Counts one more reader on `mount`, in the same step as the check, or
-    /// refuses with how many there are already on it.
-    fn reserve(self: &Arc<Self>, mount: Option<u64>) -> Result<Slot, usize> {
-        let mut alive = self.alive.lock().unwrap_or_else(PoisonError::into_inner);
-        let here = alive.get(&mount).copied().unwrap_or(0);
-        if here >= MAX_PER_MOUNT || alive.values().sum::<usize>() >= MAX_ALIVE {
-            return Err(here);
+    /// refuses. A mount never has more than [`MAX_PER_MOUNT`] readers. The
+    /// whole process holds back once [`MAX_ALIVE`] readers are set aside,
+    /// but only on mounts that have stuck readers of their own: storage
+    /// that has not hung is always checked.
+    fn reserve(self: &Arc<Self>, mount: Option<u64>) -> Result<Slot, Full> {
+        let mut mounts = self.mounts.lock().unwrap_or_else(PoisonError::into_inner);
+        let here = mounts.get(&mount).copied().unwrap_or_default();
+        let stuck_everywhere: usize = mounts.values().map(|count| count.stuck).sum();
+        if here.alive >= MAX_PER_MOUNT || (here.stuck > 0 && stuck_everywhere >= MAX_ALIVE) {
+            return Err(Full {
+                here,
+                stuck_everywhere,
+            });
         }
-        *alive.entry(mount).or_default() += 1;
+        mounts.entry(mount).or_default().alive += 1;
         Ok(Slot {
             ledger: Arc::clone(self),
             mount,
+            stuck: false,
         })
     }
 
     fn total(&self) -> usize {
-        let alive = self.alive.lock().unwrap_or_else(PoisonError::into_inner);
-        alive.values().sum()
+        let mounts = self.mounts.lock().unwrap_or_else(PoisonError::into_inner);
+        mounts.values().map(|count| count.alive).sum()
+    }
+}
+
+impl Slot {
+    /// Its reader would not end at its deadline.
+    fn set_stuck(&mut self) {
+        if !self.stuck {
+            self.stuck = true;
+            let mut mounts = self
+                .ledger
+                .mounts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            mounts.entry(self.mount).or_default().stuck += 1;
+        }
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut alive = self
+        let mut mounts = self
             .ledger
-            .alive
+            .mounts
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = alive.get_mut(&self.mount) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                alive.remove(&self.mount);
+        if let Some(count) = mounts.get_mut(&self.mount) {
+            count.alive = count.alive.saturating_sub(1);
+            if self.stuck {
+                count.stuck = count.stuck.saturating_sub(1);
+            }
+            if count.alive == 0 {
+                mounts.remove(&self.mount);
             }
         }
+    }
+}
+
+/// What a refusal says: true for whichever cap was met.
+fn refusal_detail(full: Full) -> String {
+    if full.here.alive >= MAX_PER_MOUNT {
+        format!(
+            "Not checked: {} earlier checks of this storage have not ended.",
+            full.here.alive
+        )
+    } else {
+        format!(
+            "Not checked: {} earlier checks of this storage, and {} of all storage, have not ended.",
+            full.here.stuck, full.stuck_everywhere
+        )
     }
 }
 
@@ -412,6 +473,29 @@ impl SourceProber {
                 max: max_bytes,
             });
         }
+        // Less (or more) than the file is listed at is never handed over
+        // as the file.
+        let delivered = said
+            .short
+            .or_else(|| content.map(|bytes| bytes.len() as u64));
+        if let (Some(listed), Some(delivered)) = (said.size, delivered)
+            && listed != delivered
+        {
+            return Err(refuse(
+                Availability::AgedOut,
+                true,
+                &format!(
+                    "The file is listed at {listed} bytes, but the storage delivered {delivered}."
+                ),
+            ));
+        }
+        if said.short.is_some() {
+            return Err(refuse(
+                Availability::AgedOut,
+                true,
+                "The storage delivered less of the file than it lists.",
+            ));
+        }
         match content {
             Some(bytes) if bytes.len() <= max_bytes => Ok(bytes.to_vec()),
             Some(bytes) => Err(ReadRefusal::TooLarge {
@@ -451,16 +535,7 @@ impl SourceProber {
         let started = Instant::now();
         let slot = match self.ledger.reserve(mount) {
             Ok(slot) => slot,
-            Err(here) => {
-                return Started::Refused(if here >= MAX_PER_MOUNT {
-                    format!("Not checked: {here} earlier checks of this storage have not ended.")
-                } else {
-                    format!(
-                        "Not checked: {} earlier checks of other storage have not ended.",
-                        self.ledger.total()
-                    )
-                });
-            }
+            Err(full) => return Started::Refused(refusal_detail(full)),
         };
         let parent = std::process::id();
         let mut command = Command::new(&self.program);
@@ -531,7 +606,8 @@ impl SourceProber {
     /// The kernel does not let even a killed process go while a FUSE server
     /// sits on its request: a thread of its own reaps it when it does end.
     /// It stays counted against its mount until it is reaped.
-    fn set_aside(&self, mut child: Child, slot: Slot) {
+    fn set_aside(&self, mut child: Child, mut slot: Slot) {
+        slot.set_stuck();
         let slot = Arc::new(slot);
         let held = Arc::clone(&slot);
         let reaper = std::thread::Builder::new()
@@ -657,6 +733,10 @@ struct Said {
     absent: bool,
     read: Option<u64>,
     too_large: Option<u64>,
+    /// The length the reader listed a regular file at.
+    size: Option<u64>,
+    /// A regular file whose read ended before its listed length.
+    short: Option<u64>,
     failed: bool,
 }
 
@@ -671,6 +751,11 @@ fn said(bytes: &[u8]) -> Said {
             Some(("listed", size)) => {
                 said.listed = true;
                 said.empty = size == "0";
+                said.size = size.parse().ok();
+            }
+            Some(("short", count)) => {
+                said.short = count.parse().ok();
+                said.failed |= said.short.is_none();
             }
             Some(("too-large", size)) => {
                 said.too_large = size.parse().ok();
@@ -684,6 +769,8 @@ fn said(bytes: &[u8]) -> Said {
                 said.failed |= said.read.is_none();
             }
             None if word == "folder" => said.folder = true,
+            // Listed, but not a regular file: no length to hold it to.
+            None if word == "stream" => said.listed = true,
             None if word == "absent" => said.absent = true,
             _ => said.failed = true,
         }
@@ -846,7 +933,12 @@ fn hand_over(path: &Path, max: usize) -> Result<(), String> {
     if metadata.len() > max as u64 {
         return say(&format!("too-large {}", metadata.len()));
     }
-    say(&format!("listed {}", metadata.len()))?;
+    let regular = metadata.is_file();
+    if regular {
+        say(&format!("listed {}", metadata.len()))?;
+    } else {
+        say("stream")?;
+    }
     let mut bytes = Vec::new();
     let read = std::fs::File::open(path)
         .and_then(|file| file.take(max as u64 + 1).read_to_end(&mut bytes));
@@ -855,6 +947,11 @@ fn hand_over(path: &Path, max: usize) -> Result<(), String> {
     }
     if bytes.len() > max {
         return say(&format!("too-large {}", bytes.len()));
+    }
+    // A regular file is all of its listed length or nothing: a read that
+    // ends early is never handed over as the whole file.
+    if regular && bytes.len() as u64 != metadata.len() {
+        return say(&format!("short {}", bytes.len()));
     }
     say(&format!("bytes {}", bytes.len()))?;
     let mut out = io::stdout().lock();
@@ -1171,16 +1268,60 @@ mod tests {
     }
 
     #[test]
-    fn readers_everywhere_are_capped_too() {
+    fn stuck_readers_everywhere_hold_back_only_storage_that_hung_itself() {
         let ledger = Arc::<Ledger>::default();
-        let held: Vec<Slot> = (0..MAX_ALIVE as u64)
-            .map(|n| ledger.reserve(Some(n % 4)).unwrap())
-            .collect();
-        assert_eq!(ledger.total(), MAX_ALIVE);
-        assert_eq!(ledger.reserve(Some(99)).unwrap_err(), 0);
+        let mut held = Vec::new();
+        for mount in 0..4u64 {
+            for _ in 0..MAX_PER_MOUNT {
+                let mut slot = ledger.reserve(Some(mount)).unwrap();
+                slot.set_stuck();
+                held.push(slot);
+            }
+        }
+        // Storage that has not hung is checked whatever hangs elsewhere.
+        let mut fresh = ledger.reserve(Some(4)).unwrap();
+        fresh.set_stuck();
+        // Once it hangs too, it waits for the stuck readers everywhere.
+        let full = ledger.reserve(Some(4)).unwrap_err();
+        assert_eq!(
+            refusal_detail(full),
+            "Not checked: 1 earlier checks of this storage, and 13 of all storage, have not ended."
+        );
+        assert!(ledger.reserve(Some(5)).is_ok());
         drop(held);
+        drop(fresh);
         assert_eq!(ledger.total(), 0);
-        assert!(ledger.reserve(Some(99)).is_ok());
+        assert!(ledger.reserve(Some(4)).is_ok());
+    }
+
+    #[test]
+    fn many_healthy_mounts_checked_at_once_all_answer() {
+        let prober = SourceProber::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "sleep 0.3; printf 'EMUWIZ-SOURCE-PROBE folder\\n'".into(),
+            ],
+        )
+        .with_own_ledger();
+        let mounts = MAX_ALIVE as u64 + 1;
+        let barrier = std::sync::Barrier::new(mounts as usize);
+        let answers: Vec<ProbeResult> = std::thread::scope(|scope| {
+            let looks: Vec<_> = (0..mounts)
+                .map(|mount| {
+                    let (prober, barrier) = (&prober, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        prober.probe_on(Path::new("/x"), Storage::Remote, Some(100 + mount))
+                    })
+                })
+                .collect();
+            looks.into_iter().map(|look| look.join().unwrap()).collect()
+        });
+        for answer in &answers {
+            assert_eq!(answer.availability, Availability::Available, "{answer:?}");
+        }
+        assert_eq!(prober.stuck(), 0);
     }
 
     #[test]
@@ -1464,5 +1605,43 @@ mod tests {
         );
         writer.join().unwrap().unwrap();
         assert_eq!(prober.stuck(), 0);
+    }
+
+    #[test]
+    fn a_read_that_ends_before_the_listed_length_is_never_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |lines: String| {
+            says(dir.path(), &lines, false).read_on(Path::new("/x"), 4096, Storage::Remote, None)
+        };
+        // Listed at 900 bytes, three handed over as if complete.
+        let short = read(format!(
+            "\n{ANSWER}listed 900\n\n{ANSWER}bytes 3\nabc\n{ANSWER}end\n"
+        ));
+        assert!(
+            matches!(&short, Err(ReadRefusal::Storage(r))
+                if r.availability == Availability::AgedOut
+                    && r.detail == "The file is listed at 900 bytes, but the storage delivered 3."),
+            "{short:?}"
+        );
+        // The reader saying so itself.
+        let said_short = read(format!("\n{ANSWER}listed 900\n\n{ANSWER}short 3\n"));
+        assert!(
+            matches!(&said_short, Err(ReadRefusal::Storage(r)) if r.availability == Availability::AgedOut),
+            "{said_short:?}"
+        );
+        // All of it: handed over.
+        assert_eq!(
+            read(format!(
+                "\n{ANSWER}listed 3\n\n{ANSWER}bytes 3\nabc\n{ANSWER}end\n"
+            )),
+            Ok(b"abc".to_vec())
+        );
+        // Not a regular file: no listed length to hold it to.
+        assert_eq!(
+            read(format!(
+                "\n{ANSWER}stream\n\n{ANSWER}bytes 3\nabc\n{ANSWER}end\n"
+            )),
+            Ok(b"abc".to_vec())
+        );
     }
 }
