@@ -6799,6 +6799,13 @@ impl<'a> ArchiveScanner<'a> {
         self
     }
 
+    /// Tests: scan with a given link resolver (a synthetic mount table).
+    #[cfg(test)]
+    pub(crate) fn with_link_resolver(self, resolver: scan_links::LinkResolver) -> Self {
+        *self.links.lock().unwrap_or_else(|e| e.into_inner()) = resolver;
+        self
+    }
+
     /// The disc sheets and ISOs already in the library, each with whether it
     /// is present (not marked Missing). They keep their rows;
     /// a file that is one disc with them never becomes a second game.
@@ -6945,26 +6952,12 @@ impl<'a> ArchiveScanner<'a> {
         rows.sort_by(|left, right| left.path.cmp(&right.path));
         for archive in rows {
             let path = &archive.path;
-            let linked = scan_links::runs_through_link(path);
-            if !linked && resolver.is_remote(path) {
+            if !scan_links::runs_through_link(path) && resolver.is_remote(path) {
                 continue;
             }
-            let Some(parent) = path.parent() else {
-                continue;
-            };
-            let roots = if linked {
-                scan_links::library_link_roots(path)
-            } else {
-                safe_read::TrustedRoots::from_paths([parent])
-            };
             match archive.identity.platform.as_deref() {
                 Some("PS3") => {
-                    let mut licence_folders = vec![parent.join("exdata")];
-                    if let Some(above) = parent.parent() {
-                        licence_folders.push(above.join("exdata"));
-                    }
-                    if let Ok(fact) = ps3_packages::observe_package(path, &roots, &licence_folders)
-                    {
+                    if let Ok(fact) = ps3_packages::observe_package_row(path) {
                         if let Some(title_id) = fact.title_id.clone() {
                             packages
                                 .entry(("PS3", title_id))
@@ -6975,9 +6968,7 @@ impl<'a> ArchiveScanner<'a> {
                     }
                 }
                 Some("PS4") => {
-                    if let Some((_, title_id)) =
-                        ps3_packages::observe_ps4_package_title(path, &roots)
-                    {
+                    if let Some((_, title_id)) = ps3_packages::observe_ps4_package_title(path) {
                         packages
                             .entry(("PS4", title_id))
                             .or_default()
@@ -7768,6 +7759,7 @@ impl<'a> ArchiveScanner<'a> {
         discovery.links.sort_by(|a, b| a.link.cmp(&b.link));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn archive_from_fingerprint_or_path(
         &self,
         path: &Path,

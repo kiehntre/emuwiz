@@ -672,6 +672,45 @@ fn packages_of_one_game_are_one_entry_with_its_game_folder() {
         "source/ps3/c.pkg",
         ps3_package("UP0001-NPUB00002_00-GAME000000000001", 2, 5),
     );
+    // The same behind a folder link (the real packages are on another drive).
+    fs::create_dir_all(f.p("nvme/ps3x")).unwrap();
+    write(
+        "nvme/ps3x/e.pkg",
+        ps3_package("UP0001-NPUB00007_00-GAME000000000001", 3, 5),
+    );
+    write(
+        "nvme/ps3x/d.pkg",
+        ps3_package("UP0001-NPUB00007_00-EPISODE000000002", 3, 4),
+    );
+    // As a real PS3 collection is laid out: a packages folder, a game's own
+    // folder, and the licence files in exdata beside them.
+    fs::create_dir_all(f.p("nvme/ps3x/packages")).unwrap();
+    fs::create_dir_all(f.p("nvme/ps3x/exdata")).unwrap();
+    fs::create_dir_all(f.p("nvme/ps3x/Some Game (Europe)")).unwrap();
+    write(
+        "nvme/ps3x/packages/p.pkg",
+        ps3_package("UP0001-NPUB00008_00-GAME000000000001", 2, 5),
+    );
+    write(
+        "nvme/ps3x/exdata/UP0001-NPUB00008_00-GAME000000000001.rap",
+        vec![0; 16],
+    );
+    write(
+        "nvme/ps3x/Some Game (Europe)/q.pkg",
+        ps3_package("UP0001-NPUB00008_00-EPISODE000000002", 2, 4),
+    );
+    f.link("source/ps3-linked", f.p("nvme/ps3x"));
+    // As a real PS4 collection is laid out: Title/CUSAxxxxx game folders and
+    // loose packages beside them, all behind one folder link.
+    let linked_folder = ps4_game(&f, "nvme/ps4x/Linked Title", "CUSA00005", "gd");
+    write(
+        "nvme/ps4x/[tag]-Linked.Title-v1.00.pkg",
+        ps4_package("EP0001-CUSA00005_00-GAME000000000001"),
+    );
+    f.link("source/ps4-linked", f.p("nvme/ps4x"));
+    let linked_folder_row = f
+        .p("source/ps4-linked")
+        .join(linked_folder.strip_prefix(f.p("nvme/ps4x")).unwrap());
     let folder = ps4_game(&f, "source/ps4/Plain Game", "CUSA00001", "gd");
     write(
         "source/ps4/x.pkg",
@@ -691,8 +730,11 @@ fn packages_of_one_game_are_one_entry_with_its_game_folder() {
     assert_eq!(
         rows,
         vec![
+            f.p("source/ps3-linked/e.pkg"),
+            f.p("source/ps3-linked/packages/p.pkg"),
             f.p("source/ps3/b.pkg"),
             f.p("source/ps3/c.pkg"),
+            linked_folder_row.clone(),
             folder.clone(),
             f.p("source/ps4/y.pkg"),
         ],
@@ -711,6 +753,29 @@ fn packages_of_one_game_are_one_entry_with_its_game_folder() {
     assert_eq!(
         group("NPUB00001").state,
         Some(PackageGroupState::ReadyToInstall)
+    );
+    assert_eq!(group("NPUB00007").row, f.p("source/ps3-linked/e.pkg"));
+    assert_eq!(
+        group("NPUB00007").folded,
+        vec![f.p("source/ps3-linked/d.pkg")]
+    );
+    // Across folders behind the link, with its licence found in exdata.
+    assert_eq!(
+        group("NPUB00008").row,
+        f.p("source/ps3-linked/packages/p.pkg")
+    );
+    assert_eq!(
+        group("NPUB00008").folded,
+        vec![f.p("source/ps3-linked/Some Game (Europe)/q.pkg")]
+    );
+    assert_eq!(
+        group("NPUB00008").state,
+        Some(PackageGroupState::ReadyToInstall)
+    );
+    assert_eq!(group("CUSA00005").row, linked_folder_row);
+    assert_eq!(
+        group("CUSA00005").folded,
+        vec![f.p("source/ps4-linked/[tag]-Linked.Title-v1.00.pkg")]
     );
     // A game whose licence file is not there is said to be so.
     assert_eq!(
