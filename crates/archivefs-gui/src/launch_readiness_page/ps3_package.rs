@@ -70,7 +70,27 @@ fn observe(row: &Path) -> Result<(PackageFact, PathBuf), String> {
     Ok((fact, real))
 }
 
+/// What a PS4 package row is told instead of the PS3 panel.
+pub(crate) const PS4_PACKAGE_SENTENCE: &str = "shadPS4 plays extracted PS4 games. This is a \
+     package file; EmuWiz does not install PS4 packages yet.";
+
+/// A PS4 package starts with `\x7FCNT`; a PS3 or Vita one with `\x7FPKG`.
+fn is_ps4_package_header(header: &[u8]) -> bool {
+    header.starts_with(b"\x7FCNT")
+}
+
+/// Reads four bytes of the row's real file (through the shared link check).
+fn row_is_ps4_package(row: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 4];
+    archivefs_core::launch::linked_content::open_content_file(row)
+        .is_ok_and(|(mut file, _)| file.read_exact(&mut header).is_ok())
+        && is_ps4_package_header(&header)
+}
+
 struct Checked {
+    /// The row is a PS4 package: the PS3 panel does not apply to it.
+    ps4: bool,
     fact: Result<(PackageFact, PathBuf), String>,
     emulator: Result<Emulator, String>,
     status: Ps3PackageStatus,
@@ -85,6 +105,7 @@ fn check(row: &Path) -> Checked {
         (Ok((fact, _)), Ok(emulator)) => ps3_package_status(&Ok(fact.clone()), &emulator.dev_hdd0),
     };
     Checked {
+        ps4: fact.is_err() && row_is_ps4_package(row),
         fact,
         emulator,
         status,
@@ -167,6 +188,10 @@ impl Controller {
         let Some(checked) = &self.checked else {
             return;
         };
+        if checked.ps4 {
+            ui.label(PS4_PACKAGE_SENTENCE);
+            return;
+        }
         let mut next: Option<Flow> = None;
         let mut again = false;
         let mut play = false;
@@ -375,5 +400,35 @@ impl Controller {
             Ok(process) => Flow::Open(Box::new(process)),
             Err(error) => could_not(error.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ps4_package_is_told_apart_from_a_ps3_package_by_its_header() {
+        assert!(is_ps4_package_header(b"\x7FCNT\0\0\0\x01"));
+        assert!(!is_ps4_package_header(b"\x7FPKG\x80\0\0\x01"));
+        assert!(!is_ps4_package_header(b"\x7FCN"));
+        assert!(!is_ps4_package_header(b""));
+    }
+
+    #[test]
+    fn a_ps4_package_row_gets_the_plain_sentence_and_a_ps3_one_keeps_its_panel() {
+        let folder = tempfile::tempdir().unwrap();
+        let ps4 = folder.path().join("Game.pkg");
+        std::fs::write(&ps4, b"\x7FCNT\0\0\0\x01rest").unwrap();
+        let checked = check(&ps4);
+        assert!(checked.ps4);
+        let other = folder.path().join("Other.pkg");
+        std::fs::write(&other, b"not a package at all").unwrap();
+        let checked = check(&other);
+        assert!(!checked.ps4);
+        assert!(matches!(
+            checked.status,
+            Ps3PackageStatus::CouldNotBeChecked(_)
+        ));
     }
 }
