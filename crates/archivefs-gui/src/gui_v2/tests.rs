@@ -95,6 +95,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         session_checks: (None, None),
         saved_recheck: Default::default(),
         auto_identify: Default::default(),
+        dat_auto_update: Default::default(),
         folder_check: Default::default(),
         hasheous_check: Default::default(),
         indices: Vec::new(),
@@ -180,6 +181,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
         recently_played: Default::default(),
+        play_history: Default::default(),
         canonical_organisation_generation: 0,
         canonical_organisation_history: Vec::new(),
         mods: super::mods::ModsPageState::default(),
@@ -2299,7 +2301,7 @@ fn gui_v2_history_projects_cheat_apply_and_truthful_undo_state() {
             crate::activity_history::ActivityOutcome::Completed,
             "Installed one reviewed cheat with a recoverable shared transaction.",
         ));
-    app.native_workflows = Some(workflows);
+    app.native_workflows = Some(Box::new(workflows));
     app.router.current = Route::Section(Section::History);
 
     let strings = scrolled_text(&context, &mut app, [1280.0, 820.0]);
@@ -11942,8 +11944,9 @@ mod duckstation_profile_resolution {
         app: &'a mut App,
         context: &egui::Context,
     ) -> &'a mut native_workflows::NativeWorkflows {
-        app.native_workflows
-            .get_or_insert_with(|| native_workflows::NativeWorkflows::new(context.clone()))
+        app.native_workflows.get_or_insert_with(|| {
+            Box::new(native_workflows::NativeWorkflows::new(context.clone()))
+        })
     }
 
     fn readiness(app: &mut App) -> &mut crate::emulator_readiness_state::EmulatorReadinessState {
@@ -12090,8 +12093,9 @@ mod ppsspp_profile_resolution {
         app: &'a mut App,
         context: &egui::Context,
     ) -> &'a mut native_workflows::NativeWorkflows {
-        app.native_workflows
-            .get_or_insert_with(|| native_workflows::NativeWorkflows::new(context.clone()))
+        app.native_workflows.get_or_insert_with(|| {
+            Box::new(native_workflows::NativeWorkflows::new(context.clone()))
+        })
     }
 
     fn readiness(app: &mut App) -> &mut crate::emulator_readiness_state::EmulatorReadinessState {
@@ -12540,4 +12544,296 @@ fn restoring_a_games_first_cheats_shows_them_on_its_card() {
         card.cheat_names_for_test(),
         vec!["Infinite lives".to_string()]
     );
+}
+
+/// A restore that worked, followed by a card that could not be read again
+/// (here: the game file became unreadable), must show both: the restore
+/// result and the card's error. The error used to be cleared.
+#[cfg(unix)]
+#[test]
+fn restore_success_keeps_a_card_load_error_visible() {
+    use super::game_cheats::{GameCheats, STORE_ROOT};
+    use archivefs_core::cheat_finder::cheat_store::{
+        CheatStore, GameKey, KIND_FREEZE, SavedCheat, Stage,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("game.gb");
+    std::fs::write(&rom, vec![5u8; 16 * 1024]).unwrap();
+    let other = CheatStore::open(&dir.path().join("data-b/cheat-workshop")).unwrap();
+    other
+        .add(
+            &GameKey::of_file(&rom).unwrap(),
+            SavedCheat {
+                id: SavedCheat::new_id().unwrap(),
+                name: "Infinite time".into(),
+                description: String::new(),
+                stage: Stage::BehaviourVerified,
+                evidence: "seen here".into(),
+                profile: "game-boy-gambatte".into(),
+                region: "WRAM".into(),
+                address: 0xc0a1,
+                ty: "u8".into(),
+                value: 9,
+                kind: KIND_FREEZE.into(),
+                enabled: false,
+                core_sha256: "ab".repeat(32),
+                saved_at: 1,
+                carried: None,
+                also_verified: Vec::new(),
+                more: Vec::new(),
+            },
+        )
+        .unwrap();
+    let backup = dir.path().join("backup.json");
+    std::fs::write(&backup, other.export_collection().unwrap().0).unwrap();
+    STORE_ROOT.with(|root| *root.borrow_mut() = Some(dir.path().join("data-a/cheat-workshop")));
+    let mut card = GameCheats::default();
+    card.load_for_test(&rom);
+    assert_eq!(card.messages_for_test(), (None, None));
+    // The game file can no longer be read, so the card cannot name its cheats.
+    std::fs::set_permissions(&rom, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::File::open(&rom).is_err();
+    card.restore_for_test(&rom, &backup);
+    STORE_ROOT.with(|root| *root.borrow_mut() = None);
+    std::fs::set_permissions(&rom, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (error, note) = card.messages_for_test();
+    assert!(
+        note.is_some_and(|n| n.starts_with("Restored 1 cheat")),
+        "{note:?}"
+    );
+    if unreadable {
+        // (A root test runner can still read the file; nothing to show then.)
+        assert!(error.is_some(), "the card-load error must stay visible");
+        assert!(card.cheat_names_for_test().is_empty());
+    }
+}
+
+/// The storage page's RVZ card: preview, one confirm, a worker run with the
+/// (sandboxed) fake converter, the result with Undo, a refusal with its
+/// reason, and a missing converter explained instead of a dead button.
+#[test]
+fn gui_v2_storage_page_offers_a_confirmed_rvz_conversion_with_undo() {
+    use super::storage_recompress::{self as rvz, Offer, tests::Fixture};
+    use super::storage_review::StorageReview;
+    // Tall enough that the confirmation's buttons are never below the fold.
+    const SIZE: [f32; 2] = [1100.0, 1600.0];
+    let fx = Fixture::new();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library = Arc::new(Library::new(vec![archive(1, "Game", Some("GameCube"))]));
+    let review_with = |tool| {
+        Arc::new(StorageReview {
+            total_logical: 64 * 1024,
+            recompress: Offer {
+                candidates: vec![fx.candidate()],
+                candidate_bytes: 64 * 1024,
+                skipped: 1,
+                tool: Some(tool),
+                looked: vec!["/fixture/bin/rom-converto-cli".into()],
+            },
+            ..Default::default()
+        })
+    };
+    let has = |strings: &[String], needle: &str| strings.iter().any(|s| s.contains(needle));
+    app.go(Route::Section(Section::Storage));
+    app.storage.for_library = Arc::as_ptr(&app.library) as usize;
+
+    // No converter: said plainly, with where EmuWiz looked, and no button.
+    app.storage.review = Some(review_with(Err("rom-converto-cli is not installed".into())));
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, rvz::TITLE));
+    assert!(has(&strings, "not known in advance"));
+    assert!(has(&strings, "EmuWiz looked here"));
+    assert!(has(&strings, "/fixture/bin/rom-converto-cli"));
+    assert!(has(&strings, "rom-converto-cli is not installed"));
+    assert!(!has(&strings, "Convert to RVZ"));
+
+    let Some(tool) = fx.tool() else { return };
+    app.storage.review = Some(review_with(Ok(tool)));
+    app.storage.recompress.locations = Some(fx.locations());
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, "1 disc image(s)"));
+    assert!(has(&strings, "Game.iso"));
+    assert!(!has(&strings, "Convert and verify"));
+
+    // The row button only opens the confirmation; nothing starts yet.
+    let strings = text(&click_label(&context, &mut app, SIZE, "Convert to RVZ…"));
+    assert!(has(&strings, "The original is kept."));
+    assert!(has(
+        &strings,
+        "recoverable folder after the copy is verified"
+    ));
+    assert!(has(&strings, "Convert and verify"), "{strings:?}");
+    assert!(app.storage.recompress.job.is_none());
+    assert!(
+        !app.storage
+            .recompress
+            .confirm
+            .as_ref()
+            .unwrap()
+            .move_original
+    );
+    assert_eq!(
+        std::fs::read_dir(fx.dir.path().join("games"))
+            .unwrap()
+            .count(),
+        1
+    );
+
+    // "Not now" closes it without doing anything.
+    click_label(&context, &mut app, SIZE, "Not now");
+    assert!(app.storage.recompress.confirm.is_none() && app.storage.recompress.job.is_none());
+
+    // A refusal is shown with the core's reason.
+    let taken = fx.dir.path().join("games/Game.rvz");
+    std::fs::write(&taken, b"mine").unwrap();
+    let strings = text(&click_label(&context, &mut app, SIZE, "Convert to RVZ…"));
+    assert!(
+        app.storage.recompress.confirm.is_some(),
+        "the row button did not open the confirmation: {strings:?}"
+    );
+    click_label(&context, &mut app, SIZE, "Convert and verify");
+    assert!(app.storage.recompress.job.is_some());
+    pump_until(&context, &mut app, SIZE, |app| {
+        app.storage.recompress.job.is_none()
+    });
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, "already exists"));
+    assert!(has(&strings, "The original was not changed."));
+    assert_eq!(std::fs::read(&taken).unwrap(), b"mine");
+    std::fs::remove_file(&taken).unwrap();
+
+    // Confirmed run: verified result, honest about space, with Undo.
+    let strings = text(&click_label(&context, &mut app, SIZE, "Convert to RVZ…"));
+    assert!(
+        app.storage.recompress.confirm.is_some(),
+        "the row button did not open the confirmation: {strings:?}"
+    );
+    click_label(&context, &mut app, SIZE, "Convert and verify");
+    pump_until(&context, &mut app, SIZE, |app| {
+        app.storage.recompress.job.is_none()
+    });
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(app.storage.recompress.error.is_none(), "{strings:?}");
+    assert!(has(&strings, "restores to the identical original"));
+    assert!(has(&strings, "no space is freed yet"));
+    assert!(taken.is_file());
+    assert_eq!(std::fs::read(&fx.iso).unwrap(), fx.bytes);
+
+    click_label(&context, &mut app, SIZE, "Undo this conversion");
+    pump_until(&context, &mut app, SIZE, |app| {
+        app.storage.recompress.undo_job.is_none()
+    });
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, "Undone."));
+    assert!(!taken.exists());
+    assert_eq!(std::fs::read(&fx.iso).unwrap(), fx.bytes);
+}
+
+/// After a restart the storage card remembers nothing: History, built only
+/// from the journals on disk, must show the conversion once and undo it.
+#[test]
+fn gui_v2_history_undoes_an_rvz_conversion_after_a_restart() {
+    use super::backend::{Payload, load_repair_history};
+    use super::history_view::{HistorySources, Source, UndoStatus, build_entries};
+    use super::storage_recompress::{self as rvz, tests::Fixture};
+    // Tall enough that the entry and its preview are never below the fold.
+    const SIZE: [f32; 2] = [1280.0, 4000.0];
+    let fx = Fixture::new();
+    let Some(tool) = fx.tool() else { return };
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let done = rvz::run(&fx.request(tool, true), &never, &mut |_| {}).unwrap();
+    let id = done.receipt.transaction_id.clone();
+    let rvz_path = fx.dir.path().join("games/Game.rvz");
+    assert!(!fx.iso.exists() && rvz_path.is_file());
+
+    let from_disk = || {
+        let Payload::RepairHistory {
+            duplicates,
+            playing_libraries,
+            organisations,
+            ..
+        } = load_repair_history(&fx.locations().journal_dir, &[])
+        else {
+            panic!("history payload");
+        };
+        assert!(duplicates.is_empty() && playing_libraries.is_empty());
+        organisations
+    };
+    let entries_of = |organisation: &[_]| {
+        build_entries(
+            &HistorySources {
+                quarantine: &[],
+                playing_library: &[],
+                organisation,
+                mame: &[],
+                evidence: &[],
+            },
+            None,
+        )
+    };
+    let journals = from_disk();
+    assert_eq!(journals.len(), 2, "the RVZ's journal and the original's");
+    let entries = entries_of(&journals);
+    assert_eq!(entries.len(), 1, "one conversion, one entry");
+    assert_eq!(entries[0].transaction_id, id);
+    assert_eq!(entries[0].source, Source::Recompression);
+    assert_eq!(
+        entries[0].summary,
+        "Converted Game.iso to RVZ; the original is in the recoverable folder"
+    );
+    assert_eq!(entries[0].undo, UndoStatus::Available);
+    // The original's journal alone is shown but never separately undoable.
+    let alone: Vec<_> = journals
+        .iter()
+        .filter(|journal| journal.transaction_id != id)
+        .cloned()
+        .collect();
+    let orphan = entries_of(&alone);
+    assert_eq!(orphan.len(), 1);
+    assert_eq!(orphan[0].source, Source::Recompression);
+    assert!(orphan[0].summary.contains("part of an RVZ conversion"));
+    assert!(matches!(orphan[0].undo, UndoStatus::Unavailable(_)));
+
+    // A new session: nothing in memory but what was read from disk.
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.canonical_organisation_history = journals;
+    app.storage.recompress.locations = Some(fx.locations());
+    app.go(Route::Section(Section::History));
+    let has = |strings: &[String], needle: &str| strings.iter().any(|s| s.contains(needle));
+    frame(&context, &mut app, SIZE);
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, "Converted Game.iso to RVZ"), "{strings:?}");
+    assert!(!has(&strings, "Open Organisation"), "{strings:?}");
+    let strings = text(&click_label(&context, &mut app, SIZE, "Preview undo"));
+    assert!(
+        has(&strings, "Only then remove the RVZ copy"),
+        "{strings:?}"
+    );
+    click_label(&context, &mut app, SIZE, "Undo");
+    assert_eq!(app.history_view.confirm_undo.as_deref(), Some(id.as_str()));
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(
+        has(&strings, "Only then is the RVZ copy removed"),
+        "{strings:?}"
+    );
+    assert!(
+        rvz_path.is_file() && !fx.iso.exists(),
+        "nothing before the confirmation"
+    );
+    click_label(&context, &mut app, SIZE, "Undo this conversion");
+    assert!(app.storage.recompress.undo_job.is_some());
+    pump_until(&context, &mut app, SIZE, |app| {
+        app.storage.recompress.undo_job.is_none()
+    });
+    assert_eq!(app.storage.recompress.error, None);
+    assert_eq!(std::fs::read(&fx.iso).unwrap(), fx.bytes);
+    assert!(!rvz_path.exists());
+
+    let after = entries_of(&from_disk());
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].summary, "Converted Game.iso to RVZ");
+    assert_eq!(after[0].undo, UndoStatus::AlreadyUndone);
 }

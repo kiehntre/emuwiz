@@ -8,7 +8,7 @@ use crate::platform_source_actions::RunningSourceAction;
 
 fn app_with_native(context: &egui::Context) -> App {
     let mut app = fixture(context);
-    app.native_workflows = Some(NativeWorkflows::new(context.clone()));
+    app.native_workflows = Some(Box::new(NativeWorkflows::new(context.clone())));
     app
 }
 

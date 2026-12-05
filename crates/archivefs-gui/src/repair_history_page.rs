@@ -1745,6 +1745,10 @@ fn show_undo_result(ui: &mut egui::Ui, state: &RepairHistoryPageState) {
                         &outcome.transaction,
                     ) {
                         ui.label("Conversion undone. Original CUE/BIN files were verified at their reviewed paths.");
+                    } else if archivefs_core::lossless_recompress::is_lossless_recompress_output(
+                        &outcome.transaction,
+                    ) {
+                        ui.label("Conversion undone. The original was verified at its reviewed path before the compressed copy was removed.");
                     } else {
                         ui.label(format!(
                             "{} file(s) restored to their original path.",

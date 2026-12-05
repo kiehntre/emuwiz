@@ -39,6 +39,7 @@
 mod amiberry_cd;
 mod dolphin_profile_guidance;
 mod dolphin_stop;
+mod failure_notice;
 mod fbneo;
 mod native_cd_feedback;
 mod native_cd_identity;
@@ -2388,6 +2389,8 @@ enum RetroArchLaunchStage {
         /// Taken from the captured output the moment the exit was seen,
         /// before anything is let go of.
         saves: SaveCheck,
+        /// Why Daedalus says the launch failed, when it does. Read-only.
+        failure: Option<failure_notice::FailureNotice>,
     },
     Failed {
         error: LaunchExecutionError,
@@ -2411,6 +2414,8 @@ enum RetroArchLaunchStage {
         >,
         stop: retroarch_stop::StopControl,
         saves: SaveCheck,
+        /// Why Daedalus says the launch failed, when it does. Read-only.
+        failure: Option<failure_notice::FailureNotice>,
     },
     FailedCheats {
         message: String,
@@ -2428,8 +2433,11 @@ impl RetroArchLaunchStage {
     /// The stage for a launch seen to have ended. The save check is taken
     /// here, from the output as captured, before anything can let go of it.
     fn exited(mut process: LaunchedRetroArchProcess, stop: retroarch_stop::StopControl) -> Self {
-        let saves = SaveCheck::of_exit(process.poll());
+        let report = process.poll();
+        let saves = SaveCheck::of_exit(report);
+        let failure = failure_notice::FailureNotice::of_exit(report);
         Self::Exited {
+            failure,
             process,
             stop,
             saves,
@@ -2557,6 +2565,8 @@ pub(crate) enum RetroArchLaunchDisplay {
         forced_stop: bool,
         /// What is known about this launch's saves.
         saves: SaveCheck,
+        /// Why Daedalus says the launch failed, when it does. Read-only.
+        failure: Option<failure_notice::FailureNotice>,
     },
     Failed {
         message: &'static str,
@@ -2859,7 +2869,9 @@ impl RetroArchLaunchState {
             RetroArchLaunchStage::RunningCheats { mut session, stop } => {
                 session.poll();
                 if session.is_finished() {
-                    let saves = SaveCheck::of_exit(session.process_mut().and_then(|p| p.poll()));
+                    let report = session.process_mut().and_then(|p| p.poll());
+                    let saves = SaveCheck::of_exit(report);
+                    let failure = failure_notice::FailureNotice::of_exit(report);
                     if let Some(facts) = session.process_mut().map(|p| p.command_facts.clone()) {
                         // Only a launch that started with cheats gets here.
                         self.record_run(&facts, true);
@@ -2870,6 +2882,7 @@ impl RetroArchLaunchState {
                             session,
                             stop,
                             saves,
+                            failure,
                         },
                     ));
                     true
@@ -3224,6 +3237,7 @@ impl RetroArchLaunchState {
                     process,
                     stop,
                     saves,
+                    failure,
                 } => {
                     let report: &LaunchExitReport = process
                         .poll()
@@ -3249,6 +3263,7 @@ impl RetroArchLaunchState {
                         stop_outcome: stop.outcome(),
                         forced_stop: stop.forced(),
                         saves: saves.clone(),
+                        failure: failure.clone(),
                     }
                 }
                 RetroArchLaunchStage::Failed { error } => {
@@ -3265,6 +3280,7 @@ impl RetroArchLaunchState {
                     session,
                     stop,
                     saves,
+                    failure,
                 } => {
                     // `poll` on an exited process returns its cached report, so
                     // calling it every frame is cheap and idempotent.
@@ -3304,6 +3320,7 @@ impl RetroArchLaunchState {
                         stop_outcome: stop.outcome(),
                         forced_stop: stop.forced(),
                         saves: saves.clone(),
+                        failure: failure.clone(),
                     }
                 }
                 RetroArchLaunchStage::FailedCheats { message } => RetroArchLaunchDisplay::Failed {
@@ -7439,6 +7456,7 @@ pub(crate) fn show_retroarch_launch_feedback(ui: &mut egui::Ui, display: &RetroA
             stop_outcome,
             forced_stop,
             saves,
+            failure,
         } => {
             // A save problem comes first and is never folded into how the
             // process ended: a clean exit is exactly why it would be missed.
@@ -7522,6 +7540,11 @@ pub(crate) fn show_retroarch_launch_feedback(ui: &mut egui::Ui, display: &RetroA
                     });
                 }
             } else if *success {
+                // RetroArch can report that a game did not start and still
+                // exit with status 0.
+                if let Some(failure) = failure {
+                    failure.show(ui, widgets::StatusTone::Warning);
+                }
                 widgets::banner(
                     ui,
                     "RetroArch exited",
@@ -7530,6 +7553,9 @@ pub(crate) fn show_retroarch_launch_feedback(ui: &mut egui::Ui, display: &RetroA
                 );
                 ui.small("Historical result from the last launch attempt; current readiness is shown above.");
             } else {
+                if let Some(failure) = failure {
+                    failure.show(ui, widgets::StatusTone::Blocked);
+                }
                 widgets::banner(
                     ui,
                     "RetroArch exited",
