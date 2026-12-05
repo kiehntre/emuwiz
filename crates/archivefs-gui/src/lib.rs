@@ -220,6 +220,7 @@ mod gamer_view;
 use gamer_view::*;
 mod emulator_setup_focus;
 use emulator_setup_focus::*;
+mod library_busy;
 mod library_rows;
 use library_rows::{
     ArchiveRow, LibraryRowFilters, LoadedData, MergedDisplayRowsCache, MergedDisplayRowsKey,

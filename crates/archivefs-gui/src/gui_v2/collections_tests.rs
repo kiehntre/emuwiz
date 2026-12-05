@@ -1513,3 +1513,48 @@ fn an_unreadable_rename_record_pauses_automatic_updates_until_it_is_gone() {
         "now saved to the new entry"
     );
 }
+
+const LIBRARY_BUSY: &str = "database error: failed to add the game: database is locked";
+
+#[test]
+fn a_busy_library_says_nothing_changed_only_for_a_change_saved_in_one_step() {
+    let add = super::Change::Add {
+        collection: 1,
+        game: 2,
+    };
+    assert!(add.saved_whole());
+    let (shown, details) = super::not_saved(LIBRARY_BUSY, add.saved_whole());
+    assert!(shown.starts_with(
+        "EmuWiz could not save this because the library is busy with another task. Nothing \
+         was changed, so your change was not saved."
+    ));
+    assert!(!shown.contains("database is locked"));
+    assert_eq!(details.as_deref(), Some(LIBRARY_BUSY));
+
+    for stepped in [
+        super::Change::Remove {
+            collection: 1,
+            game: Some(2),
+            moved_to: Vec::new(),
+            stored: Vec::new(),
+        },
+        super::Change::Create {
+            name: "Evening".into(),
+            game: Some(2),
+        },
+    ] {
+        assert!(!stepped.saved_whole());
+        let (shown, _) = super::not_saved(LIBRARY_BUSY, stepped.saved_whole());
+        assert!(shown.contains("What was saved before this stays; the rest was not saved."));
+        assert!(!shown.contains("Nothing was changed"));
+    }
+}
+
+#[test]
+fn another_database_error_on_a_collection_change_keeps_its_own_text() {
+    let raw = "database error: failed to add the game: FOREIGN KEY constraint failed";
+    assert_eq!(
+        super::not_saved(raw, true),
+        (format!("That change was not saved: {raw}"), None)
+    );
+}

@@ -2650,6 +2650,11 @@ impl NativeWorkflows {
         }
         if let Some(feedback) = &self.app.feedback {
             ui.label(format!("Latest action: {}", feedback.message));
+            if crate::library_busy::is_plain(&feedback.message)
+                && let Some(details) = &feedback.more_information
+            {
+                ui.weak(format!("Details: {details}"));
+            }
             if let Some(warning) = &feedback.warning {
                 ui.label(warning);
             }

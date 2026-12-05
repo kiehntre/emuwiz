@@ -627,7 +627,7 @@ pub(crate) fn gamer_view_row_state_label(
 /// (retry; Advanced View has the detail), and no invented certainty
 /// about a cause this function cannot actually determine.
 pub(crate) fn gamer_view_failure_message(raw: &str) -> String {
-    if raw == GAMER_ADD_GAMES_FAILURE_MESSAGE {
+    if raw == GAMER_ADD_GAMES_FAILURE_MESSAGE || crate::library_busy::is_plain(raw) {
         return raw.to_string();
     }
     let lower = raw.to_ascii_lowercase();

@@ -633,16 +633,29 @@ impl ArchiveFsApp {
                     ActivityOutcome::Failed,
                     message.clone(),
                 ));
+                // A scan saves each source as it goes, so one that found the
+                // library busy may have saved earlier sources. The other source
+                // actions are not known to save in one step, and keep their
+                // own text.
+                let busy = matches!(
+                    action,
+                    SourceAction::ScanOne(_)
+                        | SourceAction::ScanAll
+                        | SourceAction::SetEnabled { enabled: true, .. }
+                        | SourceAction::AssignPlatform { .. }
+                )
+                .then(|| crate::library_busy::plain(&message, crate::library_busy::Saved::Earlier))
+                .flatten();
                 self.feedback = Some(ActionFeedback {
                     succeeded: false,
                     message: if gamer_add_failed {
                         GAMER_ADD_GAMES_FAILURE_MESSAGE.to_string()
                     } else {
-                        message.clone()
+                        busy.clone().unwrap_or_else(|| message.clone())
                     },
                     cleanup: None,
                     warning: None,
-                    more_information: gamer_add_failed.then_some(message),
+                    more_information: (gamer_add_failed || busy.is_some()).then_some(message),
                 });
                 // A scan can commit part of its work before it fails (its run
                 // is then saved as partial). Reload saved status read-only so
