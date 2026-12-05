@@ -1,5 +1,8 @@
 use crate::*;
 
+/// Shown when an online cheat source is not asked about a linked game.
+const LINKED_OUTSIDE_NO_ONLINE: &str = "This game is a link to a file outside your game folders, so EmuWiz does not look it up online. Cheats already on this computer still work. To allow online lookups, add the folder the game is really in as a game folder.";
+
 impl ArchiveFsApp {
     pub(crate) fn show_cheat_sources_page(&mut self, context: &egui::Context, ui: &mut egui::Ui) {
         if self.sources_ui.cheat_sources_page.is_none() {
@@ -1123,6 +1126,12 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.dolphin_provider, CheatStepResource::Failed(_))
+            {
+                workflow.dolphin_provider =
+                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+            }
             return;
         }
         if workflow.adapter != CheatEmulatorAdapter::Dolphin
@@ -1555,6 +1564,12 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.xenia_provider, CheatStepResource::Failed(_))
+            {
+                workflow.xenia_provider =
+                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+            }
             return;
         }
         if workflow.adapter != CheatEmulatorAdapter::Xenia
@@ -2996,6 +3011,12 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.pcsx2_gamehacking, CheatStepResource::Failed(_))
+            {
+                workflow.pcsx2_gamehacking =
+                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+            }
             return;
         }
         if workflow.adapter != CheatEmulatorAdapter::Pcsx2
@@ -3084,6 +3105,12 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.pcsx2_gamehacking, CheatStepResource::Failed(_))
+            {
+                workflow.pcsx2_gamehacking =
+                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+            }
             return;
         }
         let Some(identity) = pcsx2_identity_for_workflow(workflow) else {
@@ -3208,6 +3235,12 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.gamecube_gamehacking, CheatStepResource::Failed(_))
+            {
+                workflow.gamecube_gamehacking =
+                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+            }
             return;
         }
         let is_wii = workflow.platform.as_deref() == Some("Wii");
@@ -3379,6 +3412,12 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.gamecube_gamehacking, CheatStepResource::Failed(_))
+            {
+                workflow.gamecube_gamehacking =
+                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+            }
             return;
         }
         if workflow.platform.as_deref() == Some("Wii") {
@@ -3456,6 +3495,12 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.gamecube_gamehacking, CheatStepResource::Failed(_))
+            {
+                workflow.gamecube_gamehacking =
+                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+            }
             return;
         }
         let Some(identity) = wii_identity_for_workflow(workflow) else {
