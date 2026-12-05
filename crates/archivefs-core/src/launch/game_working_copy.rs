@@ -1456,15 +1456,23 @@ fn redirect_vice_into(
         (Some(at), _) | (None, Some(at)) => at,
         (None, None) => return Ok(()),
     };
-    let content = PathBuf::from(arguments.get(at + 1).ok_or("no game is named")?);
+    let named = PathBuf::from(arguments.get(at + 1).ok_or("no game is named")?);
+    // A game linked into the library is kept from the real file the shared
+    // link gate resolves it to: every open below refuses a link, and the
+    // copy must be of the game, not of the link. The original is only read.
+    let content = match super::linked_content::linked_real_file(&named) {
+        Some(real) => real.map_err(|reason| format!("the linked game cannot be used: {reason}"))?,
+        None => named.clone(),
+    };
     if !is_loose_single_file(COMMODORE_64, &content) {
         return Ok(());
     }
     if !is_loose_disk(COMMODORE_64, &content) {
-        return redirect_loose_into(root, &content, arguments, history);
+        let started = keep_loose(root, &content, history)?;
+        return redirect_arguments(arguments, &named, &started);
     }
     let kept = keep_loose_disks(root, &content, history)?;
-    redirect_arguments(arguments, &content, &kept[0])?;
+    redirect_arguments(arguments, &named, &kept[0])?;
     if kept.len() > 1 {
         let heading = "# Vice fliplist file\n\nUNIT 8\n";
         let list = disk_list(root, &content, &kept, "vfl", heading)?;
