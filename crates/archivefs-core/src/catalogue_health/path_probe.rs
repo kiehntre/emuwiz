@@ -262,6 +262,12 @@ pub(crate) mod test_mounts {
 /// How many links one row path may run through.
 pub(crate) const LINKED_ROOT_BUDGET: u8 = 8;
 
+/// Whether following folder links is switched on (read when a row with a
+/// link above it is looked at, which is rare).
+fn folder_links_followed() -> bool {
+    crate::scan_links::ScanLinkSettings::load().follow_folder_links
+}
+
 pub(crate) struct BoundRoot {
     file: File,
     path: PathBuf,
@@ -383,7 +389,10 @@ impl BoundRoot {
                 present.binding.push((m.dev(), m.ino()));
                 return Some(present);
             }
-            if !resolved.metadata.is_dir() {
+            // A link above the row is a followed folder link only while the
+            // person has following switched on; otherwise a folder that has
+            // become a link proves nothing about the games recorded under it.
+            if !resolved.metadata.is_dir() || !folder_links_followed() {
                 return None;
             }
             let inner = BoundRoot::open(&resolved.target)?;
@@ -437,7 +446,10 @@ impl BoundRoot {
             if prefix == path {
                 return Some(resolved.metadata);
             }
-            if !resolved.metadata.is_dir() {
+            // A link above the row is a followed folder link only while the
+            // person has following switched on; otherwise a folder that has
+            // become a link proves nothing about the games recorded under it.
+            if !resolved.metadata.is_dir() || !folder_links_followed() {
                 return None;
             }
             let inner = BoundRoot::open(&resolved.target)?;

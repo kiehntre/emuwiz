@@ -541,10 +541,6 @@ pub fn preview_catalogue_health(
             (s.source_id, (configured, available))
         })
         .collect();
-    let mut links = crate::scan_links::LinkResolver::live(None);
-    for source in &sources {
-        links.trust_mount_of(&source.root);
-    }
     let mut observations: Vec<_> = archives
         .iter()
         .map(|a| {
@@ -565,10 +561,13 @@ pub fn preview_catalogue_health(
             bound_roots
                 .get(&a.source_folder_id)
                 .map(|root| {
-                    root.probe_row(
+                    // Strict on purpose: in this review a link (at the row
+                    // or above it) never proves a recorded game is present.
+                    // Linked games are confirmed by a scan, which reads them
+                    // through the link gate.
+                    root.probe(
                         &a.absolute_path,
                         crate::archive_kind_is_directory_item(&a.archive_kind),
-                        &mut links,
                     )
                 })
                 .unwrap_or_else(path_probe::unsafe_observation)

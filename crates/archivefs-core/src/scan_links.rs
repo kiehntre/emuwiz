@@ -564,33 +564,46 @@ pub fn game_file_target(
     roots: &crate::safe_read::TrustedRoots,
 ) -> Result<GameFileTarget, crate::safe_read::SafeReadRefusal> {
     use crate::safe_read::SafeReadRefusal;
-    let trusted = roots.clone().with_library_links();
-    let file = crate::safe_read::open_bounded_read(row_path, &trusted)?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| SafeReadRefusal::Unreadable(error.to_string()))?;
-    let via_link = file.resolved_via_symlink();
     let mut resolver = LinkResolver::live(None);
     for root in roots.roots() {
         resolver.trust_mount_of(root);
     }
-    let target = if via_link && is_link(row_path) && !parent_runs_through_link(row_path) {
-        resolver
-            .resolve(row_path)
-            .map_err(|cause| SafeReadRefusal::UnresolvableTarget(cause.label()))?
-            .target
-    } else if via_link {
-        // A folder above the file is a link (a followed folder link): every
-        // component is resolved, with the same remote gate.
-        resolver.resolve_path(row_path).ok_or_else(|| {
+    let trusted = roots.clone().with_library_links();
+    // A folder above the file is a link (a followed folder link): every
+    // component is resolved first, with the remote gate and the refusal
+    // list, and the real file is then opened by the strict rules.
+    let through_folder = parent_runs_through_link(row_path);
+    let (file, target, via_link) = if through_folder {
+        let real = resolver.resolve_path(row_path).ok_or_else(|| {
             SafeReadRefusal::UnresolvableTarget(
                 "a linked folder on the way cannot be reached (or is on an unchecked remote mount)"
                     .into(),
             )
-        })?
+        })?;
+        if let Some(why) = read_refused(&real) {
+            return Err(SafeReadRefusal::UnresolvableTarget(format!(
+                "the linked folder leads into {why}"
+            )));
+        }
+        let inner = crate::safe_read::TrustedRoots::from_paths(real.parent());
+        let file = crate::safe_read::open_bounded_read(&real, &inner)?;
+        (file, real, true)
     } else {
-        row_path.to_path_buf()
+        let file = crate::safe_read::open_bounded_read(row_path, &trusted)?;
+        let via_link = file.resolved_via_symlink();
+        let target = if via_link {
+            resolver
+                .resolve(row_path)
+                .map_err(|cause| SafeReadRefusal::UnresolvableTarget(cause.label()))?
+                .target
+        } else {
+            row_path.to_path_buf()
+        };
+        (file, target, via_link)
     };
+    let metadata = file
+        .metadata()
+        .map_err(|error| SafeReadRefusal::Unreadable(error.to_string()))?;
     let binding = TargetBinding::of(target.clone(), &metadata, resolver.is_remote(&target));
     // The path re-resolved after opening must still be the object opened.
     if !binding.still_matches_metadata_of(&target) {

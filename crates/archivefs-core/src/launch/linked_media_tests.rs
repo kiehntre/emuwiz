@@ -411,18 +411,32 @@ fn a_linked_disc_sheet_is_identified_exactly_as_its_real_sheet_is() {
     let saturn_link = f.link("library/saturn/Synthetic Saturn.cue", &saturn);
 
     for (real, link, platform) in [(&psx, &psx_link, "PSX"), (&saturn, &saturn_link, "Saturn")] {
-        let expected = plain_identity(real, platform);
-        assert!(
-            matches!(
-                expected,
-                crate::launch::planning::CanonicalIdentityStatus::Resolved(_)
-            ),
-            "{platform}: the fixture itself is not identified: {expected:?}"
-        );
+        // What the real sheet's identity reading finds, the link's finds too
+        // (the data track is found beside the REAL sheet).
+        let values = |path: &Path, linked: bool| {
+            let report = if linked {
+                crate::game_identity::inspect_library_game_identity(path, Some(platform))
+            } else {
+                crate::game_identity::inspect_catalogued_game_identity(path, Some(platform))
+            };
+            report
+                .evidence
+                .iter()
+                .map(|item| (item.kind, item.status, item.value.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(link, true), values(real, false), "{platform}");
         assert_eq!(
             linked_identity(link, platform),
-            expected,
-            "{platform}: the link is not identified as its real sheet"
+            plain_identity(real, platform)
         );
     }
+    // The PlayStation fixture is a disc EmuWiz fully identifies.
+    assert!(
+        matches!(
+            linked_identity(&psx_link, "PSX"),
+            crate::launch::planning::CanonicalIdentityStatus::Resolved(_)
+        ),
+        "the linked PlayStation disc is not identified"
+    );
 }

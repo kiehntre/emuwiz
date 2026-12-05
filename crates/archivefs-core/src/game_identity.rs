@@ -916,9 +916,19 @@ pub fn inspect_catalogued_game_identity(
     path: &Path,
     platform_hint: Option<&str>,
 ) -> GameIdentityReport {
-    // A catalogued row reached through a library link (a file link, or a
-    // followed folder link above it) is read through the library-link gate,
-    // exactly as the scanner read it; anything else keeps the strict rule.
+    inspect_game_identity_with_platform_trust(path, platform_hint, true, &TrustedRoots::none())
+}
+
+/// [`inspect_catalogued_game_identity`] for a library row that may be reached
+/// through a library link (a file link, or a followed folder link above it):
+/// such a row is read through the library-link gate, exactly as the scanner
+/// read it; any other row keeps the strict rule. For local use only (Play,
+/// Game Details, saves): what it reads through a link, hashes included, must
+/// not be sent to an online service.
+pub fn inspect_library_game_identity(
+    path: &Path,
+    platform_hint: Option<&str>,
+) -> GameIdentityReport {
     if crate::scan_links::runs_through_link(path) {
         return inspect_game_identity_with_platform_trust(
             path,
@@ -927,7 +937,7 @@ pub fn inspect_catalogued_game_identity(
             &crate::scan_links::library_link_roots(path),
         );
     }
-    inspect_game_identity_with_platform_trust(path, platform_hint, true, &TrustedRoots::none())
+    inspect_catalogued_game_identity(path, platform_hint)
 }
 
 /// Catalogue CDI inspection bound to a caller's initial file stamp. A changed
@@ -8205,7 +8215,7 @@ mod tests {
         symlink(drive.0.join("ps4"), library.0.join("ps4")).unwrap();
 
         let ps3_row = library.0.join("ps3").join("Game Three");
-        let report = inspect_catalogued_game_identity(&ps3_row, Some("PS3"));
+        let report = inspect_library_game_identity(&ps3_row, Some("PS3"));
         assert_eq!(report.verified_ps3_title_id(), Some("BLUS30000"));
         assert_eq!(report.archive_path, ps3_row);
         assert!(
@@ -8228,28 +8238,30 @@ mod tests {
         );
 
         let ps4_row = library.0.join("ps4").join("Game Four").join("CUSA00001");
-        let report = inspect_catalogued_game_identity(&ps4_row, Some("PS4"));
+        let report = inspect_library_game_identity(&ps4_row, Some("PS4"));
         assert_eq!(report.verified_ps4_title_id(), Some("CUSA00001"));
         assert_eq!(report.archive_path, ps4_row);
 
-        // Without the catalogue opt-in a linked path is still refused.
-        assert_eq!(
-            inspect_game_identity(&ps3_row, Some("PS3")).verified_ps3_title_id(),
-            None
-        );
+        // Without the library opt-in a linked path is still refused.
+        for strict in [
+            inspect_game_identity(&ps3_row, Some("PS3")),
+            inspect_catalogued_game_identity(&ps3_row, Some("PS3")),
+        ] {
+            assert_eq!(strict.verified_ps3_title_id(), None);
+        }
         // A link inside the game is refused even through the linked folder.
         let sfo = ps3_real.join("PS3_GAME").join("PARAM.SFO");
         let moved = drive.0.join("PARAM.SFO");
         fs::rename(&sfo, &moved).unwrap();
         symlink(&moved, &sfo).unwrap();
         assert_eq!(
-            inspect_catalogued_game_identity(&ps3_row, Some("PS3")).verified_ps3_title_id(),
+            inspect_library_game_identity(&ps3_row, Some("PS3")).verified_ps3_title_id(),
             None
         );
         // The drive goes away: no identity, no panic.
         fs::rename(drive.0.join("ps4"), drive.0.join("ps4-away")).unwrap();
         assert_eq!(
-            inspect_catalogued_game_identity(&ps4_row, Some("PS4")).verified_ps4_title_id(),
+            inspect_library_game_identity(&ps4_row, Some("PS4")).verified_ps4_title_id(),
             None
         );
     }

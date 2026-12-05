@@ -7052,7 +7052,7 @@ impl<'a> ArchiveScanner<'a> {
             let linked_rows_before = discovery.linked_rows.len();
             let area_rows_before = area.map(|index| discovery.nested_areas[index].archives);
             discovery.timings.filesystem_traversal_ns += traversal_started.elapsed().as_nanos();
-            for entry in read_dir {
+            for entry in LinksLast::new(read_dir) {
                 discovery.entries_seen = discovery.entries_seen.saturating_add(1);
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -7972,6 +7972,52 @@ pub fn recognise_game_folder(real: &Path, platform: &str) -> Option<GameFolder> 
             })
         }
         _ => None,
+    }
+}
+
+/// A folder listing with its links handed out last, in name order. Which of
+/// two links to one game (or one folder) keeps the library rows then never
+/// depends on the order the filesystem happens to list them in.
+struct LinksLast {
+    listing: fs::ReadDir,
+    held: Vec<fs::DirEntry>,
+    links: Option<std::vec::IntoIter<fs::DirEntry>>,
+}
+
+impl LinksLast {
+    fn new(listing: fs::ReadDir) -> Self {
+        Self {
+            listing,
+            held: Vec::new(),
+            links: None,
+        }
+    }
+}
+
+impl Iterator for LinksLast {
+    type Item = std::io::Result<fs::DirEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(links) = &mut self.links {
+                return links.next().map(Ok);
+            }
+            match self.listing.next() {
+                Some(Ok(entry))
+                    if entry
+                        .file_type()
+                        .is_ok_and(|file_type| file_type.is_symlink()) =>
+                {
+                    self.held.push(entry);
+                }
+                Some(other) => return Some(other),
+                None => {
+                    let mut held = std::mem::take(&mut self.held);
+                    held.sort_by_key(fs::DirEntry::file_name);
+                    self.links = Some(held.into_iter());
+                }
+            }
+        }
     }
 }
 

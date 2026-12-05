@@ -891,8 +891,10 @@ fn fresh_identity_status(
     // catalogue boundary" its own doc comment requires, not a filename
     // guess - the platform hint here is the caller's already-approved
     // identity, never derived from this path's name or extension.
-    let report =
-        inspect_catalogued_game_identity(content_path, Some(&request.expected_platform_id));
+    let report = crate::game_identity::inspect_library_game_identity(
+        content_path,
+        Some(&request.expected_platform_id),
+    );
     let (identity_status, _facts) = canonical_identity_from_game_report(&report);
     match &identity_status {
         CanonicalIdentityStatus::Resolved(resolved) => {
