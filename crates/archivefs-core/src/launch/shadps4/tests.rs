@@ -775,6 +775,25 @@ fn a_game_below_a_linked_system_folder_launches_like_the_unlinked_game() {
         // Save identity: shadPS4 keeps saves in its user folder by title ID.
         assert_eq!(game.title_id(), unlinked.game().title_id());
         assert_eq!(game.content_id(), unlinked.game().content_id());
+        // Linked = unlinked, tested rather than assumed: whatever the library
+        // identity says for this selection at its real place (the folder, or
+        // the eboot.bin file inside it), it says the same through the link.
+        let unlinked_selection = if row.ends_with("eboot.bin") {
+            f.root.join("eboot.bin")
+        } else {
+            f.root.clone()
+        };
+        let library_identity = |path: &Path| {
+            canonical_identity_from_game_report(
+                &crate::game_identity::inspect_library_game_identity(path, Some("PS4")),
+            )
+            .0
+        };
+        assert_eq!(
+            library_identity(&row),
+            library_identity(&unlinked_selection),
+            "{row:?}"
+        );
         // Identity belongs to the game's folder (the library row), also
         // when the eboot.bin inside it is what was selected.
         let identity = canonical_identity_from_game_report(
