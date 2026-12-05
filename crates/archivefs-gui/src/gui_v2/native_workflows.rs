@@ -151,7 +151,10 @@ pub(super) struct NativeWorkflows {
     /// The last "can a launch request be built" answer, for the game shown.
     route_truth: std::cell::RefCell<launch_readiness_summary::route_truth::RouteCache>,
     /// Whether the shown game's storage is delivering its file right now.
-    source_check: std::cell::RefCell<launch_readiness_summary::source_availability::SourceCheck>,
+    /// Boxed: `App` holds this state inline, and every byte here is on the
+    /// stack of each frame that moves an `App` (a GUI test overflowed).
+    source_check:
+        Box<std::cell::RefCell<launch_readiness_summary::source_availability::SourceCheck>>,
     /// The last answer to Play was that its storage check is still running.
     waiting_for_source: bool,
     /// The last Play was refused because its storage is not delivering the

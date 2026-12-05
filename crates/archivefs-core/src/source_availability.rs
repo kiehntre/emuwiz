@@ -334,7 +334,7 @@ impl SourceProber {
             // game back for it would refuse every remote game at once, so
             // the game is tried as it was before this check existed. Only a
             // wait is at stake: nothing of the game is written by Play.
-            Started::NotStarted => {
+            Started::NoReader => {
                 return result(
                     Availability::Available,
                     0,
@@ -435,7 +435,7 @@ impl SourceProber {
                 return Err(refuse(Availability::NotChecked, true, detail.as_str()));
             }
             // Unlike a probe, nothing can be handed over without a reader.
-            Started::NotStarted => {
+            Started::NoReader => {
                 return Err(refuse(
                     Availability::Unavailable,
                     true,
@@ -561,7 +561,7 @@ impl SourceProber {
             });
         }
         let Ok(mut child) = command.spawn() else {
-            return Started::NotStarted;
+            return Started::NoReader;
         };
         let mut output = Output::new(child.stdout.take(), cap);
         let finished = loop {
@@ -639,7 +639,8 @@ enum Started {
     Ran(Run),
     /// The budget is spent: the detail says whose.
     Refused(String),
-    NotStarted,
+    /// No reader could be started.
+    NoReader,
 }
 
 struct Run {

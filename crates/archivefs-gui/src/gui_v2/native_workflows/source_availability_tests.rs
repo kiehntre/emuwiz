@@ -25,7 +25,7 @@ fn selected(path: &Path, deadline: Duration) -> NativeWorkflows {
     let mut workflows = NativeWorkflows::new(egui::Context::default());
     workflows.selected_game = Some(7);
     workflows.selected = Some(path.to_path_buf());
-    workflows.source_check = SourceCheck::with_prober(real_prober(deadline)).into();
+    workflows.source_check = Box::new(SourceCheck::with_prober(real_prober(deadline)).into());
     workflows
 }
 
@@ -148,7 +148,7 @@ fn a_game_on_local_storage_is_never_held_back_by_the_storage_check() {
     let mut workflows = NativeWorkflows::new(egui::Context::default());
     workflows.selected_game = Some(7);
     workflows.selected = Some(path.clone());
-    workflows.source_check = SourceCheck::with_live_classifier(prober).into();
+    workflows.source_check = Box::new(SourceCheck::with_live_classifier(prober).into());
     assert_eq!(workflows.source_gate(Instant::now()), None);
     assert!(!workflows.waiting_for_source);
     assert_eq!(
@@ -220,7 +220,7 @@ fn the_launch_page_refuses_to_launch_from_storage_that_is_not_delivering() {
         });
     let context = egui::Context::default();
     let mut workflows = NativeWorkflows::new(context.clone());
-    workflows.source_check = SourceCheck::with_prober(prober).into();
+    workflows.source_check = Box::new(SourceCheck::with_prober(prober).into());
 
     // Asked when the page is drawn: the launch panel waits for the answer.
     let output = launch_frame(&context, &mut workflows, &path, Vec::new());
@@ -361,7 +361,7 @@ fn launch_page_with_an_expired_answer(
     let context = egui::Context::default();
     let mut workflows = NativeWorkflows::new(context.clone());
     workflows.launch_test_button = true;
-    workflows.source_check = SourceCheck::with_prober(prober).into();
+    workflows.source_check = Box::new(SourceCheck::with_prober(prober).into());
     let until = Instant::now() + Duration::from_secs(8);
     while workflows.launch_panel_enabled != Some(true) {
         assert!(Instant::now() < until, "the first answer never came");
