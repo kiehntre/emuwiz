@@ -5146,6 +5146,7 @@ fn run_library_remove_missing(
 /// `library-forget-missing`: read-only preview by default. With `forget` it
 /// re-previews and applies only if the fresh plan matches the reviewed `token`.
 /// Catalogue rows only; never accesses an archive file.
+#[cfg(test)]
 fn run_library_forget_missing(
     database_path: &Path,
     roots: &[PathBuf],
