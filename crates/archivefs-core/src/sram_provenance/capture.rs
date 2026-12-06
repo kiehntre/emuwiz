@@ -224,7 +224,7 @@ impl Prepared {
         }
         let scope = discover_scope(command.selection.profile)?;
         let launch_config = launch_settings(&command.arguments, &scope, cheats)?;
-        let report = crate::game_identity::inspect_catalogued_game_identity(
+        let report = crate::game_identity::inspect_library_game_identity(
             &command.selection.content_path,
             Some(&command.selection.platform_id),
         );

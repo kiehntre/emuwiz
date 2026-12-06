@@ -1747,3 +1747,52 @@ fn a_corrected_game_keeps_every_choice_after_it_gains_a_hash() {
         .unwrap();
     assert_eq!(snapshot(fixture.root.path()), before);
 }
+
+/// Nothing about a linked game whose real file is outside the game folders
+/// is sent to a provider; once its link is authorised it is looked up like
+/// any other game.
+#[test]
+fn a_linked_game_outside_the_game_folders_is_not_asked_about_until_authorised() {
+    use crate::scan_links::OnlineLinkGrants;
+    let fixture = Fixture::new(&["thegamesdb"]);
+    let provider = Fake::new(Provider::TheGamesDb, GENRE, &[], |_| {
+        ScrapeOutcome::NotFound
+    });
+    let scraper = fixture.scraper(vec![&provider]);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("library")).unwrap();
+    std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+    std::fs::write(root.join("elsewhere/game.sfc"), b"rom").unwrap();
+    let link = root.join("library/game.sfc");
+    std::os::unix::fs::symlink(root.join("elsewhere/game.sfc"), &link).unwrap();
+    let mut evidence = game(link.to_str().unwrap());
+    evidence.local_path = Some(link.clone());
+    let scrape = || {
+        scraper
+            .scrape_game(
+                &evidence,
+                &KnownFacts::default(),
+                &fields_only(GENRE),
+                100,
+                None,
+            )
+            .unwrap()
+    };
+
+    crate::scan_links::set_test_grants(Some(OnlineLinkGrants::default()));
+    let report = scrape();
+    assert!(matches!(
+        report.steps[0].1,
+        ProviderStep::NotApplicable { .. }
+    ));
+    assert_eq!(provider.calls(), 0, "a provider was asked about the game");
+
+    let mut grants = OnlineLinkGrants::default();
+    grants.authorise(&link).unwrap();
+    crate::scan_links::set_test_grants(Some(grants));
+    let report = scrape();
+    crate::scan_links::set_test_grants(None);
+    assert_eq!(report.steps[0].1, ProviderStep::NotFound);
+    assert_eq!(provider.calls(), 1);
+}

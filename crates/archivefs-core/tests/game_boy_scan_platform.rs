@@ -142,6 +142,10 @@ fn persisted_and_cached_scans_do_not_confirm_invalid_or_ambiguous_headers() {
     let outside = _dir.path().join("outside.dat");
     std::fs::write(&outside, rom(0, true, true, 0x8000)).unwrap();
     std::os::unix::fs::symlink(&outside, source.join("linked.gb")).unwrap();
+    // A link to a file with an invalid header, kept elsewhere too.
+    let outside_bad = _dir.path().join("outside-bad.dat");
+    std::fs::write(&outside_bad, rom(0, false, true, 0x8000)).unwrap();
+    std::os::unix::fs::symlink(&outside_bad, source.join("linked-bad.gb")).unwrap();
     for reason in ["initial", "cached-rescan"] {
         archivefs_core::scan_and_persist(&mut database, &config, reason).unwrap();
         let rows = database.load_archives().unwrap();
@@ -166,7 +170,36 @@ fn persisted_and_cached_scans_do_not_confirm_invalid_or_ambiguous_headers() {
                 assert_eq!(row.platform_source, None, "{reason}: {name}");
             }
         }
-        assert!(!rows.iter().any(|r| r.absolute_path.ends_with("linked.gb")));
+        // A working link to a game kept elsewhere is listed and identified
+        // exactly as the same file would be in the library (links are
+        // scanned since the symlink collection, owner 2026-12-05).
+        let linked = rows
+            .iter()
+            .find(|r| r.absolute_path.ends_with("linked.gb"))
+            .unwrap_or_else(|| panic!("{reason}: the linked game is not listed"));
+        assert_eq!(linked.platform.as_deref(), Some("Game Boy"), "{reason}");
+        assert_eq!(
+            linked.platform_source.as_deref(),
+            Some("header_identity"),
+            "{reason}"
+        );
+        // The rule this test guards holds through a link too: a platform is
+        // confirmed only from valid identification evidence. A linked file
+        // with an invalid header gets none.
+        if let Some(bad) = rows
+            .iter()
+            .find(|r| r.absolute_path.ends_with("linked-bad.gb"))
+        {
+            assert_eq!(bad.platform, None, "{reason}: linked-bad.gb");
+            assert_eq!(bad.platform_source, None, "{reason}: linked-bad.gb");
+        }
+        assert!(
+            std::fs::symlink_metadata(source.join("linked.gb"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{reason}: the link itself is untouched"
+        );
     }
 }
 
