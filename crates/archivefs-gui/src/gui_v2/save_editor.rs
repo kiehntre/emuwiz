@@ -1150,10 +1150,11 @@ fn template_header(ui: &mut egui::Ui, state: &mut State, idle: bool) {
             status_badge(ui, &platform, StatusTone::Info);
         }
         if sums.is_empty() {
-            status_badge(ui, "No checksum described", StatusTone::Warning).on_hover_text(
-                "This template protects no checksum. If the game checks its save, an edit made \
-                 with it may not load: try edits on a copy first.",
-            );
+            let why = "This template protects no checksum. If the game checks its save, an edit \
+                       made with it may not load: try edits on a copy first.";
+            ui.scope(|ui| status_badge(ui, "No checksum described", StatusTone::Warning))
+                .response
+                .on_hover_text(why);
         } else if sums.iter().all(save_editor::Checksum::ok) {
             status_badge(ui, "Its checksums match", StatusTone::Success);
         } else {
