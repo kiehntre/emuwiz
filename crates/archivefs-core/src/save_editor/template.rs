@@ -424,7 +424,11 @@ fn text(what: &str, value: &str, most: usize, required: bool) -> Result<(), Temp
 
 fn marker_bytes(marker: &Marker) -> Result<Vec<u8>, TemplateError> {
     let hex = marker.hex.trim();
-    if hex.is_empty() || !hex.len().is_multiple_of(2) || hex.len() / 2 > MAX_MARKER_BYTES {
+    if hex.is_empty()
+        || !hex.len().is_multiple_of(2)
+        || hex.len() / 2 > MAX_MARKER_BYTES
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return refuse(format!(
             "required bytes at position {} must be 1 to {MAX_MARKER_BYTES} bytes of hexadecimal",
             marker.at

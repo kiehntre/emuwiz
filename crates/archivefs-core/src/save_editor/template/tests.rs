@@ -2228,3 +2228,48 @@ fn real_dragon_warrior_journals_are_found_as_one_seeded_sum() {
         fs::write(out, &renamed).unwrap();
     }
 }
+
+#[test]
+fn required_bytes_that_are_not_ascii_hex_are_refused_not_a_panic() {
+    // "aéa" is four bytes long, so it passed the even-length check and then
+    // sliced inside the multi-byte letter.
+    for hex in ["aéa", "é0", "0x12", "+1", "zz"] {
+        let mut template = quest();
+        template.recognise.markers = vec![Marker {
+            at: 0,
+            hex: hex.into(),
+        }];
+        assert!(template.check().is_err(), "{hex:?} is refused");
+        assert!(
+            SaveDocument::open_with_template(vec![0; 64], &template, true).is_err(),
+            "{hex:?} is refused when opening"
+        );
+    }
+}
+
+#[test]
+fn a_template_never_takes_a_name_the_store_keeps_for_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TemplateStore::at(dir.path().join("save-templates"));
+    for name in ["Accepted", "Remembered"] {
+        let mut template = quest();
+        template.name = name.into();
+        let stored = store.save(&template, None).unwrap();
+        assert_ne!(stored.key, name.to_lowercase(), "{name} is kept elsewhere");
+        assert_eq!(stored.key, format!("{}-2", name.to_lowercase()));
+        // Kept templates are still listed and one can be accepted without
+        // overwriting it.
+        store.accept(&template).unwrap();
+        assert!(
+            store
+                .list()
+                .templates
+                .iter()
+                .any(|kept| kept.key == stored.key)
+        );
+        assert!(
+            store.save(&template, Some(&name.to_lowercase())).is_err(),
+            "the explicit-key path refuses it too"
+        );
+    }
+}

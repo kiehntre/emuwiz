@@ -230,6 +230,10 @@ impl TemplateStore {
                     } else {
                         format!("{base}-{attempt}")
                     };
+                    if is_reserved(&key) {
+                        attempt += 1;
+                        continue;
+                    }
                     match crate::atomic_text::create_new_private(&self.path(&key), text.as_bytes())
                     {
                         Ok(()) => break key,
@@ -410,8 +414,17 @@ fn read_text(path: &Path) -> Result<String, StoreError> {
     Ok(text)
 }
 
+/// The store's own bookkeeping files share its folder: a template may never
+/// take their names, or it would be overwritten and left out of the list.
+fn is_reserved(key: &str) -> bool {
+    [ACCEPTED, REMEMBERED]
+        .iter()
+        .any(|file| file.strip_suffix(".json") == Some(key))
+}
+
 fn is_key(key: &str) -> bool {
     !key.is_empty()
+        && !is_reserved(key)
         && key.len() <= 80
         && key
             .chars()

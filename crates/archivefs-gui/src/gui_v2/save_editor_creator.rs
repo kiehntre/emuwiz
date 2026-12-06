@@ -676,11 +676,11 @@ impl Creator {
         Ok(())
     }
 
-    fn save(&mut self, store: &TemplateStore) -> Result<Stored, String> {
-        let size = self.size().ok_or("add a copy of the save first")?;
-        let template = self.draft.template(size);
-        // With no checksum, edits are protected by none: only after a search
-        // that found none, or the person saying the game checks nothing.
+    /// What must hold before the draft is kept or opened on a save: with no
+    /// checksum, edits are protected by none, so only after a search that
+    /// found none, or the person saying the game checks nothing; and every
+    /// checksum must match every copy. Saving and opening share this.
+    fn check_draft(&self, template: &Template) -> Result<(), String> {
         if template.checksums.is_empty() && !self.searched_none && !self.no_sum_confirmed {
             return Err(
                 "This template has no checksum. Look for one in your copies or describe it by \
@@ -688,7 +688,6 @@ impl Creator {
                     .into(),
             );
         }
-        // Checked on your saves: every checksum must match every copy.
         for sum in &template.checksums {
             if let Some(index) = self
                 .copies
@@ -702,6 +701,13 @@ impl Creator {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn save(&mut self, store: &TemplateStore) -> Result<Stored, String> {
+        let size = self.size().ok_or("add a copy of the save first")?;
+        let template = self.draft.template(size);
+        self.check_draft(&template)?;
         let stored = store
             .save(&template, self.draft.key.as_deref())
             .map_err(|error| error.0)?;
@@ -1474,14 +1480,19 @@ fn draft(
         .clicked()
             && let (Some(path), Some(template)) = (newest, template)
         {
-            action = Some(Action::Open(
-                path.clone(),
-                Box::new(Stored {
-                    key: creator.draft.key.clone().unwrap_or_default(),
-                    path,
-                    template,
-                }),
-            ));
+            match creator.check_draft(&template) {
+                Ok(()) => {
+                    action = Some(Action::Open(
+                        path.clone(),
+                        Box::new(Stored {
+                            key: creator.draft.key.clone().unwrap_or_default(),
+                            path,
+                            template,
+                        }),
+                    ));
+                }
+                Err(why) => creator.message = Some((StatusTone::Blocked, why)),
+            }
         }
     });
     action
@@ -1576,6 +1587,22 @@ mod tests {
             creator.found_sums.is_none(),
             "no answer for copies that changed"
         );
+    }
+
+    #[test]
+    fn opening_a_draft_needs_the_same_checksum_answer_as_saving_it() {
+        // "Open the newest copy with it" skipped the no-checksum gate that
+        // saving applies; both now go through `check_draft`.
+        let mut creator = creator_with_copies();
+        let size = creator.size().unwrap();
+        let template = creator.draft.template(size);
+        let why = creator.check_draft(&template).unwrap_err();
+        assert!(why.contains("has no checksum"), "{why}");
+        creator.no_sum_confirmed = true;
+        assert!(creator.check_draft(&template).is_ok());
+        creator.no_sum_confirmed = false;
+        creator.searched_none = true;
+        assert!(creator.check_draft(&template).is_ok());
     }
 
     #[test]
