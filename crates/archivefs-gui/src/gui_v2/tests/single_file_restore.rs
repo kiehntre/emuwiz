@@ -663,3 +663,118 @@ fn nw2_b03_restore_or_undo_opened_during_the_write_is_recorded_as_needing_attent
     }
     assert_eq!(app.activity.failed(), 2);
 }
+
+/// Undo after the game was played since the restore (owner decision
+/// 2026-12-06): the page offers it by name with an explanation, never as the
+/// plain Undo; Cancel writes nothing; Confirm keeps the newer progress in a
+/// verified backup and puts back the save from before the restore.
+#[test]
+fn undo_after_play_is_explained_cancellable_and_keeps_the_newer_progress() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO-LATER").unwrap();
+    let mut app = world.app(&context);
+    prepare(&world, &mut app, &CLOSED);
+    let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
+        panic!("preview expected")
+    };
+    let outcome = sfr::run_with(
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-ONE");
+
+    // The game is played: the plain Undo is no longer offered, the explained
+    // one is.
+    std::fs::write(&world.save, b"PLAYED-AFTER-THE-RESTORE").unwrap();
+    let mut app = world.app(&context);
+    let strings = shown(&context, &mut app);
+    assert!(has(&strings, "Undo last restore\u{2026}"), "{strings:?}");
+    let record = &app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save];
+    assert!(record.undoable.is_none(), "the plain Undo would refuse");
+    let receipt = record.played_since.clone().expect("played-since receipt");
+
+    // Review step: what is replaced, and that the newer progress is kept first.
+    click(&context, &mut app, "Undo last restore\u{2026}");
+    let strings = shown(&context, &mut app);
+    for expected in [
+        "Undo this restore and replace the progress made since?",
+        "You have played this game since the restore",
+        "verified backup",
+        "Undo and keep my newer progress",
+        "Cancel",
+    ] {
+        assert!(has(&strings, expected), "missing {expected}: {strings:?}");
+    }
+    // Cancel writes nothing.
+    click(&context, &mut app, "Cancel");
+    assert!(matches!(app.saves_states.single_file.flow, Flow::Idle));
+    assert_eq!(
+        std::fs::read(&world.save).unwrap(),
+        b"PLAYED-AFTER-THE-RESTORE"
+    );
+
+    // A running emulator refuses, and nothing is changed or kept.
+    let backups_before = std::fs::read_dir(world.dirs().backup_root).unwrap().count();
+    let outcome = sfr::run_with(
+        Job::UndoKeepingNewer {
+            receipt: receipt.clone(),
+            target: Box::new(target.clone()),
+            dirs: world.dirs(),
+        },
+        &RUNNING,
+    );
+    let Outcome::UndoneKeepingNewer { result, .. } = outcome else {
+        unreachable!()
+    };
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read(&world.save).unwrap(),
+        b"PLAYED-AFTER-THE-RESTORE"
+    );
+    assert_eq!(
+        std::fs::read_dir(world.dirs().backup_root).unwrap().count(),
+        backups_before
+    );
+
+    // Confirmed with the emulator closed: the save from before the restore is
+    // back, and the newer progress is kept where the message says.
+    let outcome = sfr::run_with(
+        Job::UndoKeepingNewer {
+            receipt,
+            target: Box::new(target),
+            dirs: world.dirs(),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-TWO-LATER");
+    let strings = shown(&context, &mut app);
+    for expected in [
+        "Undo complete",
+        "progress you made since the restore is kept",
+    ] {
+        assert!(has(&strings, expected), "missing {expected}: {strings:?}");
+    }
+    let kept = std::fs::read_dir(world.dirs().backup_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("files").join("Synthetic.srm"))
+        .filter_map(|path| std::fs::read(path).ok())
+        .collect::<Vec<_>>();
+    assert!(
+        kept.iter()
+            .any(|bytes| bytes == b"PLAYED-AFTER-THE-RESTORE"),
+        "the newer progress is among the verified backups"
+    );
+    // Neither Undo is offered again for the undone restore.
+    world.reload_history(&mut app);
+    let record = &app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save];
+    assert!(record.undoable.is_none() && record.played_since.is_none());
+}

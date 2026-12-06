@@ -6,6 +6,7 @@ use crate::save_snapshots::{
     EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveSnapshotRequest,
     SaveTargetBinding, StateCompatibility, StateRestoreGate, create_snapshot,
     list_single_file_restore_receipts, undo_single_file_restore_gated,
+    undo_single_file_restore_keeping_newer,
 };
 use std::cell::Cell;
 use std::fs;
@@ -1145,4 +1146,138 @@ fn an_unknown_state_goes_back_only_with_try_restore_and_an_incompatible_one_neve
     assert_eq!(receipts.len(), 1);
     undo_single_file_guarded(&receipts[0], StateEmulator::RetroArch, &closed).unwrap();
     assert_eq!(fs::read(&state).unwrap(), b"state after");
+}
+
+/// The restore's Undo after the game was played (owner decision 2026-12-06):
+/// the plain Undo still refuses and changes nothing; the variant chosen by
+/// name first keeps the save as it is now, verified, then puts back the save
+/// from before the restore.
+fn played_after_restore(f: &Fixture, observer: &dyn QuiescenceProvider) -> SaveRestoreReceipt {
+    restore(f, observer).unwrap();
+    let receipt = first_receipt(f);
+    fs::write(&f.save, b"played further").unwrap();
+    receipt
+}
+
+fn keep(f: &Fixture) -> NewerProgressKeep {
+    NewerProgressKeep {
+        backup_root: f.dir.path().join("newer-progress"),
+        now_unix_seconds: 300,
+    }
+}
+
+#[test]
+fn undo_after_play_keeps_the_newer_progress_first_and_only_when_asked() {
+    let f = fixture();
+    let closed = proc(f.dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
+    let receipt = played_after_restore(&f, &closed);
+
+    // The plain Undo refuses and leaves everything as it was.
+    let plain = undo_single_file_guarded(&receipt, StateEmulator::RetroArch, &closed);
+    assert_eq!(refused(plain), SaveRestoreRefusal::DestinationChanged);
+    assert_eq!(fs::read(&f.save).unwrap(), b"played further");
+    assert!(!crate::save_snapshots::single_file_restore_undone(&receipt));
+    assert!(!keep(&f).backup_root.exists());
+
+    let done = undo_single_file_keeping_newer_guarded(
+        &receipt,
+        StateEmulator::RetroArch,
+        &closed,
+        &keep(&f),
+    )
+    .unwrap();
+    assert!(!done.opened_during_undo);
+    // The save from before the restore is back.
+    assert_eq!(fs::read(&f.save).unwrap(), b"newer progress");
+    assert!(crate::save_snapshots::single_file_restore_undone(&receipt));
+    // The progress made since the restore is kept, verified, byte for byte.
+    let kept = done.newer_progress_kept.expect("newer progress kept");
+    assert!(kept.starts_with(keep(&f).backup_root));
+    assert_eq!(
+        fs::read(kept.join("files").join("game.srm")).unwrap(),
+        b"played further"
+    );
+}
+
+#[test]
+fn undo_after_play_changes_nothing_while_retroarch_runs() {
+    let f = fixture();
+    let closed = proc(f.dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
+    let receipt = played_after_restore(&f, &closed);
+    let running = proc(
+        f.dir.path(),
+        "running",
+        &[("11", "retroarch", b"/usr/bin/retroarch\0")],
+    );
+    let result = undo_single_file_keeping_newer_guarded(
+        &receipt,
+        StateEmulator::RetroArch,
+        &running,
+        &keep(&f),
+    );
+    assert_eq!(refused(result), SaveRestoreRefusal::EmulatorRunning);
+    assert_eq!(fs::read(&f.save).unwrap(), b"played further");
+    assert!(!crate::save_snapshots::single_file_restore_undone(&receipt));
+    assert!(!keep(&f).backup_root.exists());
+}
+
+#[test]
+fn undo_after_play_changes_nothing_when_the_newer_progress_cannot_be_kept() {
+    let f = fixture();
+    let closed = proc(f.dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
+    let receipt = played_after_restore(&f, &closed);
+    // A file where the backup folder must be: nothing can be kept there.
+    let blocked = f.dir.path().join("blocked");
+    fs::write(&blocked, b"not a folder").unwrap();
+    let keep = NewerProgressKeep {
+        backup_root: blocked.join("inside"),
+        now_unix_seconds: 300,
+    };
+    let result =
+        undo_single_file_keeping_newer_guarded(&receipt, StateEmulator::RetroArch, &closed, &keep);
+    assert_eq!(refused(result), SaveRestoreRefusal::BackupFailed);
+    assert_eq!(fs::read(&f.save).unwrap(), b"played further");
+    assert!(!crate::save_snapshots::single_file_restore_undone(&receipt));
+}
+
+/// Bytes that appear after the newer progress was kept were never kept, so
+/// they are never overwritten.
+#[test]
+fn undo_after_play_never_overwrites_bytes_written_after_they_were_kept() {
+    let f = fixture();
+    let closed = proc(f.dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
+    let receipt = played_after_restore(&f, &closed);
+    let save = f.save.clone();
+    let result = undo_single_file_restore_keeping_newer(
+        &receipt,
+        SaveQuiescenceRequirement::ConfirmedClosed,
+        &|| {
+            fs::write(&save, b"written just now").unwrap();
+            true
+        },
+        &keep(&f),
+    );
+    assert_eq!(refused(result), SaveRestoreRefusal::DestinationChanged);
+    assert_eq!(fs::read(&f.save).unwrap(), b"written just now");
+    assert!(undo_stages(&f, &receipt).is_empty());
+}
+
+/// A restore whose save was not played since is undone exactly as before,
+/// and nothing is kept (there is nothing newer).
+#[test]
+fn the_keeping_variant_is_the_plain_undo_when_the_save_was_not_played() {
+    let f = fixture();
+    let closed = proc(f.dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
+    restore(&f, &closed).unwrap();
+    let receipt = first_receipt(&f);
+    let done = undo_single_file_keeping_newer_guarded(
+        &receipt,
+        StateEmulator::RetroArch,
+        &closed,
+        &keep(&f),
+    )
+    .unwrap();
+    assert_eq!(done.newer_progress_kept, None);
+    assert_eq!(fs::read(&f.save).unwrap(), b"newer progress");
+    assert!(!keep(&f).backup_root.exists());
 }

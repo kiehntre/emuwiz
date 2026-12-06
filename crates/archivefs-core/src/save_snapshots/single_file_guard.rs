@@ -24,16 +24,17 @@
 //! Process names are only ever used to refuse. A missing name never clears.
 
 use super::{
-    SaveQuiescenceRequirement, SaveRestoreApplyOptions, SaveRestoreError, SaveRestorePreflight,
-    SaveRestoreReceipt, SaveRestoreRefusal, SaveRestoreResult, SaveSnapshot, StateRestoreGate,
-    apply_single_file_restore_gated, apply_state_restore_gated,
+    NewerProgressKeep, SaveQuiescenceRequirement, SaveRestoreApplyOptions, SaveRestoreError,
+    SaveRestorePreflight, SaveRestoreReceipt, SaveRestoreRefusal, SaveRestoreResult, SaveSnapshot,
+    StateRestoreGate, apply_single_file_restore_gated, apply_state_restore_gated,
     build_single_file_restore_preflight, build_state_restore_preflight, history::closure_binding,
     history::snapshot_closure_supported, undo_single_file_restore_gated,
+    undo_single_file_restore_keeping_newer,
 };
 use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
 use crate::persistent_state_inventory::StateEmulator;
 use crate::save_snapshots::tree_restore::safety::{EmulatorQuiescence, QuiescenceProvider};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 pub struct GuardedRestore {
@@ -45,6 +46,16 @@ pub struct GuardedRestore {
 #[derive(Debug)]
 pub struct GuardedUndo {
     pub opened_during_undo: bool,
+}
+
+/// An Undo of a restore whose save was played since (see
+/// [`undo_single_file_keeping_newer_guarded`]).
+#[derive(Debug)]
+pub struct GuardedUndoKeepingNewer {
+    pub opened_during_undo: bool,
+    /// Where the save as it was before the Undo was kept, verified; `None`
+    /// when the save still held the restore's bytes.
+    pub newer_progress_kept: Option<PathBuf>,
 }
 
 fn requirement(state: EmulatorQuiescence) -> SaveQuiescenceRequirement {
@@ -257,6 +268,29 @@ pub fn undo_single_file_guarded(
     undo_single_file_restore_gated(receipt, window.before, &|| window.still_closed())?;
     Ok(GuardedUndo {
         opened_during_undo: !window.closed_after_write(),
+    })
+}
+
+/// Undo a restore whose save was played since, only because the person chose
+/// it by name: the save as it is now is first kept (verified) in
+/// `keep.backup_root`, then the save from before the restore is put back, under
+/// the same proof of closure as [`undo_single_file_guarded`].
+pub fn undo_single_file_keeping_newer_guarded(
+    receipt: &SaveRestoreReceipt,
+    emulator: StateEmulator,
+    observer: &dyn QuiescenceProvider,
+    keep: &NewerProgressKeep,
+) -> Result<GuardedUndoKeepingNewer, SaveRestoreError> {
+    let window = Window::open(emulator, &receipt.target_binding.target_path, observer);
+    let newer_progress_kept = undo_single_file_restore_keeping_newer(
+        receipt,
+        window.before,
+        &|| window.still_closed(),
+        keep,
+    )?;
+    Ok(GuardedUndoKeepingNewer {
+        opened_during_undo: !window.closed_after_write(),
+        newer_progress_kept,
     })
 }
 
