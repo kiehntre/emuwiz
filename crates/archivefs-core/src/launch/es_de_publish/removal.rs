@@ -891,7 +891,7 @@ pub fn es_de_profile_gamelists(
         ));
     }
     let folder = PathBuf::from(&folder.display);
-    if !mounted_as_configured(&folder) {
+    if !mounted_as_configured_resolved(&folder) {
         return Err(conflict(
             &folder,
             "is on storage that is configured to be mounted but is not mounted now",
@@ -1036,8 +1036,18 @@ pub fn es_de_profile_gamelists(
 /// A folder that is a configured mount point, or lies below one, that is not
 /// mounted now does not count either, even if leftover files are in it.
 fn storage_is_there(parent: &Path) -> bool {
-    mounted_as_configured(parent)
+    mounted_as_configured_resolved(parent)
         && fs::read_dir(parent).is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
+}
+
+/// [`mounted_as_configured`] for `path` as written and, when it exists, for
+/// where its links lead: a folder that is a link onto an unmounted drive
+/// is on that drive (review of #779).
+fn mounted_as_configured_resolved(path: &Path) -> bool {
+    mounted_as_configured(path)
+        && fs::canonicalize(path)
+            .ok()
+            .is_none_or(|real| mounted_as_configured(&real))
 }
 
 /// False when `path` is, or lies below, a mount point configured in
@@ -1969,7 +1979,16 @@ mod tests {
         let (kept, unreadable) = with_companions([sheet.clone()].into(), &candidates, &reader);
         assert!(kept.contains(&track));
         assert_eq!(unreadable.len(), 1);
-        assert!(prober.stuck() <= MAX_PER_MOUNT);
+        // The sheet is in another folder than the list. Where the mount
+        // table cannot place a path, each folder has its own budget (the
+        // shared reader's `budget_of`), so the list's folder still holds at
+        // most MAX_PER_MOUNT and the sheet's exactly the one reader just
+        // started: `stuck()` counts both budgets together.
+        assert!(
+            prober.stuck() <= MAX_PER_MOUNT + 1,
+            "{} readers",
+            prober.stuck()
+        );
 
         // The storage answers: the waiting readers end and are let go...
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);

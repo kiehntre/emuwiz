@@ -2230,6 +2230,42 @@ fn an_unmounted_mount_point_with_leftover_files_is_not_storage_that_is_there() {
 }
 
 #[test]
+fn an_es_de_folder_linked_onto_an_unmounted_drive_is_not_storage_that_is_there() {
+    let dir = tempdir().unwrap();
+    let drive = dir.path().join("drive");
+    // Leftover lists on the bare mount point of a drive that is not mounted.
+    std::fs::create_dir_all(drive.join("ES-DE/gamelists/psx")).unwrap();
+    std::fs::write(
+        drive.join("ES-DE/gamelists/psx/gamelist.xml"),
+        "<gameList></gameList>",
+    )
+    .unwrap();
+    // ES-DE's home is a link to the folder on that drive.
+    let home = dir.path().join("ES-DE");
+    std::os::unix::fs::symlink(drive.join("ES-DE"), &home).unwrap();
+    let profile = profile_with_psx_system(&home);
+    let error = with_mount_table(&[&drive], &[], || es_de_profile_gamelists(&profile))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not mounted now"), "{error}");
+    // Mounted: the same lists are checked as usual.
+    let lists =
+        with_mount_table(&[&drive], &[&drive], || es_de_profile_gamelists(&profile)).unwrap();
+    assert!(
+        lists
+            .iter()
+            .any(|(path, _)| path.ends_with("psx/gamelist.xml"))
+    );
+
+    // A missing gamelists folder under a linked home on that drive proves
+    // nothing either while the drive is not mounted.
+    std::fs::remove_dir_all(drive.join("ES-DE/gamelists")).unwrap();
+    std::fs::write(drive.join("ES-DE/leftover.txt"), "x").unwrap();
+    assert!(with_mount_table(&[&drive], &[], || es_de_profile_gamelists(&profile)).is_err());
+    assert!(with_mount_table(&[&drive], &[&drive], || es_de_profile_gamelists(&profile)).is_ok());
+}
+
+#[test]
 fn the_mount_table_reader_fails_closed_and_reads_escaped_paths() {
     use super::removal::mounted_as_configured_in;
     let target = PathBuf::from("/media/My Drive");
