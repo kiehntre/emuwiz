@@ -156,7 +156,7 @@ pub struct Caprice32Profile {
     pub id: String,
     pub executable: PathBuf,
     pub machine: Caprice32Machine,
-    /// Must be EXACTLY `isolated_config_seed(machine)`. Live user config is
+    /// Must be EXACTLY `isolated_config_seed(machine, <exe dir>/rom)`. Live user config is
     /// never imported or overwritten.
     pub isolated_seed: PathBuf,
     /// Explicit consent: the system ROMs in `<exe dir>/rom/` are present and
@@ -241,14 +241,19 @@ const DISC_ROM: &str = "amsdos.rom";
 
 /// The only seed accepted by the adapter (an INI file, as Caprice32 parses it).
 /// Every default-writable location is redirected to the workspace's `state/`;
-/// the paths are relative because the process runs in the workspace. The disc
-/// ROM is configured only for the models whose hash-bound ROM set includes it.
-pub fn isolated_config_seed(machine: Caprice32Machine) -> String {
+/// the paths are relative because the process runs in the workspace.
+/// `rom_path` names `rom_directory`, the folder whose ROMs [`FirmwareBinding`]
+/// hash-binds: without it Caprice32 loads ROMs from the folder compiled into
+/// its build (#776 acceptance: an unrelated install folder, or none at all).
+/// The disc ROM is configured only for the models whose hash-bound ROM set
+/// includes it.
+pub fn isolated_config_seed(machine: Caprice32Machine, rom_directory: &Path) -> String {
     let disc_rom = if machine.has_disc_rom() {
-        format!("[rom]\nslot07={DISC_ROM}\n")
+        format!("slot07={DISC_ROM}\n")
     } else {
         String::new()
     };
+    let rom_path = rom_directory.display();
     format!(
         "# EmuWiz Caprice32 disposable profile V3\n\
          [system]\n\
@@ -261,6 +266,8 @@ pub fn isolated_config_seed(machine: Caprice32Machine) -> String {
          tape_path=state/\n\
          printer_file=state/printer.dat\n\
          sdump_dir=state\n\
+         [rom]\n\
+         rom_path={rom_path}\n\
          {disc_rom}",
         machine.model_value()
     )
@@ -279,9 +286,20 @@ fn executable_binding(path: &Path) -> Result<ExecutableBinding, Caprice32Error> 
     })
 }
 
-/// Hash-bound system ROMs from the default `rom_path` (`<exe dir>/rom/`).
+/// The folder Caprice32's system ROMs are bound from (`<exe dir>/rom`), the
+/// one the disposable profile names as `rom_path`. `None` when the path
+/// cannot be written as one line of Caprice32's configuration.
+pub fn firmware_directory(executable: &Path) -> Option<PathBuf> {
+    let directory = executable.parent()?.join("rom");
+    let text = directory.to_str()?;
+    (directory.is_absolute() && !text.chars().any(char::is_control)).then_some(directory)
+}
+
+/// Hash-bound system ROMs from [`firmware_directory`], which the disposable
+/// profile names as `rom_path`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirmwareBinding {
+    directory: PathBuf,
     roms: Vec<(PathBuf, [u8; 32], u64)>,
 }
 
@@ -289,10 +307,7 @@ impl FirmwareBinding {
     /// `Missing` unless every ROM this model loads is a regular, non-symlink
     /// file next to the executable. Never `Verified`: no trust catalogue.
     pub fn capture(executable: &Path, machine: Caprice32Machine) -> Result<Self, Caprice32Error> {
-        let directory = executable
-            .parent()
-            .ok_or(Caprice32Error::FirmwareMissing)?
-            .join("rom");
+        let directory = firmware_directory(executable).ok_or(Caprice32Error::FirmwareMissing)?;
         let mut roms = Vec::new();
         for name in machine.required_roms() {
             let path = directory.join(name);
@@ -314,7 +329,12 @@ impl FirmwareBinding {
                 .read_to_end(&mut bytes)?;
             roms.push((path, Sha256::digest(&bytes).into(), bytes.len() as u64));
         }
-        Ok(Self { roms })
+        Ok(Self { directory, roms })
+    }
+
+    /// The folder the ROMs were bound from.
+    pub fn directory(&self) -> &Path {
+        &self.directory
     }
 
     pub fn readiness(&self) -> FirmwareReadiness {
@@ -490,7 +510,7 @@ pub fn plan_caprice32(
     if !profile.accept_present_unverified_roms {
         return Err(Caprice32Error::FirmwareNeedsAcknowledgement);
     }
-    let seed = isolated_config_seed(profile.machine);
+    let seed = isolated_config_seed(profile.machine, firmware.directory());
     let members = [member(
         &media.path,
         MediaRole::PrimaryMedia,

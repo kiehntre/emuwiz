@@ -348,6 +348,48 @@ fn a_saved_profile_naming_its_kickstart_by_file_name_finds_it_in_amiberrys_roms_
     }
 }
 
+/// #773 review follow-up: a bare Kickstart name in a saved profile never
+/// leaves Amiberry's ROMs folder or binds anything but a plain file there:
+/// a symlink in ROMs/ is not followed, a bare ".." is not a file name, and a
+/// name with a tab in it is refused, each even when the target exists.
+#[test]
+fn a_saved_profiles_kickstart_name_cannot_leave_the_roms_folder() {
+    let lab = lab();
+    let amiberry = lab.base.join("home/Amiberry");
+    let roms = amiberry.join("ROMs");
+    fs::create_dir_all(&roms).unwrap();
+    let saved = amiberry.join("Configurations/MyA500.uae");
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    let review = |value: &str| {
+        fs::write(
+            &saved,
+            format!("chipset_compatible=A500\nkickstart_rom_file={value}\n"),
+        )
+        .unwrap();
+        lab.review(&saved)
+    };
+
+    std::os::unix::fs::symlink(&lab.rom, roms.join("linked.A500")).unwrap();
+    let linked = review("linked.A500");
+    assert!(linked.is_err(), "a symlink in ROMs/ was followed");
+
+    let parent = review("..").unwrap_err();
+    assert!(
+        parent.reason().contains("absolute literal path"),
+        "{}",
+        parent.reason()
+    );
+
+    fs::copy(&lab.rom, roms.join("kick\t34005.A500")).unwrap();
+    let tab = review("kick\t34005.A500");
+    assert!(tab.is_err(), "a name with a tab was bound");
+
+    // The same folder still binds a plain name (the refusals above are
+    // about the names, not the folder).
+    fs::copy(&lab.rom, roms.join("kick34005.A500")).unwrap();
+    assert!(review("kick34005.A500").is_ok());
+}
+
 #[test]
 fn a_kickstart_step_is_reported_when_no_profile_can_run() {
     let lab = lab();

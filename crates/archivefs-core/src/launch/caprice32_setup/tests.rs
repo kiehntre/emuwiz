@@ -349,22 +349,45 @@ fn rom_consent_is_explicit_and_bound_to_the_accepted_bytes() {
 #[test]
 fn the_seed_is_exact_repaired_when_edited_and_never_made_through_a_link() {
     let f = Fixture::new("exit 0");
-    let seed = ensure_isolated_seed(&f.paths.seed_directory, Caprice32Machine::Cpc464).unwrap();
+    let seed = ensure_isolated_seed(
+        &f.paths.seed_directory,
+        Caprice32Machine::Cpc464,
+        &f.program,
+    )
+    .unwrap();
     assert_eq!(
         std::fs::read_to_string(&seed).unwrap(),
-        isolated_config_seed(Caprice32Machine::Cpc464)
+        isolated_config_seed(
+            Caprice32Machine::Cpc464,
+            &f.program.parent().unwrap().join("rom")
+        )
     );
     std::fs::write(&seed, "[system]\nmodel=2\n").unwrap();
-    ensure_isolated_seed(&f.paths.seed_directory, Caprice32Machine::Cpc464).unwrap();
+    ensure_isolated_seed(
+        &f.paths.seed_directory,
+        Caprice32Machine::Cpc464,
+        &f.program,
+    )
+    .unwrap();
     assert_eq!(
         std::fs::read_to_string(&seed).unwrap(),
-        isolated_config_seed(Caprice32Machine::Cpc464)
+        isolated_config_seed(
+            Caprice32Machine::Cpc464,
+            &f.program.parent().unwrap().join("rom")
+        )
     );
     let elsewhere = f.root().join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
     let link = f.root().join("linked");
     symlink(&elsewhere, &link).unwrap();
-    assert!(ensure_isolated_seed(&link.join("caprice32"), Caprice32Machine::Cpc6128).is_err());
+    assert!(
+        ensure_isolated_seed(
+            &link.join("caprice32"),
+            Caprice32Machine::Cpc6128,
+            &f.program
+        )
+        .is_err()
+    );
     assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
 }
 

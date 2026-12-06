@@ -49,7 +49,11 @@ impl Fixture {
         let path = temp.path().join(file_name);
         std::fs::write(&path, &bytes).unwrap();
         let seed = temp.path().join("seed.cfg");
-        std::fs::write(&seed, isolated_config_seed(Caprice32Machine::Cpc6128)).unwrap();
+        std::fs::write(
+            &seed,
+            isolated_config_seed(Caprice32Machine::Cpc6128, &install.join("rom")),
+        )
+        .unwrap();
         let media = Caprice32Media {
             path,
             format,
@@ -112,22 +116,63 @@ fn wait(process: &mut SandboxedProcess) -> &super::super::process_spawn::Process
 #[test]
 fn the_seed_loads_the_disc_rom_and_waits_for_boot_before_autostart() {
     for machine in [Caprice32Machine::Cpc6128, Caprice32Machine::Cpc664] {
-        let seed = isolated_config_seed(machine);
-        assert!(seed.contains("[rom]\nslot07=amsdos.rom\n"), "{seed}");
+        let seed = isolated_config_seed(machine, Path::new("/opt/cap32/rom"));
+        assert!(seed.contains("\nslot07=amsdos.rom\n"), "{seed}");
         assert!(seed.contains("\nboot_time=42\n"), "{seed}");
     }
     // The 464 set binds no disc ROM, so none is configured for it.
-    let seed = isolated_config_seed(Caprice32Machine::Cpc464);
+    let seed = isolated_config_seed(Caprice32Machine::Cpc464, Path::new("/opt/cap32/rom"));
     assert!(!seed.contains("amsdos"), "{seed}");
     assert!(seed.contains("\nboot_time=42\n"), "{seed}");
 }
 
+/// #776 acceptance (code from #773): the disposable profile never named
+/// `rom_path`, so Caprice32 loaded ROMs from the folder compiled into its
+/// build, not the hash-bound ones (and failed with exit 255 where that
+/// folder did not exist). The session's configuration must name exactly the
+/// folder whose ROMs were bound.
+#[test]
+fn the_session_configuration_names_the_hash_bound_rom_folder() {
+    let f = Fixture::new(Caprice32MediaFormat::Dsk);
+    let plan = f.plan();
+    let bound = f.profile.executable.parent().unwrap().join("rom");
+    assert!(
+        plan.firmware
+            .paths()
+            .all(|rom| rom.parent() == Some(bound.as_path()))
+    );
+    let prepared = plan.prepare(&f.manager, &f.profile, &f.media).unwrap();
+    let config =
+        std::fs::read_to_string(prepared.workspace_path().join("config/caprice32.cfg")).unwrap();
+    let rom_section = config
+        .split_once("\n[rom]\n")
+        .map(|(_, rest)| rest.split("\n[").next().unwrap().to_string())
+        .unwrap_or_else(|| panic!("no [rom] section: {config}"));
+    assert!(
+        rom_section
+            .lines()
+            .any(|line| line == format!("rom_path={}", bound.display())),
+        "{config}"
+    );
+    assert!(
+        rom_section.lines().any(|line| line == "slot07=amsdos.rom"),
+        "{config}"
+    );
+    assert_eq!(config.matches("[rom]").count(), 1, "{config}");
+}
+
 #[test]
 fn the_seed_is_valid_ini_with_an_integer_model_and_every_writable_path_redirected() {
-    let seed = isolated_config_seed(Caprice32Machine::Cpc6128);
+    let seed = isolated_config_seed(Caprice32Machine::Cpc6128, Path::new("/opt/cap32/rom"));
     assert!(seed.contains("[system]\nmodel=2\n"));
-    assert!(isolated_config_seed(Caprice32Machine::Cpc464).contains("model=0\n"));
-    assert!(isolated_config_seed(Caprice32Machine::Cpc664).contains("model=1\n"));
+    assert!(
+        isolated_config_seed(Caprice32Machine::Cpc464, Path::new("/opt/cap32/rom"))
+            .contains("model=0\n")
+    );
+    assert!(
+        isolated_config_seed(Caprice32Machine::Cpc664, Path::new("/opt/cap32/rom"))
+            .contains("model=1\n")
+    );
     // Every location Caprice32 writes by default (all under the executable
     // directory) is named, and none is absolute.
     for key in [
@@ -144,7 +189,13 @@ fn the_seed_is_valid_ini_with_an_integer_model_and_every_writable_path_redirecte
             .unwrap_or_else(|| panic!("{key} missing"));
         assert!(line.contains("=state"), "{line}");
     }
-    assert!(!seed.contains("=/"));
+    // Only the bound ROM folder is absolute.
+    assert!(
+        seed.lines()
+            .filter(|line| line.contains("=/"))
+            .eq(["rom_path=/opt/cap32/rom"]),
+        "{seed}"
+    );
     // Not the invented dotted/string syntax of the earlier prototype.
     assert!(!seed.contains("system.model"));
 }

@@ -237,7 +237,8 @@ fn kickstart_path(
         .unwrap_or_default();
     let bare = !raw.is_empty()
         && !matches!(raw, "." | "..")
-        && !raw.contains(['/', '"', '\\', ',', '$', '%', '~', ':', '\0']);
+        && !raw.contains(['/', '"', '\\', ',', '$', '%', '~', ':', '\0'])
+        && !raw.chars().any(char::is_control);
     let roms = profile
         .parent()
         .filter(|folder| {
