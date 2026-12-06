@@ -63,6 +63,8 @@ pub struct PlannedLinkChange {
     pub stored_target: PathBuf,
     pub new_target: Option<PathBuf>,
     pub held_as: PathBuf,
+    /// The library folder the link is in; a part never mixes folders.
+    pub root: PathBuf,
 }
 
 /// A read-only, validated plan. Nothing is changed by planning.
@@ -91,6 +93,13 @@ pub struct LinkRepairReceipt {
     /// starts, so a run that is killed part-way is undone completely.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unfinished: bool,
+    /// The repair was stopped by the person before every link was done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    /// When the repair started (seconds since 1970); 0 in receipts written
+    /// before this was recorded.
+    #[serde(default)]
+    pub started_unix: u64,
 }
 
 /// One part's two Undo records: the hold, and the placing of new links.
@@ -193,11 +202,19 @@ fn validate(root: &Path, change: &LinkChange, id: &str) -> Result<PlannedLinkCha
         stored_target,
         new_target: change.new_target.clone(),
         held_as,
+        root: root.to_path_buf(),
     })
 }
 
 /// Validates the requested changes under `source_root` (read-only).
 pub fn plan_link_changes(source_root: &Path, changes: &[LinkChange]) -> LinkRepairPlan {
+    plan_link_changes_in(&[source_root.to_path_buf()], changes)
+}
+
+/// [`plan_link_changes`] for links in any of several library folders: each
+/// link is checked against the innermost folder that holds it, and a link
+/// outside all of them is refused.
+pub fn plan_link_changes_in(source_roots: &[PathBuf], changes: &[LinkChange]) -> LinkRepairPlan {
     let id = short_id();
     let mut planned = Vec::new();
     let mut refused = Vec::new();
@@ -207,13 +224,26 @@ pub fn plan_link_changes(source_root: &Path, changes: &[LinkChange]) -> LinkRepa
             refused.push((change.link.clone(), "requested twice".into()));
             continue;
         }
+        let Some(source_root) = source_roots
+            .iter()
+            .filter(|root| change.link.starts_with(root))
+            .max_by_key(|root| root.components().count())
+        else {
+            refused.push((
+                change.link.clone(),
+                "the link is outside the library folders".into(),
+            ));
+            continue;
+        };
         match validate(source_root, change, &id) {
             Ok(change) => planned.push(change),
             Err(why) => refused.push((change.link.clone(), why)),
         }
     }
+    // Links of one folder together, so a part never mixes folders.
+    planned.sort_by(|a, b| a.root.cmp(&b.root));
     LinkRepairPlan {
-        source_root: source_root.to_path_buf(),
+        source_root: source_roots.first().cloned().unwrap_or_default(),
         changes: planned,
         refused,
     }
@@ -341,8 +371,83 @@ fn apply_in_parts(
     cancel: &AtomicBool,
     links_per_part: usize,
 ) -> Result<LinkRepairReceipt, String> {
+    apply_parts(
+        plan,
+        journal_dir,
+        cancel,
+        links_per_part,
+        PartFailure::PutEverythingBack,
+        &mut |_, _| {},
+    )
+    .map(|outcome| outcome.receipt.expect("whole plan applied"))
+}
+
+/// What a stopped or failed part does to the parts before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartFailure {
+    /// The plan is applied whole or not at all.
+    PutEverythingBack,
+    /// Finished parts stay (and stay undoable from the receipt); the rest
+    /// of the plan is not attempted.
+    KeepFinishedParts,
+}
+
+/// What [`repair_links`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LinkRepairOutcome {
+    /// Names every record written; `None` when nothing was changed.
+    pub receipt: Option<LinkRepairReceipt>,
+    pub repaired: Vec<PathBuf>,
+    /// Links of the part that failed (put back as they were), with why.
+    pub failed: Vec<(PathBuf, String)>,
+    /// Links not attempted because the repair was stopped or a part failed.
+    pub not_attempted: Vec<PathBuf>,
+    /// Stopped by the user.
+    pub stopped: bool,
+}
+
+/// Applies a plan for the library repair page: in parts, telling `progress`
+/// (links done, links in the plan) as each part finishes. Stopping (through
+/// `cancel`) or a failing part keeps the finished parts, which one Undo of
+/// the receipt puts back; the failed part's own links are back as they were.
+pub fn repair_links(
+    plan: &LinkRepairPlan,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<LinkRepairOutcome, String> {
+    if plan.changes.is_empty() {
+        return Err("nothing to change".into());
+    }
+    apply_parts(
+        plan,
+        journal_dir,
+        cancel,
+        LINKS_PER_PART,
+        PartFailure::KeepFinishedParts,
+        progress,
+    )
+}
+
+fn apply_parts(
+    plan: &LinkRepairPlan,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    links_per_part: usize,
+    on_failure: PartFailure,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<LinkRepairOutcome, String> {
+    let total = plan.changes.len();
+    let parts: Vec<&[PlannedLinkChange]> = plan
+        .changes
+        .chunk_by(|a, b| a.root == b.root)
+        .flat_map(|folder| folder.chunks(links_per_part))
+        .collect();
+    let mut outcome = LinkRepairOutcome::default();
     let mut receipt: Option<LinkRepairReceipt> = None;
-    for part in plan.changes.chunks(links_per_part) {
+    progress(0, total);
+    for (number, part) in parts.iter().enumerate() {
+        let part = *part;
         let mut begun = false;
         // Called before each of the part's two records is first written: the
         // receipt names the record before anything can have changed.
@@ -359,6 +464,8 @@ fn apply_in_parts(
                         changed: 0,
                         more: Vec::new(),
                         unfinished: true,
+                        stopped: false,
+                        started_unix: now_unix(),
                     });
                 }
                 (Some(receipt), false) => {
@@ -376,13 +483,44 @@ fn apply_in_parts(
         let applied = if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             Err("stopped".to_string())
         } else {
-            apply_part(&plan.source_root, part, journal_dir, cancel, &mut started)
+            apply_part(&part[0].root, part, journal_dir, cancel, &mut started)
         };
+        if let (Err(why), PartFailure::KeepFinishedParts) = (&applied, on_failure) {
+            // This part's own links are back as they were (or its records
+            // say what is left, and Undo finishes them).
+            let stopped = cancel.load(std::sync::atomic::Ordering::SeqCst);
+            if let Some(receipt) = &mut receipt {
+                if !begun {
+                    receipt.unfinished = false;
+                }
+                receipt.stopped = stopped;
+                write_receipt(journal_dir, receipt)?;
+            }
+            for change in part {
+                if stopped {
+                    outcome.not_attempted.push(change.link.clone());
+                } else {
+                    outcome.failed.push((change.link.clone(), why.clone()));
+                }
+            }
+            outcome.not_attempted.extend(
+                parts[number + 1..]
+                    .iter()
+                    .flat_map(|rest| rest.iter().map(|change| change.link.clone())),
+            );
+            outcome.stopped = stopped;
+            outcome.receipt = receipt.filter(|receipt| receipt.changed > 0 || receipt.unfinished);
+            return Ok(outcome);
+        }
         match (applied, &mut receipt) {
             (Ok(()), Some(receipt)) => {
                 receipt.changed += part.len();
                 receipt.unfinished = false;
                 write_receipt(journal_dir, receipt)?;
+                outcome
+                    .repaired
+                    .extend(part.iter().map(|change| change.link.clone()));
+                progress(outcome.repaired.len(), total);
             }
             (Ok(()), None) => return Err("a part was applied without its receipt".into()),
             (Err(why), None) => return Err(why),
@@ -401,7 +539,8 @@ fn apply_in_parts(
             }
         }
     }
-    receipt.ok_or_else(|| "nothing to change".to_string())
+    outcome.receipt = Some(receipt.ok_or_else(|| "nothing to change".to_string())?);
+    Ok(outcome)
 }
 
 /// Writes (or replaces) the receipt: staged beside it, then renamed over.
@@ -568,10 +707,25 @@ fn load(journal_dir: &Path, id: &str) -> Result<RenameTransaction, String> {
 /// (only while each is still the very link that was put there) and removes
 /// them, then puts the held links back.
 pub fn undo_link_changes(receipt: &LinkRepairReceipt, journal_dir: &Path) -> Result<(), String> {
+    undo_link_changes_with(receipt, journal_dir, &mut |_, _| {})
+}
+
+/// [`undo_link_changes`], telling `progress` (parts undone, parts) as each
+/// part is put back.
+pub fn undo_link_changes_with(
+    receipt: &LinkRepairReceipt,
+    journal_dir: &Path,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(), String> {
     // The parts in reverse order of applying, the first part last.
     let parts = receipt.parts();
     let last = parts.len() - 1;
-    for (number, (hold, create)) in parts.into_iter().enumerate().rev() {
+    let total = parts.len();
+    progress(0, total);
+    for (undone, (number, (hold, create))) in parts.into_iter().enumerate().rev().enumerate() {
+        if undone > 0 {
+            progress(undone, total);
+        }
         // Only the part that was being applied when the receipt was written
         // may have a record that was never written or never started.
         let unfinished = receipt.unfinished && number == last;
@@ -589,7 +743,131 @@ pub fn undo_link_changes(receipt: &LinkRepairReceipt, journal_dir: &Path) -> Res
     // A receipt whose replacement was being staged when the run stopped.
     let staged = receipt_path(journal_dir, &receipt.hold_transaction).with_extension("json.new");
     let _ = std::fs::remove_file(staged);
+    progress(total, total);
     Ok(())
+}
+
+/// The suffix a receipt is renamed to once its repair has been undone.
+const UNDONE_SUFFIX: &str = ".undone.json";
+
+/// Undoes the repair whose receipt is at `path`, then renames the receipt
+/// to `….undone.json` so it is no longer offered for Undo. Undoing again is
+/// harmless, so a failure leaves the receipt where it is.
+pub fn undo_link_repair(
+    path: &Path,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<LinkRepairReceipt, String> {
+    // One Undo at a time in this EmuWiz, from whichever screen it is asked:
+    // the second one finds the receipt already marked undone.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _held = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let is_undone = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(UNDONE_SUFFIX));
+    if is_undone || std::fs::symlink_metadata(path).is_err() {
+        return Err("this link repair has already been undone".into());
+    }
+    let receipt = read_link_repair_receipt(path)?;
+    let journal_dir = path.parent().ok_or("the receipt has no folder")?;
+    undo_link_changes_with(&receipt, journal_dir, progress)?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".json"))
+        .ok_or("the receipt name is not valid")?;
+    std::fs::rename(path, journal_dir.join(format!("{name}{UNDONE_SUFFIX}")))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(receipt)
+}
+
+/// The newest repair in `journal_dir` that has not been undone: its
+/// receipt's path and the receipt.
+pub fn latest_link_repair(journal_dir: &Path) -> Option<(PathBuf, LinkRepairReceipt)> {
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(journal_dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("link-repair-")
+            || !name.ends_with(".json")
+            || name.ends_with(UNDONE_SUFFIX)
+        {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
+            newest = Some((modified, entry.path()));
+        }
+    }
+    let (_, path) = newest?;
+    let receipt = read_link_repair_receipt(&path).ok()?;
+    Some((path, receipt))
+}
+
+/// One link repair as History lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRepairRecord {
+    /// The receipt (renamed `….undone.json` once undone).
+    pub path: PathBuf,
+    pub receipt: LinkRepairReceipt,
+    /// When it started: the receipt's own time, or for an older receipt the
+    /// time its file was last written.
+    pub started_unix: u64,
+    pub undone: bool,
+}
+
+impl LinkRepairRecord {
+    /// Whether Undo is still offered.
+    pub fn can_undo(&self) -> bool {
+        !self.undone
+    }
+}
+
+/// Every link repair in `journal_dir`, newest first.
+pub fn link_repair_records(journal_dir: &Path) -> Vec<LinkRepairRecord> {
+    let Ok(entries) = std::fs::read_dir(journal_dir) else {
+        return Vec::new();
+    };
+    let mut records: Vec<LinkRepairRecord> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            if !name.starts_with("link-repair-") || !name.ends_with(".json") {
+                return None;
+            }
+            let path = entry.path();
+            let receipt = read_link_repair_receipt(&path).ok()?;
+            let written = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |since| since.as_secs());
+            Some(LinkRepairRecord {
+                started_unix: if receipt.started_unix > 0 {
+                    receipt.started_unix
+                } else {
+                    written
+                },
+                undone: name.ends_with(UNDONE_SUFFIX),
+                path,
+                receipt,
+            })
+        })
+        .collect();
+    records.sort_by(|a, b| b.started_unix.cmp(&a.started_unix));
+    records
+}
+
+/// Where the library repair page keeps link-repair records and receipts.
+pub fn default_link_repair_dir() -> Result<PathBuf, String> {
+    crate::app_dirs::data_dir()
+        .map(|data| data.join("link-repair"))
+        .map_err(|error| error.to_string())
 }
 
 /// The record to undo; `None` for a record of an unfinished part that was
@@ -689,6 +967,173 @@ mod tests {
                 new_target: Some(fx.moved.join(name)),
             })
             .collect()
+    }
+
+    /// `count` more broken links in `folder` whose files sit in `fx.moved`.
+    fn more_links(fx: &Fx, folder: &Path, prefix: &str, count: usize) -> Vec<LinkChange> {
+        std::fs::create_dir_all(folder).unwrap();
+        let old = fx.root.join("downloads/jdownloader2/output/Atari ST");
+        (0..count)
+            .map(|number| {
+                let name = format!("{prefix}{number}.st");
+                std::fs::write(fx.moved.join(&name), format!("disk {name}")).unwrap();
+                symlink(old.join(&name), folder.join(&name)).unwrap();
+                LinkChange {
+                    link: folder.join(&name),
+                    new_target: Some(fx.moved.join(&name)),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_repair_stopped_part_way_keeps_its_finished_parts_and_one_undo_restores_all() {
+        let fx = fixture();
+        let changes = more_links(&fx, &fx.games, "S", 5);
+        let before = listing(&fx.games);
+        let plan = plan_link_changes(&fx.root.join("usbdrive/games"), &changes);
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let outcome = apply_parts(
+            &plan,
+            &fx.journals,
+            &cancel,
+            2,
+            PartFailure::KeepFinishedParts,
+            &mut |done, total| {
+                seen.push((done, total));
+                if done >= 2 {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, [(0, 5), (2, 5)]);
+        assert!(outcome.stopped);
+        assert_eq!(outcome.repaired.len(), 2);
+        assert_eq!(outcome.not_attempted.len(), 3);
+        assert!(outcome.failed.is_empty());
+        let receipt = outcome.receipt.expect("two links changed");
+        assert_eq!(receipt.changed, 2);
+        assert!(!receipt.unfinished);
+        for link in &outcome.repaired {
+            assert!(std::fs::read_link(link).unwrap().starts_with(&fx.moved));
+        }
+        for link in &outcome.not_attempted {
+            assert!(!std::fs::read_link(link).unwrap().starts_with(&fx.moved));
+        }
+
+        let (path, latest) = latest_link_repair(&fx.journals).expect("offered for Undo");
+        assert_eq!(latest, receipt);
+        let mut undone = Vec::new();
+        undo_link_repair(&path, &mut |done, total| undone.push((done, total))).unwrap();
+        assert_eq!(undone.first(), Some(&(0, 1)));
+        assert_eq!(undone.last(), Some(&(1, 1)));
+        assert_eq!(listing(&fx.games), before);
+        assert!(latest_link_repair(&fx.journals).is_none(), "undone once");
+    }
+
+    #[test]
+    fn history_lists_each_repair_once_and_a_second_undo_is_refused() {
+        let fx = fixture();
+        let changes = more_links(&fx, &fx.games, "H", 3);
+        let plan = plan_link_changes(&fx.root.join("usbdrive/games"), &changes);
+        let cancel = AtomicBool::new(false);
+        let outcome = apply_parts(
+            &plan,
+            &fx.journals,
+            &cancel,
+            1,
+            PartFailure::KeepFinishedParts,
+            &mut |done, _| {
+                if done >= 1 {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        )
+        .unwrap();
+        assert!(outcome.stopped);
+        let records = link_repair_records(&fx.journals);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert!(record.receipt.stopped, "recorded as stopped");
+        assert_eq!(record.receipt.changed, 1);
+        assert!(record.started_unix > 0);
+        assert!(record.can_undo());
+
+        undo_link_repair(&record.path, &mut |_, _| {}).unwrap();
+        let records = link_repair_records(&fx.journals);
+        assert_eq!(records.len(), 1, "still listed, now undone");
+        assert!(records[0].undone && !records[0].can_undo());
+        let again = undo_link_repair(&record.path, &mut |_, _| {}).unwrap_err();
+        assert_eq!(again, "this link repair has already been undone");
+        let again = undo_link_repair(&records[0].path, &mut |_, _| {}).unwrap_err();
+        assert_eq!(again, "this link repair has already been undone");
+    }
+
+    #[test]
+    fn a_failing_part_is_put_back_and_the_finished_parts_stay_undoable() {
+        let fx = fixture();
+        let changes = more_links(&fx, &fx.games, "F", 4);
+        let before = listing(&fx.games);
+        let plan = plan_link_changes(&fx.root.join("usbdrive/games"), &changes);
+        assert!(plan.refused.is_empty(), "{:?}", plan.refused);
+        // The second part's first target disappears after the preview.
+        std::fs::remove_file(plan.changes[2].new_target.as_ref().unwrap()).unwrap();
+        let outcome = apply_parts(
+            &plan,
+            &fx.journals,
+            &AtomicBool::new(false),
+            2,
+            PartFailure::KeepFinishedParts,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(!outcome.stopped);
+        assert_eq!(outcome.repaired.len(), 2);
+        assert_eq!(outcome.failed.len(), 2, "{:?}", outcome.failed);
+        assert!(outcome.not_attempted.is_empty());
+        for (link, _) in &outcome.failed {
+            let change = plan
+                .changes
+                .iter()
+                .find(|change| &change.link == link)
+                .unwrap();
+            assert_eq!(&std::fs::read_link(link).unwrap(), &change.stored_target);
+        }
+        let receipt = outcome.receipt.unwrap();
+        undo_link_changes(&receipt, &fx.journals).unwrap();
+        assert_eq!(listing(&fx.games), before);
+    }
+
+    #[test]
+    fn links_in_two_library_folders_are_repaired_under_one_receipt() {
+        let fx = fixture();
+        let second = fx.root.join("usbdrive/more/atari2600");
+        let mut changes = more_links(&fx, &fx.games, "A", 2);
+        changes.extend(more_links(&fx, &second, "B", 2));
+        changes.push(LinkChange {
+            link: fx.root.join("elsewhere/Game.st"),
+            new_target: Some(fx.moved.join("Alpha.st")),
+        });
+        let (first_before, second_before) = (listing(&fx.games), listing(&second));
+        let roots = [
+            fx.root.join("usbdrive/games"),
+            fx.root.join("usbdrive/more"),
+        ];
+        let plan = plan_link_changes_in(&roots, &changes);
+        assert_eq!(plan.refused.len(), 1);
+        assert_eq!(plan.refused[0].1, "the link is outside the library folders");
+        assert_eq!(plan.changes.len(), 4);
+        let outcome =
+            repair_links(&plan, &fx.journals, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        assert_eq!(outcome.repaired.len(), 4);
+        let receipt = outcome.receipt.unwrap();
+        assert_eq!(receipt.changed, 4);
+        assert_eq!(receipt.more.len(), 1, "one part per folder");
+        undo_link_changes(&receipt, &fx.journals).unwrap();
+        assert_eq!(listing(&fx.games), first_before);
+        assert_eq!(listing(&second), second_before);
     }
 
     #[test]

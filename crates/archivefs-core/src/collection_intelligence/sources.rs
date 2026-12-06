@@ -971,6 +971,7 @@ pub fn reconcile(
         links,
         records,
         link_findings,
+        library_folders: folders.clone(),
         notes,
     })
 }

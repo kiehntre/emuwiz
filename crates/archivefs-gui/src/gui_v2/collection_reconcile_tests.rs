@@ -129,6 +129,7 @@ fn report() -> ReconciliationReport {
             found_inode: Some(7),
             evidence: vec!["that file was created before the link was made".into()],
         }],
+        library_folders: vec!["/library".into()],
         notes: vec!["file contents were not read".into()],
     }
 }
@@ -168,10 +169,7 @@ fn render(state: &mut State) -> String {
 fn before_a_check_the_page_says_what_it_will_do_and_starts_nothing() {
     let mut state = State::default();
     let visible = render(&mut state);
-    assert!(
-        visible.contains("It only looks: nothing is changed."),
-        "{visible}"
-    );
+    assert!(visible.contains("Checking changes nothing."), "{visible}");
     assert!(visible.contains("Check now"));
     assert!(visible.contains("Not checked yet"));
     assert!(
@@ -204,11 +202,13 @@ fn overview_keeps_the_counts_apart_and_says_what_a_metadata_match_does_not_show(
     assert!(visible.contains("does not show that two files hold the same data"));
     assert!(visible.contains("Links are not library entries"));
     assert!(visible.contains("3,300") && visible.contains("1,060"));
-    // A page that only looks offers nothing that changes anything.
+    // The overview offers nothing that changes anything; repairing links is
+    // only on its own "Repair links" tab (the tab's name is shown here).
     for forbidden in ["Repair", "Delete", "Restore", "Undo", "Relink", "Forget"] {
-        let offered = visible
-            .lines()
-            .any(|line| line.trim() == forbidden || line.starts_with(&format!("{forbidden} ")));
+        let offered = visible.lines().any(|line| {
+            line.trim() != "Repair links"
+                && (line.trim() == forbidden || line.starts_with(&format!("{forbidden} ")))
+        });
         assert!(!offered, "the page must not offer {forbidden}");
     }
 }
@@ -286,4 +286,55 @@ fn a_library_that_cannot_be_read_is_reported_plainly() {
         !temp.path().join("no-library.sqlite3").exists(),
         "the check must not create a library"
     );
+}
+
+#[test]
+fn the_repair_tab_previews_only_identified_links_and_says_why_others_are_left_alone() {
+    let mut report = report();
+    let finding = |name: &str, grade, found: Option<&str>| LinkFinding {
+        link: format!("/library/collection/{name}").into(),
+        stored_target: format!("/old/{name}").into(),
+        resolved_target: format!("/old/{name}").into(),
+        grade,
+        cause: None,
+        deepest_existing_ancestor: None,
+        found: found.map(PathBuf::from),
+        found_inode: None,
+        evidence: Vec::new(),
+    };
+    report.link_findings.extend([
+        finding(
+            "Copy.st",
+            LinkGrade::PlausibleCandidate,
+            Some("/copy/Copy.st"),
+        ),
+        finding("Lost.st", LinkGrade::Unresolved, None),
+        finding("Fine.st", LinkGrade::Resolves, None),
+    ]);
+    let preview = crate::gui_v2::link_repair_section::Preview::from_report(&report);
+    assert_eq!(preview.proposed.len(), 1, "only the identified link");
+    assert_eq!(
+        preview.proposed[0].new_target,
+        PathBuf::from("/storage/Collection/Game.img")
+    );
+    assert_eq!(preview.left_alone.len(), 2);
+    assert!(
+        preview.left_alone[0]
+            .1
+            .contains("not chosen without certainty")
+    );
+    assert!(preview.left_alone[1].1.contains("not found"));
+    assert_eq!(preview.library_folders, [PathBuf::from("/library")]);
+
+    let mut state = State::with_report(report);
+    state.tab = Tab::Repair;
+    let visible = render(&mut state);
+    assert!(visible.contains("Repair broken links"), "{visible}");
+    assert!(visible.contains("Repair 1 link…"), "{visible}");
+    assert!(visible.contains("No game file is moved, copied, renamed or deleted"));
+    assert!(
+        visible.contains("/storage/Collection/Game.img"),
+        "the proposed target is shown"
+    );
+    assert!(!state.busy(), "nothing starts until confirmed");
 }
