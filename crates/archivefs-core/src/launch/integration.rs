@@ -1045,6 +1045,7 @@ mod tests {
                 evidence: Evidence {
                     executables: Vec::new(),
                     flatpak_metadata_found: false,
+                    flatpak_program: None,
                     config_directory_found: true,
                     config_file_found: true,
                 },
@@ -1100,6 +1101,7 @@ mod tests {
                 evidence: Evidence {
                     executables: Vec::new(),
                     flatpak_metadata_found: false,
+                    flatpak_program: None,
                     config_directory_found: true,
                     config_file_found: true,
                 },
@@ -2732,6 +2734,7 @@ mod tests {
                     evidence: Evidence {
                         executables: Vec::new(),
                         flatpak_metadata_found: false,
+                        flatpak_program: None,
                         config_directory_found: true,
                         config_file_found: true,
                     },
@@ -2986,6 +2989,8 @@ mod tests {
     fn a_flatpak_core_keeps_its_existing_place_and_native_atari800_stays_choosable() {
         let mut retroarch = retroarch_with_atari800_core(false);
         retroarch.profiles[0].profile_kind = ProfileKind::Flatpak;
+        // An installed Flatpak: an uninstalled scope offers no candidate.
+        retroarch.profiles[0].evidence.flatpak_metadata_found = true;
         let before = atari_plan(None, &retroarch);
         let after = atari_plan(Some(FirmwareReadiness::PresentUnverified), &retroarch);
         // Whatever Play did with the Flatpak core before, it still does.
@@ -3467,6 +3472,7 @@ mod tests {
                     evidence: Evidence {
                         executables: Vec::new(),
                         flatpak_metadata_found: false,
+                        flatpak_program: None,
                         config_directory_found: true,
                         config_file_found: true,
                     },
@@ -3686,6 +3692,7 @@ mod tests {
                     evidence: Evidence {
                         executables: Vec::new(),
                         flatpak_metadata_found: false,
+                        flatpak_program: None,
                         config_directory_found: true,
                         config_file_found: true,
                     },
@@ -3938,6 +3945,170 @@ mod tests {
         );
     }
 
+    fn psx_report_with_only(core_stem: &str) -> RetroArchEnvironmentReport {
+        let mut report = retroarch_with_psx_core();
+        let core = &mut report.profiles[0].cores[0];
+        core.core_stem = core_stem.to_string();
+        core.file_name = EncodedPath::from_path(&PathBuf::from(format!("{core_stem}_libretro.so")));
+        core.full_path = EncodedPath::from_path(&PathBuf::from(format!(
+            "/retroarch/cores/{core_stem}_libretro.so"
+        )));
+        report
+    }
+
+    /// Beetle PSX with these regional BIOS files installed (the rest missing).
+    fn beetle_with_bios(installed: &[&str]) -> RetroArchEnvironmentReport {
+        let mut report = psx_report_with_only("mednafen_psx");
+        let CoreInfoFinding::Found { firmware, .. } = &mut report.profiles[0].cores[0].info else {
+            unreachable!()
+        };
+        *firmware = ["scph5500.bin", "scph5501.bin", "scph5502.bin"]
+            .iter()
+            .zip(0u32..)
+            .map(|(file, index)| FirmwareRequirement {
+                index,
+                path: Some((*file).to_string()),
+                description: None,
+                optional: false,
+                presence: if installed.contains(file) {
+                    FirmwarePresence::PresentUnverified
+                } else {
+                    FirmwarePresence::Missing
+                },
+            })
+            .collect();
+        report
+    }
+
+    fn psx_cue(name: &str) -> LaunchContentRef {
+        LaunchContentRef {
+            kind: Some(LaunchContentKind::OpticalDisc),
+            container: Some(LaunchContainerKind::PlainFile),
+            resolved_path: Some(PathBuf::from(format!("/library/{name}.cue"))),
+            requires_mount: false,
+            provenance: "existing resolved game content".to_string(),
+        }
+    }
+
+    #[test]
+    fn beetle_psx_is_ready_only_with_the_bios_of_the_games_own_region() {
+        let blockers = |game_key: &str, name: &str, installed: &[&str]| {
+            let plan = build_launch_plan(
+                &resolved("PSX", game_key),
+                &psx_cue(name),
+                &[],
+                &beetle_with_bios(installed),
+                &[],
+            );
+            let core = &plan.candidates[0];
+            // A blocked core is never offered for Play.
+            assert!(core.blockers.is_empty() || !core.retroarch_play_eligible());
+            core.blockers
+                .iter()
+                .map(|blocker| {
+                    assert_eq!(blocker.kind, LaunchBlockerKind::RequiredFirmwareMissing);
+                    blocker.detail.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        // The right region's BIOS: ready, by serial or by the file's own name.
+        assert!(blockers("SLES-01234", "game", &["scph5502.bin"]).is_empty());
+        assert!(blockers("a title", "Quest (USA) (Disc 1)", &["scph5501.bin"]).is_empty());
+        assert!(blockers("SLPS-00001", "game", &["scph5500.bin"]).is_empty());
+        // Another region's BIOS is not enough, and the file needed is named.
+        let wrong = blockers("SLES-01234", "game", &["scph5501.bin"]);
+        assert_eq!(wrong.len(), 1, "{wrong:?}");
+        assert!(wrong[0].contains("scph5502.bin is missing"), "{wrong:?}");
+        assert!(wrong[0].contains("Europe"), "{wrong:?}");
+        assert!(wrong[0].contains("scph5501.bin (USA)"), "{wrong:?}");
+        let wrong = blockers(
+            "a title",
+            "Quest (Japan)",
+            &["scph5501.bin", "scph5502.bin"],
+        );
+        assert!(wrong[0].contains("scph5500.bin is missing"), "{wrong:?}");
+        // The serial outranks a misleading file name.
+        let wrong = blockers("SLUS-00001", "Quest (Europe)", &["scph5502.bin"]);
+        assert!(wrong[0].contains("scph5501.bin is missing"), "{wrong:?}");
+        // Region unknown: said plainly, never ready on one BIOS.
+        let unknown = blockers("a title", "first", &["scph5501.bin"]);
+        assert_eq!(unknown.len(), 1, "{unknown:?}");
+        assert!(
+            unknown[0].contains("cannot tell which region"),
+            "{unknown:?}"
+        );
+        // Every regional BIOS installed: any game, known region or not.
+        let all = ["scph5500.bin", "scph5501.bin", "scph5502.bin"];
+        assert!(blockers("a title", "first", &all).is_empty());
+        // No BIOS at all keeps the existing refusal, naming the files.
+        let none = blockers("SLES-01234", "game", &[]);
+        assert_eq!(none.len(), 1, "{none:?}");
+        assert!(
+            none[0].contains("required firmware/BIOS is missing"),
+            "{none:?}"
+        );
+        assert!(none[0].contains("scph5502.bin"), "{none:?}");
+    }
+
+    #[test]
+    fn other_psx_cores_are_not_held_to_a_regional_bios() {
+        for core in ["pcsx_rearmed", "swanstation"] {
+            let mut report = beetle_with_bios(&["scph5501.bin"]);
+            report.profiles[0].cores[0].core_stem = core.to_string();
+            let plan = build_launch_plan(
+                &resolved("PSX", "SLES-01234"),
+                &psx_cue("game"),
+                &[],
+                &report,
+                &[],
+            );
+            assert!(plan.candidates[0].blockers.is_empty(), "{core}");
+        }
+    }
+
+    #[test]
+    fn psx_chd_through_pcsx_rearmed_is_ready_and_never_displaces_duckstation() {
+        let identity = resolved("PSX", "SLUS-12345");
+        // PCSX ReARMed booted a CHD disc, so Play is offered with no warning.
+        let alone = build_launch_plan(
+            &identity,
+            &resolved_content(),
+            &[],
+            &psx_report_with_only("pcsx_rearmed"),
+            &[],
+        );
+        let core = &alone.candidates[0];
+        assert!(core.warnings.is_empty() && core.blockers.is_empty());
+        assert_eq!(core.readiness, LaunchReadiness::Ready);
+        assert_eq!(core.preference, CandidatePreference::SoleEligible);
+        assert!(core.retroarch_play_eligible());
+        // A ready DuckStation keeps its place: its route is unchanged.
+        let both = build_launch_plan(
+            &identity,
+            &resolved_content(),
+            &[psx_duckstation_input()],
+            &psx_report_with_only("pcsx_rearmed"),
+            &[],
+        );
+        assert_eq!(
+            preference_of(&both, false),
+            [CandidatePreference::SoleEligible]
+        );
+        assert_eq!(
+            preference_of(&both, true),
+            [CandidatePreference::Undetermined]
+        );
+        // Beetle PSX was not seen to boot a CHD: it keeps the warning.
+        let beetle = build_launch_plan(
+            &identity,
+            &resolved_content(),
+            &[],
+            &psx_report_with_only("mednafen_psx_hw"),
+            &[],
+        );
+        assert!(!beetle.candidates[0].retroarch_play_eligible());
+    }
+
     #[test]
     fn psx_chd_through_retroarch_alone_is_still_offered_but_flagged_unconfirmed() {
         let identity = resolved("PSX", "SLUS-12345");
@@ -4012,6 +4183,8 @@ mod tests {
         swan.core_stem = "swanstation".to_string();
         report.profiles[0].cores.push(swan);
         report.profiles[0].profile_kind = kind;
+        // An installed Flatpak: an uninstalled scope offers no candidate.
+        report.profiles[0].evidence.flatpak_metadata_found = kind == ProfileKind::Flatpak;
         report
     }
 

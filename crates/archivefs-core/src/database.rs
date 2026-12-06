@@ -2301,6 +2301,12 @@ fn upgrade_library_database_with_migrations(
              database was not changed: {error}"
         )));
     }
+    // The player's confirmed disc orders travel with the finished backup.
+    if let Err(reason) =
+        crate::media_set::player_confirmed::back_up_confirmations(path, &backup_path)
+    {
+        log::warn!("pre-upgrade backup {}: {reason}", backup_path.display());
+    }
 
     let migration_result = (|| {
         upgrade_stage("after-backup", path)?;
@@ -2500,6 +2506,13 @@ pub fn create_verified_library_backup(
         .map_err(|error| give_up(format!("could not flush the backup to disk: {error}")))?;
     if let Ok(directory) = fs::File::open(parent) {
         let _ = directory.sync_all();
+    }
+    // The player's confirmed disc orders live beside the database, so a copy
+    // travels with its backup. The database backup is complete without it.
+    if let Err(reason) =
+        crate::media_set::player_confirmed::back_up_confirmations(path, &backup_path)
+    {
+        log::warn!("library backup {}: {reason}", backup_path.display());
     }
     Ok(VerifiedLibraryBackup {
         backup_path,

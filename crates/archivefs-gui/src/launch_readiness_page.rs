@@ -1280,6 +1280,31 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
             "More than one safe emulator choice is available; choose one explicitly.",
         ));
     }
+    // A RetroArch route that is ready but whose launch request was refused:
+    // the player is told RetroArch's own reason, never that some other
+    // emulator is not installed.
+    if let Some(refusal) = plan
+        .candidates
+        .iter()
+        .filter(preferred)
+        .filter(|candidate| {
+            matches!(candidate.target, LaunchTarget::RetroArchCore { .. })
+                && candidate.retroarch_play_eligible()
+        })
+        .find_map(|candidate| {
+            retroarch_launch_request_checked(plan, candidate, retroarch.as_ref()).err()
+        })
+    {
+        return GamerPlayAction::BlockedTyped(if refusal.installation_problem() {
+            GamerBlocker::for_emulator(
+                GamerBlockerKind::EmulatorSetupIncomplete,
+                "RetroArch",
+                refusal.message(),
+            )
+        } else {
+            GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, refusal.message())
+        });
+    }
     let mut blocker = gamer_blocker_for_plan(plan, *retroarch_scanned, *standalone_scans_complete);
     // The generic plan blocker only says "ineligible". When the shared
     // resolver refused DuckStation, Gamer shows the resolver's own reason and
@@ -2719,6 +2744,13 @@ impl RetroArchLaunchState {
         let Some((game_key, launched)) = self.run_note.take() else {
             return;
         };
+        // For a Flatpak launch the program EmuWiz started is `flatpak`, not
+        // RetroArch, so there is no RetroArch build to fingerprint: nothing
+        // is recorded and the states it wrote stay Unknown, never Verified
+        // against the wrong program.
+        if facts.profile.profile_kind == ProfileKind::Flatpak {
+            return;
+        }
         let run = archivefs_core::save_library::state_origin::RetroArchRun {
             executable: facts.executable.clone(),
             arguments: facts.arguments.clone(),
@@ -2989,6 +3021,20 @@ impl RetroArchLaunchState {
             let _ = sender.send(result);
         });
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
+    }
+
+    /// Says, where a Play with cheats says which cheats it left out, why the
+    /// launch just started for `request` did not apply the game's cheats at
+    /// all. Call after [`Self::start`]; nothing is said for another launch.
+    pub(crate) fn note_cheats_not_applied(&mut self, request: &RetroArchLaunchRequest, note: &str) {
+        let key = RetroArchLaunchKey::from_request(request);
+        if self
+            .tracked
+            .as_ref()
+            .is_some_and(|(tracked, _)| *tracked == key)
+        {
+            self.cheats_left_out = Some((key, CheatsLeftOut::Known(note.to_string())));
+        }
     }
 
     /// Stage B: Play with the cheats turned on for this game in EmuWiz's
@@ -4163,7 +4209,10 @@ pub(crate) enum RetroArchRequestRefusal {
     MultiDisc,
     NeedsMount,
     NotPlainFile,
-    FlatpakProfile,
+    /// The Flatpak RetroArch cannot start this game: the reason the command
+    /// planner gave (no `flatpak` program, or a file or folder its sandbox
+    /// cannot be shown safely). Preflight refuses the same launch.
+    FlatpakRefused(String),
     Unconfirmed,
 }
 
@@ -4175,7 +4224,7 @@ impl RetroArchRequestRefusal {
             Self::Installation(_)
                 | Self::ProgramChanged(_)
                 | Self::ProgramMissing
-                | Self::FlatpakProfile
+                | Self::FlatpakRefused(_)
         )
     }
 
@@ -4198,7 +4247,9 @@ impl RetroArchRequestRefusal {
             Self::NotPlainFile => {
                 "This game is not a single plain file RetroArch opens directly (for example it is inside an archive).".into()
             }
-            Self::FlatpakProfile => "The Flatpak RetroArch can't be used for Play or bezel Apply. Choose a native or verified AppImage installation in Emulator Setup.".into(),
+            Self::FlatpakRefused(detail) => format!(
+                "The Flatpak RetroArch can't start this game: {detail}. EmuWiz does not switch to another RetroArch by itself; to use a different one, choose it in Emulator Setup. Nothing was started or changed."
+            ),
             Self::Unconfirmed => {
                 "EmuWiz can't confirm the RetroArch settings this game launches with.".into()
             }
@@ -4263,7 +4314,13 @@ fn retroarch_launch_request_unexplained(
     if candidate.content.requires_mount {
         return Err(R::NeedsMount);
     }
-    if candidate.content.container != Some(LaunchContainerKind::PlainFile) {
+    // One plain file, or a validated PlayStation CUE/BIN release, which is
+    // handed over as its sheet (owner 2026-12-05). Preflight inspects the
+    // sheet and its tracks again before anything starts.
+    if !matches!(
+        candidate.content.container,
+        Some(LaunchContainerKind::PlainFile | LaunchContainerKind::CueBin)
+    ) {
         return Err(R::NotPlainFile);
     }
     let content_path = candidate
@@ -4276,7 +4333,23 @@ fn retroarch_launch_request_unexplained(
         ProfileKind::AppImage => retroarch
             .ok_or(R::Unconfirmed)?
             .exact_appimage_executable(*profile),
-        ProfileKind::Flatpak => return Err(R::FlatpakProfile),
+        // Plain Play starts a Flatpak RetroArch with `flatpak run`, showing
+        // its sandbox only this game's folder. Whether that can be done is
+        // the command planner's decision, taken here from the same report
+        // preflight rebuilds, so Play is never offered for a press that
+        // would be refused.
+        ProfileKind::Flatpak => {
+            let context = retroarch.ok_or(R::Unconfirmed)?;
+            let planned = build_retroarch_command_plan(
+                &preview_identity(plan),
+                candidate,
+                &context.environment,
+            );
+            if let Some(blocker) = planned.blockers.first() {
+                return Err(R::FlatpakRefused(blocker.detail.clone()));
+            }
+            None
+        }
     };
     let no_verified_appimage = expected_appimage_executable.is_none();
     Ok(RetroArchLaunchRequest {
@@ -4332,14 +4405,16 @@ fn retroarch_launch_request_unexplained(
                 .iter()
                 .find(|p| p.profile_kind == profile.profile_kind && p.scope == profile.scope)
                 .ok_or(R::Unconfirmed)?;
-            let executable_paths: Vec<_> = if profile.profile_kind == ProfileKind::AppImage {
-                profile
+            let executable_paths: Vec<_> = match profile.profile_kind {
+                ProfileKind::AppImage => profile
                     .app_images
                     .iter()
                     .map(|candidate| &candidate.path)
-                    .collect()
-            } else {
-                profile.evidence.executables.iter().collect()
+                    .collect(),
+                // What is started is the `flatpak` program; a launcher
+                // script listed as evidence never is.
+                ProfileKind::Flatpak => profile.evidence.flatpak_program.iter().collect(),
+                ProfileKind::Native => profile.evidence.executables.iter().collect(),
             };
             match executable_paths.as_slice() {
                 [executable] if !executable.lossy => {
@@ -4417,7 +4492,7 @@ fn launch_error_message(error: &LaunchExecutionError) -> (&'static str, String) 
                     "This game's identity changed since it was last checked."
                 }
                 LaunchPreflightErrorKind::UnsupportedProfileKind => {
-                    "The selected RetroArch profile is not supported for launch."
+                    "The Flatpak RetroArch is supported for plain Play only; this kind of launch needs a native or AppImage RetroArch. Nothing was started."
                 }
                 LaunchPreflightErrorKind::AppImageMissing => {
                     "The selected RetroArch AppImage is no longer available."
@@ -5145,18 +5220,34 @@ fn launch_command_preview(
 ) -> Option<LaunchCommandSpec> {
     let identity = preview_identity(plan);
     match &candidate.target {
-        LaunchTarget::RetroArchCore { .. } => {
-            build_retroarch_command_plan(&identity, candidate, &retroarch?.environment)
-                .command
-                .map(|command| {
-                    let mut spec = command.command_spec();
-                    crate::multidisc_launch_view::preview_arguments(
-                        &mut spec.arguments,
-                        candidate.content.resolved_path.as_deref(),
-                        &multidisc_decision(candidate, retroarch, None),
-                    );
-                    spec
-                })
+        LaunchTarget::RetroArchCore { profile, .. } => {
+            let decision = multidisc_decision(candidate, retroarch, None);
+            // A Flatpak RetroArch handed a playlist is shown the playlist and
+            // every disc's folder: the preview lists exactly what Play grants.
+            let grants = match &decision {
+                archivefs_core::launch::MultiDiscLaunch::Playlist(playlist)
+                    if profile.profile_kind == ProfileKind::Flatpak =>
+                {
+                    archivefs_core::launch::multidisc_launch::flatpak_playlist_grants(playlist)
+                }
+                _ => Vec::new(),
+            };
+            archivefs_core::launch::build_retroarch_command_plan_with_grants(
+                &identity,
+                candidate,
+                &retroarch?.environment,
+                &grants,
+            )
+            .command
+            .map(|command| {
+                let mut spec = command.command_spec();
+                crate::multidisc_launch_view::preview_arguments(
+                    &mut spec.arguments,
+                    candidate.content.resolved_path.as_deref(),
+                    &decision,
+                );
+                spec
+            })
         }
         LaunchTarget::Standalone {
             adapter_id,
@@ -6195,7 +6286,7 @@ fn gamer_blocker_for_plan(
     }) {
         return GamerBlocker::new(
             GamerBlockerKind::NoSafeEmulator,
-            "The installed RetroArch PlayStation core may not be able to read CHD files, so Play is not offered. Install or set up the SwanStation RetroArch core or DuckStation to play this game.",
+            "The installed RetroArch PlayStation core may not be able to read CHD files, so Play is not offered. Install the PCSX ReARMed or SwanStation RetroArch core, or set up DuckStation, to play this game.",
         );
     }
 

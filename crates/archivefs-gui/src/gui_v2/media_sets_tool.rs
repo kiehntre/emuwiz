@@ -346,7 +346,12 @@ fn set_row(
                         {
                             *open = (!expanded).then(|| set.title.clone());
                         }
-                        let (label, tone) = state_badge(set.engine_state);
+                        let (label, tone) = if set.confirmed {
+                            // The player's word, never a verification.
+                            (set.state, StatusTone::Pending)
+                        } else {
+                            state_badge(set.engine_state)
+                        };
                         widgets::status_badge(ui, label, tone);
                     });
                 });
@@ -478,6 +483,9 @@ mod tests {
             disc_order: Vec::new(),
             game_id: None,
             search: title.to_lowercase(),
+            confirmed: false,
+            can_confirm: false,
+            ordered_paths: Vec::new(),
         }
     }
 

@@ -1616,16 +1616,11 @@ impl ReadinessSources<'_> {
         // The focused game's verified media set(s), from the cached library
         // snapshot, for the shared multi-disc launch decision.
         let multidisc = focused.and_then(|path| {
-            self.database_snapshot.and_then(|snapshot| {
-                let sets =
-                    crate::multidisc_launch_view::library_sets(snapshot, self.database_generation);
-                crate::multidisc_launch_view::MultiDiscLaunchContext::for_content(
-                    &sets,
-                    path,
-                    &snapshot.archives,
-                )
-                .map(|context| context.with_disc_members(&snapshot.disc_members))
-            })
+            crate::multidisc_launch_view::launch_context(
+                self.database_snapshot,
+                self.database_generation,
+                path,
+            )
         });
         let duckstation_context = duckstation_selection.map(|selection| {
             launch_readiness_page::DuckStationLaunchContext {

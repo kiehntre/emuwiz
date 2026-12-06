@@ -766,10 +766,6 @@ impl ArchiveFsApp {
             if let Some(headline) = readiness.headline {
                 ui.label(egui::RichText::new(headline).strong());
             }
-            self.emulator_readiness
-                .retroarch_installation_picker
-                .show(ui, context);
-            ui.add_space(theme::SECTION_GAP);
             ui.label(readiness.sentence.as_str());
             if scanning {
                 ui.horizontal(|ui| {
@@ -870,6 +866,14 @@ impl ArchiveFsApp {
                     widgets::StatusTone::Blocked,
                 );
             }
+            // After the card's own recovery actions and their results, so
+            // the installation choice and its explanation never push "Try
+            // again", "Choose folder" or a refused folder out of sight.
+            ui.add_space(theme::SECTION_GAP);
+            self.emulator_readiness
+                .retroarch_installation_picker
+                .show(ui, context);
+            ui.add_space(theme::SECTION_GAP);
             egui::CollapsingHeader::new("Technical details")
                 .id_salt("retroarch-core-folder-technical")
                 .default_open(false)

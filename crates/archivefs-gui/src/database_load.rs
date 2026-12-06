@@ -452,6 +452,15 @@ pub(crate) fn load_snapshot_with_catalogues(
             &inventory_revisions,
         )
     });
+    // Disc orders the player confirmed by hand follow the verified sets and
+    // never replace one. They are not verified: see `player_confirmed`.
+    let (confirmed, _) = crate::multidisc_launch_view::player_confirmed_sets(
+        database_path,
+        &archives,
+        &media_topology,
+        &archivefs_core::bounded_paths::PathGate::new(),
+    );
+    media_topology.extend(confirmed);
     let platform_details = database
         .load_platform_provenance_details(&archives)
         .map_err(to_failed)?;
