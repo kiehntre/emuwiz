@@ -596,9 +596,12 @@ impl PlayerConfirmedStore {
                 order.set_id = Some(earlier.key());
             }
             let key = order.key();
-            let (replaced, kept): (Vec<_>, Vec<_>) = std::mem::take(orders)
-                .into_iter()
-                .partition(|saved| order.discs.iter().any(|disc| saved.names(&disc.path)));
+            // Replaced: a confirmation naming any of these discs, and the
+            // one this continues (same id, its discs renamed or moved away).
+            let (replaced, kept): (Vec<_>, Vec<_>) =
+                std::mem::take(orders).into_iter().partition(|saved| {
+                    saved.key() == key || order.discs.iter().any(|disc| saved.names(&disc.path))
+                });
             *orders = kept;
             retired.retain(|old| old.key() != key);
             retire(retired, replaced.into_iter().filter(|old| old.key() != key));

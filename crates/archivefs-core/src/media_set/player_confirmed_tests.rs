@@ -583,6 +583,8 @@ fn a_confirmed_set_keeps_its_id_through_rename_move_change_and_remove() {
         .confirm(PlayerConfirmedOrder::capture(&moved).unwrap())
         .unwrap();
     assert_eq!(key_now(&store), id);
+    // The confirmation of the old place is replaced, not kept beside it.
+    assert_eq!(store.load().unwrap().len(), 1);
 
     // Touched in place: the confirmation stops counting, confirming again keeps the id.
     let file = fs::OpenOptions::new().write(true).open(&moved[0]).unwrap();
