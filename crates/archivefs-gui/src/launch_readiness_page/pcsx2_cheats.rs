@@ -136,6 +136,8 @@ impl State {
         let (note_sender, note_receiver) = mpsc::channel();
         thread::spawn(move || {
             let result = (|| {
+                // The storage answers first, like every other launch worker.
+                crate::storage_gate::before_launch(&selected.selected_content_path)?;
                 let root = CheatStore::default_root()?;
                 let store = CheatStore::open(&root)?;
                 let play = prepare_ps2(&store, &root, &selected.selected_content_path)?
