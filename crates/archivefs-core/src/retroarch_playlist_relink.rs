@@ -149,6 +149,7 @@ pub fn relink_text(
         return Err("JSON without an items list".into());
     };
     let mut changed = 0;
+    let mut replaced: Vec<(String, String)> = Vec::new();
     for item in items {
         let Some(path) = item.get("path").and_then(Value::as_str) else {
             continue;
@@ -169,6 +170,7 @@ pub fn relink_text(
                 new_path.push('#');
                 new_path.push_str(member);
             }
+            replaced.push((path.to_owned(), new_path.clone()));
             item["path"] = Value::String(new_path);
             changed += 1;
         }
@@ -176,9 +178,58 @@ pub fn relink_text(
     if changed == 0 {
         return Ok(None);
     }
+    // Prefer changing only the path strings in the original text, so key
+    // order, spacing and every other byte stay as RetroArch wrote them and an
+    // Undo restores the file exactly. Used only when the edited text parses to
+    // exactly the intended playlist; otherwise the playlist is re-serialised.
+    if let Some(out) = replace_paths_in_place(text, &replaced)
+        && serde_json::from_str::<Value>(&out).ok().as_ref() == Some(&value)
+    {
+        return Ok(Some((out, changed)));
+    }
     let mut out = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
     out.push('\n');
     Ok(Some((out, changed)))
+}
+
+/// `text` with each old `"path"` value replaced by its new one, leaving every
+/// other byte alone. `None` when an old value is not written in the plain
+/// form `serde_json` produces (the caller then re-serialises instead).
+fn replace_paths_in_place(text: &str, replaced: &[(String, String)]) -> Option<String> {
+    let mut out = text.to_owned();
+    let mut done: Vec<&str> = Vec::new();
+    for (old, new) in replaced {
+        if done.contains(&old.as_str()) {
+            continue;
+        }
+        done.push(old);
+        let old_literal = serde_json::to_string(old).ok()?;
+        let new_literal = serde_json::to_string(new).ok()?;
+        let mut result = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        let mut hits = 0;
+        while let Some(at) = rest.find(&old_literal) {
+            let before = &rest[..at];
+            let is_path_value = before
+                .trim_end()
+                .strip_suffix(':')
+                .is_some_and(|key| key.trim_end().ends_with("\"path\""));
+            result.push_str(before);
+            if is_path_value {
+                result.push_str(&new_literal);
+                hits += 1;
+            } else {
+                result.push_str(&old_literal);
+            }
+            rest = &rest[at + old_literal.len()..];
+        }
+        result.push_str(rest);
+        if hits == 0 {
+            return None;
+        }
+        out = result;
+    }
+    Some(out)
 }
 
 /// Re-points every playlist in `dirs` (non-recursive `*.lpl`, regular files
@@ -295,6 +346,34 @@ mod tests {
             PathBuf::from("/games/snes/Game (USA).zip"),
             PathBuf::from("/games/nes/Game (USA).zip"),
         )])
+    }
+
+    /// Release finding F1 / backlog O2: following a move and then its Undo
+    /// must give back the playlist byte for byte, whatever its key order.
+    #[test]
+    fn a_move_and_its_undo_restore_the_playlist_byte_for_byte() {
+        let original = "{\n  \"version\": \"1.5\",\n  \"default_core_path\": \"\",\n  \"items\": [\n    {\n      \"path\": \"/games/snes/Game (USA).zip\",\n      \"label\": \"Game\",\n      \"core_path\": \"DETECT\",\n      \"crc32\": \"DETECT\",\n      \"db_name\": \"x.lpl\"\n    }\n  ]\n}";
+        let (moved, n) = relink_text(original, &moves()).unwrap().unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(
+            moved,
+            original.replace("/games/snes/Game (USA).zip", "/games/nes/Game (USA).zip"),
+            "only the path changes; key order and spacing stay"
+        );
+        let back: BTreeMap<PathBuf, PathBuf> = moves().into_iter().map(|(a, b)| (b, a)).collect();
+        let (undone, _) = relink_text(&moved, &back).unwrap().unwrap();
+        assert_eq!(undone, original);
+    }
+
+    /// A label that happens to equal the old path is not a path and stays.
+    #[test]
+    fn only_path_values_are_replaced_in_place() {
+        let text = r#"{"items":[{"label":"/games/snes/Game (USA).zip","path":"/games/snes/Game (USA).zip"}]}"#;
+        let (out, _) = relink_text(text, &moves()).unwrap().unwrap();
+        assert_eq!(
+            out,
+            r#"{"items":[{"label":"/games/snes/Game (USA).zip","path":"/games/nes/Game (USA).zip"}]}"#
+        );
     }
 
     #[test]

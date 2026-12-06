@@ -606,6 +606,19 @@ impl SourceProber {
         self.ledger.total()
     }
 
+    /// Readers not yet ended in each budget (a mount's, or a folder's
+    /// when the mount table cannot place it): for tests that hold every
+    /// budget to its own limit.
+    #[cfg(test)]
+    pub(crate) fn readers_per_budget(&self) -> Vec<usize> {
+        let mounts = self
+            .ledger
+            .mounts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        mounts.values().map(|count| count.alive).collect()
+    }
+
     /// Probes `path` unless the mount table says it is on this machine's own
     /// disks, where the ordinary file checks already answer at once. Reads
     /// the mount table only to decide; blocks no longer than the deadline
@@ -1971,19 +1984,27 @@ fn say_prefix(path: &Path, max: usize) -> Result<(), String> {
 /// - `ipf-zip <system>`: one byte, whether every disk in the ZIP names the
 ///   system in its own IPF header.
 /// - `zipped-disc <system>`: one byte, whether the ZIP holds one valid disc.
-/// - `hashes`: the whole file's CRC32, MD5 and SHA-1 with the fingerprint
-///   they describe ([`crate::identity_source::hashing::LocalHashes`], JSON).
+/// - `hashes [linked]`: the whole file's CRC32, MD5 and SHA-1 with the
+///   fingerprint they describe ([`crate::identity_source::hashing::LocalHashes`],
+///   JSON). Without `linked` a link is refused; with it a library link is
+///   followed under the scanner's rules (the caller has checked that the
+///   game may be looked up online).
 /// - `cheat-key`: SHA-256 (32 bytes), CRC32 and size (little-endian, 4 and
 ///   8 bytes) of the whole file.
 /// - `adf-media`: an Amiga floppy image's SHA-256 and the facts of the file
 ///   it was read from ([`crate::launch::fsuae_adf_local::LocalAdfMedia`]).
-pub const JOBS: [&str; 6] = [
+/// - `online`: nothing, or the reason anything about this game may not be
+///   sent to an online service
+///   ([`crate::scan_links::online_lookup_allowed`]: its link chain, the
+///   game folders and the authorised links are read, never its bytes).
+pub const JOBS: [&str; 7] = [
     "nkit",
     "ipf-zip",
     "zipped-disc",
     "hashes",
     "cheat-key",
     "adf-media",
+    "online",
 ];
 
 /// Runs the named job here. `None`: no such job, or wrong arguments.
@@ -1998,13 +2019,16 @@ fn job(name: &str, arguments: &[&str], path: &Path) -> Option<Result<Vec<u8>, St
         ("zipped-disc", [system]) => Ok(vec![u8::from(crate::launch::beebjit::is_zipped_disc(
             path, system,
         ))]),
-        ("hashes", []) => {
-            let root = path.parent().unwrap_or(path);
-            let trusted = crate::safe_read::TrustedRoots::from_paths([root]);
-            crate::identity_source::hashing::hash_file(path, &trusted, None)
-                .map_err(|refusal| refusal.detail())
-                .and_then(|hashes| serde_json::to_vec(&hashes).map_err(|error| error.to_string()))
-        }
+        ("hashes", []) => hashes_job(
+            path,
+            crate::safe_read::TrustedRoots::from_paths([path.parent().unwrap_or(path)]),
+        ),
+        // A library link the caller has found may be read for an online
+        // lookup: followed under the scanner's link rules, and only while
+        // it is still allowed here (the link may have been retargeted
+        // since the caller checked).
+        ("hashes", ["linked"]) => crate::scan_links::online_lookup_allowed(path)
+            .and_then(|()| hashes_job(path, crate::scan_links::library_link_roots(path))),
         ("adf-media", []) => crate::launch::fsuae_adf_local::local_adf_media(path)
             .map(|media| media.to_answer())
             .map_err(|_| "The ADF could not be used.".to_string()),
@@ -2014,8 +2038,16 @@ fn job(name: &str, arguments: &[&str], path: &Path) -> Option<Result<Vec<u8>, St
             answer.extend(key.size.to_le_bytes());
             answer
         }),
+        ("online", []) => crate::scan_links::online_lookup_allowed(path).map(|()| Vec::new()),
         _ => return None,
     })
+}
+
+/// The `hashes` job: the whole file's checksums as JSON, read under `trusted`.
+fn hashes_job(path: &Path, trusted: crate::safe_read::TrustedRoots) -> Result<Vec<u8>, String> {
+    crate::identity_source::hashing::hash_file(path, &trusted, None)
+        .map_err(|refusal| refusal.detail())
+        .and_then(|hashes| serde_json::to_vec(&hashes).map_err(|error| error.to_string()))
 }
 
 /// The reader for a job: says the file's listed size first (the deadline
@@ -2244,6 +2276,51 @@ mod tests {
                 .unwrap();
             run_helper(&arguments[at + 1..]).unwrap();
         }
+    }
+
+    /// A linked game's checksums are read only when the caller passes
+    /// `linked` AND the link is allowed online when the child reads it;
+    /// without `linked` the strict read refuses the link.
+    #[test]
+    fn the_hashes_job_follows_a_library_link_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let games = dir.path().join("games");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&games).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("real.bin"), b"linked game bytes").unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("real.bin"), games.join("Game.bin")).unwrap();
+        let link = games.join("Game.bin");
+
+        let strict = job("hashes", &[], &link).unwrap();
+        assert!(strict.is_err(), "a link is refused without `linked`");
+        // `linked` is checked again here: not authorised, not read.
+        crate::scan_links::set_test_grants(Some(Default::default()));
+        let unauthorised = job("hashes", &["linked"], &link).unwrap();
+        assert!(unauthorised.is_err(), "{unauthorised:?}");
+
+        let mut grants = crate::scan_links::OnlineLinkGrants::default();
+        grants.authorise(&link).unwrap();
+        crate::scan_links::set_test_grants(Some(grants));
+        let followed = job("hashes", &["linked"], &link).unwrap().unwrap();
+        let hashes: crate::identity_source::hashing::LocalHashes =
+            serde_json::from_slice(&followed).unwrap();
+        let plain = job("hashes", &[], &elsewhere.join("real.bin"))
+            .unwrap()
+            .unwrap();
+        let plain: crate::identity_source::hashing::LocalHashes =
+            serde_json::from_slice(&plain).unwrap();
+        assert_eq!(hashes.sha1, plain.sha1);
+        assert!(job("hashes", &["other"], &link).is_none());
+
+        // The question alone, as the GUI asks it off its own thread.
+        crate::scan_links::set_test_grants(Some(Default::default()));
+        assert!(job("online", &[], &link).unwrap().is_err());
+        let mut grants = crate::scan_links::OnlineLinkGrants::default();
+        grants.authorise(&link).unwrap();
+        crate::scan_links::set_test_grants(Some(grants));
+        assert_eq!(job("online", &[], &link).unwrap(), Ok(Vec::new()));
+        crate::scan_links::set_test_grants(None);
     }
 
     /// The real reader, through this test program.

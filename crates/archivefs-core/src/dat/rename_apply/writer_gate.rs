@@ -19,7 +19,26 @@
 
 use std::path::{Path, PathBuf};
 
+mod confinement;
 mod profile;
+
+/// Remembers a journal folder or a game folder this process is working on: an
+/// unregistered EmuWiz that could write there always closes the gate, however
+/// it is sandboxed.
+pub(super) fn protect(path: &Path) {
+    confinement::protect(path);
+}
+
+/// Why a running EmuWiz is not shown by the kernel to be unable to write this
+/// process's profile, or the given journal and game folders (`None` when it
+/// is shown so). A diagnostic for acceptance probes: it decides nothing and
+/// reads only the process's mount table, privileges and open-file names.
+pub fn sandbox_diagnostic(pid: u32, folders: &[std::path::PathBuf]) -> Option<&'static str> {
+    for folder in folders {
+        confinement::protect(folder);
+    }
+    confinement::why_not_confined(pid)
+}
 
 /// Alternate process-table root (default `/proc`). Set by test isolation and
 /// compiled only into test builds: an environment variable must never be able
@@ -377,21 +396,45 @@ fn candidate_executable(process: &Path) -> Result<Option<PathBuf>, String> {
             {
                 return Ok(None);
             }
-            let zombie = std::fs::read_to_string(process.join("stat"))
-                .ok()
-                .and_then(|stat| {
-                    stat.rsplit_once(')')
-                        .map(|(_, rest)| rest.split_whitespace().next() == Some("Z"))
-                })
-                .unwrap_or(false);
-            if zombie {
-                Ok(None)
-            } else {
-                Err(inspection_error(error))
+            let zombie = || {
+                std::fs::read_to_string(process.join("stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rsplit_once(')')
+                            .map(|(_, rest)| rest.split_whitespace().next() == Some("Z"))
+                    })
+                    .unwrap_or(false)
+            };
+            if zombie() {
+                return Ok(None);
             }
+            // A process that is in the middle of exiting has already given up
+            // its program (`exe` is NotFound) but is not yet a zombie and not
+            // yet gone. That lasts moments: wait, briefly and boundedly, for
+            // it to finish exiting. One that stays alive without a readable
+            // program still refuses.
+            if error.kind() == std::io::ErrorKind::NotFound {
+                for _ in 0..EXITING_PROCESS_CHECKS {
+                    std::thread::sleep(EXITING_PROCESS_PAUSE);
+                    if let Ok(executable) = read_executable_link(process) {
+                        return Ok(Some(executable));
+                    }
+                    if std::fs::metadata(process)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        || zombie()
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+            Err(inspection_error(error))
         }
     }
 }
+
+/// How long an exiting process is given to finish exiting (100 x 5 ms).
+const EXITING_PROCESS_CHECKS: u32 = 100;
+const EXITING_PROCESS_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -1021,6 +1064,31 @@ pub(crate) mod tests {
         assert!(candidate_executable(&process).unwrap().is_none());
         std::fs::remove_dir_all(&process).unwrap();
         assert!(candidate_executable(&process).unwrap().is_none());
+    }
+
+    /// A process caught mid-exit (program already given up, not yet a zombie,
+    /// not yet gone) is waited for, not refused at once: on a busy machine
+    /// some short-lived program is always exiting, and that refused real
+    /// journal work (link-repair rehearsal 2026-12-05, twice). One that
+    /// never finishes exiting still refuses (the test above).
+    #[test]
+    fn a_process_caught_while_exiting_is_waited_for_and_then_safe() {
+        for becomes_zombie in [true, false] {
+            let table = fake_table("sleep", 4_800_004, "84");
+            let process = table.path().join("4800004");
+            std::fs::remove_file(process.join("exe")).unwrap();
+            let finishing = process.clone();
+            let exit = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                if becomes_zombie {
+                    std::fs::write(finishing.join("stat"), "4800004 (sleep) Z 1 1").unwrap();
+                } else {
+                    std::fs::remove_dir_all(&finishing).unwrap();
+                }
+            });
+            assert!(candidate_executable(&process).unwrap().is_none());
+            exit.join().unwrap();
+        }
     }
 
     /// Adds a process whose `exe` the kernel hides (PermissionDenied).

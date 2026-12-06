@@ -127,7 +127,7 @@ pub fn rollback_transaction(
     journal_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<RollbackOutcome, String> {
-    rollback_transaction_inner(transaction, journal_dir, cancel, None, false, None)
+    rollback_transaction_inner(transaction, journal_dir, cancel, None, false, None, None)
 }
 
 /// Identical to [`rollback_transaction`], but additionally re-verifies, for
@@ -147,7 +147,58 @@ pub fn rollback_transaction_confined(
     cancel: &AtomicBool,
     trusted: &TrustedRoots,
 ) -> Result<RollbackOutcome, String> {
-    rollback_transaction_inner(transaction, journal_dir, cancel, Some(trusted), false, None)
+    rollback_transaction_inner(
+        transaction,
+        journal_dir,
+        cancel,
+        Some(trusted),
+        false,
+        None,
+        None,
+    )
+}
+
+/// Identical to [`rollback_transaction`], except that every entry whose
+/// destination is in `keep` is left exactly as it is: not checked, not
+/// reversed, still Applied. With nothing else left to undo the transaction
+/// keeps its state, so a later ordinary Undo still covers the kept entries.
+/// For a front-end export whose game list still depends on some of its links.
+pub fn rollback_transaction_keeping(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    keep: &std::collections::BTreeSet<std::path::PathBuf>,
+) -> Result<RollbackOutcome, String> {
+    rollback_transaction_inner(
+        transaction,
+        journal_dir,
+        cancel,
+        None,
+        false,
+        None,
+        Some(keep),
+    )
+}
+
+/// As [`rollback_retrodeck_links`], leaving the links in `keep` applied (a
+/// game ES-DE still lists after a partial Undo of the combined operation).
+pub(crate) fn rollback_retrodeck_links_keeping(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    trusted: &TrustedRoots,
+    keep: &std::collections::BTreeSet<std::path::PathBuf>,
+) -> Result<RollbackOutcome, String> {
+    crate::launch::es_de_publish::operation::validate_child(journal_dir, transaction)?;
+    rollback_transaction_inner(
+        transaction,
+        journal_dir,
+        cancel,
+        Some(trusted),
+        true,
+        None,
+        Some(keep),
+    )
 }
 
 pub(crate) fn rollback_retrodeck_links(
@@ -157,7 +208,15 @@ pub(crate) fn rollback_retrodeck_links(
     trusted: &TrustedRoots,
 ) -> Result<RollbackOutcome, String> {
     crate::launch::es_de_publish::operation::validate_child(journal_dir, transaction)?;
-    rollback_transaction_inner(transaction, journal_dir, cancel, Some(trusted), true, None)
+    rollback_transaction_inner(
+        transaction,
+        journal_dir,
+        cancel,
+        Some(trusted),
+        true,
+        None,
+        None,
+    )
 }
 
 /// The one refusal text for a journal whose Undo was surrendered.
@@ -186,6 +245,7 @@ pub fn rollback_disc_sets(
         None,
         false,
         Some(sets),
+        None,
     )
 }
 
@@ -647,12 +707,16 @@ fn rollback_transaction_inner(
     trusted: Option<&TrustedRoots>,
     coordinated: bool,
     only_sets: Option<&std::collections::BTreeSet<String>>,
+    keep: Option<&std::collections::BTreeSet<std::path::PathBuf>>,
 ) -> Result<RollbackOutcome, String> {
+    let keep = keep.filter(|keep| !keep.is_empty());
     let state_before = transaction.state;
     if !coordinated {
         crate::launch::es_de_publish::operation::require_independent(journal_dir, transaction)?;
     }
     // No Undo while an older, unsealing EmuWiz could rewrite this journal.
+    super::writer_gate::protect(journal_dir);
+    super::writer_gate::protect(Path::new(&transaction.source_scan_root));
     super::writer_gate::check()?;
     // Undo was surrendered on purpose (Finalise Replacement). This is judged
     // on the caller's copy here and again against the journal on disk by the
@@ -819,7 +883,7 @@ fn rollback_transaction_inner(
         only_sets.is_none_or(|sets| {
             crate::database::organisation_paths::disc_set_of(entry)
                 .is_some_and(|lead| sets.contains(&lead))
-        })
+        }) && keep.is_none_or(|keep| !keep.contains(&entry.destination_path))
     };
     // Reverse order of successful operations only; the files of one disc set
     // are handled one after another, so a failure inside a set can be made
@@ -1250,7 +1314,10 @@ fn rollback_transaction_inner(
     // nothing to process and was recorded as a full rollback.
     for (index, entry) in transaction.entries.iter().enumerate() {
         let already_reported = reported.contains(&index);
-        if entry.state == EntryState::RollbackFailed && !already_reported {
+        // A link the caller keeps (a game list still points at it) is not
+        // part of this Undo, whatever an earlier attempt recorded.
+        let kept = keep.is_some_and(|keep| keep.contains(&entry.destination_path));
+        if entry.state == EntryState::RollbackFailed && !already_reported && !kept {
             let earlier = entry
                 .failure_reason
                 .as_deref()
@@ -1274,7 +1341,19 @@ fn rollback_transaction_inner(
 
     let fully_rolled_back = failed.is_empty() && remaining_incomplete.is_empty();
 
-    transaction.state = if only_sets.is_some() && fully_rolled_back {
+    let entries_kept = keep.is_some_and(|keep| {
+        transaction.entries.iter().any(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Applied | EntryState::RollbackFailed | EntryState::RollingBack
+            ) && keep.contains(&entry.destination_path)
+        })
+    });
+    transaction.state = if entries_kept && fully_rolled_back {
+        // Everything else was put back; the kept links are still in place,
+        // so the export is still applied and a later Undo covers them.
+        TransactionState::Applied
+    } else if only_sets.is_some() && fully_rolled_back {
         // Only the named sets were put back: the transaction keeps its state
         // (the other entries are untouched and a normal Undo still covers them).
         state_before
@@ -1699,7 +1778,15 @@ pub(super) fn rollback_coordinated_for_test(
     cancel: &AtomicBool,
     trusted: &TrustedRoots,
 ) -> Result<RollbackOutcome, String> {
-    rollback_transaction_inner(transaction, journal_dir, cancel, Some(trusted), true, None)
+    rollback_transaction_inner(
+        transaction,
+        journal_dir,
+        cancel,
+        Some(trusted),
+        true,
+        None,
+        None,
+    )
 }
 
 /// Whether a link's folders are unreachable right now (a folder or device is
@@ -1743,6 +1830,8 @@ pub fn abandon_unavailable_links(
     indices: &[usize],
 ) -> Result<(), String> {
     crate::launch::es_de_publish::operation::require_independent(journal_dir, transaction)?;
+    super::writer_gate::protect(journal_dir);
+    super::writer_gate::protect(Path::new(&transaction.source_scan_root));
     super::writer_gate::check()?;
     let _live = super::journal::mark_transaction_live(journal_dir, &transaction.transaction_id);
     if indices.is_empty() {

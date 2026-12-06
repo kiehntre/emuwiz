@@ -586,6 +586,8 @@ pub(crate) fn begin(
     path: &Path,
     transaction: &RenameTransaction,
 ) -> Result<Intent, String> {
+    super::writer_gate::protect(journal_dir);
+    super::writer_gate::protect(Path::new(&transaction.source_scan_root));
     super::writer_gate::check()?;
     // As the journal writer always has, create a missing journal folder.
     std::fs::create_dir_all(journal_dir)

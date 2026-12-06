@@ -10,8 +10,11 @@
 //!
 //! Everything shown comes from `archivefs_core::collection_intelligence`. This
 //! module starts that check on a worker thread and puts its answer into plain
-//! words. It never changes a library entry, a "file not found" mark, a link
-//! or a game file, and it offers no button that could.
+//! words. The check never changes a library entry, a "file not found" mark,
+//! a link or a game file. Its "Repair links" tab (`link_repair_section`)
+//! offers to repair the links whose file it found for certain, with a
+//! preview, progress, Cancel and one Undo; nothing else here changes
+//! anything.
 
 use crate::ui::components::{
     ActionStyle, StatusTone, action_button, banner, card, detail_row, status_badge, tab_row,
@@ -29,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
-const INTRO: &str = "When a game file is moved or renamed outside EmuWiz, the library keeps the old entry and marks it \"file not found\". This works out, from evidence, where those files went, and checks the links in your library folders. It only looks: nothing is changed.";
+const INTRO: &str = "When a game file is moved or renamed outside EmuWiz, the library keeps the old entry and marks it \"file not found\". This works out, from evidence, where those files went, and checks the links in your library folders. Checking changes nothing. Broken links whose file was found for certain can then be repaired on the \"Repair links\" tab, with one Undo.";
 const ROW_HEIGHT: f32 = 26.0;
 
 enum Message {
@@ -54,6 +57,7 @@ enum Tab {
     Overview,
     Review,
     Links,
+    Repair,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -90,6 +94,7 @@ pub(super) struct State {
     selected: Option<usize>,
     selected_link: Option<usize>,
     compare_contents: bool,
+    repair: super::link_repair_section::State,
 }
 
 fn tone(class: EvidenceClass) -> StatusTone {
@@ -340,6 +345,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             (Tab::Overview, "Overview"),
             (Tab::Review, "Entries to review"),
             (Tab::Links, "Links"),
+            (Tab::Repair, "Repair links"),
         ],
         state.tab,
     ) {
@@ -350,6 +356,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
         Tab::Overview => overview(ui, &report),
         Tab::Review => review(ui, state, &report),
         Tab::Links => links(ui, state, &report),
+        Tab::Repair => super::link_repair_section::show(ui, &mut state.repair, &report),
     }
 }
 
