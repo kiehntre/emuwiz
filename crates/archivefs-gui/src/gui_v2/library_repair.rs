@@ -66,7 +66,7 @@ impl Step {
         match self {
             Self::Checking => "Checking that nothing else is using your library…",
             Self::SafetyCopy => "Making a safety copy of your library and checking it…",
-            Self::Repairing => "Undoing the unfinished change…",
+            Self::Repairing => "Undoing the half-finished change…",
             Self::CheckingResult => "Checking your repaired library…",
             Self::Undoing => "Putting your library back as it was before the repair…",
         }
@@ -521,17 +521,17 @@ pub(super) fn run_undo(
 // ---- Words -----------------------------------------------------------------
 
 pub(super) const NEEDED_HEADING: &str = "Your library needs a quick repair";
-pub(super) const NEEDED: &str = "EmuWiz was closed while it was saving a change to your library, so that change was left unfinished and EmuWiz cannot open your library until it is tidied up. The repair undoes the unfinished change, which puts your library back exactly as it was last saved. Your game files are not touched.";
+pub(super) const NEEDED: &str = "EmuWiz was closed while it was saving a change to your library, so the change was left half-finished and EmuWiz cannot open your library until it is repaired. The repair undoes that half-finished change, which puts your library back exactly as it was last saved. Your game files are not touched.";
 pub(super) const SAFETY_FIRST: &str = "Before anything is changed, EmuWiz makes a safety copy of your library and checks it. The copy is kept.";
 pub(super) const REPAIR: &str = "Repair my library";
 pub(super) const FINISH_REPAIR_HEADING: &str = "Your library repair was interrupted";
 pub(super) const FINISH_REPAIR: &str = "A repair of your library started but did not finish. Finishing it completes the same repair from the safety copy that was already made and checked. Your game files are not touched.";
 pub(super) const FINISH_REPAIR_ACTION: &str = "Finish the repair";
 pub(super) const FINISH_UNDO_HEADING: &str = "Undoing the repair was interrupted";
-pub(super) const FINISH_UNDO: &str = "EmuWiz was putting your library back as it was before a repair, and that did not finish. Finishing it completes the undo from the safety copy. Nothing is lost: the library as it was after the repair is kept too.";
+pub(super) const FINISH_UNDO: &str = "EmuWiz was putting your library back as it was before a repair, and that did not finish. Finishing it completes the undo from the safety copy. Your library as it was after the repair is kept too.";
 pub(super) const FINISH_UNDO_ACTION: &str = "Finish undoing";
 pub(super) const CONFIRM_HEADING: &str = "Repair your library?";
-pub(super) const CONFIRM: &str = "EmuWiz will:\n1. make a safety copy of your library and check it,\n2. undo the unfinished change,\n3. check your repaired library.\nThe unfinished change itself is not kept. If EmuWiz was scanning your game folders when it closed, scan again afterwards to pick up what that scan had not saved. Close any other EmuWiz windows first.";
+pub(super) const CONFIRM: &str = "EmuWiz will:\n1. make a safety copy of your library and check it,\n2. undo the half-finished change,\n3. check your repaired library.\nThe half-finished change is not kept. If EmuWiz was scanning your game folders when it closed, scan again afterwards to pick up what that scan had not saved. Close any other EmuWiz windows first.";
 pub(super) const CONFIRM_ACTION: &str = "Repair";
 pub(super) const CHECKING: &str = "Checking your library…";
 pub(super) const WORKING_HEADING: &str = "Repairing your library";
@@ -542,10 +542,10 @@ pub(super) const REPAIRED_HEADING: &str = "Your library has been repaired";
 pub(super) const UNDO: &str = "Undo repair";
 pub(super) const DONE: &str = "Done";
 pub(super) const CONFIRM_UNDO_HEADING: &str = "Undo the repair?";
-pub(super) const CONFIRM_UNDO: &str = "This puts your library back exactly as it was before the repair, including the unfinished change, so EmuWiz will not open it again until it is repaired. Nothing is lost: your library as it is now is kept in the repair folder first.";
+pub(super) const CONFIRM_UNDO: &str = "This puts your library back exactly as it was before the repair, including the half-finished change, so EmuWiz cannot open it again until it is repaired. Your library as it is now is saved in the repair folder first.";
 pub(super) const STOPPED_HEADING: &str = "The repair could not be finished";
 pub(super) const HELD_HEADING: &str = "Your library is in use";
-pub(super) const MANUAL: &str = "If this keeps happening, the manual recovery steps are in docs/DATABASE_RECOVERY.md in the EmuWiz folder.";
+pub(super) const MANUAL: &str = "If this keeps happening, the manual recovery steps are in the EmuWiz documentation (DATABASE_RECOVERY.md).";
 
 fn holder_sentence(holder: &Holder) -> String {
     match holder {
@@ -624,12 +624,12 @@ fn repaired_text(repaired: &Repaired) -> String {
     };
     text.push(' ');
     text.push_str(if receipt.journal_restored_content {
-        "The unfinished change was undone, so anything it had not finished saving is not in your library. If EmuWiz was scanning when it closed, scan your game folders again."
+        "The half-finished change was undone, so anything it had not finished saving is not in your library. If EmuWiz was scanning when it closed, scan your game folders again."
     } else {
-        "Nothing had to be undone: the unfinished change had not reached your library yet."
+        "Nothing had to be undone: the half-finished change had not reached your library yet."
     });
     text.push_str(&format!(
-        "\n\nA safety copy of your library as it was before the repair is kept in {}. EmuWiz never deletes it; you can remove it yourself once you are happy.",
+        "\n\nA safety copy of your library as it was before the repair is kept in {}. EmuWiz never deletes it; you can delete it yourself when you no longer need it.",
         receipt.recovery_dir.display()
     ));
     text

@@ -377,8 +377,16 @@ fn what_the_player_reads_never_names_the_journal_or_a_command() {
             let lower = said.to_lowercase();
             assert!(!lower.contains("journal"), "{phase:?}: {said}");
             assert!(!lower.contains("emuwiz-cli"), "{phase:?}: {said}");
+            // GAME ID review: the screen cannot know that nothing is lost,
+            // and repair is never optional "tidying".
+            assert!(!lower.contains("nothing is lost"), "{phase:?}: {said}");
+            assert!(!lower.contains("tidied"), "{phase:?}: {said}");
+            assert!(!lower.contains("unfinished change"), "{phase:?}: {said}");
         }
     }
+    // An AppImage has no "EmuWiz folder": name the document so it can be searched.
+    assert!(MANUAL.contains("(DATABASE_RECOVERY.md)"), "{MANUAL}");
+    assert!(!MANUAL.contains("EmuWiz folder"), "{MANUAL}");
     assert!(words(&Phase::Idle).is_none());
     assert!(words(&Phase::StillSaving(None)).is_none());
 }
