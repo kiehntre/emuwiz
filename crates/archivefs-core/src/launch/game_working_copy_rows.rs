@@ -213,7 +213,16 @@ enum Resolved {
 }
 
 fn resolve(root: &Path, row: &Path, real: &Path, history: History) -> Result<Resolved, String> {
-    let digest = digest_of(real)?;
+    resolve_known(root, row, real, history, digest_of(real)?)
+}
+
+fn resolve_known(
+    root: &Path,
+    row: &Path,
+    real: &Path,
+    history: History,
+    digest: String,
+) -> Result<Resolved, String> {
     let key = &digest[..KEY_LENGTH];
     let earlier: Vec<PathBuf> = folders_of_row(root, row, real, history)
         .into_iter()
@@ -262,12 +271,94 @@ pub fn kept_status_for_row(
     real: &Path,
     history: History,
 ) -> RowKeptStatus {
+    match digest_of(real) {
+        Ok(digest) => kept_status_for_row_known(root, row, real, history, digest),
+        Err(reason) => RowKeptStatus::Unavailable(reason),
+    }
+}
+
+/// [`kept_status_for_row`] for a page refreshing what it shows: the
+/// original's digest is held for the unchanged file (same device, inode,
+/// size, modification and change times) instead of being read again on
+/// every refresh (review F3 of #776). For showing only: every action reads
+/// the original again with [`kept_status_for_row`].
+#[must_use]
+pub fn kept_status_for_row_held(
+    root: &Path,
+    row: &Path,
+    real: &Path,
+    history: History,
+) -> RowKeptStatus {
+    match held_digest(real) {
+        Ok(digest) => kept_status_for_row_known(root, row, real, history, digest),
+        Err(reason) => RowKeptStatus::Unavailable(reason),
+    }
+}
+
+type Stamp = (u64, u64, u64, i64, i64, i64, i64);
+
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type().is_file().then(|| {
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.size(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    })
+}
+
+static HELD_DIGESTS: std::sync::Mutex<Vec<(PathBuf, Stamp, String)>> =
+    std::sync::Mutex::new(Vec::new());
+const HELD_AT_MOST: usize = 32;
+
+fn held_digest(real: &Path) -> Result<String, String> {
+    let held = |stamp: &Stamp| {
+        HELD_DIGESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(path, at, _)| path == real && at == stamp)
+            .map(|(_, _, digest)| digest.clone())
+    };
+    let before = stamp_of(real);
+    if let Some(digest) = before.as_ref().and_then(held) {
+        return Ok(digest);
+    }
+    let digest = digest_of(real)?;
+    // Held only when the file did not change while it was read.
+    if let Some(stamp) = before.filter(|stamp| stamp_of(real).as_ref() == Some(stamp)) {
+        let mut digests = HELD_DIGESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        digests.retain(|(path, _, _)| path != real);
+        if digests.len() >= HELD_AT_MOST {
+            digests.remove(0);
+        }
+        digests.push((real.to_path_buf(), stamp, digest.clone()));
+    }
+    Ok(digest)
+}
+
+/// [`kept_status_for_row`] with the original's digest already known.
+#[must_use]
+pub fn kept_status_for_row_known(
+    root: &Path,
+    row: &Path,
+    real: &Path,
+    history: History,
+    digest: String,
+) -> RowKeptStatus {
     let with_disk = |folder: PathBuf, changed: bool| match disk_for(&folder, real) {
         Some(disk) if changed => RowKeptStatus::OriginalChanged { folder, disk },
         Some(disk) => RowKeptStatus::Kept { folder, disk },
         None => RowKeptStatus::NoCopyYet,
     };
-    match resolve(root, row, real, history) {
+    match resolve_known(root, row, real, history, digest) {
         Err(reason) => RowKeptStatus::Unavailable(reason),
         Ok(Resolved::Changed { folder, .. }) => with_disk(folder, true),
         Ok(Resolved::Saved { folder }) => with_disk(folder, false),

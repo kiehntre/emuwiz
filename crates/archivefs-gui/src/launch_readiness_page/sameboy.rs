@@ -67,7 +67,7 @@ impl Request {
         Ok(Self {
             plan: plan.clone(),
             candidate: candidate.clone(),
-            content_identity: content_capture(path)?,
+            content_identity: super::row_link::offered(path, capture)?,
         })
     }
 

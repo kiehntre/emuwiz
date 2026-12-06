@@ -649,3 +649,105 @@ fn an_undo_whose_marker_cannot_be_written_is_refused() {
     assert_eq!(fs::read(&kept.disk).unwrap(), b"saved");
     assert!(marker.is_dir());
 }
+
+/// Review R1 of #776: when the removal's journal line cannot be written,
+/// nothing is deleted and the earlier disk is put back where it was.
+#[test]
+fn a_removal_that_cannot_be_written_down_deletes_nothing() {
+    let _serial = staging_serial();
+    let game = game(&[0x79; 4096]);
+    let kept = game.played(b"progress");
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    let before = everything(&aside.entry);
+    let journal = aside.entry.parent().unwrap().join("journal.log");
+    let _ = fs::remove_file(&journal);
+    fs::create_dir(&journal).unwrap();
+
+    let refused = remove_earlier(&game.root, &aside.entry, &NoEmulator).unwrap_err();
+
+    assert!(refused.contains("nothing was removed"), "{refused}");
+    assert_eq!(everything(&aside.entry), before);
+    assert_eq!(listed(&game, &aside.entry).entry, aside.entry);
+}
+
+/// Review R2 of #776: the crash state where the Undo marker was written but
+/// the journal was never saved as Undoing (still Published) is an Undo that
+/// did not happen: the disk stays held.
+#[test]
+fn a_marker_beside_a_journal_still_published_keeps_holding() {
+    let _serial = staging_serial();
+    let game = game(&[0x7a; 4096]);
+    let folders = folders(&game);
+    let kept = game.played(b"saved");
+    let journal = restored(&game, &folders, &kept, b"later");
+    assert_eq!(
+        journal.status,
+        crate::save_snapshots::tree_restore::TreeRestoreStatus::Published
+    );
+    let marker =
+        crate::save_snapshots::tree_restore::safety::undone_marker_path(&journal.journal_path);
+    fs::write(&marker, journal.transaction_id.as_bytes()).unwrap();
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+
+    assert_eq!(listed(&game, &aside.entry).undo_hold, Some(UndoHold::Live));
+    let refused = remove_earlier(&game.root, &aside.entry, &NoEmulator).unwrap_err();
+    assert!(refused.contains("undo a restore"), "{refused}");
+    assert!(aside.copy.exists());
+}
+
+/// Review R3 of #776: disks set aside in the same second as the restore
+/// cannot be told apart, so each of them is held, not just one.
+#[test]
+fn every_disk_set_aside_with_the_restore_is_held() {
+    let _serial = staging_serial();
+    let game = game(&[0x7b; 4096]);
+    let folders = folders(&game);
+    let kept = game.played(b"saved");
+    let journal = restored(&game, &folders, &kept, b"later");
+    let started = journal.started_unix_seconds;
+    let named = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    let next = game.played(b"next disk");
+    let also = reset(&game.root, &next.folder, Reason::Reset, &NoEmulator).unwrap();
+    set_moved(&named.entry, started);
+    set_moved(&also.entry, started);
+
+    assert_eq!(listed(&game, &named.entry).undo_hold, Some(UndoHold::Live));
+    assert_eq!(listed(&game, &also.entry).undo_hold, Some(UndoHold::Live));
+    // One set aside strictly after the first later move is not held.
+    let last = game.played(b"last disk");
+    let later = reset(&game.root, &last.folder, Reason::Reset, &NoEmulator).unwrap();
+    set_moved(&also.entry, started + 5);
+    set_moved(&later.entry, started + 10);
+    assert_eq!(listed(&game, &named.entry).undo_hold, Some(UndoHold::Live));
+    assert_eq!(listed(&game, &also.entry).undo_hold, Some(UndoHold::Live));
+    assert_eq!(listed(&game, &later.entry).undo_hold, None);
+}
+
+/// Review F1 of #776: a journal naming the kept folder through another
+/// spelling of the same data folder still holds its disk.
+#[cfg(unix)]
+#[test]
+fn a_journal_naming_the_folder_another_way_keeps_holding() {
+    let _serial = staging_serial();
+    let game = game(&[0x7c; 4096]);
+    let folders = folders(&game);
+    let kept = game.played(b"saved");
+    let journal = restored(&game, &folders, &kept, b"later");
+    let destination = journal.destination_root.clone();
+    let data = destination.parent().unwrap().parent().unwrap();
+    let alias = data.parent().unwrap().join("data-alias");
+    std::os::unix::fs::symlink(data, &alias).unwrap();
+    let mut respelt = journal.clone();
+    respelt.destination_root = alias.join(destination.strip_prefix(data).unwrap());
+    fs::write(&journal.journal_path, serde_json::to_vec(&respelt).unwrap()).unwrap();
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+
+    assert_eq!(listed(&game, &aside.entry).undo_hold, Some(UndoHold::Live));
+}
+
+fn set_moved(entry: &Path, unix_seconds: u64) {
+    let path = entry.join(RECORD_NAME);
+    let mut record: EarlierRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record.moved_unix_seconds = unix_seconds;
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+}

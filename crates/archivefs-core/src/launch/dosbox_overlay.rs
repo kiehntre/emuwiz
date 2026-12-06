@@ -282,6 +282,22 @@ pub(super) fn unix_seconds() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// After a removal's journal line could not be written: renames the hidden
+/// `.removing` folder back to where it was (never over anything) and says
+/// why nothing was removed.
+pub(super) fn put_back(removing: &Path, folder: &Path, error: &str) -> String {
+    match rename_noreplace(removing, folder) {
+        Ok(()) => {
+            format!("the removal could not be written down ({error}), so nothing was removed")
+        }
+        Err(back) => format!(
+            "the removal could not be written down ({error}), so nothing was removed; it is \
+             kept in {} because it could not be put back ({back})",
+            removing.display()
+        ),
+    }
+}
+
 pub(super) fn journal(folder: &Path, line: &str) -> Result<(), String> {
     let path = folder.join(JOURNAL_FILE);
     let failed =
@@ -838,15 +854,18 @@ impl GameOverlay {
         let removing = self.folder.join(format!(".{name}.removing"));
         rename_noreplace(folder, &removing)
             .map_err(|error| format!("it could not be removed: {error}. Nothing was changed"))?;
-        let noted = journal(
+        // Nothing is deleted unless the removal was written down first: if
+        // the journal line cannot be written, the folder is put back.
+        if let Err(error) = journal(
             &self.folder,
             &format!("removed by the player: {what} {name} ({bytes} bytes)"),
-        );
+        ) {
+            return Err(put_back(&removing, folder, &error));
+        }
         std::fs::remove_dir_all(&removing)
             .map_err(|error| format!("{} could not be deleted: {error}", removing.display()))?;
         // The small note beside a moved-aside copy goes with it.
         let _ = std::fs::remove_file(aside_record(folder));
-        noted?;
         Ok(bytes)
     }
 

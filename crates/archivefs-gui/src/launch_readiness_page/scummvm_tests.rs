@@ -101,7 +101,7 @@ impl Lab {
 
     fn request(&self) -> Option<StandaloneLaunchRequest> {
         let plan = self.plan(true);
-        standalone_launch_request(
+        standalone_launch_request_now(
             &plan,
             &plan.candidates[0],
             None,
@@ -161,7 +161,7 @@ fn no_executable_wrong_platform_file_or_link_content_offer_no_launch() {
     // No installed ScummVM: the planner has no candidate to run.
     let plan = lab.plan(false);
     assert!(
-        standalone_launch_request(
+        standalone_launch_request_now(
             &plan,
             &plan.candidates[0],
             None,
@@ -177,7 +177,7 @@ fn no_executable_wrong_platform_file_or_link_content_offer_no_launch() {
     let mut plan = lab.plan(true);
     plan.platform_id = Some("DOS".into());
     assert!(
-        standalone_launch_request(
+        standalone_launch_request_now(
             &plan,
             &plan.candidates[0],
             None,
@@ -195,7 +195,7 @@ fn no_executable_wrong_platform_file_or_link_content_offer_no_launch() {
     let mut plan = lab.plan(true);
     plan.candidates[0].content.resolved_path = Some(file);
     assert!(
-        standalone_launch_request(
+        standalone_launch_request_now(
             &plan,
             &plan.candidates[0],
             None,
@@ -214,7 +214,7 @@ fn no_executable_wrong_platform_file_or_link_content_offer_no_launch() {
     let mut plan = lab.plan(true);
     plan.candidates[0].content.resolved_path = Some(link);
     assert!(
-        standalone_launch_request(
+        standalone_launch_request_now(
             &plan,
             &plan.candidates[0],
             None,
@@ -232,7 +232,7 @@ fn no_executable_wrong_platform_file_or_link_content_offer_no_launch() {
     let mut plan = lab.plan(true);
     plan.candidates[0].content.resolved_path = Some(broken);
     assert!(
-        standalone_launch_request(
+        standalone_launch_request_now(
             &plan,
             &plan.candidates[0],
             None,
@@ -248,7 +248,7 @@ fn no_executable_wrong_platform_file_or_link_content_offer_no_launch() {
     let mut plan = lab.plan(true);
     plan.candidates[0].readiness = LaunchReadiness::Blocked;
     assert!(
-        standalone_launch_request(
+        standalone_launch_request_now(
             &plan,
             &plan.candidates[0],
             None,

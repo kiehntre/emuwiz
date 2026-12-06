@@ -199,8 +199,9 @@ fn planned_openmsx_mx1_candidate_hands_core_machine_to_shared_launcher() {
     plan.platform_id = Some("MSX".into());
     plan.game_key = Some("verified-msx-fixture".into());
 
-    let request = standalone_launch_request(&plan, &candidate, None, None, None, None, None, None)
-        .expect("the planned MX1 candidate should produce the typed openMSX request");
+    let request =
+        standalone_launch_request_now(&plan, &candidate, None, None, None, None, None, None)
+            .expect("the planned MX1 candidate should produce the typed openMSX request");
     let StandaloneLaunchRequest::OpenMsx(request, roots) = request else {
         panic!("openMSX candidate did not enter the shared standalone lifecycle");
     };
@@ -261,7 +262,8 @@ fn openmsx_request_refuses_an_unsupported_cartridge_extension() {
     plan.platform_id = Some("MSX".into());
     plan.game_key = Some("fixture".into());
     assert!(
-        standalone_launch_request(&plan, &candidate, None, None, None, None, None, None).is_none()
+        standalone_launch_request_now(&plan, &candidate, None, None, None, None, None, None)
+            .is_none()
     );
 }
 
@@ -361,7 +363,7 @@ fn verified_pbp_candidate_reaches_the_existing_ppsspp_launch_request() {
         unreachable!();
     };
 
-    let request = standalone_launch_request(
+    let request = standalone_launch_request_now(
         &plan,
         &candidate,
         None,
@@ -410,8 +412,9 @@ fn planned_openmsx_msx2_cartridge_handoff_keeps_the_msx2_cbios_binding() {
     let mut plan = plan_with(vec![candidate.clone()]);
     plan.platform_id = Some("MSX2".into());
     plan.game_key = Some("verified-msx2-fixture".into());
-    let request = standalone_launch_request(&plan, &candidate, None, None, None, None, None, None)
-        .expect("the planned MX2 candidate should produce the typed openMSX request");
+    let request =
+        standalone_launch_request_now(&plan, &candidate, None, None, None, None, None, None)
+            .expect("the planned MX2 candidate should produce the typed openMSX request");
     let StandaloneLaunchRequest::OpenMsx(request, _) = request else {
         panic!("openMSX candidate did not enter the shared standalone lifecycle");
     };

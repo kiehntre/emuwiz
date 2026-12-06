@@ -82,6 +82,7 @@ pub(crate) mod mesen;
 pub(crate) mod openrct2;
 pub(crate) mod ps3_package;
 mod rmg;
+pub(crate) mod row_link;
 pub(crate) mod ryujinx;
 mod sameboy;
 pub(crate) mod saturn_core;
@@ -1040,6 +1041,28 @@ pub(crate) fn play_may_use(plan: &LaunchPlan, adapter: &str) -> bool {
 /// carries the exact typed request that the selected adapter preflights again
 /// before spawning anything.
 pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction {
+    let action = gamer_play_action_now(input);
+    // A route whose request waits for the row's link answer (worked out off
+    // the drawing thread) is still being checked, not refused.
+    if matches!(action, GamerPlayAction::BlockedTyped(_))
+        && let LaunchReadinessInput::Plan { plan, .. } = input
+        && plan.candidates.iter().any(|candidate| {
+            candidate
+                .content
+                .resolved_path
+                .as_deref()
+                .is_some_and(row_link::pending)
+        })
+    {
+        return GamerPlayAction::BlockedTyped(GamerBlocker::new(
+            GamerBlockerKind::CheckingGame,
+            row_link::CHECKING.to_owned(),
+        ));
+    }
+    action
+}
+
+fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
     // Atari ST: a single, fully preflighted Hatari profile launches through
     // the isolated disposable session (see `hatari`).
     if let LaunchReadinessInput::AtariSt(snapshot) = input
@@ -5626,6 +5649,34 @@ pub(crate) fn standalone_status_allows_request(candidate: &LaunchCandidate) -> b
         .all(|warning| warning.kind == LaunchWarningKind::MameMachineFlagged)
 }
 
+/// [`standalone_launch_request`] as a background worker sees it: the row's
+/// link answer is read, not awaited (tests).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn standalone_launch_request_now(
+    plan: &LaunchPlan,
+    candidate: &LaunchCandidate,
+    duckstation: Option<&DuckStationLaunchContext>,
+    ppsspp: Option<&PpssppLaunchContext>,
+    rpcs3: Option<&Rpcs3LaunchContext>,
+    xemu: Option<&XemuLaunchContext>,
+    xenia: Option<&XeniaLaunchContext>,
+    melonds: Option<&MelonDsLaunchContext>,
+) -> Option<StandaloneLaunchRequest> {
+    crate::storage_gate::waiting(|| {
+        standalone_launch_request(
+            plan,
+            candidate,
+            duckstation,
+            ppsspp,
+            rpcs3,
+            xemu,
+            xenia,
+            melonds,
+        )
+    })
+}
+
 fn standalone_launch_request(
     plan: &LaunchPlan,
     candidate: &LaunchCandidate,
@@ -5660,20 +5711,15 @@ fn standalone_launch_request(
             // game directory and a named executable are offered; a folder
             // reached through a library link is resolved by the shared link
             // gate first, and core launches it from its real folder.
-            let folder_ok = archivefs_core::launch::linked_content::resolve_launch_content(&path)
-                .is_ok_and(|content| {
-                    std::fs::symlink_metadata(&content.real).is_ok_and(|m| m.is_dir())
-                });
+            // Worked out off the drawing thread (no request until known).
+            let link = row_link::row_link(&path)?;
+            let folder_ok = link.content.is_ok() && link.real_is_dir;
             (platform == archivefs_core::launch::SCUMMVM_SUPPORTED_PLATFORM_ID && folder_ok)
                 .then(|| {
                     profile_path.clone().map(|expected_executable| {
                         StandaloneLaunchRequest::ScummVm(
                             archivefs_core::launch::ScummVmLaunchRequest {
-                                offered_content:
-                                    archivefs_core::launch::linked_content::resolve_launch_content(
-                                        &path,
-                                    )
-                                    .ok(),
+                                offered_content: link.content.clone().ok(),
                                 selected_game_folder: path,
                                 expected_game_key: game_key,
                                 expected_executable,
@@ -5840,10 +5886,10 @@ fn standalone_launch_request(
                 .find(|p| &p.profile_id == profile_id)?;
             let binding =
                 archivefs_core::patch_manager::resolve_rpcs3_native_launch_binding(profile).ok()?;
+            let link = row_link::row_link(&path)?;
             Some(StandaloneLaunchRequest::Rpcs3(
                 Rpcs3LaunchRequest {
-                    offered_content:
-                        archivefs_core::launch::linked_content::resolve_launch_content(&path).ok(),
+                    offered_content: link.content.clone().ok(),
                     selected_content_path: path,
                     expected_platform_id: platform,
                     expected_game_key: game_key,
@@ -5891,10 +5937,10 @@ fn standalone_launch_request(
                 context.roots.chosen_executable.as_deref(),
             )
             .ok()?;
+            let link = row_link::row_link(&path)?;
             Some(StandaloneLaunchRequest::Xenia(
                 XeniaLaunchRequest {
-                    offered_content:
-                        archivefs_core::launch::linked_content::resolve_launch_content(&path).ok(),
+                    offered_content: link.content.clone().ok(),
                     selected_content_path: path,
                     expected_platform_id: platform,
                     expected_game_key: game_key,
@@ -6564,6 +6610,8 @@ fn show_candidate(
     launch_choices: &launch_choice::LaunchChoiceState,
     choice_action: &mut Option<launch_choice::LaunchChoiceAction>,
 ) -> bool {
+    // Answers worked out off this thread ask this window to draw again.
+    row_link::remember_window(ui.ctx());
     let mut open_doctor = false;
     widgets::card(ui, |ui| {
         let (name, profile) = target_labels(&candidate.target);
@@ -8139,15 +8187,7 @@ mod scummvm_tests;
 fn linked_or_plain_content_identity(
     path: &std::path::Path,
 ) -> Option<archivefs_core::launch::process_spawn::CapturedFileIdentity> {
-    match archivefs_core::launch::linked_content::linked_file_identity(path) {
-        Some(linked) => linked.ok(),
-        None => std::fs::symlink_metadata(path)
-            .ok()
-            .filter(|metadata| metadata.file_type().is_file())
-            .map(|metadata| {
-                archivefs_core::launch::process_spawn::CapturedFileIdentity::capture(&metadata)
-            }),
-    }
+    row_link::row_link(path)?.identity.clone()
 }
 
 #[cfg(test)]

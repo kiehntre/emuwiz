@@ -374,3 +374,27 @@ fn reset_changes_can_be_brought_back_exactly_and_neither_action_deletes() {
     assert_eq!(saved(&overlay).as_deref(), Some("second"));
     assert!(journal_of(&overlay).contains("brought back"));
 }
+
+/// Review R1 of #776: when the removal's journal line cannot be written,
+/// nothing is deleted and the folder is put back where it was.
+#[test]
+fn a_removal_that_cannot_be_written_down_deletes_nothing() {
+    let world = world();
+    let game = world.game("keen");
+    let overlay = world.store.open(&world.row("Keen"), &game, "c1").unwrap();
+    save(&overlay, "level 3");
+    let kept = overlay.reset().unwrap().expect("changes were moved aside");
+    let journal = overlay.folder.join(JOURNAL_FILE);
+    fs::remove_file(&journal).unwrap();
+    fs::create_dir(&journal).unwrap();
+
+    let refused = overlay
+        .remove_folder(&kept, "earlier saved disk")
+        .unwrap_err();
+
+    assert!(refused.contains("nothing was removed"), "{refused}");
+    assert_eq!(
+        fs::read_to_string(kept.join("SAVE.DAT")).unwrap(),
+        "level 3"
+    );
+}

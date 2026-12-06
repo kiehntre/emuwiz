@@ -52,6 +52,7 @@ use super::amiga_hdf_working_copy::ensure_private_dir;
 use super::game_working_copy::{self, digest_of};
 use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
 use crate::save_snapshots::kept_copies;
+use crate::save_snapshots::tree_restore::TreeRestoreStatus;
 use crate::save_snapshots::tree_restore::safety::{EmulatorQuiescence, QuiescenceProvider};
 
 /// The folder beside the kept copies that holds every earlier saved disk.
@@ -294,14 +295,34 @@ fn earlier_at(entry: PathBuf) -> Option<Earlier> {
 /// Something of the game's disk that an Undo may reverse.
 struct Undoable {
     unix_seconds: u64,
-    /// The earlier disk its Undo needs; `None` is the disk in use now.
-    names: Option<PathBuf>,
-    /// A restore's `<journal>.undone` marker, if it can have one.
-    marker: Option<PathBuf>,
+    /// The earlier disks its Undo may need; empty is the disk in use now.
+    names: Vec<PathBuf>,
+    /// Whether it is known to be settled: a restore that was undone.
+    settled: bool,
 }
 
 /// Derives, from the records beside it and the restore journals, whether an
 /// Undo may still need the earlier disk at `entry` (VULCAN rule 2026-12-06).
+/// Whether a restore journal's destination is the kept folder `key` under
+/// `data`. Compared as written first, then as the folders really are; when
+/// that cannot be told, it counts (the disk stays held), so a path spelt
+/// differently never releases a disk silently (review F1 of #776).
+fn restores_into(destination: &Path, data: &Path, key: &str) -> bool {
+    if destination.file_name().and_then(|n| n.to_str()) != Some(key) {
+        return false;
+    }
+    let Some(parent) = destination.parent().and_then(Path::parent) else {
+        return true;
+    };
+    if parent == data {
+        return true;
+    }
+    match (parent.canonicalize(), data.canonicalize()) {
+        (Ok(theirs), Ok(ours)) => theirs == ours,
+        _ => true,
+    }
+}
+
 fn undo_hold_of(entry: &Path, record: &EarlierRecord) -> Option<UndoHold> {
     let key_folder = entry.parent()?;
     let data = key_folder.parent()?.parent()?;
@@ -323,8 +344,8 @@ fn undo_hold_of(entry: &Path, record: &EarlierRecord) -> Option<UndoHold> {
         .filter(|(_, found)| found.reason == Reason::ReplacedByEarlier)
         .map(|(path, found)| Undoable {
             unix_seconds: found.moved_unix_seconds,
-            names: Some(path.clone()),
-            marker: None,
+            names: vec![path.clone()],
+            settled: false,
         })
         .collect();
     // `save_snapshots::kept_copies` keeps its restore journals here.
@@ -341,23 +362,39 @@ fn undo_hold_of(entry: &Path, record: &EarlierRecord) -> Option<UndoHold> {
             Ok(journal) => journal,
             Err(_) => return Some(UndoHold::Unreadable(path)),
         };
-        let destination = &journal.destination_root;
-        if destination.file_name().and_then(|n| n.to_str()) != Some(record.key.as_str())
-            || destination.parent().and_then(Path::parent) != Some(data)
-        {
+        if !restores_into(&journal.destination_root, data, &record.key) {
             continue;
         }
-        // The disk the restore went into is the first one set aside after it
-        // began, or the one in use now.
+        // The disk the restore went into was set aside after it began: the
+        // first one set aside then, or the one in use now. Disks set aside
+        // within the same second cannot be told apart, so every one from the
+        // restore's start up to and including the first set aside strictly
+        // after it is held (review R3 of #776).
+        let first_after = siblings
+            .iter()
+            .map(|(_, found)| found.moved_unix_seconds)
+            .filter(|moved| *moved > journal.started_unix_seconds)
+            .min();
         let names = siblings
             .iter()
-            .filter(|(_, found)| found.moved_unix_seconds >= journal.started_unix_seconds)
-            .min_by(|a, b| (a.1.moved_unix_seconds, &a.0).cmp(&(b.1.moved_unix_seconds, &b.0)))
-            .map(|(found, _)| found.clone());
+            .filter(|(_, found)| {
+                found.moved_unix_seconds >= journal.started_unix_seconds
+                    && first_after.is_none_or(|first| found.moved_unix_seconds <= first)
+            })
+            .map(|(found, _)| found.clone())
+            .collect();
+        // Undone: its journal says so, or its marker is there and the
+        // journal had moved past Published. A marker beside a journal still
+        // Published is an Undo that stopped before it began: still live
+        // (review R2 of #776).
+        let marker = crate::save_snapshots::tree_restore::safety::undone_marker_path(&path);
+        let marked = std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file());
+        let settled = journal.status == TreeRestoreStatus::Undone
+            || (marked && journal.status != TreeRestoreStatus::Published);
         undoable.push(Undoable {
             unix_seconds: journal.started_unix_seconds,
             names,
-            marker: Some(crate::save_snapshots::tree_restore::safety::undone_marker_path(&path)),
+            settled,
         });
     }
     // Only the newest can still be undone; within one second neither is
@@ -366,12 +403,8 @@ fn undo_hold_of(entry: &Path, record: &EarlierRecord) -> Option<UndoHold> {
     undoable
         .iter()
         .filter(|one| one.unix_seconds == newest)
-        .filter(|one| {
-            !one.marker
-                .as_deref()
-                .is_some_and(|marker| std::fs::symlink_metadata(marker).is_ok_and(|m| m.is_file()))
-        })
-        .any(|one| one.names.as_deref() == Some(entry))
+        .filter(|one| !one.settled)
+        .any(|one| one.names.iter().any(|name| name == entry))
         .then_some(UndoHold::Live)
 }
 
@@ -780,17 +813,20 @@ pub fn remove_earlier(
             )
         })
         .collect();
-    let noted = super::dosbox_overlay::journal(
+    // Nothing is deleted unless the removal was written down first: if the
+    // journal line cannot be written, the earlier disk is put back.
+    if let Err(error) = super::dosbox_overlay::journal(
         key_folder,
         &format!(
             "removed by the player: earlier saved disk {name} ({} bytes; {})",
             earlier.record.total_bytes,
             files.join("; ")
         ),
-    );
+    ) {
+        return Err(super::dosbox_overlay::put_back(&removing, entry, &error));
+    }
     std::fs::remove_dir_all(&removing)
         .map_err(|error| format!("{} could not be deleted: {error}", removing.display()))?;
-    noted?;
     Ok(Removed {
         bytes: earlier.record.total_bytes,
     })

@@ -332,7 +332,13 @@ pub(crate) fn perform(
             )
         })
     });
-    let status = kept_status_for_row(disks.root, row, &real, disks.history);
+    // A refresh holds the original's digest for the unchanged file; after
+    // an action the original is read again.
+    let status = if action.is_some() {
+        kept_status_for_row(disks.root, row, &real, disks.history)
+    } else {
+        kept::kept_status_for_row_held(disks.root, row, &real, disks.history)
+    };
     let folder = match &status {
         RowKeptStatus::Kept { folder, .. } | RowKeptStatus::OriginalChanged { folder, .. } => {
             Some(folder.as_path())
@@ -375,6 +381,8 @@ pub(crate) struct Panel {
     confirm_reset: bool,
     /// The earlier saved disk whose removal is being confirmed.
     confirm_remove: Option<PathBuf>,
+    /// The first look waits for the storage to be known to answer.
+    waiting_for_storage: bool,
 }
 
 impl Panel {
@@ -383,8 +391,39 @@ impl Panel {
         let (sender, receiver) = mpsc::channel();
         self.job = Some(receiver);
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let result = match kept::root() {
+        // Counted against the shared reader budget: no worker is started
+        // while the game's storage is not answering or already has as many
+        // readers as it may (review F3 of #776).
+        let permit = match crate::storage_gate::permit_for(&row, 0) {
+            Ok(permit) => permit,
+            Err(refused) => {
+                self.job = None;
+                if matches!(
+                    refused,
+                    archivefs_core::source_availability::Refused::Checking
+                ) {
+                    // Asked again on the next frame (the window is woken
+                    // when the storage has answered).
+                    self.waiting_for_storage = true;
+                } else {
+                    self.waiting_for_storage = false;
+                    self.shown = Some(Shown {
+                        status: RowKeptStatus::Unavailable(refused.sentence().to_owned()),
+                        earlier: Vec::new(),
+                        linked_to: None,
+                        shared_with: Vec::new(),
+                    });
+                }
+                return;
+            }
+        };
+        self.waiting_for_storage = false;
+        let started =
+            std::thread::Builder::new()
+                .name("kept-disk".into())
+                .spawn(move || {
+                    let _permit = permit;
+                    let result = match kept::root() {
                 Ok(root) => perform(
                     &Disks {
                         root: &root,
@@ -405,9 +444,12 @@ impl Panel {
                     },
                 ),
             };
-            let _ = sender.send(result);
-            ctx.request_repaint();
-        });
+                    let _ = sender.send(result);
+                    ctx.request_repaint();
+                });
+        if started.is_err() {
+            self.job = None;
+        }
     }
 
     fn poll(&mut self) {
@@ -564,6 +606,8 @@ pub(crate) fn show(
             ..Panel::default()
         };
         panel.run(ui.ctx(), None);
+    } else if panel.waiting_for_storage {
+        panel.run(ui.ctx(), None);
     }
     panel.poll();
     let idle = !active && panel.job.is_none();
@@ -633,6 +677,13 @@ pub(crate) fn show(
                 "This game's saved disk cannot be checked: {}.",
                 reason.trim_end_matches('.')
             ));
+            if ui
+                .add_enabled(idle, egui::Button::new("Check again"))
+                .clicked()
+            {
+                crate::storage_gate::watch().forget(row);
+                panel.run(ui.ctx(), None);
+            }
         }
     }
     if panel.confirm_reset {

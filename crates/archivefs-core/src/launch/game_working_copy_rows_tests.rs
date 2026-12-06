@@ -350,3 +350,26 @@ fn a_game_file_that_cannot_be_read_is_reported_and_nothing_is_made() {
     assert!(matches!(game.keep("Amiberry"), Err(KeptRefusal::Other(_))));
     assert!(!game.root.exists());
 }
+
+/// Review F3 of #776: a page refresh holds the original's digest for the
+/// unchanged file, and a changed original is noticed all the same.
+#[test]
+fn a_held_refresh_shows_what_a_fresh_look_shows_and_notices_a_change() {
+    let _serial = staging_serial();
+    let game = ordinary("Game.adf", &[0x48; 4096]);
+    let held = || kept_status_for_row_held(&game.root, &game.row, &game.real, &no_history);
+    let first = game.keep("Amiberry").unwrap();
+    fs::write(&first.handed, b"hours of progress").unwrap();
+    assert_eq!(held(), game.status());
+    assert_eq!(held(), game.status());
+    // Same size, new content: the file's change time moves, so it is read again.
+    fs::write(&game.row, [0x49; 4096]).unwrap();
+    assert_eq!(
+        held(),
+        RowKeptStatus::OriginalChanged {
+            folder: first.folder.clone(),
+            disk: first.disk.clone(),
+        }
+    );
+    assert_eq!(held(), game.status());
+}
