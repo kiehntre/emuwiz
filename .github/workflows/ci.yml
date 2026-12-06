@@ -93,7 +93,8 @@ jobs:
   validation:
     name: Formatting and relevant tests (${{ matrix.shard }})
     # Trusted runs (pushes, same-repo PRs) use the private GARM pool; fork PRs (fork == true) stay on GitHub-hosted runners.
-    runs-on: ${{ github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
+    # Fallback if Fox is down: gh variable set GARM_RUNNERS --body off -R kiehntre/emuwiz (every job then runs GitHub-hosted); unset or any other value = GARM.
+    runs-on: ${{ vars.GARM_RUNNERS != 'off' && github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
     # The cache write password lives only in this environment, which GitHub restricts to main (repository setting, not this file).
     environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 60
@@ -255,7 +256,8 @@ jobs:
   clippy:
     name: Clippy warning ratchet
     # Trusted runs (pushes, same-repo PRs) use the private GARM pool; fork PRs (fork == true) stay on GitHub-hosted runners.
-    runs-on: ${{ github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
+    # Fallback if Fox is down: gh variable set GARM_RUNNERS --body off -R kiehntre/emuwiz (every job then runs GitHub-hosted); unset or any other value = GARM.
+    runs-on: ${{ vars.GARM_RUNNERS != 'off' && github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
     # The cache write password lives only in this environment, which GitHub restricts to main (repository setting, not this file).
     environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 30
@@ -503,7 +505,8 @@ jobs:
   security:
     name: Dependency and secret audit
     # Trusted runs (pushes, same-repo PRs) use the private GARM pool; fork PRs (fork == true) stay on GitHub-hosted runners.
-    runs-on: ${{ github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
+    # Fallback if Fox is down: gh variable set GARM_RUNNERS --body off -R kiehntre/emuwiz (every job then runs GitHub-hosted); unset or any other value = GARM.
+    runs-on: ${{ vars.GARM_RUNNERS != 'off' && github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
     # The cache write password lives only in this environment, which GitHub restricts to main (repository setting, not this file).
     environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 20
