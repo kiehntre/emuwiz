@@ -2276,7 +2276,9 @@ mod tests {
         let followed = job("hashes", &["linked"], &link).unwrap().unwrap();
         let hashes: crate::identity_source::hashing::LocalHashes =
             serde_json::from_slice(&followed).unwrap();
-        let plain = job("hashes", &[], &elsewhere.join("real.bin")).unwrap().unwrap();
+        let plain = job("hashes", &[], &elsewhere.join("real.bin"))
+            .unwrap()
+            .unwrap();
         let plain: crate::identity_source::hashing::LocalHashes =
             serde_json::from_slice(&plain).unwrap();
         assert_eq!(hashes.sha1, plain.sha1);
