@@ -199,6 +199,7 @@ impl Fixture {
             &identity,
             move || evidence,
             || crate::launch::safe_launch_sandbox::SandboxManager::open(&sandbox),
+            &self.root.join("kept"),
         )
     }
 

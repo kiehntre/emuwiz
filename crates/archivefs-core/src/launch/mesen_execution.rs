@@ -6,7 +6,12 @@
 //! and `XDG_*` tree, a private copy of the game, a reviewed copy of the
 //! person's settings and a copy of their Firmware folder as Mesen's home, and
 //! a short private `TMPDIR`. Mesen never gets the original game path or the
-//! person's profile, and everything it writes is discarded when it exits.
+//! person's profile. The configuration is temporary; the game's battery
+//! saves and save states are not: the session's settings point Mesen's save
+//! and save-state folders at one persistent folder per game under EmuWiz's
+//! data folder ([`mesen_game_saves`], as Snes9x's `snes9x-saves`), so
+//! progress stays between launches. Everything else Mesen writes is
+//! discarded with the session.
 //!
 //! The version evidence the person recorded with the explicit check
 //! ([`super::mesen_version`]) is part of the request: the preflight requires
@@ -297,7 +302,141 @@ fn preflight(
     })
 }
 /// Shown wherever Mesen Play is offered.
-pub const MESEN_DISPOSABLE_WARNING: &str = "Mesen plays a private copy of this game in a temporary session, with a copy of your Mesen settings and Firmware folder. Anything the game saves (battery saves, save states, screenshots) is discarded when Mesen closes; your original game file and your Mesen profile are never changed.";
+pub const MESEN_DISPOSABLE_WARNING: &str = "Mesen plays a private copy of this game in a temporary session, with a copy of your Mesen settings and Firmware folder. The game's battery saves and save states are kept by EmuWiz for this game and come back next time; screenshots and other files are discarded when Mesen closes. Your original game file and your Mesen profile are never changed.";
+
+/// The folders of Mesen's home that hold the player's progress, with the
+/// settings that point Mesen at another folder for them.
+const KEPT_FOLDERS: [(&str, &str, &str); 2] = [
+    ("Saves", "OverrideSaveDataFolder", "SaveDataFolder"),
+    ("SaveStates", "OverrideSaveStateFolder", "SaveStateFolder"),
+];
+const MAX_IMPORTED_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_IMPORTED_FILES: usize = 64;
+
+/// The persistent folder holding the battery saves (`Saves/`) and save
+/// states (`SaveStates/`) of the game with `game_key`, named by a digest of
+/// the key as Snes9x's `snes9x-saves/<digest>` is. Mesen writes there
+/// directly: the session's settings name these folders.
+pub fn mesen_game_saves(saves_root: &Path, game_key: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(game_key.as_bytes());
+    saves_root.join(
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+    )
+}
+
+fn private_folder(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    if fs::symlink_metadata(path)?.is_dir() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("a game save folder is not a folder"))
+    }
+}
+
+/// Where the person's own Mesen keeps `folder`: its setting if it names an
+/// absolute folder, else its home.
+fn profile_folder(
+    profile: &MesenProfile,
+    settings: &serde_json::Value,
+    (folder, override_key, path_key): (&str, &str, &str),
+) -> PathBuf {
+    let preferences = &settings["Preferences"];
+    if preferences[override_key] == serde_json::Value::Bool(true)
+        && let Some(path) = preferences[path_key]
+            .as_str()
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    {
+        return path;
+    }
+    profile.configuration_path.join(folder)
+}
+
+/// Whether `rest` (a save file name after the game's stem) is one of
+/// Mesen's names for that game: `.sav`/`.ips`-style or a numbered state.
+fn is_game_save_suffix(rest: &str) -> bool {
+    let extension =
+        |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric());
+    if let Some(ext) = rest.strip_prefix('.') {
+        return extension(ext);
+    }
+    rest.strip_prefix('_')
+        .and_then(|slot| slot.strip_suffix(".mss"))
+        .is_some_and(|slot| !slot.is_empty() && slot.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Makes the game's persistent save folders and, the first time only,
+/// copies in the person's own saves for this game from their Mesen profile
+/// (Mesen named them after the game's file, `stem`). The profile is only
+/// read. A file already in the game's folder is never replaced.
+fn prepare_game_saves(
+    kept: &Path,
+    profile: &MesenProfile,
+    settings: &serde_json::Value,
+    stem: &str,
+) -> std::io::Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    for kind in KEPT_FOLDERS {
+        let into = kept.join(kind.0);
+        private_folder(&into)?;
+        let from = profile_folder(profile, settings, kind);
+        if !fs::symlink_metadata(&from).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let mut count = 0;
+        for entry in fs::read_dir(&from)?.flatten() {
+            let name = entry.file_name();
+            let Some(rest) = name.to_str().and_then(|name| name.strip_prefix(stem)) else {
+                continue;
+            };
+            if !is_game_save_suffix(rest) || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            count += 1;
+            if count > MAX_IMPORTED_FILES {
+                break;
+            }
+            let target = into.join(format!("primary-00{rest}"));
+            if fs::symlink_metadata(&target).is_ok() {
+                continue;
+            }
+            let Ok(file) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(entry.path())
+            else {
+                continue;
+            };
+            if !file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= MAX_IMPORTED_FILE_BYTES)
+            {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_IMPORTED_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_IMPORTED_FILE_BYTES {
+                continue;
+            }
+            match crate::atomic_text::create_new_private(&target, &bytes) {
+                Ok(()) => {}
+                Err(_) if fs::symlink_metadata(&target).is_ok() => {}
+                Err(error) => return Err(std::io::Error::other(error.to_string())),
+            }
+        }
+    }
+    Ok(())
+}
 
 const SESSION: LaunchMediaSafetyDeclaration = LaunchMediaSafetyDeclaration {
     safety: LaunchMediaSafety::ScratchCopyWithIsolatedConfig,
@@ -404,22 +543,33 @@ pub fn preflight_and_launch_mesen(
     identity: &CanonicalIdentityStatus,
     catalogue: impl FnOnce() -> MesenNesCatalogueEvidence,
 ) -> Result<LaunchedMesenProcess, MesenLaunchPreflightError> {
+    let saves_root = crate::app_dirs::data_dir()
+        .map_err(|error| {
+            err(
+                MesenLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
+                format!("EmuWiz has no data folder to keep this game's saves in: {error}"),
+            )
+        })?
+        .join("mesen-saves");
     launch_mesen_with(
         r,
         roots,
         identity,
         catalogue,
         SandboxManager::from_environment,
+        &saves_root,
     )
 }
 
-/// [`preflight_and_launch_mesen`] with an explicit sandbox root.
+/// [`preflight_and_launch_mesen`] with an explicit sandbox root and folder
+/// for kept saves.
 pub fn launch_mesen_with(
     r: &MesenLaunchRequest,
     roots: &MesenProfileDiscoveryRoots,
     identity: &CanonicalIdentityStatus,
     catalogue: impl FnOnce() -> MesenNesCatalogueEvidence,
     open_manager: impl FnOnce() -> Result<(SandboxManager, CleanupReport), SafeLaunchSandboxError>,
+    saves_root: &Path,
 ) -> Result<LaunchedMesenProcess, MesenLaunchPreflightError> {
     let (command, staged) = if is_zipped_nes(r) {
         let (command, staged) = prepare_zipped_nes(r, roots, identity, catalogue)?;
@@ -432,8 +582,9 @@ pub fn launch_mesen_with(
         .map_or(r.selected_content_path.clone(), |staged| {
             staged.path().to_path_buf()
         });
+    let kept = mesen_game_saves(saves_root, &r.expected_game_key);
     let (session, workspace, private_tmp) =
-        start_session(r, roots, &command, &content, open_manager)?;
+        start_session(r, roots, &command, &content, open_manager, &kept)?;
     Ok(LaunchedMesenProcess {
         pid: session.process.pid,
         workspace,
@@ -455,10 +606,11 @@ pub fn mesen_session_refusal(profile: &MesenProfile, executable: &Path) -> Optio
     })
 }
 
-/// The person's settings as the private session's: their own choices, with
-/// every folder override off (Mesen keeps saves, states and screenshots in
-/// the session's home), no recent-file list, and Single instance off.
-pub fn mesen_session_settings(mut settings: serde_json::Value) -> serde_json::Value {
+/// The person's settings as the private session's: their own choices, no
+/// recent-file list, Single instance off, and every folder override off
+/// (screenshots, recordings stay in the session's home) except the save and
+/// save-state folders, which name the game's persistent folders in `kept`.
+pub fn mesen_session_settings(mut settings: serde_json::Value, kept: &str) -> serde_json::Value {
     if let Some(object) = settings.as_object_mut() {
         object.remove("RecentFiles");
         if let Some(preferences) = object
@@ -471,18 +623,24 @@ pub fn mesen_session_settings(mut settings: serde_json::Value) -> serde_json::Va
                 }
             }
             preferences.insert("SingleInstance".into(), serde_json::Value::Bool(false));
+            for (folder, override_key, path_key) in KEPT_FOLDERS {
+                preferences.insert(override_key.into(), serde_json::Value::Bool(true));
+                preferences.insert(path_key.into(), format!("{kept}/{folder}").into());
+            }
         }
     }
     settings
 }
 
 /// Reads the bound settings again (unchanged since the offer), checks them,
-/// and returns the session's copy, which must not name the game file.
+/// and returns the session's copy (which must not name the game file) and
+/// the person's own settings.
 fn session_settings(
     profile: &MesenProfile,
     r: &MesenLaunchRequest,
     never: &[&Path],
-) -> Result<Vec<u8>, MesenLaunchPreflightError> {
+    kept: &Path,
+) -> Result<(Vec<u8>, serde_json::Value), MesenLaunchPreflightError> {
     use MesenLaunchPreflightErrorKind as K;
     let changed = || {
         err(
@@ -511,7 +669,16 @@ fn session_settings(
     })?;
     super::mesen_nes::validate_mesen_settings(&value)
         .map_err(|e| err(K::ConfigurationChanged, e))?;
-    let copy = serde_json::to_vec_pretty(&mesen_session_settings(value))
+    let kept = kept
+        .to_str()
+        .filter(|kept| !kept.chars().any(char::is_control))
+        .ok_or_else(|| {
+            err(
+                K::ConfigurationChanged,
+                "EmuWiz's save folder path cannot be written into Mesen's settings",
+            )
+        })?;
+    let copy = serde_json::to_vec_pretty(&mesen_session_settings(value.clone(), kept))
         .map_err(|e| err(K::ConfigurationChanged, e.to_string()))?;
     let names = |path: &Path| {
         let needle = path.as_os_str().as_encoded_bytes();
@@ -523,7 +690,7 @@ fn session_settings(
             "Mesen settings name this game file, so a private session cannot be made from them",
         ));
     }
-    Ok(copy)
+    Ok((copy, value))
 }
 
 /// A new file only this launch writes (never through a link).
@@ -618,6 +785,7 @@ fn start_session(
     command: &PreparedProcessCommand,
     content: &Path,
     open_manager: impl FnOnce() -> Result<(SandboxManager, CleanupReport), SafeLaunchSandboxError>,
+    kept: &Path,
 ) -> Result<(SandboxedProcess, PathBuf, tempfile::TempDir), MesenLaunchPreflightError> {
     use MesenLaunchPreflightErrorKind as K;
     let refuse = |why: String| {
@@ -639,7 +807,18 @@ fn start_session(
     if let Some(reason) = mesen_session_refusal(&profile, &command.executable) {
         return Err(err(K::ProfileIneligible, reason));
     }
-    let settings = session_settings(&profile, r, &[content, &r.selected_content_path])?;
+    let (settings, own_settings) =
+        session_settings(&profile, r, &[content, &r.selected_content_path], kept)?;
+    // The game's persistent saves (and, once, the person's own for it).
+    let stem = content
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| refuse("the game file has no usable name".into()))?;
+    prepare_game_saves(kept, &profile, &own_settings, stem).map_err(|e| {
+        refuse(format!(
+            "this game's save folder could not be prepared: {e}"
+        ))
+    })?;
     let suffix = content
         .extension()
         .and_then(|extension| extension.to_str())
@@ -1114,6 +1293,7 @@ mod tests {
                 &identity,
                 MesenNesCatalogueEvidence::default,
                 || SandboxManager::open(&self.sandbox),
+                &self.root.join("kept"),
             )
         }
 
@@ -1150,7 +1330,8 @@ mod tests {
         "Version": "2.1.1",
         "Preferences": {"SingleInstance": false, "OverrideSaveDataFolder": true,
             "SaveDataFolder": "/elsewhere/saves", "OverrideSaveStateFolder": true,
-            "SaveStateFolder": "/elsewhere/states", "AutomaticallyCheckForUpdates": false},
+            "SaveStateFolder": "/elsewhere/states", "OverrideScreenshotFolder": true,
+            "ScreenshotFolder": "/elsewhere/shots", "AutomaticallyCheckForUpdates": false},
         "Video": {"VideoScale": 3},
         "RecentFiles": {"Items": [{"RomFile": "/elsewhere/Other Game.nes"}]}
     }"#;
@@ -1219,8 +1400,21 @@ printf changed >> "$last""#,
             serde_json::from_slice(&fs::read(lab.root.join("seen-settings.json")).unwrap())
                 .unwrap();
         assert_eq!(seen["Preferences"]["SingleInstance"], false);
-        assert_eq!(seen["Preferences"]["OverrideSaveDataFolder"], false);
-        assert_eq!(seen["Preferences"]["OverrideSaveStateFolder"], false);
+        // Saves and states go to the game's persistent folder; nothing else
+        // leaves the session (the person's own overrides are not used).
+        let (request, _) = lab.request();
+        let kept = mesen_game_saves(&lab.root.join("kept"), &request.expected_game_key);
+        assert_eq!(seen["Preferences"]["OverrideSaveDataFolder"], true);
+        assert_eq!(
+            seen["Preferences"]["SaveDataFolder"],
+            kept.join("Saves").to_str().unwrap()
+        );
+        assert_eq!(seen["Preferences"]["OverrideSaveStateFolder"], true);
+        assert_eq!(
+            seen["Preferences"]["SaveStateFolder"],
+            kept.join("SaveStates").to_str().unwrap()
+        );
+        assert_eq!(seen["Preferences"]["OverrideScreenshotFolder"], false);
         assert_eq!(seen["Preferences"]["AutomaticallyCheckForUpdates"], false);
         assert_eq!(
             seen["Video"]["VideoScale"], 3,
@@ -1256,6 +1450,86 @@ printf changed >> "$last""#,
             crate::launch::safe_launch_sandbox::CleanupOutcome::Removed
         );
         assert!(!workspace.exists());
+    }
+
+    /// #773 delta review blocker (owner decision): battery saves and save
+    /// states persist between launches. The session's configuration is
+    /// temporary, but Mesen writes the game's saves into its persistent
+    /// per-game folder; the person's own save for the game is copied in once
+    /// (their profile is only read) and never replaces a save already kept.
+    #[test]
+    fn battery_saves_and_states_persist_between_launches_and_are_never_replaced() {
+        let lab = session_lab(
+            r#"{"Preferences":{"SingleInstance":false}}"#,
+            r#"S="$XDG_CONFIG_HOME/Mesen2/settings.json"
+SAVES=$(sed -n 's/.*"SaveDataFolder": "\(.*\)".*/\1/p' "$S")
+STATES=$(sed -n 's/.*"SaveStateFolder": "\(.*\)".*/\1/p' "$S")
+n=$(cat '{root}/round')
+cat "$SAVES/primary-00.sav" > '{root}/seen-save-'$n
+cat "$STATES/primary-00_1.mss" > '{root}/seen-state-'$n 2>/dev/null
+printf "level $n" > "$SAVES/primary-00.sav"
+[ "$n" = 1 ] && printf 'state one' > "$STATES/primary-00_1.mss"
+exit 0"#,
+        );
+        // The person's own Mesen already has a battery save for this game
+        // (named after its file), and one for another game.
+        fs::create_dir_all(lab.profile.join("Saves")).unwrap();
+        fs::write(lab.profile.join("Saves/Game (Europe).sav"), "old progress").unwrap();
+        fs::write(
+            lab.profile.join("Saves/Game (Europe) 2.sav"),
+            "another game",
+        )
+        .unwrap();
+        let profile_before = lab.profile_files();
+        let launch = |round: &str| {
+            fs::write(lab.root.join("round"), round).unwrap();
+            let mut process = lab.launch().expect("starts");
+            wait_for(&mut process);
+            assert!(
+                process
+                    .exit_report()
+                    .unwrap()
+                    .status
+                    .as_ref()
+                    .unwrap()
+                    .success(),
+                "{}",
+                String::from_utf8_lossy(&process.exit_report().unwrap().stderr)
+            );
+        };
+        launch("1");
+        assert_eq!(
+            fs::read_to_string(lab.root.join("seen-save-1")).unwrap(),
+            "old progress",
+            "the person's own save carried over"
+        );
+        launch("2");
+        assert_eq!(
+            fs::read_to_string(lab.root.join("seen-save-2")).unwrap(),
+            "level 1",
+            "the battery save persisted between launches"
+        );
+        assert_eq!(
+            fs::read_to_string(lab.root.join("seen-state-2")).unwrap(),
+            "state one",
+            "the save state persisted between launches"
+        );
+        let (request, _) = lab.request();
+        let kept = mesen_game_saves(&lab.root.join("kept"), &request.expected_game_key);
+        assert_eq!(
+            fs::read_to_string(kept.join("Saves/primary-00.sav")).unwrap(),
+            "level 2",
+            "the copy-in never replaced the kept save"
+        );
+        assert!(
+            !kept.join("Saves/primary-00 2.sav").exists(),
+            "another game's save"
+        );
+        assert_eq!(
+            lab.profile_files(),
+            profile_before,
+            "the person's profile changed"
+        );
     }
 
     /// #773 review R5: Stop ends the Mesen EmuWiz started (one SIGTERM through
@@ -1323,6 +1597,7 @@ printf changed >> "$last""#,
             &identity,
             MesenNesCatalogueEvidence::default,
             || SandboxManager::open(&lab.sandbox),
+            &lab.root.join("kept"),
         )
         .err()
         .expect("refused");

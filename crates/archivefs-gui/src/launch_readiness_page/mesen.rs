@@ -11,9 +11,11 @@
 //! launch sandbox, as for Amiberry, Atari800, Caprice32 and Hatari): scratch
 //! `HOME`/`XDG_*`, a private copy of the game, a reviewed copy of the
 //! person's settings and Firmware folder as its home, a short private
-//! `TMPDIR`. The person's profile and the original game are only read; what
-//! Mesen writes (libraries, saves, states) is discarded when it exits. Stop
-//! ends the Mesen EmuWiz started through its owned process handle.
+//! `TMPDIR`. The person's profile and the original game are only read. The
+//! session's settings point Mesen's save and save-state folders at a
+//! persistent folder per game (Core), so progress stays between launches;
+//! whatever else Mesen writes is discarded when it exits.
+//! Stop ends the Mesen EmuWiz started through its owned process handle.
 use super::*;
 use archivefs_core::launch::mesen_nes_zip::{
     MESEN_NES_NO_VERIFIED_DATA, MesenNesCatalogueEvidence, mesen_nes_catalogue_evidence,
@@ -40,7 +42,7 @@ thread_local! {
 use std::sync::{Mutex, OnceLock};
 
 /// Shown wherever Mesen Play is offered.
-pub(crate) const LIMITATION: &str = "Mesen 2 plays a private copy of this game in a temporary session, with a copy of your Mesen settings and Firmware folder. Anything the game saves (battery saves, save states, screenshots) is discarded when Mesen closes; your original game file and your Mesen profile are never changed. Its version is the one the program file states about itself, not proof it is genuine. EmuWiz cannot confirm the game runs.";
+pub(crate) const LIMITATION: &str = "Mesen 2 plays a private copy of this game in a temporary session, with a copy of your Mesen settings and Firmware folder. The game's battery saves and save states are kept by EmuWiz for this game and come back next time; screenshots and other files are discarded when Mesen closes. Your original game file and your Mesen profile are never changed. Its version is the one the program file states about itself, not proof it is genuine. EmuWiz cannot confirm the game runs.";
 
 #[derive(Clone)]
 pub(crate) struct Request {
@@ -174,6 +176,7 @@ impl Request {
                 &identity,
                 catalogue,
                 || archivefs_core::launch::safe_launch_sandbox::SandboxManager::open(&root),
+                &root.join("mesen-saves"),
             ),
             None => preflight_and_launch_mesen(&request, &roots, &identity, catalogue),
         };
@@ -423,7 +426,7 @@ pub(super) fn show_running(ui: &mut egui::Ui, process: &mut LaunchedMesenProcess
         None => {
             if ui
                 .button("Stop Mesen")
-                .on_hover_text("Ends this Mesen session. It plays a private copy: nothing from it is kept, and your game and Mesen profile are not changed.")
+                .on_hover_text("Ends Mesen at once. Saves the game has already written are kept; anything since then, like an unsaved battery save, may be lost. Closing Mesen from its own window keeps everything.")
                 .clicked()
             {
                 process.request_stop();
@@ -463,7 +466,9 @@ pub(super) fn show_exited(ui: &mut egui::Ui, process: &mut LaunchedMesenProcess)
     let stopped = stopped_by_request(process);
     if let Some(report) = process.poll() {
         if stopped {
-            ui.label("Mesen stopped (Stop was pressed). Nothing from this session was kept; your game and Mesen profile are unchanged.");
+            ui.label(
+                "Mesen stopped (Stop was pressed). Your game and Mesen profile are unchanged.",
+            );
         } else {
             ui.label(super::exit_line("Mesen", report));
         }

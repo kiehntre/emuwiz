@@ -193,8 +193,20 @@ the game (`primary-00.nes`/`.fds`), and as Mesen's home
 bounded copy of the regular files in their Firmware folder; the FDS BIOS copy
 is re-checked against the verified digest. `TMPDIR` is a short private folder
 (at most 48 bytes, for .NET's socket path). Mesen never gets the original
-game path or the person's profile; what it writes (extracted libraries, battery
-saves, save states) is discarded with the session. A portable Mesen
+game path or the person's profile. The configuration is temporary; the
+game's progress is not: the session's settings turn on Mesen's own save-data
+and save-state folder overrides and point them at one persistent folder per
+game under EmuWiz's data folder (`mesen-saves/<SHA-256 of the game key>/Saves`
+and `/SaveStates`, the same per-game model as Snes9x's `snes9x-saves`), so
+Mesen writes battery saves and save states there directly and they stay
+between launches (also after Stop or a crash, for whatever Mesen had written).
+The first time a game is played, the person's own saves for it in their Mesen
+profile (named after the game's file: `<stem>.sav`, `<stem>_<n>.mss`) are
+copied in, read-only; a file already in EmuWiz's folder is never replaced.
+Everything else Mesen writes (extracted libraries, screenshots) is discarded
+with the session. Stop ends Mesen at once, so a battery save the game has not
+written yet is lost; closing Mesen from its window keeps it. A
+portable Mesen
 (`settings.json` beside the program) ignores `HOME`/`XDG_*`, so it is refused
 with a plain reason. Stop sends one SIGTERM through the owned process handle;
 Mesen is started with `SDL_NO_SIGNAL_HANDLERS=1`, without which SDL turns
