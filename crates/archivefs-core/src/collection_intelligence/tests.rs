@@ -517,6 +517,34 @@ fn link_tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
 }
 
 #[test]
+fn a_link_kept_aside_by_a_repair_is_never_listed_or_reported_as_broken() {
+    let (_temp, games, downloads) = link_tree();
+    let old_place = downloads.join("incoming/Disks/Game.img");
+    let real = downloads.join("Collection/Disks/Game.img");
+    write(&real, &[1; 5000]);
+    // The repaired link, and the original broken link a repair keeps beside it
+    // (hidden) so Undo can put it back.
+    symlink(&real, games.join("collection/Game.img")).unwrap();
+    let held = format!(
+        "{}7f3a.Game.img",
+        crate::repair::link_repair::HELD_LINK_PREFIX
+    );
+    symlink(&old_place, games.join("collection").join(&held)).unwrap();
+    let inventory = list(&games);
+    assert!(
+        inventory
+            .entries
+            .iter()
+            .all(|entry| !entry.path.to_string_lossy().contains(&held)),
+        "the retained link is not an entry at all"
+    );
+    let (findings, summary) = audit_links(&inventory, &AtomicBool::new(false));
+    assert_eq!((summary.total, summary.broken), (1, 0));
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].grade, LinkGrade::Resolves);
+}
+
+#[test]
 fn a_link_broken_by_a_folder_moved_up_is_identified_when_the_file_is_older_than_the_link() {
     let (_temp, games, downloads) = link_tree();
     let old_place = downloads.join("incoming/staging/Collection/Disks/Game.img");
