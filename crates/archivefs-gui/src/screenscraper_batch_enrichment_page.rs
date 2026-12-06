@@ -325,11 +325,20 @@ impl ScreenScraperBatchState {
         }
         // Nothing about a linked game outside the game folders is sent
         // unless its link is authorised for online lookups: skipped, with
-        // the reason, and the rest of the batch goes on.
-        if let Err(reason) = archivefs_core::scan_links::online_lookup_allowed(&item.path) {
-            session.states[session.current] = BatchItemState::Skipped;
-            session.message = Some(reason);
-            return;
+        // the reason, and the rest of the batch goes on. Answered off this
+        // thread; until then the game stays pending and this is asked
+        // again on the next frame.
+        match crate::online_permission::online_answer(&item.path) {
+            crate::online_permission::OnlineAnswer::Allowed => {}
+            crate::online_permission::OnlineAnswer::Checking => {
+                session.message = Some(crate::online_permission::CHECKING.into());
+                return;
+            }
+            crate::online_permission::OnlineAnswer::Refused(reason) => {
+                session.states[session.current] = BatchItemState::Skipped;
+                session.message = Some(reason);
+                return;
+            }
         }
         let title = item
             .metadata

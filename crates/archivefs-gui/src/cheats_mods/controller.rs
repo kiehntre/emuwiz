@@ -1,8 +1,5 @@
 use crate::*;
 
-/// Shown when an online cheat source is not asked about a linked game.
-const LINKED_OUTSIDE_NO_ONLINE: &str = "This game is a link to a file outside your game folders, so EmuWiz does not look it up online. Cheats already on this computer still work. To allow online lookups, add the folder the game is really in as a game folder.";
-
 impl ArchiveFsApp {
     pub(crate) fn show_cheat_sources_page(&mut self, context: &egui::Context, ui: &mut egui::Ui) {
         if self.sources_ui.cheat_sources_page.is_none() {
@@ -1126,11 +1123,16 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.dolphin_provider, CheatStepResource::Failed(_))
             {
-                workflow.dolphin_provider =
-                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+                workflow.dolphin_provider = CheatStepResource::Failed(reason);
             }
             return;
         }
@@ -1574,11 +1576,16 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.xenia_provider, CheatStepResource::Failed(_))
             {
-                workflow.xenia_provider =
-                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+                workflow.xenia_provider = CheatStepResource::Failed(reason);
             }
             return;
         }
@@ -3021,11 +3028,16 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.pcsx2_gamehacking, CheatStepResource::Failed(_))
             {
-                workflow.pcsx2_gamehacking =
-                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+                workflow.pcsx2_gamehacking = CheatStepResource::Failed(reason);
             }
             return;
         }
@@ -3115,11 +3127,16 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.pcsx2_gamehacking, CheatStepResource::Failed(_))
             {
-                workflow.pcsx2_gamehacking =
-                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+                workflow.pcsx2_gamehacking = CheatStepResource::Failed(reason);
             }
             return;
         }
@@ -3245,11 +3262,16 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.gamecube_gamehacking, CheatStepResource::Failed(_))
             {
-                workflow.gamecube_gamehacking =
-                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+                workflow.gamecube_gamehacking = CheatStepResource::Failed(reason);
             }
             return;
         }
@@ -3422,11 +3444,16 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.gamecube_gamehacking, CheatStepResource::Failed(_))
             {
-                workflow.gamecube_gamehacking =
-                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+                workflow.gamecube_gamehacking = CheatStepResource::Failed(reason);
             }
             return;
         }
@@ -3505,11 +3532,16 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.gamecube_gamehacking, CheatStepResource::Failed(_))
             {
-                workflow.gamecube_gamehacking =
-                    CheatStepResource::Failed(LINKED_OUTSIDE_NO_ONLINE.to_string());
+                workflow.gamecube_gamehacking = CheatStepResource::Failed(reason);
             }
             return;
         }

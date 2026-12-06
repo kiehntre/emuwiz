@@ -24,6 +24,7 @@ pub(crate) fn watch() -> &'static StorageWatch {
 /// new frame, and a stop signal closes it (see `crate::shutdown`).
 pub(crate) fn attach(context: &egui::Context) {
     wake(context);
+    crate::online_permission::attach(context);
     crate::shutdown::attach(context);
 }
 

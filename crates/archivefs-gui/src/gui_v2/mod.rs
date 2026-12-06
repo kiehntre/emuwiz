@@ -58,6 +58,7 @@ mod hex_workshop;
 mod hex_workshop_large;
 mod history_discovery_import;
 mod history_duckstation;
+mod history_link_repair;
 mod history_retroarch_cheats;
 mod history_view;
 mod home_blue;
@@ -74,6 +75,7 @@ mod library_failure;
 mod library_reconciliation;
 mod library_selection;
 mod library_views_page;
+mod link_repair_section;
 mod local_artwork_folders;
 mod mame_collection_health;
 mod mame_reconstruction;
@@ -537,6 +539,8 @@ pub(super) struct App {
     duckstation_history: history_duckstation::State,
     /// Boxed: `App` values are large and some tests hold several on one stack.
     retroarch_cheat_history: Box<history_retroarch_cheats::State>,
+    /// Link repairs (Library files check → Repair links), with Undo.
+    link_repair_history: Box<history_link_repair::State>,
     /// Home's "Continue playing" row, from RetroArch's own history.
     recently_played: recently_played::State,
     /// Settings: the play-history switch and "Clear play history".
@@ -702,6 +706,7 @@ impl App {
             database_recovery: Default::default(),
             duckstation_history: Default::default(),
             retroarch_cheat_history: Default::default(),
+            link_repair_history: Default::default(),
             recently_played: Default::default(),
             play_history: Default::default(),
             canonical_organisation_generation: 0,

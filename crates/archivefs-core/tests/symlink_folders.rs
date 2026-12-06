@@ -332,6 +332,7 @@ fn removing_a_folder_link_through_link_repair_never_touches_its_folder() {
         &[archivefs_core::repair::link_repair::LinkChange {
             link: link.clone(),
             new_target: None,
+            ..Default::default()
         }],
     );
     let journal = f.p("journal");

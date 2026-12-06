@@ -7603,34 +7603,22 @@ pub(crate) fn pcsx2_match_presentation(
 /// Whether anything about this game (a serial, a game ID, a title ID, a
 /// fingerprint) may be sent to an online cheat provider: always for an
 /// ordinary library game; for a game reached through a link only when its
-/// REAL file is inside a configured game folder
-/// ([`archivefs_core::scan_links::may_go_online`]). Local cheats (cached
-/// catalogues, files already on this machine) are not affected.
+/// real file is inside a configured game folder or its link is authorised
+/// ([`archivefs_core::scan_links::online_lookup_allowed`]). Asked on every
+/// frame by an automatic provider, so it reads the answer found off this
+/// thread ([`crate::online_permission`]); not known yet is "not now". Local
+/// cheats (cached catalogues, files already on this machine) are not
+/// affected.
 pub(crate) fn cheat_lookups_may_go_online(workflow: &CheatWorkflowState) -> bool {
-    let path = &workflow.archive_path;
-    if !archivefs_core::scan_links::runs_through_link(path) {
-        return true;
-    }
-    // Asked on every frame by an automatic provider: the last answer is
-    // reused for a moment only, so a link pointed somewhere else is seen.
-    type Answer = (std::path::PathBuf, bool, std::time::Instant);
-    static LAST: std::sync::Mutex<Option<Answer>> = std::sync::Mutex::new(None);
-    let mut last = LAST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((known, answer, when)) = last.as_ref()
-        && known == path
-        && when.elapsed() < std::time::Duration::from_secs(2)
-    {
-        return *answer;
-    }
-    let answer = archivefs_core::Config::load_default()
-        .ok()
-        .is_some_and(|config| {
-            archivefs_core::scan_links::may_go_online(path, &config.source_folders)
-        });
-    *last = Some((path.clone(), answer, std::time::Instant::now()));
-    answer
+    crate::online_permission::online_answer(&workflow.archive_path)
+        == crate::online_permission::OnlineAnswer::Allowed
+}
+
+/// Why [`cheat_lookups_may_go_online`] said no, to show as the provider's
+/// failure. `None` when that is only "not known yet" or "the storage did
+/// not answer": then nothing is marked failed, so it is asked again.
+pub(crate) fn cheat_online_refusal(workflow: &CheatWorkflowState) -> Option<String> {
+    crate::online_permission::online_answer(&workflow.archive_path).refusal_to_record()
 }
 
 pub(crate) fn ready_game_identity(workflow: &CheatWorkflowState) -> Option<&GameIdentityReport> {
