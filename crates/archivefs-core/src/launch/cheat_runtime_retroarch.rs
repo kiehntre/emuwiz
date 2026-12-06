@@ -493,6 +493,8 @@ pub struct RealRetroArchFolders {
     pub saves: PathBuf,
     pub states: PathBuf,
     pub system: Option<PathBuf>,
+    /// `video_shader_dir`, when set and resolved (APOLLO picture styles).
+    pub shaders: Option<PathBuf>,
     /// Each installed core's file stem and the name its `.info` gives
     /// (`corename`): RetroArch's folder name when saves are sorted by core.
     pub core_names: Vec<(String, String)>,
@@ -564,6 +566,7 @@ pub fn real_retroarch_folders(
         saves,
         states,
         system: find(PathPurpose::System),
+        shaders: find(PathPurpose::Shaders),
         core_names,
     })
 }

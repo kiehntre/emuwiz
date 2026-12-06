@@ -11,6 +11,7 @@ mod artwork_fallback;
 mod auto_identify;
 mod backend;
 mod bezel;
+mod picture_style;
 mod bezel_history;
 mod bg_readiness;
 mod big_picture;
@@ -563,6 +564,7 @@ pub(super) struct App {
     archive_inspector: archive_inspector::ArchiveInspectorPageState,
     converter: OpticalConversionPageState,
     bezel: bezel::BezelPanelState,
+    picture_style: picture_style::PictureStyleState,
     hackhash: hackhash::HackHashPageState,
     romm_library: romm_library::RommBrowserState,
     romm_library_job: Option<u64>,
@@ -718,6 +720,7 @@ impl App {
             archive_inspector: archive_inspector::ArchiveInspectorPageState::default(),
             converter: OpticalConversionPageState::default(),
             bezel: bezel::BezelPanelState::default(),
+            picture_style: picture_style::PictureStyleState::default(),
             hackhash: hackhash::HackHashPageState::new(),
             romm_library: romm_library::RommBrowserState::default(),
             romm_library_job: None,

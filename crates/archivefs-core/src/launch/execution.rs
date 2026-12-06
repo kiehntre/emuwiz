@@ -1399,8 +1399,56 @@ pub fn preflight_and_launch_retroarch(
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
 ) -> Result<LaunchedRetroArchProcess, LaunchExecutionError> {
-    let command = preflight_retroarch_launch(request, filesystem, environment)?;
+    let mut command = preflight_retroarch_launch(request, filesystem, environment)?;
+    add_picture_style(&mut command, request, filesystem, environment);
     Ok(spawn_retroarch(command)?)
+}
+
+/// APOLLO: adds the picture style remembered for this game (else for its
+/// system) to a plain Play command, after every check and only when the
+/// game is really being started, so a preview or a refused launch writes
+/// nothing. Play with cheats builds its own settings and never calls this.
+/// Never blocks Play: anything missing is logged and RetroArch then uses
+/// the person's own settings, exactly as before.
+fn add_picture_style(
+    command: &mut RetroArchCommand,
+    request: &RetroArchLaunchRequest,
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    environment: &DiscoveryEnvironment,
+) {
+    if cfg!(test) {
+        return;
+    }
+    let (store, output_dir) = match (
+        crate::apollo::default_display_presets_path(),
+        crate::app_dirs::data_path("apollo"),
+    ) {
+        (Ok(store), Ok(dir)) => (store, dir),
+        _ => return,
+    };
+    if !store.exists() {
+        return;
+    }
+    let folders = match super::cheat_runtime_retroarch::real_retroarch_folders(
+        command,
+        filesystem,
+        environment,
+    ) {
+        Ok(folders) => folders,
+        Err(error) => {
+            log::warn!("APOLLO: picture style not applied: {error}");
+            return;
+        }
+    };
+    crate::apollo::retroarch::apply_remembered_retroarch_style(
+        &store,
+        &output_dir,
+        &request.expected_platform_id,
+        Some(&request.expected_game_key),
+        &folders.config,
+        folders.shaders.as_deref(),
+        &mut command.arguments,
+    );
 }
 
 /// [`preflight_retroarch_launch`] (unchanged) followed, when Preview planned
@@ -1823,8 +1871,9 @@ pub fn preflight_and_launch_retroarch_with_playlist(
         &crate::launch::multidisc_launch::MultiDiscPlaylist,
     )>,
 ) -> Result<LaunchedRetroArchProcess, LaunchExecutionError> {
-    let prepared =
+    let mut prepared =
         prepare_retroarch_launch_with_playlist(request, filesystem, environment, playlist)?;
+    add_picture_style(&mut prepared.command, request, filesystem, environment);
     let mut process = spawn_retroarch(prepared.command)?;
     process.staged_cartridge = prepared.staged_cartridge;
     Ok(process)

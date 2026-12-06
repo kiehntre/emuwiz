@@ -2173,6 +2173,23 @@ impl App {
                                     }
                                 });
                             }
+                            if super::picture_style::applies_to_platform(&game.platform) {
+                                ui.add_space(theme::SPACE_SM);
+                                let target = self.native_workflows.as_ref().and_then(|w| {
+                                    w.display_target(id, &game.archive.absolute_path)
+                                });
+                                egui::CollapsingHeader::new("Picture style")
+                                    .id_salt(("v2_picture_style", id))
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        super::picture_style::show(
+                                            ui,
+                                            &mut self.picture_style,
+                                            id,
+                                            target.as_ref(),
+                                        )
+                                    });
+                            }
                             ui.add_space(theme::SPACE_SM);
                             ui.collapsing("Advanced details", |ui| {
                                 self.artwork_provider_details(ui, id);

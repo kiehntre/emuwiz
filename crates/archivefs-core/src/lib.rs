@@ -39,6 +39,9 @@ pub mod amiga_whdload_archive;
 /// module for the reuse-not-migrate strategy that keeps existing user data
 /// reachable during the EmuWiz rename.
 pub mod app_dirs;
+/// APOLLO: friendly picture presets mapped to settings each installed
+/// emulator really supports, remembered per game or per system.
+pub mod apollo;
 /// Bounded, read-only Apple II disk structural evidence.
 pub mod apple2_disk;
 /// Read-only orchestration of independent MAME and FBNeo compatibility results.
