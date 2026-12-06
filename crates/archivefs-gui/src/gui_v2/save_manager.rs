@@ -18,7 +18,7 @@ use archivefs_core::memory_card_inventory::restore_guard::{
 };
 use archivefs_core::memory_card_manager::{
     CardHealth, CardPlatform,
-    backup::{self as card_backup, CardBackup},
+    backup::{self as card_backup, CardBackup, CardRepair},
     restore::{self, Places, RestorePreview},
     retention,
 };
@@ -137,6 +137,8 @@ pub(super) enum Act {
     /// Delete a backup something still needs: the person confirmed against
     /// exactly these holds.
     DeleteProtected(PathBuf, Vec<retention::Hold>),
+    /// A repair was not confirmed: drop the repaired copy made for it.
+    DropRepair(Box<CardBackup>),
 }
 
 /// What EmuWiz keeps: backups, and the changes made to cards.
@@ -1014,6 +1016,7 @@ impl State {
             }
             Act::DeleteBackup(_) | Act::DeleteProtected(..) => "Deleting the backup…",
             Act::Recovery(_) => "Backing up the card, then merging and verifying…",
+            Act::DropRepair(_) => "Removing the unused repaired copy…",
         };
         let emulators = self.emulators();
         self.start(ctx, busy, move || {
@@ -1030,9 +1033,20 @@ impl State {
                         .map_err(|error| format!("Nothing was exported: {error}"))
                 }
                 Act::Restore(preview) => {
+                    let repaired = preview.backup.repair.clone();
+                    let repaired_copy = repaired.is_some().then(|| preview.backup.clone());
                     restore::restore_with(&preview, &folders.places(), &guard, &*emulators)
                         .map(|done| {
                             changed = true;
+                            if let Some(repair) = &repaired {
+                                return format!(
+                                    "Repaired and verified: {} on {}. Games can find it again. \
+                                     The card as it was is kept as a backup; Undo is under \
+                                     “Card changes”.",
+                                    repair.save_name,
+                                    done.card.display()
+                                );
+                            }
                             let notice = done.notice.unwrap_or_default();
                             let kept = if done.previous.is_some() {
                                 "The card as it was is kept as a backup; "
@@ -1045,7 +1059,26 @@ impl State {
                                 done.card.display()
                             )
                         })
-                        .map_err(|error| format!("The restore did not finish: {error}"))
+                        .map_err(|error| {
+                            // A repair that did not happen leaves no copy among the backups.
+                            if let Some(copy) = &repaired_copy {
+                                let _ = card_backup::discard_unused_repair(
+                                    copy,
+                                    &folders.card_backups,
+                                    &folders.journals,
+                                );
+                            }
+                            format!("The restore did not finish: {error}")
+                        })
+                }
+                Act::DropRepair(copy) => {
+                    card_backup::discard_unused_repair(
+                        &copy,
+                        &folders.card_backups,
+                        &folders.journals,
+                    )
+                    .map(|_| "Repair cancelled. Your card was not changed.".to_string())
+                    .map_err(|error| format!("The unused repaired copy was not removed: {error}"))
                 }
                 Act::Undo(journal) => {
                     // What it undoes, for saying so; Undo reads the journal itself.
@@ -1098,6 +1131,45 @@ impl State {
         self.start(ctx, "Looking at the backup and the card…", move || {
             preview_at(&record, place.as_deref(), &guard)
         });
+    }
+
+    /// Makes a repaired copy of the card for one save games cannot find, keeps
+    /// it like a backup, and shows the restore of it; the card is only read.
+    fn prepare_repair(&mut self, ctx: &egui::Context, card: PathBuf, save: String) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(folders) = self.folders.clone() else {
+            return;
+        };
+        let guard = self.guard.clone();
+        self.restoring = None;
+        self.start(
+            ctx,
+            "Making a repaired copy of the card and checking it…",
+            move || {
+                if let Err(why) = guard.require_local(&card) {
+                    return Outcome::Preview(Err(why));
+                }
+                match card_backup::repaired_backup(&card, &save, &folders.card_backups) {
+                    Ok(repaired) => Outcome::Preview(
+                        restore::preview(&repaired.record_file(), None, &guard)
+                            .map(Box::new)
+                            .map_err(|error| {
+                                let _ = card_backup::discard_unused_repair(
+                                    &repaired,
+                                    &folders.card_backups,
+                                    &folders.journals,
+                                );
+                                format!("The repaired copy cannot be put on the card now: {error}")
+                            }),
+                    ),
+                    Err(error) => Outcome::Preview(Err(format!(
+                        "The save was not repaired: {error}. Your card was not changed."
+                    ))),
+                }
+            },
+        );
     }
 
     /// The same, for a place the person chooses.

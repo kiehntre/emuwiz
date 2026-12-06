@@ -613,6 +613,108 @@ fn ps2_save_round_trips_into_copies_of_plain_and_ecc_cards() {
     }
 }
 
+/// A data-only PS2 card with `save` added as EmuWiz wrote it before the fix:
+/// "." and ".." as the .psu's zero placeholders, the files naming the
+/// folder's own cluster. Everything else as a correct import.
+pub(crate) fn ps2_card_with_misplaced_records(save: &str) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let card = write(&dir, "card.ps2", &ps2_inventory_fixture());
+    let save_file = write(&dir, "save.psu", &psu(save, "Imported", &[7u8; 3000]));
+    let added = dir.path().join("added.ps2");
+    import_save_into_copy(&card, &save_file, &added).unwrap();
+    let mut image = fs::read(&added).unwrap();
+    let alloc = u32::from_le_bytes(image[0x34..0x38].try_into().unwrap());
+    let inventory = crate::memory_card_inventory::inspect_memory_card_bytes(&added, &image)
+        .ps2_inventory
+        .unwrap();
+    let folder = inventory
+        .save_directories
+        .iter()
+        .find(|candidate| candidate.entry.display_name == save)
+        .unwrap();
+    let mut set = |absolute_cluster: u32, slot: u32, cluster: u32, entry: u32| {
+        let page = (absolute_cluster * 2 + slot) as usize * 512;
+        image[page + 0x10..page + 0x14].copy_from_slice(&cluster.to_le_bytes());
+        image[page + 0x14..page + 0x18].copy_from_slice(&entry.to_le_bytes());
+    };
+    let first = alloc + folder.entry.start_cluster;
+    set(first, 0, 0, 0);
+    set(first, 1, 0, 0);
+    for file in &folder.files {
+        let page = file.entry.raw_entry_offset as usize;
+        let at = page + 0x14;
+        image[at..at + 4].copy_from_slice(&folder.entry.start_cluster.to_le_bytes());
+    }
+    image
+}
+
+/// A directory record of a PS2 card: (cluster, entry) at 0x10 and 0x14.
+fn ps2_record(card: &[u8], ecc: bool, absolute_cluster: u32, slot: u32) -> (u32, u32) {
+    // 512-byte pages, two to a cluster, one record to a page.
+    let page = (absolute_cluster * 2 + slot) as usize * if ecc { 528 } else { 512 };
+    let at = |offset: usize| {
+        u32::from_le_bytes(card[page + offset..page + offset + 4].try_into().unwrap())
+    };
+    (at(0x10), at(0x14))
+}
+
+/// Games find their save folder through its "." record, which must name the
+/// root and the folder's place in it (".." and the files name nothing), as
+/// the console writes it. Copied from the .psu's placeholders the card still
+/// read fine to EmuWiz, but Max Payne then said it had no save.
+#[test]
+fn an_imported_ps2_save_folder_records_its_place_on_the_card_as_the_console_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = ps2_inventory_fixture();
+    let save_file = write(
+        &dir,
+        "save.psu",
+        &psu("BESLES-50009GAME", "Imported", &[1u8; 3000]),
+    );
+    for (name, bytes, ecc) in [
+        ("plain.ps2", plain.clone(), false),
+        ("ecc.ps2", add_ecc(&plain), true),
+    ] {
+        let card = write(&dir, name, &bytes);
+        let added = dir.path().join(format!("added-{name}"));
+        import_save_into_copy(&card, &save_file, &added).unwrap();
+        let image = fs::read(&added).unwrap();
+        let alloc = u32::from_le_bytes(image[0x34..0x38].try_into().unwrap());
+        let root = u32::from_le_bytes(image[0x3C..0x40].try_into().unwrap());
+        let inventory = crate::memory_card_inventory::inspect_memory_card_bytes(&added, &image)
+            .ps2_inventory
+            .unwrap();
+        let place = inventory
+            .root_entries
+            .iter()
+            .position(|entry| entry.display_name == "BESLES-50009GAME")
+            .unwrap() as u32;
+        let save = inventory
+            .save_directories
+            .iter()
+            .find(|save| save.entry.display_name == "BESLES-50009GAME")
+            .unwrap();
+        let folder = alloc + save.entry.start_cluster;
+        assert_eq!(
+            ps2_record(&image, ecc, folder, 0),
+            (root, place),
+            "\".\" on {name}"
+        );
+        assert_eq!(
+            ps2_record(&image, ecc, folder, 1),
+            (0, 0),
+            "\"..\" on {name}"
+        );
+        for file in &save.files {
+            assert_eq!(
+                file.entry.parent_entry, 0,
+                "{} on {name}",
+                file.entry.display_name
+            );
+        }
+    }
+}
+
 #[test]
 fn a_ps2_save_of_the_same_name_is_replaced_only_when_asked_and_others_are_kept() {
     let dir = tempfile::tempdir().unwrap();

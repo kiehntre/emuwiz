@@ -61,6 +61,21 @@ pub struct CardBackup {
     pub source_storage: Option<SourceStorage>,
     #[serde(default)]
     pub kind: BackupKind,
+    /// Set when this is not a copy of the card but the card repaired: it is
+    /// put on the card only while the card is still exactly what was repaired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<CardRepair>,
+}
+
+/// What a repaired copy of a card was made from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardRepair {
+    /// The save whose folder records were rewritten.
+    pub save_name: String,
+    /// The card it was made from; any other card is not replaced by it.
+    pub card_sha256: String,
+    /// Pages of the card that differ.
+    pub changed_pages: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +209,7 @@ fn write_backup(
         save_names: report.saves.iter().map(|save| save.name.clone()).collect(),
         source_storage: SourceStorage::of(card),
         kind,
+        repair: None,
     };
     let record = serde_json::to_vec_pretty(&backup)
         .map_err(|error| CardError::Io(format!("cannot write the backup record: {error}")))?;
@@ -202,6 +218,144 @@ fn write_backup(
         return Err(error);
     }
     Ok(backup)
+}
+
+/// Makes a repaired copy of a PS2 `card` in which the save `save_name` can be
+/// found by games again (its folder records rewritten as the console writes
+/// them) and keeps it in `backup_root` like a backup, verified. The card is
+/// only read. Putting it on the card is the ordinary restore of that record
+/// (`restore::preview` and `restore::restore`): the card as it is then is
+/// backed up and verified first, and Undo puts it back. That restore refuses
+/// if the card is no longer exactly the card that was repaired.
+pub fn repaired_backup(
+    card: &Path,
+    save_name: &str,
+    backup_root: &Path,
+) -> Result<CardBackup, CardError> {
+    let original = read_card_bytes(card)?;
+    let card_sha256 = sha256_hex(&original);
+    let (image, changed_pages) = super::ps2::repaired_image(card, &original, save_name)?;
+    let sha256 = sha256_hex(&image);
+    let report = report_bytes(card, &image);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(backup_root)
+        .map_err(|error| io_error("cannot create", backup_root, error))?;
+    let created_unix_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let file_name = card
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "card".into());
+    let backup_file = backup_root.join(format!(
+        "{created_unix_seconds}-{}-repaired-{file_name}",
+        &sha256[..12]
+    ));
+    write_new_file(&backup_file, &image)?;
+    let verified = (|| {
+        if sha256_hex(&read_card_bytes(&backup_file)?) != sha256 {
+            return Err(CardError::VerificationFailed(
+                "the repaired copy does not read back identical".into(),
+            ));
+        }
+        if sha256_hex(&read_card_bytes(card)?) != card_sha256 {
+            return Err(CardError::Refused(
+                "the card changed while it was being read (is its emulator running?). \
+                 Nothing was kept; try again when the emulator is closed"
+                    .into(),
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(error) = verified {
+        let _ = fs::remove_file(&backup_file);
+        return Err(error);
+    }
+    let backup = CardBackup {
+        format_version: 1,
+        source: card.to_path_buf(),
+        backup_file: backup_file.clone(),
+        size_bytes: image.len() as u64,
+        sha256,
+        created_unix_seconds,
+        card_kind: report.format.label().to_string(),
+        save_names: report.saves.iter().map(|save| save.name.clone()).collect(),
+        source_storage: SourceStorage::of(card),
+        // Asked for by the person: retention never removes it by itself.
+        kind: BackupKind::Manual,
+        repair: Some(CardRepair {
+            save_name: save_name.to_string(),
+            card_sha256,
+            changed_pages,
+        }),
+    };
+    let record = serde_json::to_vec_pretty(&backup)
+        .map_err(|error| CardError::Io(format!("cannot write the backup record: {error}")))?;
+    if let Err(error) = write_new_file(&backup.record_file(), &record) {
+        let _ = fs::remove_file(&backup_file);
+        return Err(error);
+    }
+    Ok(backup)
+}
+
+/// Removes a repaired copy that was made for a repair that did not happen (the
+/// restore was refused, the preview failed, or the person said no), so it does
+/// not sit among the backups unused. Returns whether it was removed.
+///
+/// Only that kind of copy goes: one with a repair record, made by
+/// [`repaired_backup`] (its name says `-repaired-`), directly in `backup_root`,
+/// and still reading back as exactly what its record says. A copy that a
+/// change journal names (a repair that was applied, or one that was cut short
+/// and may need recovery) is kept, and so is every ordinary backup.
+pub fn discard_unused_repair(
+    backup: &CardBackup,
+    backup_root: &Path,
+    journal_dir: &Path,
+) -> Result<bool, CardError> {
+    if backup.repair.is_none() {
+        return Ok(false);
+    }
+    let file = &backup.backup_file;
+    let in_root = file
+        .parent()
+        .zip(fs::canonicalize(backup_root).ok())
+        .is_some_and(|(parent, root)| fs::canonicalize(parent).is_ok_and(|parent| parent == root));
+    let named = file
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains("-repaired-"));
+    if !in_root || !named {
+        return Ok(false);
+    }
+    let is_ours = fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file())
+        && read_card_bytes(file).is_ok_and(|bytes| sha256_hex(&bytes) == backup.sha256);
+    if !is_ours {
+        return Ok(false);
+    }
+    // Any journal that names the copy decides: it is evidence or recovery.
+    let needle = file.as_os_str().as_encoded_bytes();
+    match fs::read_dir(journal_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry
+                    .map_err(|error| io_error("cannot read", journal_dir, error))?
+                    .path();
+                let bytes =
+                    fs::read(&path).map_err(|error| io_error("cannot read", &path, error))?;
+                if bytes.windows(needle.len()).any(|window| window == needle) {
+                    return Ok(false);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error("cannot read", journal_dir, error)),
+    }
+    fs::remove_file(backup.record_file())
+        .map_err(|error| io_error("cannot remove", &backup.record_file(), error))?;
+    fs::remove_file(file).map_err(|error| io_error("cannot remove", file, error))?;
+    Ok(true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

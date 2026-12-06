@@ -58,7 +58,10 @@ mod hex_workshop;
 mod hex_workshop_large;
 mod history_discovery_import;
 mod history_duckstation;
+mod history_link_repair;
 mod history_retroarch_cheats;
+mod history_save_restores;
+mod history_system_choices;
 mod history_view;
 mod home_blue;
 mod homebrew_browser;
@@ -72,8 +75,10 @@ mod legacy;
 pub(crate) mod library;
 mod library_failure;
 mod library_reconciliation;
+mod library_repair;
 mod library_selection;
 mod library_views_page;
+mod link_repair_section;
 mod local_artwork_folders;
 mod mame_collection_health;
 mod mame_reconstruction;
@@ -143,6 +148,7 @@ mod save_snapshots;
 mod save_state_guidance;
 mod saves_states;
 mod scan_history;
+mod scan_pause;
 #[cfg(test)]
 mod scummvm_journey_tests;
 mod session_tracking;
@@ -217,24 +223,9 @@ pub fn run() -> eframe::Result<()> {
     // So must the storage probe's reader: it runs against a deadline and
     // needs no writer, seal, database or configuration state.
     archivefs_core::source_availability::dispatch_if_probe_child();
-    // `--version` needs no Undo or writer state: it registers only in the
-    // per-user runtime registry (never the data directory, no seal store),
-    // and without one it runs unregistered.
-    if std::env::args_os().any(|arg| arg == "--version") {
-        let _reader =
-            archivefs_core::dat::rename_apply::writer_gate::register_reader_at_startup().ok();
-        println!(
-            "{} · GUI v2 ({})",
-            crate::gui_version_line(),
-            GUI_GENERATION
-        );
-        return Ok(());
-    }
-    // Registered before anything else, helpers included, so other
-    // sealing-capable instances never mistake this one for an older build.
-    let _sealed_writer = archivefs_core::dat::rename_apply::writer_gate::register_at_startup()
-        .map_err(|error| eprintln!("EmuWiz: {error}"))
-        .ok();
+    // So must the other helpers that read storage on EmuWiz's behalf (a
+    // manual's pages, a disc's check): one that storage holds must hold no
+    // writer registration, seal or database with it.
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == archivefs_core::manual_document::pdf_render::HELPER_ARGUMENT)
@@ -256,6 +247,24 @@ pub fn run() -> eframe::Result<()> {
             archivefs_core::save_library::disc_check::run_helper(&arguments).is_err() as i32,
         );
     }
+    // `--version` needs no Undo or writer state: it registers only in the
+    // per-user runtime registry (never the data directory, no seal store),
+    // and without one it runs unregistered.
+    if std::env::args_os().any(|arg| arg == "--version") {
+        let _reader =
+            archivefs_core::dat::rename_apply::writer_gate::register_reader_at_startup().ok();
+        println!(
+            "{} · GUI v2 ({})",
+            crate::gui_version_line(),
+            GUI_GENERATION
+        );
+        return Ok(());
+    }
+    // Registered before anything else EmuWiz itself does, so other
+    // sealing-capable instances never mistake this one for an older build.
+    let _sealed_writer = archivefs_core::dat::rename_apply::writer_gate::register_at_startup()
+        .map_err(|error| eprintln!("EmuWiz: {error}"))
+        .ok();
     crate::init_logging();
     let args: Vec<_> = std::env::args_os().collect();
     if args.iter().any(|arg| arg == "--measure-library") {
@@ -303,6 +312,7 @@ pub fn run() -> eframe::Result<()> {
         (section, args.get(index + 2).map(std::path::PathBuf::from))
     });
     let big_picture = args.iter().any(|arg| arg == "--big-picture");
+    crate::shutdown::install();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([620.0, 480.0])
@@ -321,6 +331,7 @@ pub fn run() -> eframe::Result<()> {
             ..Default::default()
         },
         Box::new(move |context| {
+            crate::storage_gate::attach(&context.egui_ctx);
             if let Some((section, path)) = handoff {
                 Ok(Box::new(legacy::LegacyHost::new(
                     context.egui_ctx.clone(),
@@ -395,6 +406,8 @@ enum PlayingLibraryJobKind {
     Rollback,
     RollbackRomm,
     RollbackRetroDeck,
+    /// Read-only: the Undo preview of an export (game lists and sheets).
+    PrepareUndoPreview,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -470,12 +483,16 @@ pub(super) struct App {
     loaded: bool,
     /// Why the library could not load; `None` once a load succeeds.
     library_failure: Option<library_failure::LibraryLoadFailure>,
+    /// Guided repair of a library left with an unfinished change.
+    library_repair: library_repair::LibraryRepair,
     /// The current game a navigation was redirected to because the requested
     /// catalogue entry is from an older library location.
     moved_game: Option<i64>,
     review: identity_review_page::ReviewUi,
     game_dat_check: game_dat_check::State,
     saved_recheck: saved_recheck::State,
+    /// Pause and Resume for the folder scan.
+    scan_pause: scan_pause::ScanPause,
     auto_identify: auto_identify::State,
     dat_auto_update: dat_auto_update::State,
     folder_check: folder_check::State,
@@ -531,6 +548,8 @@ pub(super) struct App {
     duckstation_history: history_duckstation::State,
     /// Boxed: `App` values are large and some tests hold several on one stack.
     retroarch_cheat_history: Box<history_retroarch_cheats::State>,
+    /// Link repairs (Library files check → Repair links), with Undo.
+    link_repair_history: Box<history_link_repair::State>,
     /// Home's "Continue playing" row, from RetroArch's own history.
     recently_played: recently_played::State,
     /// Settings: the play-history switch and "Clear play history".
@@ -594,6 +613,7 @@ pub(super) struct App {
 impl App {
     fn new(context: egui::Context) -> Self {
         readable_style(&context);
+        let library_repair = library_repair::LibraryRepair::live(&context);
         let backend = Backend::start(context.clone());
         let mut app = Self {
             router: Router::default(),
@@ -639,10 +659,12 @@ impl App {
             interacted: false,
             loaded: false,
             library_failure: None,
+            library_repair,
             moved_game: None,
             review: Default::default(),
             game_dat_check: Default::default(),
             saved_recheck: Default::default(),
+            scan_pause: Default::default(),
             auto_identify: Default::default(),
             dat_auto_update: Default::default(),
             folder_check: Default::default(),
@@ -694,6 +716,7 @@ impl App {
             database_recovery: Default::default(),
             duckstation_history: Default::default(),
             retroarch_cheat_history: Default::default(),
+            link_repair_history: Default::default(),
             recently_played: Default::default(),
             play_history: Default::default(),
             canonical_organisation_generation: 0,
@@ -902,6 +925,8 @@ impl App {
     /// Applies a finished library load or scan: the catalogue, the
     /// routes that name games, and the one Activity outcome for the job.
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
+        self.scan_pause
+            .library_arrived(library.scan_stopped_at.as_ref());
         // One settle per job: a scan that skipped
         // unreadable folders is "Needs attention",
         // never a plain success (Night Watch S06-06).
@@ -946,6 +971,7 @@ impl App {
         let after = self.router.current.game();
         self.moved_game = (before != after).then_some(after).flatten();
         self.library_failure = None;
+        self.library_repair.library_loaded();
         self.problem_summary = None;
         self.missing.plan = None;
         self.loaded = true;
@@ -964,11 +990,23 @@ impl App {
         self.index_job = None;
     }
     fn load(&mut self, scan: bool) {
+        self.load_from(scan, None);
+    }
+
+    /// `resume`: scan only what a paused scan left (see `scan_pause`).
+    fn load_from(&mut self, scan: bool, resume: Option<archivefs_core::ScanStoppedAt>) {
         if self.load_job.is_some() {
             return;
         }
         // A database rollback or reconciliation holds the catalogue's
         // exclusion; a load or scan would only be refused by its locks.
+        if self.library_repair.working() {
+            self.notice = Some(Notice {
+                message: "Your library is being checked or repaired. It loads by itself when that has finished; nothing was started.".into(),
+                technical: "Refused: the library repair worker holds the catalogue.".into(),
+            });
+            return;
+        }
         if self.database_recovery.working() {
             self.notice = Some(Notice {
                 message: "A database recovery action is running. Load or scan again when it has finished; nothing was started.".into(),
@@ -1000,22 +1038,34 @@ impl App {
             });
             return;
         }
-        let id = self.activity.queue(
+        let id = self.activity.queue_with(
             if scan {
                 scan_history::SCAN_JOB_TITLE
             } else {
                 "Loading your library"
             },
             Route::Section(Section::Games),
-            false,
+            if scan {
+                activity::CancelPolicy::AfterCurrentStep
+            } else {
+                activity::CancelPolicy::NotCancellable
+            },
         );
+        let cancel = self.job_cancel_flag(id);
         self.load_job = Some(id);
         self.scan_job = scan.then_some(id);
         if scan && let Some(workflows) = &mut self.native_workflows {
             // Close the one-frame window before the next per-frame sync.
             workflows.app.external_catalogue_writer_busy = true;
         }
-        if !self.send(id, Command::Load { scan }) {
+        if !self.send(
+            id,
+            Command::Load {
+                scan,
+                cancel,
+                resume,
+            },
+        ) {
             // load_job keeps its existing contract (the refused job stays
             // recorded, as the disconnected-backend tests rely on). Only the
             // scan state added for the writer gate is released, so a refused
@@ -1024,6 +1074,8 @@ impl App {
             if let Some(workflows) = &mut self.native_workflows {
                 workflows.app.external_catalogue_writer_busy = false;
             }
+        } else if scan {
+            self.scan_pause.scan_started();
         }
     }
     /// Whether the embedded native app is writing the catalogue (a Sources
@@ -1852,6 +1904,11 @@ impl App {
                 // The RomM title, if EmuWiz changed it for this rename.
                 self.start_romm_title(romm_title::RommTitleAction::AfterUndo { transaction_id });
             }
+            if kind == CanonicalOrganisationJobKind::Rollback {
+                // The games are back at their earlier paths: read them again,
+                // wherever the Undo was started (this page or History).
+                self.game_rename.reload_pending = true;
+            }
             self.activity.finish(
                 job.id,
                 match kind {
@@ -1916,11 +1973,15 @@ impl App {
                 PlayingLibraryJobKind::Rollback
                 | PlayingLibraryJobKind::RollbackRomm
                 | PlayingLibraryJobKind::RollbackRetroDeck => "Undoing linked-library changes",
+                PlayingLibraryJobKind::PrepareUndoPreview => "Preparing the Undo preview",
             },
             Route::Section(Section::Build),
             // A preview only reads files, so it can stop between files; every
             // other kind writes or undoes and must run to its own safe end.
-            if kind == PlayingLibraryJobKind::Preview {
+            if matches!(
+                kind,
+                PlayingLibraryJobKind::Preview | PlayingLibraryJobKind::PrepareUndoPreview
+            ) {
                 activity::CancelPolicy::SafeNow
             } else {
                 activity::CancelPolicy::NotCancellable
@@ -1944,11 +2005,55 @@ impl App {
                 state,
                 generation,
                 kind,
+                cancel: self.job_cancel_flag(id),
             },
         };
         if !self.send(id, command) {
             self.playing_library_job = None;
         }
+    }
+
+    /// Asks for an Undo preview and prepares it in the background. One
+    /// library job runs at a time, so repeated previews or Rechecks never
+    /// pile up: while one is still running, the request is refused.
+    fn request_undo_preview(
+        &mut self,
+        target: crate::playing_library_page::UndoTarget,
+        transaction: Option<archivefs_core::dat::rename_apply::RenameTransaction>,
+    ) {
+        if let Some(job) = &self.playing_library_job {
+            if job.kind == PlayingLibraryJobKind::PrepareUndoPreview
+                && self
+                    .playing_library
+                    .undo_preview_preparing_for(target, transaction.as_ref())
+            {
+                // Already being prepared: a second request starts no second
+                // reader; the running one answers both.
+                return;
+            }
+            self.playing_library.undo_preview_refused(
+                target,
+                transaction,
+                crate::playing_library_page::UNDO_PREVIEW_BUSY,
+            );
+            return;
+        }
+        self.playing_library.request_undo_for(target, transaction);
+        self.start_playing_library_job(PlayingLibraryJobKind::PrepareUndoPreview);
+        if self.playing_library_job.is_none() {
+            self.playing_library.cancel_undo();
+        }
+    }
+
+    /// Closes the Undo preview, stopping its preparation if it is running.
+    fn cancel_undo_preview(&mut self) {
+        if let Some(job) = &self.playing_library_job
+            && job.kind == PlayingLibraryJobKind::PrepareUndoPreview
+        {
+            self.job_cancel_flag(job.id)
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.playing_library.cancel_undo();
     }
 
     fn handle_playing_library_action(&mut self, action: PlayingLibraryPageAction) {
@@ -2005,6 +2110,8 @@ impl App {
                 };
                 self.start_playing_library_job(kind);
             }
+            RequestUndo(target) => self.request_undo_preview(target, None),
+            CancelUndo => self.cancel_undo_preview(),
             RollbackLast => {
                 self.start_playing_library_job(PlayingLibraryJobKind::Rollback);
             }
@@ -2064,6 +2171,26 @@ impl App {
             return;
         }
         match kind {
+            PlayingLibraryJobKind::PrepareUndoPreview => {
+                // Only the preview is taken: the page may have moved on
+                // while it was prepared, and nothing else changed.
+                self.playing_library.accept_undo_preview(&state);
+                if self.playing_library.undo_preview_preparing() {
+                    // Stopped before it finished (Cancel on its activity).
+                    self.playing_library.cancel_undo();
+                    self.activity.finish(
+                        job.id,
+                        "The Undo preview was stopped. Nothing was changed.".into(),
+                        None,
+                    );
+                } else {
+                    self.activity.finish(
+                        job.id,
+                        "Undo preview ready. Nothing has been changed.".into(),
+                        None,
+                    );
+                }
+            }
             PlayingLibraryJobKind::Preview => {
                 if generation != self.playing_library_generation
                     || job.input_fingerprint != self.playing_library.input_fingerprint()
@@ -2166,6 +2293,7 @@ impl App {
                     state.destination_error().map(str::to_owned)
                 };
                 let transaction = state.destination_transaction().cloned();
+                let undo_summary = state.esde_undo_summary().map(str::to_owned);
                 self.playing_library = *state;
                 if let Some(transaction) = transaction {
                     if let Some(existing) = self
@@ -2210,11 +2338,27 @@ impl App {
                         | PlayingLibraryJobKind::RollbackRetroDeck => {
                             "Linked-library changes were undone safely."
                         }
-                        PlayingLibraryJobKind::Preview | PlayingLibraryJobKind::Apply => {
+                        PlayingLibraryJobKind::Preview
+                        | PlayingLibraryJobKind::Apply
+                        | PlayingLibraryJobKind::PrepareUndoPreview => {
                             unreachable!()
                         }
                     };
-                    self.activity.finish(job.id, summary.into(), None);
+                    let summary = match (&undo_summary, kind) {
+                        // Say what the Undo kept, not just that it ran.
+                        // It leads with what happened (complete, partly
+                        // undone, or nothing removed yet), so no opening
+                        // "undone safely" that could contradict it.
+                        (
+                            Some(game_lists),
+                            PlayingLibraryJobKind::Rollback | PlayingLibraryJobKind::RollbackRomm,
+                        ) => game_lists.clone(),
+                        (Some(game_lists), PlayingLibraryJobKind::RollbackRetroDeck) => {
+                            format!("RetroDECK Undo finished. {game_lists}")
+                        }
+                        _ => summary.to_string(),
+                    };
+                    self.activity.finish(job.id, summary, None);
                 }
             }
         }
@@ -2611,6 +2755,7 @@ impl App {
                                 self.finish_folder_systems(Err(error.clone()));
                             }
                             if was_load_job {
+                                self.scan_pause.scan_failed();
                                 self.library_load_failed(&error);
                             }
                             if self
@@ -2922,6 +3067,7 @@ pub(super) const ARTWORK_FINISHED_TITLE: &str = "Artwork";
 impl eframe::App for App {
     /// Closing EmuWiz closes a running Cheat Finder session first.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::shutdown::window_closing();
         self.mods.shutdown_finder();
     }
 
@@ -2930,6 +3076,7 @@ impl eframe::App for App {
         // Every frame, whatever page is open, so a session's end is always
         // read and its slot emptied.
         self.poll_finder_and_report();
+        self.poll_library_repair();
         let mut reload_library = false;
         let mut reload_artwork = false;
         if let Some(workflows) = &mut self.native_workflows {
@@ -2957,6 +3104,10 @@ impl eframe::App for App {
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {
             // Moved games have new paths: reload, and check again from fresh.
             reload_library = true;
+            // The move (or its Undo) wrote an Organisation record: History
+            // reads those only when asked, so ask now. Without this the
+            // record first appeared in History after EmuWiz was reopened.
+            self.send(0, Command::LoadRepairHistory);
             self.folder_check.ran = false;
             self.folder_check.findings.clear();
             self.folder_check.unknown.clear();

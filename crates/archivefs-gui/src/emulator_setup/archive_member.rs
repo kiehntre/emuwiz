@@ -60,7 +60,12 @@ pub(crate) fn is_bbc_disc(path: &Path, platform: &str) -> bool {
         return false;
     }
     ask(path, platform, |path, platform| {
-        archivefs_core::launch::beebjit::is_zipped_disc(path, platform)
+        // Read by the child reader, not this process, unless the ZIP is on
+        // this computer's own disks.
+        crate::storage_gate::waiting(|| {
+            crate::storage_gate::job_says_yes("zipped-disc", &[platform], path)
+        })
+        .unwrap_or(false)
     })
 }
 
@@ -74,13 +79,15 @@ pub(crate) fn is_bbc_zip(path: &Path, platform: &str) -> bool {
 }
 
 fn ask(path: &Path, platform: &str, read: fn(&Path, &str) -> bool) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+    // Asked off this thread unless the file is on this computer's own
+    // disks: "no" until its facts are known.
+    let Some(facts) = crate::storage_gate::facts(path) else {
         return false;
     };
     let key = (
         path.to_path_buf(),
-        metadata.len(),
-        metadata.modified().ok(),
+        facts.size,
+        facts.modified_time(),
         platform.to_string(),
     );
     ANSWERS.with_borrow_mut(|answers| answers.lookup(key, read))
@@ -120,9 +127,15 @@ impl Answers {
         };
         // One archive is read at a time; a later selection waits its turn.
         if self.pending.is_none() {
+            // Counted against the storage's reader budget; not started
+            // while the storage is not answering.
+            let Ok(permit) = crate::storage_gate::permit_for(&key.0, key.1) else {
+                return false;
+            };
             let (sender, result) = mpsc::channel();
             let (path, platform) = (key.0.clone(), key.3.clone());
             std::thread::spawn(move || {
+                let _permit = permit;
                 let _ = sender.send(read(&path, &platform));
                 crate::emulator_setup::answers::arrived(&context);
                 context.request_repaint();
