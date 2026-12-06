@@ -33,6 +33,21 @@ pub struct CardBackup {
     /// put back only on that. Nothing in older records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_storage: Option<SourceStorage>,
+    /// Set when this is not a copy of the card but the card repaired: it is
+    /// put on the card only while the card is still exactly what was repaired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<CardRepair>,
+}
+
+/// What a repaired copy of a card was made from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardRepair {
+    /// The save whose folder records were rewritten.
+    pub save_name: String,
+    /// The card it was made from; any other card is not replaced by it.
+    pub card_sha256: String,
+    /// Pages of the card that differ.
+    pub changed_pages: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +145,86 @@ pub fn backup_card(card: &Path, backup_root: &Path) -> Result<CardBackup, CardEr
         card_kind: report.format.label().to_string(),
         save_names: report.saves.iter().map(|save| save.name.clone()).collect(),
         source_storage: SourceStorage::of(card),
+        repair: None,
+    };
+    let record = serde_json::to_vec_pretty(&backup)
+        .map_err(|error| CardError::Io(format!("cannot write the backup record: {error}")))?;
+    if let Err(error) = write_new_file(&backup.record_file(), &record) {
+        let _ = fs::remove_file(&backup_file);
+        return Err(error);
+    }
+    Ok(backup)
+}
+
+/// Makes a repaired copy of a PS2 `card` in which the save `save_name` can be
+/// found by games again (its folder records rewritten as the console writes
+/// them) and keeps it in `backup_root` like a backup, verified. The card is
+/// only read. Putting it on the card is the ordinary restore of that record
+/// (`restore::preview` and `restore::restore`): the card as it is then is
+/// backed up and verified first, and Undo puts it back. That restore refuses
+/// if the card is no longer exactly the card that was repaired.
+pub fn repaired_backup(
+    card: &Path,
+    save_name: &str,
+    backup_root: &Path,
+) -> Result<CardBackup, CardError> {
+    let original = read_card_bytes(card)?;
+    let card_sha256 = sha256_hex(&original);
+    let (image, changed_pages) = super::ps2::repaired_image(card, &original, save_name)?;
+    let sha256 = sha256_hex(&image);
+    let report = report_bytes(card, &image);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(backup_root)
+        .map_err(|error| io_error("cannot create", backup_root, error))?;
+    let created_unix_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let file_name = card
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "card".into());
+    let backup_file = backup_root.join(format!(
+        "{created_unix_seconds}-{}-repaired-{file_name}",
+        &sha256[..12]
+    ));
+    write_new_file(&backup_file, &image)?;
+    let verified = (|| {
+        if sha256_hex(&read_card_bytes(&backup_file)?) != sha256 {
+            return Err(CardError::VerificationFailed(
+                "the repaired copy does not read back identical".into(),
+            ));
+        }
+        if sha256_hex(&read_card_bytes(card)?) != card_sha256 {
+            return Err(CardError::Refused(
+                "the card changed while it was being read (is its emulator running?). \
+                 Nothing was kept; try again when the emulator is closed"
+                    .into(),
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(error) = verified {
+        let _ = fs::remove_file(&backup_file);
+        return Err(error);
+    }
+    let backup = CardBackup {
+        format_version: 1,
+        source: card.to_path_buf(),
+        backup_file: backup_file.clone(),
+        size_bytes: image.len() as u64,
+        sha256,
+        created_unix_seconds,
+        card_kind: report.format.label().to_string(),
+        save_names: report.saves.iter().map(|save| save.name.clone()).collect(),
+        source_storage: SourceStorage::of(card),
+        repair: Some(CardRepair {
+            save_name: save_name.to_string(),
+            card_sha256,
+            changed_pages,
+        }),
     };
     let record = serde_json::to_vec_pretty(&backup)
         .map_err(|error| CardError::Io(format!("cannot write the backup record: {error}")))?;
