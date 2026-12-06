@@ -2313,13 +2313,13 @@ fn two_launches_from_fresh_copies_of_one_zip_record_the_same_game() {
             complete: true,
         }
     };
-    let launch = || {
+    let launch = |bytes: &[u8]| {
         let stage = tempfile::Builder::new()
             .prefix(crate::zip_cartridge_stage::STAGE_PREFIX)
             .tempdir_in(std::env::temp_dir())
             .unwrap();
         let copy = stage.path().join("Legend of Zelda, The (USA) (Rev 1).nes");
-        fs::write(&copy, &rom).unwrap();
+        fs::write(&copy, bytes).unwrap();
         let selection = crate::launch::RetroArchCommandSelection {
             profile: ProfileRef {
                 profile_kind: ProfileKind::Native,
@@ -2331,11 +2331,17 @@ fn two_launches_from_fresh_copies_of_one_zip_record_the_same_game() {
             content_path: copy,
             staged_from: Some(zip.clone()),
         };
-        let (cartridge, container, _, _) = capture::cartridge_of(&selection, &inspect).unwrap();
-        (cartridge, container)
+        capture::cartridge_of(&selection, &inspect)
+            .map(|(cartridge, container, _, _)| (cartridge, container))
     };
-    let first = launch();
-    let second = launch();
+    let first = launch(&rom).unwrap();
+    let second = launch(&rom).unwrap();
+    // A copy whose bytes are not the verified ROM (the ZIP was replaced after
+    // staging) is never recorded against the ZIP's game.
+    assert_eq!(
+        launch(b"another game's bytes").unwrap_err(),
+        "The game copy RetroArch plays is not the verified game"
+    );
     assert_eq!(first, second, "both sessions record the same game");
     // Play with cheats is given the ZIP itself (no per-launch copy): it
     // records exactly the same game as plain Play.

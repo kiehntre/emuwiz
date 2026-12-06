@@ -899,9 +899,6 @@ pub(super) fn cheat_tracking(
 /// Why observation does not apply to a launch at all, as opposed to failing.
 const UNSUPPORTED_LAUNCH: &str = "Automatic SRAM observation is not supported for this launch";
 
-/// Whether save observation exists for this launch at all (owner scope):
-/// see [`observation_applies`]. Everything else is unsupported, not failed.
-#[must_use]
 /// The game a launch plays, as tracking records it: the verified bytes of
 /// the file tracking identifies ([`game_source`]): the file's own, or (S6)
 /// the one ROM's inside a ZIP, with the ZIP as `container`. Also the file,
@@ -956,6 +953,15 @@ pub(super) fn cartridge_of(
         }
         _ => return Err("Cartridge changed during observation preparation".into()),
     };
+    // Played from EmuWiz's per-launch copy: RetroArch plays the copy, so its
+    // bytes must be the verified ROM's, or the save would be recorded against
+    // a game that was not played (a ZIP replaced after staging).
+    if game_path != selection.content_path.as_path() {
+        let (played, _) = object(&selection.content_path)?;
+        if !played.sha256.eq_ignore_ascii_case(&cartridge.sha256) {
+            return Err("The game copy RetroArch plays is not the verified game".into());
+        }
+    }
     Ok((cartridge, container, game, rom))
 }
 
@@ -971,6 +977,9 @@ pub(super) fn game_source(selection: &crate::launch::RetroArchCommandSelection) 
     }
 }
 
+/// Whether save observation exists for this launch at all (owner scope):
+/// see [`observation_applies`]. Everything else is unsupported, not failed.
+#[must_use]
 pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
     !OBSERVER.is_empty()
         && observation_applies(
