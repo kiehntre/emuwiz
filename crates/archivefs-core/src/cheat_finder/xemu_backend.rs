@@ -29,6 +29,12 @@ pub const RETAIL_RAM: u64 = 64 * 1024 * 1024;
 pub const UPGRADED_RAM: u64 = 128 * 1024 * 1024;
 /// The most one read returns.
 pub const MAX_READ: usize = 8 * 1024 * 1024;
+/// The most one monitor `pmemsave` is asked for. Stock xemu 0.8.136 stops
+/// answering, intermittently, after a save of 256 KiB or more, paused or
+/// running (measured 2026-12-06: 1 MiB and 8 MiB saves froze it within the
+/// first whole-memory reads; 64 KiB saves read all 64 MiB 70 times without
+/// a stall). Larger reads are made of saves of this size.
+pub const SAVE_PIECE: usize = 64 * 1024;
 
 /// Shown with every search on this backend.
 pub const FRAME_NOTE: &str = "xemu does not report frames and cannot step one frame at a time, \
@@ -189,6 +195,19 @@ impl<S: Read + Write> XemuBackend<S> {
                 "{len} bytes at {addr:#x} are outside the console's memory"
             )));
         }
+        let mut bytes = Vec::with_capacity(len);
+        let mut at = addr;
+        while bytes.len() < len {
+            let piece = (len - bytes.len()).min(SAVE_PIECE);
+            bytes.extend(self.save_piece(at, piece)?);
+            at += piece as u64;
+        }
+        Ok(bytes)
+    }
+
+    /// One `pmemsave` of at most [`SAVE_PIECE`] bytes, through a file of
+    /// the Finder's own that is removed again.
+    fn save_piece(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, BackendError> {
         self.reads += 1;
         let file = self.folder.join(format!("xemu-ram-{}.bin", self.reads));
         if std::fs::symlink_metadata(&file).is_ok() {

@@ -15,6 +15,8 @@ pub(crate) struct Machine {
     pub(crate) commands: Vec<String>,
     /// Bytes saved instead of the range asked for (a misbehaving emulator).
     pub(crate) short_by: usize,
+    /// The size of every `pmemsave`, in order.
+    pub(crate) saves: Vec<usize>,
 }
 
 /// A monitor over a pretend machine: `pmemsave` really writes the file.
@@ -65,6 +67,7 @@ impl Write for Monitor {
                     let size =
                         usize::try_from(asked["arguments"]["size"].as_u64().unwrap()).unwrap();
                     let file = asked["arguments"]["filename"].as_str().unwrap();
+                    machine.saves.push(size);
                     let end = start + size - machine.short_by;
                     std::fs::write(file, &machine.ram[start..end]).unwrap();
                     "{\"return\": {}}".to_string()
@@ -113,6 +116,7 @@ impl World {
                 paused: false,
                 commands: Vec::new(),
                 short_by: 0,
+                saves: Vec::new(),
             })),
             folder: tempfile::tempdir().unwrap(),
         }

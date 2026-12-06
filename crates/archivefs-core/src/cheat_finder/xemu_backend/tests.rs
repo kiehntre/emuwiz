@@ -2,7 +2,7 @@ use archivefs_memscan::{BackendError, CapabilityStatus, MemoryBackend};
 
 use super::super::xemu_qmp::Qmp;
 use super::fake::{ROBIN, World, load_xbe};
-use super::{RETAIL_RAM, XemuBackend};
+use super::{MAX_READ, RETAIL_RAM, SAVE_PIECE, XemuBackend};
 
 #[test]
 fn the_game_is_named_from_the_running_machine_and_the_machine_is_left_running() {
@@ -153,4 +153,39 @@ fn frames_are_not_claimed() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn a_large_read_is_made_of_small_saves_and_comes_back_whole() {
+    let world = World::new();
+    let mut backend = world.backend(ROBIN);
+    world.machine.lock().unwrap().saves.clear();
+    {
+        let mut machine = world.machine.lock().unwrap();
+        for (n, byte) in machine.ram[0x10_0000..0x10_0000 + MAX_READ]
+            .iter_mut()
+            .enumerate()
+        {
+            *byte = (n % 251) as u8;
+        }
+    }
+    let reply = backend.read(0x10_0000, MAX_READ).unwrap();
+    let machine = world.machine.lock().unwrap();
+    assert_eq!(reply.bytes, machine.ram[0x10_0000..0x10_0000 + MAX_READ]);
+    assert_eq!(machine.saves.len(), MAX_READ / SAVE_PIECE);
+    assert!(machine.saves.iter().all(|size| *size <= SAVE_PIECE));
+    drop(machine);
+    // The identity check reads the whole memory the same way.
+    world.machine.lock().unwrap().saves.clear();
+    backend.identity().unwrap();
+    assert!(
+        world
+            .machine
+            .lock()
+            .unwrap()
+            .saves
+            .iter()
+            .all(|size| *size <= SAVE_PIECE)
+    );
+    assert_eq!(world.left_behind(), 0);
 }
