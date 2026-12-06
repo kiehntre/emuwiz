@@ -214,7 +214,16 @@ mod tests {
             assert_eq!(answer, OnlineAnswer::Checking);
             assert_eq!(answer.result().unwrap_err(), CHECKING);
         }
-        // One question out for that game, however often it is asked.
+        // One question out for that game, however often it is asked: wait
+        // for the asking thread to start it, ask again, and it stays one.
+        let until = Instant::now() + Duration::from_secs(30);
+        while calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < until, "the question was never asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..200 {
+            assert_eq!(permissions.answer(path), OnlineAnswer::Checking);
+        }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         release.send(()).unwrap();
         assert_eq!(
