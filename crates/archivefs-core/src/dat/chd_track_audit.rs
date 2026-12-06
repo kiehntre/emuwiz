@@ -206,19 +206,40 @@ fn judge(observed: &[ObservedTrack], games: &[DatGameEntry], index: &DatIndex) -
     }
 }
 
+/// A disc's track files: Redump lists a CD's tracks as `.bin` and a
+/// Dreamcast GD-ROM's as `.bin` (data) and `.raw` (audio).
 fn track_roms(game: &DatGameEntry) -> impl Iterator<Item = &crate::dat::model::DatRomEntry> {
     game.roms.iter().filter(|rom| {
-        Path::new(&rom.name)
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("bin"))
+        Path::new(&rom.name).extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("bin") || extension.eq_ignore_ascii_case("raw")
+        })
     })
 }
 
-/// One expected track per `.bin`, numbered in the catalogue's order, which
-/// is the disc's track order in Redump's catalogues.
+/// The number in a track file's "(Track N)" name, as Redump writes it
+/// ("Track 3", "Track 03").
+fn track_number_in_name(name: &str) -> Option<u32> {
+    let after = name.rsplit_once("Track ")?.1;
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().filter(|number| *number > 0)
+}
+
+/// One expected track per `.bin`/`.raw`. A track is numbered by its file
+/// name when every file names one (a GD-ROM's tracks start at 1 but a
+/// catalogue may list them in any order); otherwise by the catalogue's
+/// order, which is the disc's track order in Redump's catalogues.
 fn expected_tracks(game: &DatGameEntry) -> Vec<ExpectedTrack> {
-    track_roms(game)
-        .zip(1..)
+    let roms: Vec<_> = track_roms(game).collect();
+    let named: Option<Vec<u32>> = roms
+        .iter()
+        .map(|rom| track_number_in_name(&rom.name))
+        .collect();
+    let numbers: Vec<u32> = match named {
+        Some(numbers) if distinct(&numbers) => numbers,
+        _ => (1..).take(roms.len()).collect(),
+    };
+    roms.into_iter()
+        .zip(numbers)
         .map(|(rom, number)| ExpectedTrack {
             number,
             track_type: None,
@@ -237,4 +258,9 @@ fn expected_tracks(game: &DatGameEntry) -> Vec<ExpectedTrack> {
             },
         })
         .collect()
+}
+
+fn distinct(numbers: &[u32]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    numbers.iter().all(|number| seen.insert(*number))
 }
