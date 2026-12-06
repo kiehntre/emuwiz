@@ -2123,9 +2123,6 @@ fn undo_checks_the_game_list_of_every_system_not_only_custom_ones() {
         "<gameList><game><path>./Played.nes</path><name>Played</name><playcount>3</playcount></game></gameList>",
     )
     .unwrap();
-    // A link out of the profile is never followed.
-    std::os::unix::fs::symlink(dir.path(), home.join("gamelists/escape")).unwrap();
-
     let lists = es_de_profile_gamelists(&profile).unwrap();
     let nes = home.join("gamelists/nes/gamelist.xml");
     let (_, nes_root) = lists
@@ -2145,15 +2142,20 @@ fn undo_checks_the_game_list_of_every_system_not_only_custom_ones() {
             .count(),
         1
     );
-    assert!(
-        !lists
-            .iter()
-            .any(|(path, _)| path.starts_with(home.join("gamelists/escape")))
-    );
 
     let references = es_de_gamelist_references(&nes, nes_root.as_deref(), &DirectReader).unwrap();
     assert!(references.references(std::path::Path::new("/anywhere/nes/Played.nes")));
     assert!(!references.references(std::path::Path::new("/anywhere/nes/Other.nes")));
+
+    // A link out of the profile is never followed. ES-DE would follow it
+    // and read a list there, so the lists cannot all be inspected and the
+    // caller keeps every link (review of #779, R1; was: skipped).
+    std::os::unix::fs::symlink(dir.path(), home.join("gamelists/escape")).unwrap();
+    let error = es_de_profile_gamelists(&profile).unwrap_err().to_string();
+    assert!(
+        error.contains("gamelists/escape") && error.contains("is a link"),
+        "{error}"
+    );
 }
 
 /// Runs `body` with a fake mount table: `configured` mount points, of which
