@@ -293,3 +293,27 @@ fn evidence_that_changes_while_it_is_read_closes_the_gate() {
         std::fs::write(&stat, text.replace(" 82 ", " 999 ")).unwrap();
     }));
 }
+
+#[test]
+fn namespace_handles_in_the_mount_tables_do_not_close_the_gate() {
+    // A host running Docker keeps each container's network namespace open
+    // by a bind mount whose root is `net:[…]`, not a path (measured on
+    // Saltbox 2026-12-06: 37 such lines). Before, one such line made this
+    // process's own table unknown and the gate closed for every jail.
+    let f = Fixture::new();
+    let handles = "81 30 0:4 net:[4026533422] /run/docker/netns/6c90999b8ef4 rw - nsfs nsfs rw\n\
+                   82 30 0:4 net:[4026533747] /run/docker/netns/760a589f09c9 rw - nsfs nsfs rw\n";
+    std::fs::write(f.own().join("mountinfo"), format!("{HOST_ROOT}{handles}")).unwrap();
+    f.mounts(&f.jail(handles));
+    assert!(f.confined());
+
+    // Any other root that is not a path still makes the table unknown.
+    for odd in [
+        "83 30 0:4 net:[4026533422] /run/x rw - proc proc rw\n",
+        "83 30 0:4 net:[12a] /run/x rw - nsfs nsfs rw\n",
+        "83 30 0:4 relative/root /run/x rw - nsfs nsfs rw\n",
+    ] {
+        f.mounts(&f.jail(odd));
+        assert!(!f.confined(), "{odd}");
+    }
+}

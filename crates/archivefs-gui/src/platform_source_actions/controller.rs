@@ -112,13 +112,11 @@ impl ArchiveFsApp {
                     ActivityOutcome::Failed,
                     message.clone(),
                 ));
-                self.feedback = Some(ActionFeedback {
-                    succeeded: false,
+                // One transaction: a busy library saved none of it.
+                self.feedback = Some(crate::library_busy::failed(
                     message,
-                    cleanup: None,
-                    warning: None,
-                    more_information: None,
-                });
+                    crate::library_busy::Saved::Nothing,
+                ));
             }
         }
     }
@@ -233,13 +231,11 @@ impl ArchiveFsApp {
                     ActivityOutcome::Failed,
                     message.clone(),
                 ));
-                self.feedback = Some(ActionFeedback {
-                    succeeded: false,
+                // One transaction: a busy library saved none of it.
+                self.feedback = Some(crate::library_busy::failed(
                     message,
-                    cleanup: None,
-                    warning: None,
-                    more_information: None,
-                });
+                    crate::library_busy::Saved::Nothing,
+                ));
                 // Deliberately does not touch database_state or
                 // selected_archives - requirement 8: a failed bulk action
                 // must preserve both the prior cached rows and the
@@ -354,13 +350,11 @@ impl ArchiveFsApp {
                     ActivityOutcome::Failed,
                     format!("{action_label}: {message}"),
                 ));
-                self.feedback = Some(ActionFeedback {
-                    succeeded: false,
+                // One transaction: a busy library saved none of it.
+                self.feedback = Some(crate::library_busy::failed(
                     message,
-                    cleanup: None,
-                    warning: None,
-                    more_information: None,
-                });
+                    crate::library_busy::Saved::Nothing,
+                ));
             }
         }
     }
@@ -633,16 +627,21 @@ impl ArchiveFsApp {
                     ActivityOutcome::Failed,
                     message.clone(),
                 ));
+                // A scan saves each source as it goes, and the other source
+                // actions write the configuration and then the library, so a
+                // busy library may have left an earlier step saved.
+                let busy =
+                    crate::library_busy::plain(&message, crate::library_busy::Saved::Earlier);
                 self.feedback = Some(ActionFeedback {
                     succeeded: false,
                     message: if gamer_add_failed {
                         GAMER_ADD_GAMES_FAILURE_MESSAGE.to_string()
                     } else {
-                        message.clone()
+                        busy.clone().unwrap_or_else(|| message.clone())
                     },
                     cleanup: None,
                     warning: None,
-                    more_information: gamer_add_failed.then_some(message),
+                    more_information: (gamer_add_failed || busy.is_some()).then_some(message),
                 });
                 // A scan can commit part of its work before it fails (its run
                 // is then saved as partial). Reload saved status read-only so
@@ -802,13 +801,11 @@ impl ArchiveFsApp {
                         if requested_paths == 1 { "y" } else { "ies" }
                     ),
                 ));
-                self.feedback = Some(ActionFeedback {
-                    succeeded: false,
+                // One transaction: a busy library saved none of it.
+                self.feedback = Some(crate::library_busy::failed(
                     message,
-                    cleanup: None,
-                    warning: None,
-                    more_information: None,
-                });
+                    crate::library_busy::Saved::Nothing,
+                ));
             }
         }
     }

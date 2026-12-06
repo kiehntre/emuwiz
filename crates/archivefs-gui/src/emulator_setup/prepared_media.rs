@@ -58,7 +58,16 @@ pub(crate) fn for_game(path: &Path, recorded: Option<&str>) -> Option<PreparedLa
     {
         return answer.clone();
     }
-    let answer = look_up(path, platform);
+    // The look includes the game file's own facts: on this thread only for
+    // a file on this computer's own disks, otherwise off it, with the held
+    // answer used meanwhile.
+    let answer = (*crate::storage_gate::looked(
+        "prepared-launch-copy",
+        path,
+        crate::storage_gate::also(&platform),
+        move |path| look_up(path, platform),
+    )?)
+    .clone();
     if let Ok(mut last) = LAST.lock() {
         *last = Some((
             path.to_path_buf(),

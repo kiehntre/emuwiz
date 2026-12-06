@@ -205,4 +205,63 @@ mod tests {
         forget(&store, &game).unwrap();
         assert!(load(&store).choices.is_empty());
     }
+
+    /// A scan restores choices after its own transaction has committed, one
+    /// write per game, and a closing EmuWiz may end the process between two
+    /// of them (they read game files, so the exit is not held for them).
+    /// What that leaves is a library with some choices restored and the
+    /// rest untouched; the next scan's restore finishes exactly the rest.
+    #[test]
+    fn a_restore_cut_between_two_games_is_finished_by_the_next_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("games");
+        std::fs::create_dir_all(&root).unwrap();
+        let first = root.join("First.zip");
+        let second = root.join("Second.zip");
+        std::fs::write(&first, b"first game bytes").unwrap();
+        std::fs::write(&second, b"second game, longer").unwrap();
+        let library = temp.path().join("lib.sqlite3");
+        let store = store_path(&library);
+        remember(&store, &first, "PS3").unwrap();
+        remember(&store, &second, "PS2").unwrap();
+
+        let mut ids = Vec::new();
+        {
+            let mut db = crate::Database::open_or_create(&library).unwrap();
+            db.register_source_folders(std::slice::from_ref(&root))
+                .unwrap();
+            let folder = db.list_source_folders().unwrap()[0].id;
+            for p in [&first, &second] {
+                let a = crate::Archive::from_path_in_root(p, &root).unwrap();
+                ids.push(db.upsert_archive(folder, &root, &a).unwrap().archive_id);
+            }
+            // The restore got as far as the first game, and the process ended.
+            db.set_manual_platform(ids[0], "PS3").unwrap();
+        }
+        let manual = |id: i64| -> Option<String> {
+            rusqlite::Connection::open(&library)
+                .unwrap()
+                .query_row(
+                    "SELECT platform FROM platform_assignments \
+                     WHERE archive_id=?1 AND is_current=1 AND source='manual'",
+                    [id],
+                    |r| r.get(0),
+                )
+                .ok()
+        };
+        assert_eq!(manual(ids[0]).as_deref(), Some("PS3"));
+        assert_eq!(manual(ids[1]), None);
+        let check: String = rusqlite::Connection::open(&library)
+            .unwrap()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+
+        // The next scan: only the game that was not reached is restored.
+        let mut db = crate::Database::open_or_create(&library).unwrap();
+        assert_eq!(restore(&mut db, &store).unwrap(), 1);
+        assert_eq!(manual(ids[0]).as_deref(), Some("PS3"));
+        assert_eq!(manual(ids[1]).as_deref(), Some("PS2"));
+        assert_eq!(restore(&mut db, &store).unwrap(), 0);
+    }
 }

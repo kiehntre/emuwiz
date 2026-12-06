@@ -271,10 +271,13 @@ fn save_facts_now(ctx: &egui::Context, rom: &Path, game_key: &str) -> SaveFacts 
         && check
             .at
             .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(3));
-    if due {
+    // Looks in the game's own folder: counted against that storage's reader
+    // budget, and not started while it is not answering.
+    if due && let Some(permit) = crate::storage_gate::permit(rom) {
         let (sender, receiver) = std::sync::mpsc::channel();
         let (rom_path, key, ctx) = (rom.to_path_buf(), game_key.to_string(), ctx.clone());
         std::thread::spawn(move || {
+            let _permit = permit;
             let facts = Snes9xSaveRoots::from_environment()
                 .map(|roots| SaveFacts {
                     items: beside_game_items(&rom_path, &key, &roots),
