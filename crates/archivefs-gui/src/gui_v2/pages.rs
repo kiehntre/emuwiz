@@ -632,6 +632,10 @@ impl App {
                 if blue && scrolling_intro && self.library_failure.is_some() && !self.loaded {
                     self.page_header(ui);
                 }
+                if self.library_failure.is_none() && self.library_repair.takes_over_failure() {
+                    // A finished repair reports above the page it gave back.
+                    self.show_library_repair(ui);
+                }
                 if self.show_library_failure(ui) {
                     return;
                 }
