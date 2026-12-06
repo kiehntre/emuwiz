@@ -762,12 +762,18 @@ fn undo_after_play_is_explained_cancellable_and_keeps_the_newer_progress() {
     ] {
         assert!(has(&strings, expected), "missing {expected}: {strings:?}");
     }
-    let kept = std::fs::read_dir(world.dirs().backup_root)
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path().join("files").join("Synthetic.srm"))
-        .filter_map(|path| std::fs::read(path).ok())
-        .collect::<Vec<_>>();
+    fn files_named(dir: &std::path::Path, name: &str, found: &mut Vec<Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                files_named(&path, name, found);
+            } else if path.file_name().is_some_and(|n| n == name) {
+                found.push(std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut kept = Vec::new();
+    files_named(&world.dirs().backup_root, "Synthetic.srm", &mut kept);
     assert!(
         kept.iter()
             .any(|bytes| bytes == b"PLAYED-AFTER-THE-RESTORE"),
