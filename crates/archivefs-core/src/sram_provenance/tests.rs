@@ -2337,6 +2337,21 @@ fn two_launches_from_fresh_copies_of_one_zip_record_the_same_game() {
     let first = launch();
     let second = launch();
     assert_eq!(first, second, "both sessions record the same game");
+    // Play with cheats is given the ZIP itself (no per-launch copy): it
+    // records exactly the same game as plain Play.
+    let with_cheats = crate::launch::RetroArchCommandSelection {
+        profile: ProfileRef {
+            profile_kind: ProfileKind::Native,
+            scope: ProfileScope::User,
+        },
+        core_stem: "nestopia".into(),
+        platform_id: "NES".into(),
+        core_library: PathBuf::from("/cores/nestopia_libretro.so"),
+        content_path: zip.clone(),
+        staged_from: None,
+    };
+    let (cartridge, container, _, _) = capture::cartridge_of(&with_cheats, &inspect).unwrap();
+    assert_eq!((cartridge, container), first, "cheats and plain Play agree");
     let (cartridge, container) = first;
     assert_eq!(cartridge.path, zip);
     assert_eq!(cartridge.sha256, rom_sha);
