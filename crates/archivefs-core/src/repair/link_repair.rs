@@ -850,6 +850,102 @@ pub fn undo_link_changes_with(
 
 /// The suffix a receipt is renamed to once its repair has been undone.
 const UNDONE_SUFFIX: &str = ".undone.json";
+/// The suffix a receipt is renamed to once its repair has been finalised: its
+/// retained links are removed and Undo is gone for good.
+pub const FINALISED_SUFFIX: &str = ".finalised.json";
+const FINALISED_REFUSAL: &str = "this link repair was finalised: its original links were removed, so it can no longer be undone";
+
+/// One Undo or Finalise at a time in this EmuWiz.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether the receipt at `path` has been renamed to its finalised name.
+fn finalised_sibling(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".json"))
+        .is_some_and(|name| {
+            path.with_file_name(format!("{name}{FINALISED_SUFFIX}"))
+                .exists()
+        })
+}
+
+/// Whether the repair whose receipt was at `path` has been finalised (and
+/// the receipt renamed), for a screen that finds the receipt gone.
+pub fn link_repair_was_finalised(path: &Path) -> bool {
+    finalised_sibling(path)
+}
+
+/// Finalises the repair whose receipt is at `path`: the owner no longer needs
+/// Undo, so the original links kept beside the repaired ones for it are
+/// removed. This is the point of no return, so it is done in this order:
+/// the receipt is renamed to `….finalised.json` first (Undo is gone from then
+/// on, atomically), then each retained link is removed, only where it is still
+/// a link under its hidden name. Running it again on the finalised receipt
+/// finishes any that were left by an interruption. Nothing but retained links
+/// is ever removed; no game file is touched; and nothing is finalised unless
+/// this is called, so Undo stays available until the owner asks.
+///
+/// Returns how many retained links were removed.
+pub fn finalise_link_repair(path: &Path) -> Result<usize, String> {
+    let _held = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let file = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("the receipt name is not valid")?;
+    if file.ends_with(UNDONE_SUFFIX) {
+        return Err("this link repair was undone: there is nothing to finalise".into());
+    }
+    let already = file.ends_with(FINALISED_SUFFIX);
+    if !already && std::fs::symlink_metadata(path).is_err() {
+        return Err(if finalised_sibling(path) {
+            "this link repair has already been finalised".into()
+        } else {
+            "this link repair was undone: there is nothing to finalise".into()
+        });
+    }
+    let receipt = read_link_repair_receipt(path)?;
+    if receipt.unfinished {
+        return Err(
+            "this repair was interrupted: Undo it (or let recovery finish it) first; it cannot \
+             be finalised"
+                .into(),
+        );
+    }
+    let journal_dir = path.parent().ok_or("the receipt has no folder")?;
+    if !already {
+        let name = file
+            .strip_suffix(".json")
+            .ok_or("the receipt name is not valid")?;
+        std::fs::rename(path, journal_dir.join(format!("{name}{FINALISED_SUFFIX}")))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    let mut removed = 0;
+    for (hold, _) in receipt.parts() {
+        let Some(journal) = journal_path(journal_dir, hold) else {
+            continue;
+        };
+        // A part with no record has nothing retained.
+        let Ok(transaction) = read_journal(&journal) else {
+            continue;
+        };
+        for entry in &transaction.entries {
+            let kept = &entry.destination_path;
+            let is_retained = kept
+                .file_name()
+                .is_some_and(|name| is_held_link_name(&name.to_string_lossy()));
+            if is_retained
+                && std::fs::symlink_metadata(kept).is_ok_and(|found| found.file_type().is_symlink())
+            {
+                std::fs::remove_file(kept)
+                    .map_err(|error| format!("{}: {error}", kept.display()))?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
 
 /// Undoes the repair whose receipt is at `path`, then renames the receipt
 /// to `….undone.json` so it is no longer offered for Undo. Undoing again is
@@ -858,16 +954,16 @@ pub fn undo_link_repair(
     path: &Path,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<LinkRepairReceipt, String> {
-    // One Undo at a time in this EmuWiz, from whichever screen it is asked:
-    // the second one finds the receipt already marked undone.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // One Undo or Finalise at a time in this EmuWiz, from whichever screen it
+    // is asked: the second one finds the receipt already marked.
     let _held = ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let is_undone = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(UNDONE_SUFFIX));
+    let file = path.file_name().and_then(|name| name.to_str());
+    if file.is_some_and(|name| name.ends_with(FINALISED_SUFFIX)) || finalised_sibling(path) {
+        return Err(FINALISED_REFUSAL.into());
+    }
+    let is_undone = file.is_some_and(|name| name.ends_with(UNDONE_SUFFIX));
     if is_undone || std::fs::symlink_metadata(path).is_err() {
         return Err("this link repair has already been undone".into());
     }
@@ -894,6 +990,7 @@ pub fn latest_link_repair(journal_dir: &Path) -> Option<(PathBuf, LinkRepairRece
         if !name.starts_with("link-repair-")
             || !name.ends_with(".json")
             || name.ends_with(UNDONE_SUFFIX)
+            || name.ends_with(FINALISED_SUFFIX)
         {
             continue;
         }
@@ -921,12 +1018,21 @@ pub struct LinkRepairRecord {
     /// time its file was last written.
     pub started_unix: u64,
     pub undone: bool,
+    /// Finalised: the retained links are gone and Undo with them.
+    pub finalised: bool,
 }
 
 impl LinkRepairRecord {
     /// Whether Undo is still offered.
     pub fn can_undo(&self) -> bool {
-        !self.undone && (self.receipt.changed > 0 || self.receipt.unfinished)
+        !self.undone && !self.finalised && (self.receipt.changed > 0 || self.receipt.unfinished)
+    }
+
+    /// Whether the owner may finalise it: a finished or stopped repair that
+    /// changed links and still has Undo. An interrupted one is undone or
+    /// recovered first.
+    pub fn can_finalise(&self) -> bool {
+        self.can_undo() && !self.receipt.unfinished
     }
 }
 
@@ -957,6 +1063,7 @@ pub fn link_repair_records(journal_dir: &Path) -> Vec<LinkRepairRecord> {
                     written
                 },
                 undone: name.ends_with(UNDONE_SUFFIX),
+                finalised: name.ends_with(FINALISED_SUFFIX),
                 path,
                 receipt,
             })
@@ -1174,6 +1281,112 @@ mod tests {
         assert_eq!(again, "this link repair has already been undone");
         let again = undo_link_repair(&records[0].path, &mut |_, _| {}).unwrap_err();
         assert_eq!(again, "this link repair has already been undone");
+    }
+
+    fn retained_links(folder: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(folder)
+            .unwrap()
+            .flatten()
+            .filter(|entry| is_held_link_name(&entry.file_name().to_string_lossy()))
+            .map(|entry| entry.path())
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn finalising_removes_only_the_retained_links_ends_undo_and_can_be_repeated() {
+        let fx = fixture();
+        let repair = |prefix: &str| {
+            let changes = more_links(&fx, &fx.games, prefix, 3);
+            let plan = plan_link_changes(&fx.root.join("usbdrive/games"), &changes);
+            let outcome =
+                repair_links(&plan, &fx.journals, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+            assert_eq!(outcome.repaired.len(), 3);
+            (outcome.repaired, outcome.receipt.unwrap())
+        };
+        let (repaired, _) = repair("F");
+        assert_eq!(retained_links(&fx.games).len(), 3, "kept for Undo");
+        let record = link_repair_records(&fx.journals).pop().unwrap();
+        // Looking at it, listing it, even offering it, deletes nothing.
+        assert!(record.can_undo() && record.can_finalise());
+        assert_eq!(retained_links(&fx.games).len(), 3);
+
+        assert_eq!(finalise_link_repair(&record.path).unwrap(), 3);
+        assert!(retained_links(&fx.games).is_empty());
+        for link in &repaired {
+            assert!(std::fs::read_link(link).unwrap().starts_with(&fx.moved));
+            assert!(link.exists(), "a repaired link and its game stay");
+        }
+        let records = link_repair_records(&fx.journals);
+        assert_eq!(records.len(), 1, "still in History");
+        assert!(records[0].finalised && !records[0].can_undo() && !records[0].can_finalise());
+        assert!(latest_link_repair(&fx.journals).is_none());
+        // Undo is gone for good, from either name; finalising again says so.
+        assert_eq!(
+            undo_link_repair(&record.path, &mut |_, _| {}).unwrap_err(),
+            FINALISED_REFUSAL
+        );
+        assert_eq!(
+            undo_link_repair(&records[0].path, &mut |_, _| {}).unwrap_err(),
+            FINALISED_REFUSAL
+        );
+        assert_eq!(
+            finalise_link_repair(&record.path).unwrap_err(),
+            "this link repair has already been finalised"
+        );
+        assert!(link_repair_was_finalised(&record.path));
+
+        // An interruption after the point of no return (receipt renamed, links
+        // not all removed) is finished by running it again; and a regular file
+        // that took a retained link's place is never removed.
+        let (_, receipt) = repair("G");
+        let record = link_repair_records(&fx.journals)
+            .into_iter()
+            .find(|record| !record.finalised)
+            .unwrap();
+        assert_eq!(receipt.changed, 3);
+        let kept = retained_links(&fx.games);
+        assert_eq!(kept.len(), 3);
+        std::fs::remove_file(&kept[0]).unwrap();
+        std::fs::write(&kept[0], "not a link").unwrap();
+        let finalised = record.path.with_file_name(
+            record
+                .path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace(".json", FINALISED_SUFFIX),
+        );
+        std::fs::rename(&record.path, &finalised).unwrap();
+        assert_eq!(finalise_link_repair(&finalised).unwrap(), 2);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"not a link");
+        assert_eq!(retained_links(&fx.games), vec![kept[0].clone()]);
+        assert_eq!(finalise_link_repair(&finalised).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_undone_or_interrupted_repair_cannot_be_finalised() {
+        let fx = fixture();
+        let changes = more_links(&fx, &fx.games, "U", 2);
+        let plan = plan_link_changes(&fx.root.join("usbdrive/games"), &changes);
+        repair_links(&plan, &fx.journals, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        let record = link_repair_records(&fx.journals).pop().unwrap();
+        undo_link_repair(&record.path, &mut |_, _| {}).unwrap();
+        let undone = link_repair_records(&fx.journals).pop().unwrap();
+        assert!(undone.undone && !undone.can_finalise());
+        assert!(
+            finalise_link_repair(&undone.path)
+                .unwrap_err()
+                .contains("nothing to finalise")
+        );
+        assert!(
+            finalise_link_repair(&record.path)
+                .unwrap_err()
+                .contains("nothing to finalise")
+        );
+        assert!(retained_links(&fx.games).is_empty());
     }
 
     #[test]

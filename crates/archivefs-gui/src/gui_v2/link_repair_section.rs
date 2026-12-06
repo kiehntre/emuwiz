@@ -168,7 +168,9 @@ pub(super) struct State {
 /// History renames it).
 struct Look {
     earlier: Option<Earlier>,
-    receipt_gone: Option<PathBuf>,
+    /// The shown result's receipt, when it is gone, and whether it was
+    /// finalised (not undone).
+    receipt_gone: Option<(PathBuf, bool)>,
 }
 
 fn look_at(dir: Option<PathBuf>, receipt: Option<PathBuf>) -> Look {
@@ -180,7 +182,13 @@ fn look_at(dir: Option<PathBuf>, receipt: Option<PathBuf>) -> Look {
                 changed: receipt.changed,
                 unfinished: receipt.unfinished,
             }),
-        receipt_gone: receipt.filter(|receipt| std::fs::symlink_metadata(receipt).is_err()),
+        receipt_gone: receipt
+            .filter(|receipt| std::fs::symlink_metadata(receipt).is_err())
+            .map(|receipt| {
+                let finalised =
+                    archivefs_core::repair::link_repair::link_repair_was_finalised(&receipt);
+                (receipt, finalised)
+            }),
     }
 }
 
@@ -236,15 +244,18 @@ impl State {
 
     fn apply_look(&mut self, look: Look) {
         self.earlier = Some((Instant::now(), look.earlier));
-        if let Some(gone) = look.receipt_gone
+        if let Some((gone, finalised)) = look.receipt_gone
             && let Some(results) = &mut self.results
             && results.receipt.as_ref() == Some(&gone)
         {
             results.receipt = None;
-            self.undone = Some(
+            self.undone = Some(if finalised {
+                "This repair was finalised from History: its original links were removed, so it can no longer be undone."
+                    .into()
+            } else {
                 "This repair was undone from History: its links are back exactly as they were."
-                    .into(),
-            );
+                    .into()
+            });
         }
     }
 
@@ -683,6 +694,12 @@ fn show_results(ui: &mut egui::Ui, state: &mut State, results: &Results) {
                 }
                 ui.label("Undo puts every repaired link back exactly as it was.");
             }
+            if results.receipt.is_some() {
+                ui.label(
+                    "To stop keeping Undo (and remove the original links EmuWiz keeps for it), \
+                     use Finalise in History & Undo. Nothing is removed until you do.",
+                );
+            }
             if action_button(ui, "Done", ActionStyle::Secondary, true).clicked() {
                 state.results = None;
             }
@@ -963,6 +980,67 @@ mod tests {
                 .unwrap()
                 .contains("already been undone")
         );
+    }
+
+    #[test]
+    fn finalising_in_history_ends_undo_on_both_screens_and_removes_only_retained_links() {
+        let s = scene(2);
+        let ctx = egui::Context::default();
+        let mut screen = State::with_records(s.records.clone());
+        screen.start_repair(&ctx, &s.preview);
+        finish(&mut screen);
+        let kept = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".emuwiz-held-link.")
+                })
+                .count()
+        };
+        assert_eq!(kept(&s.games), 2, "kept for Undo until the owner finalises");
+
+        let mut history = super::super::history_link_repair::State::for_dir(s.records.clone());
+        let settle = |history: &mut super::super::history_link_repair::State| {
+            let until = Instant::now() + Duration::from_secs(60);
+            while history.busy() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(10));
+                history.poll(&ctx);
+            }
+        };
+        history.ensure_fresh(&ctx, true);
+        settle(&mut history);
+        let record = history.records()[0].clone();
+        assert!(record.can_undo() && record.can_finalise());
+        assert_eq!(kept(&s.games), 2, "listing it removes nothing");
+
+        history.start_finalise(record.path.clone(), &ctx);
+        settle(&mut history);
+        assert_eq!(kept(&s.games), 0, "the retained links are gone");
+        assert!(history.records()[0].finalised && !history.records()[0].can_undo());
+
+        // The repair screen says finalised, not undone, and offers no Undo.
+        screen.look_now();
+        assert!(screen.results().unwrap().receipt.is_none());
+        assert!(
+            screen
+                .undone
+                .as_deref()
+                .unwrap()
+                .contains("finalised from History")
+        );
+        // A late Undo from either place is refused by the engine, in words.
+        screen.start_undo(&ctx, record.path.clone());
+        finish(&mut screen);
+        assert!(screen.error.as_deref().unwrap().contains("was finalised"));
+        // The repaired links stay repaired.
+        for link in ["Game 0.st", "Game 1.st"] {
+            assert!(s.games.join(link).exists(), "{link} still resolves");
+        }
     }
 
     #[test]
