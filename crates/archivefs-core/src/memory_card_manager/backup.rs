@@ -269,16 +269,26 @@ pub fn discard_unused_repair(
         return Ok(false);
     }
     // Any journal that names the copy decides: it is evidence or recovery.
-    let needle = file.as_os_str().as_encoded_bytes();
+    // Journals are decoded and their paths compared (a file name with a quote,
+    // backslash or newline is escaped in the JSON, so a byte search misses
+    // it). A journal that cannot be read or decoded cannot be shown not to
+    // name the copy, so the copy stays.
+    let Some(wanted) = file.to_str() else {
+        return Ok(false);
+    };
     match fs::read_dir(journal_dir) {
         Ok(entries) => {
             for entry in entries {
                 let path = entry
                     .map_err(|error| io_error("cannot read", journal_dir, error))?
                     .path();
-                let bytes =
-                    fs::read(&path).map_err(|error| io_error("cannot read", &path, error))?;
-                if bytes.windows(needle.len()).any(|window| window == needle) {
+                let Ok(bytes) = fs::read(&path) else {
+                    return Ok(false);
+                };
+                let Ok(journal) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                    return Ok(false);
+                };
+                if json_names_path(&journal, wanted) {
                     return Ok(false);
                 }
             }
@@ -290,6 +300,16 @@ pub fn discard_unused_repair(
         .map_err(|error| io_error("cannot remove", &backup.record_file(), error))?;
     fs::remove_file(file).map_err(|error| io_error("cannot remove", file, error))?;
     Ok(true)
+}
+
+/// Whether any string anywhere in the decoded journal is exactly `path`.
+fn json_names_path(value: &serde_json::Value, path: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => text == path,
+        serde_json::Value::Array(items) => items.iter().any(|item| json_names_path(item, path)),
+        serde_json::Value::Object(map) => map.values().any(|item| json_names_path(item, path)),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
