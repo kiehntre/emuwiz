@@ -1486,8 +1486,11 @@ impl AmigaWHDLoadLaunchState {
         .to_string();
         let promise = media_checks::promise(&path);
         let (sender, receiver) = mpsc::channel();
+        let storage = path.clone();
         thread::spawn(move || {
-            if let Err(changed) = still_as_checked(promise.as_ref()) {
+            if let Err(changed) = still_as_checked(promise.as_ref())
+                .and_then(|()| crate::storage_gate::before_launch(&storage))
+            {
                 let _ = sender.send(Err(changed));
                 return;
             }
@@ -1702,9 +1705,11 @@ impl StandaloneLaunchState {
             return;
         }
         let (sender, receiver) = mpsc::channel();
+        let storage = content.clone();
         thread::spawn(move || {
-            let result =
-                prepare().and_then(|request| StandaloneLaunchRequest::Mame(request).execute());
+            let result = crate::storage_gate::before_launch(&storage)
+                .and_then(|()| prepare())
+                .and_then(|request| StandaloneLaunchRequest::Mame(request).execute());
             let _ = sender.send(result);
         });
         self.tracked = Some((
@@ -1729,9 +1734,11 @@ impl StandaloneLaunchState {
             return;
         }
         let (sender, receiver) = mpsc::channel();
+        let storage = content.clone();
         thread::spawn(move || {
-            let result =
-                prepare().and_then(|request| launch_mame_with_cheats(&request, &cheat, &roots));
+            let result = crate::storage_gate::before_launch(&storage)
+                .and_then(|()| prepare())
+                .and_then(|request| launch_mame_with_cheats(&request, &cheat, &roots));
             let _ = sender.send(result);
         });
         self.tracked = Some((
@@ -1938,19 +1945,25 @@ impl StandaloneLaunchState {
         {
             let (melonds, roots) = (melonds.clone(), roots.clone());
             let runtime_roots = self.cheat_roots.clone().unwrap_or_default();
+            let storage = path.clone();
             thread::spawn(move || {
-                let result = still_as_checked(promise.as_ref()).and_then(|()| {
-                    melonds_cheats::launch(&melonds, &roots, &choice, &runtime_roots)
-                });
+                let result = still_as_checked(promise.as_ref())
+                    .and_then(|()| crate::storage_gate::before_launch(&storage))
+                    .and_then(|()| {
+                        melonds_cheats::launch(&melonds, &roots, &choice, &runtime_roots)
+                    });
                 let _ = sender.send(result);
             });
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
             return;
         }
+        let storage = path.clone();
         thread::spawn(move || {
             // Each already says what went wrong: Debug-formatting that would
             // wrap it in quotes and escape them.
-            let result = still_as_checked(promise.as_ref()).and_then(|()| request.execute());
+            let result = still_as_checked(promise.as_ref())
+                .and_then(|()| crate::storage_gate::before_launch(&storage))
+                .and_then(|()| request.execute());
             let _ = sender.send(result);
         });
         self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
@@ -2670,6 +2683,44 @@ pub(crate) struct RetroArchLaunchState {
     state_recorder: Option<StateRecorder>,
 }
 
+/// Hands an ended run to the one worker that records its save states
+/// (review of #780: never a new thread per run). Runs are recorded one at a
+/// time, in order; at most [`MAX_WAITING_RUNS`] wait, and a run that does not
+/// fit is left unrecorded (its states are then simply Unknown, as when
+/// nothing was recorded). The worker ends with the program.
+#[cfg(not(test))]
+fn record_states_of(
+    run: archivefs_core::save_library::state_origin::RetroArchRun,
+    profile: archivefs_core::emulator_environment::retroarch::ProfileRef,
+) {
+    use archivefs_core::emulator_environment::retroarch::ProfileRef;
+    use archivefs_core::save_library::state_origin::{self, RetroArchRun};
+    use std::sync::{OnceLock, mpsc};
+    const MAX_WAITING_RUNS: usize = 8;
+    static WORKER: OnceLock<Option<mpsc::SyncSender<(RetroArchRun, ProfileRef)>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (send, receive) = mpsc::sync_channel::<(RetroArchRun, ProfileRef)>(MAX_WAITING_RUNS);
+        std::thread::Builder::new()
+            .name("state-origin-recorder".into())
+            .spawn(move || {
+                for (run, profile) in receive {
+                    if let (Ok(root), Ok(folder)) = (
+                        state_origin::default_record_root(),
+                        state_origin::retroarch_state_folder(profile),
+                    ) {
+                        let _ =
+                            state_origin::record_retroarch_run(&root, &run, &folder, unix_now());
+                    }
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    if let Some(worker) = worker {
+        let _ = worker.try_send((run, profile));
+    }
+}
+
 /// Called once with each ended RetroArch run EmuWiz launched.
 pub(crate) type StateRecorder =
     std::sync::Arc<dyn Fn(archivefs_core::save_library::state_origin::RetroArchRun) + Send + Sync>;
@@ -2711,19 +2762,7 @@ impl RetroArchLaunchState {
         match &self.state_recorder {
             Some(record) => record(run),
             #[cfg(not(test))]
-            None => {
-                let profile = facts.profile;
-                std::thread::spawn(move || {
-                    use archivefs_core::save_library::state_origin;
-                    if let (Ok(root), Ok(folder)) = (
-                        state_origin::default_record_root(),
-                        state_origin::retroarch_state_folder(profile),
-                    ) {
-                        let _ =
-                            state_origin::record_retroarch_run(&root, &run, &folder, unix_now());
-                    }
-                });
-            }
+            None => record_states_of(run, facts.profile),
             #[cfg(test)]
             None => {}
         }
@@ -2962,14 +3001,23 @@ impl RetroArchLaunchState {
         thread::spawn(move || {
             let filesystem = HostReadOnlyFilesystem;
             let environment = DiscoveryEnvironment::from_process_environment();
-            let result = archivefs_core::launch::preflight_and_launch_retroarch_with_playlist(
-                &request,
-                &filesystem,
-                &environment,
-                playlist
-                    .as_ref()
-                    .map(|(sets, list)| (sets.as_slice(), list)),
-            );
+            // The storage answers first, whichever page's button this was.
+            let result = crate::storage_gate::before_launch_io(&request.selected_content_path)
+                .map_err(|error| {
+                    archivefs_core::launch::LaunchExecutionError::Spawn(
+                        archivefs_core::launch::LaunchSpawnError::Spawn(error),
+                    )
+                })
+                .and_then(|()| {
+                    archivefs_core::launch::preflight_and_launch_retroarch_with_playlist(
+                        &request,
+                        &filesystem,
+                        &environment,
+                        playlist
+                            .as_ref()
+                            .map(|(sets, list)| (sets.as_slice(), list)),
+                    )
+                });
             let _ = sender.send(result);
         });
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
@@ -3008,14 +3056,15 @@ impl RetroArchLaunchState {
         thread::spawn(move || {
             let environment =
                 environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
-            let result = library_cheats::launch(&request, probe.as_ref(), &environment).map(
-                |(launched, play)| {
+            // The storage answers first, whichever page's button this was.
+            let result = crate::storage_gate::before_launch(&request.selected_content_path)
+                .and_then(|()| library_cheats::launch(&request, probe.as_ref(), &environment))
+                .map(|(launched, play)| {
                     if let Some(note) = library_cheats::left_out_note(&play) {
                         let _ = note_sender.send(note);
                     }
                     launched
-                },
-            );
+                });
             let _ = sender.send(result);
         });
         self.cheats_left_out = Some((key.clone(), CheatsLeftOut::Waiting(note_receiver)));
@@ -3049,7 +3098,10 @@ impl RetroArchLaunchState {
         thread::spawn(move || {
             let environment =
                 environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
-            let result = retroarch_cheats::launch(&request, &choice, probe.as_ref(), &environment);
+            let result = crate::storage_gate::before_launch(&request.selected_content_path)
+                .and_then(|()| {
+                    retroarch_cheats::launch(&request, &choice, probe.as_ref(), &environment)
+                });
             let _ = sender.send(result);
         });
         self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
@@ -3075,12 +3127,11 @@ impl RetroArchLaunchState {
         thread::spawn(move || {
             let environment =
                 environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
-            let _ = sender.send(classic_pokes::launch(
-                &request,
-                &selected,
-                probe.as_ref(),
-                &environment,
-            ));
+            let _ = sender.send(
+                crate::storage_gate::before_launch(&request.selected_content_path).and_then(|()| {
+                    classic_pokes::launch(&request, &selected, probe.as_ref(), &environment)
+                }),
+            );
         });
         self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
     }
@@ -3484,10 +3535,16 @@ impl DolphinLaunchState {
         let key = DolphinLaunchKey::from_request(&request);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let result = match DolphinLocalDiscoveryRoots::from_environment() {
+            // The storage answers first, whichever page's button this was.
+            let roots = crate::storage_gate::before_launch_io(&request.selected_content_path)
+                .and_then(|()| {
+                    DolphinLocalDiscoveryRoots::from_environment()
+                        .map_err(|error| std::io::Error::other(error.to_string()))
+                });
+            let result = match roots {
                 Ok(roots) => preflight_and_launch_dolphin(&request, &roots),
                 Err(error) => Err(DolphinLaunchExecutionError::Spawn(
-                    DolphinLaunchSpawnError::Spawn(std::io::Error::other(error.to_string())),
+                    DolphinLaunchSpawnError::Spawn(error),
                 )),
             };
             let _ = sender.send(result);
@@ -3661,10 +3718,16 @@ impl Pcsx2LaunchState {
         let key = Pcsx2LaunchKey::from_request(&request);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let result = match Pcsx2ProfileDiscoveryRoots::from_environment() {
+            // The storage answers first, whichever page's button this was.
+            let roots = crate::storage_gate::before_launch_io(&request.selected_content_path)
+                .and_then(|()| {
+                    Pcsx2ProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| std::io::Error::other(error.to_string()))
+                });
+            let result = match roots {
                 Ok(roots) => preflight_and_launch_pcsx2(&request, &roots, &evidence),
                 Err(error) => Err(Pcsx2LaunchExecutionError::Spawn(
-                    Pcsx2LaunchSpawnError::Spawn(std::io::Error::other(error.to_string())),
+                    Pcsx2LaunchSpawnError::Spawn(error),
                 )),
             };
             let _ = sender.send(result);

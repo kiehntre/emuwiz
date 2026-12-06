@@ -299,6 +299,56 @@ fn two_native_witnesses_survive_sealed_refresh_and_one_stale_artifact_is_refused
         })
     }));
 
+    // The recorded bytes back as a new file (new inode and times), as
+    // Restore and Undo write it (C2 acceptance 2026-12-05: after a restore
+    // the save dropped out of tracking). Owner 2026-12-05: identical bytes
+    // alone are not the recorded save; an EmuWiz restore record naming that
+    // path and those bytes is.
+    let second = ctx.scope.saves.join("second.srm");
+    let recorded = fs::read(&second).unwrap();
+    let replacement = ctx.scope.saves.join(".second.srm.restoring");
+    fs::write(&replacement, &recorded).unwrap();
+    fs::rename(&replacement, &second).unwrap();
+    let origin_of = |put_back: &PutBack| {
+        let mut listed = inventory_persistent_state(&roots);
+        inventory::project_with(
+            &mut listed,
+            store.receipts().unwrap(),
+            Some(&ctx.scope),
+            put_back,
+        );
+        listed
+            .records
+            .into_iter()
+            .find(|r| r.path == second)
+            .and_then(|r| r.sram_origin)
+            .unwrap()
+    };
+    let alone = origin_of(&PutBack::default());
+    assert_eq!(
+        alone.state,
+        OriginState::NeedsReview,
+        "identical bytes alone"
+    );
+    let sha = sha(&recorded);
+    let elsewhere = origin_of(&PutBack::of(&ctx.scope.saves.join("first.srm"), &sha));
+    assert_eq!(
+        elsewhere.state,
+        OriginState::NeedsReview,
+        "a record of another path"
+    );
+    let restored = origin_of(&PutBack::of(&second, &sha));
+    assert_eq!(
+        restored.state,
+        OriginState::Associated,
+        "{}",
+        restored.explanation
+    );
+    assert_eq!(
+        super::as_now(&restored.artifact, &PutBack::default()).unwrap(),
+        restored.artifact
+    );
+
     fs::write(ctx.scope.saves.join("second.srm"), b"changed save bytes").unwrap();
     let mut stale = inventory_persistent_state(&roots);
     inventory::project(&mut stale, store.receipts().unwrap(), Some(&ctx.scope));
@@ -1059,6 +1109,20 @@ fn unsupported_cheat_tracking_is_information_and_supported_failure_is_a_warning(
         "sameboy",
         "Game Boy"
     ));
+    for (core, platform) in [
+        ("nestopia", "NES"),
+        ("mesen", "NES"),
+        ("snes9x", "SNES"),
+        ("mgba", "Game Boy Advance"),
+        ("genesis_plus_gx", "MegaDrive"),
+    ] {
+        assert!(applies(
+            ProfileKind::Native,
+            ProfileScope::User,
+            core,
+            platform
+        ));
+    }
     assert!(!applies(
         ProfileKind::Flatpak,
         ProfileScope::User,
@@ -1146,6 +1210,74 @@ fn a_cheat_session_that_fails_its_closing_check_stays_visible_and_unlabelled() {
     );
 }
 
+/// Real-RetroArch regression (acceptance 2026-12-05): a save made before
+/// tracking, read by the game and written back when it closes, ended the
+/// observed session as "Historical SRAM lacked a complete verified read", so
+/// it was never offered for confirmation. Through the real observer the
+/// session is made before tracking: never complete, no failure, and what
+/// the game wrote is kept as observed.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn an_older_save_read_and_written_back_is_made_before_tracking_not_a_failure() {
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let save = ctx.scope.saves.join("older.srm");
+    fs::write(&save, b"progress from before EmuWiz tracked this game").unwrap();
+    let transcript = observe_named(t.path(), ctx, "historical", Default::default(), "older.srm");
+    assert!(!transcript.complete());
+    assert_eq!(transcript.reason, None);
+    assert!(transcript.unrecorded().contains(&save));
+    assert!(super::capture::made_before_tracking(
+        &transcript,
+        &Default::default()
+    ));
+    current(&transcript.artifacts[&save]).unwrap();
+}
+/// Real-RetroArch regression (stock `~/.config/retroarch`, 2026-12-05): on a
+/// first run RetroArch 1.21.0 fills its settings file in as it starts and
+/// reads it again as it closes. That second read was refused as "differs
+/// from selected scope", so an ordinary Play, save and exit was never
+/// tracked. The selected file rewritten in place is still the selected file;
+/// another file put in its place is not.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn retroarch_rewriting_its_own_settings_and_reading_them_again_stays_tracked() {
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let settings = ctx.scope.configuration.clone();
+    let rewritten = observe_config(
+        t.path(),
+        ctx.clone(),
+        "settings-rewritten",
+        Default::default(),
+        "first-run.srm",
+        &settings,
+        &settings.stamp,
+    );
+    assert!(rewritten.complete(), "{:?}", rewritten.reason);
+    assert_eq!(rewritten.artifacts.len(), 1);
+    let settings = object(&settings.path).unwrap().0;
+    let replaced = observe_config(
+        t.path(),
+        ctx,
+        "settings-replaced",
+        Default::default(),
+        "replaced.srm",
+        &settings,
+        &settings.stamp,
+    );
+    assert!(!replaced.complete());
+    assert!(
+        replaced
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("differs from selected scope")),
+        "{:?}",
+        replaced.reason
+    );
+}
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn a_cheat_run_started_with_its_attested_settings_completes_its_observed_lifecycle() {
@@ -1627,7 +1759,12 @@ fn an_existing_save_is_confirmed_only_as_sealed_backed_up_first_and_can_be_taken
     let shown = |scope: Option<&Scope>| {
         let mut inventory = inventory_persistent_state(&roots);
         inventory::project(&mut inventory, store.receipts().unwrap(), scope);
-        inventory::project_adopted(&mut inventory, adopt::live(&store).unwrap(), scope);
+        inventory::project_adopted(
+            &mut inventory,
+            adopt::live(&store).unwrap(),
+            scope,
+            &PutBack::default(),
+        );
         inventory
             .records
             .into_iter()
@@ -1718,7 +1855,12 @@ fn a_lapsed_save_of_the_same_game_can_be_confirmed_again_but_never_another_games
     let shown = || {
         let mut inventory = inventory_persistent_state(&roots);
         inventory::project(&mut inventory, store.receipts().unwrap(), scope);
-        inventory::project_adopted(&mut inventory, adopt::live(&store).unwrap(), scope);
+        inventory::project_adopted(
+            &mut inventory,
+            adopt::live(&store).unwrap(),
+            scope,
+            &PutBack::default(),
+        );
         inventory
             .records
             .into_iter()
@@ -2051,4 +2193,31 @@ fn a_game_reached_through_a_file_link_is_proved_by_its_bytes_under_the_link_path
     symlink(&b, &a).unwrap();
     symlink(&a, &b).unwrap();
     assert!(game_object(&a).is_err());
+}
+
+/// Owner 2026-12-06: a core installed under another core's name as a link
+/// (`nestopia_libretro.so` -> `mesen_libretro.so` on the test machine) is
+/// known by the file it points to, and that file is what is recorded.
+#[test]
+fn a_core_linked_under_another_name_is_known_by_its_real_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("mesen_libretro.so");
+    fs::write(&real, b"core bytes").unwrap();
+    let link = dir.path().join("nestopia_libretro.so");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let real = fs::canonicalize(&real).unwrap();
+    assert_eq!(super::real_core(&link).unwrap(), real);
+    assert_eq!(super::core_identity(&link, "nestopia"), "mesen");
+    assert_eq!(super::core_identity(&real, "mesen"), "mesen");
+    // Not a core file: the launch's own name, and no recorded file.
+    let odd = dir.path().join("odd.so");
+    fs::write(&odd, b"x").unwrap();
+    assert_eq!(super::core_identity(&odd, "snes9x"), "snes9x");
+    let dangling = dir.path().join("gone_libretro.so");
+    std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+    assert!(super::real_core(&dangling).is_err());
+    assert_eq!(super::core_identity(&dangling, "gone"), "gone");
+    let folder = dir.path().join("folder_libretro.so");
+    fs::create_dir(&folder).unwrap();
+    assert!(super::real_core(&folder).is_err());
 }

@@ -525,6 +525,133 @@ fn object_file(path: &Path, mut file: File) -> Result<(Object, File), String> {
         file,
     ))
 }
+/// Saves EmuWiz itself put back at a path, from the restore receipts the
+/// Saves page, the save editor and pre-cheat restores keep: the bytes a
+/// Restore published there, and the bytes its Undo puts back (the backup
+/// taken of them first). Owner 2026-12-05: identical contents alone never
+/// establish save ownership; only such a record does.
+#[derive(Debug, Default)]
+pub(super) struct PutBack(std::collections::BTreeSet<(PathBuf, String)>);
+impl PutBack {
+    /// From EmuWiz's own restore receipts. None in unit tests, which never
+    /// read the person's data folder.
+    pub(super) fn recorded() -> Self {
+        if cfg!(test) {
+            return Self::default();
+        }
+        crate::save_snapshots::default_single_file_restore_roots()
+            .map(|(backups, receipts)| {
+                Self::from_receipts(&crate::save_snapshots::list_single_file_restore_receipts(
+                    &receipts, &backups,
+                ))
+            })
+            .unwrap_or_default()
+    }
+    /// Only the newest restore at each path counts (an older one was
+    /// replaced): while it stands, the bytes it published; once an Undo of
+    /// it started, only the bytes the Undo puts back (review of #780, C2).
+    pub(super) fn from_receipts(receipts: &[crate::save_snapshots::SaveRestoreReceipt]) -> Self {
+        let mut newest: std::collections::BTreeMap<
+            &Path,
+            &crate::save_snapshots::SaveRestoreReceipt,
+        > = std::collections::BTreeMap::new();
+        for receipt in receipts {
+            let path = receipt.target_binding.target_path.as_path();
+            let later = |kept: &crate::save_snapshots::SaveRestoreReceipt| {
+                (receipt.applied_unix_seconds, &receipt.receipt_path)
+                    > (kept.applied_unix_seconds, &kept.receipt_path)
+            };
+            if newest.get(path).is_none_or(|kept| later(kept)) {
+                newest.insert(path, receipt);
+            }
+        }
+        let mut put = std::collections::BTreeSet::new();
+        for (path, receipt) in newest {
+            let bytes = if crate::save_snapshots::single_file_restore_undone(receipt) {
+                receipt
+                    .pre_restore_target_sha256
+                    .clone()
+                    .filter(|_| !receipt.target_was_missing)
+            } else {
+                Some(receipt.post_restore_actual_sha256.clone())
+            };
+            if let Some(bytes) = bytes {
+                put.insert((path.to_path_buf(), bytes));
+            }
+        }
+        Self(put)
+    }
+    #[cfg(test)]
+    pub(super) fn of(path: &Path, sha256: &str) -> Self {
+        Self([(path.to_path_buf(), sha256.to_string())].into())
+    }
+    fn names(&self, path: &Path, sha256: &str) -> bool {
+        self.0.contains(&(path.to_path_buf(), sha256.to_string()))
+    }
+}
+
+/// For the restore engine's own test with real receipts: whether these
+/// receipts let save tracking trust `sha256` at `path`.
+#[cfg(test)]
+pub(crate) fn restore_put_back(
+    receipts: &[crate::save_snapshots::SaveRestoreReceipt],
+    path: &Path,
+    sha256: &str,
+) -> bool {
+    PutBack::from_receipts(receipts).names(path, sha256)
+}
+
+/// The core file a RetroArch core path really is. A core installed under
+/// another core's name as a link (on the test machine `nestopia_libretro.so`
+/// links to `mesen_libretro.so`) is tracked as the file it points to: that
+/// file's bytes are what RetroArch runs (owner 2026-12-06: recognise Mesen
+/// by its actual identity). Must end at a regular file.
+pub(super) fn real_core(path: &Path) -> Result<PathBuf, String> {
+    let real = fs::canonicalize(path).map_err(|e| format!("Core unavailable: {e}"))?;
+    if !fs::metadata(&real).is_ok_and(|m| m.is_file()) || real.to_str().is_none() {
+        return Err("The selected core is not a regular file with a usable name".into());
+    }
+    Ok(real)
+}
+
+/// The core's identity for [`capture::TRACKED`]: its real file's name
+/// without `_libretro.so`; the launch's own name when it cannot be read.
+pub(super) fn core_identity(library: &Path, launch_stem: &str) -> String {
+    real_core(library)
+        .ok()
+        .and_then(|real| {
+            real.file_name()?
+                .to_str()?
+                .strip_suffix("_libretro.so")
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| launch_stem.to_string())
+}
+
+/// A recorded save as it applies to the file now: unchanged, or exactly the
+/// recorded bytes again in a new file where an EmuWiz Restore or Undo
+/// record proves they were put back at that path ([`PutBack`]). Restore and
+/// Undo write a new file (new inode and times); without this the save left
+/// tracking (C2 acceptance 2026-12-05). Different bytes, bytes no restore
+/// record names there, a hard link or anything but a plain file are not
+/// the recorded save.
+pub(super) fn as_now(object_expected: &Object, put_back: &PutBack) -> Result<Object, String> {
+    match current(object_expected) {
+        Ok(()) => Ok(object_expected.clone()),
+        Err(changed) => match object(&object_expected.path) {
+            Ok((now, _))
+                if now.sha256 == object_expected.sha256
+                    && now.stamp.size == object_expected.stamp.size
+                    && now.stamp.links == 1
+                    && now.stamp.mode & libc::S_IFMT == libc::S_IFREG
+                    && put_back.names(&now.path, &now.sha256) =>
+            {
+                Ok(now)
+            }
+            _ => Err(changed),
+        },
+    }
+}
 fn current(object_expected: &Object) -> Result<(), String> {
     let (now, _) = object(&object_expected.path)?;
     if &now != object_expected {
@@ -712,12 +839,13 @@ fn discover_scope_in(
     let [exe] = p.evidence.executables.as_slice() else {
         return Err("Selected native executable is unavailable or ambiguous".into());
     };
-    // Exactly one installed core of a kind, with a path that can be named.
+    // Exactly one installed core of a kind, with a path that can be named,
+    // as the file it really is (see [`real_core`]).
     let only = |stem: &str| -> Option<PathBuf> {
         let mut found = p.cores.iter().filter(|c| c.core_stem == stem);
         match (found.next(), found.next()) {
             (Some(core), None) if !core.full_path.lossy => {
-                Some(core.full_path.display.clone().into())
+                real_core(Path::new(&core.full_path.display)).ok()
             }
             _ => None,
         }

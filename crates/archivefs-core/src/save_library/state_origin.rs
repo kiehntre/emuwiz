@@ -668,7 +668,10 @@ pub fn attach_recorded_games(
         };
         record.game_identity.push(IdentityEvidence {
             kind: IdentityKind::LooseRomSha256,
-            status: IdentityStatus::Verified,
+            // A file-name-and-time match is a candidate, never a verified
+            // identity (owner rule; review of #780): another program can
+            // write a state of that name during the run.
+            status: IdentityStatus::Candidate,
             value: Some(key),
             // The game's key, not these bytes: EmuWiz's own launch record.
             confidence: IdentityConfidence::StructuredMetadata,
@@ -682,6 +685,25 @@ pub fn attach_recorded_games(
             },
             diagnostic: String::new(),
         });
+    }
+}
+
+/// The game key a run record names for this state as a candidate (see
+/// [`attach_recorded_games`]): a hint for listing it under that game, never
+/// identity. `None` for every other record.
+pub fn run_candidate_key(
+    record: &crate::persistent_state_inventory::PersistentStateRecord,
+) -> Option<&str> {
+    use crate::game_identity::{IdentityKind, IdentityStatus};
+    match record.game_identity.as_slice() {
+        [only]
+            if only.kind == IdentityKind::LooseRomSha256
+                && only.status == IdentityStatus::Candidate
+                && only.provenance.method.starts_with(RECORDED_BY_RUN) =>
+        {
+            only.value.as_deref()
+        }
+        _ => None,
     }
 }
 

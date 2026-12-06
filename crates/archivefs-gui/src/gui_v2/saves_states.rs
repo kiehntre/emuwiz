@@ -54,6 +54,8 @@ pub(super) struct SavesStatesState {
     /// The person's own game choices for existing RetroArch states matched
     /// by file name (owner 2026-12-02); loaded with the inventory.
     pub(super) state_names: archivefs_core::save_library::state_names::Associations,
+    /// Each listed state's file-name match, as the inventory worker found it.
+    pub(super) name_matches: NameMatches,
     /// Play with cheats sessions whose tracking could not be verified, from
     /// the last inventory.
     pub(super) cheat_failures: Vec<archivefs_core::sram_provenance::CheatTrackingFailure>,
@@ -94,31 +96,65 @@ pub(super) fn configured_roots() -> Vec<PersistentStateRoot> {
     configured_roots_from_environment()
 }
 
+/// The library's verified cartridge SHA-256s. Nothing is read from disk.
+pub(super) fn verified_cartridge_keys(games: &[Game]) -> Vec<String> {
+    use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
+    games
+        .iter()
+        .filter_map(|game| game.archive.identity_report.as_ref())
+        .flat_map(|report| report.evidence.iter())
+        .filter(|e| e.kind == IdentityKind::LooseRomSha256 && e.status == IdentityStatus::Verified)
+        .filter_map(|e| e.value.clone())
+        .collect()
+}
+
 /// EmuWiz's own Snes9x save folders, found from the library's verified
-/// cartridge SHA-256s (a folder is named by that key's hash).
-pub(super) fn emuwiz_snes9x_roots(games: &[Game]) -> Vec<PersistentStateRoot> {
+/// cartridge SHA-256s (a folder is named by that key's hash). Worker only.
+pub(super) fn emuwiz_snes9x_roots(keys: Vec<String>) -> Vec<PersistentStateRoot> {
     #[cfg(test)]
     {
-        let _ = games;
+        let _ = keys;
         Vec::new()
     }
     #[cfg(not(test))]
     {
-        use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
         let Ok(roots) = archivefs_core::launch::snes9x_saves::Snes9xSaveRoots::from_environment()
         else {
             return Vec::new();
         };
-        let keys = games
-            .iter()
-            .filter_map(|game| game.archive.identity_report.as_ref())
-            .flat_map(|report| report.evidence.iter())
-            .filter(|e| {
-                e.kind == IdentityKind::LooseRomSha256 && e.status == IdentityStatus::Verified
-            })
-            .filter_map(|e| e.value.clone());
         archivefs_core::launch::snes9x_saves::state_roots(&roots, keys)
     }
+}
+
+/// Each listed state's file-name match, found once by the inventory worker.
+pub(super) type NameMatches = std::collections::BTreeMap<
+    std::path::PathBuf,
+    archivefs_core::save_library::state_names::FilenameMatch,
+>;
+
+fn matched_by_name(record: &PersistentStateRecord) -> bool {
+    record.emulator == StateEmulator::RetroArch
+        && record.state_type == PersistentStateType::SaveState
+        && record.game_identity.is_empty()
+}
+
+/// Worker: the file-name match of every existing RetroArch state that has
+/// no recorded identity.
+pub(super) fn name_matches(
+    records: &[PersistentStateRecord],
+    names: &archivefs_core::save_library::state_names::Associations,
+    games: &[archivefs_core::save_library::state_names::Candidate],
+) -> NameMatches {
+    records
+        .iter()
+        .filter(|record| matched_by_name(record))
+        .map(|record| {
+            (
+                record.path.clone(),
+                names.game_for_listed(&record.path, games),
+            )
+        })
+        .collect()
 }
 
 #[cfg(not(test))]
@@ -636,8 +672,12 @@ fn filename_match_note(ui: &mut egui::Ui, app: &mut super::App, record: &Persist
 /// several games (or to correct a match): the choice is remembered.
 fn choose_game_for_state(ui: &mut egui::Ui, app: &mut super::App, record: &PersistentStateRecord) {
     use archivefs_core::save_library::state_names::{self, FilenameMatch};
-    let Some(found) = state_name_match(record, &app.library.games, &app.saves_states.state_names)
-    else {
+    let Some(found) = listed_name_match(
+        record,
+        &app.library.games,
+        &app.saves_states.state_names,
+        &app.saves_states.name_matches,
+    ) else {
         return;
     };
     let options: Vec<(i64, String)> = match &found {
@@ -706,6 +746,11 @@ fn choose_game_for_state(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
     if chosen.is_none() && !forget {
         return;
     }
+    if app.saves_states.tracking.job.is_some() {
+        app.saves_states.error =
+            Some("EmuWiz is finishing another save step. Choose again in a moment.".into());
+        return;
+    }
     let names = &mut app.saves_states.state_names;
     if let Some(id) = chosen {
         names.choose(&record.path, id);
@@ -713,12 +758,13 @@ fn choose_game_for_state(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
     if forget {
         names.forget(&record.path);
     }
-    let saved = state_names::default_path()
-        .map_err(|e| e.to_string())
-        .and_then(|path| names.save(&path));
-    if let Err(error) = saved {
-        app.saves_states.error = Some(format!("Your choice could not be remembered: {error}"));
-    }
+    // The choice applies at once; it is written by the worker.
+    let now = names.game_for_listed(&record.path, &name_candidates(&app.library.games));
+    app.saves_states
+        .name_matches
+        .insert(record.path.clone(), now);
+    let names = app.saves_states.state_names.clone();
+    app.start_save_tracking(super::save_tracking::Job::RememberStateChoices(names));
 }
 
 pub(super) const CHEAT_TRACKING_NOTICE: &str = "Cheat-save tracking could not be verified for a Play with cheats session. Saves it wrote are not marked as made with cheats, and are not treated as cheat-free either; they stay playable and their backups are kept.";
@@ -974,7 +1020,9 @@ pub(super) enum GameAssociation {
 pub(super) const MATCHED_BY_SAVE_SERIAL: &str = "Matched by save serial";
 pub(super) const MATCHED_BY_FILENAME: &str = "Matched by filename";
 
-fn name_candidates(library: &[Game]) -> Vec<archivefs_core::save_library::state_names::Candidate> {
+pub(super) fn name_candidates(
+    library: &[Game],
+) -> Vec<archivefs_core::save_library::state_names::Candidate> {
     library
         .iter()
         .map(
@@ -993,10 +1041,23 @@ pub(super) fn state_name_match(
     library: &[Game],
     names: &archivefs_core::save_library::state_names::Associations,
 ) -> Option<archivefs_core::save_library::state_names::FilenameMatch> {
-    (record.emulator == StateEmulator::RetroArch
-        && record.state_type == PersistentStateType::SaveState
-        && record.game_identity.is_empty())
-    .then(|| names.game_for(&record.path, &name_candidates(library)))
+    // The record is one an inventory listed, so nothing is read from the
+    // filesystem here (this runs while the page is drawn).
+    matched_by_name(record).then(|| names.game_for_listed(&record.path, &name_candidates(library)))
+}
+
+/// As [`state_name_match`], from what the inventory worker already found;
+/// worked out here only for a record it did not see.
+pub(super) fn listed_name_match(
+    record: &PersistentStateRecord,
+    library: &[Game],
+    names: &archivefs_core::save_library::state_names::Associations,
+    found: &NameMatches,
+) -> Option<archivefs_core::save_library::state_names::FilenameMatch> {
+    match found.get(&record.path) {
+        Some(found) if matched_by_name(record) => Some(found.clone()),
+        _ => state_name_match(record, library, names),
+    }
 }
 
 /// The association, if any, that lists `record` on `game`'s page.
@@ -1013,11 +1074,29 @@ pub(super) fn game_association(
         Some(GameAssociation::MatchedBySaveSerial)
     } else if state_name_match(record, library, names)
         == Some(FilenameMatch::Unique(game.archive.id))
+        || written_while_emuwiz_ran(record, game)
     {
         Some(GameAssociation::MatchedByFilename)
     } else {
         None
     }
+}
+
+/// A state named like this game's and written while EmuWiz ran this game
+/// (its verified key is in the run record). Still a file-name match: listed
+/// here, backed up without identity, always Try restore.
+fn written_while_emuwiz_ran(record: &PersistentStateRecord, game: &Game) -> bool {
+    use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
+    let Some(key) = archivefs_core::save_library::state_origin::run_candidate_key(record) else {
+        return false;
+    };
+    game.archive.identity_report.as_ref().is_some_and(|report| {
+        report.evidence.iter().any(|e| {
+            e.kind == IdentityKind::LooseRomSha256
+                && e.status == IdentityStatus::Verified
+                && e.value.as_deref() == Some(key)
+        })
+    })
 }
 
 fn verified_ps1_serials(game: &Game) -> impl Iterator<Item = &str> {

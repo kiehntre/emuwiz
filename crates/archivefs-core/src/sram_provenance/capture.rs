@@ -219,6 +219,9 @@ struct Prepared {
     /// The launch's own kind of core, which the scope is found for again
     /// at the end.
     core_stem: String,
+    /// The core path RetroArch was given; at the end it must still be the
+    /// recorded core file (a link not pointed elsewhere meanwhile).
+    core_link: PathBuf,
 }
 impl Prepared {
     fn new(
@@ -286,7 +289,7 @@ impl Prepared {
             return Err("The cheat run's attestation names another game".into());
         }
         let (executable, exe) = object(&command.executable)?;
-        let (core, library_file) = object(&command.selection.core_library)?;
+        let (core, library_file) = object(&real_core(&command.selection.core_library)?)?;
         if scope.selected_executable != executable.path || scope.selected_core != core.path {
             return Err(
                 "Selected native installation/core changed during capture preparation".into(),
@@ -314,8 +317,9 @@ impl Prepared {
         // in any detail, the exact settings file included.
         let mut same_context = BTreeSet::new();
         let mut recorded_differently = BTreeSet::new();
+        let put_back = PutBack::recorded();
         for receipt in store.receipts()? {
-            for origin in receipt.origins {
+            for mut origin in receipt.origins {
                 if origin.context == ctx {
                     same_context.insert(origin.artifact.path.clone());
                 }
@@ -328,10 +332,14 @@ impl Prepared {
                 {
                     return Err("Conflicting historical artifact ownership".into());
                 }
+                // The recorded bytes, also when put back by a restore or
+                // its Undo as a new file (see `as_now`).
                 if origin.context == ctx
                     && origin.state == OriginState::Associated
-                    && current(&origin.artifact).is_ok()
+                    && !eligible.contains_key(&origin.artifact.path)
+                    && let Ok(now) = as_now(&origin.artifact, &put_back)
                 {
+                    origin.artifact = now;
                     eligible.insert(origin.artifact.path.clone(), origin);
                 }
             }
@@ -346,10 +354,12 @@ impl Prepared {
                 return Err("Conflicting historical artifact ownership".into());
             }
             if adopted.context == ctx
-                && current(&adopted.artifact).is_ok()
                 && !eligible.contains_key(&adopted.artifact.path)
+                && let Ok(now) = as_now(&adopted.artifact, &put_back)
             {
-                eligible.insert(adopted.artifact.path.clone(), adopted.origin());
+                let mut origin = adopted.origin();
+                origin.artifact = now;
+                eligible.insert(origin.artifact.path.clone(), origin);
             }
         }
         let scratch = tempfile::Builder::new()
@@ -411,6 +421,7 @@ impl Prepared {
             launch_home,
             defaults,
             core_stem: command.selection.core_stem.clone(),
+            core_link: command.selection.core_library.clone(),
             store,
             session,
             lease,
@@ -452,6 +463,9 @@ impl Prepared {
             }
             current_game(self.ctx.game_file())?;
             current(&self.ctx.core)?;
+            if real_core(&self.core_link)? != self.ctx.core.path {
+                return Err("The selected core now names another file; no association".into());
+            }
             current(&self.ctx.executable)?;
             // A cheat session reads a composed file, and the person's own
             // settings file must not change at all meanwhile. Plain Play
@@ -930,7 +944,10 @@ pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
         && observation_applies(
             command.selection.profile.profile_kind,
             command.selection.profile.scope,
-            &command.selection.core_stem,
+            &core_identity(
+                &command.selection.core_library,
+                &command.selection.core_stem,
+            ),
             &command.selection.platform_id,
         )
 }
@@ -939,12 +956,17 @@ pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
 /// systems it is tracked for (S6, owner 2026-12-04). All of them save one
 /// whole file through libretro's SAVE_RAM, which is what the observer
 /// watches. A row is listed only once a real RetroArch session with that
-/// core has passed acceptance: a save written, tracked, and returned.
+/// core has passed acceptance: in-game progress saved, tracked, restored and
+/// loaded again (owner 2026-12-06).
+///
+/// A core is named by its real file ([`super::core_identity`]): a
+/// `nestopia_libretro.so` that links to Mesen is tracked as `mesen`.
 pub(super) const TRACKED: &[(&str, &[&str])] = &[
     ("gambatte", &["Game Boy", "Game Boy Color"]),
     // CANDIDATES for the acceptance build only; each row stays only if its
-    // real RetroArch run passes.
+    // real run passes.
     ("nestopia", &["NES"]),
+    ("mesen", &["NES"]),
     ("snes9x", &["SNES"]),
     ("mgba", &["Game Boy Advance"]),
     ("genesis_plus_gx", &["MegaDrive"]),

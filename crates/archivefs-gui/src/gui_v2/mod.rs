@@ -222,24 +222,9 @@ pub fn run() -> eframe::Result<()> {
     // So must the storage probe's reader: it runs against a deadline and
     // needs no writer, seal, database or configuration state.
     archivefs_core::source_availability::dispatch_if_probe_child();
-    // `--version` needs no Undo or writer state: it registers only in the
-    // per-user runtime registry (never the data directory, no seal store),
-    // and without one it runs unregistered.
-    if std::env::args_os().any(|arg| arg == "--version") {
-        let _reader =
-            archivefs_core::dat::rename_apply::writer_gate::register_reader_at_startup().ok();
-        println!(
-            "{} · GUI v2 ({})",
-            crate::gui_version_line(),
-            GUI_GENERATION
-        );
-        return Ok(());
-    }
-    // Registered before anything else, helpers included, so other
-    // sealing-capable instances never mistake this one for an older build.
-    let _sealed_writer = archivefs_core::dat::rename_apply::writer_gate::register_at_startup()
-        .map_err(|error| eprintln!("EmuWiz: {error}"))
-        .ok();
+    // So must the other helpers that read storage on EmuWiz's behalf (a
+    // manual's pages, a disc's check): one that storage holds must hold no
+    // writer registration, seal or database with it.
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == archivefs_core::manual_document::pdf_render::HELPER_ARGUMENT)
@@ -261,6 +246,24 @@ pub fn run() -> eframe::Result<()> {
             archivefs_core::save_library::disc_check::run_helper(&arguments).is_err() as i32,
         );
     }
+    // `--version` needs no Undo or writer state: it registers only in the
+    // per-user runtime registry (never the data directory, no seal store),
+    // and without one it runs unregistered.
+    if std::env::args_os().any(|arg| arg == "--version") {
+        let _reader =
+            archivefs_core::dat::rename_apply::writer_gate::register_reader_at_startup().ok();
+        println!(
+            "{} · GUI v2 ({})",
+            crate::gui_version_line(),
+            GUI_GENERATION
+        );
+        return Ok(());
+    }
+    // Registered before anything else EmuWiz itself does, so other
+    // sealing-capable instances never mistake this one for an older build.
+    let _sealed_writer = archivefs_core::dat::rename_apply::writer_gate::register_at_startup()
+        .map_err(|error| eprintln!("EmuWiz: {error}"))
+        .ok();
     crate::init_logging();
     let args: Vec<_> = std::env::args_os().collect();
     if args.iter().any(|arg| arg == "--measure-library") {
@@ -308,6 +311,7 @@ pub fn run() -> eframe::Result<()> {
         (section, args.get(index + 2).map(std::path::PathBuf::from))
     });
     let big_picture = args.iter().any(|arg| arg == "--big-picture");
+    crate::shutdown::install();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([620.0, 480.0])
@@ -326,6 +330,7 @@ pub fn run() -> eframe::Result<()> {
             ..Default::default()
         },
         Box::new(move |context| {
+            crate::storage_gate::attach(&context.egui_ctx);
             if let Some((section, path)) = handoff {
                 Ok(Box::new(legacy::LegacyHost::new(
                     context.egui_ctx.clone(),
@@ -1109,6 +1114,7 @@ impl App {
         let label = match job {
             save_tracking::Job::Confirm { .. } => "Tracking an existing save",
             save_tracking::Job::Withdraw { .. } => "Taking back a save confirmation",
+            save_tracking::Job::RememberStateChoices(_) => "Remembering your choice of game",
         };
         let id = self
             .activity
@@ -1166,20 +1172,16 @@ impl App {
         );
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
-        // The person's game choices for states matched by file name: a small
-        // private file, never identity.
-        self.saves_states.state_names = archivefs_core::save_library::state_names::default_path()
-            .map(|path| archivefs_core::save_library::state_names::Associations::load(&path))
-            .unwrap_or_default();
         self.saves_states.error = None;
+        // Finding the save locations, reading the person's remembered game
+        // choices and matching states by file name all happen in the worker
+        // (review of #780: no filesystem work on this thread).
         if !self.send(
             id,
             Command::PersistentStateInventory {
-                roots: {
-                    let mut roots = saves_states::configured_roots();
-                    roots.extend(saves_states::emuwiz_snes9x_roots(&self.library.games));
-                    roots
-                },
+                roots: Vec::new(),
+                snes9x_keys: saves_states::verified_cartridge_keys(&self.library.games),
+                games: saves_states::name_candidates(&self.library.games),
                 generation,
             },
         ) {
@@ -2359,6 +2361,8 @@ impl App {
                                     cheat_failures,
                                     adoption_offers,
                                     adopted,
+                                    state_names,
+                                    name_matches,
                                     generation,
                                 } => {
                                     if self.saves_states.job == Some(id) {
@@ -2367,6 +2371,8 @@ impl App {
                                     }
                                     if generation == self.saves_states.generation {
                                         self.saves_states.inventory = Some(inventory);
+                                        self.saves_states.state_names = state_names;
+                                        self.saves_states.name_matches = name_matches;
                                         self.saves_states.cheat_failures = cheat_failures;
                                         self.saves_states.tracking.offers = adoption_offers;
                                         self.saves_states.tracking.adopted = adopted;
@@ -2970,6 +2976,7 @@ pub(super) const ARTWORK_FINISHED_TITLE: &str = "Artwork";
 impl eframe::App for App {
     /// Closing EmuWiz closes a running Cheat Finder session first.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::shutdown::window_closing();
         self.mods.shutdown_finder();
     }
 

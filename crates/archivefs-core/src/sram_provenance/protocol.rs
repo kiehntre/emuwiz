@@ -380,8 +380,19 @@ pub(super) fn read(
                     }
                 }
                 11 if t.initialized && n == 80 => {
-                    let mut wire = Wire(&bytes);
-                    if wire.stamp()? != *config_stamp {
+                    let opened = Wire(&bytes).stamp()?;
+                    // RetroArch starts with exactly the settings proved at
+                    // launch. It may then rewrite that same file itself (a
+                    // first run fills it in as it starts) and read it again
+                    // as it closes: still the selected file, and what it
+                    // then says is judged against the launch settings when
+                    // the session ends. Another file in its place is not.
+                    let selected = if t.configured {
+                        opened.object(config_stamp)
+                    } else {
+                        opened == *config_stamp
+                    };
+                    if !selected {
                         return Err(
                             "Opened native configuration differs from selected scope".into()
                         );
@@ -421,7 +432,13 @@ pub(super) fn read(
                         };
                         return Err(why.into());
                     }
-                    if !t.read_paths.is_subset(&t.read_verified) {
+                    // A save no record names is not a failed read: the
+                    // session is "made before tracking" (see
+                    // `complete_but_unrecorded`), and says so later.
+                    if t.read_paths
+                        .iter()
+                        .any(|p| !t.read_verified.contains(p) && !t.unrecorded.contains(p))
+                    {
                         return Err("Historical SRAM lacked a complete verified read; probes alone establish no origin".into());
                     }
                     t.ended = true;
@@ -430,7 +447,7 @@ pub(super) fn read(
                 _ => return Err("Unexpected observer lifecycle event".into()),
             }
         }
-        if !t.complete() {
+        if !t.complete() && !t.complete_but_unrecorded() {
             return Err("Incomplete observed cartridge lifecycle".into());
         }
         Ok(())
