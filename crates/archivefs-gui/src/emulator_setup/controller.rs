@@ -1062,7 +1062,16 @@ impl ArchiveFsApp {
             self.catalogued_verified_system
                 .as_ref()
                 .filter(|(hinted, _)| hinted == path)
-                .and_then(|(path, system)| system.changed_since_verified(path))
+                .and_then(|(path, system)| {
+                    // Compares the file's stamp, as above.
+                    let system = system.clone();
+                    *crate::storage_gate::looked(
+                        "verified-then-changed",
+                        path,
+                        crate::storage_gate::also(&system),
+                        move |path| system.changed_since_verified(path),
+                    )?
+                })
         };
         let system_unknown = |path: &Path| {
             self.catalogued_row_health

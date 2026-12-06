@@ -73,13 +73,9 @@ pub(crate) struct AmiberryRefused {
     /// (`AmiberryAdfRefusal::is_about_the_game_file`).
     pub(crate) about_game_file: bool,
 }
-#[cfg(target_os = "linux")]
-type CachedAmiberryTrial = (PathBuf, String, Stamp, Instant, Option<AmiberryOffers>);
 
 thread_local! {
     static IPF_ZIP: RefCell<Option<CachedIpfZip>> = const { RefCell::new(None) };
-    #[cfg(target_os = "linux")]
-    static AMIBERRY_TRIAL: RefCell<Option<CachedAmiberryTrial>> = const { RefCell::new(None) };
 }
 
 fn stamp(paths: &[&Path]) -> Stamp {
@@ -187,18 +183,39 @@ pub(crate) fn local_inputs_for(
     // through Amiberry for unidentified ADFs): the same offer as a try,
     // bound to the disk's own `unverified:` key, re-derived at the click,
     // warned as not identified (`warn_unidentified_tries`), never recorded.
+    // Working it out reads the whole disk once per installation, so it is
+    // done off this thread (in place on this computer's own disks), keyed on
+    // the media answer the caller already has; nothing is offered until then.
     #[cfg(target_os = "linux")]
-    if let Some(lane) = archivefs_core::launch::unverified_media::platform_media_identity_fresh(
-        &media.path,
-        "Amiga",
-    ) && let Some((profiles, requests, refusals)) =
-        unverified_amiberry_offers(&media.path, &lane.game_key, roots)
-    {
+    if let Some((profiles, requests, refusals)) = local_try_offers(media, roots) {
         inputs.profiles.extend(profiles);
         inputs.amiberry.extend(requests);
         inputs.amiberry_refusals.extend(refusals);
     }
     inputs
+}
+
+/// The local route's Amiberry try offer for `media`: see [`local_inputs_for`].
+#[cfg(target_os = "linux")]
+fn local_try_offers(
+    media: &LocalAdfMedia,
+    roots: &AmigaProfileDiscoveryRoots,
+) -> Option<AmiberryOffers> {
+    let also = crate::storage_gate::also(&(media.sha256.as_str(), format!("{roots:?}")));
+    let roots = roots.clone();
+    (*crate::storage_gate::looked_for(
+        "amiberry-local-try",
+        &media.path,
+        also,
+        IDENTITY_REUSE,
+        move |adf| {
+            let lane = archivefs_core::launch::unverified_media::platform_media_identity_fresh(
+                adf, "Amiga",
+            )?;
+            unverified_amiberry_offers(adf, &lane.game_key, &roots)
+        },
+    )?)
+    .clone()
 }
 
 /// The "game not identified" warning on an Amiberry offer for a disk with
@@ -409,36 +426,33 @@ pub(crate) fn has_route(path: &Path, system: &str) -> bool {
 /// Amiberry for "Try anyway" on an ADF with no catalogue identity: offered
 /// only once the unverified lane has settled the file as Amiga under its own
 /// `unverified:` key (the person confirmed the system), bound to that key,
-/// and re-derived by core at the click. Reused briefly for the same
-/// unchanged file; never launch authority.
+/// and re-derived by core at the click. Worked out off this thread (in place
+/// on this computer's own disks) and reused briefly for the same unchanged
+/// file; `None` until it is known. Never launch authority.
 #[cfg(target_os = "linux")]
 pub(crate) fn unverified_amiberry_inputs(adf: &Path, game_key: &str) -> Option<AmiberryOffers> {
+    let roots = AmigaProfileDiscoveryRoots::from_environment()?;
+    unverified_amiberry_inputs_in(adf, game_key, &roots)
+}
+
+/// [`unverified_amiberry_inputs`] for given discovery roots.
+#[cfg(target_os = "linux")]
+pub(crate) fn unverified_amiberry_inputs_in(
+    adf: &Path,
+    game_key: &str,
+    roots: &AmigaProfileDiscoveryRoots,
+) -> Option<AmiberryOffers> {
     if !is_amiga_adf(adf, None)
         || !archivefs_core::launch::unverified_media::is_unverified_key(game_key)
     {
         return None;
     }
-    let now = stamp(&[adf]);
-    AMIBERRY_TRIAL.with(|cache| {
-        if let Some((cached, key, at_stamp, at, offers)) = cache.borrow().as_ref()
-            && cached == adf
-            && key == game_key
-            && *at_stamp == now
-            && at.elapsed() < IDENTITY_REUSE
-        {
-            return offers.clone();
-        }
-        let offers = AmigaProfileDiscoveryRoots::from_environment()
-            .and_then(|roots| unverified_amiberry_offers(adf, game_key, &roots));
-        *cache.borrow_mut() = Some((
-            adf.to_path_buf(),
-            game_key.to_string(),
-            now,
-            Instant::now(),
-            offers.clone(),
-        ));
-        offers
-    })
+    let also = crate::storage_gate::also(&(game_key, format!("{roots:?}")));
+    let (game_key, roots) = (game_key.to_string(), roots.clone());
+    (*crate::storage_gate::looked_for("amiberry-trial", adf, also, IDENTITY_REUSE, move |adf| {
+        unverified_amiberry_offers(adf, &game_key, &roots)
+    })?)
+    .clone()
 }
 
 /// [`unverified_amiberry_inputs`] for given discovery roots, uncached.

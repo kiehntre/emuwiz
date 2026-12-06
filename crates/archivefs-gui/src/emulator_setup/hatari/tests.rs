@@ -531,3 +531,26 @@ fn only_st_and_stx_take_the_native_hatari_lanes() {
     assert!(!is_native_lane_disk(Path::new("/g/Xenon.msa")));
     assert!(launch_inputs(Path::new("/g/Xenon.msa"), Some("AtariST")).is_none());
 }
+
+/// #773 review B3: on storage that has not answered, drawing the card
+/// neither stats the disk nor opens the catalogue on this thread (the
+/// verified lane's verdict is worked out off it, or in place on local disks).
+#[test]
+fn the_verified_lane_verdict_never_runs_on_the_drawing_thread() {
+    use crate::emulator_setup::hatari_dat::{VERDICTS_HERE, launch_inputs};
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("Never Drawn.st");
+    stx(&disk);
+    let before = VERDICTS_HERE.get();
+    for _ in 0..3 {
+        let drawn = crate::storage_gate::on_unanswered_remote_storage(|| {
+            launch_inputs(&disk, Some("AtariST"))
+        });
+        assert!(drawn.is_none());
+    }
+    assert_eq!(
+        VERDICTS_HERE.get(),
+        before,
+        "worked out on the drawing thread"
+    );
+}
