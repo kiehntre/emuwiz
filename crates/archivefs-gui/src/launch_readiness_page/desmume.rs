@@ -340,6 +340,8 @@ mod tests {
 
     #[test]
     fn selected_nds_starts_and_reports_exit_without_touching_the_game() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         for code in [0, 7] {
             let (_dir, roots, plan, candidate) = fixture(code);
             let game = candidate.content.resolved_path.as_ref().unwrap();
@@ -388,6 +390,8 @@ mod tests {
 
     #[test]
     fn a_ready_ds_cartridge_reaches_the_blue_play_action_as_local_identity() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         let (_dir, _roots, plan, _candidate) = fixture(0);
         let GamerPlayAction::Launch(request) = blue_play_action(&plan) else {
             panic!("Blue Play must offer the DeSmuME launch");
@@ -432,6 +436,8 @@ mod tests {
 
     #[test]
     fn changed_content_and_archive_are_refused() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         let (_dir, roots, plan, candidate) = fixture(0);
         let request = Request::offer(&plan, &candidate).unwrap();
         std::fs::write(

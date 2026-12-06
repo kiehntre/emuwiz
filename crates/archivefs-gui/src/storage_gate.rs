@@ -92,6 +92,24 @@ pub(crate) fn may_wait() -> bool {
     MAY_WAIT.get()
 }
 
+/// For a test that calls a launch path the way a background worker does:
+/// until it is dropped, this thread reads what drawing would only be handed
+/// (the row's link answer is read, not awaited).
+#[cfg(test)]
+pub(crate) fn as_worker() -> AsWorker {
+    AsWorker(MAY_WAIT.replace(true))
+}
+
+#[cfg(test)]
+pub(crate) struct AsWorker(bool);
+
+#[cfg(test)]
+impl Drop for AsWorker {
+    fn drop(&mut self) {
+        MAY_WAIT.set(self.0);
+    }
+}
+
 /// Runs `work` as a background worker that may wait for bounded answers.
 /// Never on the interface thread.
 pub(crate) fn waiting<T>(work: impl FnOnce() -> T) -> T {
