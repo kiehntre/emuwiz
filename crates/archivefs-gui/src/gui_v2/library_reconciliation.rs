@@ -3,9 +3,11 @@
 //! moved. Everything shown comes from the read-only core reconciliation; this
 //! module only translates it into plain language and pages it.
 //!
-//! It never imports, relinks, renames, moves or deletes anything. The only
-//! thing a person can start here is an explicit, budgeted, cancellable checksum
-//! calculation, which reads files and writes nothing.
+//! It never imports, renames, moves or deletes a game file or a library
+//! entry. A person can start an explicit, budgeted, cancellable checksum
+//! calculation, which reads files and writes nothing, and, on the "Repair
+//! links" tab, a repair of links whose file was found for certain, which
+//! changes only those links and has one Undo (`link_repair_section`).
 use super::{
     App, Route, Section,
     activity::JobProgress,

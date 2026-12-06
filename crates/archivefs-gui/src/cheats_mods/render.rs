@@ -7600,6 +7600,27 @@ pub(crate) fn pcsx2_match_presentation(
     }
 }
 
+/// Whether anything about this game (a serial, a game ID, a title ID, a
+/// fingerprint) may be sent to an online cheat provider: always for an
+/// ordinary library game; for a game reached through a link only when its
+/// real file is inside a configured game folder or its link is authorised
+/// ([`archivefs_core::scan_links::online_lookup_allowed`]). Asked on every
+/// frame by an automatic provider, so it reads the answer found off this
+/// thread ([`crate::online_permission`]); not known yet is "not now". Local
+/// cheats (cached catalogues, files already on this machine) are not
+/// affected.
+pub(crate) fn cheat_lookups_may_go_online(workflow: &CheatWorkflowState) -> bool {
+    crate::online_permission::online_answer(&workflow.archive_path)
+        == crate::online_permission::OnlineAnswer::Allowed
+}
+
+/// Why [`cheat_lookups_may_go_online`] said no, to show as the provider's
+/// failure. `None` when that is only "not known yet" or "the storage did
+/// not answer": then nothing is marked failed, so it is asked again.
+pub(crate) fn cheat_online_refusal(workflow: &CheatWorkflowState) -> Option<String> {
+    crate::online_permission::online_answer(&workflow.archive_path).refusal_to_record()
+}
+
 pub(crate) fn ready_game_identity(workflow: &CheatWorkflowState) -> Option<&GameIdentityReport> {
     match &workflow.identity {
         CheatStepResource::Ready((request, report))

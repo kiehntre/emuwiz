@@ -246,7 +246,7 @@ impl Prepared {
         let launch_config = launch_settings(&command.arguments, &scope, cheats)?;
         let (cartridge, container, game, rom) = cartridge_of(
             &command.selection,
-            crate::game_identity::inspect_catalogued_game_identity,
+            crate::game_identity::inspect_library_game_identity,
         )?;
         if cheats.is_some_and(|a| !a.game_sha256.eq_ignore_ascii_case(&cartridge.sha256)) {
             return Err("The cheat run's attestation names another game".into());

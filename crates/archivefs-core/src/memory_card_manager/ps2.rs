@@ -8,9 +8,10 @@ use super::{
     decode_title, io_error, product_code_and_region, write_new_file,
 };
 use crate::memory_card_inventory::{
-    MemoryCardHealth, MemoryCardInventory, Ps2DirectoryEntryKind, Ps2PageRepresentation,
-    apply_ps2_psu_export, build_restored_card, inspect_memory_card, inspect_memory_card_bytes,
-    plan_ps2_psu_export, plan_ps2_psu_restore, restore_free_clusters,
+    MemoryCardHealth, MemoryCardInventory, Ps2DirectoryEntryKind, Ps2Geometry,
+    Ps2MemoryCardInventory, Ps2PageRepresentation, apply_ps2_psu_export, build_restored_card,
+    inspect_memory_card, inspect_memory_card_bytes, plan_ps2_psu_export, plan_ps2_psu_restore,
+    ps2_misplaced_folder_slots, ps2_rewrite_folder_records, restore_free_clusters,
 };
 use ps2_memcard::{PAGE, RAW_PAGE, SPARE};
 use std::collections::BTreeMap;
@@ -19,6 +20,8 @@ use std::path::Path;
 
 /// (save name, [(file name, size)]) as each reader sees the card.
 type Listing = BTreeMap<String, Vec<(String, u64)>>;
+/// (save name, [(file name, bytes)]) for every save on a card.
+type Contents = Vec<(String, Vec<(String, Vec<u8>)>)>;
 
 fn own_listing(own: &MemoryCardInventory) -> Listing {
     let mut listing = Listing::new();
@@ -279,9 +282,19 @@ pub(super) fn report(path: &Path, bytes: &[u8], sha256: String) -> CardReport {
     let mut saves = Vec::new();
     let mut free_space = None;
     if let (Some(inventory), Some(geometry)) = (&own.ps2_inventory, &own.ps2_geometry) {
+        let misplaced = misplaced_offsets(bytes, geometry, inventory);
         for save in &inventory.save_directories {
             let name = save.entry.display_name.clone();
             let (product_code, region) = product_code_and_region(&name);
+            let wrong_records = misplaced.contains(&save.entry.raw_entry_offset);
+            let mut save_notes: Vec<String> = save
+                .warnings
+                .iter()
+                .map(|warning| warning.message.clone())
+                .collect();
+            if wrong_records {
+                save_notes.push(MISPLACED_NOTE.into());
+            }
             saves.push(CardSave {
                 title: titles.get(&name).cloned(),
                 product_code,
@@ -295,11 +308,8 @@ pub(super) fn report(path: &Path, bytes: &[u8], sha256: String) -> CardReport {
                         time.year, time.month, time.day, time.hour, time.minute
                     )
                 }),
-                notes: save
-                    .warnings
-                    .iter()
-                    .map(|warning| warning.message.clone())
-                    .collect(),
+                notes: save_notes,
+                repairable: wrong_records && health == CardHealth::Healthy && ecc_writable,
                 name,
             });
         }
@@ -324,6 +334,7 @@ pub(super) fn report(path: &Path, bytes: &[u8], sha256: String) -> CardReport {
                      exported."
                         .into(),
                 ],
+                repairable: false,
             });
         }
         let cluster_bytes =
@@ -405,6 +416,7 @@ pub(super) fn folder_report(path: &Path) -> Result<CardReport, CardError> {
             file_count: Some(file_count),
             modified: None,
             notes: Vec::new(),
+            repairable: false,
         });
     }
     saves.sort_by(|left, right| left.name.cmp(&right.name));
@@ -700,6 +712,235 @@ fn strip_spare(bytes: &[u8]) -> Result<Vec<u8>, CardError> {
         .collect())
 }
 
+/// The card file with `restored` (data only) as its data. For a card with
+/// ECC, pages whose data did not change are carried over exactly as they
+/// were, changed pages get a freshly computed code, and PCSX2's change marker
+/// is updated where one is provably there. (image, changed pages, marker
+/// updated)
+fn with_codes(
+    card_bytes: &[u8],
+    restored: Vec<u8>,
+    data_only: &[u8],
+    with_ecc: bool,
+) -> (Vec<u8>, usize, bool) {
+    let mut changed_pages = 0usize;
+    let mut marker_updated = false;
+    let mut marker = card_bytes
+        .get(PCSX2_MARKER_PAGE * RAW_PAGE..PCSX2_MARKER_PAGE * RAW_PAGE + PCSX2_MARKER_BYTES)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, u64::from_le_bytes);
+    let image = if with_ecc {
+        let mut image = Vec::with_capacity(card_bytes.len());
+        for (index, original_page) in card_bytes.chunks_exact(RAW_PAGE).enumerate() {
+            let new_data = &restored[index * PAGE..(index + 1) * PAGE];
+            if new_data == &original_page[..PAGE] {
+                image.extend_from_slice(original_page);
+            } else {
+                changed_pages += 1;
+                let mut spare = [0u8; SPARE];
+                ps2_memcard::ecc::fill_spare(new_data, &mut spare);
+                image.extend_from_slice(new_data);
+                image.extend_from_slice(&spare);
+                // PCSX2 folds every 8 bytes it writes into its marker; do the
+                // same for the pages written here, so PCSX2 sees a card that
+                // changed (and re-reads it after loading an older save state).
+                let written = &image[image.len() - RAW_PAGE..];
+                for word in written.chunks_exact(8) {
+                    marker ^= u64::from_le_bytes(word.try_into().unwrap_or([0; 8]));
+                }
+            }
+        }
+        // The marker is rewritten only where one is provably there. Anything
+        // else at that offset is kept as it is.
+        marker_updated = changed_pages > 0
+            && pcsx2_marker_present(
+                &card_bytes[PCSX2_MARKER_PAGE * RAW_PAGE..(PCSX2_MARKER_PAGE + 1) * RAW_PAGE],
+            );
+        let at = PCSX2_MARKER_PAGE * RAW_PAGE;
+        // Never over a second page the import itself changed.
+        marker_updated =
+            marker_updated && image[at..at + RAW_PAGE] == card_bytes[at..at + RAW_PAGE];
+        if marker_updated {
+            image[at..at + PCSX2_MARKER_BYTES].copy_from_slice(&marker.to_le_bytes());
+        }
+        image
+    } else {
+        changed_pages = restored
+            .chunks_exact(PAGE)
+            .zip(data_only.chunks_exact(PAGE))
+            .filter(|(new, old)| new != old)
+            .count();
+        restored
+    };
+    (image, changed_pages, marker_updated)
+}
+
+/// Shown on a save whose folder records games cannot use.
+const MISPLACED_NOTE: &str = "Games cannot find this save: its folder records were written \
+     wrongly when an older EmuWiz added it to the card. The save's files are intact. Repair \
+     rewrites only those records, after a verified backup, and can be undone.";
+
+/// Root-entry offsets of the save folders whose records games cannot use.
+fn misplaced_offsets(
+    bytes: &[u8],
+    geometry: &Ps2Geometry,
+    inventory: &Ps2MemoryCardInventory,
+) -> Vec<u64> {
+    ps2_misplaced_folder_slots(bytes, geometry, inventory)
+        .into_iter()
+        .filter_map(|slot| inventory.root_entries.get(slot))
+        .map(|entry| entry.raw_entry_offset)
+        .collect()
+}
+
+/// The card with the records of the save folder `save_name` rewritten as the
+/// console writes them, and the number of pages that changed. Refused unless
+/// the save is one games cannot find. Checked before it is returned: only
+/// pages of that folder's own directory change, every save (that one too)
+/// reads back with exactly the same files and bytes in both readers, and the
+/// save is no longer one games cannot find.
+pub(super) fn repaired_image(
+    card: &Path,
+    card_bytes: &[u8],
+    save_name: &str,
+) -> Result<(Vec<u8>, usize), CardError> {
+    let before = inspect_memory_card_bytes(card, card_bytes);
+    let (Some(geometry), Some(inventory)) = (&before.ps2_geometry, &before.ps2_inventory) else {
+        return Err(CardError::Unsupported(
+            "this is not a PS2 card EmuWiz can read".into(),
+        ));
+    };
+    if before.health != MemoryCardHealth::Healthy {
+        return Err(CardError::Refused(
+            "this card has problems EmuWiz will not work around, so it is not repaired".into(),
+        ));
+    }
+    let matching: Vec<_> = inventory
+        .save_directories
+        .iter()
+        .filter(|save| save.entry.display_name == save_name)
+        .collect();
+    let [save] = matching.as_slice() else {
+        return Err(CardError::Refused(format!(
+            "the card does not have exactly one save named {save_name:?}"
+        )));
+    };
+    let offset = save.entry.raw_entry_offset;
+    if !misplaced_offsets(card_bytes, geometry, inventory).contains(&offset) {
+        return Err(CardError::Refused(format!(
+            "the save {save_name:?} already has the records games use; nothing needs repairing"
+        )));
+    }
+    let with_ecc = geometry.representation == Ps2PageRepresentation::RawWithSpare;
+    if with_ecc {
+        let (matching, written) = ecc_agreement(card_bytes);
+        if matching != written {
+            return Err(CardError::Refused(format!(
+                "EmuWiz's error-correction codes do not reproduce the ones on this card \
+                 ({} of {written} written pages differ), so it will not write a copy of it",
+                written - matching
+            )));
+        }
+    }
+    let data_only = if with_ecc {
+        strip_spare(card_bytes)?
+    } else {
+        card_bytes.to_vec()
+    };
+    let working = inspect_memory_card_bytes(card, &data_only);
+    let (Some(work_geometry), Some(work_inventory)) =
+        (&working.ps2_geometry, &working.ps2_inventory)
+    else {
+        return Err(CardError::Refused(
+            "the card's data could not be read again".into(),
+        ));
+    };
+    let slot = work_inventory
+        .root_entries
+        .iter()
+        .position(|entry| entry.raw_entry_offset == offset)
+        .ok_or_else(|| {
+            CardError::Refused("the save's place on the card could not be found".into())
+        })?;
+    let mut repaired = data_only.clone();
+    ps2_rewrite_folder_records(&mut repaired, work_geometry, work_inventory, slot)
+        .map_err(|error| CardError::Refused(error.to_string()))?;
+
+    // Only pages of the folder's own directory may differ.
+    let folder = work_inventory
+        .save_directories
+        .iter()
+        .find(|candidate| candidate.entry.raw_entry_offset == offset);
+    let directory_clusters: Vec<u32> = folder
+        .map(|folder| {
+            folder
+                .chain_health
+                .clusters
+                .iter()
+                .map(|cluster| work_geometry.alloc_offset + cluster)
+                .collect()
+        })
+        .unwrap_or_default();
+    let pages_per_cluster = work_geometry.pages_per_cluster as usize;
+    let outside = repaired
+        .chunks_exact(PAGE)
+        .zip(data_only.chunks_exact(PAGE))
+        .enumerate()
+        .filter(|(_, (new, old))| new != old)
+        .any(|(page, _)| !directory_clusters.contains(&((page / pages_per_cluster) as u32)));
+    if outside || directory_clusters.is_empty() {
+        return Err(CardError::VerificationFailed(
+            "the repair would change more than the save folder's own records".into(),
+        ));
+    }
+    let (image, changed_pages, _) = with_codes(card_bytes, repaired, &data_only, with_ecc);
+
+    let after = inspect_memory_card_bytes(card, &image);
+    let (Some(after_geometry), Some(after_inventory)) = (&after.ps2_geometry, &after.ps2_inventory)
+    else {
+        return Err(CardError::VerificationFailed(
+            "the repaired card cannot be read".into(),
+        ));
+    };
+    if after.health != MemoryCardHealth::Healthy
+        || misplaced_offsets(&image, after_geometry, after_inventory).contains(&offset)
+    {
+        return Err(CardError::VerificationFailed(
+            "the repaired card does not read as repaired".into(),
+        ));
+    }
+    let library = |bytes: &[u8]| {
+        ps2_memcard::MemoryCard::parse(bytes)
+            .and_then(|card| card.saves())
+            .map(|saves| {
+                let mut listing: Contents = saves
+                    .iter()
+                    .map(|save| {
+                        let mut files: Vec<(String, Vec<u8>)> = save
+                            .files
+                            .iter()
+                            .map(|file| (file.name.clone(), file.data.clone()))
+                            .collect();
+                        files.sort();
+                        (save.name.clone(), files)
+                    })
+                    .collect();
+                listing.sort();
+                listing
+            })
+    };
+    let library_before =
+        library(card_bytes).map_err(|error| CardError::Refused(error.to_string()))?;
+    let library_after =
+        library(&image).map_err(|error| CardError::VerificationFailed(error.to_string()))?;
+    if library_before != library_after || own_listing(&before) != own_listing(&after) {
+        return Err(CardError::VerificationFailed(
+            "a save would not read back with exactly the same files after the repair".into(),
+        ));
+    }
+    Ok((image, changed_pages))
+}
+
 /// A copy of the card with the `.psu` save added.
 ///
 /// The filesystem change is computed by EmuWiz's existing restore code on a
@@ -776,55 +1017,8 @@ pub(super) fn import_into_copy(
         ));
     }
 
-    let mut changed_pages = 0usize;
-    let mut marker_updated = false;
-    let mut marker = card_bytes
-        .get(PCSX2_MARKER_PAGE * RAW_PAGE..PCSX2_MARKER_PAGE * RAW_PAGE + PCSX2_MARKER_BYTES)
-        .and_then(|bytes| bytes.try_into().ok())
-        .map_or(0, u64::from_le_bytes);
-    let image = if with_ecc {
-        let mut image = Vec::with_capacity(card_bytes.len());
-        for (index, original_page) in card_bytes.chunks_exact(RAW_PAGE).enumerate() {
-            let new_data = &restored[index * PAGE..(index + 1) * PAGE];
-            if new_data == &original_page[..PAGE] {
-                image.extend_from_slice(original_page);
-            } else {
-                changed_pages += 1;
-                let mut spare = [0u8; SPARE];
-                ps2_memcard::ecc::fill_spare(new_data, &mut spare);
-                image.extend_from_slice(new_data);
-                image.extend_from_slice(&spare);
-                // PCSX2 folds every 8 bytes it writes into its marker; do the
-                // same for the pages written here, so PCSX2 sees a card that
-                // changed (and re-reads it after loading an older save state).
-                let written = &image[image.len() - RAW_PAGE..];
-                for word in written.chunks_exact(8) {
-                    marker ^= u64::from_le_bytes(word.try_into().unwrap_or([0; 8]));
-                }
-            }
-        }
-        // The marker is rewritten only where one is provably there. Anything
-        // else at that offset is kept as it is.
-        marker_updated = changed_pages > 0
-            && pcsx2_marker_present(
-                &card_bytes[PCSX2_MARKER_PAGE * RAW_PAGE..(PCSX2_MARKER_PAGE + 1) * RAW_PAGE],
-            );
-        let at = PCSX2_MARKER_PAGE * RAW_PAGE;
-        // Never over a second page the import itself changed.
-        marker_updated =
-            marker_updated && image[at..at + RAW_PAGE] == card_bytes[at..at + RAW_PAGE];
-        if marker_updated {
-            image[at..at + PCSX2_MARKER_BYTES].copy_from_slice(&marker.to_le_bytes());
-        }
-        image
-    } else {
-        changed_pages = restored
-            .chunks_exact(PAGE)
-            .zip(data_only.chunks_exact(PAGE))
-            .filter(|(new, old)| new != old)
-            .count();
-        restored
-    };
+    let (image, changed_pages, marker_updated) =
+        with_codes(card_bytes, restored, &data_only, with_ecc);
 
     // The new card, read by both readers.
     let after = inspect_memory_card_bytes(new_card, &image);

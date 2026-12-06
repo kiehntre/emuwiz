@@ -97,20 +97,38 @@ pub(crate) fn lock_holder(locks: &str, device: (u32, u32), inode: u64) -> Option
 /// whenever that cannot be established. Reads the kernel's lock table and
 /// one local file's facts; nothing is opened or waited for.
 pub(crate) fn held_by_another_emuwiz(database: &std::path::Path) -> bool {
+    write_lock_holder(database).is_some_and(is_another_emuwiz)
+}
+
+/// The process holding a write lock on this library file, read off the
+/// kernel's lock table. `None` whenever that cannot be established.
+pub(crate) fn write_lock_holder(database: &std::path::Path) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
-    let Ok(facts) = std::fs::metadata(database) else {
-        return false;
-    };
+    let facts = std::fs::metadata(database).ok()?;
     let device = (libc::major(facts.dev()), libc::minor(facts.dev()));
-    let Ok(locks) = std::fs::read_to_string("/proc/locks") else {
-        return false;
-    };
-    let Some(holder) = lock_holder(&locks, device, facts.ino()) else {
-        return false;
-    };
-    let name = |process: &str| std::fs::read_to_string(format!("/proc/{process}/comm")).ok();
-    holder != std::process::id()
-        && name(&holder.to_string()).is_some_and(|theirs| Some(theirs) == name("self"))
+    let locks = std::fs::read_to_string("/proc/locks").ok()?;
+    lock_holder(&locks, device, facts.ino())
+}
+
+/// Whether `pid` is another process running the same program as this one
+/// (by its kernel process name). False for this process itself and for
+/// anything that cannot be read.
+pub(crate) fn is_another_emuwiz(pid: u32) -> bool {
+    pid != std::process::id()
+        && process_name(pid).is_some_and(|theirs| Some(theirs) == own_process_name())
+}
+
+/// The kernel's short name for a process (`/proc/<pid>/comm`), if readable.
+pub(crate) fn process_name(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|name| name.trim_end().to_string())
+}
+
+fn own_process_name() -> Option<String> {
+    std::fs::read_to_string("/proc/self/comm")
+        .ok()
+        .map(|name| name.trim_end().to_string())
 }
 
 /// Whether this text is already the plain message.
