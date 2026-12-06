@@ -222,7 +222,11 @@ impl State {
             let (sender, receiver) = mpsc::channel();
             self.receiver = Some(receiver);
             crate::gui_v2::backend::spawn_worker(move || {
-                let result = read_game(&game);
+                // Counted against the storage's reader budget; a game whose
+                // storage is not answering is not looked at.
+                let permit =
+                    crate::storage_gate::permit_waiting(&game.archive.absolute_path, 0).ok();
+                let result = read_game(&game, permit.is_some());
                 let _ = sender.send(result);
                 context.request_repaint();
             });
@@ -252,8 +256,17 @@ fn unavailable() -> Guidance {
 }
 
 /// Whether the file is there and still agrees with the scan's size/mtime.
+#[cfg(test)]
 pub(super) fn file_state(game: &Game) -> (Option<std::fs::Metadata>, bool) {
-    let metadata = std::fs::symlink_metadata(&game.archive.absolute_path).ok();
+    file_state_if(game, true)
+}
+
+/// `look`: false when the game's storage is not answering, and the file is
+/// then not looked at (it reads as not there now, never as changed).
+fn file_state_if(game: &Game, look: bool) -> (Option<std::fs::Metadata>, bool) {
+    let metadata = look
+        .then(|| std::fs::symlink_metadata(&game.archive.absolute_path).ok())
+        .flatten();
     let unchanged = metadata.as_ref().is_some_and(|m| {
         Some(m.len()) == game.archive.size_bytes
             && m.modified()
@@ -265,9 +278,9 @@ pub(super) fn file_state(game: &Game) -> (Option<std::fs::Metadata>, bool) {
     (metadata, unchanged)
 }
 
-fn read_game(game: &Game) -> Guidance {
+fn read_game(game: &Game, look: bool) -> Guidance {
     let result = (|| -> Result<_, String> {
-        let (metadata, unchanged) = file_state(game);
+        let (metadata, unchanged) = file_state_if(game, look);
         let database = Database::open_read_only(
             &archivefs_core::default_database_path().map_err(|e| e.to_string())?,
         )

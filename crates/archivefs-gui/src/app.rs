@@ -937,15 +937,21 @@ impl Drop for ArchiveFsApp {
         // from abandoning SQLite in the middle of a write transaction. This
         // cannot run for SIGKILL, power loss, or process abort; SQLite's
         // rollback journal remains the safety boundary for those cases.
+        //
+        // The window still exists while this runs, so a worker is waited for
+        // only briefly here. One that has not finished (a scan of storage
+        // that is slow or has stopped answering) is not abandoned: it is
+        // kept, and the process waits for it after the window has closed
+        // (`crate::shutdown::finish_before_exit`).
         if let DatabaseState::Loading { worker, .. } = &mut self.database_state
             && let Some(worker) = worker.take()
         {
-            let _ = worker.join();
+            crate::shutdown::join_within(worker, crate::shutdown::WINDOW_WAIT);
         }
         if let Some(mut action) = self.sources_ui.source_action.take()
             && let Some(worker) = action.worker.take()
         {
-            let _ = worker.join();
+            crate::shutdown::join_within(worker, crate::shutdown::WINDOW_WAIT);
         }
     }
 }
