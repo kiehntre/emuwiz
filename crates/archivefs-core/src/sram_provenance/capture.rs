@@ -247,13 +247,12 @@ impl Prepared {
         // A game reached through a library link is identified through the
         // library's own link roots (AUTODAT's scan_links), which this build
         // does not have yet: until then it is not tracked, and says so.
-        if fs::symlink_metadata(&command.selection.content_path)
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
+        let game_path = game_source(&command.selection);
+        if fs::symlink_metadata(game_path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err("Games reached through a library link are not tracked yet".into());
         }
         let report = crate::game_identity::inspect_catalogued_game_identity(
-            &command.selection.content_path,
+            game_path,
             Some(&command.selection.platform_id),
         );
         let game = report
@@ -265,7 +264,7 @@ impl Prepared {
             })
             .ok_or("Fresh verified cartridge bytes unavailable")?
             .clone();
-        let (file, rom) = game_object(&command.selection.content_path)?;
+        let (file, rom) = game_object(game_path)?;
         // The verified bytes are the file's own, or (S6) those of the one
         // ROM inside a ZIP, which RetroArch unpacks and hands to the core.
         let (cartridge, container) = match game.value.as_ref() {
@@ -939,6 +938,18 @@ const UNSUPPORTED_LAUNCH: &str = "Automatic SRAM observation is not supported fo
 /// Whether save observation exists for this launch at all (owner scope):
 /// see [`observation_applies`]. Everything else is unsupported, not failed.
 #[must_use]
+/// The game file tracking identifies: the library's ZIP when RetroArch is
+/// given EmuWiz's per-launch copy of its one ROM (a new temporary path every
+/// launch, removed at exit, so a record bound to it could never be matched
+/// again: C2 acceptance 2026-12-06, every zipped NES game), else the file
+/// RetroArch is given. Only a copy inside EmuWiz's own staging folder counts.
+pub(super) fn game_source(selection: &crate::launch::RetroArchCommandSelection) -> &Path {
+    match &selection.staged_from {
+        Some(zip) if crate::zip_cartridge_stage::is_staged_copy(&selection.content_path) => zip,
+        _ => &selection.content_path,
+    }
+}
+
 pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
     !OBSERVER.is_empty()
         && observation_applies(

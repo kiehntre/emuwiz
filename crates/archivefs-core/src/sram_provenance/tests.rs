@@ -2222,3 +2222,40 @@ fn a_core_linked_under_another_name_is_known_by_its_real_file() {
     fs::create_dir(&folder).unwrap();
     assert!(super::real_core(&folder).is_err());
 }
+
+/// C2 acceptance 2026-12-06: a zipped game is launched from EmuWiz's
+/// per-launch copy of its ROM; tracking identifies it by the library's ZIP,
+/// and only for a copy inside EmuWiz's own staging folder.
+#[test]
+fn a_zipped_game_played_from_a_launch_copy_is_identified_by_its_zip() {
+    use crate::emulator_environment::retroarch::{ProfileKind, ProfileRef, ProfileScope};
+    let staged = std::env::temp_dir()
+        .join(format!("{}test", crate::zip_cartridge_stage::STAGE_PREFIX))
+        .join("Game.nes");
+    let zip = PathBuf::from("/library/nes/Game.zip");
+    let selection =
+        |content: PathBuf, from: Option<PathBuf>| crate::launch::RetroArchCommandSelection {
+            profile: ProfileRef {
+                profile_kind: ProfileKind::Native,
+                scope: ProfileScope::User,
+            },
+            core_stem: "mesen".into(),
+            platform_id: "NES".into(),
+            core_library: PathBuf::from("/cores/mesen_libretro.so"),
+            content_path: content,
+            staged_from: from,
+        };
+    let from_copy = selection(staged.clone(), Some(zip.clone()));
+    assert_eq!(capture::game_source(&from_copy), zip.as_path());
+    // Not EmuWiz's staging folder: the file RetroArch is given.
+    let elsewhere = selection(PathBuf::from("/tmp/other/Game.nes"), Some(zip.clone()));
+    assert_eq!(
+        capture::game_source(&elsewhere),
+        Path::new("/tmp/other/Game.nes")
+    );
+    let loose = selection(PathBuf::from("/library/nes/Game.nes"), None);
+    assert_eq!(
+        capture::game_source(&loose),
+        Path::new("/library/nes/Game.nes")
+    );
+}

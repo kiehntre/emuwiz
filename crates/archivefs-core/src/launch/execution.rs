@@ -1955,6 +1955,7 @@ pub fn prepare_retroarch_launch_with_playlist(
                 environment,
                 playlist,
             )?;
+            command.selection.staged_from = Some(request.selected_content_path.clone());
             // A zipped Amiga game with several disks: every check above held
             // the boot disk; RetroArch is given the staged M3U beside it so
             // all of that game's disks (and only those) can be swapped in.
