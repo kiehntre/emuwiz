@@ -68,15 +68,37 @@ enum Slot {
 
 thread_local! {
     static SLOTS: RefCell<HashMap<PathBuf, Slot>> = RefCell::new(HashMap::new());
-    /// Rows whose last look on this thread was handed nothing yet.
-    static PENDING: RefCell<std::collections::HashSet<PathBuf>> =
-        RefCell::new(std::collections::HashSet::new());
 }
 
-/// Whether the last look at `path` on this thread was handed nothing yet:
-/// a Play that needs the answer waits for it instead of being refused.
+/// Whether a worker is out for `path` and nothing is held for it yet: a
+/// Play that needs the answer waits for it instead of being refused. Asks
+/// nothing; a row no longer being looked at is never pending.
 pub(crate) fn pending(path: &Path) -> bool {
-    PENDING.with(|pending| pending.borrow().contains(path))
+    SLOTS.with(|slots| matches!(slots.borrow().get(path), Some(Slot::Asking(None, _))))
+}
+
+/// Launch routes whose request reads the row's link answer.
+const ROUTES: &[&str] = &[
+    "scummvm", "rpcs3", "xenia", "openmsx", "melonds", "desmume", "sameboy", "rmg", "snes9x",
+    "stella", "flycast",
+];
+
+/// For drawing a game's card: asks for the row answer its launch route
+/// needs (so it is held by the time Play is pressed) and says whether it is
+/// held. `true` for a route that needs none.
+pub(crate) fn ready_for(candidate: &archivefs_core::launch::LaunchCandidate) -> bool {
+    let archivefs_core::launch::LaunchTarget::Standalone { adapter_id, .. } = &candidate.target
+    else {
+        return true;
+    };
+    if !ROUTES.contains(adapter_id) {
+        return true;
+    }
+    candidate
+        .content
+        .resolved_path
+        .as_deref()
+        .is_none_or(|path| row_link(path).is_some())
 }
 
 /// The window an answer asks for a new frame.
@@ -102,19 +124,7 @@ pub(crate) fn row_link_with(path: &Path, reader: fn(&Path) -> RowLink) -> Option
     if crate::storage_gate::may_wait() {
         return Some(Arc::new(reader(path)));
     }
-    let answer = held_or_ask(path, reader);
-    PENDING.with(|pending| {
-        let mut pending = pending.borrow_mut();
-        if answer.is_none() {
-            if pending.len() >= REMEMBERED {
-                pending.clear();
-            }
-            pending.insert(path.to_path_buf());
-        } else {
-            pending.remove(path);
-        }
-    });
-    answer
+    held_or_ask(path, reader)
 }
 
 fn held_or_ask(path: &Path, reader: fn(&Path) -> RowLink) -> Option<Arc<RowLink>> {

@@ -2111,6 +2111,19 @@ impl NativeWorkflows {
         use launch_readiness_summary::ReadinessPresentationState::{Ready, ReadyWithWarnings};
         use launch_readiness_summary::route_truth::{Answer, apply, apply_pending};
         if matches!(summary.status, Ready | ReadyWithWarnings) {
+            // The row's link answer Play's request needs is worked out off
+            // this thread; until it is held here, the card says Checking.
+            if let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = input
+                && let Some(candidate) = launch_readiness_summary::selected_candidate(plan)
+                    .or_else(|| plan.candidates.first())
+                && !launch_readiness_page::row_link::ready_for(candidate)
+            {
+                apply_pending(summary);
+                if let Some(context) = repaint {
+                    context.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                return;
+            }
             let mut cache = self.route_truth.borrow_mut();
             let answer = match repaint {
                 Some(context) => cache.poll(game_id, path, input, Some(context)),
