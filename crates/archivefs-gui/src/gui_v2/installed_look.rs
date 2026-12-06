@@ -9,7 +9,9 @@
 //! not answered by then counts as "could not be read": every entry the
 //! Library already knows stays, marked "could not be checked". While a look
 //! is still running (stuck), no second one is started, so repeated loads
-//! never pile up stuck readers.
+//! never pile up stuck readers. Each game folder is read under a permit of
+//! the shared storage watch (`crate::storage_gate`): a folder on storage it
+//! knows is not answering is not read at all.
 
 use archivefs_core::Database;
 use archivefs_core::launch::installed_game::{InstalledFolderReport, InstallerKind};
@@ -73,7 +75,15 @@ pub(super) fn sync_installed_games(path: &Path) {
         return;
     };
     let reports = bounded_look(&LOOKING, PATIENCE, move || {
-        archivefs_core::launch::rpcs3_installed::scan_rpcs3_installed(&roots)
+        // Each game folder is read under a permit of the one shared reader
+        // budget; one on storage that is not answering is not read at all
+        // (could not be listed, so its known entries stay).
+        let admit = |folder: &Path| {
+            crate::storage_gate::permit_waiting(folder, 0)
+                .ok()
+                .map(|permit| Box::new(permit) as Box<dyn std::any::Any>)
+        };
+        archivefs_core::launch::rpcs3_installed::scan_rpcs3_installed_gated(&roots, &admit)
             .profiles
             .iter()
             .filter_map(|profile| {

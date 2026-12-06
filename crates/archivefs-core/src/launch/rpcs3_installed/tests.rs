@@ -606,6 +606,44 @@ fn a_profile_without_a_usable_rpcs3_is_still_listed_but_offers_nothing_to_start(
     );
 }
 
+#[test]
+fn a_game_folder_whose_storage_is_not_answering_is_not_read_and_counts_as_not_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let profile = home.join(".config/rpcs3");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join("config.yml"), b"Core:\n").unwrap();
+    install(
+        &profile.join("dev_hdd0"),
+        "NPEB00747",
+        "NPEB00747",
+        "A Game",
+        "HG",
+        true,
+    );
+    let asked = std::cell::RefCell::new(Vec::new());
+    let refuse = |folder: &Path| {
+        asked.borrow_mut().push(folder.to_path_buf());
+        None
+    };
+    let scan = scan_rpcs3_installed_gated(&roots(&home), &refuse);
+    assert_eq!(asked.borrow().as_slice(), [profile.join("dev_hdd0/game")]);
+    assert_eq!(scan.profiles.len(), 1);
+    let found = &scan.profiles[0];
+    assert!(!found.inventory.listed, "a refused folder was read");
+    assert!(found.inventory.titles.is_empty());
+    let report = found
+        .inventory
+        .library_report(found.dev_hdd0.as_deref().unwrap());
+    // Not listed: the Library keeps what it knew, as could not be checked.
+    assert!(!report.listed);
+    assert!(found.note.as_deref().unwrap().contains("not answering"));
+    // Admitted, the same folder is read as before.
+    let scan = scan_rpcs3_installed_gated(&roots(&home), &|_| Some(Box::new(())));
+    assert!(scan.profiles[0].inventory.listed);
+    assert_eq!(scan.profiles[0].inventory.titles.len(), 1);
+}
+
 /// Every path under `root` with its kind, size and modification time.
 fn snapshot(root: &Path) -> Vec<(PathBuf, bool, u64, std::time::SystemTime)> {
     let mut out = Vec::new();

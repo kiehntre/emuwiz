@@ -522,6 +522,18 @@ impl Rpcs3InstalledScan {
 /// entries that share one `dev_hdd0` (a native RPCS3 and an AppImage using
 /// the same folder) are listed once, with the RPCS3 that can be started.
 pub fn scan_rpcs3_installed(roots: &Rpcs3ProfileDiscoveryRoots) -> Rpcs3InstalledScan {
+    scan_rpcs3_installed_gated(roots, &|_| Some(Box::new(())))
+}
+
+/// [`scan_rpcs3_installed`], asking `admit` before each game folder is
+/// listed. `admit` hands back something to hold while that folder is read
+/// (a reader permit counted against the storage's budget), or `None` when
+/// the folder's storage is not answering: that folder is then not read at
+/// all and its inventory says it could not be listed.
+pub fn scan_rpcs3_installed_gated(
+    roots: &Rpcs3ProfileDiscoveryRoots,
+    admit: &dyn Fn(&Path) -> Option<Box<dyn std::any::Any>>,
+) -> Rpcs3InstalledScan {
     let mut scan = Rpcs3InstalledScan::default();
     for profile in discover_rpcs3_profiles(roots).profiles {
         if !profile.eligible {
@@ -547,10 +559,17 @@ pub fn scan_rpcs3_installed(roots: &Rpcs3ProfileDiscoveryRoots) -> Rpcs3Installe
             }
             continue;
         }
-        let inventory = dev_hdd0
-            .as_deref()
-            .map(installed_ps3_titles)
-            .unwrap_or_default();
+        let mut note = note;
+        let inventory = match dev_hdd0.as_deref() {
+            Some(dev_hdd0) => match admit(&dev_hdd0.join("game")) {
+                Some(_reading) => installed_ps3_titles(dev_hdd0),
+                None => {
+                    note = Some("its storage is not answering, so it was not read".into());
+                    Ps3InstalledInventory::default()
+                }
+            },
+            None => Ps3InstalledInventory::default(),
+        };
         scan.profiles.push(Rpcs3InstalledProfile {
             profile_id: profile.profile_id,
             installation: profile.installation_type,
