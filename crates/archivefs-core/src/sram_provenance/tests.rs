@@ -2331,7 +2331,7 @@ fn two_launches_from_fresh_copies_of_one_zip_record_the_same_game() {
             content_path: copy,
             staged_from: Some(zip.clone()),
         };
-        capture::cartridge_of(&selection, &inspect)
+        capture::cartridge_of(&selection, inspect)
             .map(|(cartridge, container, _, _)| (cartridge, container))
     };
     let first = launch(&rom).unwrap();
@@ -2356,7 +2356,7 @@ fn two_launches_from_fresh_copies_of_one_zip_record_the_same_game() {
         content_path: zip.clone(),
         staged_from: None,
     };
-    let (cartridge, container, _, _) = capture::cartridge_of(&with_cheats, &inspect).unwrap();
+    let (cartridge, container, _, _) = capture::cartridge_of(&with_cheats, inspect).unwrap();
     assert_eq!((cartridge, container), first, "cheats and plain Play agree");
     let (cartridge, container) = first;
     assert_eq!(cartridge.path, zip);
