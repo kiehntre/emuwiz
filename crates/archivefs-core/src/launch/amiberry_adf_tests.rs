@@ -906,13 +906,9 @@ fn a_disk_below_a_folder_link_is_reviewed_for_a_flatpak_amiberry() {
     f.flatpak_program();
     let (row, real) = behind_a_folder_link(&f.lab);
 
-    let reviewed = select_amiberry_adf_profile(
-        &identity(),
-        &row,
-        &f.installation(vec![profile]),
-        &f.roots,
-    )
-    .unwrap();
+    let reviewed =
+        select_amiberry_adf_profile(&identity(), &row, &f.installation(vec![profile]), &f.roots)
+            .unwrap();
 
     assert_eq!(reviewed.request.selected_content, row);
     assert_eq!(reviewed.request.content_identity, identity_of(&real));

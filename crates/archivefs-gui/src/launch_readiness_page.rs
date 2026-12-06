@@ -8187,7 +8187,7 @@ mod scummvm_tests;
 fn linked_or_plain_content_identity(
     path: &std::path::Path,
 ) -> Option<archivefs_core::launch::process_spawn::CapturedFileIdentity> {
-    row_link::row_link(path)?.identity.clone()
+    row_link::row_link(path)?.identity
 }
 
 #[cfg(test)]
