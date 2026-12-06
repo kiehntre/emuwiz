@@ -14,6 +14,7 @@ pub(super) fn media_kind_label(storage_name: &str) -> &'static str {
         Some(ArchiveKind::DirectGameImage) => "Game image",
         Some(ArchiveKind::ArcadeSetDirectory) => "Arcade set",
         Some(ArchiveKind::ScummVmDirectory) => "ScummVM game folder",
+        Some(ArchiveKind::GameDirectory) => "Game folder",
         Some(ArchiveKind::PreservationRecording) => "Spectrum gameplay recording",
         None if storage_name.eq_ignore_ascii_case("iso") => "Game image",
         None => "Media",
@@ -500,6 +501,9 @@ pub(super) struct Library {
     pub verification: VerificationCounts,
     /// Informational scan detail (archive mounts read), not a warning.
     pub scan_note: Option<String>,
+    /// Set when the scan that produced this load was stopped (Stop or
+    /// Pause): where a resumed scan carries on from.
+    pub scan_stopped_at: Option<archivefs_core::ScanStoppedAt>,
     /// Superseded rows, preserved for provenance and Advanced details.
     pub historical: Vec<Game>,
     pub historical_links: HashMap<i64, HistoricalLink>,

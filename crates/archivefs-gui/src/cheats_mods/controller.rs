@@ -847,7 +847,12 @@ impl ArchiveFsApp {
         workflow.preview_request = None;
         workflow.preview = CheatStepResource::NotLoaded;
         thread::spawn(move || {
-            let report = inspect_catalogued_game_identity(&path, platform.as_deref());
+            // Read through a library link where the game is one (local
+            // use; the online providers are guarded separately).
+            let report = archivefs_core::game_identity::inspect_library_game_identity(
+                &path,
+                platform.as_deref(),
+            );
             let _ = sender.send(Ok((worker_request, report)));
             context.request_repaint();
         });
@@ -1115,6 +1120,22 @@ impl ArchiveFsApp {
         let Some(workflow) = self.cheat_workflow.as_ref() else {
             return;
         };
+        // Nothing about a game whose real file is outside the game folders
+        // (reached through a link) is sent to an online cheat provider.
+        if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.dolphin_provider, CheatStepResource::Failed(_))
+            {
+                workflow.dolphin_provider = CheatStepResource::Failed(reason);
+            }
+            return;
+        }
         if workflow.adapter != CheatEmulatorAdapter::Dolphin
             || !platform_is_gamecube(workflow.platform.as_deref())
             || matches!(workflow.dolphin_provider, CheatStepResource::Loading { .. })
@@ -1542,6 +1563,22 @@ impl ArchiveFsApp {
         let Some(workflow) = self.cheat_workflow.as_ref() else {
             return;
         };
+        // Nothing about a game whose real file is outside the game folders
+        // (reached through a link) is sent to an online cheat provider.
+        if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.xenia_provider, CheatStepResource::Failed(_))
+            {
+                workflow.xenia_provider = CheatStepResource::Failed(reason);
+            }
+            return;
+        }
         if workflow.adapter != CheatEmulatorAdapter::Xenia
             || matches!(workflow.xenia_provider, CheatStepResource::Loading { .. })
         {
@@ -2847,7 +2884,10 @@ impl ArchiveFsApp {
         ));
         thread::spawn(move || {
             if let Some((path, platform, expected_digest)) = loose_identity {
-                let current = inspect_catalogued_game_identity(&path, platform.as_deref());
+                let current = archivefs_core::game_identity::inspect_library_game_identity(
+                    &path,
+                    platform.as_deref(),
+                );
                 if current.verified_loose_rom_sha256() != Some(expected_digest.as_str()) {
                     let _ = sender.send(Err(
                         "Loose ROM changed after preview; the approved plan was rejected before writing."
@@ -2975,6 +3015,22 @@ impl ArchiveFsApp {
         let Some(workflow) = self.cheat_workflow.as_ref() else {
             return;
         };
+        // Nothing about a game whose real file is outside the game folders
+        // (reached through a link) is sent to an online cheat provider.
+        if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.pcsx2_gamehacking, CheatStepResource::Failed(_))
+            {
+                workflow.pcsx2_gamehacking = CheatStepResource::Failed(reason);
+            }
+            return;
+        }
         if workflow.adapter != CheatEmulatorAdapter::Pcsx2
             || matches!(
                 workflow.pcsx2_gamehacking,
@@ -3058,6 +3114,22 @@ impl ArchiveFsApp {
         let Some(workflow) = self.cheat_workflow.as_ref() else {
             return;
         };
+        // Nothing about a game whose real file is outside the game folders
+        // (reached through a link) is sent to an online cheat provider.
+        if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.pcsx2_gamehacking, CheatStepResource::Failed(_))
+            {
+                workflow.pcsx2_gamehacking = CheatStepResource::Failed(reason);
+            }
+            return;
+        }
         let Some(identity) = pcsx2_identity_for_workflow(workflow) else {
             return;
         };
@@ -3177,6 +3249,22 @@ impl ArchiveFsApp {
         let Some(workflow) = self.cheat_workflow.as_ref() else {
             return;
         };
+        // Nothing about a game whose real file is outside the game folders
+        // (reached through a link) is sent to an online cheat provider.
+        if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.gamecube_gamehacking, CheatStepResource::Failed(_))
+            {
+                workflow.gamecube_gamehacking = CheatStepResource::Failed(reason);
+            }
+            return;
+        }
         let is_wii = workflow.platform.as_deref() == Some("Wii");
         if workflow.adapter != CheatEmulatorAdapter::Dolphin
             || (!is_wii && workflow.platform.as_deref() != Some("GameCube"))
@@ -3343,6 +3431,22 @@ impl ArchiveFsApp {
         let Some(workflow) = self.cheat_workflow.as_ref() else {
             return;
         };
+        // Nothing about a game whose real file is outside the game folders
+        // (reached through a link) is sent to an online cheat provider.
+        if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.gamecube_gamehacking, CheatStepResource::Failed(_))
+            {
+                workflow.gamecube_gamehacking = CheatStepResource::Failed(reason);
+            }
+            return;
+        }
         if workflow.platform.as_deref() == Some("Wii") {
             self.confirm_wii_gamehacking_match(context, game_id);
             return;
@@ -3415,6 +3519,22 @@ impl ArchiveFsApp {
         let Some(workflow) = self.cheat_workflow.as_ref() else {
             return;
         };
+        // Nothing about a game whose real file is outside the game folders
+        // (reached through a link) is sent to an online cheat provider.
+        if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet, or the storage did not answer: nothing is
+            // started or marked, and it is asked again on the next frame
+            // or click. Otherwise the refusal says its own reason.
+            let Some(reason) = cheat_online_refusal(workflow) else {
+                return;
+            };
+            if let Some(workflow) = self.cheat_workflow.as_mut()
+                && !matches!(workflow.gamecube_gamehacking, CheatStepResource::Failed(_))
+            {
+                workflow.gamecube_gamehacking = CheatStepResource::Failed(reason);
+            }
+            return;
+        }
         let Some(identity) = wii_identity_for_workflow(workflow) else {
             return;
         };

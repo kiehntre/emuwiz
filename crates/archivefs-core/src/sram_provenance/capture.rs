@@ -244,47 +244,10 @@ impl Prepared {
             true,
         )?;
         let launch_config = launch_settings(&command.arguments, &scope, cheats)?;
-        // A game reached through a library link is identified through the
-        // library's own link roots (AUTODAT's scan_links), which this build
-        // does not have yet: until then it is not tracked, and says so.
-        if fs::symlink_metadata(&command.selection.content_path)
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return Err("Games reached through a library link are not tracked yet".into());
-        }
-        let report = crate::game_identity::inspect_catalogued_game_identity(
-            &command.selection.content_path,
-            Some(&command.selection.platform_id),
-        );
-        let game = report
-            .evidence
-            .iter()
-            .find(|e| {
-                e.kind == crate::game_identity::IdentityKind::LooseRomSha256
-                    && e.status == crate::game_identity::IdentityStatus::Verified
-            })
-            .ok_or("Fresh verified cartridge bytes unavailable")?
-            .clone();
-        let (file, rom) = game_object(&command.selection.content_path)?;
-        // The verified bytes are the file's own, or (S6) those of the one
-        // ROM inside a ZIP, which RetroArch unpacks and hands to the core.
-        let (cartridge, container) = match game.value.as_ref() {
-            Some(verified) if *verified == file.sha256 => (file, None),
-            Some(verified)
-                if report.format
-                    == crate::game_identity::IdentityImageFormat::ZipContainingCartridgeRom
-                    && game.provenance.member_path.is_some() =>
-            {
-                (
-                    Object {
-                        sha256: verified.clone(),
-                        ..file.clone()
-                    },
-                    Some(file),
-                )
-            }
-            _ => return Err("Cartridge changed during observation preparation".into()),
-        };
+        let (cartridge, container, game, rom) = cartridge_of(
+            &command.selection,
+            crate::game_identity::inspect_library_game_identity,
+        )?;
         if cheats.is_some_and(|a| !a.game_sha256.eq_ignore_ascii_case(&cartridge.sha256)) {
             return Err("The cheat run's attestation names another game".into());
         }
@@ -935,6 +898,84 @@ pub(super) fn cheat_tracking(
 
 /// Why observation does not apply to a launch at all, as opposed to failing.
 const UNSUPPORTED_LAUNCH: &str = "Automatic SRAM observation is not supported for this launch";
+
+/// The game a launch plays, as tracking records it: the verified bytes of
+/// the file tracking identifies ([`game_source`]): the file's own, or (S6)
+/// the one ROM's inside a ZIP, with the ZIP as `container`. Also the file,
+/// held open for the session. `inspect` is the catalogue's identity check.
+pub(super) fn cartridge_of(
+    selection: &crate::launch::RetroArchCommandSelection,
+    inspect: impl Fn(&Path, Option<&str>) -> crate::game_identity::GameIdentityReport,
+) -> Result<
+    (
+        Object,
+        Option<Object>,
+        crate::game_identity::IdentityEvidence,
+        File,
+    ),
+    String,
+> {
+    let game_path = game_source(selection);
+    // A game reached through a library link is identified through the
+    // library's own link roots (AUTODAT's scan_links), which this build
+    // does not have yet: until then it is not tracked, and says so.
+    if fs::symlink_metadata(game_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("Games reached through a library link are not tracked yet".into());
+    }
+    let report = inspect(game_path, Some(&selection.platform_id));
+    let game = report
+        .evidence
+        .iter()
+        .find(|e| {
+            e.kind == crate::game_identity::IdentityKind::LooseRomSha256
+                && e.status == crate::game_identity::IdentityStatus::Verified
+        })
+        .ok_or("Fresh verified cartridge bytes unavailable")?
+        .clone();
+    let (file, rom) = game_object(game_path)?;
+    // The verified bytes are the file's own, or (S6) those of the one
+    // ROM inside a ZIP, which RetroArch (or EmuWiz's per-launch copy)
+    // hands to the core.
+    let (cartridge, container) = match game.value.as_ref() {
+        Some(verified) if *verified == file.sha256 => (file, None),
+        Some(verified)
+            if report.format
+                == crate::game_identity::IdentityImageFormat::ZipContainingCartridgeRom
+                && game.provenance.member_path.is_some() =>
+        {
+            (
+                Object {
+                    sha256: verified.clone(),
+                    ..file.clone()
+                },
+                Some(file),
+            )
+        }
+        _ => return Err("Cartridge changed during observation preparation".into()),
+    };
+    // Played from EmuWiz's per-launch copy: RetroArch plays the copy, so its
+    // bytes must be the verified ROM's, or the save would be recorded against
+    // a game that was not played (a ZIP replaced after staging).
+    if game_path != selection.content_path.as_path() {
+        let (played, _) = object(&selection.content_path)?;
+        if !played.sha256.eq_ignore_ascii_case(&cartridge.sha256) {
+            return Err("The game copy RetroArch plays is not the verified game".into());
+        }
+    }
+    Ok((cartridge, container, game, rom))
+}
+
+/// The game file tracking identifies: the library's ZIP when RetroArch is
+/// given EmuWiz's per-launch copy of its one ROM (a new temporary path every
+/// launch, removed at exit, so a record bound to it could never be matched
+/// again: C2 acceptance 2026-12-06, every zipped NES game), else the file
+/// RetroArch is given. Only a copy inside EmuWiz's own staging folder counts.
+pub(super) fn game_source(selection: &crate::launch::RetroArchCommandSelection) -> &Path {
+    match &selection.staged_from {
+        Some(zip) if crate::zip_cartridge_stage::is_staged_copy(&selection.content_path) => zip,
+        _ => &selection.content_path,
+    }
+}
 
 /// Whether save observation exists for this launch at all (owner scope):
 /// see [`observation_applies`]. Everything else is unsupported, not failed.

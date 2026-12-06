@@ -643,6 +643,7 @@ pub(super) fn spawn_test_process(executable: &str, arguments: &[&str]) -> Launch
             platform_id: "PSX".to_string(),
             core_library: PathBuf::from("/does/not/matter/core.so"),
             content_path: PathBuf::from("/library/Game.bin"),
+            staged_from: None,
         },
     };
     // Executing a just-written fixture can race other test threads' forks

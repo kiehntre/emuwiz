@@ -615,17 +615,22 @@ pub(super) fn real_core(path: &Path) -> Result<PathBuf, String> {
 }
 
 /// The core's identity for [`capture::TRACKED`]: its real file's name
-/// without `_libretro.so`; the launch's own name when it cannot be read.
+/// without `_libretro.so` (a file not named like a core keeps its whole
+/// name, so it matches no row); the launch's own name only when the real
+/// file cannot be found at all.
 pub(super) fn core_identity(library: &Path, launch_stem: &str) -> String {
-    real_core(library)
-        .ok()
-        .and_then(|real| {
-            real.file_name()?
-                .to_str()?
-                .strip_suffix("_libretro.so")
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| launch_stem.to_string())
+    match real_core(library) {
+        Ok(real) => {
+            let name = real
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            name.strip_suffix("_libretro.so")
+                .unwrap_or(name)
+                .to_string()
+        }
+        Err(_) => launch_stem.to_string(),
+    }
 }
 
 /// A recorded save as it applies to the file now: unchanged, or exactly the

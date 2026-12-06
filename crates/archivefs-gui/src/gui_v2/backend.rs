@@ -142,6 +142,12 @@ pub(super) enum Command {
     },
     Load {
         scan: bool,
+        /// The scan job's Activity cancel flag: the scan stops between
+        /// sources (and between arcade sets), keeping what is finished.
+        cancel: Arc<AtomicBool>,
+        /// Carry on a stopped scan from here (Resume) instead of scanning
+        /// every source. Only used with `scan`.
+        resume: Option<archivefs_core::ScanStoppedAt>,
     },
     EnvironmentCheck,
     LoadRommLibrary,
@@ -290,6 +296,7 @@ pub(super) enum Command {
         state: Box<PlayingLibraryPageState>,
         generation: u64,
         kind: super::PlayingLibraryJobKind,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
     },
     CanonicalOrganisation {
         state: Box<crate::rom_organisation_page::RomOrganisationPageState>,
@@ -906,13 +913,29 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 snapshot,
             })
         }
-        Command::Load { scan } => {
+        Command::Load {
+            scan,
+            cancel,
+            resume,
+        } => {
             let mut scan_note = None;
+            let mut scan_stopped_at = None;
             let scan_warning = if scan {
-                let summary = archivefs_core::scan_all_enabled_sources_default()
-                    .map_err(|error| error.to_string())?;
-                scan_note = scan_mount_note(&summary);
-                scan_warning_text(&summary)
+                let mut send = |progress| {
+                    let _ = answers.send(Event::Progress { id, progress });
+                };
+                let mut control = archivefs_core::ScanControl::new(&cancel, &mut send);
+                let summary = match &resume {
+                    Some(from) => archivefs_core::resume_scan_controlled(from, &mut control),
+                    None => {
+                        archivefs_core::scan_all_enabled_sources_controlled(&mut control).map(Some)
+                    }
+                }
+                .map_err(|error| error.to_string())?;
+                scan_stopped_at = control.stopped_at.take();
+                let note = summary.as_ref().and_then(scan_mount_note);
+                scan_note = note;
+                summary.as_ref().and_then(scan_warning_text)
             } else {
                 None
             };
@@ -924,6 +947,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             library.sources = sources;
             library.scan_warning = scan_warning;
             library.scan_note = scan_note;
+            library.scan_stopped_at = scan_stopped_at;
             Ok(Payload::Library(Arc::new(library)))
         }
         Command::Filter {
@@ -970,6 +994,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                         Some(
                             archivefs_core::ArchiveKind::ArcadeSetDirectory
                                 | archivefs_core::ArchiveKind::ScummVmDirectory
+                                | archivefs_core::ArchiveKind::GameDirectory
                         )
                     ) && game.archive.absolute_path.is_dir());
                 let status = if !is_present {
@@ -1213,8 +1238,11 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             mut state,
             generation,
             kind,
+            cancel,
         } => {
             match kind {
+                super::PlayingLibraryJobKind::PrepareUndoPreview => state
+                    .prepare_undo_preview(crate::playing_library_page::game_file_reader(), &cancel),
                 super::PlayingLibraryJobKind::PreviewRomm => state.preview_romm(),
                 super::PlayingLibraryJobKind::ApplyRomm => state.confirm_romm_apply(),
                 super::PlayingLibraryJobKind::PreviewRetroDeck => state.preview_retrodeck(),

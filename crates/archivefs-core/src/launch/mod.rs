@@ -141,6 +141,7 @@ pub mod save_disk;
 pub use multidisc_launch::{MultiDiscLaunch, MultiDiscPlaylist, plan_multidisc_launch};
 #[cfg(target_os = "linux")]
 pub mod libretro_probe;
+pub mod linked_media;
 pub mod melonds_command;
 pub mod melonds_execution;
 pub mod mesen_command;

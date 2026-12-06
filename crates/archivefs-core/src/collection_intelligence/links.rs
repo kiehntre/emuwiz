@@ -109,6 +109,7 @@ pub fn audit_links(inventory: &Inventory, cancel: &AtomicBool) -> (Vec<LinkFindi
             deepest_existing_ancestor: None,
             found: None,
             found_inode: None,
+            found_device: None,
             evidence: Vec::new(),
         };
         let (failure, looped) = match fs::metadata(&entry.path) {
@@ -236,6 +237,7 @@ pub fn audit_links(inventory: &Inventory, cancel: &AtomicBool) -> (Vec<LinkFindi
                 ),
             });
             finding.found_inode = Some(metadata.ino());
+            finding.found_device = Some(metadata.dev());
             finding.found = Some(path);
         } else {
             let named = resolved
@@ -249,6 +251,7 @@ pub fn audit_links(inventory: &Inventory, cancel: &AtomicBool) -> (Vec<LinkFindi
                     finding.grade = LinkGrade::PlausibleCandidate;
                     finding.found = Some(one.path.clone());
                     finding.found_inode = Some(one.inode);
+                    finding.found_device = Some(one.device);
                     finding.evidence.push(
                         "one file in the library has the same name; nothing else is known about the target".into(),
                     );
