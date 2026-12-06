@@ -235,6 +235,63 @@ pub fn repaired_backup(
     Ok(backup)
 }
 
+/// Removes a repaired copy that was made for a repair that did not happen (the
+/// restore was refused, the preview failed, or the person said no), so it does
+/// not sit among the backups unused. Returns whether it was removed.
+///
+/// Only that kind of copy goes: one with a repair record, made by
+/// [`repaired_backup`] (its name says `-repaired-`), directly in `backup_root`,
+/// and still reading back as exactly what its record says. A copy that a
+/// change journal names (a repair that was applied, or one that was cut short
+/// and may need recovery) is kept, and so is every ordinary backup.
+pub fn discard_unused_repair(
+    backup: &CardBackup,
+    backup_root: &Path,
+    journal_dir: &Path,
+) -> Result<bool, CardError> {
+    if backup.repair.is_none() {
+        return Ok(false);
+    }
+    let file = &backup.backup_file;
+    let in_root = file
+        .parent()
+        .zip(fs::canonicalize(backup_root).ok())
+        .is_some_and(|(parent, root)| fs::canonicalize(parent).is_ok_and(|parent| parent == root));
+    let named = file
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains("-repaired-"));
+    if !in_root || !named {
+        return Ok(false);
+    }
+    let is_ours = fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file())
+        && read_card_bytes(file).is_ok_and(|bytes| sha256_hex(&bytes) == backup.sha256);
+    if !is_ours {
+        return Ok(false);
+    }
+    // Any journal that names the copy decides: it is evidence or recovery.
+    let needle = file.as_os_str().as_encoded_bytes();
+    match fs::read_dir(journal_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry
+                    .map_err(|error| io_error("cannot read", journal_dir, error))?
+                    .path();
+                let bytes =
+                    fs::read(&path).map_err(|error| io_error("cannot read", &path, error))?;
+                if bytes.windows(needle.len()).any(|window| window == needle) {
+                    return Ok(false);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error("cannot read", journal_dir, error)),
+    }
+    fs::remove_file(backup.record_file())
+        .map_err(|error| io_error("cannot remove", &backup.record_file(), error))?;
+    fs::remove_file(file).map_err(|error| io_error("cannot remove", file, error))?;
+    Ok(true)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceState {

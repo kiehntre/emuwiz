@@ -1,7 +1,9 @@
 //! Whole-card restore. Every card, backup and journal is a synthetic file in
 //! a temporary folder.
 
-use super::backup::{CardBackup, SourceStorage, backup_card, list_backups, repaired_backup};
+use super::backup::{
+    CardBackup, SourceStorage, backup_card, discard_unused_repair, list_backups, repaired_backup,
+};
 use super::restore::{
     Places, RestorePreview, preview, recover, restore_hooked, restore_with, undo_with,
 };
@@ -1431,4 +1433,64 @@ fn a_ps2_save_with_console_records_is_not_offered_for_repair() {
     let refused = repaired_backup(&world.card, "BESLES-50009GAME", &world.places.backups);
     assert!(refused.is_err());
     assert_eq!(fs::read(&world.card).unwrap(), before);
+}
+
+/// A repair that is refused (an emulator is running) leaves no repaired copy
+/// among the backups, however often it is tried; the ordinary backup stays, and
+/// a repair that was applied keeps its copy, which its journal names.
+#[test]
+fn refused_repairs_leave_no_stray_backups_and_an_applied_one_keeps_its_copy() {
+    const SAVE: &str = "BESLES-50009GAME";
+    let faulty = ps2_card_with_misplaced_records(SAVE);
+    let world = World::new(faulty.clone(), faulty.clone());
+    let names = |world: &World| -> Vec<String> {
+        let mut found: Vec<String> = fs::read_dir(&world.places.backups)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+        found
+    };
+    let genuine = names(&world);
+    assert_eq!(genuine.len(), 2, "the backup and its record: {genuine:?}");
+
+    for _ in 0..3 {
+        let repaired = repaired_backup(&world.card, SAVE, &world.places.backups).unwrap();
+        let shown = preview(&repaired.record_file(), None, &Guard::default()).unwrap();
+        refused(
+            restore_with(
+                &shown,
+                &world.places,
+                &Guard::default(),
+                &Only("retroarch", EmulatorQuiescence::Running),
+            ),
+            "RetroArch is running",
+        );
+        let removed =
+            discard_unused_repair(&repaired, &world.places.backups, &world.places.journals);
+        assert!(removed.unwrap());
+        assert_eq!(names(&world), genuine, "no stray copy");
+    }
+    assert_eq!(
+        fs::read(&world.card).unwrap(),
+        faulty,
+        "the card never changed"
+    );
+    assert_eq!(list_backups(&world.places.backups).len(), 1);
+
+    // An ordinary backup is never removed by it.
+    let ordinary = list_backups(&world.places.backups).remove(0);
+    assert!(
+        !discard_unused_repair(&ordinary, &world.places.backups, &world.places.journals).unwrap()
+    );
+    assert_eq!(names(&world), genuine);
+
+    // A repair that was applied is evidence: its journal names the copy.
+    let repaired = repaired_backup(&world.card, SAVE, &world.places.backups).unwrap();
+    let shown = preview(&repaired.record_file(), None, &Guard::default()).unwrap();
+    world.restore(&shown).unwrap();
+    assert!(
+        !discard_unused_repair(&repaired, &world.places.backups, &world.places.journals).unwrap()
+    );
+    assert!(repaired.backup_file.exists() && repaired.record_file().exists());
 }

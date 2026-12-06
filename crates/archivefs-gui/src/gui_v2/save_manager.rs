@@ -116,6 +116,8 @@ pub(super) enum Act {
     Restore(Box<RestorePreview>),
     /// Take back the change this journal records.
     Undo(PathBuf),
+    /// A repair was not confirmed: drop the repaired copy made for it.
+    DropRepair(Box<CardBackup>),
 }
 
 /// What EmuWiz keeps: backups, and the changes made to cards.
@@ -975,6 +977,7 @@ impl State {
             Act::ExportOne(_) | Act::ExportWhole(_) => "Exporting and verifying…",
             Act::Restore(_) => "Backing up the card, then restoring and verifying…",
             Act::Undo(_) => "Undoing and verifying…",
+            Act::DropRepair(_) => "Removing the unused repaired copy…",
         };
         let emulators = self.emulators();
         self.start(ctx, busy, move || {
@@ -992,6 +995,7 @@ impl State {
                 }
                 Act::Restore(preview) => {
                     let repaired = preview.backup.repair.clone();
+                    let repaired_copy = repaired.is_some().then(|| preview.backup.clone());
                     restore::restore_with(&preview, &folders.places(), &guard, &*emulators)
                         .map(|done| {
                             changed = true;
@@ -1016,7 +1020,26 @@ impl State {
                                 done.card.display()
                             )
                         })
-                        .map_err(|error| format!("The restore did not finish: {error}"))
+                        .map_err(|error| {
+                            // A repair that did not happen leaves no copy among the backups.
+                            if let Some(copy) = &repaired_copy {
+                                let _ = card_backup::discard_unused_repair(
+                                    copy,
+                                    &folders.card_backups,
+                                    &folders.journals,
+                                );
+                            }
+                            format!("The restore did not finish: {error}")
+                        })
+                }
+                Act::DropRepair(copy) => {
+                    card_backup::discard_unused_repair(
+                        &copy,
+                        &folders.card_backups,
+                        &folders.journals,
+                    )
+                    .map(|_| "Repair cancelled. Your card was not changed.".to_string())
+                    .map_err(|error| format!("The unused repaired copy was not removed: {error}"))
                 }
                 Act::Undo(journal) => {
                     // What it undoes, for saying so; Undo reads the journal itself.
@@ -1085,6 +1108,11 @@ impl State {
                         restore::preview(&repaired.record_file(), None, &guard)
                             .map(Box::new)
                             .map_err(|error| {
+                                let _ = card_backup::discard_unused_repair(
+                                    &repaired,
+                                    &folders.card_backups,
+                                    &folders.journals,
+                                );
                                 format!("The repaired copy cannot be put on the card now: {error}")
                             }),
                     ),

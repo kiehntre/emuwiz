@@ -1042,7 +1042,15 @@ pub(super) fn answer_restore(state: &mut State, ctx: &egui::Context, answer: Opt
                 state.act(ctx, Act::Restore(preview));
             }
         }
-        Some(false) => state.restoring = None,
+        Some(false) => {
+            // Said no to a repair: its copy was made for nothing.
+            if let Some(preview) = state.restoring.take()
+                && preview.backup.repair.is_some()
+                && state.job.is_none()
+            {
+                state.act(ctx, Act::DropRepair(Box::new(preview.backup.clone())));
+            }
+        }
         _ => {}
     }
 }
