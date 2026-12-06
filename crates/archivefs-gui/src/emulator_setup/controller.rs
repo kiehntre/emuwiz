@@ -1058,6 +1058,21 @@ impl ArchiveFsApp {
                     )?
                 })
         };
+        let verified_then_changed = |path: &Path| {
+            self.catalogued_verified_system
+                .as_ref()
+                .filter(|(hinted, _)| hinted == path)
+                .and_then(|(path, system)| {
+                    // Compares the file's stamp, as above.
+                    let system = system.clone();
+                    *crate::storage_gate::looked(
+                        "verified-then-changed",
+                        path,
+                        crate::storage_gate::also(&system),
+                        move |path| system.changed_since_verified(path),
+                    )?
+                })
+        };
         let system_unknown = |path: &Path| {
             self.catalogued_row_health
                 .as_ref()
@@ -1095,6 +1110,7 @@ impl ArchiveFsApp {
             platform_hint: &platform_hint,
             platform_source: &platform_source,
             verified_system: &verified_system,
+            verified_then_changed: &verified_then_changed,
             system_trial: &system_trial,
             remembered_system: &remembered_system,
             system_unknown: &system_unknown,

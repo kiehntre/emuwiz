@@ -17,7 +17,41 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 pub(crate) fn watch() -> &'static StorageWatch {
+    #[cfg(test)]
+    if let Some(watch) = TEST_WATCH.get() {
+        return watch;
+    }
     StorageWatch::shared()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: the watch this thread's looks go to instead of the shared one.
+    static TEST_WATCH: std::cell::Cell<Option<&'static StorageWatch>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// For tests: runs `work` on this thread as if every path were on a remote
+/// mount whose storage has not answered yet (its reader cannot be started),
+/// so a look that would wait or read is told "not known yet" instead. A
+/// drawing-thread function that still returns an answer read the file itself.
+#[cfg(test)]
+pub(crate) fn on_unanswered_remote_storage<T>(work: impl FnOnce() -> T) -> T {
+    use archivefs_core::save_library::storage::{Place, Storage};
+    use archivefs_core::source_availability::SourceProber;
+    let watch: &'static StorageWatch = Box::leak(Box::new(StorageWatch::new(
+        SourceProber::new("/nonexistent/emuwiz-reader".into(), Vec::new()).with_own_ledger(),
+        Arc::new(|_: &Path| Place {
+            storage: Storage::Remote,
+            mount_id: Some(7),
+            absent: false,
+            through_link: false,
+        }),
+    )));
+    let before = TEST_WATCH.replace(Some(watch));
+    let done = work();
+    TEST_WATCH.set(before);
+    done
 }
 
 /// Once, when the window is made: answers that were pending ask it for a
@@ -216,10 +250,21 @@ pub(crate) fn looked<T: Send + Sync + 'static>(
     also: u64,
     compute: impl FnOnce(&Path) -> T + Send + 'static,
 ) -> Option<Arc<T>> {
+    looked_for(kind, path, also, LOOK_AGAIN, compute)
+}
+
+/// [`looked`], looked at again after `max_age` instead of a few seconds.
+pub(crate) fn looked_for<T: Send + Sync + 'static>(
+    kind: &'static str,
+    path: &Path,
+    also: u64,
+    max_age: std::time::Duration,
+    compute: impl FnOnce(&Path) -> T + Send + 'static,
+) -> Option<Arc<T>> {
     if MAY_WAIT.get() {
         return Some(Arc::new(compute(path)));
     }
-    match watch().found_within(kind, path, also, Some(LOOK_AGAIN), compute) {
+    match watch().found_within(kind, path, also, Some(max_age), compute) {
         Held::Known(Bounded::Answered(found)) => Some(found),
         _ => None,
     }
@@ -402,6 +447,26 @@ mod tests {
         }
         // Fewer would mean this test no longer finds the workers.
         assert!(workers >= 12, "found only {workers} launch workers");
+    }
+
+    /// #773 review R4: the "changed since it was verified" explanation
+    /// compares the game file's stamp, so like the verified-system look
+    /// beside it, it goes through the gate (in place on local disks, off the
+    /// interface thread elsewhere). Read from the source: the closure lives
+    /// inside the interface's whole readiness build.
+    #[test]
+    fn the_changed_since_verified_look_goes_through_the_gate() {
+        let source = include_str!("emulator_setup/controller.rs");
+        let start = source
+            .find("let verified_then_changed = ")
+            .expect("the closure is still there");
+        let closure = &source[start..];
+        let closure = &closure[..closure.find("\n        };\n").expect("its end")];
+        assert!(closure.contains("changed_since_verified("), "{closure}");
+        assert!(
+            closure.contains("crate::storage_gate::looked("),
+            "the file's stamp is compared on the interface thread:\n{closure}"
+        );
     }
 
     /// The text of each function, split at lines that begin one.

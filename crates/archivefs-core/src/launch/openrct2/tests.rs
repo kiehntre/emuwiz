@@ -1,6 +1,7 @@
 use super::*;
 use std::os::unix::fs::symlink;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// A real native ELF stand-in: a copy of the system `true` (exit 0) or
 /// `false` (exit 1), named `openrct2`. No real OpenRCT2 is ever run.
