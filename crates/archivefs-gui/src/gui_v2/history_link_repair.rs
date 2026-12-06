@@ -198,10 +198,9 @@ impl State {
 
     #[cfg(test)]
     pub(super) fn notice_text(&self) -> Option<String> {
-        match &self.notice {
-            Some((_, Ok(text) | Err(text))) => Some(text.clone()),
-            None => None,
-        }
+        self.notice.as_ref().map(|(_, result)| match result {
+            Ok(text) | Err(text) => text.clone(),
+        })
     }
 
     #[cfg(test)]

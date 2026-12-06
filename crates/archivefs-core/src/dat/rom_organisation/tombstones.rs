@@ -124,7 +124,7 @@ pub(crate) fn retire_proved_link(
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.to_string()),
         };
-        if !crate::dat::rename_apply::identity::link_identity_matches(&proof, &actual) {
+        if !crate::dat::rename_apply::identity::link_identity_matches(proof, &actual) {
             return Err("a different object has the tombstone's name".into());
         }
         let mut buf = vec![0u8; 4096];
