@@ -920,6 +920,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             let sources = archivefs_core::load_source_folder_configs_default()
                 .map(|sources| sources.iter().filter(|source| source.enabled).count())
                 .unwrap_or_default();
+            // What RPCS3 has installed now, before the Library is read:
+            // looked at off this thread and waited for a few seconds at most.
+            super::installed_look::sync_installed_games(&path);
             let mut library = load_library(&path)?;
             library.sources = sources;
             library.scan_warning = scan_warning;
@@ -1585,9 +1588,17 @@ pub(super) fn load_library_with_catalogues(
     }
     use archivefs_core::catalogue_health::{FolderFinding, FolderState};
     let database = Database::open_read_only(path).map_err(|error| error.to_string())?;
+    // The Library asks for installed games explicitly; every file tool reads
+    // through loaders that never return them.
     let archives = database
-        .load_archives()
+        .load_library_archives()
         .map_err(|error| error.to_string())?;
+    let installed: std::collections::HashMap<i64, archivefs_core::InstalledGameRow> = database
+        .installed_game_rows()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|row| (row.archive_id, row))
+        .collect();
     // EmuWiz's own applied renames are evidence that an old row has moved. They
     // sit beside the database; nothing is written.
     let renames = path
@@ -1604,6 +1615,13 @@ pub(super) fn load_library_with_catalogues(
         .map_err(|error| error.to_string())?
         .into_iter()
         .map(|source| source.id)
+        // An installer's game folder is a current location too, although it
+        // is never one of the configured folders.
+        .chain(
+            database
+                .installed_game_source_ids()
+                .map_err(|error| error.to_string())?,
+        )
         .collect();
     let matched: std::collections::HashSet<i64> = [
         archivefs_core::dat::set::SetState::Complete,
@@ -1637,6 +1655,12 @@ pub(super) fn load_library_with_catalogues(
             },
         ),
     );
+    for game in &mut library.games {
+        game.installed_unchecked = installed
+            .get(&game.archive.id)
+            .is_some_and(|row| row.last_check == archivefs_core::InstalledCheck::CouldNotBeChecked);
+    }
+    library.installed = installed;
     library.identity_context = super::library::IdentityContext {
         inventory: crate::dat_catalogue_picker::reference_inventory(),
         matched,

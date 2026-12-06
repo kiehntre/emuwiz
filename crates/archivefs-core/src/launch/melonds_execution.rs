@@ -72,6 +72,20 @@ fn error(
     }
 }
 
+/// The game file: bound through the shared link gate when the row involves a
+/// library link (the emulator is still given the row path), otherwise the
+/// strict check. Only the game file goes through here.
+fn linked_or(
+    path: &Path,
+    strict: fn(&Path) -> Result<CapturedFileIdentity, MelonDsLaunchPreflightError>,
+) -> Result<CapturedFileIdentity, MelonDsLaunchPreflightError> {
+    match crate::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => linked
+            .map_err(|detail| error(MelonDsLaunchPreflightErrorKind::ContentIsSymlink, detail)),
+        None => strict(path),
+    }
+}
+
 fn check_file(path: &Path) -> Result<CapturedFileIdentity, MelonDsLaunchPreflightError> {
     let meta = fs::symlink_metadata(path).map_err(|e| {
         error(
@@ -132,7 +146,7 @@ pub fn preflight_melonds_launch(
             "native melonDS Phase 1 accepts only .nds",
         ));
     }
-    let current_content = check_file(&request.selected_content_path)?;
+    let current_content = linked_or(&request.selected_content_path, check_file)?;
     if current_content != request.content_identity {
         return Err(error(
             MelonDsLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
@@ -234,7 +248,7 @@ pub fn preflight_melonds_launch(
             "melonDS executable changed since authorization",
         ));
     }
-    let final_content = check_file(&request.selected_content_path)?;
+    let final_content = linked_or(&request.selected_content_path, check_file)?;
     if final_content != request.content_identity {
         return Err(error(
             MelonDsLaunchPreflightErrorKind::ContentChangedBeforeSpawn,

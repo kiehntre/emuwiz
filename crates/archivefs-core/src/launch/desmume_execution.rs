@@ -50,6 +50,17 @@ fn fail(
         detail: detail.into(),
     }
 }
+/// The game file: through the shared link gate when the row involves a
+/// library link (the emulator is still given the row path), otherwise
+/// [`file`]. The executable never goes through here.
+fn content(path: &Path) -> Result<CapturedFileIdentity, DesmumeLaunchPreflightError> {
+    match crate::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => {
+            linked.map_err(|detail| fail(DesmumeLaunchPreflightErrorKind::ContentIsSymlink, detail))
+        }
+        None => file(path),
+    }
+}
 fn file(path: &Path) -> Result<CapturedFileIdentity, DesmumeLaunchPreflightError> {
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         fail(
@@ -91,7 +102,7 @@ pub fn preflight_desmume_launch(
             "not a direct .nds DeSmuME content file",
         ));
     }
-    if file(&request.selected_content_path)? != request.content_identity {
+    if content(&request.selected_content_path)? != request.content_identity {
         return Err(fail(
             DesmumeLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
             "content changed since authorization",
@@ -166,7 +177,7 @@ pub fn preflight_desmume_launch(
             "DeSmuME executable changed since authorization",
         ));
     }
-    if file(&request.selected_content_path)? != request.content_identity {
+    if content(&request.selected_content_path)? != request.content_identity {
         return Err(fail(
             DesmumeLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
             "content changed immediately before spawn",

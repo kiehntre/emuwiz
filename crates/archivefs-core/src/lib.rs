@@ -235,6 +235,10 @@ pub use database::{
     interrupted_restore_receipts, preview_interrupted_restore, read_database_restore_receipt,
     review_database_rollback,
 };
+pub use database::{
+    INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
+    InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
+};
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
 pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
 

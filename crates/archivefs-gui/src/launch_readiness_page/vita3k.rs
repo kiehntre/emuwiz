@@ -67,11 +67,26 @@ pub(crate) const EXTRACTED_FOLDER_TEXT: &str = "Extracted PlayStation Vita title
 Install the title in Vita3K, then start it from All Tools \u{2192} PlayStation Vita (Vita3K) titles, \
 or add its .vpk package to the library.";
 
-/// A real directory holding a regular `sce_sys/param.sfo`. Worker-only.
+/// A real directory holding a regular `sce_sys/param.sfo` that is not a
+/// PlayStation 4 game's. Worker-only.
+///
+/// An extracted PS4 game has the same `sce_sys/param.sfo` path (found on a
+/// real PS4 folder, which was told it was a Vita title), so the file's own
+/// parameter names decide: `PUBTOOLINFO`, or a plain `SYSTEM_VER` where a
+/// Vita title has `PSP2_SYSTEM_VER`, mark a PS4 game.
 fn is_extracted_vita_folder(path: &Path) -> bool {
+    use std::io::Read as _;
     let real = |p: &Path| std::fs::symlink_metadata(p);
-    real(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-        && real(&path.join("sce_sys/param.sfo")).is_ok_and(|m| m.is_file())
+    let sfo = path.join("sce_sys/param.sfo");
+    if !(real(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && real(&sfo).is_ok_and(|m| m.is_file()))
+    {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(&sfo).and_then(|file| file.take(65_536).read_to_end(&mut bytes));
+    let has = |name: &[u8]| bytes.windows(name.len()).any(|window| window == name);
+    read.is_err() || !(has(b"\0PUBTOOLINFO\0") || has(b"\0SYSTEM_VER\0"))
 }
 
 /// A catalogued platform other than PlayStation Vita means other evidence
@@ -623,6 +638,32 @@ mod tests {
         assert!(context.relevant());
         assert_eq!(context.status_text(), EXTRACTED_FOLDER_TEXT);
         assert!(context.inputs(&CanonicalIdentityStatus::Unknown).is_none());
+    }
+
+    /// An extracted PS4 game has `sce_sys/param.sfo` too; it must never be
+    /// told it is a Vita title. A Vita title's own parameter file still is.
+    #[test]
+    fn an_extracted_ps4_game_folder_is_not_taken_for_a_vita_title() {
+        let f = fixture(&["PCSE00001"], "PCSE00001");
+        let folder = |name: &str, keys: &[u8]| {
+            let root = f.dir.path().join(name);
+            std::fs::create_dir_all(root.join("sce_sys")).unwrap();
+            let mut sfo = b"\0PSF\x01\x01\0\0".to_vec();
+            sfo.extend_from_slice(keys);
+            std::fs::write(root.join("sce_sys/param.sfo"), sfo).unwrap();
+            root
+        };
+        for keys in [
+            &b"\0CATEGORY\0CONTENT_ID\0PUBTOOLINFO\0TITLE_ID\0"[..],
+            &b"\0CATEGORY\0SYSTEM_VER\0TITLE_ID\0"[..],
+        ] {
+            let ps4 = folder("CUSA26546", keys);
+            let context = Context::inspect_with(ps4, &f.roots);
+            assert!(!context.extracted_folder);
+            assert!(!context.relevant());
+        }
+        let vita = folder("PCSE00002", b"\0CATEGORY\0PSP2_SYSTEM_VER\0TITLE_ID\0");
+        assert!(Context::inspect_with(vita, &f.roots).relevant());
     }
 
     #[test]

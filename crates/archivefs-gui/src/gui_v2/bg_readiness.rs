@@ -676,9 +676,7 @@ impl Scheduler {
     ) -> Vec<Job> {
         visible
             .take(MAX_CANDIDATES)
-            .filter(|game| {
-                !game.is_preservation_only() && !self.settled.contains_key(&game.archive.id)
-            })
+            .filter(|game| !game.no_file_launch() && !self.settled.contains_key(&game.archive.id))
             .filter(|game| !is_cached(game))
             .map(Job::for_game)
             .collect()

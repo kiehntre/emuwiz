@@ -29,6 +29,10 @@ use std::{
 
 pub(crate) const UNKNOWN_PLATFORM: &str = "Unknown system";
 /// Status for preservation-only media; Play is never offered for it.
+/// An installed game whose installer says it is there.
+pub(crate) const INSTALLED_PLAYABLE_STATUS: &str = "Playable (installed)";
+/// An installed game whose installer's folder could not be read just now.
+pub(crate) const INSTALLED_UNCHECKED_STATUS: &str = "Could not be checked";
 pub(crate) const PRESERVATION_ONLY_STATUS: &str = "Preservation-only · not offered for play";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -189,6 +193,9 @@ pub(super) struct Game {
     pub storage: Option<FolderState>,
     pub screenscraper:
         Option<archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
+    /// An installed game whose installer's folder could not be read at the
+    /// last look: it stays listed, and is not offered for play until it can.
+    pub installed_unchecked: bool,
     pub(super) search: String,
 }
 
@@ -277,6 +284,7 @@ impl Game {
             attention,
             storage: None,
             screenscraper: None,
+            installed_unchecked: false,
             search,
         }
     }
@@ -307,6 +315,30 @@ impl Game {
             _ => self.known_missing().then_some("Missing file"),
         }
     }
+    /// These files belong to an emulator's installation; EmuWiz never plans
+    /// a change to them. The one check for "is this an installed game":
+    /// every tool that plans a change to files asks it (or takes its rows
+    /// from [`Library::file_games`]).
+    pub fn is_installed_game(&self) -> bool {
+        self.archive.is_installed_game()
+    }
+
+    /// The badge of an installed game.
+    pub fn installed_status(&self) -> &'static str {
+        if self.installed_unchecked {
+            INSTALLED_UNCHECKED_STATUS
+        } else {
+            INSTALLED_PLAYABLE_STATUS
+        }
+    }
+
+    /// Not started through the Library's file checks: a preservation-only
+    /// record is never played, and an installed game is started by its
+    /// installer from Game details. No launch check ever reads either.
+    pub fn no_file_launch(&self) -> bool {
+        self.is_preservation_only() || self.is_installed_game()
+    }
+
     /// A preservation-only record (an RZX gameplay recording): shown and
     /// kept, never offered for play.
     pub fn is_preservation_only(&self) -> bool {
@@ -317,6 +349,8 @@ impl Game {
     pub fn status(&self) -> &'static str {
         if self.is_preservation_only() {
             PRESERVATION_ONLY_STATUS
+        } else if self.is_installed_game() {
+            self.installed_status()
         } else if self.attention {
             "Needs attention"
         } else if self.inspection_incomplete && self.dat_exact.is_none() {
@@ -514,6 +548,9 @@ pub(super) struct Library {
     pub retired_reasons: HashMap<i64, archivefs_core::catalogue_supersession::Retirement>,
     /// What the identity classification needs beyond the rows themselves.
     pub identity_context: IdentityContext,
+    /// What is stored about each installed game (hidden and no-longer-
+    /// installed ones included), by Library row id.
+    pub installed: HashMap<i64, archivefs_core::InstalledGameRow>,
     /// What One per Game reads. Absent until a library is loaded.
     pub edition_sources: Option<std::sync::Arc<super::one_per_game::Sources>>,
 }
@@ -659,6 +696,16 @@ impl Library {
     pub fn game(&self, id: i64) -> Option<&Game> {
         self.by_id.get(&id).and_then(|index| self.games.get(*index))
     }
+    /// The games whose files are the player's own, for every tool that
+    /// plans a change to files (organise, rename, duplicates, clean-up,
+    /// checks that read or hash). Installed games are never among them.
+    pub fn file_games(&self) -> Vec<Game> {
+        self.games
+            .iter()
+            .filter(|game| !game.is_installed_game())
+            .cloned()
+            .collect()
+    }
     pub(super) fn has_title_twin(&self, id: i64) -> bool {
         self.title_twins.contains(&id)
     }
@@ -699,10 +746,12 @@ impl Library {
                 let game = &self.games[*index];
                 (filter.platform.is_empty() || game.platform == filter.platform)
                     && filter.admits_before_check(game)
+                    && (!filter.installed_only || game.is_installed_game())
                     && (!filter.unverified_only || !game.identified)
                     && words.iter().all(|word| game.search.contains(word))
             })
             .collect();
+        self.drop_installed_twins(filter, &mut indices);
         indices.sort_unstable();
         indices
     }
@@ -713,6 +762,7 @@ impl Library {
         let words: Vec<&str> = needle.split_whitespace().collect();
         let matches = |game: &Game| {
             filter.admits_before_check(game)
+                && (!filter.installed_only || game.is_installed_game())
                 && (filter.shows_missing() || !game.known_missing())
                 && (!filter.unverified_only || !game.identified)
                 && words.iter().all(|word| game.search.contains(word))
@@ -733,8 +783,33 @@ impl Library {
                 .filter(|index| matches(&self.games[*index]))
                 .collect()
         };
+        self.drop_installed_twins(filter, &mut indices);
         sort_indices(&self.games, &mut indices, filter.sort);
         indices
+    }
+    /// One card per game: takes a package out of `indices` when the
+    /// installed game it belongs to is in the same list. A package whose
+    /// installed game is not listed here (filtered out, removed from EmuWiz)
+    /// stays.
+    fn drop_installed_twins(&self, filter: &Filter, indices: &mut Vec<usize>) {
+        if filter.installed_twins.is_empty() {
+            return;
+        }
+        let listed: std::collections::HashSet<i64> = indices
+            .iter()
+            .map(|index| &self.games[*index])
+            .filter(|game| game.is_installed_game())
+            .map(|game| game.archive.id)
+            .collect();
+        if listed.is_empty() {
+            return;
+        }
+        indices.retain(|index| {
+            filter
+                .installed_twins
+                .get(&self.games[*index].archive.id)
+                .is_none_or(|installed| !listed.contains(installed))
+        });
     }
 
     /// How many of `indices` have no value for `sort`'s key, so the toolbar
@@ -824,6 +899,17 @@ pub(super) struct Filter {
     /// then not written.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub show_missing: bool,
+    /// Only games an emulator already has installed. A choice for this
+    /// session: never written, so a saved view stays readable by every
+    /// EmuWiz version.
+    #[serde(skip)]
+    pub installed_only: bool,
+    /// One card per game: a package file of the Library (key) that is the
+    /// same game as an installed entry (value) is not listed beside that
+    /// entry. Worked out after each load from the packages' own headers;
+    /// never written.
+    #[serde(skip)]
+    pub installed_twins: std::sync::Arc<std::collections::HashMap<i64, i64>>,
     /// Browse order. Saved with the view, so the Library opens as it was
     /// left. The default is not written, so a first-start save is unchanged.
     #[serde(skip_serializing_if = "SortOrder::is_default")]
@@ -861,6 +947,8 @@ impl From<SavedFilter> for Filter {
             unverified_only: saved.unverified_only,
             list: saved.list,
             show_missing: saved.show_missing,
+            installed_only: false,
+            installed_twins: std::sync::Arc::default(),
             sort: saved.sort,
         }
     }
