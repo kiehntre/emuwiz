@@ -20,6 +20,8 @@ use std::path::Path;
 
 /// (save name, [(file name, size)]) as each reader sees the card.
 type Listing = BTreeMap<String, Vec<(String, u64)>>;
+/// (save name, [(file name, bytes)]) for every save on a card.
+type Contents = Vec<(String, Vec<(String, Vec<u8>)>)>;
 
 fn own_listing(own: &MemoryCardInventory) -> Listing {
     let mut listing = Listing::new();
@@ -911,7 +913,7 @@ pub(super) fn repaired_image(
         ps2_memcard::MemoryCard::parse(bytes)
             .and_then(|card| card.saves())
             .map(|saves| {
-                let mut listing: Vec<(String, Vec<(String, Vec<u8>)>)> = saves
+                let mut listing: Contents = saves
                     .iter()
                     .map(|save| {
                         let mut files: Vec<(String, Vec<u8>)> = save

@@ -1295,9 +1295,11 @@ fn a_drive_that_cannot_be_told_needs_a_chosen_place() {
     assert_eq!(storage.source_storage.unwrap().filesystem_id, None);
 }
 
+type Contents = Vec<(String, Vec<(String, Vec<u8>)>)>;
+
 /// Every save on a card: name and its files' names and bytes, as the second
 /// reader sees them.
-fn ps2_contents(bytes: &[u8]) -> Vec<(String, Vec<(String, Vec<u8>)>)> {
+fn ps2_contents(bytes: &[u8]) -> Contents {
     let mut saves: Vec<_> = ps2_memcard::MemoryCard::parse(bytes)
         .and_then(|card| card.saves())
         .unwrap()
