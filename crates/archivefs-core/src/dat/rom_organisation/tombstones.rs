@@ -75,11 +75,26 @@ fn retire(entry: &TransactionEntry, recorded: &Path) -> Result<bool, String> {
     if expected != recorded {
         return Err("the recorded tombstone name does not match the journal proof".into());
     }
+    retire_proved_link(recorded, destination_root, &proof, Some(expected_target))
+}
+
+/// Removes the link at `recorded` without ever unlinking by name an object that
+/// was swapped in after the check: proves it against `proof` (the same link
+/// object: kind, size, device, inode, modification time, and the target text
+/// the proof holds), moves it (no-replace) into a fresh owner-only quarantine
+/// folder beside it, proves it again there, and only then unlinks it. `root`
+/// is the folder it must lie in (its real, canonical folder). Anything that
+/// does not prove is left where it is, or put back, and reported.
+/// `Ok(true)` removed, `Ok(false)` already gone, `Err` kept (with why).
+pub(crate) fn retire_proved_link(
+    recorded: &Path,
+    root: &Path,
+    proof: &crate::dat::rename_apply::ObjectIdentity,
+    expected_target: Option<&Path>,
+) -> Result<bool, String> {
     let folder = recorded.parent().ok_or("no folder")?;
     // The folder must be the real one, inside this operation's own root.
-    if std::fs::canonicalize(folder).ok().as_deref() != Some(folder)
-        || !folder.starts_with(destination_root)
-    {
+    if std::fs::canonicalize(folder).ok().as_deref() != Some(folder) || !folder.starts_with(root) {
         return Err("the tombstone's folder is not this operation's real folder".into());
     }
     let name = c(recorded.file_name().ok_or("no name")?)?;
@@ -119,7 +134,9 @@ fn retire(entry: &TransactionEntry, recorded: &Path) -> Result<bool, String> {
         if n < 0 || n as usize >= buf.len() {
             return Err("the tombstone's target cannot be read".into());
         }
-        if std::ffi::OsStr::from_bytes(&buf[..n as usize]) != expected_target.as_os_str() {
+        if let Some(expected_target) = expected_target
+            && std::ffi::OsStr::from_bytes(&buf[..n as usize]) != expected_target.as_os_str()
+        {
             return Err("the tombstone points somewhere else".into());
         }
         Ok(true)

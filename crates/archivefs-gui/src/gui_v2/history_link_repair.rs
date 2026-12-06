@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use archivefs_core::repair::link_repair::{
-    LinkRepairRecord, finalise_link_repair, link_repair_records, undo_link_repair,
+    FinaliseOutcome, LinkRepairRecord, finalise_link_repair, link_repair_records, undo_link_repair,
 };
 use eframe::egui;
 
@@ -31,13 +31,34 @@ pub(super) struct State {
     records: Vec<LinkRepairRecord>,
     loading: Option<Receiver<Vec<LinkRepairRecord>>>,
     undoing: Option<(PathBuf, Receiver<Result<usize, String>>)>,
-    finalising: Option<(PathBuf, Receiver<Result<usize, String>>)>,
+    finalising: Option<(PathBuf, Receiver<Result<FinaliseOutcome, String>>)>,
     confirm_finalise: Option<PathBuf>,
     loaded_at: Option<Instant>,
     confirm: Option<PathBuf>,
-    notice: Option<(PathBuf, Result<String, String>)>,
+    /// Keyed by the repair ([`repair_key`]), not its receipt's file name,
+    /// which changes when it is undone or finalised.
+    notice: Option<(String, Result<String, String>)>,
     #[cfg(test)]
     pub(super) test_dir: Option<PathBuf>,
+}
+
+/// What identifies one repair across its receipt's renames.
+fn repair_key(path: &std::path::Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for suffix in [
+        ".finalised.json",
+        ".finalising.json",
+        ".undone.json",
+        ".json",
+    ] {
+        if let Some(stem) = name.strip_suffix(suffix) {
+            return stem.to_string();
+        }
+    }
+    name
 }
 
 impl State {
@@ -66,7 +87,7 @@ impl State {
                 )),
             };
             if let Some(result) = finished {
-                self.notice = Some((path, result));
+                self.notice = Some((repair_key(&path), result));
                 self.undoing = None;
                 self.loading = None;
                 self.ensure_fresh(context, true);
@@ -75,21 +96,46 @@ impl State {
         if let Some((path, receiver)) = &self.finalising {
             let path = path.clone();
             let finished = match receiver.try_recv() {
-                Ok(result) => Some(result.map(|removed| {
-                    format!(
-                        "Finalised: {removed} original link{} kept for Undo {} removed. \
-                         This repair can no longer be undone.",
-                        if removed == 1 { "" } else { "s" },
-                        if removed == 1 { "was" } else { "were" }
-                    )
+                Ok(result) => Some(result.and_then(|outcome| {
+                    let plural = |count: usize| if count == 1 { "link" } else { "links" };
+                    if outcome.kept.is_empty() {
+                        Ok(format!(
+                            "Finalised: {} original {} kept for Undo {} removed. This repair \
+                             can no longer be undone.",
+                            outcome.removed,
+                            plural(outcome.removed),
+                            if outcome.removed == 1 { "was" } else { "were" }
+                        ))
+                    } else {
+                        Err(format!(
+                            "{} original {} removed; {} {} left where {} because {} could not be \
+                             proved to be the link EmuWiz kept (first: {}). This repair can no \
+                             longer be undone. Use \"Finish removing\" to try again.",
+                            outcome.removed,
+                            plural(outcome.removed),
+                            outcome.kept.len(),
+                            plural(outcome.kept.len()),
+                            if outcome.kept.len() == 1 {
+                                "it is"
+                            } else {
+                                "they are"
+                            },
+                            if outcome.kept.len() == 1 {
+                                "it"
+                            } else {
+                                "each"
+                            },
+                            outcome.kept[0].1
+                        ))
+                    }
                 })),
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => Some(Err(
-                    "Finalising stopped unexpectedly; it can be tried again.".into(),
+                    "Finalising stopped unexpectedly; \"Finish removing\" tries again.".into(),
                 )),
             };
             if let Some(result) = finished {
-                self.notice = Some((path, result));
+                self.notice = Some((repair_key(&path), result));
                 self.finalising = None;
                 self.loading = None;
                 self.ensure_fresh(context, true);
@@ -151,6 +197,14 @@ impl State {
     }
 
     #[cfg(test)]
+    pub(super) fn notice_text(&self) -> Option<String> {
+        match &self.notice {
+            Some((_, Ok(text) | Err(text))) => Some(text.clone()),
+            None => None,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn busy(&self) -> bool {
         self.undoing.is_some() || self.finalising.is_some() || self.loading.is_some()
     }
@@ -164,7 +218,7 @@ impl State {
         crate::gui_v2::backend::spawn_worker(move || {
             let result =
                 std::panic::catch_unwind(|| finalise_link_repair(&path)).unwrap_or_else(|_| {
-                    Err("Finalising stopped unexpectedly; it can be tried again.".into())
+                    Err("Finalising stopped unexpectedly; \"Finish removing\" tries again.".into())
                 });
             let _ = sender.send(result);
             context.request_repaint();
@@ -233,6 +287,8 @@ impl State {
                         });
                         ui.label(if record.can_undo() {
                             "Undo available"
+                        } else if record.cleanup_pending {
+                            "Finalised · Undo no longer available · some original links remain"
                         } else if record.finalised {
                             "Finalised · Undo no longer available"
                         } else {
@@ -241,13 +297,17 @@ impl State {
                     });
                     ui.label(format_time(record.started_unix));
                     match &self.notice {
-                        Some((path, Ok(said))) if *path == key => {
+                        Some((repair, Ok(said))) if *repair == repair_key(&key) => {
                             ui.label(said);
                         }
-                        Some((path, Err(why))) if *path == key => {
+                        Some((repair, Err(why))) if *repair == repair_key(&key) => {
                             ui.colored_label(
                                 ui.visuals().warn_fg_color,
-                                format!("Not undone: {why}"),
+                                if record.finalised {
+                                    why.clone()
+                                } else {
+                                    format!("Not undone: {why}")
+                                },
                             );
                         }
                         _ => {}
@@ -255,6 +315,20 @@ impl State {
                     ui.collapsing("Details", |ui| {
                         ui.monospace(record.path.display().to_string());
                     });
+                    if record.cleanup_pending {
+                        // Undo is already gone: this only finishes removing the
+                        // original links that were left. Nothing new is decided.
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Finish removing"))
+                            .on_hover_text(
+                                "Try again to remove the original links EmuWiz kept for Undo that \
+                                 are still there. Undo stays gone.",
+                            )
+                            .clicked()
+                        {
+                            go_finalise = Some(key.clone());
+                        }
+                    }
                     if record.can_undo() {
                         if self.confirm.as_ref() == Some(&key) {
                             ui.label("Put every link of this repair back exactly as it was?");

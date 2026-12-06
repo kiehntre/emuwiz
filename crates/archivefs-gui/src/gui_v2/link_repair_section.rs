@@ -1018,10 +1018,39 @@ mod tests {
         assert!(record.can_undo() && record.can_finalise());
         assert_eq!(kept(&s.games), 2, "listing it removes nothing");
 
+        // Something else takes one retained link's place before it is finalised.
+        let intruder = std::fs::read_dir(&s.games)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".emuwiz-held-link."))
+            })
+            .unwrap();
+        std::fs::remove_file(&intruder).unwrap();
+        std::fs::write(&intruder, "not a link").unwrap();
+
         history.start_finalise(record.path.clone(), &ctx);
+        settle(&mut history);
+        assert_eq!(kept(&s.games), 1, "only what could not be proved is left");
+        assert_eq!(std::fs::read(&intruder).unwrap(), b"not a link");
+        let pending = history.records()[0].clone();
+        assert!(pending.finalised && pending.cleanup_pending && !pending.can_undo());
+        assert!(
+            history
+                .notice_text()
+                .unwrap()
+                .contains("could not be proved"),
+            "the notice survives the receipt's rename"
+        );
+        // Cleared by the owner, "Finish removing" completes it; Undo never returns.
+        std::fs::remove_file(&intruder).unwrap();
+        history.start_finalise(pending.path.clone(), &ctx);
         settle(&mut history);
         assert_eq!(kept(&s.games), 0, "the retained links are gone");
         assert!(history.records()[0].finalised && !history.records()[0].can_undo());
+        assert!(!history.records()[0].cleanup_pending);
 
         // The repair screen says finalised, not undone, and offers no Undo.
         screen.look_now();
