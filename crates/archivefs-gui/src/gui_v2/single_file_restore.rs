@@ -1,4 +1,9 @@
-//! Restore and Undo for one single-file native save (RetroArch SRAM).
+//! Restore and Undo for one single-file save: RetroArch SRAM, or a save
+//! state. A state's compatibility is one of three levels
+//! (`save_library::state_origin`): Verified goes back like any save; Unknown
+//! goes back only through an explicit Try restore, with its warning; an
+//! Incompatible state is kept and the reason shown. Each restore makes a
+//! verified backup first and can be undone.
 //!
 //! Journey: pick a verified snapshot -> Preview (identity, freshness, exactly
 //! what changes, emulator closure) -> explicit Confirm -> guarded restore ->
@@ -10,12 +15,16 @@
 //! keep their own routes or stay inspection-only.
 
 use super::save_snapshots::{SnapshotTarget, format_unix_seconds};
+use archivefs_core::save_library::state_origin;
 use archivefs_core::save_snapshots::{
     SaveArtifactType, SaveQuiescenceRequirement, SaveRestoreApplyOptions, SaveRestorePreflight,
-    SaveRestoreReceipt, SaveSnapshot, SaveTargetBinding, build_single_file_restore_preflight,
+    SaveRestoreReceipt, SaveSnapshot, SaveTargetBinding, StateCompatibility, StateRestoreGate,
+    build_single_file_restore_preflight, build_state_restore_preflight,
     history::restore_quiescence,
     list_single_file_restore_receipts,
-    single_file_guard::{restore_single_file_guarded, undo_single_file_guarded},
+    single_file_guard::{
+        restore_single_file_guarded, restore_state_guarded, undo_single_file_guarded,
+    },
     tree_restore::safety::QuiescenceProvider,
     verify_snapshot,
 };
@@ -27,9 +36,33 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Why a target may be restored here at all.
+/// Why a target may be restored here at all. A state is offered, and its
+/// preview says whether this one may go back and why not.
 pub(super) fn restorable(target: &SnapshotTarget) -> bool {
-    target.location.artifact_type == SaveArtifactType::Sram || snes9x_state(target)
+    use archivefs_core::persistent_state_inventory::StateEmulator;
+    // The save kinds the core guard restores (save_snapshots: RetroArch SRAM
+    // and states, Snes9x SRAM and state slots, FS-UAE states).
+    match target.location.artifact_type {
+        SaveArtifactType::Sram => true,
+        SaveArtifactType::SaveState => {
+            matches!(
+                target.emulator,
+                StateEmulator::RetroArch | StateEmulator::FsUae
+            ) || snes9x_state(target)
+        }
+        _ => false,
+    }
+}
+
+/// For a save state: its gate now, from what EmuWiz recorded about it and
+/// the emulator and core installed now. `None` for other saves.
+fn state_gate(
+    snapshot: &SaveSnapshot,
+    records: &Path,
+    try_unknown: bool,
+) -> Option<StateRestoreGate> {
+    (snapshot.manifest.artifact_type == SaveArtifactType::SaveState)
+        .then(|| state_origin::gate_now(records, snapshot, try_unknown))
 }
 
 /// A Snes9x state slot: restorable, but its compatibility is Unknown.
@@ -45,6 +78,8 @@ pub(super) const STATE_COMPATIBILITY_UNKNOWN: &str = "Compatibility unknown: thi
 pub(super) struct Dirs {
     pub(super) backup_root: PathBuf,
     pub(super) receipt_root: PathBuf,
+    /// Where EmuWiz records which emulator build made a save state.
+    pub(super) record_root: PathBuf,
 }
 
 /// Everything the confirmation shows, captured at preview time.
@@ -58,6 +93,8 @@ pub(super) struct Preview {
     pub(super) current_modified: Option<u64>,
     pub(super) current_newer: bool,
     pub(super) identical: bool,
+    /// A save state's compatibility at preview time; `None` for other saves.
+    pub(super) state: Option<StateCompatibility>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -110,9 +147,11 @@ impl State {
             {
                 self.dirs = archivefs_core::save_snapshots::default_single_file_restore_roots()
                     .ok()
-                    .map(|(backup_root, receipt_root)| Dirs {
+                    .zip(state_origin::default_record_root().ok())
+                    .map(|((backup_root, receipt_root), record_root)| Dirs {
                         backup_root,
                         receipt_root,
+                        record_root,
                     });
             }
         }
@@ -124,6 +163,8 @@ pub(super) enum Job {
     Prepare {
         snapshot: Box<SaveSnapshot>,
         target: Box<SnapshotTarget>,
+        /// Where save-state records are kept (see [`Dirs::record_root`]).
+        records: PathBuf,
     },
     Apply {
         preview: Box<Preview>,
@@ -164,9 +205,11 @@ pub(super) fn run(job: Job) -> Outcome {
 
 pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
     match job {
-        Job::Prepare { snapshot, target } => {
-            Outcome::Prepared(prepare(*snapshot, *target, observer))
-        }
+        Job::Prepare {
+            snapshot,
+            target,
+            records,
+        } => Outcome::Prepared(prepare(*snapshot, *target, &records, observer)),
         Job::Apply { preview, dirs } => {
             let target = Box::new(preview.target.clone());
             Outcome::Applied {
@@ -188,6 +231,7 @@ pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
 fn prepare(
     snapshot: SaveSnapshot,
     target: SnapshotTarget,
+    records: &Path,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Box<Preview>, String> {
     if !restorable(&target) {
@@ -198,7 +242,7 @@ fn prepare(
     })?;
     let manifest = &snapshot.manifest;
     if manifest.original_save_path != target.location.path
-        || manifest.game_identity.as_deref() != Some(target.game_identity.as_str())
+        || manifest.game_identity != super::save_snapshots::recorded_identity(&target)
     {
         return Err(
             "This snapshot is not recorded for this game's save, so it will not be used.".into(),
@@ -206,7 +250,14 @@ fn prepare(
     }
     let binding = SaveTargetBinding::from_snapshot(&snapshot);
     let quiescence = restore_quiescence(target.emulator, &target.location.path, observer);
-    let preflight = build_single_file_restore_preflight(&snapshot, &binding, quiescence);
+    // An unknown state is previewed as Try restore would do it; the preview
+    // shows the warning and asks for Try restore by name.
+    let gate = state_gate(&snapshot, records, true);
+    let preflight = match &gate {
+        None => build_single_file_restore_preflight(&snapshot, &binding, quiescence),
+        Some(gate) => build_state_restore_preflight(&snapshot, &binding, quiescence, gate),
+    };
+    let state = gate.map(|gate| gate.compatibility);
     let snapshot_bytes = manifest
         .artifacts
         .first()
@@ -222,6 +273,7 @@ fn prepare(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs());
     Ok(Box::new(Preview {
+        state,
         identical: preflight.target_fingerprint.as_deref()
             == Some(preflight.snapshot_sha256.as_str()),
         current_bytes: metadata.as_ref().filter(|m| m.is_file()).map(|m| m.len()),
@@ -249,13 +301,27 @@ fn apply(
         receipt_root: dirs.receipt_root.clone(),
         now_unix_seconds: now(),
     };
-    restore_single_file_guarded(
-        &preview.snapshot,
-        &preview.preflight,
-        preview.target.emulator,
-        observer,
-        &options,
-    )
+    // A state's compatibility is decided again now, not taken from the
+    // preview. Try restore covers only a state that was Unknown when the
+    // person chose it.
+    let tried = matches!(preview.state, Some(StateCompatibility::Unknown(_)));
+    match state_gate(&preview.snapshot, &dirs.record_root, tried) {
+        None => restore_single_file_guarded(
+            &preview.snapshot,
+            &preview.preflight,
+            preview.target.emulator,
+            observer,
+            &options,
+        ),
+        Some(gate) => restore_state_guarded(
+            &preview.snapshot,
+            &preview.preflight,
+            &gate,
+            preview.target.emulator,
+            observer,
+            &options,
+        ),
+    }
     .map(|done| (Box::new(done.result.receipt), done.opened_during_restore))
     .map_err(|error| format!("The save was not restored. {}", explain(&error)))
 }
@@ -428,6 +494,13 @@ pub(super) fn job_failed(app: &mut super::App, error: &str) {
 
 /// Start a Prepare job for the chosen snapshot.
 pub(super) fn begin_preview(app: &mut super::App, snapshot: SaveSnapshot, target: SnapshotTarget) {
+    // Without EmuWiz's data folder no record is found: a state is Unknown.
+    let records = app
+        .saves_states
+        .single_file
+        .dirs()
+        .map(|dirs| dirs.record_root)
+        .unwrap_or_default();
     // A tick given for another restore never carries over.
     app.saves_states.single_file.owner_ack = false;
     app.start_single_file_restore(
@@ -435,6 +508,7 @@ pub(super) fn begin_preview(app: &mut super::App, snapshot: SaveSnapshot, target
         Job::Prepare {
             snapshot: Box::new(snapshot),
             target: Box::new(target),
+            records,
         },
     );
 }
@@ -493,6 +567,18 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                         "Your current save is newer than this snapshot: any progress made since the snapshot will be replaced (it stays in the backup).",
                     );
                 }
+                match &preview.state {
+                    Some(StateCompatibility::Verified) => {
+                        ui.label("Save state: a state with this game's file name was written while EmuWiz ran this game, with the RetroArch build and core EmuWiz last started this game with, and neither has changed since. The file name is a likely match, not proof that it is this game's.");
+                    }
+                    Some(StateCompatibility::Unknown(reason)) => {
+                        ui.colored_label(
+                            crate::ui::theme::warning(ui),
+                            format!("Save state of unknown compatibility: {reason}. It may not load, or may load wrongly. Try restore puts it back anyway; your current state is backed up first and Undo returns it."),
+                        );
+                    }
+                    Some(StateCompatibility::Incompatible(_)) | None => {}
+                }
                 if preview.target.owner_unproven {
                     ui.colored_label(
                         crate::ui::theme::warning(ui),
@@ -517,7 +603,7 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                                 && !preview.identical
                                 && (!preview.target.owner_unproven
                                     || app.saves_states.single_file.owner_ack),
-                            egui::Button::new("Confirm restore"),
+                            egui::Button::new(confirm_text(preview.state.as_ref())),
                         )
                         .clicked();
                     cancel = ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked();
@@ -556,6 +642,15 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                 app.start_single_file_restore("Undoing a save restore", Job::Undo { receipt, target });
             }
         }
+    }
+}
+
+/// The confirm button's words: a state of unknown compatibility is put back
+/// only by choosing Try restore by name.
+pub(super) fn confirm_text(state: Option<&StateCompatibility>) -> &'static str {
+    match state {
+        Some(StateCompatibility::Unknown(_)) => "Try restore",
+        _ => "Confirm restore",
     }
 }
 

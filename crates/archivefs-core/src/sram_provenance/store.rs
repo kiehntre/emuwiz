@@ -4,10 +4,43 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use std::{
+    collections::BTreeMap,
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
 };
 const LIMIT: usize = 4096;
+const SETTINGS: &str = "settings";
+/// A session receipt that records a save again under a settings file that
+/// changed since the save's earlier record (possible since S4). It is a
+/// kind an EmuWiz from before S4 does not read: that version would take two
+/// records of one save with different settings files for a conflict and
+/// stop tracking every game.
+pub(super) const LATER: &str = "receipt";
+/// What one exact settings file (path and SHA-256) says about saves
+/// (`settings_check::effective`), sealed when EmuWiz saw that file.
+#[derive(Serialize, Deserialize)]
+struct SettingsSeen {
+    version: u32,
+    path: PathBuf,
+    sha256: String,
+    effective: String,
+}
+pub(super) struct KnownSettings(BTreeMap<(PathBuf, String), String>);
+impl KnownSettings {
+    /// Gives a scope recorded without the value the one sealed for its
+    /// exact settings file, if any. A scope that has one is left alone.
+    pub fn fill(&self, scope: &mut Scope) {
+        if scope.effective_settings.is_none() {
+            scope.effective_settings = self
+                .0
+                .get(&(
+                    scope.configuration.path.clone(),
+                    scope.configuration.sha256.clone(),
+                ))
+                .cloned();
+        }
+    }
+}
 #[derive(Serialize, Deserialize)]
 struct Sealed {
     payload: String,
@@ -80,7 +113,12 @@ impl Store {
         Ok(())
     }
     pub fn publish(&self, name: &str, receipt: &Receipt) -> Result<(), String> {
-        let payload = serde_json::to_string(receipt).map_err(|e| e.to_string())?;
+        self.publish_sealed(name, receipt)
+    }
+    /// Writes `value` sealed with the capture key under a new `name`; an
+    /// existing file of that name is never replaced.
+    pub fn publish_sealed<T: Serialize>(&self, name: &str, value: &T) -> Result<(), String> {
+        let payload = serde_json::to_string(value).map_err(|e| e.to_string())?;
         let tag = hmac::sign(
             &hmac::Key::new(hmac::HMAC_SHA256, &self.key),
             payload.as_bytes(),
@@ -107,11 +145,112 @@ impl Store {
     /// Each verified receipt with the time its sealed file was written
     /// (seconds since the epoch).
     pub fn receipts_dated(&self) -> Result<Vec<(Receipt, i64)>, String> {
-        let mut receipts = Vec::new();
+        let mut receipts: Vec<(Receipt, i64)> = self.sealed("json")?;
+        receipts.extend(self.sealed::<Receipt>(LATER)?);
+        if receipts.iter().any(|(r, _)| r.version != 1) {
+            return Err("Unsupported association version".into());
+        }
+        // S4 migration (owner 2026-12-04): a record made before settings
+        // were compared by what they say about saves gets that value when
+        // its exact settings file (same path, same SHA-256) was later seen
+        // and sealed. The receipt itself is never rewritten.
+        // Unreadable or too many settings records upgrade nothing: those
+        // receipts keep the exact-file comparison.
+        if let Ok(known) = self.known_settings() {
+            for (receipt, _) in &mut receipts {
+                known.fill(&mut receipt.context.scope);
+                for origin in &mut receipt.origins {
+                    known.fill(&mut origin.context.scope);
+                }
+            }
+        }
+        // An observed save that continues a confirmation stands only while
+        // that confirmation does. If the confirmations cannot be read, none
+        // is taken to stand.
+        let standing = adopt::standing(self).unwrap_or_default();
+        for origin in receipts.iter_mut().flat_map(|(r, _)| &mut r.origins) {
+            if origin
+                .continues_adopted
+                .as_ref()
+                .is_some_and(|id| !standing.contains(id))
+            {
+                origin.state = OriginState::NeedsReview;
+                origin.explanation = CONFIRMATION_WITHDRAWN.into();
+            }
+        }
+        Ok(receipts)
+    }
+    /// Seals what the settings file of `scope`, exactly as it is now, says
+    /// about saves, once per file content. Nothing when it has no such
+    /// value or it is already sealed.
+    pub fn remember_settings(&self, scope: &Scope) -> Result<(), String> {
+        let Some(effective) = &scope.effective_settings else {
+            return Ok(());
+        };
+        let configuration = &scope.configuration;
+        let name = format!(
+            "{}.{SETTINGS}",
+            &sha(format!("{}\n{}", configuration.path.display(), configuration.sha256).as_bytes())
+                [..32]
+        );
+        if self.root.join(&name).exists() {
+            return Ok(());
+        }
+        // Only a receipt recorded without the value, with exactly this
+        // settings file, needs it; otherwise nothing is kept.
+        let lacks = |s: &Scope| {
+            s.effective_settings.is_none()
+                && s.configuration.path == configuration.path
+                && s.configuration.sha256 == configuration.sha256
+        };
+        let mut recorded = self.sealed::<Receipt>("json")?;
+        recorded.extend(self.sealed::<Receipt>(LATER)?);
+        if !recorded.iter().any(|(r, _)| {
+            lacks(&r.context.scope) || r.origins.iter().any(|o| lacks(&o.context.scope))
+        }) {
+            return Ok(());
+        }
+        // The Saves page and a launch may both get here; either one's
+        // record is the same record.
+        if self.root.join(&name).exists() {
+            return Ok(());
+        }
+        let published = self.publish_sealed(
+            &name,
+            &SettingsSeen {
+                version: 1,
+                path: configuration.path.clone(),
+                sha256: configuration.sha256.clone(),
+                effective: effective.clone(),
+            },
+        );
+        if published.is_err() && self.root.join(&name).exists() {
+            return Ok(());
+        }
+        published
+    }
+    pub fn known_settings(&self) -> Result<KnownSettings, String> {
+        let mut known = BTreeMap::new();
+        for (seen, _) in self.sealed::<SettingsSeen>(SETTINGS)? {
+            if seen.version != 1 {
+                return Err("Unsupported settings record version".into());
+            }
+            known.insert((seen.path, seen.sha256), seen.effective);
+        }
+        Ok(KnownSettings(known))
+    }
+    /// Every sealed file with this extension, verified against the capture
+    /// key, with the time it was written (seconds since the epoch). One
+    /// unreadable, unsafe or unverifiable file refuses them all.
+    pub fn sealed<T: serde::de::DeserializeOwned>(
+        &self,
+        extension: &str,
+    ) -> Result<Vec<(T, i64)>, String> {
+        let mut found = Vec::new();
         let mut count = 0;
         for e in fs::read_dir(&self.root).map_err(|e| e.to_string())? {
             let path = e.map_err(|e| e.to_string())?.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            if path.extension().and_then(|s| s.to_str()) != Some(extension) {
                 continue;
             }
             count += 1;
@@ -133,14 +272,11 @@ impl Store {
                 &mac,
             )
             .map_err(|_| "Association signature mismatch")?;
-            let r: Receipt =
+            let value: T =
                 serde_json::from_str(&signed.payload).map_err(|_| "Invalid association payload")?;
-            if r.version != 1 {
-                return Err("Unsupported association version".into());
-            }
-            receipts.push((r, obj.stamp.modified));
+            found.push((value, obj.stamp.modified));
         }
-        Ok(receipts)
+        Ok(found)
     }
 }
 fn metadata_object(path: &Path) -> Result<(Object, File), String> {
