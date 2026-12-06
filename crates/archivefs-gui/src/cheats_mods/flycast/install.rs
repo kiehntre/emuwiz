@@ -180,8 +180,7 @@ fn environment(launch: &LaunchView) -> ReviewResult<FlycastInstallEnvironment> {
     }
 }
 fn fresh_identity(game: &Path, product: &str) -> ReviewResult<()> {
-    let id =
-        archivefs_core::game_identity::inspect_catalogued_game_identity(game, Some("Dreamcast"));
+    let id = archivefs_core::game_identity::inspect_library_game_identity(game, Some("Dreamcast"));
     if verified_product(Some(&id), game)? != product {
         return Err("Game identity changed since Preview".into());
     }

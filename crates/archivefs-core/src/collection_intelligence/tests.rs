@@ -1362,10 +1362,11 @@ mod end_to_end {
 
 // ---- how the library scan treats links today ---------------------------------
 //
-// Characterisation, not a wish: both walkers skip every symbolic link without
-// counting it. Symlink-aware discovery (docs/COLLECTION_RECONCILIATION.md,
-// section 8) will change this deliberately; until then these tests pin what a
-// person actually gets, with the usual shapes a link can take.
+// Characterisation of what a person actually gets, with the usual shapes a
+// link can take. The library scan is symlink-aware since the symlink
+// collection (owner 2026-12-05): a working file link is listed once, a folder
+// link is followed only when switched on, and every other link is explained.
+// The discovery preview still skips links.
 
 mod scanner_today {
     use super::*;
@@ -1409,7 +1410,7 @@ mod scanner_today {
     }
 
     #[test]
-    fn the_library_scan_catalogues_no_link_and_does_not_mention_any() {
+    fn the_library_scan_lists_a_working_file_link_once_and_explains_every_other_link() {
         let (_temp, games) = library();
         let config = Config {
             configured_source_roots: Some(vec![games.clone()]),
@@ -1433,17 +1434,40 @@ mod scanner_today {
                     .into_owned()
             })
             .collect();
-        assert_eq!(names, ["Real.smd"], "only the real file is catalogued");
-        assert!(
+        // Since the symlink collection (owner 2026-12-05) the scan lists a
+        // working link to a game file kept elsewhere, once, under the link.
+        // Nothing behind the linked folder is listed (following folder links
+        // is off unless switched on), and no broken link or loop is a game.
+        assert_eq!(names, ["Linked.smd", "Real.smd"]);
+        // Every other link is explained, not dropped silently.
+        use crate::scan_links::{BrokenLinkCause, LinkOutcome};
+        let outcome = |name: &str| {
             discovery
-                .skipped_files
+                .links
                 .iter()
-                .all(|skipped| !skipped.path.starts_with(games.join("megadrive"))
-                    || skipped.path.ends_with("Real.smd")),
-            "links are dropped without a skip record: {:?}",
-            discovery.skipped_files
+                .find(|link| link.link.ends_with(name))
+                .map(|link| link.outcome.clone())
+        };
+        assert!(matches!(
+            outcome("big-games"),
+            Some(LinkOutcome::LinkedFolder { .. })
+        ));
+        assert_eq!(
+            outcome("Broken.smd"),
+            Some(LinkOutcome::Broken {
+                cause: BrokenLinkCause::TargetMissing
+            })
         );
-        // The reconciliation listing, by contrast, sees and explains all five.
+        for name in ["LoopA.smd", "LoopB.smd"] {
+            assert_eq!(
+                outcome(name),
+                Some(LinkOutcome::Broken {
+                    cause: BrokenLinkCause::Loop
+                }),
+                "{name}"
+            );
+        }
+        // The reconciliation listing sees and explains all five as well.
         let (findings, summary) = audit_links(&list(&games), &AtomicBool::new(false));
         assert_eq!((summary.total, summary.resolve, summary.broken), (5, 2, 3));
         assert_eq!(
@@ -1453,6 +1477,88 @@ mod scanner_today {
                 .count(),
             2
         );
+    }
+
+    /// A link into storage that was not checked, or that does not answer, is
+    /// told apart from a broken link and from each other, is never read, and
+    /// is listed as soon as the storage answers.
+    #[test]
+    fn a_link_into_unchecked_or_unavailable_storage_is_reported_as_such_and_not_as_broken() {
+        use crate::scan_links::{BrokenLinkCause, LinkOutcome, LinkResolver, RemoteVerdict};
+        let (temp, games) = library();
+        let root = temp.path().canonicalize().unwrap();
+        let games = root.join(games.strip_prefix(temp.path()).unwrap());
+        let remote = root.join("remote-storage");
+        // The folder the working link leads to is a remote (FUSE) mount.
+        let table = format!(
+            "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n40 22 0:50 / {} rw - fuse.rclone remote: rw\n",
+            remote.display()
+        );
+        let config = Config {
+            configured_source_roots: Some(vec![games.clone()]),
+            source_folders: vec![games.clone()],
+            mount_root: root.join("mount"),
+            ratarmount_bin: String::new(),
+            master_rom_root: None,
+        };
+        let scan = |probe: Option<RemoteVerdict>| {
+            let resolver = LinkResolver::with_table(
+                &table,
+                probe.map(|verdict| {
+                    Box::new(move |_: &std::path::Path| verdict)
+                        as Box<crate::scan_links::RemoteProbe>
+                }),
+            );
+            let discovery = ArchiveScanner::new(&config)
+                .with_link_resolver(resolver)
+                .scan_archives_with_summary()
+                .unwrap();
+            let listed = discovery
+                .archives
+                .iter()
+                .any(|archive| archive.path.ends_with("Linked.smd"));
+            let outcome = |name: &str| {
+                discovery
+                    .links
+                    .iter()
+                    .find(|link| link.link.ends_with(name))
+                    .map(|link| link.outcome.clone())
+            };
+            (listed, outcome("Linked.smd"), outcome("Broken.smd"))
+        };
+        let broken = Some(LinkOutcome::Broken {
+            cause: BrokenLinkCause::TargetMissing,
+        });
+
+        // Not checked: not listed, and said to be not checked.
+        let (listed, linked, gone) = scan(None);
+        assert!(!listed);
+        assert_eq!(
+            linked,
+            Some(LinkOutcome::Broken {
+                cause: BrokenLinkCause::NotChecked {
+                    mount: remote.clone()
+                }
+            })
+        );
+        assert_eq!(gone, broken);
+        // Checked and not answering: not listed, and said to be unavailable.
+        let (listed, linked, gone) = scan(Some(RemoteVerdict::Unavailable));
+        assert!(!listed);
+        assert_eq!(
+            linked,
+            Some(LinkOutcome::Broken {
+                cause: BrokenLinkCause::StorageUnavailable {
+                    mount: Some(remote.clone())
+                }
+            })
+        );
+        assert_eq!(gone, broken);
+        // Answering: the linked game is listed and nothing is reported for it.
+        let (listed, linked, gone) = scan(Some(RemoteVerdict::Available));
+        assert!(listed);
+        assert_eq!(linked, None);
+        assert_eq!(gone, broken);
     }
 
     #[test]
@@ -2099,6 +2205,7 @@ mod rename_history {
             deepest_existing_ancestor: None,
             found: Some(found.to_path_buf()),
             found_inode: None,
+            found_device: None,
             evidence: Vec::new(),
         };
         let inventory = list(&root.join("library"));

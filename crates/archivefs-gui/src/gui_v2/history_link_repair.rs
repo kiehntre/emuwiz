@@ -1,0 +1,232 @@
+//! GUI-v2 History: link repairs from "Library files check" → "Repair links",
+//! one row each. No record or Undo engine of its own: the rows are the
+//! repair receipts (`link_repair::link_repair_records`) and Undo is
+//! `link_repair::undo_link_repair`, the same call the Repair links screen
+//! makes. Undo marks the receipt undone, so it is offered once, from either
+//! place, and both show it as undone afterwards.
+//!
+//! Reading and undoing run off the UI thread.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use archivefs_core::repair::link_repair::{
+    LinkRepairRecord, link_repair_records, undo_link_repair,
+};
+use eframe::egui;
+
+use super::history_view::format_time;
+
+/// How stale the list may get while the page stays open.
+const REFRESH_AFTER: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(super) struct State {
+    records: Vec<LinkRepairRecord>,
+    loading: Option<Receiver<Vec<LinkRepairRecord>>>,
+    undoing: Option<(PathBuf, Receiver<Result<usize, String>>)>,
+    loaded_at: Option<Instant>,
+    confirm: Option<PathBuf>,
+    notice: Option<(PathBuf, Result<String, String>)>,
+    #[cfg(test)]
+    pub(super) test_dir: Option<PathBuf>,
+}
+
+impl State {
+    fn dir(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        {
+            self.test_dir.clone()
+        }
+        #[cfg(not(test))]
+        archivefs_core::repair::link_repair::default_link_repair_dir().ok()
+    }
+
+    pub(super) fn poll(&mut self, context: &egui::Context) {
+        if let Some((path, receiver)) = &self.undoing {
+            let path = path.clone();
+            let finished = match receiver.try_recv() {
+                Ok(result) => Some(result.map(|changed| {
+                    format!(
+                        "Undone: {changed} repaired link{} are back exactly as they were.",
+                        if changed == 1 { "" } else { "s" }
+                    )
+                })),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(
+                    "Undo stopped unexpectedly; it can be tried again.".into(),
+                )),
+            };
+            if let Some(result) = finished {
+                self.notice = Some((path, result));
+                self.undoing = None;
+                self.loading = None;
+                self.ensure_fresh(context, true);
+            }
+        }
+        if let Some(receiver) = &self.loading {
+            match receiver.try_recv() {
+                Ok(records) => {
+                    self.records = records;
+                    self.loading = None;
+                    self.loaded_at = Some(Instant::now());
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.loading = None,
+            }
+        }
+    }
+
+    pub(super) fn ensure_fresh(&mut self, context: &egui::Context, force: bool) {
+        let stale = self
+            .loaded_at
+            .is_none_or(|loaded| loaded.elapsed() > REFRESH_AFTER);
+        if self.loading.is_some() || self.undoing.is_some() || !(force || stale) {
+            return;
+        }
+        let Some(dir) = self.dir() else { return };
+        let (sender, receiver) = mpsc::channel();
+        self.loading = Some(receiver);
+        let context = context.clone();
+        crate::gui_v2::backend::spawn_worker(move || {
+            let _ = sender.send(link_repair_records(&dir));
+            context.request_repaint();
+        });
+    }
+
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_dir(dir: PathBuf) -> Self {
+        Self {
+            test_dir: Some(dir),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn records(&self) -> &[LinkRepairRecord] {
+        &self.records
+    }
+
+    #[cfg(test)]
+    pub(super) fn busy(&self) -> bool {
+        self.undoing.is_some() || self.loading.is_some()
+    }
+
+    pub(super) fn start_undo(&mut self, path: PathBuf, context: &egui::Context) {
+        self.confirm = None;
+        self.notice = None;
+        let (sender, receiver) = mpsc::channel();
+        self.undoing = Some((path.clone(), receiver));
+        let context = context.clone();
+        crate::gui_v2::backend::spawn_worker(move || {
+            let result = std::panic::catch_unwind(|| {
+                undo_link_repair(&path, &mut |_, _| {}).map(|receipt| receipt.changed)
+            })
+            .unwrap_or_else(|_| Err("Undo stopped unexpectedly; it can be tried again.".into()));
+            let _ = sender.send(result);
+            context.request_repaint();
+        });
+    }
+
+    /// Paints the section (nothing when there is nothing to show).
+    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+        if self.is_empty() {
+            return;
+        }
+        ui.add_space(8.0);
+        let busy = self.undoing.is_some();
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Link repairs");
+            if busy || self.is_loading() {
+                ui.spinner();
+            }
+        });
+        ui.label(
+            "Broken links repaired from Library files check. Undo puts every link of a repair \
+             back exactly as it was; no game file was ever changed. The same Undo is on the \
+             Repair links screen, and a repair can be undone only once.",
+        );
+        let mut ask = None;
+        let mut keep = false;
+        let mut go = None;
+        for record in &self.records {
+            let key = record.path.clone();
+            ui.push_id(("link-repair", &key), |ui| {
+                crate::ui::components::card(ui, |ui| {
+                    let receipt = &record.receipt;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format!(
+                            "Links repaired · {} link{}",
+                            receipt.changed,
+                            if receipt.changed == 1 { "" } else { "s" }
+                        ));
+                        ui.label(if receipt.stopped {
+                            "Stopped part-way"
+                        } else if receipt.unfinished {
+                            "Interrupted part-way"
+                        } else {
+                            "Completed"
+                        });
+                        ui.label(if record.can_undo() {
+                            "Undo available"
+                        } else {
+                            "Already undone"
+                        });
+                    });
+                    ui.label(format_time(record.started_unix));
+                    match &self.notice {
+                        Some((path, Ok(said))) if *path == key => {
+                            ui.label(said);
+                        }
+                        Some((path, Err(why))) if *path == key => {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                format!("Not undone: {why}"),
+                            );
+                        }
+                        _ => {}
+                    }
+                    ui.collapsing("Details", |ui| {
+                        ui.monospace(record.path.display().to_string());
+                    });
+                    if record.can_undo() {
+                        if self.confirm.as_ref() == Some(&key) {
+                            ui.label("Put every link of this repair back exactly as it was?");
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Yes, undo it"))
+                                    .clicked()
+                                {
+                                    go = Some(key.clone());
+                                }
+                                if ui.button("Keep the repair").clicked() {
+                                    keep = true;
+                                }
+                            });
+                        } else if ui.add_enabled(!busy, egui::Button::new("Undo…")).clicked() {
+                            ask = Some(key.clone());
+                        }
+                    }
+                });
+            });
+        }
+        if keep {
+            self.confirm = None;
+        }
+        if let Some(path) = ask {
+            self.confirm = Some(path);
+        }
+        if let Some(path) = go {
+            self.start_undo(path, ui.ctx());
+        }
+    }
+}

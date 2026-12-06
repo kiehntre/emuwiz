@@ -316,6 +316,9 @@ pub struct LinkFinding {
     #[serde(serialize_with = "lossy_option")]
     pub found: Option<PathBuf>,
     pub found_inode: Option<u64>,
+    /// The device of [`Self::found`], with `found_inode` its file identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_device: Option<u64>,
     pub evidence: Vec<String>,
 }
 
@@ -446,6 +449,9 @@ pub struct ReconciliationReport {
     pub links: LinkSummary,
     pub records: Vec<RecordFinding>,
     pub link_findings: Vec<LinkFinding>,
+    /// The library folders that were listed (the links are inside them).
+    #[serde(serialize_with = "lossy_list")]
+    pub library_folders: Vec<PathBuf>,
     /// Things the reader must know before trusting a number above.
     pub notes: Vec<String>,
 }

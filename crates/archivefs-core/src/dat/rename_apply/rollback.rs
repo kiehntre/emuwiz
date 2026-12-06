@@ -715,6 +715,8 @@ fn rollback_transaction_inner(
         crate::launch::es_de_publish::operation::require_independent(journal_dir, transaction)?;
     }
     // No Undo while an older, unsealing EmuWiz could rewrite this journal.
+    super::writer_gate::protect(journal_dir);
+    super::writer_gate::protect(Path::new(&transaction.source_scan_root));
     super::writer_gate::check()?;
     // Undo was surrendered on purpose (Finalise Replacement). This is judged
     // on the caller's copy here and again against the journal on disk by the
@@ -1828,6 +1830,8 @@ pub fn abandon_unavailable_links(
     indices: &[usize],
 ) -> Result<(), String> {
     crate::launch::es_de_publish::operation::require_independent(journal_dir, transaction)?;
+    super::writer_gate::protect(journal_dir);
+    super::writer_gate::protect(Path::new(&transaction.source_scan_root));
     super::writer_gate::check()?;
     let _live = super::journal::mark_transaction_live(journal_dir, &transaction.transaction_id);
     if indices.is_empty() {
