@@ -7,6 +7,7 @@ use crate::launch_readiness_page::{
     TypedLaunchRequest, gamer_play_action,
 };
 use archivefs_core::emulator_environment::retroarch::RetroArchEnvironmentReport;
+use archivefs_core::launch::local_adf_media;
 use archivefs_core::launch::{LaunchContainerKind, LaunchContentRef, build_launch_plan};
 use std::fs;
 

@@ -216,9 +216,12 @@ pub(crate) fn gather(selection: &Selection, binding: Binding) -> Inspection {
 }
 impl Inspection {
     fn metadata_current(&self) -> bool {
+        // Looked at on the interface thread: only files on this computer's
+        // own disks. Elsewhere the inspection stands until it is made again.
         self.files.iter().all(|(path, identity)| {
-            fs::symlink_metadata(path)
-                .is_ok_and(|m| m.is_file() && CapturedFileIdentity::capture(&m) == *identity)
+            !crate::storage_gate::in_place(path)
+                || fs::symlink_metadata(path)
+                    .is_ok_and(|m| m.is_file() && CapturedFileIdentity::capture(&m) == *identity)
         })
     }
 }
@@ -271,7 +274,12 @@ impl Controller {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        if state.worker.is_none() && state.needs_check {
+        // The reader is counted against the storage's budget, and is not
+        // started while the storage is not answering.
+        if state.worker.is_none()
+            && state.needs_check
+            && let Some(permit) = crate::storage_gate::permit(&selection.path)
+        {
             state.needs_check = false;
             let generation = state.generation;
             let key = selection.clone();
@@ -279,6 +287,7 @@ impl Controller {
             state.worker = Some(receiver);
             let repaint = state.repaint.clone();
             std::thread::spawn(move || {
+                let _permit = permit;
                 let result = environment_binding().map(|binding| gather(&key, binding));
                 let _ = sender.send((generation, key, result));
                 if let Some(context) = repaint {

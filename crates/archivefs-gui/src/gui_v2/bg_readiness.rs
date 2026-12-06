@@ -668,21 +668,61 @@ impl Scheduler {
     }
 
     /// Games that still need a check, nearest first, within capacity.
+    #[cfg(test)]
     pub(super) fn pick<'a>(
         &self,
         visible: impl Iterator<Item = &'a Game>,
         is_cached: impl Fn(&Game) -> bool,
     ) -> Vec<Job> {
-        let room = MAX_IN_FLIGHT.saturating_sub(self.in_flight);
+        let mut jobs = self.candidates(visible, is_cached);
+        jobs.truncate(self.room());
+        jobs
+    }
+
+    /// Games that still need a check, nearest first, among the first
+    /// [`MAX_CANDIDATES`] drawn, whatever the capacity. A caller that may
+    /// have to pass some of them by (their storage is not answering) takes
+    /// them through [`Scheduler::admit`], so those do not hold up the rest.
+    pub(super) fn candidates<'a>(
+        &self,
+        visible: impl Iterator<Item = &'a Game>,
+        is_cached: impl Fn(&Game) -> bool,
+    ) -> Vec<Job> {
         visible
             .take(MAX_CANDIDATES)
             .filter(|game| {
                 !game.is_preservation_only() && !self.settled.contains_key(&game.archive.id)
             })
             .filter(|game| !is_cached(game))
-            .take(room)
             .map(Job::for_game)
             .collect()
+    }
+
+    fn room(&self) -> usize {
+        MAX_IN_FLIGHT.saturating_sub(self.in_flight)
+    }
+
+    /// The candidates that may start now, nearest first, up to capacity.
+    /// `try_start` answers whether a job may start (with what it needs to
+    /// hold while it runs, e.g. its storage permit). A job it turns down is
+    /// passed by, not settled, so it is offered again on a later frame,
+    /// while the games after it still get their turn in this one.
+    pub(super) fn admit<T>(
+        &self,
+        jobs: Vec<Job>,
+        mut try_start: impl FnMut(&Job) -> Option<T>,
+    ) -> Vec<(Job, T)> {
+        let room = self.room();
+        let mut admitted = Vec::new();
+        for job in jobs {
+            if admitted.len() >= room {
+                break;
+            }
+            if let Some(held) = try_start(&job) {
+                admitted.push((job, held));
+            }
+        }
+        admitted
     }
 
     /// Mark a game decided without running anything (it is not eligible yet).
@@ -690,18 +730,28 @@ impl Scheduler {
         self.settled.insert(id, Outcome::Skipped);
     }
 
-    pub(super) fn spawn(&mut self, env: &EnvSnapshot, job: Job, context: egui::Context) {
+    /// `permit`: the reader's place in its storage's budget (see
+    /// `crate::storage_gate`), held until the check has ended.
+    pub(super) fn spawn(
+        &mut self,
+        env: &EnvSnapshot,
+        job: Job,
+        context: egui::Context,
+        permit: archivefs_core::source_availability::Permit,
+    ) {
         self.in_flight += 1;
         // Mark it so a slow check is not queued twice.
         self.settled.insert(job.id, Outcome::Unknown);
         let (epoch, cancel, sender) = (self.epoch, Arc::clone(&self.cancel), self.sender.clone());
         let env = env.clone();
         crate::gui_v2::backend::spawn_worker(move || {
+            let _permit = permit;
             let outcome = if cancel.load(Ordering::Relaxed) {
                 Outcome::Unknown
             } else {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    check(&env, &job, &cancel)
+                    // This thread may wait for a bounded answer.
+                    crate::storage_gate::waiting(|| check(&env, &job, &cancel))
                 }))
                 .unwrap_or(Outcome::Unknown)
             };
@@ -1288,6 +1338,33 @@ mod tests {
             all_cached.is_empty(),
             "games past the window are not looked at"
         );
+    }
+
+    #[test]
+    fn games_on_storage_that_is_not_answering_do_not_starve_the_rest() {
+        let games: Vec<Game> = (0..10).map(|i| game(i, "SNES")).collect();
+        let mut scheduler = Scheduler::default();
+        // The two games nearest the top are on stalled storage.
+        let refused = |job: &Job| (job.id >= 2).then_some(());
+        let candidates = scheduler.candidates(games.iter(), |_| false);
+        let admitted = scheduler.admit(candidates, refused);
+        assert_eq!(
+            admitted.iter().map(|(job, ())| job.id).collect::<Vec<_>>(),
+            [2, 3],
+            "healthy games farther down still start"
+        );
+        // The refused ones are not settled: a later frame offers them again.
+        assert!(!scheduler.settled.contains_key(&0));
+        assert!(!scheduler.settled.contains_key(&1));
+        let again = scheduler.candidates(games.iter(), |_| false);
+        assert_eq!(again[0].id, 0);
+        // Capacity still holds, and a full pool admits nothing.
+        scheduler.in_flight = MAX_IN_FLIGHT - 1;
+        let one = scheduler.admit(scheduler.candidates(games.iter(), |_| false), refused);
+        assert_eq!(one.len(), 1);
+        scheduler.in_flight = MAX_IN_FLIGHT;
+        let none = scheduler.admit(scheduler.candidates(games.iter(), |_| false), |_| Some(()));
+        assert!(none.is_empty());
     }
 
     #[test]

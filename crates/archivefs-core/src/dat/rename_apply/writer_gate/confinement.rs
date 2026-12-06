@@ -63,6 +63,18 @@ fn unescape(field: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
 }
 
+/// `kind:[number]`, the name the kernel gives a namespace handle.
+fn is_namespace_handle(root: &str) -> bool {
+    root.split_once(":[")
+        .and_then(|(kind, rest)| Some((kind, rest.strip_suffix(']')?)))
+        .is_some_and(|(kind, number)| {
+            !kind.is_empty()
+                && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
 /// Parses a whole mount table; one bad line makes the table unknown.
 fn parse(table: &str) -> Option<Vec<Mount>> {
     let mut mounts = Vec::new();
@@ -79,6 +91,13 @@ fn parse(table: &str) -> Option<Vec<Mount>> {
         let kind = right.next()?.to_string();
         let _source = right.next()?;
         let super_options = right.next().unwrap_or_default().to_string();
+        // A namespace handle kept open by a bind mount (`net:[4026…]` from
+        // Docker or `ip netns`) is not a file tree: nothing of ours can be
+        // reached through it. Any other root that is not a path still makes
+        // the table unknown.
+        if kind == "nsfs" && !root.is_absolute() && root.to_str().is_some_and(is_namespace_handle) {
+            continue;
+        }
         if !root.is_absolute() || !point.is_absolute() || !device.contains(':') {
             return None;
         }

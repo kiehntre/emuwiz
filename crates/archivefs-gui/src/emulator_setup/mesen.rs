@@ -298,11 +298,15 @@ impl Controller {
             && state
                 .checked
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            // Counted against the storage's reader budget; not started
+            // while the storage is not answering.
+            && let Some(permit) = crate::storage_gate::permit(&selection.path)
         {
             let (tx, rx) = mpsc::channel();
             state.pending = Some((selection.clone(), rx));
             let repaint = state.repaint.clone();
             std::thread::spawn(move || {
+                let _permit = permit;
                 let snapshot = match (MesenProfileDiscoveryRoots::from_environment(), load_store())
                 {
                     (Ok(roots), Ok(store)) => gather_recording(

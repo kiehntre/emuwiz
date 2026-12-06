@@ -563,6 +563,12 @@ impl Answers {
             {
                 continue;
             }
+            // The reader is counted against the storage's budget too, and
+            // is not started while the storage is not answering: like a
+            // question with no free worker, it is asked again.
+            let Ok(permit) = crate::storage_gate::permit_for(&stamp.0, stamp.1) else {
+                continue;
+            };
             let (sender, result) = mpsc::channel();
             let (worker, context, unanswered) =
                 (self.workers.clone(), context.clone(), keys.clone());
@@ -576,6 +582,7 @@ impl Answers {
                 // Also when a read panics, so the failure is shown.
                 let mut wake = Wake(Some(context));
                 let _worker = worker;
+                let _permit = permit;
                 let sender = sender;
                 let mut news = false;
                 for (key, held) in keys.into_iter().zip(held) {

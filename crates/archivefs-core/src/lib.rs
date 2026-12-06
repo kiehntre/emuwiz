@@ -337,6 +337,7 @@ pub mod registry_parity;
 /// provides a read-only audit that compares known hashes against the catalogue.
 /// Stage 1A: core model, parsers, indexes, and audit - no persistence or GUI.
 pub mod dat;
+pub mod exit_hold;
 
 /// One per Game: editions of one game and the one to show first. Read-only.
 pub mod editions;
@@ -3727,6 +3728,8 @@ pub fn set_source_role_at(
             target.display()
         )));
     }
+    // Two library writes: not ended between them by a closing EmuWiz.
+    let _hold = exit_hold::hold();
     let mut database = Database::open_or_create(database_path)?;
     register_configured_sources(&mut database, &sources)?;
     database.set_source_role(target, role)
@@ -3816,10 +3819,14 @@ pub fn assign_source_platform_at(
             target.display()
         )));
     }
+    // Two library writes: not ended between them by a closing EmuWiz. The
+    // scan that follows reads the game storage and is not held.
+    let hold = exit_hold::hold();
     let mut database = Database::open_or_create(database_path)?;
     register_configured_sources(&mut database, &sources)?;
     database.set_source_platform_assignment(target, Some(canonical))?;
     drop(database);
+    drop(hold);
     scan_source_folder_at(config_path, database_path, target, triggered_by)
 }
 
@@ -3877,6 +3884,9 @@ pub fn add_source_folder_at(
     };
     sources.push(new_source.clone());
 
+    // The configuration and then the library: a closing EmuWiz does not
+    // end the process between the two.
+    let _hold = exit_hold::hold();
     save_source_folder_configs_to(
         config_path,
         &sources,
@@ -3956,6 +3966,10 @@ pub fn set_source_folder_enabled_at(
     sources[index].enabled = enabled;
     let updated = sources[index].clone();
 
+    // The configuration and then the library: a closing EmuWiz does not
+    // end the process between the two. The scan that follows reads the
+    // game storage and is not held.
+    let hold = exit_hold::hold();
     save_source_folder_configs_to(
         config_path,
         &sources,
@@ -3966,6 +3980,7 @@ pub fn set_source_folder_enabled_at(
 
     let mut database = Database::open_or_create(database_path)?;
     let registered = register_configured_sources(&mut database, &sources)?;
+    drop(hold);
 
     let scan = if enabled {
         let folder = registered
@@ -4048,6 +4063,9 @@ pub fn remove_source_folder_at(
         })?;
     let removed_source = sources.remove(index);
 
+    // The configuration and then the library, in several steps: a closing
+    // EmuWiz does not end the process between them.
+    let _hold = exit_hold::hold();
     save_source_folder_configs_to(
         config_path,
         &sources,
@@ -7227,6 +7245,7 @@ impl<'a> ArchiveScanner<'a> {
             let area_rows_before = area.map(|index| discovery.nested_areas[index].archives);
             discovery.timings.filesystem_traversal_ns += traversal_started.elapsed().as_nanos();
             for entry in LinksLast::new(read_dir) {
+                crate::exit_hold::progress();
                 discovery.entries_seen = discovery.entries_seen.saturating_add(1);
                 let entry = match entry {
                     Ok(entry) => entry,

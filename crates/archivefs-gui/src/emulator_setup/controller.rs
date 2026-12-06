@@ -1030,6 +1030,16 @@ impl ArchiveFsApp {
         live: Option<&LoadedData>,
         firmware_use: super::firmware_answers::FirmwareUse,
     ) -> launch_readiness_page::LaunchReadinessInput {
+        // Every page that offers Play builds its input here, on the
+        // interface thread. The game's storage is asked first (off this
+        // thread, once, the answer held by the shared storage watch): until
+        // it has answered that it is delivering the file, nothing of the
+        // game is read and no plan, so no Play, exists.
+        if let Some(focused) = self.archive_context.focused.as_deref()
+            && crate::storage_gate::source(focused) != crate::storage_gate::Source::Open
+        {
+            return launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded;
+        }
         let freshness_for =
             |path: &Path, live: Option<&LoadedData>| self.evidence_freshness_for(path, live);
         let member_path = |record: &ArchiveRecord| self.resolved_archive_member_path(record);
@@ -1052,7 +1062,17 @@ impl ArchiveFsApp {
             self.catalogued_verified_system
                 .as_ref()
                 .filter(|(hinted, _)| hinted == path)
-                .and_then(|(path, system)| system.current_for(path))
+                .and_then(|(path, system)| {
+                    // Compares the file's stamp: looked at here only on
+                    // this computer's own disks, otherwise off this thread.
+                    let system = system.clone();
+                    *crate::storage_gate::looked(
+                        "verified-system",
+                        path,
+                        crate::storage_gate::also(&system),
+                        move |path| system.current_for(path),
+                    )?
+                })
         };
         let verified_then_changed = |path: &Path| {
             self.catalogued_verified_system
@@ -1068,6 +1088,13 @@ impl ArchiveFsApp {
                     .catalogued_platform_hint
                     .as_ref()
                     .is_none_or(|(hinted, _)| hinted != path)
+        };
+        // Applies only while the file is unchanged: its stamp is looked at
+        // here only on this computer's own disks, otherwise off this thread.
+        let remembered_system = |path: &Path| {
+            *crate::storage_gate::looked("remembered-launch-system", path, 0, |path| {
+                archivefs_core::launch::remembered_launch_system::remembered_launch_system(path)
+            })?
         };
         let system_trial = |path: &Path| {
             self.launch_system_trial
@@ -1092,8 +1119,7 @@ impl ArchiveFsApp {
             verified_system: &verified_system,
             verified_then_changed: &verified_then_changed,
             system_trial: &system_trial,
-            remembered_system:
-                &archivefs_core::launch::remembered_launch_system::remembered_launch_system,
+            remembered_system: &remembered_system,
             system_unknown: &system_unknown,
             firmware_use,
         }

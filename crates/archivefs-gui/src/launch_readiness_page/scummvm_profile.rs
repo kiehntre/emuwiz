@@ -161,9 +161,13 @@ pub(super) fn start_with_profile(
     };
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let result = preflight_and_launch_with_trainer_profile(&launch)
-            .map(|process| StandaloneProcess::ScummVmTrainer(Box::new(process)))
-            .map_err(|error| error.to_string());
+        // The storage answers first, whichever page's button this was.
+        let result =
+            crate::storage_gate::before_launch(&launch.selected_game_folder).and_then(|()| {
+                preflight_and_launch_with_trainer_profile(&launch)
+                    .map(|process| StandaloneProcess::ScummVmTrainer(Box::new(process)))
+                    .map_err(|error| error.to_string())
+            });
         let _ = sender.send(result);
     });
     Some(receiver)
