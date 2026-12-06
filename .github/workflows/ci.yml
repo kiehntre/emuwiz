@@ -92,7 +92,10 @@ jobs:
   # test-shard-coverage proves the partition from each shard's real --list.
   validation:
     name: Formatting and relevant tests (${{ matrix.shard }})
-    runs-on: ubuntu-latest
+    # Trusted runs (pushes, same-repo PRs) use the private GARM pool; fork PRs (fork == true) stay on GitHub-hosted runners.
+    runs-on: ${{ github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
+    # The cache write password lives only in this environment, which GitHub restricts to main (repository setting, not this file).
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 60
     needs: [classify]
     env:
@@ -122,7 +125,11 @@ jobs:
         with:
           toolchain: "1.97.1"
           components: rustfmt
+      - uses: ./.github/actions/garm-cache
+        with:
+          write-password: ${{ secrets.SCCACHE_WRITE_PASSWORD }}
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
         with:
           # Only main saves a cache; every branch and pull request restores main's.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -247,7 +254,10 @@ jobs:
   # Deliberately not gated on the change-risk tier.
   clippy:
     name: Clippy warning ratchet
-    runs-on: ubuntu-latest
+    # Trusted runs (pushes, same-repo PRs) use the private GARM pool; fork PRs (fork == true) stay on GitHub-hosted runners.
+    runs-on: ${{ github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
+    # The cache write password lives only in this environment, which GitHub restricts to main (repository setting, not this file).
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -255,7 +265,11 @@ jobs:
         with:
           toolchain: "1.97.1"
           components: clippy
+      - uses: ./.github/actions/garm-cache
+        with:
+          write-password: ${{ secrets.SCCACHE_WRITE_PASSWORD }}
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
         with:
           # Only main saves a cache; every branch and pull request restores main's.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -488,14 +502,21 @@ jobs:
 
   security:
     name: Dependency and secret audit
-    runs-on: ubuntu-latest
+    # Trusted runs (pushes, same-repo PRs) use the private GARM pool; fork PRs (fork == true) stay on GitHub-hosted runners.
+    runs-on: ${{ github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
+    # The cache write password lives only in this environment, which GitHub restricts to main (repository setting, not this file).
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97.1"
+      - uses: ./.github/actions/garm-cache
+        with:
+          write-password: ${{ secrets.SCCACHE_WRITE_PASSWORD }}
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
         with:
           # Only main saves a cache; every branch and pull request restores main's.
           save-if: ${{ github.ref == 'refs/heads/main' }}
