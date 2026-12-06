@@ -542,3 +542,107 @@ fn a_rollback_leaves_an_unreadable_confirmations_file_alone_and_says_so() {
     // Still recorded, so nothing about them is forgotten.
     assert_eq!(rolled.confirmations_added.len(), 2);
 }
+
+/// ORACLE condition 1 (#774): a confirmed set's id, which names its playlist
+/// and save, is its own, never a path. It survives a rename, a move, a file
+/// changed in place and Remove confirmation, once the player confirms the
+/// discs again; a different copy elsewhere gets its own id.
+#[test]
+fn a_confirmed_set_keeps_its_id_through_rename_move_change_and_remove() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = discs(root.path(), &["q1.chd", "q2.chd"]);
+    let store = PlayerConfirmedStore::beside_database(&root.path().join("library.sqlite3"));
+    let first = PlayerConfirmedOrder::capture(&paths).unwrap();
+    let id = first.key();
+    assert_eq!(id.len(), 32, "a random id, not a path digest");
+    store.confirm(first).unwrap();
+    let key_now = |store: &PlayerConfirmedStore| store.load().unwrap()[0].key();
+
+    // Renamed in place (as `mv` does: same size and modification time).
+    let renamed = root.path().join("Quest (Disc 2).chd");
+    fs::rename(&paths[1], &renamed).unwrap();
+    let again = [paths[0].clone(), renamed.clone()];
+    store
+        .confirm(PlayerConfirmedOrder::capture(&again).unwrap())
+        .unwrap();
+    assert_eq!(key_now(&store), id);
+    assert_eq!(store.load().unwrap().len(), 1);
+
+    // Moved to another folder.
+    let elsewhere = root.path().join("moved");
+    fs::create_dir(&elsewhere).unwrap();
+    let moved: Vec<PathBuf> = again
+        .iter()
+        .map(|path| {
+            let to = elsewhere.join(path.file_name().unwrap());
+            fs::rename(path, &to).unwrap();
+            to
+        })
+        .collect();
+    store
+        .confirm(PlayerConfirmedOrder::capture(&moved).unwrap())
+        .unwrap();
+    assert_eq!(key_now(&store), id);
+
+    // Touched in place: the confirmation stops counting, confirming again keeps the id.
+    let file = fs::OpenOptions::new().write(true).open(&moved[0]).unwrap();
+    file.set_modified(
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000),
+    )
+    .unwrap();
+    drop(file);
+    assert!(store.load().unwrap()[0].changed_file().is_some());
+    store
+        .confirm(PlayerConfirmedOrder::capture(&moved).unwrap())
+        .unwrap();
+    assert_eq!(key_now(&store), id);
+
+    // Remove confirmation, then confirm again.
+    assert!(store.remove(&moved).unwrap());
+    store
+        .confirm(PlayerConfirmedOrder::capture(&moved).unwrap())
+        .unwrap();
+    assert_eq!(key_now(&store), id);
+
+    // A copy kept beside the original is another set with its own id.
+    let copies = discs(root.path(), &["c1.chd", "c2.chd"]);
+    store
+        .confirm(PlayerConfirmedOrder::capture(&copies).unwrap())
+        .unwrap();
+    let keys: Vec<String> = store
+        .load()
+        .unwrap()
+        .iter()
+        .map(PlayerConfirmedOrder::key)
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
+}
+
+/// A confirmation written before ids existed keeps the id its paths gave
+/// it, and passes it on when its discs are renamed and confirmed again.
+#[test]
+fn an_older_confirmation_keeps_its_path_id_and_passes_it_on() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = discs(root.path(), &["o1.chd", "o2.chd"]);
+    let store = PlayerConfirmedStore::beside_database(&root.path().join("library.sqlite3"));
+    let mut old = PlayerConfirmedOrder::capture(&paths).unwrap();
+    old.set_id = None;
+    let legacy = old.key();
+    assert_eq!(legacy.len(), 16, "the earlier path-derived id");
+    let text = serde_json::to_string(&serde_json::json!({
+        "version": 1,
+        "orders": [old],
+    }))
+    .unwrap();
+    assert!(!text.contains("set_id"));
+    fs::write(store.path(), text).unwrap();
+    assert_eq!(store.load().unwrap()[0].key(), legacy);
+
+    let renamed = root.path().join("o2 renamed.chd");
+    fs::rename(&paths[1], &renamed).unwrap();
+    store
+        .confirm(PlayerConfirmedOrder::capture(&[paths[0].clone(), renamed]).unwrap())
+        .unwrap();
+    assert_eq!(store.load().unwrap()[0].key(), legacy);
+}

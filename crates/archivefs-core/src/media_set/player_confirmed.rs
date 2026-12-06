@@ -94,6 +94,32 @@ pub struct PlayerConfirmedOrder {
     pub companions: Vec<ConfirmedFile>,
     /// When the player confirmed it (UTC).
     pub confirmed_at: String,
+    /// The set's own id, chosen once when it is first confirmed and kept
+    /// when its discs are renamed or moved and confirmed again (#774,
+    /// ORACLE condition 1): the playlist, and so its save, is named after
+    /// it, never after a path. Absent in confirmations written before it
+    /// existed; those keep the id their paths gave them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_id: Option<String>,
+}
+
+/// Most confirmations kept after they were removed or replaced, only so a
+/// set confirmed again (after a rename, a move or Remove confirmation) gets
+/// its id back.
+const MAX_RETIRED: usize = 64;
+
+fn new_set_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| format!("a new id for the set could not be made ({error})"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn plain_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn is_sheet(path: &Path) -> bool {
@@ -141,6 +167,7 @@ impl PlayerConfirmedOrder {
             discs: captured,
             companions,
             confirmed_at: crate::database::now_utc_string(),
+            set_id: Some(new_set_id()?),
         })
     }
 
@@ -164,8 +191,12 @@ impl PlayerConfirmedOrder {
             .map(|file| file.path.as_path())
     }
 
-    /// Stable id of this group of discs in this order.
-    fn key(&self) -> String {
+    /// Stable id of this set: its own id, or for a confirmation written
+    /// before ids existed, the one its disc paths gave it.
+    pub fn key(&self) -> String {
+        if let Some(id) = self.set_id.as_deref().filter(|id| plain_id(id)) {
+            return id.to_string();
+        }
         let mut hash = Sha256::new();
         for disc in &self.discs {
             hash.update(disc.path.as_os_str().as_encoded_bytes());
@@ -176,6 +207,21 @@ impl PlayerConfirmedOrder {
             .take(8)
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+
+    /// Whether `self` is `earlier` confirmed again: the same number of
+    /// discs, each the same size, and each either at the same path (a file
+    /// that changed in place) or, when it was renamed or moved, with the same
+    /// modification time while nothing is left at its old path. Reads only
+    /// file metadata.
+    fn continues(&self, earlier: &PlayerConfirmedOrder) -> bool {
+        self.discs.len() == earlier.discs.len()
+            && self.discs.iter().zip(&earlier.discs).all(|(now, then)| {
+                now.size == then.size
+                    && (now.path == then.path
+                        || (now.modified == then.modified
+                            && std::fs::symlink_metadata(&then.path).is_err()))
+            })
     }
 }
 
@@ -423,6 +469,9 @@ pub fn player_confirmed_set(
 struct StoreFile {
     version: u64,
     orders: Vec<PlayerConfirmedOrder>,
+    /// Removed or replaced confirmations, newest last; see [`MAX_RETIRED`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<PlayerConfirmedOrder>,
 }
 
 /// The player's confirmations on disk. Every call opens files: use it from a
@@ -455,6 +504,10 @@ impl PlayerConfirmedStore {
     /// Every saved confirmation, whether or not its files are unchanged.
     /// `Err` is the plain reason confirmations are unavailable.
     pub fn load(&self) -> Result<Vec<PlayerConfirmedOrder>, String> {
+        self.load_file().map(|file| file.orders)
+    }
+
+    fn load_file(&self) -> Result<StoreFile, String> {
         let unavailable = |why: String| {
             format!(
                 "Your confirmed disc orders are unavailable: {} {why}. EmuWiz has not changed that file.",
@@ -463,7 +516,13 @@ impl PlayerConfirmedStore {
         };
         let metadata = match std::fs::symlink_metadata(&self.path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(StoreFile {
+                    version: STORE_VERSION,
+                    orders: Vec::new(),
+                    retired: Vec::new(),
+                });
+            }
             Err(error) => return Err(unavailable(format!("could not be read ({error})"))),
         };
         if !metadata.file_type().is_file() {
@@ -503,7 +562,8 @@ impl PlayerConfirmedStore {
         let file: StoreFile = serde_json::from_value(value)
             .map_err(|_| unavailable("is damaged and cannot be understood".into()))?;
         if file.orders.len() > MAX_ORDERS
-            || file.orders.iter().any(|order| {
+            || file.retired.len() > MAX_RETIRED
+            || file.orders.iter().chain(&file.retired).any(|order| {
                 order.discs.len() < 2
                     || order.discs.len() > MAX_CONFIRMED_DISCS
                     || order
@@ -515,15 +575,31 @@ impl PlayerConfirmedStore {
         {
             return Err(unavailable("is damaged and cannot be understood".into()));
         }
-        Ok(file.orders)
+        Ok(file)
     }
 
     /// Saves `order`, replacing any confirmation that names one of its discs.
     /// Read-modify-write under the store's lock, so two EmuWiz windows cannot
     /// lose each other's confirmation.
-    pub fn confirm(&self, order: PlayerConfirmedOrder) -> Result<(), String> {
-        self.change(|orders| {
-            orders.retain(|saved| !order.discs.iter().any(|disc| saved.names(&disc.path)));
+    /// A set confirmed again after its discs were renamed, moved or changed
+    /// in place, or after Remove confirmation, keeps its earlier id, so its
+    /// playlist and save keep their name.
+    pub fn confirm(&self, mut order: PlayerConfirmedOrder) -> Result<(), String> {
+        self.change_all(|orders, retired| {
+            if let Some(earlier) = orders
+                .iter()
+                .chain(retired.iter().rev())
+                .find(|earlier| order.continues(earlier))
+            {
+                order.set_id = Some(earlier.key());
+            }
+            let key = order.key();
+            let (replaced, kept): (Vec<_>, Vec<_>) = std::mem::take(orders)
+                .into_iter()
+                .partition(|saved| order.discs.iter().any(|disc| saved.names(&disc.path)));
+            *orders = kept;
+            retired.retain(|old| old.key() != key);
+            retire(retired, replaced.into_iter().filter(|old| old.key() != key));
             if orders.len() >= MAX_ORDERS {
                 return Err("there are too many confirmed disc orders to add another".into());
             }
@@ -536,16 +612,30 @@ impl PlayerConfirmedStore {
     /// Removes the confirmation(s) naming any of `discs`: the undo of
     /// [`Self::confirm`]. `Ok(false)` when there was none.
     pub fn remove(&self, discs: &[PathBuf]) -> Result<bool, String> {
-        self.change(|orders| {
-            let before = orders.len();
-            orders.retain(|saved| !discs.iter().any(|disc| saved.names(disc)));
-            Ok(orders.len() != before)
+        self.change_all(|orders, retired| {
+            let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(orders)
+                .into_iter()
+                .partition(|saved| discs.iter().any(|disc| saved.names(disc)));
+            *orders = kept;
+            let changed = !removed.is_empty();
+            retire(retired, removed);
+            Ok(changed)
         })
     }
 
     fn change(
         &self,
         edit: impl FnOnce(&mut Vec<PlayerConfirmedOrder>) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        self.change_all(|orders, _| edit(orders))
+    }
+
+    fn change_all(
+        &self,
+        edit: impl FnOnce(
+            &mut Vec<PlayerConfirmedOrder>,
+            &mut Vec<PlayerConfirmedOrder>,
+        ) -> Result<bool, String>,
     ) -> Result<bool, String> {
         let parent = self
             .path
@@ -554,13 +644,18 @@ impl PlayerConfirmedStore {
             .ok_or("the confirmed disc orders have no folder to be saved in")?;
         let _lock = StoreLock::acquire(&self.path.with_extension("lock"), parent)?;
         // Read under the lock. An unavailable file stops here, unchanged.
-        let mut orders = self.load()?;
-        if !edit(&mut orders)? {
+        let StoreFile {
+            mut orders,
+            mut retired,
+            ..
+        } = self.load_file()?;
+        if !edit(&mut orders, &mut retired)? {
             return Ok(false);
         }
         let text = serde_json::to_string_pretty(&StoreFile {
             version: STORE_VERSION,
             orders,
+            retired,
         })
         .map_err(|error| format!("the confirmed disc orders could not be written ({error})"))?;
         let exists = std::fs::symlink_metadata(&self.path).is_ok();
@@ -575,6 +670,16 @@ impl PlayerConfirmedStore {
             .map_err(|error| format!("the confirmed disc orders could not be saved ({error})"))?;
         Ok(true)
     }
+}
+
+/// Keeps `old` for id continuity only, newest last, at most [`MAX_RETIRED`].
+fn retire(
+    retired: &mut Vec<PlayerConfirmedOrder>,
+    old: impl IntoIterator<Item = PlayerConfirmedOrder>,
+) {
+    retired.extend(old);
+    let excess = retired.len().saturating_sub(MAX_RETIRED);
+    retired.drain(..excess);
 }
 
 /// Appended to a database backup's file name: the confirmations as they were
@@ -616,6 +721,7 @@ pub fn back_up_confirmations(database: &Path, backup: &Path) -> Result<Option<us
     let text = serde_json::to_string_pretty(&StoreFile {
         version: STORE_VERSION,
         orders,
+        retired: Vec::new(),
     })
     .map_err(|error| format!("the confirmed disc orders could not be copied ({error})"))?;
     crate::atomic_text::create_new_private(&backup_sidecar_of(backup), text.as_bytes()).map_err(
