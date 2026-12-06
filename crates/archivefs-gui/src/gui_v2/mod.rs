@@ -11,7 +11,6 @@ mod artwork_fallback;
 mod auto_identify;
 mod backend;
 mod bezel;
-mod picture_style;
 mod bezel_history;
 mod bg_readiness;
 mod big_picture;
@@ -105,6 +104,7 @@ mod osk;
 mod pad_mouse;
 mod pad_play;
 mod pad_shell;
+mod picture_style;
 #[cfg(target_os = "linux")]
 mod relocation_page;
 mod romm_title;
