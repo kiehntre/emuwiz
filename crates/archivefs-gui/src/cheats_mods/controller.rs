@@ -1,7 +1,5 @@
 use crate::*;
 
-/// Shown when an online cheat source is not asked about a linked game.
-
 impl ArchiveFsApp {
     pub(crate) fn show_cheat_sources_page(&mut self, context: &egui::Context, ui: &mut egui::Ui) {
         if self.sources_ui.cheat_sources_page.is_none() {
