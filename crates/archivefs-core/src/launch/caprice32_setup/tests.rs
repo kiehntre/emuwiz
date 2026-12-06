@@ -690,3 +690,23 @@ fn a_same_size_same_second_swap_is_refused_by_saved_evidence_and_by_the_byte_com
     // Nothing was written to the swapped file.
     assert_eq!(std::fs::read(&lab.disk).unwrap(), other);
 }
+
+/// Defect 1 at 9c0916a4: a game below a followed folder link is read at its
+/// real file and launched; the real file is never written.
+#[test]
+fn a_game_below_a_folder_link_launches_and_its_real_file_is_unchanged() {
+    let mut f = Fixture::complete("exit 0");
+    let root = f.root();
+    std::fs::create_dir_all(root.join("store")).unwrap();
+    let real = root.join("store/Game (Side A).dsk");
+    std::fs::rename(&f.game, &real).unwrap();
+    std::fs::create_dir_all(root.join("library")).unwrap();
+    symlink(root.join("store"), root.join("library/Amstrad CPC")).unwrap();
+    f.game = root.join("library/Amstrad CPC/Game (Side A).dsk");
+    let before = std::fs::read(&real).unwrap();
+
+    let mut launched = f.launch().unwrap();
+
+    assert_eq!(wait(&mut launched), Some(0));
+    assert_eq!(std::fs::read(&real).unwrap(), before);
+}

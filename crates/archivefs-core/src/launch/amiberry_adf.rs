@@ -362,7 +362,13 @@ fn review_for_key(
     }
     let exe = executable(&program.executable).map_err(AmiberryAdfRefusal::Profile)?;
     let config = binding(profile).map_err(AmiberryAdfRefusal::Profile)?;
-    let content = binding(selected).map_err(AmiberryAdfRefusal::Profile)?;
+    // A disk reached through a library link is bound at its real file (the
+    // canonical check is unchanged); the row stays the disk's path, so the
+    // launch resolves it again and its kept disk goes by the library row.
+    let mut content = super::linked_content::file_to_check(selected)
+        .and_then(|real| binding(&real))
+        .map_err(AmiberryAdfRefusal::Profile)?;
+    content.path = selected.to_path_buf();
     let settings = settings_with(profile, setting_allowed, |key| {
         format!(
             "Profile setting '{key}' is outside Blue's reviewed Amiberry floppy subset (hard disks, CDs, includes, save states and scripts are refused). Use a simpler profile; EmuWiz will not rewrite it."

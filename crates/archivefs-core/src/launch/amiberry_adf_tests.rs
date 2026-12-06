@@ -839,3 +839,85 @@ fn each_refusal_says_whether_it_is_about_the_game_file_or_the_setup() {
         assert_eq!(refusal.is_about_the_game_file(), about_file, "{refusal:?}");
     }
 }
+
+/// Moves the lab's disk to `store/` and returns the library row that reaches
+/// it through a followed folder link (`library/Amiga` -> `store`).
+fn behind_a_folder_link(lab: &Lab) -> (PathBuf, PathBuf) {
+    let store = lab.base.join("store");
+    fs::create_dir_all(&store).unwrap();
+    let real = store.join("Speedball.adf");
+    fs::rename(&lab.adf, &real).unwrap();
+    fs::create_dir_all(lab.base.join("library")).unwrap();
+    std::os::unix::fs::symlink(&store, lab.base.join("library/Amiga")).unwrap();
+    (lab.base.join("library/Amiga/Speedball.adf"), real)
+}
+
+fn identity_of(path: &Path) -> crate::launch::process_spawn::CapturedFileIdentity {
+    crate::launch::process_spawn::CapturedFileIdentity::capture(&fs::metadata(path).unwrap())
+}
+
+/// Defect 1 at 9c0916a4 (verified route): a disk below a folder link is bound
+/// at its real file, and the row stays the disk's path (the key of its kept
+/// disk). The canonical check itself is unchanged.
+#[test]
+fn a_disk_below_a_folder_link_is_reviewed_with_the_row_kept_as_its_path() {
+    let lab = lab();
+    let profile = lab.profile("A500.uae", &lab.plain());
+    let (row, real) = behind_a_folder_link(&lab);
+
+    let reviewed = review_amiberry_adf_profile(&lab.exe, &profile, &row, &identity()).unwrap();
+
+    assert_eq!(reviewed.request.selected_content, row);
+    assert_eq!(reviewed.machine.floppy_mounts, vec![row.clone()]);
+    assert_eq!(reviewed.request.content_identity, identity_of(&real));
+    // A disk whose own path is a link is still refused by the canonical check.
+    let link = lab.base.join("store/link.adf");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(review_amiberry_adf_profile(&lab.exe, &profile, &link, &identity()).is_err());
+}
+
+/// Defect 1, "Try anyway" route: the same binding for an unverified key.
+#[test]
+fn a_disk_below_a_folder_link_is_reviewed_for_try_anyway() {
+    let lab = lab();
+    let profile = lab.profile("A500.uae", &lab.plain());
+    let (row, real) = behind_a_folder_link(&lab);
+    let program = AmiberryProgram {
+        executable: lab.exe.clone(),
+        installation: LaunchInstallation::Native,
+        flatpak_user_dir: None,
+        flatpak_build: None,
+    };
+    let key = unverified_adf_key(&row).unwrap().game_key;
+
+    let reviewed = review_for_key(&program, &profile, &row, &key).unwrap();
+
+    assert_eq!(reviewed.request.selected_content, row);
+    assert_eq!(reviewed.request.identity_evidence, key);
+    assert_eq!(reviewed.request.content_identity, identity_of(&real));
+}
+
+/// Defect 1, Flatpak Amiberry: selected and reviewed the same way.
+#[test]
+fn a_disk_below_a_folder_link_is_reviewed_for_a_flatpak_amiberry() {
+    let f = flatpak_lab();
+    let profile = f.profile("A500.uae", &f.lab.plain());
+    f.deploy(&f.roots.xdg_data_home, "build-1");
+    f.flatpak_program();
+    let (row, real) = behind_a_folder_link(&f.lab);
+
+    let reviewed = select_amiberry_adf_profile(
+        &identity(),
+        &row,
+        &f.installation(vec![profile]),
+        &f.roots,
+    )
+    .unwrap();
+
+    assert_eq!(reviewed.request.selected_content, row);
+    assert_eq!(reviewed.request.content_identity, identity_of(&real));
+    assert!(matches!(
+        reviewed.program.installation,
+        LaunchInstallation::Flatpak { .. }
+    ));
+}
