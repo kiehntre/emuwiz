@@ -92,10 +92,10 @@ jobs:
   # test-shard-coverage proves the partition from each shard's real --list.
   validation:
     name: Formatting and relevant tests (${{ matrix.shard }})
-    # Trusted runs (main, same-repo PRs) use the private GARM pool; fork PRs stay on GitHub-hosted runners.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
+    # Trusted runs (pushes, same-repo PRs) use the private GARM pool; fork PRs (fork == true) stay on GitHub-hosted runners.
+    runs-on: ${{ github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
     # The cache write password lives only in this environment, which GitHub restricts to main (repository setting, not this file).
-    environment: ${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && 'cache-write' || '' }}
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 60
     needs: [classify]
     env:
@@ -254,10 +254,10 @@ jobs:
   # Deliberately not gated on the change-risk tier.
   clippy:
     name: Clippy warning ratchet
-    # Trusted runs (main, same-repo PRs) use the private GARM pool; fork PRs stay on GitHub-hosted runners.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
+    # Trusted runs (pushes, same-repo PRs) use the private GARM pool; fork PRs (fork == true) stay on GitHub-hosted runners.
+    runs-on: ${{ github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
     # The cache write password lives only in this environment, which GitHub restricts to main (repository setting, not this file).
-    environment: ${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && 'cache-write' || '' }}
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -502,10 +502,10 @@ jobs:
 
   security:
     name: Dependency and secret audit
-    # Trusted runs (main, same-repo PRs) use the private GARM pool; fork PRs stay on GitHub-hosted runners.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
+    # Trusted runs (pushes, same-repo PRs) use the private GARM pool; fork PRs (fork == true) stay on GitHub-hosted runners.
+    runs-on: ${{ github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
     # The cache write password lives only in this environment, which GitHub restricts to main (repository setting, not this file).
-    environment: ${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && 'cache-write' || '' }}
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
