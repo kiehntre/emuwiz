@@ -1447,8 +1447,31 @@ pub fn preflight_and_launch_retroarch(
     environment: &DiscoveryEnvironment,
 ) -> Result<LaunchedRetroArchProcess, LaunchExecutionError> {
     let mut command = preflight_retroarch_launch(request, filesystem, environment)?;
-    add_picture_style(&mut command, request, filesystem, environment);
-    Ok(spawn_retroarch(command)?)
+    let style = add_picture_style(&mut command, request, filesystem, environment);
+    let process = spawn_with_style(command, style)?;
+    Ok(process)
+}
+
+/// [`spawn_retroarch`], then (when a picture style runs RetroArch on a copy
+/// of the person's settings) keeps what they change during play once it exits.
+fn spawn_with_style(
+    command: RetroArchCommand,
+    style: Option<crate::apollo::retroarch::PendingStyleWriteback>,
+) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
+    match spawn_retroarch(command) {
+        Ok(process) => {
+            if let Some(style) = style {
+                style.watch(process.pid);
+            }
+            Ok(process)
+        }
+        Err(error) => {
+            if let Some(style) = style {
+                style.discard();
+            }
+            Err(error)
+        }
+    }
 }
 
 /// APOLLO: adds the picture style remembered for this game (else for its
@@ -1462,19 +1485,20 @@ fn add_picture_style(
     request: &RetroArchLaunchRequest,
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
-) {
+) -> Option<crate::apollo::retroarch::PendingStyleWriteback> {
     if cfg!(test) {
-        return;
+        return None;
     }
-    let (store, output_dir) = match (
+    let (store, output_dir, backup_dir) = match (
         crate::apollo::default_display_presets_path(),
         crate::app_dirs::data_path("apollo"),
+        crate::app_dirs::data_path("retroarch-settings-backups"),
     ) {
-        (Ok(store), Ok(dir)) => (store, dir),
-        _ => return,
+        (Ok(store), Ok(dir), Ok(backups)) => (store, dir, backups),
+        _ => return None,
     };
     if !store.exists() {
-        return;
+        return None;
     }
     let folders = match super::cheat_runtime_retroarch::real_retroarch_folders(
         command,
@@ -1484,18 +1508,20 @@ fn add_picture_style(
         Ok(folders) => folders,
         Err(error) => {
             log::warn!("APOLLO: picture style not applied: {error}");
-            return;
+            return None;
         }
     };
     crate::apollo::retroarch::apply_remembered_retroarch_style(
         &store,
         &output_dir,
+        &backup_dir,
         &request.expected_platform_id,
         Some(&request.expected_game_key),
         &folders.config,
         folders.shaders.as_deref(),
         &mut command.arguments,
-    );
+    )
+    .and_then(|applied| applied.writeback)
 }
 
 /// [`preflight_retroarch_launch`] (unchanged) followed, when Preview planned
@@ -1928,8 +1954,8 @@ pub fn preflight_and_launch_retroarch_with_playlist(
 ) -> Result<LaunchedRetroArchProcess, LaunchExecutionError> {
     let mut prepared =
         prepare_retroarch_launch_with_playlist(request, filesystem, environment, playlist)?;
-    add_picture_style(&mut prepared.command, request, filesystem, environment);
-    let mut process = spawn_retroarch(prepared.command)?;
+    let style = add_picture_style(&mut prepared.command, request, filesystem, environment);
+    let mut process = spawn_with_style(prepared.command, style)?;
     process.staged_cartridge = prepared.staged_cartridge;
     process.linked_media = prepared.linked_media;
     Ok(process)
