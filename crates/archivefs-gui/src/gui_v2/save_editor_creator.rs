@@ -55,6 +55,13 @@ pub(super) struct Creator {
     /// while with many copies, so the window never waits for it; changing
     /// the copies drops it, and its answer then goes nowhere.
     sums_running: Option<SumsJob>,
+    /// Copies being read on a worker thread (the files may be on a slow or
+    /// remote disk).
+    reading: Option<std::sync::mpsc::Receiver<Vec<(PathBuf, Result<Vec<u8>, String>)>>>,
+    /// A checksum search over the current copies finished and found none.
+    searched_none: bool,
+    /// The person confirmed the game does not check its save.
+    no_sum_confirmed: bool,
     by_hand: SumByHand,
     message: Option<(StatusTone, String)>,
 }
@@ -331,11 +338,50 @@ impl Creator {
         self.copies.first().map(|copy| copy.bytes.len() as u64)
     }
 
-    fn add_copies(&mut self, paths: Vec<PathBuf>) {
-        for path in paths {
+    /// Starts reading `paths` on a worker thread; [`Self::poll_copies`] adds
+    /// them in order once read. `wake` repaints the window then.
+    fn add_copies(&mut self, paths: Vec<PathBuf>, wake: egui::Context) {
+        let (answer, receiver) = std::sync::mpsc::channel();
+        self.reading = Some(receiver);
+        super::backend::spawn_worker(move || {
+            let read = paths
+                .into_iter()
+                .map(|path| {
+                    let bytes = commit::read_bytes(&path).map_err(|error| error.to_string());
+                    (path, bytes)
+                })
+                .collect();
+            let _ = answer.send(read);
+            wake.request_repaint();
+        });
+    }
+
+    /// Adds the copies a finished read brought, if it has finished.
+    fn poll_copies(&mut self) {
+        let Some(receiver) = &self.reading else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(read) => {
+                self.reading = None;
+                self.take_copies(read);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.reading = None;
+                self.message = Some((
+                    StatusTone::Blocked,
+                    "Reading the copies stopped unexpectedly. Nothing was added; try again.".into(),
+                ));
+            }
+        }
+    }
+
+    fn take_copies(&mut self, read: Vec<(PathBuf, Result<Vec<u8>, String>)>) {
+        for (path, bytes) in read {
             let name = path.display().to_string();
-            match commit::read_bytes(&path) {
-                Err(error) => self.message = Some((StatusTone::Blocked, error.to_string())),
+            match bytes {
+                Err(error) => self.message = Some((StatusTone::Blocked, error)),
                 Ok(bytes) if self.size().is_some_and(|size| size != bytes.len() as u64) => {
                     self.message = Some((
                         StatusTone::Blocked,
@@ -493,6 +539,7 @@ impl Creator {
         self.found = None;
         self.found_sums = None;
         self.sums_running = None;
+        self.searched_none = false;
     }
 
     /// Starts looking for a checksum in the copies on a worker thread;
@@ -518,6 +565,12 @@ impl Creator {
         });
     }
 
+    /// Keeps what a finished checksum search answered.
+    fn take_sums(&mut self, found: Result<Findings, String>) {
+        self.searched_none = found.as_ref().is_ok_and(|f| f.found.is_empty());
+        self.found_sums = Some(found);
+    }
+
     /// Takes the answer of a finished checksum search, if there is one.
     fn poll_sums(&mut self) {
         let Some(job) = &self.sums_running else {
@@ -525,8 +578,8 @@ impl Creator {
         };
         match job.answer.try_recv() {
             Ok(found) => {
-                self.found_sums = Some(found);
                 self.sums_running = None;
+                self.take_sums(found);
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -621,6 +674,15 @@ impl Creator {
     fn save(&mut self, store: &TemplateStore) -> Result<Stored, String> {
         let size = self.size().ok_or("add a copy of the save first")?;
         let template = self.draft.template(size);
+        // With no checksum, edits are protected by none: only after a search
+        // that found none, or the person saying the game checks nothing.
+        if template.checksums.is_empty() && !self.searched_none && !self.no_sum_confirmed {
+            return Err(
+                "This template has no checksum. Look for one in your copies or describe it by \
+                 hand, or confirm that the game does not check its save."
+                    .into(),
+            );
+        }
         // Checked on your saves: every checksum must match every copy.
         for sum in &template.checksums {
             if let Some(index) = self
@@ -682,6 +744,7 @@ pub(super) fn show(
 }
 
 fn copies(ui: &mut egui::Ui, creator: &mut Creator) {
+    creator.poll_copies();
     ui.strong(format!("1. Copies of the save ({})", creator.copies.len()));
     let mut remove = None;
     let first_seen = creator.copies.len();
@@ -738,13 +801,23 @@ fn copies(ui: &mut egui::Ui, creator: &mut Creator) {
         creator.copies_changed();
     }
     ui.horizontal_wrapped(|ui| {
-        if action_button(ui, "Add copies of the save…", ActionStyle::Secondary, true).clicked()
+        if action_button(
+            ui,
+            "Add copies of the save…",
+            ActionStyle::Secondary,
+            creator.reading.is_none(),
+        )
+        .clicked()
             && let Some(paths) = rfd::FileDialog::new()
                 .set_title("Choose copies of one save, oldest first")
                 .pick_files()
         {
             creator.message = None;
-            creator.add_copies(paths);
+            creator.add_copies(paths, ui.ctx().clone());
+        }
+        if creator.reading.is_some() {
+            ui.spinner();
+            ui.label("Reading the copies…");
         }
         ui.label("Largest value you expect");
         egui::ComboBox::from_id_salt("creator_sizes")
@@ -1344,6 +1417,20 @@ fn draft(
     if let Some(size) = size {
         ui.label(egui::RichText::new(format!("Fits saves of exactly {size} bytes.")).small());
     }
+    if creator.draft.checksums.is_empty() {
+        if creator.searched_none {
+            ui.label(
+                "No checksum: the search found none in your copies. Edits made with this template \
+                 are not protected by one.",
+            );
+        } else {
+            ui.checkbox(
+                &mut creator.no_sum_confirmed,
+                "This game does not check its save (no checksum). Edits will not be protected \
+                 by one.",
+            );
+        }
+    }
     let ready = store.is_some() && !creator.draft.fields.is_empty();
     ui.horizontal_wrapped(|ui| {
         let label = if creator.draft.key.is_some() {
@@ -1463,7 +1550,7 @@ mod tests {
             .answer
             .recv_timeout(std::time::Duration::from_secs(120))
             .expect("the search finishes");
-        creator.found_sums = Some(found);
+        creator.take_sums(found);
     }
 
     #[test]
@@ -1563,6 +1650,37 @@ mod tests {
         let store = TemplateStore::at(dir.path());
         assert!(creator.save(&store).is_err(), "a template needs a name");
         creator.draft.name = "My game".into();
+        // No checksum: refused until a search found none or the person
+        // confirms the game checks nothing.
+        let why = creator.save(&store).unwrap_err();
+        assert!(why.contains("has no checksum"), "{why}");
+        assert!(store.list().templates.is_empty());
+        // A finished search records whether it found none.
+        find_sums_and_wait(&mut creator);
+        let none = creator
+            .found_sums
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .found
+            .is_empty();
+        assert_eq!(creator.searched_none, none);
+        // Found none: saving is allowed; changing the copies forgets that.
+        creator.searched_none = true;
+        let other = TemplateStore::at(dir.path().join("other"));
+        assert!(creator.save(&other).is_ok());
+        creator.draft.key = None;
+        creator.copies_changed();
+        assert!(!creator.searched_none);
+        assert!(
+            creator
+                .save(&store)
+                .unwrap_err()
+                .contains("has no checksum")
+        );
+        // Or the person confirms it.
+        creator.no_sum_confirmed = true;
         let stored = creator.save(&store).unwrap();
         assert_eq!(stored.key, "my-game");
         creator.draft.notes = "lives only".into();
@@ -1604,7 +1722,14 @@ mod tests {
         std::fs::write(&a, [1u8; 64]).unwrap();
         std::fs::write(&b, [1u8; 65]).unwrap();
         let mut creator = Creator::default();
-        creator.add_copies(vec![a, b]);
+        creator.add_copies(vec![a, b], egui::Context::default());
+        let read = creator
+            .reading
+            .take()
+            .expect("read off the window's thread")
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        creator.take_copies(read);
         assert_eq!(creator.copies.len(), 1);
         assert!(creator.message.is_some());
     }

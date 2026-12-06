@@ -184,11 +184,20 @@ fn a_template_reads_values_and_an_accepted_one_changes_only_their_bytes() {
             .iter()
             .any(|c| c.label == "COINS" && c.after == "4321")
     );
-    // Bytes the template does not name cannot be typed in.
-    assert!(matches!(
-        document.set_byte(0x10, 1),
-        Err(EditError::OutsideEditableArea)
-    ));
+    // No byte can be typed in, not even one inside a value: a raw byte
+    // could pass the value's limit or flip bits of a shared flags byte the
+    // value does not own, and still pass the template's checks.
+    let before = document.finished().unwrap().to_vec();
+    for (offset, value) in [(0x10, 1), (LIVES, 100), (FLAGS, 0xFF)] {
+        assert!(
+            matches!(
+                document.set_byte(offset, value),
+                Err(EditError::NotEditable(_))
+            ),
+            "byte {offset:#x} refused"
+        );
+    }
+    assert_eq!(document.finished().unwrap(), &before[..], "nothing kept");
 }
 
 #[test]
@@ -1263,6 +1272,12 @@ fn a_repeated_checksum_with_an_unused_slot_round_trips_and_its_slots_are_checked
     let mut overlapping = rule.clone();
     overlapping.repeat.as_mut().unwrap().stride = 0x100;
     assert!(overlapping.check(0x2000).is_err(), "slots may not overlap");
+    let mut huge = rule.clone();
+    huge.repeat.as_mut().unwrap().stride = u64::MAX / 2;
+    assert!(
+        huge.check(0x2000).is_err(),
+        "a slot past u64 is refused, not wrapped"
+    );
     let mut past_end = rule;
     past_end.repeat.as_mut().unwrap().count = 7;
     assert!(past_end.check(0x2000).is_err());

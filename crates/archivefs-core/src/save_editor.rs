@@ -777,7 +777,19 @@ impl SaveDocument {
     }
 
     /// Changes one byte, then recomputes checksums and re-checks the save.
+    ///
+    /// Refused for a save opened with a user template: a raw byte could flip
+    /// bits a value does not own, go past its limits or write an invalid
+    /// digit, and still pass the template's checks. Its values are changed
+    /// through [`Self::set`] only.
     pub fn set_byte(&mut self, offset: usize, value: u8) -> Result<(), EditError> {
+        if matches!(self.format, Format::User(_)) {
+            return Err(EditError::NotEditable(
+                "a save opened with your own template is changed through its named values \
+                 only, not byte by byte"
+                    .into(),
+            ));
+        }
         if self.needs_repair.is_some() {
             return Err(EditError::InvalidResult(
                 "repair the checksums first".into(),

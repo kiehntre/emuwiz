@@ -574,6 +574,21 @@ impl TemplateChecksum {
                      of bytes apart"
                 ));
             }
+            // The last slot must fit before any slot is worked out, so no
+            // position below can overflow.
+            let last = u64::from(repeat.count - 1).checked_mul(repeat.stride);
+            // Each end the first slot reaches; None where it overflows.
+            let ends = [self.at.checked_add(self.width() as u64), Some(self.end)]
+                .into_iter()
+                .chain(self.gap.map(|gap| Some(gap.end)));
+            let highest = ends
+                .map(|end| end.zip(last).and_then(|(end, last)| end.checked_add(last)))
+                .try_fold(0u64, |most, end| end.map(|end| most.max(end)));
+            if highest.is_none_or(|highest| highest > size) {
+                return refuse(format!(
+                    "the last slot of checksum “{name}” lies past the end of the save"
+                ));
+            }
             let span = self.end.max(self.at + self.width() as u64) - self.start.min(self.at);
             if repeat.stride < span {
                 return refuse(format!(
@@ -583,8 +598,13 @@ impl TemplateChecksum {
             }
             if let Some(marker) = &repeat.marker {
                 let bytes = marker_bytes(marker)?;
-                let last = u64::from(repeat.count - 1) * repeat.stride;
-                if (marker.at + last).saturating_add(bytes.len() as u64) > size {
+                let last = u64::from(repeat.count - 1).saturating_mul(repeat.stride);
+                if marker
+                    .at
+                    .saturating_add(last)
+                    .saturating_add(bytes.len() as u64)
+                    > size
+                {
                     return refuse(format!(
                         "the slot marker of checksum “{name}” lies past the end of the save"
                     ));

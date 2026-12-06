@@ -63,6 +63,8 @@ enum Outcome {
     Undone(Result<bool, Failure>),
     Exported(&'static str, Result<PathBuf, String>),
     Rom(Result<release::Identified, String>),
+    /// A template imported, exported or unlinked, and the templates after.
+    Templates(Result<String, String>, Box<Listing>),
 }
 
 /// A file that is not a save EmuWiz can edit, and its bytes if it was read.
@@ -419,6 +421,13 @@ impl State {
                         });
                     }
                 }
+            }
+            Outcome::Templates(result, listing) => {
+                self.message = Some(match result {
+                    Ok(done) => (Notice::Done, done),
+                    Err(error) => (Notice::NotDone, error),
+                });
+                self.listing = *listing;
             }
             Outcome::Compared(path, result) => match result {
                 Ok(compared) => self.compared = Some((path, compared)),
@@ -880,25 +889,33 @@ fn your_templates(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let (Some(action), Some(store)) = (action, store) else {
         return;
     };
-    let result = match action {
-        TemplateAction::Import(path) => store.import(&path).map(|stored| {
-            format!(
-                "Imported “{}”. Check it on a copy, and accept it before the first edit.",
-                stored.template.name
-            )
-        }),
-        TemplateAction::Export(stored, path) => store
-            .export(&stored, &path)
-            .map(|()| format!("Exported to {}.", path.display())),
-        TemplateAction::Unlink(stored, game) => store
-            .unlink(&stored, &game)
-            .map(|_| format!("“{}” is no longer linked to {game}.", stored.template.name)),
+    // The chosen file may be on a slow or remote disk: never read or
+    // written on the window's thread.
+    let busy = match &action {
+        TemplateAction::Import(_) => "Importing the template…",
+        TemplateAction::Export(..) => "Exporting the template…",
+        TemplateAction::Unlink(..) => "Unlinking the template…",
     };
-    state.message = Some(match result {
-        Ok(done) => (Notice::Done, done),
-        Err(error) => (Notice::NotDone, error.to_string()),
+    state.start(ui.ctx(), busy, move || {
+        let result = match action {
+            TemplateAction::Import(path) => store.import(&path).map(|stored| {
+                format!(
+                    "Imported “{}”. Check it on a copy, and accept it before the first edit.",
+                    stored.template.name
+                )
+            }),
+            TemplateAction::Export(stored, path) => store
+                .export(&stored, &path)
+                .map(|()| format!("Exported to {}.", path.display())),
+            TemplateAction::Unlink(stored, game) => store
+                .unlink(&stored, &game)
+                .map(|_| format!("“{}” is no longer linked to {game}.", stored.template.name)),
+        };
+        Outcome::Templates(
+            result.map_err(|error| error.to_string()),
+            Box::new(store.list()),
+        )
     });
-    state.listing = store.list();
 }
 
 enum Confirmed {
@@ -1133,7 +1150,10 @@ fn template_header(ui: &mut egui::Ui, state: &mut State, idle: bool) {
             status_badge(ui, &platform, StatusTone::Info);
         }
         if sums.is_empty() {
-            status_badge(ui, "No checksums described", StatusTone::Info);
+            status_badge(ui, "No checksum described", StatusTone::Warning).on_hover_text(
+                "This template protects no checksum. If the game checks its save, an edit made \
+                 with it may not load: try edits on a copy first.",
+            );
         } else if sums.iter().all(save_editor::Checksum::ok) {
             status_badge(ui, "Its checksums match", StatusTone::Success);
         } else {
@@ -1257,7 +1277,15 @@ fn opened_values(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     ui.add_space(theme::SPACE_XS);
     match state.tab {
         Tab::Values => values(ui, state, idle && can_edit),
-        Tab::Hex => hex(ui, state, idle && can_edit),
+        // A user template's values keep their limits only through the
+        // Values tab: its bytes are shown, never set one by one.
+        Tab::Hex => {
+            let raw_allowed = state
+                .opened
+                .as_ref()
+                .is_some_and(|opened| opened.document.user_template().is_none());
+            hex(ui, state, idle && can_edit && raw_allowed)
+        }
         Tab::Compare => compare(ui, state, idle),
     }
     ui.separator();
@@ -1391,10 +1419,18 @@ fn hex(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let Some(opened) = &mut state.opened else {
         return;
     };
-    ui.label(
-        "Rows that differ from the original are highlighted. A byte change is kept only if the \
-         whole save still passes the game's checks; checksums are recomputed for you.",
-    );
+    if opened.document.user_template().is_some() {
+        ui.label(
+            "Rows that differ from the original are highlighted. With your own template, change \
+             values on the Values tab: setting single bytes could step past a value's limits or \
+             change bits it does not own, so it is turned off here.",
+        );
+    } else {
+        ui.label(
+            "Rows that differ from the original are highlighted. A byte change is kept only if \
+             the whole save still passes the game's checks; checksums are recomputed for you.",
+        );
+    }
     let mut set = None;
     ui.horizontal(|ui| {
         ui.label("Offset");
