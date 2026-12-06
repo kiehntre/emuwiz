@@ -303,7 +303,11 @@ fn four_disc_details_panel_fits_a_1024_by_600_viewport() {
         .iter()
         .for_each(|clipped| text_shapes(&clipped.shape, &mut rendered));
     assert!(rendered.contains("4-disc game · order verified"));
-    assert!(rendered.contains("Order evidence: TrustedDat: verified manifest"));
+    assert!(rendered.contains("Order: verified by a catalogue"));
+    assert!(
+        !rendered.contains("TrustedDat"),
+        "internal labels never reach players"
+    );
 }
 
 #[test]

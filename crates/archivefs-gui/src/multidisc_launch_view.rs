@@ -960,11 +960,11 @@ pub(crate) fn show_guidance(ui: &mut egui::Ui, guidance: &DiscGuidance) {
     for conflict in &guidance.conflicts {
         ui.colored_label(ui.visuals().warn_fg_color, format!("Conflict: {conflict}"));
     }
-    if !guidance.provenance.is_empty() {
-        ui.weak(format!(
-            "Order evidence: {}",
-            guidance.provenance.join("; ")
-        ));
+    // Players see what the order rests on, never internal evidence labels.
+    if guidance.order_confirmed {
+        ui.weak("Order: confirmed by you");
+    } else if guidance.order_verified {
+        ui.weak("Order: verified by a catalogue");
     }
     for problem in &guidance.problems {
         ui.colored_label(ui.visuals().warn_fg_color, problem);

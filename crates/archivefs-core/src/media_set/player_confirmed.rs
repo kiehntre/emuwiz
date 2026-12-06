@@ -259,6 +259,13 @@ fn shared_title(stems: &[String]) -> String {
             break;
         }
     }
+    // A disc word inside a bracket ("Quest (EU - Disc 1)") leaves the bracket
+    // open once it is taken off: close it, so the title is whole.
+    let open = title.matches('(').count();
+    let closed = title.matches(')').count();
+    if open > closed {
+        title.extend(std::iter::repeat_n(')', open - closed));
+    }
     if title.chars().count() < 3 {
         first.clone()
     } else {

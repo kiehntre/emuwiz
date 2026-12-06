@@ -52,7 +52,7 @@ impl Bucket {
                 "Nothing in the files confirms these belong together or that the set is complete. Where only file names suggest it, that is said below."
             }
             Self::Ready => {
-                "Every expected disc was found, in order: verified by a catalogue, or confirmed by you where the game says so."
+                "Every expected disc was found, in order, verified by a catalogue or confirmed by you."
             }
         }
     }
@@ -685,8 +685,10 @@ pub(super) struct ConfirmDraft {
 
 /// How many games the picker lists at once.
 const PICKER_ROWS: usize = 60;
+/// How many picker rows always stay visible, however many discs are chosen.
+pub(super) const PICKER_MIN_ROWS: f32 = 6.0;
 
-pub(super) const CONFIRM_EXPLANATION: &str = "You are telling EmuWiz that these files are the discs of one game, in this order. EmuWiz will show the game as \"Confirmed by you\" - that is your word, not a catalogue verification - and Play will give the emulator a playlist of these discs so you can change disc while playing. No file is changed, moved or renamed. If one of the files is later replaced or changed, EmuWiz asks you to confirm again.";
+pub(super) const CONFIRM_EXPLANATION: &str = "You are telling EmuWiz that these files are the discs of one game, in this order. The game is then shown as \"Confirmed by you\": your word, not a catalogue check. Play gives the emulator these discs as a playlist, so you can change discs while playing. No file is changed, moved or renamed. If a file is later replaced or changed, EmuWiz asks you to confirm again.";
 pub(super) const CONFIRM_UNDO: &str =
     "You can undo this at any time: find the game on this page and choose Remove confirmation.";
 pub(super) const TAKEN_VERIFIED: &str = "already in a catalogue-verified set";
@@ -973,7 +975,7 @@ impl App {
     }
 
     /// The disc order being put together: its discs, the picker and Confirm.
-    fn confirm_draft_panel(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn confirm_draft_panel(&mut self, ui: &mut egui::Ui) {
         let Some(mut draft) = self.multi.draft.take() else {
             return;
         };
@@ -1067,9 +1069,14 @@ impl App {
                 draft.refresh_found(&library);
                 let mut add: Option<DraftDisc> = None;
                 let full = draft.discs.len() >= player_confirmed::MAX_CONFIRMED_DISCS;
+                // Never squeezed by the discs chosen above it: at least
+                // PICKER_MIN_ROWS rows stay visible (the page scrolls instead).
+                let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                let shown = PICKER_MIN_ROWS * row;
                 egui::ScrollArea::vertical()
                     .id_salt("confirm_disc_picker")
-                    .max_height(220.0)
+                    .min_scrolled_height(shown)
+                    .max_height(shown.max(220.0))
                     .show(ui, |ui| {
                         for candidate in &draft.found {
                             let chosen = draft
@@ -1169,7 +1176,7 @@ impl App {
             });
         }
         let stale = self.ensure_media_sets_review();
-        ui.label("Read from your catalogue; no files were opened or changed. Play gives the emulator every disc of a verified or confirmed set.");
+        ui.label("Shown from your catalogue: no files were opened or changed. For a verified set, or one you confirmed, Play gives the emulator every disc.");
         if ui
             .link("Media Sets: every set by engine state, including Floppy and Tape ›")
             .clicked()
@@ -1342,7 +1349,7 @@ fn show_set(
             });
             if !set.swap.is_empty() {
                 ui.collapsing(format!("Disc swap order — {}", set.title), |ui| {
-                    ui.small("Only a verified or confirmed set is played as one game with this order; you change discs in the emulator.");
+                    ui.small("A verified set, or one you confirmed, plays as one game with the discs in this order. Change discs in the emulator.");
                     for line in &set.swap {
                         ui.small(line);
                     }

@@ -7572,6 +7572,58 @@ fn multidisc_page_renders_navigates_and_discards_stale_results() {
     assert_eq!(app.router.current, Route::Section(Section::Games));
 }
 
+/// GAME ID (#774): with three discs chosen, the "Add a disc" list kept
+/// shrinking to about one row. It keeps at least six rows now.
+#[test]
+fn the_add_a_disc_list_keeps_six_rows_with_three_discs_chosen() {
+    use super::media_sets::{ConfirmDraft, PICKER_MIN_ROWS};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let titles: Vec<(i64, String)> = (1..=20)
+        .map(|i| (i, format!("Pick {i:02} (Disc 1)")))
+        .collect();
+    let borrowed: Vec<(i64, &str)> = titles.iter().map(|(i, t)| (*i, t.as_str())).collect();
+    let rows = multidisc_rows(&borrowed);
+    app.library = Arc::new(Library::new(rows.iter().map(|r| r.2.clone()).collect()));
+    let chosen: Vec<std::path::PathBuf> = rows.iter().take(3).map(|r| r.0.clone()).collect();
+    app.multi.draft = Some(ConfirmDraft::of_paths(&app.library, &chosen));
+    let mut row = 0.0;
+    let output = context.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                // Tall enough that the whole panel is on screen: the list's
+                // own height is measured (before the fix: at most 220px).
+                egui::vec2(900.0, 2400.0),
+            )),
+            ..Default::default()
+        },
+        |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                app.confirm_draft_panel(ui);
+            });
+        },
+    );
+    // The list's viewport is the clip of the titles only it shows (the
+    // three chosen discs are also listed above it, unclipped).
+    let picker_only: Vec<String> = (4..=20).map(|i| format!("Pick {i:02} (Disc 1)")).collect();
+    let viewport = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if picker_only.iter().any(|t| t == text.galley.text()) => {
+                Some(clipped.clip_rect.height())
+            }
+            _ => None,
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(
+        viewport >= (PICKER_MIN_ROWS - 0.5) * row,
+        "list shows {viewport}px, a row is {row}px"
+    );
+}
+
 const SCHEMA_ERROR: &str = "database error: library database schema version 21 is not the required current version 24; refusing to migrate or repair it during a read-only operation";
 
 fn failed_load_app(context: &egui::Context, error: &str) -> App {

@@ -310,6 +310,17 @@ fn a_confirmed_set_is_named_from_what_its_file_names_share() {
         "Quest (Europe)"
     );
     assert_eq!(name(&["Quest CD1", "Quest CD2"]), "Quest");
+    // A disc word inside the region bracket: the title is never cut at the
+    // open bracket (GAME ID, #774 screenshots).
+    assert_eq!(
+        name(&[
+            "Atlantis - The Lost Tales (EU - Disc 1)",
+            "Atlantis - The Lost Tales (EU - Disc 2)",
+            "Atlantis - The Lost Tales (EU - Disc 3)"
+        ]),
+        "Atlantis - The Lost Tales (EU)"
+    );
+    assert_eq!(name(&["Quest (Disc 1)", "Quest (Disc 2)"]), "Quest");
     assert_eq!(name(&["Quest - Disk A", "Quest - Disk B"]), "Quest");
     // Nothing shared: the first disc's own name.
     assert_eq!(name(&["first", "second"]), "first");
