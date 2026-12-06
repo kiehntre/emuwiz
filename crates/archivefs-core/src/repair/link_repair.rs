@@ -619,7 +619,13 @@ fn apply_parts(
             }
         }
     }
-    outcome.receipt = Some(receipt.ok_or_else(|| "nothing to change".to_string())?);
+    match (receipt, on_failure) {
+        (Some(receipt), _) => outcome.receipt = Some(receipt),
+        // Every link changed since the plan: nothing was touched, and each
+        // is listed with why.
+        (None, PartFailure::KeepFinishedParts) if !outcome.changed.is_empty() => {}
+        (None, _) => return Err("nothing to change".into()),
+    }
     Ok(outcome)
 }
 
@@ -956,7 +962,7 @@ pub fn link_repair_records(journal_dir: &Path) -> Vec<LinkRepairRecord> {
             })
         })
         .collect();
-    records.sort_by(|a, b| b.started_unix.cmp(&a.started_unix));
+    records.sort_by_key(|record| std::cmp::Reverse(record.started_unix));
     records
 }
 
@@ -1179,7 +1185,9 @@ mod tests {
             let metadata = std::fs::metadata(path).unwrap();
             Some((metadata.dev(), metadata.ino()))
         };
-        let changes: Vec<LinkChange> = retargets(&fx)
+        let mut requested = retargets(&fx);
+        requested.extend(more_links(&fx, &fx.games, "Unchanged", 1));
+        let changes: Vec<LinkChange> = requested
             .into_iter()
             .map(|change| LinkChange {
                 expected_stored: Some(std::fs::read_link(&change.link).unwrap()),
@@ -1187,7 +1195,7 @@ mod tests {
                 ..change
             })
             .collect();
-        assert!(changes.len() >= 2);
+        assert_eq!(changes.len(), 3);
         let plan = plan_link_changes(&fx.root.join("usbdrive/games"), &changes);
         assert_eq!(plan.changes.len(), changes.len(), "{:?}", plan.refused);
         let repointed = &changes[0].link;
@@ -1206,7 +1214,28 @@ mod tests {
         assert_eq!(changed, vec![repointed, &changes[1].link]);
         assert!(outcome.changed[0].1.contains("changed since the check"));
         assert_eq!(outcome.changed[1].1, REPLACED_SINCE_CHECK);
-        assert_eq!(outcome.repaired.len(), changes.len() - 2);
+        assert_eq!(outcome.repaired, vec![changes[2].link.clone()]);
+        assert!(outcome.receipt.is_some());
+
+        // Every link changed: nothing is touched, all are listed, no receipt.
+        let plan = plan_link_changes(&fx.root.join("usbdrive/games"), &changes[..2]);
+        assert!(plan.changes.is_empty(), "already refused at planning");
+        let only = PlannedLinkChange {
+            link: repointed.clone(),
+            stored_target: changes[0].expected_stored.clone().unwrap(),
+            new_target: changes[0].new_target.clone(),
+            held_as: repointed.with_file_name(".held-only"),
+            root: fx.root.join("usbdrive/games"),
+            expected_target: changes[0].expected_target,
+        };
+        let plan = LinkRepairPlan {
+            source_root: only.root.clone(),
+            changes: vec![only],
+            refused: Vec::new(),
+        };
+        let none = repair_links(&plan, &journals, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        assert_eq!(none.changed.len(), 1);
+        assert!(none.repaired.is_empty() && none.receipt.is_none());
         assert_eq!(
             std::fs::read_link(repointed).unwrap(),
             PathBuf::from("/elsewhere/mine.st")
