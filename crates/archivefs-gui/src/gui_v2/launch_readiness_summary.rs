@@ -1456,8 +1456,12 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
         // A game refused when Play was pressed (Atari800's irregular or
         // oversized ATR, a disk Caprice32's launch check turns down) says
         // why here too, not only under Activity (#753 acceptance).
+        // Led by the emulator's own words, "<Emu> could not be started: …";
+        // the badge already says it needs attention (GAME ID wording).
         (Some(attempt), _) if attempt.refused_before_start() => {
-            format!("{} {}", attempt.title(), attempt.why())
+            attempt
+                .why()
+                .replacen(" was not started", " could not be started", 1)
         }
         (_, Some(finding)) => match &finding.missing {
             Some(missing) => format!("{}. {missing}. {}", finding.title, finding.why),
@@ -2616,6 +2620,17 @@ pub(crate) mod tests {
             assert!(!text.contains("Try anyway"), "{text}");
             assert!(!text.contains("starts it once"), "{text}");
         }
+        // The body states only what holds whether or not the file was
+        // compared with a catalogue, so it never contradicts a "DAT: Not
+        // checked" line, and it ends with something the player can do.
+        let body = reason.banner_body();
+        assert!(body.contains("no catalogue confirms this file"), "{body}");
+        assert!(!body.contains("matches no catalogue"), "{body}");
+        assert!(
+            body.contains("A RetroArch core for Amstrad CPC can try"),
+            "{body}"
+        );
+        assert!(body.ends_with("use Review identity."), "{body}");
         // Where a try exists the wording is unchanged but for the article.
         let tryable = R::FolderOnly("Amstrad CPC").banner_body();
         assert!(tryable.contains("this is an Amstrad CPC game"), "{tryable}");
@@ -3225,7 +3240,7 @@ pub(crate) mod tests {
         let view = compact(&summary, false);
         assert!(
             view.reason
-                .starts_with("The emulator could not be started. Atari800 was not started"),
+                .starts_with("Atari800 could not be started: Not a supported"),
             "{}",
             view.reason
         );

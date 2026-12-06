@@ -331,14 +331,12 @@ impl IdentityUnknownReason {
                  warning; when nothing is listed, no installed emulator can try it. Your choice \
                  does not identify the game or count as catalogue (DAT) verification.", a_system = archivefs_core::platform::with_article(system)),
             Self::FolderOnlyNoRoute(system) => format!(
-                "EmuWiz only knows this is {a_system} game from the folder it is in: the file \
-                 matches no catalogue entry, and this file format is shared with other systems. \
-                 No emulator installed here can try {system} games that are not identified, so \
-                 no try is offered and nothing was started. An emulator that plays other \
-                 {system} games here may start only files a catalogue confirms; a RetroArch \
-                 core for {system} can try this one. If the file is damaged or is not \
-                 {a_system} game, no emulator will start it. This is not caused by missing DAT \
-                 verification of a working game: EmuWiz cannot tell what this file is.",
+                "EmuWiz only knows this is {a_system} game from the folder it is in: no \
+                 catalogue confirms this file, and files of this type are also used by other \
+                 systems. The emulators installed here start only {system} games a catalogue \
+                 confirms, so nothing was started. A RetroArch core for {system} can try games \
+                 that are not confirmed. If the file is damaged or is not {a_system} game, no \
+                 emulator will start it. If you know which game this is, use Review identity.",
                 a_system = archivefs_core::platform::with_article(system)
             ),
             Self::ChangedSinceVerified(system) => format!(

@@ -417,13 +417,13 @@ pub(super) fn no_disc_rom_note(
     let machine = machine.filter(|machine| !machine.has_disc_rom())?;
     let chosen = machine_label(machine);
     let why = format!(
-        "{chosen} cannot run disk games: it has no disc ROM. Its ROM set is {} alone, as on the real tape-only machine, so a disk (.dsk) game stops at \"Press PLAY then any key\". Tape (.cdt) games work.",
+        "{chosen} cannot run disk games: like the real tape-only machine, it has only {} and no disc ROM, so a disk (.dsk) game stops at \"Press PLAY then any key\". Tape (.cdt) games work.",
         machine.required_roms().join(", ")
     );
     Some(match disc_ready.first() {
         Some(&offer) => NoDiscRomNote {
             text: format!(
-                "{why} For disk games use {}: its ROM files, the disc ROM included, are already in your Caprice32 rom folder.",
+                "{why} For disk games, use {}: its ROM files, including the disc ROM, are already in your Caprice32 ROM folder.",
                 machine_label(offer)
             ),
             offer: Some(offer),

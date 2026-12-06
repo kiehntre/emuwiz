@@ -655,18 +655,22 @@ fn the_cpc_464_choice_says_it_cannot_run_disk_games_and_offers_a_model_that_can(
     let note = no_disc_rom_note(Some(Cpc464), &[Cpc6128, Cpc664]).expect("a note");
     assert!(
         note.text
-            .starts_with("CPC 464 cannot run disk games: it has no disc ROM."),
+            .starts_with("CPC 464 cannot run disk games: like the real tape-only machine, it has only cpc464.rom and no disc ROM"),
         "{}",
         note.text
     );
-    assert!(note.text.contains("cpc464.rom alone"), "{}", note.text);
+    assert!(
+        note.text.contains("including the disc ROM"),
+        "{}",
+        note.text
+    );
     assert!(
         note.text.contains("Tape (.cdt) games work"),
         "{}",
         note.text
     );
     assert!(
-        note.text.contains("For disk games use CPC 6128"),
+        note.text.contains("For disk games, use CPC 6128"),
         "{}",
         note.text
     );
