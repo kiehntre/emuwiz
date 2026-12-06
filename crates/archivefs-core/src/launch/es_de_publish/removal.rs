@@ -1981,14 +1981,16 @@ mod tests {
         assert_eq!(unreadable.len(), 1);
         // The sheet is in another folder than the list. Where the mount
         // table cannot place a path, each folder has its own budget (the
-        // shared reader's `budget_of`), so the list's folder still holds at
-        // most MAX_PER_MOUNT and the sheet's exactly the one reader just
-        // started: `stuck()` counts both budgets together.
+        // shared reader's `budget_of`); where it can, both share the
+        // mount's. Either way every budget is held to its own limit, and
+        // all of them together within the process-wide cap.
+        let budgets = prober.readers_per_budget();
         assert!(
-            prober.stuck() <= MAX_PER_MOUNT + 1,
-            "{} readers",
-            prober.stuck()
+            budgets.iter().all(|&readers| readers <= MAX_PER_MOUNT),
+            "readers per budget: {budgets:?}"
         );
+        assert_eq!(budgets.iter().sum::<usize>(), prober.stuck());
+        assert!(prober.stuck() <= crate::source_availability::MAX_ALIVE);
 
         // The storage answers: the waiting readers end and are let go...
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
