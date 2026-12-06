@@ -839,11 +839,10 @@ pub(crate) fn compute_selected_evidence_enrichment_from_sources(
     use archivefs_core::source_availability::Bounded;
     // The fingerprint can be offered to an online lookup, so a linked game
     // is read through its link only when that is allowed for it (real place
-    // in a game folder, or its link authorised); otherwise the child's
-    // strict read refuses the link.
-    let arguments: &[&str] = if archivefs_core::scan_links::runs_through_link(path)
-        && archivefs_core::scan_links::online_lookup_allowed(path).is_ok()
-    {
+    // in a game folder, or its link authorised). The reader decides that
+    // where it reads (`linked`), so the settings and the link chain are
+    // never read in this process for it.
+    let arguments: &[&str] = if archivefs_core::scan_links::runs_through_link(path) {
         &["linked"]
     } else {
         &[]
@@ -1761,6 +1760,9 @@ fn show_ready_report(
     // Hasheous - explicit button only.
     widgets::section_header(ui, "Hasheous", Some("Never called automatically."));
     let has_sha1 = report.hashes.is_some();
+    // Whether it may go online is found off this thread; asked ahead so a
+    // click finds the answer ready.
+    let _ = crate::online_permission::online_answer(&report.path);
     match hasheous {
         HasheousState::Idle => {
             if widgets::action_button(

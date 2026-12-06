@@ -1980,13 +1980,18 @@ fn say_prefix(path: &Path, max: usize) -> Result<(), String> {
 ///   8 bytes) of the whole file.
 /// - `adf-media`: an Amiga floppy image's SHA-256 and the facts of the file
 ///   it was read from ([`crate::launch::fsuae_adf_local::LocalAdfMedia`]).
-pub const JOBS: [&str; 6] = [
+/// - `online`: nothing, or the reason anything about this game may not be
+///   sent to an online service
+///   ([`crate::scan_links::online_lookup_allowed`]: its link chain, the
+///   game folders and the authorised links are read, never its bytes).
+pub const JOBS: [&str; 7] = [
     "nkit",
     "ipf-zip",
     "zipped-disc",
     "hashes",
     "cheat-key",
     "adf-media",
+    "online",
 ];
 
 /// Runs the named job here. `None`: no such job, or wrong arguments.
@@ -2006,8 +2011,11 @@ fn job(name: &str, arguments: &[&str], path: &Path) -> Option<Result<Vec<u8>, St
             crate::safe_read::TrustedRoots::from_paths([path.parent().unwrap_or(path)]),
         ),
         // A library link the caller has found may be read for an online
-        // lookup: followed under the scanner's link rules.
-        ("hashes", ["linked"]) => hashes_job(path, crate::scan_links::library_link_roots(path)),
+        // lookup: followed under the scanner's link rules, and only while
+        // it is still allowed here (the link may have been retargeted
+        // since the caller checked).
+        ("hashes", ["linked"]) => crate::scan_links::online_lookup_allowed(path)
+            .and_then(|()| hashes_job(path, crate::scan_links::library_link_roots(path))),
         ("adf-media", []) => crate::launch::fsuae_adf_local::local_adf_media(path)
             .map(|media| media.to_answer())
             .map_err(|_| "The ADF could not be used.".to_string()),
@@ -2017,6 +2025,7 @@ fn job(name: &str, arguments: &[&str], path: &Path) -> Option<Result<Vec<u8>, St
             answer.extend(key.size.to_le_bytes());
             answer
         }),
+        ("online", []) => crate::scan_links::online_lookup_allowed(path).map(|()| Vec::new()),
         _ => return None,
     })
 }
@@ -2257,8 +2266,8 @@ mod tests {
     }
 
     /// A linked game's checksums are read only when the caller passes
-    /// `linked` (it has checked that an online lookup is allowed); without
-    /// it the strict read refuses the link.
+    /// `linked` AND the link is allowed online when the child reads it;
+    /// without `linked` the strict read refuses the link.
     #[test]
     fn the_hashes_job_follows_a_library_link_only_when_asked() {
         let dir = tempfile::tempdir().unwrap();
@@ -2272,7 +2281,14 @@ mod tests {
 
         let strict = job("hashes", &[], &link).unwrap();
         assert!(strict.is_err(), "a link is refused without `linked`");
+        // `linked` is checked again here: not authorised, not read.
+        crate::scan_links::set_test_grants(Some(Default::default()));
+        let unauthorised = job("hashes", &["linked"], &link).unwrap();
+        assert!(unauthorised.is_err(), "{unauthorised:?}");
 
+        let mut grants = crate::scan_links::OnlineLinkGrants::default();
+        grants.authorise(&link).unwrap();
+        crate::scan_links::set_test_grants(Some(grants));
         let followed = job("hashes", &["linked"], &link).unwrap().unwrap();
         let hashes: crate::identity_source::hashing::LocalHashes =
             serde_json::from_slice(&followed).unwrap();
@@ -2283,6 +2299,15 @@ mod tests {
             serde_json::from_slice(&plain).unwrap();
         assert_eq!(hashes.sha1, plain.sha1);
         assert!(job("hashes", &["other"], &link).is_none());
+
+        // The question alone, as the GUI asks it off its own thread.
+        crate::scan_links::set_test_grants(Some(Default::default()));
+        assert!(job("online", &[], &link).unwrap().is_err());
+        let mut grants = crate::scan_links::OnlineLinkGrants::default();
+        grants.authorise(&link).unwrap();
+        crate::scan_links::set_test_grants(Some(grants));
+        assert_eq!(job("online", &[], &link).unwrap(), Ok(Vec::new()));
+        crate::scan_links::set_test_grants(None);
     }
 
     /// The real reader, through this test program.

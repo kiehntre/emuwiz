@@ -12,13 +12,20 @@
 //! its open descriptors. The peer is excepted only when
 //!
 //! - it lives in another mount namespace whose root is this process's root
-//!   (so paths mean the same file in both);
+//!   (so paths mean the same file in both), and in another process
+//!   namespace;
+//! - none of its mounts is this process's `/proc` (through
+//!   `/proc/<pid>/root` that would reach every file here), and none of its
+//!   descriptors, nor its working directory, is on it;
 //! - it cannot change its mounts (no capabilities, no new privileges);
 //! - no writable mount of its namespace exposes any place this process keeps
 //!   Undo state in or is changing: the profile roots, every journal folder
 //!   and every game folder of the work in hand;
 //! - none of its open descriptors, nor its working directory, is in such a
-//!   place;
+//!   place, and no descriptor is on a folder that contains one (an open
+//!   folder handed down from outside the jail reaches everything below it);
+//! - none of those places is on a FUSE or union filesystem, whose real
+//!   storage a mount of another device could alias;
 //! - and all of that reads the same before and after.
 //!
 //! Every writable mount counts, reachable or shadowed: the check never tries
@@ -35,6 +42,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mount {
     id: u64,
+    parent: u64,
     device: String,
     /// The part of the filesystem this mount shows.
     root: PathBuf,
@@ -82,7 +90,7 @@ fn parse(table: &str) -> Option<Vec<Mount>> {
         let (left, right) = line.split_once(" - ")?;
         let mut fields = left.split(' ');
         let id = fields.next()?.parse().ok()?;
-        let _parent: u64 = fields.next()?.parse().ok()?;
+        let parent: u64 = fields.next()?.parse().ok()?;
         let device = fields.next()?.to_string();
         let root = unescape(fields.next()?)?;
         let point = unescape(fields.next()?)?;
@@ -111,6 +119,7 @@ fn parse(table: &str) -> Option<Vec<Mount>> {
         }
         mounts.push(Mount {
             id,
+            parent,
             device,
             root,
             point,
@@ -157,10 +166,22 @@ fn mount_id_of(path: &Path) -> Option<u64> {
         .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
 }
 
+/// Filesystems that show files stored elsewhere: a writable mount of the real
+/// storage would not share their device, so a place on one is unknown.
+fn aliases_other_storage(kind: &str) -> bool {
+    kind == "fuse"
+        || kind == "fuseblk"
+        || kind.starts_with("fuse.")
+        || matches!(kind, "overlay" | "aufs" | "unionfs")
+}
+
 fn place(host: &Path, own: &[Mount], mount_of: &dyn Fn(&Path) -> Option<u64>) -> Option<Place> {
     let host = resolved(host)?;
     let id = mount_of(&host)?;
     let mount = own.iter().find(|mount| mount.id == id)?;
+    if aliases_other_storage(&mount.kind) {
+        return None;
+    }
     let inside = mount.root.join(host.strip_prefix(&mount.point).ok()?);
     Some(Place {
         host,
@@ -202,6 +223,24 @@ fn exposes(mount: &Mount, place: &Place) -> Option<bool> {
     Some(mount.device == place.device && overlaps(&mount.root, &place.inside))
 }
 
+/// A jail started with `--ro-bind / / --proc /proc` holds this process's
+/// /proc (bind mounts are recursive) with the jail's own /proc mounted on
+/// exactly that spot (measured on Saltbox 2026-12-06). It is out of reach
+/// when a proc mount sits on it at the same point: the peer has no
+/// capabilities and no new privileges (required too), and mounts copied into
+/// a less privileged mount namespace are locked by the kernel (MNT_LOCKED),
+/// so not even a nested user namespace can take the cover off. Anything it
+/// opened before the cover was put on is refused by its descriptors and
+/// working folder.
+fn covered_by_own_proc(ours: &Mount, mounts: &[Mount]) -> bool {
+    mounts.iter().any(|cover| {
+        cover.parent == ours.id
+            && cover.point == ours.point
+            && cover.kind == "proc"
+            && cover.device != ours.device
+    })
+}
+
 /// `key:` line of `/proc/<pid>/status`.
 fn status(text: &str, key: &str) -> Option<String> {
     text.lines()
@@ -229,25 +268,40 @@ fn powerless(process: &Path) -> Option<()> {
 struct Evidence {
     identity: (String, (u64, u64)),
     namespace: PathBuf,
+    process_namespace: PathBuf,
     root: (u64, u64),
     mounts: Vec<Mount>,
-    handles: Vec<PathBuf>,
+    working_folder: PathBuf,
+    /// Open descriptors: where each leads and the mount it is on.
+    handles: Vec<(PathBuf, u64)>,
+}
+
+/// The `mnt_id:` line of a descriptor's `fdinfo`.
+fn descriptor_mount(fdinfo: &Path) -> Option<u64> {
+    read_bounded_text(fdinfo)?
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
 }
 
 fn evidence(table: &Path, pid: u32) -> Option<Evidence> {
     let process = table.join(pid.to_string());
     let root = std::fs::metadata(process.join("root")).ok()?;
-    let mut handles = vec![std::fs::read_link(process.join("cwd")).ok()?];
+    let working_folder = std::fs::read_link(process.join("cwd")).ok()?;
+    let mut handles = Vec::new();
     for entry in std::fs::read_dir(process.join("fd")).ok()? {
-        handles.push(std::fs::read_link(entry.ok()?.path()).ok()?);
+        let entry = entry.ok()?;
+        let mount = descriptor_mount(&process.join("fdinfo").join(entry.file_name()))?;
+        handles.push((std::fs::read_link(entry.path()).ok()?, mount));
     }
     handles.sort();
     powerless(&process)?;
     Some(Evidence {
         identity: process_identity(table, pid)?,
         namespace: std::fs::read_link(process.join("ns/mnt")).ok()?,
+        process_namespace: std::fs::read_link(process.join("ns/pid")).ok()?,
         root: (root.dev(), root.ino()),
         mounts: parse(&read_bounded_text(&process.join("mountinfo"))?)?,
+        working_folder,
         handles,
     })
 }
@@ -288,6 +342,39 @@ impl Inspector<'_> {
         if before.root != (own_root.dev(), own_root.ino()) {
             return Err("its root folder is not this process's root");
         }
+        let own_process_namespace = std::fs::read_link(own_process.join("ns/pid"))
+            .map_err(|_| "this process's own process namespace could not be read")?;
+        if before.process_namespace == own_process_namespace {
+            return Err("it shares this process's process namespace");
+        }
+        // This process's /proc: through /proc/<pid>/root it reaches every
+        // file here, whatever its own mount flags say.
+        let own_proc: Vec<&Mount> = own.iter().filter(|mount| mount.kind == "proc").collect();
+        if before.mounts.iter().any(|mount| {
+            mount.kind == "proc"
+                && own_proc.iter().any(|ours| ours.device == mount.device)
+                && !covered_by_own_proc(mount, &before.mounts)
+        }) {
+            return Err("it can see this process's /proc");
+        }
+        // A descriptor on our /proc, through our own mount or through the
+        // jail's copy of it (another mount id, the same procfs device).
+        let proc_copies: Vec<u64> = before
+            .mounts
+            .iter()
+            .filter(|mount| {
+                mount.kind == "proc" && own_proc.iter().any(|ours| ours.device == mount.device)
+            })
+            .map(|mount| mount.id)
+            .collect();
+        if before.handles.iter().any(|(_, mount)| {
+            own_proc.iter().any(|ours| ours.id == *mount) || proc_copies.contains(mount)
+        }) || own_proc
+            .iter()
+            .any(|ours| before.working_folder.starts_with(&ours.point))
+        {
+            return Err("it has this process's /proc open");
+        }
         let mut places = Vec::new();
         let roots = roots(self.environment).ok_or("this process's profile folders are not set")?;
         for host in roots.iter().chain(self.working) {
@@ -303,11 +390,24 @@ impl Inspector<'_> {
                 }
             }
         }
-        for handle in &before.handles {
-            // Pipes, sockets and anonymous objects are not files of ours;
-            // "/memfd:name (deleted)" and the like never lie under a place.
+        // Pipes, sockets and anonymous objects are not files of ours;
+        // "/memfd:name (deleted)" and the like never lie under a place.
+        if places
+            .iter()
+            .any(|place| before.working_folder.starts_with(&place.host))
+        {
+            return Err("it has a file or folder of this process open");
+        }
+        for (handle, _) in &before.handles {
             if handle.is_absolute() && places.iter().any(|place| handle.starts_with(&place.host)) {
                 return Err("it has a file or folder of this process open");
+            }
+            // A folder above a place, opened outside the jail and handed
+            // down, reaches the place through its own mount, not the
+            // jail's. (The working folder needs no such check: entering a
+            // namespace moves it onto that namespace's mounts, checked above.)
+            if handle.is_absolute() && places.iter().any(|place| place.host.starts_with(handle)) {
+                return Err("it has a folder containing one of this process's folders open");
             }
         }
         between();

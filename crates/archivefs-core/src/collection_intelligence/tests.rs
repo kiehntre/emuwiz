@@ -2205,6 +2205,7 @@ mod rename_history {
             deepest_existing_ancestor: None,
             found: Some(found.to_path_buf()),
             found_inode: None,
+            found_device: None,
             evidence: Vec::new(),
         };
         let inventory = list(&root.join("library"));

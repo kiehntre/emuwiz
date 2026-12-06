@@ -287,7 +287,7 @@ impl ArchiveFsApp {
         let Some(sha1) = selected_hasheous_sha1(
             &report.path,
             report.hashes.as_ref().map(|hashes| hashes.sha1.as_str()),
-            archivefs_core::scan_links::online_lookup_allowed,
+            crate::online_permission::online_allowed,
         ) else {
             return;
         };
