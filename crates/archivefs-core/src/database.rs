@@ -4143,6 +4143,21 @@ pub struct PlatformAssignmentChange {
     pub new_source: Option<String>,
 }
 
+/// One system choice a person made, from the assignment history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualPlatformChoice {
+    pub archive_id: i64,
+    pub path: PathBuf,
+    /// The system chosen.
+    pub platform: String,
+    pub assigned_at: String,
+    /// Still the game's current assignment (a later choice or a cleared
+    /// choice makes this false).
+    pub is_current: bool,
+    /// The assignment this choice replaced: (system, how it was made).
+    pub previous: Option<(String, String)>,
+}
+
 /// The result of one [`Database::set_manual_platform_for_archives`] or
 /// [`Database::clear_manual_platform_for_archives`] call.
 ///
@@ -6760,6 +6775,56 @@ impl Database {
         for row in rows {
             let (id, path) = row.map_err(|error| db_error("failed to read game path", error))?;
             out.push((id, PathBuf::from(std::ffi::OsString::from_vec(path))));
+        }
+        Ok(out)
+    }
+
+    /// The system choices a person made themselves, newest first, each with
+    /// the assignment it replaced. Read-only: this is the existing platform
+    /// assignment history, listed for History; nothing is added to it.
+    pub fn manual_platform_choice_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ManualPlatformChoice>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT p.archive_id, a.absolute_path_cached, p.platform, p.assigned_at, p.is_current, \
+                 (SELECT q.platform FROM platform_assignments q WHERE q.archive_id = p.archive_id \
+                  AND q.id < p.id ORDER BY q.id DESC LIMIT 1), \
+                 (SELECT q.source FROM platform_assignments q WHERE q.archive_id = p.archive_id \
+                  AND q.id < p.id ORDER BY q.id DESC LIMIT 1) \
+                 FROM platform_assignments p JOIN archives a ON a.id = p.archive_id \
+                 WHERE p.source = ?1 AND a.absolute_path_cached IS NOT NULL \
+                 ORDER BY p.id DESC LIMIT ?2",
+            )
+            .map_err(|error| db_error("failed to prepare system-choice history", error))?;
+        let rows = statement
+            .query_map(params![MANUAL_PLATFORM_SOURCE, limit], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, bool>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })
+            .map_err(|error| db_error("failed to read system-choice history", error))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (archive_id, path, platform, assigned_at, is_current, old_platform, old_source) =
+                row.map_err(|error| db_error("failed to read a system choice", error))?;
+            out.push(ManualPlatformChoice {
+                archive_id,
+                path: PathBuf::from(std::ffi::OsString::from_vec(path)),
+                platform,
+                assigned_at,
+                is_current,
+                previous: old_platform.zip(old_source),
+            });
         }
         Ok(out)
     }
@@ -10903,6 +10968,30 @@ pub(crate) fn scan_and_persist_folders_with_skipped(
     skipped: &[PathBuf],
     mount_root: &Path,
 ) -> Result<ScanPersistSummary> {
+    crate::ScanControl::run_unwatched(|control| {
+        scan_and_persist_folders_controlled(
+            database,
+            folders,
+            triggered_by,
+            skipped,
+            mount_root,
+            control,
+        )
+    })
+}
+
+/// [`scan_and_persist_folders_with_skipped`] that reports each source as it
+/// starts and stops before the next source once `control` asks: the sources
+/// already scanned are saved, the ones not reached are left exactly as they
+/// were (not attempted, so nothing of theirs is marked missing).
+pub(crate) fn scan_and_persist_folders_controlled(
+    database: &mut Database,
+    folders: &[RegisteredSourceFolder],
+    triggered_by: &str,
+    skipped: &[PathBuf],
+    mount_root: &Path,
+    control: &mut crate::ScanControl<'_>,
+) -> Result<ScanPersistSummary> {
     // An Advanced Protection rename whose library step is unfinished is
     // finished first, or the scan is refused (it would otherwise mark the
     // game missing and add it again unverified).
@@ -10915,8 +11004,20 @@ pub(crate) fn scan_and_persist_folders_with_skipped(
     // not end the process once this transaction has written into the
     // library file (see `exit_hold`).
     let _unfinished = crate::exit_hold::unfinished_write(database.path());
-    let result =
-        scan_and_persist_folders_transaction(database, folders, triggered_by, skipped, mount_root);
+    let result = scan_and_persist_folders_transaction(
+        database,
+        folders,
+        triggered_by,
+        skipped,
+        mount_root,
+        control,
+    );
+    if result.is_ok() {
+        control.report(crate::job_progress::JobProgress::new(
+            "Saving the library",
+            "steps",
+        ));
+    }
     match result {
         Ok(summary) => {
             if let Err(error) = database.validate_scan_source_commit(summary.scan_run_id) {
@@ -10959,6 +11060,7 @@ fn scan_and_persist_folders_transaction(
     triggered_by: &str,
     skipped: &[PathBuf],
     mount_root: &Path,
+    control: &mut crate::ScanControl<'_>,
 ) -> Result<ScanPersistSummary> {
     database.mark_interrupted_scan_runs()?;
     let scan_run_id = database.start_scan_run(triggered_by, None)?;
@@ -10993,7 +11095,22 @@ fn scan_and_persist_folders_transaction(
     let mut arcade_ingestion = crate::ingestion::ArcadeIngestionDiagnostics::default();
     let mut whdload_catalogues = crate::ingestion::whdload_dat::ScanCatalogues::default();
 
-    for folder in folders {
+    let mut stopped = false;
+    for (index, folder) in folders.iter().enumerate() {
+        if control.stopped() {
+            // Between sources only: what is finished is kept.
+            stopped = true;
+            control.stopped_at = Some(crate::ScanStoppedAt::Sources(
+                folders[index..].iter().map(|f| f.path.clone()).collect(),
+            ));
+            break;
+        }
+        control.report(
+            crate::job_progress::JobProgress::new("Scanning game folders", "folders")
+                .with_total(folders.len() as u64)
+                .at(index as u64)
+                .with_message(folder.path.display().to_string()),
+        );
         let covered = coverage
             .iter_mut()
             .find(|c| c.source_id == folder.id)
@@ -11102,6 +11219,7 @@ fn scan_and_persist_folders_transaction(
         let discovery = match ArchiveScanner::new(&folder_config)
             .with_trusted_nested_areas(nested_scan::trusted_paths(&area_plans))
             .with_listed_discs(database.listed_disc_paths(folder)?)
+            .with_stop(control.cancel)
             .scan_archives_with_cache_excluding(&fingerprint_refs, &excluded_roots)
         {
             Ok(discovery) => discovery,
@@ -11167,6 +11285,10 @@ fn scan_and_persist_folders_transaction(
             .extend(settled_areas.excluded.iter().cloned());
         covered.excluded_roots.sort();
         covered.excluded_roots.dedup();
+        // Paused part-way: what was reached is saved below like any partial
+        // walk (nothing unreached is called missing), then the scan stops.
+        let paused_here = discovery.stopped;
+        let discovery_entries_seen = discovery.entries_seen;
         let discovery_complete = discovery.is_complete() && arcade_complete;
         covered.state = if discovery_complete {
             ScanCoverageState::Complete
@@ -11181,7 +11303,14 @@ fn scan_and_persist_folders_transaction(
                     .into(),
             ));
         }
-        if !discovery.is_complete() {
+        if paused_here {
+            covered.diagnostic = Some(
+                "the scan was paused part-way through this source; what it reached is saved, \
+                 the rest is kept as it was"
+                    .into(),
+            );
+        }
+        if discovery.scan_errors_total > 0 {
             counts.errors_count += discovery.scan_errors_total as i64;
             let detail = discovery
                 .scan_errors
@@ -11243,6 +11372,7 @@ fn scan_and_persist_folders_transaction(
         let mut ingestion_evidence = Vec::new();
         let ingestion_started = std::time::Instant::now();
         if !arcade_specialist
+            && !paused_here
             && let Ok(report) = crate::ingestion::whdload_dat::discover(
                 &folder.path,
                 &fingerprint_refs,
@@ -11363,7 +11493,10 @@ fn scan_and_persist_folders_transaction(
         // reconciled.
         let mut scummvm_incomplete = false;
         let scummvm_executable = crate::scummvm_detection::resolve_scummvm_executable();
-        if scummvm_executable.is_some()
+        if paused_here {
+            // Not searched: its rows are kept as they were.
+            scummvm_incomplete = true;
+        } else if scummvm_executable.is_some()
             && !folder
                 .path
                 .canonicalize()
@@ -11743,7 +11876,9 @@ fn scan_and_persist_folders_transaction(
                 counts.archives_unchanged += folder_counts.archives_unchanged;
                 counts.archives_updated += folder_counts.archives_updated;
                 counts.archives_missing += folder_counts.archives_missing;
-                if discovery_complete {
+                if paused_here {
+                    // Not a result: the source keeps its last scan status.
+                } else if discovery_complete {
                     database.record_source_scan_result(
                         folder.id,
                         SourceScanStatus::Success,
@@ -11791,12 +11926,28 @@ fn scan_and_persist_folders_transaction(
                 folder_errors.push((folder.path.clone(), message));
             }
         }
+        if paused_here {
+            stopped = true;
+            control.stopped_at = Some(crate::ScanStoppedAt::WithinSource {
+                source: folder.path.clone(),
+                entries_checked: discovery_entries_seen as u64,
+                later: folders[index + 1..]
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .collect(),
+            });
+            break;
+        }
     }
 
     for covered in &mut coverage {
         if covered.state == ScanCoverageState::NotAttempted && skipped.contains(&covered.root) {
             covered.state = ScanCoverageState::Skipped;
             covered.diagnostic = Some("source intentionally disabled in configuration".into());
+        } else if covered.state == ScanCoverageState::NotAttempted && stopped {
+            covered.diagnostic = Some(
+                "the scan was stopped before this source; its games are kept as they were".into(),
+            );
         } else if covered.state == ScanCoverageState::NotAttempted {
             covered.diagnostic = Some("source was not attempted by this run".into());
         } else if covered.state == ScanCoverageState::Partial && covered.diagnostic.is_none() {
@@ -19004,6 +19155,48 @@ echo "$out"
         assert_eq!(find_archive(&after, "b.zip"), &before_b);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// History lists the system choices a person made, newest first, each
+    /// with what it replaced; a later choice or a cleared choice is no longer
+    /// current.
+    #[test]
+    fn manual_platform_choice_history_lists_choices_with_what_they_replaced() {
+        let root = temp_dir("manual-choice-history");
+        let source = root.join("source");
+        let mount = root.join("mount");
+        write_archive_file(&source, "a.zip", b"a");
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "test").unwrap();
+        let archive_id = find_archive(&database.load_archives().unwrap(), "a.zip").id;
+        assert!(
+            database
+                .manual_platform_choice_history(10)
+                .unwrap()
+                .is_empty()
+        );
+
+        database
+            .set_manual_platform(archive_id, "GameCube")
+            .unwrap();
+        database.set_manual_platform(archive_id, "Wii").unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].archive_id, archive_id);
+        assert_eq!(history[0].platform, "Wii");
+        assert!(history[0].is_current);
+        assert_eq!(
+            history[0].previous,
+            Some(("GameCube".to_string(), MANUAL_PLATFORM_SOURCE.to_string()))
+        );
+        assert_eq!(history[1].platform, "GameCube");
+        assert!(!history[1].is_current);
+        assert!(history[0].path.ends_with("a.zip"));
+
+        database.clear_manual_platform(archive_id).unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert!(history.iter().all(|choice| !choice.is_current));
     }
 
     #[test]

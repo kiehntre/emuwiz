@@ -338,7 +338,12 @@ fn resolve(sheet: &Path, reference: &str, in_preview: &HashSet<&Path>) -> Result
 /// Planner post-pass (Move mode, before collision checks): gives every file
 /// of a valid set the same platform folder with its own name, or blocks the
 /// whole set with the reason.
-pub(crate) fn settle(sets: &DiscSets, master_root: &Path, entries: &mut [OrganisationPlanEntry]) {
+pub(crate) fn settle(
+    sets: &DiscSets,
+    master_root: &Path,
+    preferred: Option<&BTreeMap<String, String>>,
+    entries: &mut [OrganisationPlanEntry],
+) {
     let index: HashMap<PathBuf, usize> = entries
         .iter()
         .enumerate()
@@ -369,7 +374,7 @@ pub(crate) fn settle(sets: &DiscSets, master_root: &Path, entries: &mut [Organis
             );
             continue;
         }
-        match destination_of(set, &members, master_root, entries) {
+        match destination_of(set, &members, master_root, preferred, entries) {
             Err(reason) => {
                 for &i in &members {
                     entries[i].disc_set = Some(set.sheet.clone());
@@ -418,6 +423,7 @@ fn destination_of(
     set: &DiscSet,
     members: &[usize],
     master_root: &Path,
+    preferred: Option<&BTreeMap<String, String>>,
     entries: &[OrganisationPlanEntry],
 ) -> Result<SetTarget, String> {
     let mut platforms: BTreeMap<String, String> = BTreeMap::new();
@@ -462,7 +468,7 @@ fn destination_of(
             ));
         }
     };
-    let layout_folder = super::plan::layout_folder_in(master_root, &platform)?;
+    let layout_folder = super::plan::layout_folder_with(master_root, &platform, preferred)?;
     Ok(SetTarget {
         folder: master_root.join(&layout_folder),
         layout_folder,
