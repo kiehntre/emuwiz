@@ -201,7 +201,20 @@ pub(super) fn add_state_folder(roots: &mut Vec<PersistentStateRoot>, folder: std
 /// What the embedded, explicitly confirmed restore workflow supports.
 pub(super) const SAVE_VAULT_PURPOSE: &str = "Restore PS2 memory-card saves in the embedded Save Vault. Every restore shows a preview, backs up and verifies the card first, and asks before replacing an existing save. It refuses while the emulator is running or the card changed.";
 
+/// Why a save file has no Restore in the all-saves list: restore points are
+/// kept and checked per game.
+pub(super) const RESTORE_FROM_GAME: &str = "To restore this save, open its game's Saves & States: restore points are kept and checked per game.";
+
+/// The page scrolls as one, so a save's restore points and actions sit
+/// beside it in the page's full height (owner 2026-12-06: no cramped list).
 pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
+    egui::ScrollArea::vertical()
+        .id_salt(("v2_saves_states_page", game_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| show_page(app, ui, game_id));
+}
+
+fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     let selected_game = game_id.and_then(|id| app.library.game(id)).cloned();
     let state_target = selected_game.as_ref().and_then(|game| {
         app.native_workflows.as_ref().and_then(|workflows| {
@@ -416,7 +429,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             ui.strong("Selected game");
             ui.label(format!("{} · {}", game.title, game.platform));
             ui.label("Only save evidence with an explicit identity match is shown here. Filename-only matches stay in the review view.");
-            ui.label("Snapshots are local copies kept by EmuWiz. Making one only reads your save; restoring is not offered here.");
+            ui.label("Snapshots are local copies kept by EmuWiz. Making one only reads your save. To put one back, use Preview restore… on that snapshot below the save: your current save is backed up first, and Undo returns it.");
             if ui.button("Back to Game Details").clicked() {
                 app.go(Route::Game(game.archive.id));
             }
@@ -604,9 +617,8 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         super::card_restore::ensure_history(app, locations);
         super::card_restore::panel::show(ui, app);
     }
-    egui::ScrollArea::vertical()
-        .id_salt(("v2_saves_states_records", game_id))
-        .show(ui, |ui| {
+    {
+        {
             for (record, card_location) in records.iter().zip(&card_locations) {
                 ui.push_id(&record.path, |ui| {
                     record_card(ui, record, &mut app.imagery);
@@ -637,6 +649,13 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                         );
                     } else {
                         choose_game_for_state(ui, app, record);
+                        if matches!(
+                            record.state_type,
+                            PersistentStateType::NativeSave | PersistentStateType::SaveState
+                        ) && !record.provenance.contains("PS2 card save directory")
+                        {
+                            ui.weak(RESTORE_FROM_GAME);
+                        }
                         super::card_restore::show(
                             ui,
                             app,
@@ -646,7 +665,8 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     }
                 });
             }
-        });
+        }
+    }
     if !inventory_warnings.is_empty() {
         ui.colored_label(theme::warning(ui), "Some save locations could not be fully checked. This list may be incomplete; review Emulator Setup and refresh after correcting the locations.");
         ui.collapsing("Advanced inventory details", |ui| {
@@ -1364,14 +1384,6 @@ fn record_card(
         if matches!(record.portability_class, PortabilityClass::VersionBound | PortabilityClass::EmulatorBound) {
             ui.label("Check the emulator, version and profile before considering restore.");
         }
-        // This list only shows where saves are; the buttons are never enabled here.
-        ui.weak("Restore is not available on this page. It only shows where your saves are and never changes them.");
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled(false, egui::Button::new("Preview Restore"))
-                .on_hover_text("Not available here: this page is a read-only list of saves.");
-            ui.add_enabled(false, egui::Button::new("Restore"))
-                .on_hover_text("Not available here: this page is a read-only list of saves. Nothing is restored or changed.");
-        });
         ui.collapsing("Advanced details", |ui| {
             ui.label(format!("Path: {}", record.path.display()));
             ui.label(format!("State type: {}", state_type_label(record.state_type)));
