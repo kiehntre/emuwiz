@@ -32,6 +32,8 @@ runs:
           echo "SCCACHE_WEBDAV_ENDPOINT=http://10.77.0.1:8088"
           echo "SCCACHE_IDLE_TIMEOUT=0"
           echo "CARGO_INCREMENTAL=0"
+          # Same cache keys whatever the checkout directory is called (real repo vs private mirror).
+          echo "SCCACHE_BASEDIRS=$GITHUB_WORKSPACE"
         } >> "$GITHUB_ENV"
         if [ -n "$WRITE_PASSWORD" ]; then
           { echo "SCCACHE_WEBDAV_USERNAME=main"; echo "SCCACHE_WEBDAV_PASSWORD=$WRITE_PASSWORD"; } >> "$GITHUB_ENV"
