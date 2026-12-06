@@ -882,8 +882,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             let sources = archivefs_core::load_source_folder_configs_default()
                 .map(|sources| sources.iter().filter(|source| source.enabled).count())
                 .unwrap_or_default();
-            // What RPCS3 has installed now, before the Library is read.
-            sync_installed_games(&path);
+            // What RPCS3 has installed now, before the Library is read:
+            // looked at off this thread and waited for a few seconds at most.
+            super::installed_look::sync_installed_games(&path);
             let mut library = load_library(&path)?;
             library.sources = sources;
             library.scan_warning = scan_warning;
@@ -1495,48 +1496,6 @@ pub(super) fn trusted_root_for(path: &Path, roots: &[PathBuf]) -> Result<PathBuf
         .max_by_key(|root| root.components().count())
         .cloned()
         .ok_or_else(|| "The duplicate is outside every configured trusted game folder.".into())
-}
-
-/// Brings the Library's installed-game entries into line with what RPCS3
-/// has installed now (its native profile, its Flatpak profile and any game
-/// folder its own settings name). RPCS3's folders are only read; the one
-/// thing written is EmuWiz's own library database, and only when there is
-/// something to record. Runs on the worker that loads the Library. A
-/// problem here never stops the Library from loading: entries already known
-/// simply stay as they were.
-pub(super) fn sync_installed_games(path: &Path) {
-    use archivefs_core::launch::installed_game::InstallerKind;
-    if !path.exists() {
-        return;
-    }
-    let Ok(roots) = archivefs_core::patch_manager::Rpcs3ProfileDiscoveryRoots::from_environment()
-    else {
-        return;
-    };
-    let reports: Vec<_> = archivefs_core::launch::rpcs3_installed::scan_rpcs3_installed(&roots)
-        .profiles
-        .iter()
-        .filter_map(|profile| {
-            let dev_hdd0 = profile.dev_hdd0.as_deref()?;
-            Some(profile.inventory.library_report(dev_hdd0))
-        })
-        .collect();
-    // Nothing installed and nothing known: the database is not opened for
-    // writing at all.
-    let nothing_found = reports.iter().all(|report| report.records.is_empty());
-    let nothing_known = Database::open_read_only(path)
-        .and_then(|database| database.installed_game_roots())
-        .is_ok_and(|known| known.is_empty());
-    if nothing_found && nothing_known {
-        return;
-    }
-    let result = Database::open_existing(path).and_then(|mut database| {
-        database.sync_installed_game_folders(InstallerKind::Rpcs3, &reports)
-    });
-    match result {
-        Ok(outcome) => log::debug!("gui_v2 installed games: {outcome:?}"),
-        Err(error) => log::warn!("gui_v2 installed games were not refreshed: {error}"),
-    }
 }
 
 pub(super) fn load_library(path: &Path) -> Result<Library, String> {

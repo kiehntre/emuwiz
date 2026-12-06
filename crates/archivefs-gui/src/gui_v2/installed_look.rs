@@ -1,0 +1,221 @@
+//! What RPCS3 has installed, looked at for a Library load without ever
+//! holding the load up.
+//!
+//! The look lists RPCS3's game folders and reads up to a few thousand small
+//! `PARAM.SFO` files. A game folder can live on storage that stops answering
+//! (a NAS or USB disk named in RPCS3's own `vfs.yml`), and a read that hangs
+//! there cannot be interrupted. So the look runs on its own worker thread
+//! and the Library load waits for it a few seconds at most. A look that has
+//! not answered by then counts as "could not be read": every entry the
+//! Library already knows stays, marked "could not be checked". While a look
+//! is still running (stuck), no second one is started, so repeated loads
+//! never pile up stuck readers.
+
+use archivefs_core::Database;
+use archivefs_core::launch::installed_game::{InstalledFolderReport, InstallerKind};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// How long a Library load waits for the look.
+pub(super) const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Set while a look is running, cleared when its thread ends.
+static LOOKING: AtomicBool = AtomicBool::new(false);
+
+/// Runs `look` on a worker thread and waits for it at most `patience`.
+/// `None` when it did not answer in time, when an earlier look (counted by
+/// `running`) has not ended yet, or when no thread could be started.
+pub(super) fn bounded_look(
+    running: &'static AtomicBool,
+    patience: Duration,
+    look: impl FnOnce() -> Vec<InstalledFolderReport> + Send + 'static,
+) -> Option<Vec<InstalledFolderReport>> {
+    if running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    struct Ended(&'static AtomicBool);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let started = std::thread::Builder::new()
+        .name("installed-games-look".into())
+        .spawn(move || {
+            let _ended = Ended(running);
+            let _ = sender.send(look());
+        });
+    if started.is_err() {
+        running.store(false, Ordering::Release);
+        return None;
+    }
+    receiver.recv_timeout(patience).ok()
+}
+
+/// Brings the Library's installed-game entries into line with what RPCS3
+/// has installed now (its native profile, its Flatpak profile and any game
+/// folder its own settings name). RPCS3's folders are only read, off this
+/// thread and within [`PATIENCE`]; the one thing written is EmuWiz's own
+/// library database, and only when something changed. A problem here never
+/// stops the Library from loading: entries already known simply stay.
+pub(super) fn sync_installed_games(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let Ok(roots) = archivefs_core::patch_manager::Rpcs3ProfileDiscoveryRoots::from_environment()
+    else {
+        return;
+    };
+    let reports = bounded_look(&LOOKING, PATIENCE, move || {
+        archivefs_core::launch::rpcs3_installed::scan_rpcs3_installed(&roots)
+            .profiles
+            .iter()
+            .filter_map(|profile| {
+                let dev_hdd0 = profile.dev_hdd0.as_deref()?;
+                Some(profile.inventory.library_report(dev_hdd0))
+            })
+            .collect()
+    });
+    record_look(path, reports);
+}
+
+/// Records what a look found. `None` (no answer in time) leaves every
+/// known entry, marked "could not be checked".
+pub(super) fn record_look(path: &Path, reports: Option<Vec<InstalledFolderReport>>) {
+    if reports.is_none() {
+        log::warn!(
+            "gui_v2 installed games: RPCS3's game folders did not answer within {}s; \
+             known entries stay, as could not be checked",
+            PATIENCE.as_secs()
+        );
+    }
+    let reports = reports.unwrap_or_default();
+    // Nothing installed and nothing known: the database is not opened for
+    // writing at all.
+    let nothing_found = reports.iter().all(|report| report.records.is_empty());
+    let nothing_known = Database::open_read_only(path)
+        .and_then(|database| database.installed_game_roots())
+        .is_ok_and(|known| known.is_empty());
+    if nothing_found && nothing_known {
+        return;
+    }
+    let result = Database::open_existing(path).and_then(|mut database| {
+        database.sync_installed_game_folders(InstallerKind::Rpcs3, &reports)
+    });
+    match result {
+        Ok(outcome) => log::debug!("gui_v2 installed games: {outcome:?}"),
+        Err(error) => log::warn!("gui_v2 installed games were not refreshed: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archivefs_core::launch::installed_game::{InstalledGameIdentity, InstalledGameRecord};
+    use archivefs_core::{InstalledCheck, InstalledInventory};
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    const ROOT: &str = "/stalled-nas/rpcs3/dev_hdd0/game";
+
+    fn record(title_id: &str) -> InstalledGameRecord {
+        InstalledGameRecord {
+            identity: InstalledGameIdentity {
+                installer: InstallerKind::Rpcs3,
+                platform: "PS3".into(),
+                stable_id: title_id.into(),
+            },
+            title: Some("A Game".into()),
+            version: Some("01.00".into()),
+            install_folder: PathBuf::from(ROOT).join(title_id),
+            startable: Ok(()),
+        }
+    }
+
+    /// A look that hangs until the test lets it go, like a read from a
+    /// disk that stopped answering.
+    fn hanging_look(
+        release: &Arc<Mutex<()>>,
+        calls: &'static AtomicUsize,
+    ) -> impl FnOnce() -> Vec<InstalledFolderReport> + Send + 'static {
+        let release = Arc::clone(release);
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            drop(release.lock().unwrap());
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_stalled_look_never_holds_the_load_and_is_never_started_twice() {
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let release = Arc::new(Mutex::new(()));
+        let held = release.lock().unwrap();
+        let patience = Duration::from_millis(300);
+
+        let started = Instant::now();
+        assert!(bounded_look(&RUNNING, patience, hanging_look(&release, &CALLS)).is_none());
+        let waited = started.elapsed();
+        assert!(waited >= patience, "{waited:?}");
+        assert!(waited < patience + Duration::from_secs(2), "{waited:?}");
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+        // The first look is still stuck: a second load starts no reader of
+        // its own and does not wait at all.
+        let started = Instant::now();
+        assert!(bounded_look(&RUNNING, patience, hanging_look(&release, &CALLS)).is_none());
+        assert!(started.elapsed() < patience, "{:?}", started.elapsed());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+        // Once the storage answers and the stuck look ends, looks run again.
+        drop(held);
+        let until = Instant::now() + Duration::from_secs(10);
+        while RUNNING.load(Ordering::Acquire) {
+            assert!(Instant::now() < until, "the stuck look never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let found = bounded_look(&RUNNING, patience, move || {
+            vec![InstalledFolderReport {
+                install_root: PathBuf::from(ROOT),
+                listed: true,
+                complete: true,
+                records: vec![record("NPEB00747")],
+                not_judged: Vec::new(),
+            }]
+        });
+        assert_eq!(found.map(|reports| reports.len()), Some(1));
+    }
+
+    #[test]
+    fn a_look_that_did_not_answer_keeps_known_games_as_could_not_be_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        {
+            let mut database = Database::open_or_create(&path).unwrap();
+            database
+                .sync_installed_games(
+                    Path::new(ROOT),
+                    InstallerKind::Rpcs3,
+                    InstalledInventory::Read(&[record("NPEB00747")]),
+                )
+                .unwrap();
+        }
+        record_look(&path, None);
+        let database = Database::open_read_only(&path).unwrap();
+        let rows = database.installed_game_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].identity.stable_id, "NPEB00747");
+        assert_eq!(rows[0].last_check, InstalledCheck::CouldNotBeChecked);
+        // Still a Library entry.
+        assert_eq!(database.load_library_archives().unwrap().len(), 1);
+    }
+}

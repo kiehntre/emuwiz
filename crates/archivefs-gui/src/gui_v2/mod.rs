@@ -66,6 +66,7 @@ mod host_diagnostics;
 mod identity_review;
 mod identity_review_page;
 mod imagery;
+mod installed_look;
 mod job_card;
 pub(crate) mod launch_readiness_summary;
 mod legacy;

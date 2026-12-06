@@ -360,7 +360,10 @@ fn a_library_load_that_finds_nothing_changed_writes_nothing() {
             )
             .unwrap();
         assert_eq!(outcome, InstalledSyncOutcome::default());
-        assert_eq!(row_of(&database, "NPEB00747").last_check, InstalledCheck::Installed);
+        assert_eq!(
+            row_of(&database, "NPEB00747").last_check,
+            InstalledCheck::Installed
+        );
         assert_eq!(
             row_of(&database, "NPUB30196").last_check,
             InstalledCheck::NotInstalled

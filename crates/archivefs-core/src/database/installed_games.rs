@@ -342,24 +342,25 @@ impl Database {
                     // Only what changed is written: a Library load that finds
                     // every installed game as it was writes nothing at all, so
                     // a plain load stays a reader.
-                    let renamed = tx.execute(
-                        "UPDATE archives SET relative_path = ?2, absolute_path_cached = ?3, \
+                    let renamed = tx
+                        .execute(
+                            "UPDATE archives SET relative_path = ?2, absolute_path_cached = ?3, \
                            file_name_cached = ?4, display_name = ?5, normalized_name = ?6, \
                            last_seen_at = ?7, updated_at = ?7 WHERE id = ?1 \
                            AND (relative_path IS NOT ?2 OR absolute_path_cached IS NOT ?3 \
                              OR file_name_cached IS NOT ?4 OR display_name IS NOT ?5 \
                              OR normalized_name IS NOT ?6)",
-                        params![
-                            archive_id,
-                            path_bytes(relative),
-                            path_bytes(&record.install_folder),
-                            file_name.as_bytes(),
-                            title,
-                            title.to_lowercase(),
-                            now
-                        ],
-                    )
-                    .map_err(|error| db_error("failed to refresh an installed game", error))?;
+                            params![
+                                archive_id,
+                                path_bytes(relative),
+                                path_bytes(&record.install_folder),
+                                file_name.as_bytes(),
+                                title,
+                                title.to_lowercase(),
+                                now
+                            ],
+                        )
+                        .map_err(|error| db_error("failed to refresh an installed game", error))?;
                     let rechecked = tx
                         .execute(
                             "UPDATE installed_games SET last_check = ?2, last_check_at = ?3 \
