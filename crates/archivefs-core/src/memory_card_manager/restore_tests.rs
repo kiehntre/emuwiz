@@ -1462,9 +1462,9 @@ fn refused_repairs_leave_no_stray_backups_and_an_applied_one_keeps_its_copy() {
                 &shown,
                 &world.places,
                 &Guard::default(),
-                &Only("retroarch", EmulatorQuiescence::Running),
+                &Only("duckstation", EmulatorQuiescence::Running),
             ),
-            "RetroArch is running",
+            "DuckStation is running",
         );
         let removed =
             discard_unused_repair(&repaired, &world.places.backups, &world.places.journals);
