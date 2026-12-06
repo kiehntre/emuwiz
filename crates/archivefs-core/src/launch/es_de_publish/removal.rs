@@ -425,6 +425,15 @@ impl UncheckedList {
 }
 
 impl EsDeGamelistReferences {
+    /// A list that cannot be checked at all (for example one inside a system
+    /// folder that is a link): every link it could reference is kept.
+    pub fn unchecked(path: PathBuf) -> Self {
+        Self {
+            unchecked: vec![UncheckedList { path }],
+            ..Default::default()
+        }
+    }
+
     pub fn extend(&mut self, other: EsDeGamelistReferences) {
         self.paths.extend(other.paths);
         self.identities.extend(other.identities);
@@ -814,14 +823,25 @@ pub fn es_de_gamelist_references(
 /// The other game lists beside `gamelist_path` (`<gamelists>/<system>/
 /// gamelist.xml`), for a check when only that list's path is known.
 /// Bounded, not following links; an error when the folder cannot be listed.
-pub fn sibling_gamelists(gamelist_path: &Path) -> Result<Vec<PathBuf>, EsDePublicationError> {
+///
+/// Returns the lists to read and, apart, the lists of system folders that
+/// are links to other folders: ES-DE follows them, EmuWiz never does, so
+/// they cannot be inspected and are to be treated as unchecked (every link
+/// they could reference is kept).
+#[allow(clippy::type_complexity)]
+pub fn sibling_gamelists(
+    gamelist_path: &Path,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), EsDePublicationError> {
     let Some(folder) = gamelist_path.parent().and_then(Path::parent) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     let mut lists = Vec::new();
+    let mut linked = Vec::new();
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(lists),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((lists, linked));
+        }
         Err(error) => return Err(conflict(folder, format!("cannot be listed: {error}"))),
     };
     for (count, entry) in entries.enumerate() {
@@ -831,15 +851,19 @@ pub fn sibling_gamelists(gamelist_path: &Path) -> Result<Vec<PathBuf>, EsDePubli
         let system = entry
             .map_err(|error| conflict(folder, format!("cannot be listed: {error}")))?
             .path();
-        let is_folder = fs::symlink_metadata(&system)
-            .map_err(|error| conflict(&system, format!("cannot be checked: {error}")))?
-            .is_dir();
+        let kind = fs::symlink_metadata(&system)
+            .map_err(|error| conflict(&system, format!("cannot be checked: {error}")))?;
         let list = system.join("gamelist.xml");
-        if is_folder && list != gamelist_path {
+        if list == gamelist_path {
+            continue;
+        }
+        if kind.is_symlink() {
+            linked.push(list);
+        } else if kind.is_dir() {
             lists.push(list);
         }
     }
-    Ok(lists)
+    Ok((lists, linked))
 }
 
 /// At most this many system folders are looked at in one gamelists folder.

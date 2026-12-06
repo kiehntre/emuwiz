@@ -4155,7 +4155,35 @@ pub struct ManualPlatformChoice {
     /// choice makes this false).
     pub is_current: bool,
     /// The assignment this choice replaced: (system, how it was made).
+    /// Only meaningful when `previous_recorded` is true.
     pub previous: Option<(String, String)>,
+    /// Whether what this choice replaced was written down when it was made.
+    /// A choice from before that was recorded, and one that was not the
+    /// game's first assignment, cannot say what it replaced (a choice, a
+    /// cleared choice and another choice leave rows that look the same as
+    /// a direct replacement), so it offers no Undo rather than a wrong one.
+    pub previous_recorded: bool,
+}
+
+/// What a manual choice replaced, written into the new row's `confidence`
+/// (unused for manual rows) at the moment it is made: `was:none`, or
+/// `was:<source>\t<system>`.
+fn encode_previous_assignment(old: &(Option<String>, Option<String>)) -> String {
+    match old {
+        (Some(platform), Some(source)) => format!("was:{source}\t{platform}"),
+        _ => "was:none".to_string(),
+    }
+}
+
+/// The reverse of [`encode_previous_assignment`]: `None` when nothing was
+/// recorded, `Some(None)` when it replaced nothing.
+fn decode_previous_assignment(recorded: Option<&str>) -> Option<Option<(String, String)>> {
+    let recorded = recorded?.strip_prefix("was:")?;
+    if recorded == "none" {
+        return Some(None);
+    }
+    let (source, platform) = recorded.split_once('\t')?;
+    Some(Some((platform.to_string(), source.to_string())))
 }
 
 /// The result of one [`Database::set_manual_platform_for_archives`] or
@@ -6792,10 +6820,9 @@ impl Database {
             .connection
             .prepare(
                 "SELECT p.archive_id, a.absolute_path_cached, p.platform, p.assigned_at, p.is_current, \
-                 (SELECT q.platform FROM platform_assignments q WHERE q.archive_id = p.archive_id \
-                  AND q.id < p.id ORDER BY q.id DESC LIMIT 1), \
-                 (SELECT q.source FROM platform_assignments q WHERE q.archive_id = p.archive_id \
-                  AND q.id < p.id ORDER BY q.id DESC LIMIT 1) \
+                 p.confidence, \
+                 EXISTS (SELECT 1 FROM platform_assignments q WHERE q.archive_id = p.archive_id \
+                  AND q.id < p.id) \
                  FROM platform_assignments p JOIN archives a ON a.id = p.archive_id \
                  WHERE p.source = ?1 AND a.absolute_path_cached IS NOT NULL \
                  ORDER BY p.id DESC LIMIT ?2",
@@ -6810,21 +6837,30 @@ impl Database {
                     row.get::<_, String>(3)?,
                     row.get::<_, bool>(4)?,
                     row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, bool>(6)?,
                 ))
             })
             .map_err(|error| db_error("failed to read system-choice history", error))?;
         let mut out = Vec::new();
         for row in rows {
-            let (archive_id, path, platform, assigned_at, is_current, old_platform, old_source) =
+            let (archive_id, path, platform, assigned_at, is_current, recorded, had_earlier_row) =
                 row.map_err(|error| db_error("failed to read a system choice", error))?;
+            // Written down when the choice was made; otherwise only a
+            // game's first assignment is known to have replaced nothing.
+            let (previous, previous_recorded) =
+                match decode_previous_assignment(recorded.as_deref()) {
+                    Some(previous) => (previous, true),
+                    None if !had_earlier_row => (None, true),
+                    None => (None, false),
+                };
             out.push(ManualPlatformChoice {
                 archive_id,
                 path: PathBuf::from(std::ffi::OsString::from_vec(path)),
                 platform,
                 assigned_at,
                 is_current,
-                previous: old_platform.zip(old_source),
+                previous,
+                previous_recorded,
             });
         }
         Ok(out)
@@ -7005,9 +7041,15 @@ impl Database {
         )
         .map_err(|error| db_error("failed to retire previous platform assignment", error))?;
         tx.execute(
-            "INSERT INTO platform_assignments (archive_id, platform, source, is_current, assigned_at) \
-             VALUES (?1, ?2, ?3, 1, ?4)",
-            params![archive_id, platform, MANUAL_PLATFORM_SOURCE, now_utc_string()],
+            "INSERT INTO platform_assignments (archive_id, platform, source, confidence, is_current, assigned_at) \
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            params![
+                archive_id,
+                platform,
+                MANUAL_PLATFORM_SOURCE,
+                encode_previous_assignment(&(old_platform.clone(), old_source.clone())),
+                now_utc_string()
+            ],
         )
         .map_err(|error| db_error("failed to insert manual platform assignment", error))?;
         tx.commit()
@@ -7357,9 +7399,18 @@ impl Database {
             )
             .map_err(|error| db_error("failed to retire previous platform assignment", error))?;
             tx.execute(
-                "INSERT INTO platform_assignments (archive_id, platform, source, is_current, assigned_at) \
-                 VALUES (?1, ?2, ?3, 1, ?4)",
-                params![archive_id, platform, MANUAL_PLATFORM_SOURCE, now],
+                "INSERT INTO platform_assignments (archive_id, platform, source, confidence, is_current, assigned_at) \
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![
+                    archive_id,
+                    platform,
+                    MANUAL_PLATFORM_SOURCE,
+                    encode_previous_assignment(&(
+                        current.as_ref().map(|(platform, _)| platform.clone()),
+                        current.as_ref().map(|(_, source)| source.clone())
+                    )),
+                    now
+                ],
             )
             .map_err(|error| db_error("failed to insert manual platform assignment", error))?;
             result.changed += 1;
@@ -16188,6 +16239,78 @@ mod tests {
             "clearing manual must leave no current assignment, not a sentinel"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Codex P2 on #779: the history derived "what this choice replaced" from
+    // the previous row, so choose, clear, choose again named the first choice
+    // as the one replaced, when the game had gone back to EmuWiz's own result
+    // in between. Now written down when the choice is made.
+    #[test]
+    fn a_choice_after_a_cleared_choice_records_what_it_really_replaced() {
+        let root = temp_dir("manual-previous-recorded");
+        let source = root.join("source");
+        let mount = root.join("mount");
+        write_archive_file(&source, "msx2/game.zip", b"contents");
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "test").unwrap();
+        let archive_id = find_archive(&database.load_archives().unwrap(), "msx2/game.zip").id;
+
+        database
+            .set_manual_platform(archive_id, "GameCube")
+            .unwrap();
+        database.clear_manual_platform(archive_id).unwrap();
+        database.set_manual_platform(archive_id, "Wii").unwrap();
+
+        let history = database.manual_platform_choice_history(10).unwrap();
+        let newest = &history[0];
+        assert_eq!(newest.platform, "Wii");
+        assert!(newest.previous_recorded);
+        assert_eq!(
+            newest.previous,
+            Some(("MSX2".to_string(), "folder_alias".to_string())),
+            "it replaced EmuWiz's own result, not the cleared choice"
+        );
+        let first = &history[1];
+        assert_eq!(first.platform, "GameCube");
+        assert_eq!(
+            first.previous,
+            Some(("MSX2".to_string(), "folder_alias".to_string()))
+        );
+
+        // A direct replacement of one choice by another is recorded as such.
+        database
+            .set_manual_platform(archive_id, "Dreamcast")
+            .unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert_eq!(
+            history[0].previous,
+            Some(("Wii".to_string(), MANUAL_PLATFORM_SOURCE.to_string()))
+        );
+
+        // A choice written before this was recorded (no record in the row)
+        // and not the game's first assignment: nothing is claimed.
+        database
+            .connection
+            .execute(
+                "UPDATE platform_assignments SET confidence = NULL WHERE source = ?1",
+                params![MANUAL_PLATFORM_SOURCE],
+            )
+            .unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert!(history.iter().all(|choice| !choice.previous_recorded));
+        // Older libraries hold other text there (for example "exact"): not a
+        // record either, and never read as one.
+        database
+            .connection
+            .execute(
+                "UPDATE platform_assignments SET confidence = 'exact' WHERE source = ?1",
+                params![MANUAL_PLATFORM_SOURCE],
+            )
+            .unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert!(history.iter().all(|choice| !choice.previous_recorded));
         let _ = fs::remove_dir_all(&root);
     }
 
