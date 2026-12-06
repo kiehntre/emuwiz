@@ -61,6 +61,9 @@ pub(super) struct Proposed {
     pub link: PathBuf,
     pub now: PathBuf,
     pub new_target: PathBuf,
+    /// The found file's (device, inode) at the check: the repair refuses a
+    /// file that is not that one any more.
+    pub found: Option<(u64, u64)>,
 }
 
 /// The preview, built from the check's report alone (no file is read).
@@ -85,6 +88,7 @@ impl Preview {
                     link: link.link.clone(),
                     now: link.stored_target.clone(),
                     new_target: found.clone(),
+                    found: link.found_device.zip(link.found_inode),
                 }),
                 _ => preview
                     .left_alone
@@ -155,9 +159,29 @@ pub(super) struct State {
     error: Option<String>,
     earlier: Option<(Instant, Option<Earlier>)>,
     show_left_alone: bool,
-    /// When the shown result's receipt was last checked (an Undo from
-    /// History renames it).
-    receipt_checked: Option<Instant>,
+    /// The records being looked at off the UI thread.
+    looking: Option<std::sync::mpsc::Receiver<Look>>,
+}
+
+/// What a look at the repair records found: the newest repair that can be
+/// undone, and whether the shown result's receipt is gone (an Undo from
+/// History renames it).
+struct Look {
+    earlier: Option<Earlier>,
+    receipt_gone: Option<PathBuf>,
+}
+
+fn look_at(dir: Option<PathBuf>, receipt: Option<PathBuf>) -> Look {
+    Look {
+        earlier: dir
+            .and_then(|dir| latest_link_repair(&dir))
+            .map(|(path, receipt)| Earlier {
+                path,
+                changed: receipt.changed,
+                unfinished: receipt.unfinished,
+            }),
+        receipt_gone: receipt.filter(|receipt| std::fs::symlink_metadata(receipt).is_err()),
+    }
 }
 
 /// How often the page looks again at the repair records, so an Undo made in
@@ -202,48 +226,19 @@ impl State {
         }
     }
 
-    /// Looks once for an earlier repair that was not undone (a small local
-    /// folder in EmuWiz's own data).
-    fn earlier(&mut self) -> Option<Earlier> {
-        if self
-            .earlier
-            .as_ref()
-            .is_none_or(|(at, _)| at.elapsed() > RECHECK)
-        {
-            let found = self
-                .records
-                .dir()
-                .ok()
-                .and_then(|dir| latest_link_repair(&dir));
-            self.earlier = Some((
-                Instant::now(),
-                found.map(|(path, receipt)| Earlier {
-                    path,
-                    changed: receipt.changed,
-                    unfinished: receipt.unfinished,
-                }),
-            ));
-        }
+    /// The newest earlier repair that can still be undone, as last looked
+    /// up ([`Self::look`]).
+    fn earlier(&self) -> Option<Earlier> {
         self.earlier
             .as_ref()
             .and_then(|(_, earlier)| earlier.clone())
     }
 
-    /// A shown result whose repair was undone elsewhere (History) no longer
-    /// offers Undo, and says so.
-    fn recheck_receipt(&mut self) {
-        if self
-            .receipt_checked
-            .is_some_and(|at| at.elapsed() < RECHECK)
-        {
-            return;
-        }
-        self.receipt_checked = Some(Instant::now());
-        let Some(results) = &mut self.results else {
-            return;
-        };
-        if let Some(receipt) = &results.receipt
-            && std::fs::symlink_metadata(receipt).is_err()
+    fn apply_look(&mut self, look: Look) {
+        self.earlier = Some((Instant::now(), look.earlier));
+        if let Some(gone) = look.receipt_gone
+            && let Some(results) = &mut self.results
+            && results.receipt.as_ref() == Some(&gone)
         {
             results.receipt = None;
             self.undone = Some(
@@ -251,6 +246,52 @@ impl State {
                     .into(),
             );
         }
+    }
+
+    /// Looks at the repair records again, off the UI thread, every
+    /// [`RECHECK`]: so a repair undone in History shows here too.
+    fn look(&mut self, context: &egui::Context) {
+        if let Some(receiver) = &self.looking {
+            match receiver.try_recv() {
+                Ok(look) => {
+                    self.looking = None;
+                    self.apply_look(look);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.looking = None,
+            }
+        }
+        if self
+            .earlier
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < RECHECK)
+        {
+            return;
+        }
+        let dir = self.records.dir().ok();
+        let receipt = self
+            .results
+            .as_ref()
+            .and_then(|results| results.receipt.clone());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.looking = Some(receiver);
+        let context = context.clone();
+        crate::gui_v2::backend::spawn_worker(move || {
+            let _ = sender.send(look_at(dir, receipt));
+            context.request_repaint();
+        });
+    }
+
+    /// Tests: [`Self::look`] done here and now.
+    #[cfg(test)]
+    fn look_now(&mut self) {
+        let look = look_at(
+            self.records.dir().ok(),
+            self.results
+                .as_ref()
+                .and_then(|results| results.receipt.clone()),
+        );
+        self.apply_look(look);
     }
 
     fn job(title: &str, phase: &str, cancel: Option<Arc<AtomicBool>>) -> Job {
@@ -293,6 +334,10 @@ impl State {
             .map(|proposed| LinkChange {
                 link: proposed.link.clone(),
                 new_target: Some(proposed.new_target.clone()),
+                // Exactly what the check saw: a link re-pointed since, or a
+                // found file replaced since, is left alone with why.
+                expected_stored: Some(proposed.now.clone()),
+                expected_target: proposed.found,
             })
             .collect();
         let roots = preview.library_folders.clone();
@@ -443,7 +488,13 @@ fn run_repair(
         failed,
         not_attempted,
         stopped,
+        changed,
     } = repair_links(&plan, dir, cancel, progress)?;
+    results.skipped.extend(
+        changed
+            .into_iter()
+            .map(|(link, why)| (link, format!("not repaired: {why}"))),
+    );
     results.repaired = repaired;
     results.failed = failed;
     results.stopped = stopped;
@@ -488,7 +539,8 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, report: &Reconciliation
             .request_repaint_after(std::time::Duration::from_millis(250));
         return;
     }
-    state.recheck_receipt();
+    state.look(ui.ctx());
+    ui.ctx().request_repaint_after(RECHECK);
     if let Some(results) = state.results.clone() {
         show_results(ui, state, &results);
         return;
@@ -720,10 +772,16 @@ mod tests {
             let name = format!("Game {number}.st");
             std::fs::write(moved.join(&name), format!("disk {number}")).unwrap();
             symlink(old.join(&name), games.join(&name)).unwrap();
+            let found = {
+                use std::os::unix::fs::MetadataExt;
+                let metadata = std::fs::metadata(moved.join(&name)).unwrap();
+                Some((metadata.dev(), metadata.ino()))
+            };
             proposed.push(Proposed {
                 link: games.join(&name),
                 now: old.join(&name),
                 new_target: moved.join(&name),
+                found,
             });
         }
         symlink(old.join("Lost.st"), games.join("Lost.st")).unwrap();
@@ -808,6 +866,7 @@ mod tests {
                 .unwrap()
                 .contains("3 repaired links")
         );
+        state.look_now();
         assert!(state.earlier().is_none(), "nothing left to undo");
         let _ = &s.library;
     }
@@ -845,6 +904,7 @@ mod tests {
         finish(&mut first);
         // A new session of the page finds it.
         let mut later = State::with_records(s.records.clone());
+        later.look_now();
         let earlier = later.earlier().expect("offered");
         assert_eq!(earlier.changed, 2);
         later.start_undo(&ctx, earlier.path);
@@ -884,8 +944,7 @@ mod tests {
         assert!(history.records()[0].undone, "History shows it undone");
 
         // The repair screen notices and no longer offers Undo.
-        screen.receipt_checked = None;
-        screen.recheck_receipt();
+        screen.look_now();
         assert!(screen.results().unwrap().receipt.is_none());
         assert!(
             screen
@@ -903,6 +962,55 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("already been undone")
+        );
+    }
+
+    #[test]
+    fn a_link_repointed_or_a_found_file_replaced_since_the_check_is_left_alone_with_why() {
+        // Review of 8c19d2ac, (1): the repair acts only on what the check saw.
+        let s = scene(3);
+        let ctx = egui::Context::default();
+        // The person points game 0 somewhere of their own after the check.
+        let own = s.games.join("Game 0.st");
+        std::fs::remove_file(&own).unwrap();
+        symlink("/elsewhere/mine.st", &own).unwrap();
+        // A copy replaces the file the check found for game 1.
+        let found = s.moved.join("Game 1.st");
+        let copy = s.moved.join("copy.tmp");
+        std::fs::write(&copy, "disk 1").unwrap();
+        std::fs::rename(&copy, &found).unwrap();
+
+        let mut state = State::with_records(s.records.clone());
+        state.start_repair(&ctx, &s.preview);
+        finish(&mut state);
+        let results = state.results().unwrap();
+        assert_eq!(results.repaired, vec![s.games.join("Game 2.st")]);
+        let why = |link: &Path| {
+            results
+                .skipped
+                .iter()
+                .find(|(skipped, _)| skipped == link)
+                .map(|(_, why)| why.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            why(&own).contains("changed since the check"),
+            "{}",
+            why(&own)
+        );
+        assert!(
+            why(&s.games.join("Game 1.st")).contains("not the same file"),
+            "{}",
+            why(&s.games.join("Game 1.st"))
+        );
+        // Untouched: the person's own link and the unrepaired one.
+        assert_eq!(
+            std::fs::read_link(&own).unwrap(),
+            PathBuf::from("/elsewhere/mine.st")
+        );
+        assert_ne!(
+            std::fs::read_link(s.games.join("Game 1.st")).unwrap(),
+            found
         );
     }
 }

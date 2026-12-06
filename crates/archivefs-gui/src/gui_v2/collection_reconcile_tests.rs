@@ -127,6 +127,7 @@ fn report() -> ReconciliationReport {
             deepest_existing_ancestor: None,
             found: Some("/storage/Collection/Game.img".into()),
             found_inode: Some(7),
+            found_device: Some(2049),
             evidence: vec!["that file was created before the link was made".into()],
         }],
         library_folders: vec!["/library".into()],
@@ -300,6 +301,7 @@ fn the_repair_tab_previews_only_identified_links_and_says_why_others_are_left_al
         deepest_existing_ancestor: None,
         found: found.map(PathBuf::from),
         found_inode: None,
+        found_device: None,
         evidence: Vec::new(),
     };
     report.link_findings.extend([

@@ -357,13 +357,21 @@ impl Inspector<'_> {
         }) {
             return Err("it can see this process's /proc");
         }
-        if before
-            .handles
+        // A descriptor on our /proc, through our own mount or through the
+        // jail's copy of it (another mount id, the same procfs device).
+        let proc_copies: Vec<u64> = before
+            .mounts
             .iter()
-            .any(|(_, mount)| own_proc.iter().any(|ours| ours.id == *mount))
-            || own_proc
-                .iter()
-                .any(|ours| before.working_folder.starts_with(&ours.point))
+            .filter(|mount| {
+                mount.kind == "proc" && own_proc.iter().any(|ours| ours.device == mount.device)
+            })
+            .map(|mount| mount.id)
+            .collect();
+        if before.handles.iter().any(|(_, mount)| {
+            own_proc.iter().any(|ours| ours.id == *mount) || proc_copies.contains(mount)
+        }) || own_proc
+            .iter()
+            .any(|ours| before.working_folder.starts_with(&ours.point))
         {
             return Err("it has this process's /proc open");
         }

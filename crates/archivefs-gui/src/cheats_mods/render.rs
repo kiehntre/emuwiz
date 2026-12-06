@@ -7614,11 +7614,11 @@ pub(crate) fn cheat_lookups_may_go_online(workflow: &CheatWorkflowState) -> bool
         == crate::online_permission::OnlineAnswer::Allowed
 }
 
-/// Whether [`cheat_lookups_may_go_online`] is "no" only because the answer
-/// is not known yet: callers then wait instead of showing a refusal.
-pub(crate) fn cheat_lookups_still_checking(workflow: &CheatWorkflowState) -> bool {
-    crate::online_permission::online_answer(&workflow.archive_path)
-        == crate::online_permission::OnlineAnswer::Checking
+/// Why [`cheat_lookups_may_go_online`] said no, to show as the provider's
+/// failure. `None` when that is only "not known yet" or "the storage did
+/// not answer": then nothing is marked failed, so it is asked again.
+pub(crate) fn cheat_online_refusal(workflow: &CheatWorkflowState) -> Option<String> {
+    crate::online_permission::online_answer(&workflow.archive_path).refusal_to_record()
 }
 
 pub(crate) fn ready_game_identity(workflow: &CheatWorkflowState) -> Option<&GameIdentityReport> {

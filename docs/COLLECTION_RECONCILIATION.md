@@ -439,6 +439,10 @@ How a repair runs:
 - **Preview:** every proposed link with its new target, and every link left alone with why.
   Planning refuses a link outside the library folders, a path that is not a link, and a target
   that is not absolute, is itself a link, or is not a regular, non-empty file.
+- **Only what the check saw:** each change carries the link text the check read and the found
+  file's device and inode. Planning, the check before each part and the apply step refuse a link
+  that now says anything else, or a target that is now another file object (a copy put in its
+  place); such a link is left as it is and listed as skipped, with the reason.
 - **Receipt first:** before a part is touched, a receipt naming the part is written under the
   data folder (`link-repair/`). Each user link is renamed aside (`renameat2` with
   `RENAME_NOREPLACE`, never deleted). The new link is created under a hidden name and renamed

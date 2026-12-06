@@ -486,6 +486,14 @@ fn our_proc_fully_covered_by_the_jails_own_proc_does_not_close_the_gate() {
         f.mounts(&table(line));
         assert!(!f.confined(), "{what}");
     }
+    // Covered, but a descriptor opened on the jail's copy of our /proc
+    // before the cover went on (its mount id is the copy's, 960, not ours).
+    f.mounts(&table(cover(961, 960, "/proc", "proc", "0:331")));
+    f.fd("14", "/proc", 960);
+    assert!(!f.confined(), "a descriptor on the covered copy");
+    f.fd("14", "/proc", 961);
+    assert!(f.confined(), "a descriptor on the jail's own /proc");
+    f.close("14");
     // Covered, but the same process namespace: refused all the same.
     f.mounts(&table(cover(961, 960, "/proc", "proc", "0:331")));
     std::fs::remove_file(f.peer().join("ns/pid")).unwrap();

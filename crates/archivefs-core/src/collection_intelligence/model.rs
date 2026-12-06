@@ -316,6 +316,9 @@ pub struct LinkFinding {
     #[serde(serialize_with = "lossy_option")]
     pub found: Option<PathBuf>,
     pub found_inode: Option<u64>,
+    /// The device of [`Self::found`], with `found_inode` its file identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_device: Option<u64>,
     pub evidence: Vec<String>,
 }
 

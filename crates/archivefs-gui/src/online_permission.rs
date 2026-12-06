@@ -53,6 +53,15 @@ impl OnlineAnswer {
             Self::Refused(why) => Err(why),
         }
     }
+    /// A refusal worth recording as a step's failure: a real "no" with its
+    /// own reason. "Still checking" and "the storage did not answer" are
+    /// not: a step marked failed for them would not be tried again.
+    pub(crate) fn refusal_to_record(self) -> Option<String> {
+        match self {
+            Self::Refused(why) if why != NO_ANSWER => Some(why),
+            _ => None,
+        }
+    }
 }
 
 type Check = dyn Fn(&Path) -> Result<(), String> + Send + Sync;
@@ -236,6 +245,22 @@ mod tests {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn only_a_real_refusal_is_recorded_as_a_failure() {
+        // Review of 8c19d2ac, (3): a timeout on an ordinary game must not
+        // mark its cheat provider failed with the linked-game words.
+        assert_eq!(OnlineAnswer::Checking.refusal_to_record(), None);
+        assert_eq!(
+            OnlineAnswer::Refused(NO_ANSWER.into()).refusal_to_record(),
+            None
+        );
+        assert_eq!(OnlineAnswer::Allowed.refusal_to_record(), None);
+        assert_eq!(
+            OnlineAnswer::Refused("its link changed".into()).refusal_to_record(),
+            Some("its link changed".into())
+        );
     }
 
     #[test]

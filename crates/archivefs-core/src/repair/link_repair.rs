@@ -19,6 +19,7 @@
 //! link's own filesystem, never a copy.
 
 use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -49,11 +50,18 @@ pub fn is_held_link_name(name: &str) -> bool {
 }
 
 /// One requested change: retarget `link` at `new_target`, or remove it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LinkChange {
     pub link: PathBuf,
     /// `None` removes the link (it is held, not deleted).
     pub new_target: Option<PathBuf>,
+    /// The link text the caller saw (the check's report). When set, a link
+    /// that now says anything else is refused: it was changed since.
+    pub expected_stored: Option<PathBuf>,
+    /// The new target's (device, inode) as the caller found it. When set, a
+    /// target that is now another file object (a copy put in its place, or
+    /// a file moved there) is refused.
+    pub expected_target: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -65,6 +73,9 @@ pub struct PlannedLinkChange {
     pub held_as: PathBuf,
     /// The library folder the link is in; a part never mixes folders.
     pub root: PathBuf,
+    /// The new target's (device, inode) the plan was made for, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_target: Option<(u64, u64)>,
 }
 
 /// A read-only, validated plan. Nothing is changed by planning.
@@ -170,6 +181,14 @@ fn validate(root: &Path, change: &LinkChange, id: &str) -> Result<PlannedLinkCha
         return Err("not a link; a real game file is never removed or retargeted here".into());
     }
     let stored_target = std::fs::read_link(link).map_err(|error| error.to_string())?;
+    if let Some(expected) = &change.expected_stored
+        && *expected != stored_target
+    {
+        return Err(format!(
+            "the link was changed since the check (it now leads to {}); it was left as it is",
+            stored_target.display()
+        ));
+    }
     let name = link
         .file_name()
         .and_then(|name| name.to_str())
@@ -202,6 +221,11 @@ fn validate(root: &Path, change: &LinkChange, id: &str) -> Result<PlannedLinkCha
         if let Some(why) = crate::scan_links::read_refused(&resolved) {
             return Err(format!("the new target is in {why}"));
         }
+        if let Some(expected) = change.expected_target
+            && (metadata.dev(), metadata.ino()) != expected
+        {
+            return Err(REPLACED_SINCE_CHECK.into());
+        }
     }
     Ok(PlannedLinkChange {
         link: link.clone(),
@@ -209,7 +233,34 @@ fn validate(root: &Path, change: &LinkChange, id: &str) -> Result<PlannedLinkCha
         new_target: change.new_target.clone(),
         held_as,
         root: root.to_path_buf(),
+        expected_target: change.expected_target,
     })
+}
+
+const REPLACED_SINCE_CHECK: &str = "the file the check found is not the same file any more (replaced or moved since); \
+     the link was left as it is";
+
+/// Whether a planned change still describes the filesystem: the link says
+/// what it said when planned, and the new target is the same file object.
+fn still_as_planned(change: &PlannedLinkChange) -> Result<(), String> {
+    match std::fs::read_link(&change.link) {
+        Ok(now) if now == change.stored_target => {}
+        Ok(now) => {
+            return Err(format!(
+                "the link was changed since the check (it now leads to {}); it was left as it is",
+                now.display()
+            ));
+        }
+        Err(_) => return Err("the link is no longer there as a link; nothing was changed".into()),
+    }
+    if let (Some(target), Some(expected)) = (&change.new_target, change.expected_target) {
+        let same = std::fs::symlink_metadata(target)
+            .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == expected);
+        if !same {
+            return Err(REPLACED_SINCE_CHECK.into());
+        }
+    }
+    Ok(())
 }
 
 /// Validates the requested changes under `source_root` (read-only).
@@ -410,6 +461,9 @@ pub struct LinkRepairOutcome {
     pub not_attempted: Vec<PathBuf>,
     /// Stopped by the user.
     pub stopped: bool,
+    /// Links left as they are because they, or their found file, changed
+    /// since the plan, with why.
+    pub changed: Vec<(PathBuf, String)>,
 }
 
 /// Applies a plan for the library repair page: in parts, telling `progress`
@@ -453,7 +507,25 @@ fn apply_parts(
     let mut receipt: Option<LinkRepairReceipt> = None;
     progress(0, total);
     for (number, part) in parts.iter().enumerate() {
-        let part = *part;
+        // Each link is checked again just before its part: a link changed
+        // since the plan is left alone (with why) and the rest go ahead;
+        // in whole-or-nothing mode it stops the repair.
+        let mut verified = Vec::with_capacity(part.len());
+        let mut changed_now = None;
+        for change in *part {
+            match still_as_planned(change) {
+                Ok(()) => verified.push(change.clone()),
+                Err(why) => {
+                    changed_now.get_or_insert_with(|| why.clone());
+                    outcome.changed.push((change.link.clone(), why));
+                }
+            }
+        }
+        let part: &[PlannedLinkChange] = &verified;
+        if part.is_empty() {
+            progress(outcome.repaired.len(), total);
+            continue;
+        }
         let mut begun = false;
         // Called before each of the part's two records is first written: the
         // receipt names the record before anything can have changed.
@@ -488,6 +560,8 @@ fn apply_parts(
         };
         let applied = if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             Err("stopped".to_string())
+        } else if let (Some(why), PartFailure::PutEverythingBack) = (&changed_now, on_failure) {
+            Err(why.clone())
         } else {
             apply_part(&part[0].root, part, journal_dir, cancel, &mut started)
         };
@@ -614,6 +688,14 @@ fn apply_part(
             changes.len()
         ));
     }
+    // A link re-pointed in the moment between the check before this part
+    // and setting it aside: the whole part is put back as it was.
+    if changes.iter().any(|change| {
+        std::fs::read_link(&change.held_as).ok().as_ref() != Some(&change.stored_target)
+    }) {
+        roll_back(&mut hold, journal_dir)?;
+        return Err("a link was changed as the repair reached it; this part was put back".into());
+    }
     // Step 2: put the new links at the original paths. Each is first made
     // under a hidden name of this plan's and then moved into place by an
     // ordinary rename: a rename is proved by the link's own identity, so a
@@ -629,10 +711,17 @@ fn apply_part(
             let mut entries = Vec::with_capacity(retargets.len());
             for change in &retargets {
                 let target = change.new_target.as_ref().expect("filtered");
-                let regular = capture_identity(target)
-                    .is_ok_and(|identity| identity.kind == ObjectKind::RegularFile);
+                let identity = capture_identity(target).ok();
+                let regular = identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.kind == ObjectKind::RegularFile);
                 if !regular {
                     return Err("a new target is no longer a regular file".into());
+                }
+                if let (Some(identity), Some(expected)) = (&identity, change.expected_target)
+                    && (identity.dev, identity.ino) != expected
+                {
+                    return Err(REPLACED_SINCE_CHECK.into());
                 }
                 let staged = staged_new_link(&change.link, &change.held_as)
                     .ok_or("the held name is not valid")?;
@@ -811,7 +900,9 @@ pub fn latest_link_repair(journal_dir: &Path) -> Option<(PathBuf, LinkRepairRece
     }
     let (_, path) = newest?;
     let receipt = read_link_repair_receipt(&path).ok()?;
-    Some((path, receipt))
+    // A receipt that changed nothing and left nothing unfinished has
+    // nothing to undo.
+    (receipt.changed > 0 || receipt.unfinished).then_some((path, receipt))
 }
 
 /// One link repair as History lists it.
@@ -829,7 +920,7 @@ pub struct LinkRepairRecord {
 impl LinkRepairRecord {
     /// Whether Undo is still offered.
     pub fn can_undo(&self) -> bool {
-        !self.undone
+        !self.undone && (self.receipt.changed > 0 || self.receipt.unfinished)
     }
 }
 
@@ -971,6 +1062,7 @@ mod tests {
             .map(|name| LinkChange {
                 link: fx.games.join(name),
                 new_target: Some(fx.moved.join(name)),
+                ..Default::default()
             })
             .collect()
     }
@@ -987,6 +1079,7 @@ mod tests {
                 LinkChange {
                     link: folder.join(&name),
                     new_target: Some(fx.moved.join(&name)),
+                    ..Default::default()
                 }
             })
             .collect()
@@ -1078,6 +1171,76 @@ mod tests {
     }
 
     #[test]
+    fn a_link_or_found_file_changed_between_plan_and_repair_is_left_alone() {
+        // Review of 8c19d2ac, (1), the repair-time half: planned while the
+        // check's view still held, changed before the part was applied.
+        let fx = fixture();
+        let identity = |path: &Path| {
+            let metadata = std::fs::metadata(path).unwrap();
+            Some((metadata.dev(), metadata.ino()))
+        };
+        let changes: Vec<LinkChange> = retargets(&fx)
+            .into_iter()
+            .map(|change| LinkChange {
+                expected_stored: Some(std::fs::read_link(&change.link).unwrap()),
+                expected_target: identity(change.new_target.as_ref().unwrap()),
+                ..change
+            })
+            .collect();
+        assert!(changes.len() >= 2);
+        let plan = plan_link_changes(&fx.root.join("usbdrive/games"), &changes);
+        assert_eq!(plan.changes.len(), changes.len(), "{:?}", plan.refused);
+        let repointed = &changes[0].link;
+        std::fs::remove_file(repointed).unwrap();
+        symlink("/elsewhere/mine.st", repointed).unwrap();
+        let replaced = changes[1].new_target.clone().unwrap();
+        let copy = replaced.with_extension("copy");
+        std::fs::copy(&replaced, &copy).unwrap();
+        std::fs::rename(&copy, &replaced).unwrap();
+
+        let journals = fx.root.join("journals");
+        std::fs::create_dir_all(&journals).unwrap();
+        let outcome =
+            repair_links(&plan, &journals, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        let changed: Vec<&PathBuf> = outcome.changed.iter().map(|(link, _)| link).collect();
+        assert_eq!(changed, vec![repointed, &changes[1].link]);
+        assert!(outcome.changed[0].1.contains("changed since the check"));
+        assert_eq!(outcome.changed[1].1, REPLACED_SINCE_CHECK);
+        assert_eq!(outcome.repaired.len(), changes.len() - 2);
+        assert_eq!(
+            std::fs::read_link(repointed).unwrap(),
+            PathBuf::from("/elsewhere/mine.st")
+        );
+
+        // Planned now, the same changes are refused by the plan itself.
+        let again = plan_link_changes(&fx.root.join("usbdrive/games"), &changes[..2]);
+        assert!(again.changes.is_empty());
+        assert!(again.refused[0].1.contains("changed since the check"));
+        assert_eq!(again.refused[1].1, REPLACED_SINCE_CHECK);
+    }
+
+    #[test]
+    fn a_receipt_that_changed_nothing_is_not_offered_for_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipt = LinkRepairReceipt {
+            hold_transaction: "h".into(),
+            create_transaction: None,
+            changed: 0,
+            more: Vec::new(),
+            unfinished: false,
+            stopped: true,
+            started_unix: 1,
+        };
+        write_receipt(dir.path(), &receipt).unwrap();
+        assert!(latest_link_repair(dir.path()).is_none());
+        assert!(
+            link_repair_records(dir.path())
+                .iter()
+                .all(|record| !record.can_undo())
+        );
+    }
+
+    #[test]
     fn a_new_target_that_is_itself_a_link_is_refused_by_the_plan() {
         let fx = fixture();
         let hop = fx.root.join("downloads/hop.st");
@@ -1087,6 +1250,7 @@ mod tests {
             &[LinkChange {
                 link: fx.games.join("Alpha.st"),
                 new_target: Some(hop),
+                ..Default::default()
             }],
         );
         assert!(plan.changes.is_empty());
@@ -1137,6 +1301,7 @@ mod tests {
         changes.push(LinkChange {
             link: fx.root.join("elsewhere/Game.st"),
             new_target: Some(fx.moved.join("Alpha.st")),
+            ..Default::default()
         });
         let (first_before, second_before) = (listing(&fx.games), listing(&second));
         let roots = [
@@ -1202,10 +1367,12 @@ mod tests {
                 LinkChange {
                     link: fx.games.join("Alpha.st"),
                     new_target: None,
+                    ..Default::default()
                 },
                 LinkChange {
                     link: fx.games.join("Real.st"),
                     new_target: None,
+                    ..Default::default()
                 },
             ],
         );
@@ -1249,6 +1416,7 @@ mod tests {
                 LinkChange {
                     link: fx.games.join(&name),
                     new_target: Some(fx.moved.join(&name)),
+                    ..Default::default()
                 }
             })
             .collect()
@@ -1330,6 +1498,7 @@ mod tests {
                 LinkChange {
                     link: root.join("usbdrive/games/atari-st").join(&name),
                     new_target: Some(root.join("downloads/Atari ST").join(&name)),
+                    ..Default::default()
                 }
             })
             .collect()
@@ -1553,14 +1722,17 @@ mod tests {
                 LinkChange {
                     link: fx.games.join("Alpha.st"),
                     new_target: Some(fx.moved.join("empty.st")),
+                    ..Default::default()
                 },
                 LinkChange {
                     link: fx.games.join("Beta.st"),
                     new_target: Some(PathBuf::from("/proc/self/status")),
+                    ..Default::default()
                 },
                 LinkChange {
                     link: fx.root.join("elsewhere/link"),
                     new_target: None,
+                    ..Default::default()
                 },
             ],
         );
