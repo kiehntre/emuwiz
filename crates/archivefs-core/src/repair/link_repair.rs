@@ -124,6 +124,9 @@ pub struct LinkRepairPart {
 /// add up linearly: measured on Saltbox (2026-12-06), 100 links took 29 s
 /// and every 200-link part about 110 s (0.29 against 0.55 s a link).
 const LINKS_PER_PART: usize = 100;
+// Pinned: parts above 100 links cost quadratically more (see above), so a
+// larger value fails the build.
+const _: () = assert!(LINKS_PER_PART <= 100);
 
 fn refuse_linked_folders(root: &Path, link: &Path) -> Result<(), String> {
     let parent = link.parent().ok_or("the link has no folder")?;
