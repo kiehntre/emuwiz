@@ -655,6 +655,7 @@ fn hex(bytes: &[u8]) -> String {
 /// Eight bytes are folded per step through eight 256-entry tables built at
 /// compile time ("slicing by 8"). The bit-at-a-time loop this replaces was
 /// the slowest part of verifying a game: slower than MD5 and SHA-1 together.
+#[derive(Clone)]
 pub struct Crc32 {
     state: u32,
 }

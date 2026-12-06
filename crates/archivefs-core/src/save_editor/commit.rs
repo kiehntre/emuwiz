@@ -10,11 +10,15 @@
 //!
 //! A shared memory card has no replace route here at all.
 
+use super::template::{
+    Template,
+    store::{Listing, Remembered, SaveContext, Stored},
+};
 use super::{EditError, MAX_SAVE_BYTES, OpenError, SaveDocument, release};
 use crate::memory_card_manager::{CardError, sha256_hex, write_new_file};
 use crate::persistent_state_inventory::StateEmulator;
 use crate::save_continuity::discover::{DiscoveryOptions, DiscoveryRoots, discover};
-use crate::save_continuity::model::AssociationStrength;
+use crate::save_continuity::model::{AssociationStrength, SaveIdentity};
 use crate::save_snapshots::{
     EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveRestoreApplyOptions,
     SaveRestoreError, SaveRestorePreflight, SaveRestoreReceipt, SaveRestoreRefusal, SaveSnapshot,
@@ -125,7 +129,8 @@ impl Dirs {
 /// Where RetroArch keeps its saves on this machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Found {
-    /// Saves whose content one supported format recognises.
+    /// Saves whose content one supported format, or a user template,
+    /// recognises.
     pub saves: Vec<FoundSave>,
     /// Places that could not be read, so the list may be incomplete.
     pub incomplete: Vec<String>,
@@ -136,14 +141,64 @@ pub struct FoundSave {
     pub path: PathBuf,
     /// `native` or `flatpak`.
     pub profile: String,
-    pub game: &'static str,
-    pub platform: &'static str,
+    pub game: String,
+    pub platform: String,
+    /// The user template (its store key) for this save: no built-in format
+    /// recognises it, and exactly one template fits it and is bound to its
+    /// game ([`game_key`]). Fitting by size alone never sets this.
+    pub template: Option<String>,
+    /// The save's game as the existing save identity names it, if it does.
+    pub game_key: Option<String>,
     /// The one game file RetroArch's history gives this save.
     pub played: Option<PathBuf>,
+    /// What save discovery knows about it, kept with a remembered template.
+    pub context: SaveContext,
+    /// Why a template remembered for it no longer applies, if one did.
+    pub note: Option<String>,
+}
+
+/// The save's game, as the existing save identity names it: the product code
+/// the game wrote into the save, else the one game file the emulator ties it
+/// to. `None` when nothing but the file name suggests a game. This is what a
+/// user template is bound to ([`super::template::Recognise::games`]).
+pub fn game_key(identity: &SaveIdentity) -> Option<String> {
+    match identity.strength {
+        AssociationStrength::ContentProven => identity
+            .product_code
+            .as_deref()
+            .filter(|code| !code.trim().is_empty())
+            .map(|code| format!("product code {}", code.trim())),
+        AssociationStrength::EmulatorConvention => {
+            let content = identity.evidence.first()?.value.as_deref()?;
+            let file = content.rsplit('/').next().unwrap_or(content);
+            (!file.trim().is_empty()).then(|| format!("game file {}", file.trim()))
+        }
+        AssociationStrength::None | AssociationStrength::NameOnly => None,
+    }
 }
 
 /// RetroArch saves the editor supports, found by the existing discovery.
 pub fn find(roots: &DiscoveryRoots) -> Found {
+    find_with(roots, &[])
+}
+
+/// Like [`find`], also listing saves that none of the built-in formats
+/// recognises but one of the person's `templates` fits.
+pub fn find_with(roots: &DiscoveryRoots, templates: &[Stored]) -> Found {
+    find_in(roots, templates, &std::collections::BTreeMap::new())
+}
+
+/// Like [`find_with`] over a store's listing, also using the templates the
+/// person remembered for single save files.
+pub fn find_listed(roots: &DiscoveryRoots, listing: &Listing) -> Found {
+    find_in(roots, &listing.templates, &listing.remembered)
+}
+
+fn find_in(
+    roots: &DiscoveryRoots,
+    templates: &[Stored],
+    remembered: &std::collections::BTreeMap<PathBuf, Remembered>,
+) -> Found {
     let mut found = Found::default();
     for profile in ["native", "flatpak"] {
         let report = match discover(
@@ -164,8 +219,105 @@ pub fn find(roots: &DiscoveryRoots) -> Found {
             if save.artifact_type != SaveArtifactType::Sram || save.size_bytes > MAX_SAVE_BYTES {
                 continue;
             }
-            if let Ok(opened) = read(&save.source_path) {
-                let info = opened.document.info();
+            let game_key = game_key(&save.identity);
+            let context = SaveContext {
+                emulator: save.emulator.clone(),
+                profile: save.profile.clone(),
+                system: save.platform.clone(),
+                game: game_key.clone(),
+                size: save.size_bytes,
+            };
+            let mut note = None;
+            let (game, platform, template) = match read(&save.source_path) {
+                Ok(opened) => {
+                    let info = opened.document.info();
+                    (info.game.to_string(), info.platform.to_string(), None)
+                }
+                Err(CommitError::Open(OpenError::Unsupported)) => {
+                    let Ok(bytes) = read_bytes(&save.source_path) else {
+                        continue;
+                    };
+                    let fitting: Vec<&Stored> = templates
+                        .iter()
+                        .filter(|stored| stored.template.fits(&bytes).is_ok())
+                        .collect();
+                    // Only a template bound to this save's game is offered
+                    // for it; one that merely fits its size is not.
+                    let bound: Vec<&Stored> = fitting
+                        .iter()
+                        .copied()
+                        .filter(|stored| {
+                            game_key
+                                .as_deref()
+                                .is_some_and(|key| stored.template.is_for(key))
+                        })
+                        .collect();
+                    // A template remembered for exactly this file, while
+                    // what is known about the file is unchanged and it still
+                    // fits; otherwise the person is asked again, with why.
+                    let kept = remembered.get(&save.source_path);
+                    let mut lapsed = Vec::new();
+                    let kept_fits = kept.and_then(|kept| {
+                        lapsed = kept.context.differences(&context);
+                        match templates.iter().find(|s| s.key == kept.template) {
+                            None => lapsed.push("the remembered template is gone".into()),
+                            Some(stored) if !fitting.iter().any(|s| s.key == stored.key) => {
+                                lapsed.push(format!("“{}” no longer fits it", stored.template.name))
+                            }
+                            Some(_) => {}
+                        }
+                        let fits = fitting.iter().find(|s| s.key == kept.template);
+                        fits.filter(|_| lapsed.is_empty())
+                    });
+                    if kept.is_some() && kept_fits.is_none() {
+                        note = Some(format!(
+                            "The template remembered for this save no longer matches it: {}.",
+                            lapsed.join("; ")
+                        ));
+                    }
+                    match (bound.as_slice(), fitting.len()) {
+                        (_, 0) if kept.is_none() => continue,
+                        ([], _) if kept_fits.is_some() => {
+                            let only = kept_fits.expect("checked");
+                            (
+                                format!(
+                                    "{} (user template remembered for this save, not verified)",
+                                    template_title(&only.template)
+                                ),
+                                only.template.platform.clone(),
+                                Some(only.key.clone()),
+                            )
+                        }
+                        ([], fits) if kept.is_some() => (
+                            format!(
+                                "The template remembered for this save no longer matches it: \
+                                 {fits} of yours fit its size, choose one"
+                            ),
+                            String::new(),
+                            None,
+                        ),
+                        ([only], _) => (
+                            format!("{} (user template)", template_title(&only.template)),
+                            only.template.platform.clone(),
+                            Some(only.key.clone()),
+                        ),
+                        ([], fits) => (
+                            format!(
+                                "Not linked to a template: {fits} of yours fit its size, choose one"
+                            ),
+                            String::new(),
+                            None,
+                        ),
+                        (several, _) => (
+                            format!("{} user templates are linked to this game", several.len()),
+                            String::new(),
+                            None,
+                        ),
+                    }
+                }
+                Err(_) => continue,
+            };
+            {
                 let identity = &save.identity;
                 let played = (identity.strength == AssociationStrength::EmulatorConvention)
                     .then(|| identity.evidence.first()?.value.as_deref())
@@ -178,11 +330,15 @@ pub fn find(roots: &DiscoveryRoots) -> Found {
                     })
                     .map(PathBuf::from);
                 found.saves.push(FoundSave {
+                    context,
+                    note,
+                    game_key,
                     played,
                     path: save.source_path,
                     profile: save.profile,
-                    game: info.game,
-                    platform: info.platform,
+                    game,
+                    platform,
+                    template,
                 });
             }
         }
@@ -205,6 +361,32 @@ pub fn read(path: &Path) -> Result<Opened, CommitError> {
     let bytes = read_bytes(path)?;
     let sha256 = sha256_hex(&bytes);
     let document = SaveDocument::open(bytes).map_err(CommitError::Open)?;
+    Ok(Opened {
+        path: path.to_path_buf(),
+        sha256,
+        document,
+    })
+}
+
+/// What a user template is called in lists: the game it is for, if given.
+fn template_title(template: &Template) -> &str {
+    if template.game.trim().is_empty() {
+        &template.name
+    } else {
+        &template.game
+    }
+}
+
+/// Reads a save and opens it with a user template the person chose.
+pub fn read_with_template(
+    path: &Path,
+    template: &Template,
+    accepted: bool,
+) -> Result<Opened, CommitError> {
+    let bytes = read_bytes(path)?;
+    let sha256 = sha256_hex(&bytes);
+    let document =
+        SaveDocument::open_with_template(bytes, template, accepted).map_err(CommitError::Open)?;
     Ok(Opened {
         path: path.to_path_buf(),
         sha256,

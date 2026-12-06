@@ -110,6 +110,7 @@ mod pad_shell;
 mod relocation_page;
 mod romm_title;
 mod save_editor;
+mod save_editor_creator;
 mod saved_recheck;
 mod suggest;
 pub(crate) use pad_shell::mark_secret;
