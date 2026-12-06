@@ -135,6 +135,7 @@ pub mod mame_command;
 pub mod mame_execution;
 pub mod media_handoff;
 pub mod multidisc_launch;
+pub mod multidisc_saves;
 pub mod pc8801_disk_saves;
 pub mod save_disk;
 pub use multidisc_launch::{MultiDiscLaunch, MultiDiscPlaylist, plan_multidisc_launch};

@@ -750,3 +750,114 @@ fn an_unconfirmed_set_of_the_same_files_still_gets_no_playlist() {
     ));
     assert!(reason.contains("not verified"), "{reason}");
 }
+
+/// The set of `paths` with the catalogue's exact content hash on each disc.
+fn hashed_set_with(paths: &[PathBuf]) -> MediaSet {
+    let mut set = verified_set_with(paths);
+    for member in &mut set.members {
+        for representation in &mut member.representations {
+            let name = representation.record.source.path.file_name().unwrap();
+            let number = name
+                .to_string_lossy()
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect::<String>();
+            for evidence in &mut representation.record.evidence {
+                evidence.content_hash = Some(format!("sha1:{number:0>40}"));
+            }
+        }
+    }
+    set
+}
+
+/// ORACLE 2026-12-06 (b): the playlist, and so the save, is named by content.
+/// A disc touched, moved or renamed between two launches keeps the name.
+#[test]
+fn the_playlist_name_follows_content_not_path_size_or_time() {
+    let r = root("stable-name");
+    let cache = r.join("playlists");
+    let first: Vec<PathBuf> = (1..=2).map(|n| disc(&r, n)).collect();
+    for (n, path) in first.iter().enumerate() {
+        write_disc(path, n as u16 + 1);
+    }
+    let before = playlist(plan_multidisc_launch(
+        &[hashed_set_with(&first)],
+        &first[0],
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    // Modification time changes.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(&first[0])
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let touched = playlist(plan_multidisc_launch(
+        &[hashed_set_with(&first)],
+        &first[0],
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    assert_eq!(touched.playlist_path, before.playlist_path);
+    // Moved to another folder under another name.
+    let moved_root = r.join("renamed");
+    fs::create_dir_all(&moved_root).unwrap();
+    let moved: Vec<PathBuf> = (1..=2)
+        .map(|n| moved_root.join(format!("Renamed Game (Disc {n}).cue")))
+        .collect();
+    for (n, path) in moved.iter().enumerate() {
+        write_disc(path, n as u16 + 1);
+    }
+    let after = playlist(plan_multidisc_launch(
+        &[hashed_set_with(&moved)],
+        &moved[0],
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    assert_eq!(after.playlist_path, before.playlist_path);
+    // The playlist itself lists the discs where they are now.
+    let staged = stage_multidisc_playlist(&[hashed_set_with(&moved)], &after).unwrap();
+    assert!(
+        fs::read_to_string(staged)
+            .unwrap()
+            .contains("Renamed Game (Disc 1).cue")
+    );
+}
+
+/// ORACLE condition 2: when a set gains catalogue hashes its name changes
+/// once (set id to content); the earlier names are kept for the carry-over.
+#[test]
+fn a_set_that_gains_hashes_remembers_its_set_id_and_old_path_names() {
+    let r = root("earlier-names");
+    let paths: Vec<PathBuf> = (1..=2).map(|n| disc(&r, n)).collect();
+    for (n, path) in paths.iter().enumerate() {
+        write_disc(path, n as u16 + 1);
+    }
+    let unhashed = super::super::media_handoff::playlist_names(&verified_set_with(&paths), &paths);
+    let hashed = super::super::media_handoff::playlist_names(&hashed_set_with(&paths), &paths);
+    assert_ne!(unhashed.current, hashed.current);
+    assert_eq!(
+        hashed.earlier.first(),
+        Some(&unhashed.current),
+        "set-id name first"
+    );
+    assert_eq!(
+        hashed.earlier.len(),
+        2,
+        "and the old path digest: {hashed:?}"
+    );
+    assert_eq!(
+        unhashed.earlier.len(),
+        1,
+        "an unhashed set has only the old path name"
+    );
+    assert_eq!(unhashed.earlier[0], hashed.earlier[1]);
+}

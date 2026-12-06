@@ -7,6 +7,7 @@
 #[path = "native_romm.rs"]
 pub(super) mod native_romm;
 
+mod disc_save_choice;
 mod interrupted_installs;
 #[cfg(test)]
 mod interrupted_installs_tests;
@@ -137,6 +138,10 @@ pub(super) struct NativeWorkflows {
     save_check: Option<save_choice::SaveCheck>,
     /// A Play waiting for the person to choose a save.
     save_choice: Option<save_choice::SaveChoice>,
+    /// The disc-save check of the current Play press (see `disc_save_choice`).
+    disc_check: Option<disc_save_choice::DiscCheck>,
+    /// A multi-disc Play waiting for the person to choose a save.
+    disc_choice: Option<disc_save_choice::DiscChoice>,
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
     /// Stage B: the next Play is plain, without the cheats ("Play without
@@ -694,6 +699,8 @@ impl NativeWorkflows {
             waiting_for_bios: false,
             save_check: None,
             save_choice: None,
+            disc_check: None,
+            disc_choice: None,
             play_check_failed: None,
             plain_next: false,
             card_play_refused: None,
@@ -739,6 +746,7 @@ impl NativeWorkflows {
 
     pub(super) fn poll(&mut self, context: &egui::Context, activity: &mut Activity) {
         self.show_save_choice(context);
+        self.show_disc_choice(context);
         self.scummvm_trainer.poll();
         self.poll_texture_jobs(context);
         self.poll_cheat_catalogues(context);
@@ -1691,7 +1699,8 @@ impl NativeWorkflows {
                 PlayOutcome::Waiting
                     if self.play_waits_for_source()
                         || self.play_waits_for_bios()
-                        || self.play_waits_for_save() =>
+                        || self.play_waits_for_save()
+                        || self.play_waits_for_disc_saves() =>
                 {
                     self.pending_on_card = true;
                     context.request_repaint_after(PLAY_WAIT_REPAINT);
@@ -1782,6 +1791,11 @@ impl NativeWorkflows {
                 // The save beside the game moved on: the person chooses first.
                 let context = self.context.clone();
                 if !self.save_choice_clear(&context, game_id, asked, &request) {
+                    return PlayOutcome::Waiting;
+                }
+                // A multi-disc game's saves under other names: the person
+                // chooses before its playlist starts.
+                if !self.disc_saves_clear(&context, game_id, asked, &request) {
                     return PlayOutcome::Waiting;
                 }
                 self.play_asked = None;

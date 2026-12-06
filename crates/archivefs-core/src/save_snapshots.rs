@@ -531,6 +531,18 @@ pub fn create_snapshot_checked(
     create_snapshot_from(&request.location.path, request, still_consistent)
 }
 
+/// A snapshot recorded for `request.location` whose bytes are taken from
+/// another file, `source` (only read): the copy a carry-over restores to the
+/// location, such as a multi-disc game's save kept under one disc's name
+/// going to the game's playlist save name (#774). Every check of
+/// [`create_snapshot`] applies.
+pub fn create_snapshot_of_file_for(
+    source: &Path,
+    request: &SaveSnapshotRequest,
+) -> Result<SaveSnapshot, SaveSnapshotError> {
+    create_snapshot_from(source, request, &|| true)
+}
+
 /// [`create_snapshot_checked`] of `request.location`, with its files taken from
 /// `source`.
 fn create_snapshot_from(

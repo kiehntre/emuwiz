@@ -46,6 +46,10 @@ pub struct MultiDiscPlaylist {
     /// Deterministic managed path under the playlist root; nothing is written
     /// until [`stage_multidisc_playlist`].
     pub playlist_path: PathBuf,
+    /// Names this game's playlist (and so its save) had before, newest first
+    /// (see [`super::media_handoff::PlaylistNames`]); a save under one of
+    /// them is offered to the player, never moved.
+    pub earlier_names: Vec<String>,
     pub playlist_root: PathBuf,
     /// The order is the player's own confirmation, not a verified one.
     pub player_confirmed: bool,
@@ -220,8 +224,7 @@ pub fn plan_multidisc_launch(
         Ok(captured) => captured,
         Err(reason) => return MultiDiscLaunch::SingleDisc { reason },
     };
-    let playlist_path = match managed_playlist_path(playlist_root, &set.identity.key.value, &discs)
-    {
+    let playlist_path = match managed_playlist_path(playlist_root, set, &discs) {
         Ok(path) => path,
         Err(error) => {
             return MultiDiscLaunch::Refused {
@@ -229,6 +232,7 @@ pub fn plan_multidisc_launch(
             };
         }
     };
+    let earlier_names = super::media_handoff::playlist_names(set, &discs).earlier;
     let playlist = MultiDiscPlaylist {
         set_id: set.identity.key.value.clone(),
         emulator,
@@ -236,6 +240,7 @@ pub fn plan_multidisc_launch(
         disc_identities,
         companion_identities,
         audited_members: Vec::new(),
+        earlier_names,
         playlist_path,
         playlist_root: playlist_root.to_path_buf(),
         player_confirmed: crate::media_set::player_confirmed::is_player_confirmed_set(set),
@@ -435,9 +440,20 @@ pub fn stage_multidisc_playlist(
             "the verified disc order changed after Preview; review Game Details again".into(),
         );
     }
-    let staged =
-        stage_managed_playlist(&playlist.playlist_root, &playlist.set_id, &plan, &discs)
-            .map_err(|error| format!("the playlist could not be prepared: {}", error.detail))?;
+    let named = managed_playlist_path(&playlist.playlist_root, set, &discs)
+        .map_err(|error| format!("the playlist could not be prepared: {}", error.detail))?;
+    if named != playlist.playlist_path {
+        return Err(
+            "the staged playlist path differs from Preview; review Game Details again".into(),
+        );
+    }
+    let staged = stage_managed_playlist(
+        &playlist.playlist_root,
+        &playlist.playlist_path,
+        &plan,
+        &discs,
+    )
+    .map_err(|error| format!("the playlist could not be prepared: {}", error.detail))?;
     if staged != playlist.playlist_path {
         return Err(
             "the staged playlist path differs from Preview; review Game Details again".into(),

@@ -555,6 +555,57 @@ pub(crate) fn discover_save_root(
     use crate::emulator_environment::retroarch::DiscoveryEnvironment;
     discover_save_root_in(&DiscoveryEnvironment::from_process_environment(), profile)
 }
+/// The folder RetroArch keeps `core_stem`'s battery saves in for the
+/// selected profile: its explicit save folder, or the core's own folder in it
+/// when "sort saves by core" is on. Reads two settings by name and the
+/// core's `.info`; writes nothing. Refuses when saves are kept beside the
+/// game, where the folder depends on the game.
+pub fn discover_core_save_folder(
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+    core_stem: &str,
+) -> Result<PathBuf, String> {
+    use crate::emulator_environment::retroarch::{CoreInfoFinding, DiscoveryEnvironment};
+    let env = DiscoveryEnvironment::from_process_environment();
+    let p = selected_profile(&env, profile)?;
+    let saves = explicit_saves(&p)?;
+    let settings = (!p.config_file.path.lossy)
+        .then(|| fs::read(&p.config_file.path.display).ok())
+        .flatten()
+        .filter(|bytes| bytes.len() <= 4 * 1024 * 1024)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    if setting_is_true(&settings, "savefiles_in_content_dir") {
+        return Err("RetroArch keeps saves beside each game".into());
+    }
+    let folder = if setting_is_true(&settings, "sort_savefiles_enable") {
+        let core_name = p
+            .cores
+            .iter()
+            .find(|core| core.core_stem == core_stem)
+            .and_then(|core| match &core.info {
+                CoreInfoFinding::Found { core_name, .. } => core_name.clone(),
+                _ => None,
+            })
+            .filter(|name| !name.is_empty() && !name.contains('/') && name != "." && name != "..")
+            .ok_or("the core's name is not known, so its save folder is not either")?;
+        saves.join(core_name)
+    } else {
+        saves
+    };
+    open_directory(&folder, false)?;
+    check_components(&folder)?;
+    Ok(folder)
+}
+
+/// Whether `key` is set to true in RetroArch settings text (last one wins).
+fn setting_is_true(settings: &str, key: &str) -> bool {
+    settings
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .rfind(|(name, _)| name.trim() == key)
+        .is_some_and(|(_, value)| value.trim().trim_matches('"') == "true")
+}
+
 fn discover_save_root_in(
     env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
     profile: crate::emulator_environment::retroarch::ProfileRef,
