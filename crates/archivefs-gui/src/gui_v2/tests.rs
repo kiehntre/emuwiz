@@ -1024,7 +1024,7 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
     ]));
     app.router.current = Route::Section(Section::Saves);
 
-    let strings = text(&saves_frame(&context, &mut app, [1280.0, 720.0]));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 2400.0]));
     for expected in [
         "Game save",
         "Savestate",
