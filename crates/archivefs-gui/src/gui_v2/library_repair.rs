@@ -697,6 +697,18 @@ fn technical_of(phase: &Phase) -> Option<String> {
 
 // ---- Panel -----------------------------------------------------------------
 
+/// The one button on a stopped card. A refused Undo (the library changed
+/// since the repair) is not retried: trying again would be refused again,
+/// so it closes the card and the library stays as it is.
+fn stopped_action(failure: &Failure) -> (&'static str, Choice) {
+    if failure.changed_since_repair {
+        (DONE, Choice::Dismiss)
+    } else {
+        ("Try again", Choice::Retry)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Choice {
     Ask,
     Confirm,
@@ -789,9 +801,10 @@ impl App {
                         choice = Some(Choice::Cancel);
                     }
                 }
-                Phase::Stopped(_) => {
-                    if primary(ui, "Try again") {
-                        choice = Some(Choice::Retry);
+                Phase::Stopped(failure) => {
+                    let (label, chosen) = stopped_action(failure);
+                    if primary(ui, label) {
+                        choice = Some(chosen);
                     }
                 }
                 Phase::Repaired(_) => {

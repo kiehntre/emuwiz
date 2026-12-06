@@ -371,6 +371,10 @@ fn undo_after_the_library_changed_since_the_repair_is_refused_and_says_why() {
         "{said}"
     );
     assert!(said.contains("Nothing was changed"), "{said}");
+    // Its button closes the card: trying again would only be refused again.
+    assert_eq!(stopped_action(&failure), (DONE, Choice::Dismiss));
+    repair.dismiss();
+    assert_eq!(repair.phase(), &Phase::Idle);
     assert_eq!(library_files(&database), changed);
     assert_eq!(
         archivefs_core::read_journal_recovery_receipt(&repaired.receipt.recovery_dir)
