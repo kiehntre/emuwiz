@@ -131,11 +131,12 @@ impl VerifiedBuilds {
     }
 }
 
-/// The deployment of a per-user Flatpak application that `flatpak run`
-/// would start now: the commit its `active` link names.
+/// The deployment of a Flatpak application in one installation (`user_dir`:
+/// the per-user one, or the system-wide one) that `flatpak run` would start
+/// now: the commit its `active` link names.
 pub fn installed_flatpak_commit(user_dir: &Path, app_id: &str) -> Result<String, String> {
     let link = user_dir.join("app").join(app_id).join("current/active");
-    let not_found = || format!("{app_id} is not installed as a per-user Flatpak application");
+    let not_found = || format!("{app_id} is not installed as a Flatpak application");
     let target = std::fs::read_link(&link).map_err(|_| not_found())?;
     target
         .file_name()
@@ -145,14 +146,37 @@ pub fn installed_flatpak_commit(user_dir: &Path, app_id: &str) -> Result<String,
         .ok_or_else(not_found)
 }
 
+/// Where Flatpak keeps system-wide applications (what a plain
+/// `flatpak install` uses): Flatpak's own variable, when set.
+pub fn flatpak_system_dir() -> PathBuf {
+    std::env::var_os("FLATPAK_SYSTEM_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/var/lib/flatpak"))
+}
+
+/// The deployment `flatpak run` would start, looking in the per-user
+/// installation first and then in the system-wide one, as Flatpak does.
+/// The flag: it is the system-wide installation.
+pub fn installed_flatpak(
+    user_dir: &Path,
+    system_dir: &Path,
+    app_id: &str,
+) -> Result<(String, bool), String> {
+    installed_flatpak_commit(user_dir, app_id)
+        .map(|commit| (commit, false))
+        .or_else(|_| installed_flatpak_commit(system_dir, app_id).map(|commit| (commit, true)))
+        .map_err(|_| format!("{app_id} is not installed as a Flatpak application"))
+}
+
 /// What a person is told when their emulator's build has not been checked.
-pub fn unchecked_message(emulator: &str, build: &str, check_command: &str) -> String {
+pub fn unchecked_message(emulator: &str, build: &str, how_to_check: &str) -> String {
     let short: String = build.chars().take(12).collect();
     format!(
         "Cheat Finder has not been checked with this version of {emulator} yet (build {short}). \
          {emulator} was probably updated. Playing the game normally is not affected. To check \
-         this version now, in a session of its own that touches none of your saves, run: \
-         {check_command}. A pass is remembered for this version."
+         this version now, in a session of its own that touches none of your saves, \
+         {how_to_check}. A pass is remembered for this version."
     )
 }
 
@@ -198,12 +222,23 @@ mod tests {
         std::fs::create_dir_all(&app).unwrap();
         let commit = "d".repeat(64);
         std::os::unix::fs::symlink(&commit, app.join("active")).unwrap();
+        // A system-wide installation is found when there is no per-user one.
+        let nowhere = tmp.path().join("none");
+        assert_eq!(
+            installed_flatpak(&nowhere, tmp.path(), "net.pcsx2.PCSX2"),
+            Ok((commit.clone(), true))
+        );
+        assert_eq!(
+            installed_flatpak(tmp.path(), &nowhere, "net.pcsx2.PCSX2"),
+            Ok((commit.clone(), false))
+        );
+        assert!(installed_flatpak(&nowhere, &nowhere, "net.pcsx2.PCSX2").is_err());
         assert_eq!(
             installed_flatpak_commit(tmp.path(), "net.pcsx2.PCSX2").unwrap(),
             commit
         );
         assert!(installed_flatpak_commit(tmp.path(), "org.other.App").is_err());
-        let message = unchecked_message("PCSX2", &commit, "emuwiz-cli cheat-finder check");
+        let message = unchecked_message("PCSX2", &commit, "run: emuwiz-cli cheat-finder check");
         assert!(message.contains("dddddddddddd)") && message.contains("not affected"));
     }
 }

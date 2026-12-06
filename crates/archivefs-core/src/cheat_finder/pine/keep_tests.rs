@@ -60,6 +60,7 @@ impl Rig {
                 session_file: root.join("session/Mcd001.ps2"),
                 original: root.join("players/Mcd001.ps2"),
                 label: "Memory card 1".into(),
+                left_by_itself: true,
             },
             root,
             _dir: dir,
@@ -149,7 +150,7 @@ fn this_games_new_save_is_merged_at_close_and_can_be_undone() {
     let baseline = rig.baseline();
     rig.session(&[(THIS_GAME, 1)]);
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
-    assert!(said.contains(&format!("Kept {THIS_GAME}")), "{said}");
+    assert!(said.contains(&format!("Kept {THIS_GAME}")));
     let saves = rig.saves();
     assert_eq!(saves.get(THIS_GAME), rig.session_saves().get(THIS_GAME));
     assert_eq!(saves.get(OTHER), baseline.saves.get(OTHER));
@@ -169,7 +170,7 @@ fn a_changed_save_of_this_game_replaces_the_older_copy_and_nothing_else() {
     let baseline = rig.baseline();
     rig.session(&[(THIS_GAME, 2)]);
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
-    assert!(said.contains(THIS_GAME), "{said}");
+    assert!(said.contains(THIS_GAME));
     let saves = rig.saves();
     assert_eq!(saves.get(THIS_GAME), rig.session_saves().get(THIS_GAME));
     assert_ne!(saves.get(THIS_GAME), baseline.saves.get(THIS_GAME));
@@ -201,9 +202,9 @@ fn recovering_the_intended_save_keeps_another_games_newer_progress() {
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
     assert!(
         said.contains(ODD) && said.contains("made under SLUS-21000"),
-        "{said}"
+        "the closing note does not say what the test expects"
     );
-    assert!(said.contains("keep-saves --record"), "{said}");
+    assert!(said.contains("keep-saves --record"));
     assert_eq!(rig.players(), before_close, "nothing written by itself");
     // The recovery copy is a verified Save Manager backup of the session card.
     let session = fs::read(&rig.progress.session_file).unwrap();
@@ -250,7 +251,7 @@ fn a_save_changed_on_both_cards_needs_the_players_choice() {
     rig.player_saves(&[(THIS_GAME, 9)]);
     let theirs = rig.players();
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
-    assert!(said.contains("also changed"), "{said}");
+    assert!(said.contains("also changed"));
     assert_eq!(rig.players(), theirs);
     let record = rig.record();
     assert!(recoverable(&record).unwrap().1[0].conflict);
@@ -358,7 +359,7 @@ fn nothing_changed_keeps_nothing_and_a_running_emulator_writes_nothing() {
     let baseline = rig.baseline();
     rig.session(&[]);
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
-    assert!(said.contains("nothing was kept"), "{said}");
+    assert!(said.contains("nothing was kept"));
     assert_eq!(fs::read_dir(rig.root.join("backups")).unwrap().count(), 0);
 
     rig.session(&[(THIS_GAME, 1)]);
@@ -372,7 +373,7 @@ fn nothing_changed_keeps_nothing_and_a_running_emulator_writes_nothing() {
         let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&observer, when)).unwrap();
         assert!(
             said.contains("stopped at an error") && said.contains(THIS_GAME),
-            "{said}"
+            "the closing note does not say what the test expects"
         );
         assert_eq!(rig.players(), before);
     }
@@ -428,7 +429,7 @@ fn the_record_says_what_was_kept_by_itself_and_what_waits() {
     let baseline = rig.baseline();
     rig.session(&[(THIS_GAME, 1), (ODD, 3)]);
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
-    assert!(said.contains(&format!("Kept {THIS_GAME}")), "{said}");
+    assert!(said.contains(&format!("Kept {THIS_GAME}")));
     let recovery = load_recovery(&rig.record()).unwrap();
     assert_eq!(recovery.kept_automatically, [THIS_GAME]);
     let waiting: Vec<_> = recovery
@@ -506,7 +507,11 @@ fn a_kept_save_changed_since_is_undone_only_when_chosen_and_others_stay() {
     let played = rig.saves().get(THIS_GAME).cloned().unwrap();
     let (_, states, whole) = undo_status(&record).unwrap();
     assert_eq!(states[0].1, UndoState::ChangedSince);
-    assert_eq!(whole, UndoAvailability::Unavailable);
+    assert_eq!(
+        whole,
+        UndoAvailability::Partly,
+        "still possible, with a warning"
+    );
     let refused = with_work_folder(&rig.root.join("records"), 2_000, |work| {
         let mut keeping = rig.keeping(&CLOSED, 2_000);
         keeping.work = work.to_path_buf();
@@ -525,4 +530,235 @@ fn a_kept_save_changed_since_is_undone_only_when_chosen_and_others_stay() {
     let saves = rig.saves();
     assert_eq!(saves.get(THIS_GAME), baseline.saves.get(THIS_GAME));
     assert_eq!(saves.get(OTHER), baseline.saves.get(OTHER));
+}
+
+/// Owner 2026-12-05: playing on after Keep Progress must not cost the
+/// earlier version. The game is played and saved again, more than three
+/// automatic backups of the card are made, everything is read again from
+/// disk, and the earlier save still comes back.
+#[test]
+fn the_earlier_save_stays_recoverable_after_playing_on_and_many_backups() {
+    let rig = Rig::new();
+    rig.player_saves(&[(THIS_GAME, 1)]);
+    let baseline = rig.baseline();
+    let earlier = baseline.saves.get(THIS_GAME).cloned().unwrap();
+    rig.session(&[(THIS_GAME, 2)]);
+    keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
+    let record = undo_record(&rig);
+    let before_backup = load_undo(&record).unwrap().card_before;
+
+    // Played on: the same game saves again, and another game saves too.
+    rig.player_saves(&[(THIS_GAME, 3)]);
+    let played = rig.saves().get(THIS_GAME).cloned().unwrap();
+    // More than three ordinary automatic backups of the card follow.
+    let backups = rig.root.join("backups");
+    for turn in 0..5u8 {
+        rig.player_saves(&[(NEWER, 10 + turn)]);
+        let (_, made) = backup_card_reusing(
+            &rig.progress.original,
+            &backups,
+            BackupKind::Automatic,
+            &PLENTY,
+        )
+        .unwrap();
+        assert!(made);
+    }
+    let newer = rig.saves().get(NEWER).cloned().unwrap();
+    let keeping = rig.keeping(&CLOSED, 2_000);
+    let uses = retention::survey(&keeping.places(), &all_holds(&keeping.records));
+    let removed = retention::prune(&backups, &uses, 3);
+    assert!(
+        removed.len() >= 2,
+        "ordinary backups beyond three go: {removed:?}"
+    );
+    // The card before the merge is protected though the save changed since.
+    let uses = retention::survey(&keeping.places(), &all_holds(&keeping.records));
+    let held = uses
+        .iter()
+        .find(|u| u.backup.record_file() == before_backup)
+        .expect("the card before the merge is still kept");
+    assert!(matches!(held.holds[..], [retention::Hold::SaveUndo(_)]));
+    assert!(retention::delete(&backups, held).is_err());
+
+    // As after a restart: everything is read from the folders again.
+    let listed = kept_history(&rig.root.join("records"));
+    assert_eq!(listed.len(), 1);
+    let (_, states, whole) = listed[0].1.clone().unwrap();
+    assert_eq!(states[0].1, UndoState::ChangedSince);
+    assert_eq!(whole, UndoAvailability::Partly);
+    assert!(states[0].1.words().contains("backed up first"));
+
+    let kept = with_work_folder(&rig.root.join("records"), 3_000, |work| {
+        let mut keeping = rig.keeping(&CLOSED, 3_000);
+        keeping.work = work.to_path_buf();
+        undo_saves(&record, &[THIS_GAME.into()], &[THIS_GAME.into()], &keeping)
+    })
+    .unwrap();
+    let saves = rig.saves();
+    assert_eq!(
+        saves.get(THIS_GAME),
+        Some(&earlier),
+        "the earlier save is back"
+    );
+    assert_eq!(
+        saves.get(NEWER),
+        Some(&newer),
+        "the other game's save stays"
+    );
+    assert_eq!(saves.get(OTHER), baseline.saves.get(OTHER));
+    // The progress replaced is in a verified safety copy made first.
+    let safety = kept
+        .previous
+        .expect("a safety copy of the card before the Undo");
+    let (_, in_safety) = read_card_with_fingerprints(&safety).unwrap();
+    assert_eq!(in_safety.get(THIS_GAME), Some(&played));
+    assert!(
+        list_backups(&backups)
+            .iter()
+            .any(|b| b.backup_file == safety)
+    );
+
+    // A protected backup goes only when the person chose to, having been
+    // shown exactly what is lost.
+    rig.player_saves(&[(THIS_GAME, 4)]);
+    let baseline = rig.baseline();
+    rig.session(&[(THIS_GAME, 5)]);
+    keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 4_000)).unwrap();
+    let keeping = rig.keeping(&CLOSED, 5_000);
+    let uses = retention::survey(&keeping.places(), &all_holds(&keeping.records));
+    let held = uses.iter().find(|u| !u.holds.is_empty()).unwrap();
+    assert!(retention::delete_protected(&backups, held, &[]).is_err());
+    assert!(held.backup.backup_file.exists());
+    assert!(held.holds[0].lost().contains("no longer"));
+    retention::delete_protected(&backups, held, &held.holds).unwrap();
+    assert!(!held.backup.backup_file.exists());
+}
+
+#[test]
+fn after_a_shutdown_that_was_not_clean_nothing_is_merged_and_every_save_waits() {
+    let mut rig = Rig::new();
+    rig.progress.left_by_itself = false;
+    let before = rig.players();
+    let baseline = rig.baseline();
+    rig.session(&[(THIS_GAME, 1)]);
+    let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
+    assert!(said.contains("did not shut down normally"));
+    assert!(!said.contains("Kept "));
+    assert_eq!(rig.players(), before, "the player's card is not written");
+    let waiting = waiting_recoveries(&rig.root.join("records"));
+    assert_eq!(waiting.len(), 1);
+    let (recovery, _) = waiting[0].state.as_ref().unwrap();
+    let names: Vec<&str> = recovery
+        .remaining()
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(names, [THIS_GAME]);
+    assert!(recovery.kept_automatically.is_empty());
+    // The player's choice still keeps it, with Undo.
+    recover_saves(
+        &waiting[0].record,
+        &[THIS_GAME.to_string()],
+        &[],
+        &rig.keeping(&CLOSED, 1_001),
+    )
+    .unwrap();
+    assert_eq!(
+        rig.saves().get(THIS_GAME),
+        rig.session_saves().get(THIS_GAME)
+    );
+}
+
+#[test]
+fn a_card_that_changed_while_a_merge_was_prepared_is_not_overwritten() {
+    let rig = Rig::new();
+    let seen = card_sha256(&rig.progress.original).unwrap();
+    let candidate = rig.with(&rig.progress.original, &[(THIS_GAME, 1)]);
+    // The player's card gets another save after the merge read it.
+    rig.player_saves(&[(NEWER, 7)]);
+    let after = rig.players();
+    let refused = put_card(
+        &candidate,
+        &rig.progress.original,
+        Some(&seen),
+        &rig.keeping(&CLOSED, 1_000),
+    )
+    .unwrap_err();
+    assert!(refused.contains("changed while"), "{refused}");
+    assert_eq!(rig.players(), after, "the newer save is still there");
+    // Worked out from the card as it is now, it goes through.
+    let seen = card_sha256(&rig.progress.original).unwrap();
+    let candidate = rig.with(&rig.progress.original, &[(THIS_GAME, 1)]);
+    put_card(
+        &candidate,
+        &rig.progress.original,
+        Some(&seen),
+        &rig.keeping(&CLOSED, 1_001),
+    )
+    .unwrap();
+    assert!(rig.saves().contains_key(NEWER) && rig.saves().contains_key(THIS_GAME));
+}
+
+#[test]
+fn a_recovery_that_cannot_be_shown_still_holds_its_copy() {
+    let mut rig = Rig::new();
+    rig.progress.left_by_itself = false;
+    let baseline = rig.baseline();
+    rig.session(&[(THIS_GAME, 1)]);
+    keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000)).unwrap();
+    let records = rig.root.join("records");
+    let record = rig.record();
+    let held = recovery_holds(&records);
+    assert_eq!(held.len(), 1);
+    let copy = held[0].0.clone();
+    // The player's card cannot be read: the recovery cannot be shown.
+    let card = fs::read(&rig.progress.original).unwrap();
+    fs::remove_file(&rig.progress.original).unwrap();
+    assert!(waiting_recoveries(&records)[0].state.is_err());
+    assert_eq!(recovery_holds(&records), [(copy.clone(), record.clone())]);
+    fs::write(&rig.progress.original, card).unwrap();
+    // The record itself is damaged but still names its copy.
+    let mut loose: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    loose["saves"] = serde_json::json!("damaged");
+    fs::write(&record, serde_json::to_vec(&loose).unwrap()).unwrap();
+    assert!(load_recovery(&record).is_err());
+    assert_eq!(recovery_holds(&records), [(copy, record)]);
+}
+
+#[test]
+fn a_session_that_never_closed_has_its_saves_offered_and_is_not_removed_before() {
+    use crate::cheat_finder::leftovers::UNKEPT_PROGRESS;
+    let rig = Rig::new();
+    let before = rig.players();
+    let baseline = rig.baseline();
+    rig.session(&[(THIS_GAME, 1)]);
+    let folder = rig.root.join("session");
+    let note = write_intent(
+        &folder,
+        &Intent {
+            serial: SERIAL.into(),
+            cards: vec![IntentCard {
+                session_file: rig.progress.session_file.clone(),
+                original: rig.progress.original.clone(),
+                label: "Memory card 1".into(),
+                baseline,
+            }],
+        },
+    )
+    .unwrap();
+    assert_eq!(note, folder.join(UNKEPT_PROGRESS));
+    let said = offer_leftover(&folder, &rig.keeping(&CLOSED, 1_000))
+        .unwrap()
+        .unwrap();
+    assert!(said.contains("did not end normally"), "{said}");
+    assert_eq!(rig.players(), before, "the player's card is not written");
+    let waiting = waiting_recoveries(&rig.root.join("records"));
+    assert_eq!(waiting.len(), 1);
+    // Offered once: the note is put aside.
+    assert!(!note.exists());
+    assert_eq!(
+        offer_leftover(&folder, &rig.keeping(&CLOSED, 1_001)),
+        Ok(None)
+    );
+    assert_eq!(waiting_recoveries(&rig.root.join("records")).len(), 1);
 }

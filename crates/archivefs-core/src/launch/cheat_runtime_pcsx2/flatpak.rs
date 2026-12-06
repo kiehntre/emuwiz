@@ -82,7 +82,7 @@ pub(super) fn capability(
         return Err(crate::cheat_finder::verified_builds::unchecked_message(
             "PCSX2",
             commit,
-            "emuwiz-cli cheat-finder probe --profile playstation-2-pcsx2 --content <game> \
+            "run: emuwiz-cli cheat-finder probe --profile playstation-2-pcsx2 --content <game> \
              --check-version",
         ));
     }

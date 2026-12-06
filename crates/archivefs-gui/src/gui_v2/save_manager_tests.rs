@@ -64,6 +64,7 @@ fn scene() -> Scene {
             links: root.join("data/links.json"),
             journals: root.join("data/card-changes"),
             recoveries: root.join("data/kept-progress"),
+            finder_sessions: None,
         },
     );
     let mut checker = DiscChecker::new(
@@ -1545,6 +1546,7 @@ fn waiting_cheat_finder_saves_are_kept_from_the_save_manager_and_newer_saves_sta
             session_file: session,
             original: ps2.card.clone(),
             label: "Memory card 1".into(),
+            left_by_itself: true,
         },
         &baseline,
         &keep::Keeping {
@@ -1563,7 +1565,7 @@ fn waiting_cheat_finder_saves_are_kept_from_the_save_manager_and_newer_saves_sta
     .unwrap();
     assert!(
         said.contains("BASLUS-21000CLSS") && said.contains("Waiting for your decision"),
-        "{said}"
+        "the closing note does not say what the test expects"
     );
     // After the session the player saves another game on the real card.
     let newer = ps2.with(&ps2.card, "BESLES-55555NEWR");

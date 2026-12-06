@@ -93,6 +93,7 @@ fn the_players_copies_are_brought_in_and_the_originals_are_named_for_keeping() {
             session_file: card,
             original: f.players.join("Mcd001.ps2"),
             label: "Memory card 1".into(),
+            left_by_itself: false,
         }]
     );
     assert_eq!(plan.sockets, vec![f.scratch.join("run/pcsx2.sock")]);

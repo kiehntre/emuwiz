@@ -919,7 +919,8 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
          original when it was made; “Check” does that again. EmuWiz keeps the newest automatic \
          backups of each card under the save-backup setting (three by default) and never \
          removes one you made, a recovery copy still waiting for your decision, or one an Undo \
-         still needs. You can delete any other.",
+         still needs (these are marked Protected and do not count towards the three). You can \
+         delete any backup; for a protected one you are shown what would be lost first.",
         format_size(Some(total))
     ));
     let mut check_card = None;
@@ -946,13 +947,19 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                 let holds = state.kept.holds.get(&backup.backup_file);
                 match holds.and_then(|h| h.first()) {
                     Some(hold) => {
-                        status_badge(ui, format!("Kept: {}", hold.words()), StatusTone::Info);
-                    }
-                    None if holds.is_some() => {
-                        if action_button(ui, "Delete…", ActionStyle::Destructive, idle).clicked()
+                        status_badge(ui, format!("Protected: {}", hold.words()), StatusTone::Info);
+                        if action_button(ui, "Delete anyway…", ActionStyle::Destructive, idle)
+                            .on_hover_text("Shows what would be lost first")
+                            .clicked()
                         {
                             confirm = Some(backup.backup_file.clone());
                         }
+                    }
+                    None if holds.is_some()
+                        && action_button(ui, "Delete…", ActionStyle::Destructive, idle)
+                            .clicked() =>
+                    {
+                        confirm = Some(backup.backup_file.clone());
                     }
                     // Not looked at (a folder EmuWiz does not read): no Delete.
                     None => {}
@@ -979,13 +986,38 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                 answer = restore_question(ui, preview, idle).or(answer);
             }
             if confirm.as_ref() == Some(&backup.backup_file) {
+                let held = state
+                    .kept
+                    .holds
+                    .get(&backup.backup_file)
+                    .cloned()
+                    .unwrap_or_default();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!(
-                        "Delete this backup for good? {} is freed. Your card is not changed.",
-                        format_size(Some(backup.size_bytes))
-                    ));
-                    if action_button(ui, "Delete", ActionStyle::Destructive, idle).clicked() {
-                        delete = Some(backup.backup_file.clone());
+                    if held.is_empty() {
+                        ui.label(format!(
+                            "Delete this backup for good? {} is freed. Your card is not changed.",
+                            format_size(Some(backup.size_bytes))
+                        ));
+                    } else {
+                        let mut lost: Vec<&str> = held.iter().map(|h| h.lost()).collect();
+                        lost.dedup();
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!(
+                                "This backup is protected. If you delete it: {}. {} is freed; \
+                                 your card is not changed. This cannot be undone.",
+                                lost.join("; "),
+                                format_size(Some(backup.size_bytes))
+                            ),
+                        );
+                    }
+                    let label = if held.is_empty() {
+                        "Delete"
+                    } else {
+                        "Delete and lose this"
+                    };
+                    if action_button(ui, label, ActionStyle::Destructive, idle).clicked() {
+                        delete = Some((backup.backup_file.clone(), held.clone()));
                         confirm = None;
                     }
                     if action_button(ui, "Cancel", ActionStyle::Quiet, true).clicked() {
@@ -1021,8 +1053,15 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
         }
     });
     state.confirm_delete = confirm;
-    if let Some(file) = delete {
-        state.act(ui.ctx(), Act::DeleteBackup(file));
+    if let Some((file, held)) = delete {
+        state.act(
+            ui.ctx(),
+            if held.is_empty() {
+                Act::DeleteBackup(file)
+            } else {
+                Act::DeleteProtected(file, held)
+            },
+        );
     }
     answer_restore(state, ui.ctx(), answer);
     if let Some(backup) = restore_card {

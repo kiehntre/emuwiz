@@ -57,6 +57,9 @@ pub(super) struct Folders {
     pub journals: PathBuf,
     /// Saves a Cheat Finder session with Keep Progress left waiting.
     pub recoveries: PathBuf,
+    /// Where Cheat Finder sessions have their folders: one that never
+    /// reached its close may still hold saves to offer.
+    pub finder_sessions: Option<PathBuf>,
 }
 
 impl Folders {
@@ -76,6 +79,9 @@ impl Folders {
             links: Links::default_path().map_err(text)?,
             journals: Places::standard().map_err(text)?.journals,
             recoveries: keep::default_records_dir()?,
+            finder_sessions: archivefs_core::cheat_finder::finder::default_scratch_parent()
+                .ok()
+                .and_then(|parent| std::fs::canonicalize(parent).ok()),
         })
     }
 }
@@ -128,6 +134,9 @@ pub(super) enum Act {
     Recovery(RecoveryAction),
     /// Delete this card backup (its file), as just confirmed.
     DeleteBackup(PathBuf),
+    /// Delete a backup something still needs: the person confirmed against
+    /// exactly these holds.
+    DeleteProtected(PathBuf, Vec<retention::Hold>),
 }
 
 /// What EmuWiz keeps: backups, and the changes made to cards.
@@ -163,7 +172,7 @@ struct Done {
 
 enum Outcome {
     Loaded(Box<Loaded>),
-    Done(Done),
+    Done(Box<Done>),
     Checked(PathBuf, String),
     Preview(Result<Box<RestorePreview>, String>),
     Failed(String),
@@ -1003,7 +1012,7 @@ impl State {
             Act::Recovery(RecoveryAction::UndoSaves { .. }) => {
                 "Backing up the card, then undoing and verifying…"
             }
-            Act::DeleteBackup(_) => "Deleting the backup…",
+            Act::DeleteBackup(_) | Act::DeleteProtected(..) => "Deleting the backup…",
             Act::Recovery(_) => "Backing up the card, then merging and verifying…",
         };
         let emulators = self.emulators();
@@ -1057,13 +1066,16 @@ impl State {
                     changed = done.is_ok();
                     done
                 }
-                Act::DeleteBackup(file) => delete_backup(&file, &folders),
+                Act::DeleteBackup(file) => delete_backup(&file, None, &folders),
+                Act::DeleteProtected(file, understood) => {
+                    delete_backup(&file, Some(&understood), &folders)
+                }
             };
-            Outcome::Done(Done {
+            Outcome::Done(Box::new(Done {
                 text,
                 kept: kept_in(&folders, &guard, &mut Vec::new()),
                 changed,
-            })
+            }))
         });
     }
 
@@ -1248,6 +1260,19 @@ fn kept_in(folders: &Folders, guard: &Guard, skipped: &mut Vec<saves::SkippedFol
         Ps2RestoreDiscovery::default()
     };
     let recoveries = if local(&folders.recoveries) {
+        // A session that was keeping progress and never reached its close:
+        // its saves join those waiting. No card is written.
+        if let Some(sessions) = &folders.finder_sessions
+            && local(&folders.card_backups)
+        {
+            for said in archivefs_core::cheat_finder::pine::player::offer_leftover_progress(
+                sessions,
+                &folders.places(),
+                &folders.recoveries,
+            ) {
+                log::info!("save manager: {said}");
+            }
+        }
         keep::waiting_recoveries(&folders.recoveries)
             .into_iter()
             .map(|listed| RecoveryRow {
@@ -1370,7 +1395,11 @@ fn recover(
 
 /// Deletes one card backup the person chose, if nothing holds it now (looked
 /// at again here, not taken from the page).
-fn delete_backup(file: &Path, folders: &Folders) -> Result<String, String> {
+fn delete_backup(
+    file: &Path,
+    understood: Option<&[retention::Hold]>,
+    folders: &Folders,
+) -> Result<String, String> {
     let uses = retention::survey(&folders.places(), &keep::all_holds(&folders.recoveries));
     let used = uses
         .iter()
@@ -1381,15 +1410,18 @@ fn delete_backup(file: &Path, folders: &Folders) -> Result<String, String> {
                 file.display()
             )
         })?;
-    retention::delete(&folders.card_backups, used)
-        .map(|bytes| {
-            format!(
-                "Deleted {} ({:.1} MB freed).",
-                file.display(),
-                bytes as f64 / 1_048_576.0
-            )
-        })
-        .map_err(|why| format!("Nothing was deleted: {why}"))
+    match understood {
+        None => retention::delete(&folders.card_backups, used),
+        Some(holds) => retention::delete_protected(&folders.card_backups, used, holds),
+    }
+    .map(|bytes| {
+        format!(
+            "Deleted {} ({:.1} MB freed).",
+            file.display(),
+            bytes as f64 / 1_048_576.0
+        )
+    })
+    .map_err(|why| format!("Nothing was deleted: {why}"))
 }
 
 /// What an Undo did, as the question promised it: a card that was put where

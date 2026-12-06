@@ -4,8 +4,18 @@ use archivefs_memscan::{
 
 use super::*;
 
-/// A backend that is only ever held.
-struct Nothing(Capabilities);
+/// A backend that is only ever held. When it has a marker, letting it go
+/// (closing the "connection") writes that file, as a closed socket would
+/// tell a real emulator.
+struct Nothing(Capabilities, Option<PathBuf>);
+
+impl Drop for Nothing {
+    fn drop(&mut self) {
+        if let Some(marker) = &self.1 {
+            let _ = std::fs::write(marker, b"");
+        }
+    }
+}
 
 impl MemoryBackend for Nothing {
     fn probe(&mut self) -> Result<BackendReport, BackendError> {
@@ -47,6 +57,8 @@ struct Script {
     socket: Option<PathBuf>,
     polite: bool,
     ready_file: &'static str,
+    /// The backend marks its own closing in scratch (`closed`).
+    marks_closing: bool,
     /// A proof script and the answer it must give.
     preflight: Option<(&'static str, &'static str)>,
 }
@@ -58,6 +70,7 @@ impl Script {
             socket: None,
             polite: false,
             ready_file: "ready",
+            marks_closing: false,
             preflight: None,
         }
     }
@@ -65,6 +78,10 @@ impl Script {
 
 const WAITS_FOR_QUIT: &str =
     "env > env.txt; echo $$ > pid; : > ready; while [ ! -e quit ]; do sleep 0.05; done";
+/// Like PCSX2, whose shutdown waits for its memory-interface thread, which
+/// waits for the connection to close: it leaves only once it is closed.
+const LEAVES_WHEN_THE_CONNECTION_CLOSES: &str =
+    "echo $$ > pid; : > ready; while [ ! -e closed ]; do sleep 0.05; done; exit 0";
 const NEVER_LEAVES: &str = "echo $$ > pid; : > ready; exec sleep 600";
 
 impl StandaloneEmulator for Script {
@@ -94,7 +111,10 @@ impl StandaloneEmulator for Script {
 
     fn connect(&mut self, scratch: &Path, _deadline: Instant) -> Result<Nothing, String> {
         if scratch.join(self.ready_file).exists() {
-            Ok(Nothing(Capabilities::untested()))
+            Ok(Nothing(
+                Capabilities::untested(),
+                self.marks_closing.then(|| scratch.join("closed")),
+            ))
         } else {
             Err("no ready file yet".into())
         }
@@ -105,6 +125,7 @@ impl StandaloneEmulator for Script {
             session_file: scratch.join("card.ps2"),
             original: "/the/players/card.ps2".into(),
             label: "Memory card 1".into(),
+            left_by_itself: false,
         }]
     }
 
@@ -377,6 +398,9 @@ fn kept_progress_is_handed_over_after_the_emulator_stops_and_before_the_discard(
     let pid = pid_of(&session);
     let mut seen = Vec::new();
     let closed = session.close_keeping(&mut |progress: &Progress| {
+        // It had to be stopped: the keeper is told, so nothing is merged
+        // without the player.
+        assert!(!progress.left_by_itself);
         // The emulator no longer writes the card, and the card is still there.
         seen.push((
             alive(pid),
@@ -419,4 +443,63 @@ fn a_plain_close_keeps_nothing() {
     let session = start(tmp.path(), Script::new(WRITES_A_CARD)).unwrap();
     assert!(matches!(session.close().scratch, Discard::Removed { .. }));
     assert!(empty(tmp.path()));
+}
+
+#[test]
+fn only_an_emulator_that_left_by_itself_and_reported_success_counts_as_a_clean_exit() {
+    for (script, clean) in [
+        ("echo progress > card.ps2; : > ready; sleep 1; exit 0", true),
+        // A crash is never clean, although the emulator "left by itself".
+        (
+            "echo progress > card.ps2; : > ready; sleep 1; exit 3",
+            false,
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = start(tmp.path(), Script::new(script)).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut told = Vec::new();
+        let closed = session.close_keeping(&mut |progress: &Progress| {
+            told.push(progress.left_by_itself);
+            Ok(())
+        });
+        assert_eq!(told, [clean], "{script}");
+        assert_eq!(closed.quit_cleanly, clean, "{script}");
+    }
+}
+
+#[test]
+fn the_emulator_below_the_sessions_child_is_found_by_name_and_nothing_else_is() {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "sleep 30 & wait"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let found = descendants_named(child.id(), "sleep");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(descendants_named(child.id(), "no-such-program").is_empty());
+    assert!(descendants_named(std::process::id(), "sh").contains(&child.id()));
+    // Asked to terminate: that one process, and the shell then leaves.
+    ask_descendant_to_terminate(&child, "sleep").unwrap();
+    assert!(wait_for(&mut child, Duration::from_secs(5)));
+    assert!(ask_descendant_to_terminate(&child, "sleep").is_err());
+}
+
+#[test]
+fn the_sessions_own_connection_is_closed_before_waiting_for_the_emulator_to_leave() {
+    // Real PCSX2, asked to quit, finishes only after the session's memory
+    // connection closes; waiting with it still open made every close by
+    // EmuWiz look forced, so Keep Progress never merged.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut emulator = Script::new(LEAVES_WHEN_THE_CONNECTION_CLOSES);
+    emulator.polite = true;
+    emulator.marks_closing = true;
+    let session = start(tmp.path(), emulator).unwrap();
+    let pid = pid_of(&session);
+    let closed = session.close();
+    assert!(
+        closed.quit_cleanly && !closed.forced,
+        "it left by itself, with success, once the connection closed"
+    );
+    assert!(!alive(pid));
 }

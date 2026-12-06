@@ -44,9 +44,32 @@ pub struct StandaloneArgs {
     pub blind: bool,
 }
 
+/// What the player chose when starting a session on a standalone emulator,
+/// whichever emulator it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayerStart {
+    /// Copies of the player's own saves, or a fresh game.
+    pub saves: SaveChoice,
+    /// Keep the session's progress at close (the emulator's own verified
+    /// save route; backed up first, undoable).
+    pub keep_progress: bool,
+    /// Diagnostic: use no frame counter, so steps are unverified.
+    pub blind: bool,
+}
+
+impl Default for PlayerStart {
+    fn default() -> Self {
+        Self {
+            saves: SaveChoice::PlayersCopies,
+            keep_progress: false,
+            blind: false,
+        }
+    }
+}
+
 /// Keeps one save the session played on, through an existing verified
 /// save mechanism, and says what it did.
-pub type KeepProgress = Box<dyn FnMut(&super::Progress) -> Result<String, String>>;
+pub type KeepProgress = Box<dyn FnMut(&super::Progress) -> Result<String, String> + Send>;
 
 pub struct StandaloneRun<E: StandaloneEmulator>
 where
@@ -81,7 +104,13 @@ fn closing(closed: &super::Closed) -> Reply {
     };
     Reply {
         text,
-        json: json!({"event": "closed", "scratch": state, "forced": closed.forced}),
+        // `scratch_removed` is what Blue reads (as for a RetroArch run).
+        json: json!({
+            "event": "closed",
+            "scratch": state,
+            "scratch_removed": state == "removed",
+            "forced": closed.forced,
+        }),
     }
 }
 
@@ -172,6 +201,11 @@ where
     /// to `keeper`; if any cannot be kept, the session folder is kept too.
     pub fn keep_progress_at_close(&mut self, keeper: KeepProgress) {
         self.keeper = Some(keeper);
+    }
+
+    /// Adds a line the player reads when the session has started.
+    pub fn note(&mut self, text: &str) {
+        self.started.text = format!("{}\n{text}", self.started.text);
     }
 
     pub fn session(&mut self) -> &mut StandaloneSession<E> {

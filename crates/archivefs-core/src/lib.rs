@@ -108,6 +108,7 @@ pub mod homebrew_library;
 pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
+pub use http_agent::log_record_may_quote_addresses;
 pub mod identity_attention;
 pub mod job_progress;
 /// Typed library presentation visibility, separate from source ownership and
@@ -133,6 +134,7 @@ pub mod managed_appimage_bootstrap;
 pub mod managed_emulator_install;
 /// Provider-neutral, cache-first artwork and metadata evidence resolution.
 pub mod metadata_aggregation;
+pub mod metadata_engine;
 /// Bounded MSX standard cassette WAV evidence.
 pub mod msx_tape;
 /// Read-only comparison of explicitly supplied netplay observations.
@@ -261,6 +263,9 @@ pub use archive_member_resolver::{
 };
 
 pub mod archive_mount_stage;
+/// Header-only choice of how a game inside an archive is played, and the
+/// readers that fetch each source byte at most once.
+pub mod archive_play_route;
 /// Floppy sets of home-computer games inside archives.
 pub mod floppy_set_stage;
 pub mod game_identity;
@@ -349,6 +354,13 @@ pub mod publisher_profile;
 pub mod setup_portability;
 /// Generic, read-only contract for auditing and planning source-root changes.
 pub mod source_root_migration;
+
+/// Read-only view of Ratarmount collections mounted by something other than
+/// EmuWiz (systemd units, scripts): found in the mount table, never changed.
+pub mod external_collections;
+/// Bounded "can this game file's data be had right now" probe, in a child
+/// process that is stopped at its deadline.
+pub mod source_availability;
 
 /// Read-only conversion-tool capability inventory and per-item eligibility.
 pub mod storage_conversion;
@@ -811,6 +823,7 @@ pub mod emulator_environment;
 /// see [`archivefs_core::launch`]'s own doc comment for the exact
 /// boundary.
 pub mod launch;
+pub mod lossless_recompress;
 /// Recovered bounded, read-only Wii U structural content evidence.
 pub mod wiiu_content_readiness;
 /// Read-only verified WUD/WUX conversion planning.

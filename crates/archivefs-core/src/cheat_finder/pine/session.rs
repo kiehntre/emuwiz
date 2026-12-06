@@ -76,6 +76,8 @@ pub struct Pcsx2 {
     /// The Flatpak installation that holds PCSX2 (`--user` installs live
     /// under the player's home, which the child's `HOME` no longer names).
     pub flatpak_user_dir: PathBuf,
+    /// PCSX2 is in the system-wide Flatpak installation instead.
+    pub flatpak_system: bool,
     /// The exact tested deployment; an updated PCSX2 is not started.
     pub deployment: String,
     /// The player's BIOS image. Copied in, since PCSX2 writes beside it.
@@ -114,6 +116,7 @@ impl Pcsx2 {
         Self {
             flatpak,
             flatpak_user_dir,
+            flatpak_system: false,
             deployment,
             bios,
             cards: Vec::new(),
@@ -268,6 +271,7 @@ impl StandaloneEmulator for Pcsx2 {
                     session_file: copy,
                     original: card.file.clone(),
                     label: format!("Memory card {}", card.slot),
+                    left_by_itself: false,
                 });
                 cards.push((card.slot, name));
             }
@@ -322,6 +326,7 @@ impl StandaloneEmulator for Pcsx2 {
         let app = FlatpakApp {
             flatpak: self.flatpak.clone(),
             user_dir: self.flatpak_user_dir.clone(),
+            system: self.flatpak_system,
             app_id: APP_ID.into(),
             commit: Some(self.deployment.clone()),
             read_write: vec![scratch.to_path_buf()],
@@ -369,6 +374,13 @@ impl StandaloneEmulator for Pcsx2 {
             self.deployment.clone(),
             self.verified,
         ))
+    }
+
+    /// PCSX2 shuts down in an orderly way on one termination request (its
+    /// own handler: "attempting graceful shutdown"), flushing its memory
+    /// cards; it runs inside the Flatpak sandbox, below the session's child.
+    fn quits_when_asked_to_terminate(&self) -> Option<&'static str> {
+        Some("pcsx2-qt")
     }
 
     fn progress(&mut self, _scratch: &Path) -> Vec<Progress> {

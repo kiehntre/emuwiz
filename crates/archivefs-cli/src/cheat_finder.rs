@@ -12,36 +12,29 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use archivefs_core::cheat_finder::disc_key;
 use archivefs_core::cheat_finder::finder::StartFailure;
 use archivefs_core::cheat_finder::finder::{
     FinderArgs, FinderRun, Mode, Reply, default_scratch_parent, scratch_parent,
 };
 use archivefs_core::cheat_finder::lane::LaneSession;
 use archivefs_core::cheat_finder::leftovers::{list_leftovers, remove_leftover};
-use archivefs_core::cheat_finder::pine::keep::{
-    self as keep, Baseline, Keeping, describe_kept, keep_progress,
-};
-use archivefs_core::cheat_finder::pine::session::{self as pcsx2_session, Card, Expected, Pcsx2};
+use archivefs_core::cheat_finder::pine::keep::{self as keep, Keeping, describe_kept};
+use archivefs_core::cheat_finder::pine::player::{self as pcsx2_player, Pcsx2Start};
+use archivefs_core::cheat_finder::pine::session::Pcsx2;
 use archivefs_core::cheat_finder::profiles::{self, Basis, Measured, Profile};
 use archivefs_core::cheat_finder::retroarch_stdin::FinderEnvironment;
 use archivefs_core::cheat_finder::retroarch_stdin::session::FinderProgress;
 use archivefs_core::cheat_finder::scratch_cleanup::Discard;
 use archivefs_core::cheat_finder::script::{Command, parse_line, parse_script};
-use archivefs_core::cheat_finder::standalone::flatpak::Devices;
-use archivefs_core::cheat_finder::standalone::run::{StandaloneArgs, StandaloneRun};
-use archivefs_core::cheat_finder::standalone::{Environment, SaveChoice, Waits};
-use archivefs_core::cheat_finder::verified_builds::{
-    VerifiedBuilds, installed_flatpak_commit, unchecked_message,
-};
+use archivefs_core::cheat_finder::standalone::SaveChoice;
+use archivefs_core::cheat_finder::standalone::run::{PlayerStart, StandaloneRun};
 use archivefs_core::cheat_finder::xemu_session;
-use archivefs_core::launch::cheat_runtime_pcsx2::{TESTED_DEPLOYMENT, players_pcsx2};
 use archivefs_core::memory_card_inventory::restore_guard::{ProcScanQuiescence, unix_now};
 use archivefs_core::memory_card_manager::restore::Places;
 use archivefs_core::save_library::storage::Guard;
 use archivefs_core::save_snapshots::tree_restore::safety::FilesystemSpace;
 
-const USAGE: &str = "\
+pub(crate) const USAGE: &str = "\
 emuwiz-cli cheat-finder <command>
 
   profiles [--json]                       the machines and cores the finder knows
@@ -73,7 +66,8 @@ PlayStation 2 (--profile playstation-2-pcsx2) runs your own standalone PCSX2
 (Flatpak) on a session folder of its own, with copies of your memory cards
 and this game's save states; your own files are only read:
   --fresh                start a fresh game instead (none of your saves are read)
-  --pcsx2-config <dir>   your PCSX2 settings folder (default ~/.config/PCSX2)
+  --pcsx2-config <dir>   the PCSX2 settings folder whose memory cards to use (default:
+                         the only one found; needed when you have more than one PCSX2)
   --firmware <file>      the BIOS image to copy in (default: the one your settings name)
   --test-display         hide every device from PCSX2 and render in software
   --keep-progress        when you quit, keep the progress made in the session: this game's
@@ -132,15 +126,6 @@ pub(crate) struct KeepSaves {
 
 /// Recovery records, under the cheat store.
 const KEPT_PROGRESS: &str = keep::RECORDS;
-
-fn make_private_dir(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-        .map_err(|e| format!("{}: {e}", path.display()))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Parsed {
@@ -611,7 +596,7 @@ pub fn run(args: Vec<String>) -> Outcome {
         }
         let parent = scratch_parent(parent, default_scratch_parent)?;
         catch_stop_signals();
-        let run = pcsx2_run(profile, content, firmware, parent, blind, &standalone);
+        let run = pcsx2_run(content, firmware, parent, blind, &standalone);
         return match run {
             Ok(run) => drive(run, mode, commands, json),
             Err(f) => {
@@ -717,231 +702,48 @@ fn drive<S: LaneSession>(
     Ok(())
 }
 
-/// `--test-display`: keyboard controls only, software rendering, no sound.
-const TEST_DISPLAY_SETTINGS: &str = "\
-[EmuCore/GS]
-Renderer = 13
-VsyncEnable = 0
-[SPU2/Output]
-OutputModule = nullout
-Backend = Null
-[InputSources]
-Keyboard = true
-Mouse = false
-SDL = false
-[Pad1]
-Type = DualShock2
-Up = Keyboard/Up
-Down = Keyboard/Down
-Left = Keyboard/Left
-Right = Keyboard/Right
-Cross = Keyboard/X
-Circle = Keyboard/C
-Square = Keyboard/Z
-Triangle = Keyboard/S
-Start = Keyboard/Return
-Select = Keyboard/Backspace
-L1 = Keyboard/Q
-R1 = Keyboard/E
-L2 = Keyboard/1
-R2 = Keyboard/3
-LUp = Keyboard/I
-LDown = Keyboard/K
-LLeft = Keyboard/J
-LRight = Keyboard/L
-[Pad2]
-Type = None
-";
-
 /// Starts a Cheat Finder session on the player's own standalone PCSX2.
 fn pcsx2_run(
-    profile: &'static Profile,
     content: PathBuf,
     firmware: Vec<PathBuf>,
     parent: PathBuf,
     blind: bool,
     options: &Standalone,
 ) -> Result<StandaloneRun<Pcsx2>, StartFailure> {
-    let fail = |reason: String| StartFailure {
-        reason,
-        closing: None,
-        diagnostics: None,
-        kept_log: None,
-    };
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|h| h.is_absolute())
-        .ok_or_else(|| fail("HOME is not set".into()))?;
-    let config = options
-        .pcsx2_config
-        .clone()
-        .unwrap_or_else(|| home.join(".config/PCSX2"));
-    let players = players_pcsx2(&config).map_err(|e| fail(format!("your PCSX2 settings: {e}")))?;
     let bios = match firmware.as_slice() {
-        [] => players.bios.clone(),
-        [one] => one.clone(),
+        [] => None,
+        [one] => Some(one.clone()),
         _ => {
-            return Err(fail(
-                "give one --firmware file (the BIOS image) for PCSX2".into(),
-            ));
+            return Err(StartFailure {
+                reason: "give one --firmware file (the BIOS image) for PCSX2".into(),
+                closing: None,
+                diagnostics: None,
+                kept_log: None,
+            });
         }
     };
-    // The game's verified disc identity: PCSX2 must name the same game
-    // before anything is searched or changed.
-    let key = disc_key::identify(&content, "ps2").map_err(fail)?;
-    let expected = Expected::from_disc_key(&key.canonical)
-        .ok_or_else(|| fail("this game has no PlayStation 2 serial and executable CRC".into()))?;
-    // Flatpak's own variable for the per-user installation, when set.
-    let user_dir = std::env::var_os("FLATPAK_USER_DIR")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .unwrap_or_else(|| home.join(".local/share/flatpak"));
-    // PCSX2 updates by itself. The installed build is used when Cheat
-    // Finder shipped tested on it or this machine's check passed on it;
-    // otherwise only the check may run.
-    let installed = installed_flatpak_commit(&user_dir, pcsx2_session::APP_ID).map_err(fail)?;
-    let store_root = StandaloneRun::<Pcsx2>::default_store();
-    let builds = store_root.clone().map(|root| VerifiedBuilds::at(&root));
-    let verified = builds.as_ref().is_ok_and(|builds| {
-        builds.is_verified(profiles::PCSX2_PROFILE_ID, &installed, &[TESTED_DEPLOYMENT])
-    });
-    if !verified && !options.check_version {
-        return Err(fail(unchecked_message(
-            "PCSX2",
-            &installed,
-            "emuwiz-cli cheat-finder probe --profile playstation-2-pcsx2 --content <game> \
-             --check-version",
-        )));
-    }
-    if options.keep_progress && (options.fresh || options.check_version) {
-        return Err(fail(
-            "--keep-progress keeps progress made on copies of your saves: not with --fresh or \
-             --check-version"
-                .into(),
-        ));
-    }
-    let serial = expected.serial.clone();
-    let mut emulator = Pcsx2::new(
-        PathBuf::from("/usr/bin/flatpak"),
-        user_dir,
-        installed.clone(),
-        bios,
-        expected,
-    );
-    emulator.cards = players
-        .cards
-        .iter()
-        .map(|(slot, file)| Card {
-            slot: *slot,
-            file: file.clone(),
-        })
-        .collect();
-    emulator.states = Some(players.states.clone());
-    emulator.verified = verified;
-    emulator.protect = players.folders.clone();
-    emulator.protect.push(config);
-    emulator
-        .protect
-        .push(home.join(".var/app").join(pcsx2_session::APP_ID));
-    emulator.settings_extra = if options.test_display {
-        TEST_DISPLAY_SETTINGS.into()
-    } else {
-        players.input.clone()
-    };
-    if options.test_display {
-        emulator.hide_devices = true;
-        emulator
-            .extra_options
-            .push("--env=LIBGL_ALWAYS_SOFTWARE=1".into());
-    }
-    // The player's cards as they are before the session: what the session's
-    // copies are compared with at close.
-    let baselines: Vec<Baseline> = if options.keep_progress {
-        emulator
-            .cards
-            .iter()
-            .map(|card| Baseline::of(&card.file))
-            .collect::<Result<_, _>>()
-            .map_err(|e| fail(format!("your memory card cannot be read: {e}")))?
-    } else {
-        Vec::new()
-    };
-    let records = store_root.clone().map(|root| root.join(KEPT_PROGRESS));
-    let mut run = StandaloneRun::start(
-        emulator,
-        StandaloneArgs {
-            profile,
-            scratch_parent: parent,
-            content,
-            saves: if options.fresh || options.check_version {
-                SaveChoice::Fresh
-            } else {
-                SaveChoice::PlayersCopies
-            },
-            environment: Environment::from_process(),
-            waits: Waits::default(),
-            kept_logs: archivefs_core::cheat_finder::kept_log::default_kept_logs_dir(),
-            store_root,
-            blind,
-        },
-    )?;
-    if options.check_version {
-        let short: String = installed.chars().take(12).collect();
-        let checked = run
-            .session()
-            .backend()
-            .self_check()
-            .and_then(|()| builds?.record(profiles::PCSX2_PROFILE_ID, &installed));
-        match checked {
-            Ok(()) => say(&format!(
-                "Cheat Finder works with this version of PCSX2 (build {short}). This is \
-                 remembered: the check is not needed again until PCSX2 changes."
-            )),
-            Err(why) => {
-                return Err(fail(format!(
-                    "Cheat Finder is not available for this version of PCSX2 (build {short}): \
-                     the check did not pass ({why}). Playing the game normally is not affected."
-                )));
-            }
-        }
-    }
-    if options.keep_progress {
-        let places = Places::standard()
-            .map_err(|e| fail(format!("no folder for memory card backups: {e}")))?;
-        let records = records.map_err(fail)?;
-        make_private_dir(&records).map_err(fail)?;
-        let work = run.session().scratch_root();
-        run.keep_progress_at_close(Box::new(move |progress| {
-            let baseline = baselines
-                .iter()
-                .find(|b| b.card == progress.original)
-                .ok_or("this card was not read before the session; nothing was written")?;
-            let guard = Guard::default();
-            let observer = ProcScanQuiescence::new();
-            keep_progress(
-                progress,
-                baseline,
-                &Keeping {
-                    serial: serial.clone(),
-                    work: work.clone(),
-                    card_backups: places.backups.clone(),
-                    journals: places.journals.clone(),
-                    records: records.clone(),
-                    guard: &guard,
-                    quiescence: &observer,
-                    space: &FilesystemSpace,
-                    keep_automatic: keep::keep_setting(),
-                    unix_seconds: unix_now(),
+    pcsx2_player::start_for_player(
+        content,
+        parent,
+        &Pcsx2Start {
+            player: PlayerStart {
+                saves: if options.fresh {
+                    SaveChoice::Fresh
+                } else {
+                    SaveChoice::PlayersCopies
                 },
-            )
-        }));
-        say(
-            "Keeping progress: when you quit, this game's saves made in the session are merged \
-             into your own memory cards as they are then (each card backed up and checked first, \
-             with Undo). Any other changed save waits for your choice; nothing is thrown away.",
-        );
-    }
-    Ok(run)
+                keep_progress: options.keep_progress,
+                blind,
+            },
+            check_version: options.check_version,
+            test_display: options.test_display,
+            config: options.pcsx2_config.clone(),
+            bios,
+            how_to_check: "run: emuwiz-cli cheat-finder probe --profile playstation-2-pcsx2 \
+                           --content <game> --check-version"
+                .into(),
+        },
+    )
 }
 
 /// A recovery record named on the command line: a plain file directly in
@@ -1159,6 +961,16 @@ fn leftovers_out(given: Option<PathBuf>, remove: Option<(String, String)>, json:
                 Err(format!("{name} was only partly removed: {reason}").into())
             }
         };
+    }
+    // A session that was keeping progress and never reached its close: its
+    // saves are put with those waiting for a decision before anything is
+    // listed for removal. No card is written.
+    if let (Ok(places), Ok(records)) = (Places::standard(), keep::default_records_dir()) {
+        for said in pcsx2_player::offer_leftover_progress(&parent, &places, &records) {
+            if !json {
+                say(&said);
+            }
+        }
     }
     let listing = list_leftovers(&parent)?;
     if json {

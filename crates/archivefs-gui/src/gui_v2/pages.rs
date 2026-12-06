@@ -700,7 +700,9 @@ impl App {
                             let route = self
                                 .native_workflows
                                 .get_or_insert_with(|| {
-                                    super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                                    Box::new(super::native_workflows::NativeWorkflows::new(
+                                        ui.ctx().clone(),
+                                    ))
                                 })
                                 .tosec_inventory
                                 .show(ui);
@@ -1375,7 +1377,9 @@ impl App {
         };
         if family == FeatureFamily::SourcesProviders {
             let workflows = self.native_workflows.get_or_insert_with(|| {
-                super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                Box::new(super::native_workflows::NativeWorkflows::new(
+                    ui.ctx().clone(),
+                ))
             });
             if let Some(route) = workflows.show_sources_providers_overview(ui) {
                 self.go(route);
@@ -1476,7 +1480,9 @@ impl App {
             let id = game.archive.id;
             let path = &game.archive.absolute_path;
             let workflows = self.native_workflows.get_or_insert_with(|| {
-                super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                Box::new(super::native_workflows::NativeWorkflows::new(
+                    ui.ctx().clone(),
+                ))
             });
             workflows.note_catalogue_row(&game.archive);
             workflows.note_verified_system(game, game.dat_exact.is_some());
@@ -2112,9 +2118,11 @@ impl App {
             self.open_folder_systems(None);
             return;
         }
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         if let Some(route) = workflows.show_platform_check(ui, &mut self.activity, platform) {
             self.go(route);
         }
@@ -2139,7 +2147,9 @@ impl App {
                 platform,
             }) => {
                 let workflows = self.native_workflows.get_or_insert_with(|| {
-                    super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                    Box::new(super::native_workflows::NativeWorkflows::new(
+                        ui.ctx().clone(),
+                    ))
                 });
                 // Offered only after this game's Verified check (see
                 // `game_dat_check::assignable_after`); saved through the
@@ -2193,7 +2203,9 @@ impl App {
                 .any(|(platform, _)| platform.eq_ignore_ascii_case("Arcade"));
             let arcade_ready = has_arcade && {
                 let workflows = self.native_workflows.get_or_insert_with(|| {
-                    super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                    Box::new(super::native_workflows::NativeWorkflows::new(
+                        ui.ctx().clone(),
+                    ))
                 });
                 let _ = workflows.app.ensure_dat_sources_page_loaded();
                 workflows.app.arcade_verification_data_ready()
@@ -3110,7 +3122,9 @@ impl App {
         let identity_label = self.detail_identity_wording(game).map(|w| w.label);
         let readiness_route = {
             let workflows = self.native_workflows.get_or_insert_with(|| {
-                super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                Box::new(super::native_workflows::NativeWorkflows::new(
+                    ui.ctx().clone(),
+                ))
             });
             workflows.note_catalogue_row(&game.archive);
             workflows.note_verified_system(game, identity_verified);
@@ -3686,7 +3700,13 @@ impl App {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if let Some(id) = game_id.filter(|id| self.mods.finder_offer_needed(*id, now)) {
+        let platform_of = |id: i64| self.library.game(id).map(|g| g.platform.clone());
+        if let Some(id) = game_id.filter(|id| {
+            self.mods.finder_offer_needed(*id, now)
+                && !platform_of(*id).is_some_and(|platform| {
+                    self.mods.offer_finder_on_standalone(*id, &platform, now)
+                })
+        }) {
             // Read only, no process: does the launched core match a finder
             // profile? The launch request is looked up here (in memory);
             // the file checks run on their own thread. An answer is kept for
@@ -3716,9 +3736,11 @@ impl App {
             }
         }
         let selected = game_id.and_then(|id| self.library.game(id));
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         let destination = crate::gui_v2::mods::show_mods_page(
             ui,
             &mut self.mods,
@@ -3779,9 +3801,11 @@ impl App {
         self.nkit_guidance(ui, &game, true);
         super::kept_copies::launch_offer(self, ui, &game);
         super::computer_play::show(self, ui, &game);
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         workflows.note_catalogue_row(&game.archive);
         workflows.note_verified_system(&game, game.dat_exact.is_some());
         let route = workflows.show_launch(
@@ -3802,17 +3826,21 @@ impl App {
 
     fn emulator_setup(&mut self, ui: &mut egui::Ui) {
         let environment = self.environment.clone();
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         // The shared page owns wheel input and keyboard focus reveal.
         workflows.show_setup(ui, environment.as_ref());
     }
 
     fn firmware(&mut self, ui: &mut egui::Ui) {
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         let readiness = &mut workflows.app.emulator_readiness;
         readiness
             .bios_projection_page
@@ -3837,9 +3865,11 @@ impl App {
     }
 
     fn sources(&mut self, ui: &mut egui::Ui) {
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         if let Some(route) = workflows.show_sources(ui, &mut self.activity) {
             self.go(route);
         }
@@ -3894,9 +3924,11 @@ impl App {
                 self.go(Route::Section(Section::History));
             }
         });
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         if let Some(route) = workflows.show_dat_sources(ui, &mut self.activity) {
             self.go(route);
         }
@@ -4043,7 +4075,7 @@ impl App {
                 ui.label(&game.platform);
                 ui.label("Artwork and documents shown here use the selected game's existing identity and association evidence.");
                 let workflows = self.native_workflows.get_or_insert_with(|| {
-                    super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                    Box::new(super::native_workflows::NativeWorkflows::new(ui.ctx().clone()))
                 });
                 workflows.revalidate_retroarch(ui.ctx());
                 let retroarch_scope = workflows.retroarch_bezel_scope();
@@ -4131,7 +4163,7 @@ impl App {
                     }
                 });
                 let workflows = self.native_workflows.get_or_insert_with(|| {
-                    super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                    Box::new(super::native_workflows::NativeWorkflows::new(ui.ctx().clone()))
                 });
                 metadata_changed = workflows.show_metadata_tools(
                     ui,
@@ -4267,9 +4299,11 @@ impl App {
                 )
             })
         });
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         workflows.show_tape(ui, selected);
     }
 
@@ -4368,6 +4402,7 @@ impl App {
         self.setup_portability.render(ui);
         self.amiga_hdf_storage.render(ui);
         super::kept_copies::settings(self, ui);
+        super::play_history_settings::show(ui, &mut self.play_history);
         ui.label("Readable text and a permanent sidebar are on by default. The library view and current location are remembered separately from the legacy interface.");
         ui.separator();
         ui.label(theme::card_title("Beginner guidance"));

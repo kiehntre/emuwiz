@@ -662,7 +662,7 @@ impl App {
             .default_width(580.0).max_width(700.0).max_height(500.0)
             .show(context, |ui| {
                 let workflows = self.native_workflows.get_or_insert_with(||
-                    super::native_workflows::NativeWorkflows::new(context.clone()));
+                    Box::new(super::native_workflows::NativeWorkflows::new(context.clone())));
                 if let Some(crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply { archive_id, values, receipt }) =
                     crate::screenscraper_batch_enrichment_page::show_blue(
                         ui, &mut self.batch_state, &workflows.app.screenscraper_page)
@@ -2199,7 +2199,9 @@ impl App {
             let now = ui.input(|input| input.time);
             let remaining = this.browse_play.settle_remaining(id, now);
             let workflows = this.native_workflows.get_or_insert_with(|| {
-                super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                Box::new(super::native_workflows::NativeWorkflows::new(
+                    ui.ctx().clone(),
+                ))
             });
             let path = &game.archive.absolute_path;
             // Evidence already gathered (or being gathered) for this game is

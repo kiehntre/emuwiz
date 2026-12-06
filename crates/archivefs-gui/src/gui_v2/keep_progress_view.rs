@@ -12,7 +12,7 @@ use archivefs_core::cheat_finder::pine::keep::{
 };
 use eframe::egui;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One waiting recovery, with what replacing the whole card would take off
 /// the card now.
@@ -89,7 +89,7 @@ pub(crate) fn appropriate(saves: &[Recoverable]) -> BTreeSet<String> {
 /// The Keep request for what is ticked; ticking a conflicting save means
 /// choosing the session's copy of it.
 pub(crate) fn keep_request(
-    record: &PathBuf,
+    record: &Path,
     saves: &[Recoverable],
     choice: &RecoveryChoice,
 ) -> Option<RecoveryAction> {
@@ -101,7 +101,7 @@ pub(crate) fn keep_request(
         return None;
     }
     Some(RecoveryAction::Keep {
-        record: record.clone(),
+        record: record.to_path_buf(),
         names: chosen.iter().map(|s| s.save.name.clone()).collect(),
         session_copy: chosen
             .iter()
@@ -170,6 +170,12 @@ fn save_line(
     }
 }
 
+/// What the player can do about a recovery that cannot be shown.
+pub(crate) const UNREADABLE_RECOVERY_NEXT: &str = "The session's memory card is still kept, and \
+    EmuWiz will not remove it by itself. If your own card is missing or damaged, you can put the \
+    whole session card in its place with “Restore to…” in the memory card backups below. Once your card can be \
+    read again, the saves are offered here one by one.";
+
 /// Draws one recovery. Returns what the player asked for, if anything.
 pub(crate) fn recovery_card(
     ui: &mut egui::Ui,
@@ -190,6 +196,30 @@ pub(crate) fn recovery_card(
                     format!("This recovery cannot be read: {why}. Nothing was changed."),
                 )
                 .on_hover_text(record.display().to_string());
+                ui.label(UNREADABLE_RECOVERY_NEXT);
+                // Only a record that can be read can be closed.
+                if row.discard_removes.is_ok() {
+                    if action_button(ui, "Discard…", ActionStyle::Destructive, idle).clicked() {
+                        choice.confirm_discard = true;
+                    }
+                    if choice.confirm_discard {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!(
+                                "Stop offering these saves? Your card is not changed. {}",
+                                discard_words(&row.discard_removes)
+                            ));
+                            if action_button(ui, "Discard", ActionStyle::Destructive, idle)
+                                .clicked()
+                            {
+                                asked = Some(RecoveryAction::Discard(record.clone()));
+                                choice.confirm_discard = false;
+                            }
+                            if action_button(ui, "Cancel", ActionStyle::Quiet, true).clicked() {
+                                choice.confirm_discard = false;
+                            }
+                        });
+                    }
+                }
                 return;
             }
         };
@@ -330,7 +360,7 @@ pub(crate) fn discard_words(removes: &Result<Result<(PathBuf, u64), String>, Str
 /// The request for what is ticked in one merge; a save changed since is
 /// asked for only when the player also chose “even if changed”.
 pub(crate) fn undo_request(
-    record: &PathBuf,
+    record: &Path,
     states: &[(UndoSave, UndoState)],
     choice: &UndoChoice,
 ) -> Option<RecoveryAction> {
@@ -355,7 +385,7 @@ pub(crate) fn undo_request(
         .map(|(save, _)| save.name.clone())
         .collect();
     Some(RecoveryAction::UndoSaves {
-        record: record.clone(),
+        record: record.to_path_buf(),
         names,
         even_if_changed,
     })
@@ -373,15 +403,17 @@ pub(crate) fn availability_words(
              the card as it is now.",
         ),
         UndoAvailability::Partly => (
-            "Undo partly available",
-            StatusTone::Pending,
-            "Some saves changed on the card since they were kept. The others can be undone; a \
-             changed one only if you choose to lose its newer progress.",
+            "Undo available with a warning",
+            StatusTone::Warning,
+            "A save changed on the card since it was kept. Its earlier version is still kept and \
+             can be put back, but that replaces the newer progress in that save; the card as it \
+             is now is backed up and checked first.",
         ),
         UndoAvailability::Unavailable => (
             "Undo not available",
             StatusTone::Pending,
-            "No save from this is still as it was kept, so plain Undo would lose newer progress.",
+            "Nothing from this can be undone: its saves are undone or gone from the card, or the \
+             card as it was before is no longer kept.",
         ),
     }
 }
@@ -448,7 +480,8 @@ pub(crate) fn kept_card(
                         idle,
                         egui::Checkbox::new(
                             &mut anyway,
-                            "Undo it anyway and lose the progress made in this save since",
+                            "Replace the newer progress in this save with the earlier version (a safety \
+                             copy of the card as it is now is made first)",
                         ),
                     )
                     .changed()
