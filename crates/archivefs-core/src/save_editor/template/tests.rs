@@ -980,6 +980,25 @@ fn checksums_are_material_need_version_2_and_cannot_overlap_values() {
 }
 
 #[test]
+fn a_stopped_checksum_search_answers_stopped_and_never_a_partial_list() {
+    let copies: Vec<Vec<u8>> = [(3u8, 135u16), (2, 400), (7, 9)]
+        .into_iter()
+        .map(|(lives, coins)| summed(save(lives, coins, false)))
+        .collect();
+    let views: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    assert_eq!(
+        checksum::find_until(&views, &stop).unwrap_err(),
+        checksum::FIND_STOPPED
+    );
+    let go = std::sync::atomic::AtomicBool::new(false);
+    assert_eq!(
+        checksum::find_until(&views, &go).unwrap().found.len(),
+        checksum::find(&views).unwrap().found.len()
+    );
+}
+
+#[test]
 fn the_checksum_finder_finds_sums_and_crcs_in_a_persons_copies() {
     let copies: Vec<Vec<u8>> = [(3u8, 135u16), (2, 400), (7, 9)]
         .into_iter()

@@ -51,8 +51,25 @@ pub(super) struct Creator {
     by_position: ByPosition,
     draft: Draft,
     found_sums: Option<Result<Findings, String>>,
+    /// A checksum search still running on a worker thread. It can take a
+    /// while with many copies, so the window never waits for it; changing
+    /// the copies drops it, and its answer then goes nowhere.
+    sums_running: Option<SumsJob>,
     by_hand: SumByHand,
     message: Option<(StatusTone, String)>,
+}
+
+/// A checksum search running on a worker thread. Dropping it (Cancel, the
+/// copies changing, or leaving the page) stops the worker at its next check.
+struct SumsJob {
+    answer: std::sync::mpsc::Receiver<Result<Findings, String>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for SumsJob {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// A checksum described by hand.
@@ -335,7 +352,7 @@ impl Creator {
                         seen: String::new(),
                         moved: Moved::Unknown,
                     });
-                    self.found = None;
+                    self.copies_changed();
                 }
             }
         }
@@ -471,9 +488,56 @@ impl Creator {
     }
 
     /// Looks for checksums in the copies.
-    fn find_sums(&mut self) {
-        let copies: Vec<&[u8]> = self.copies.iter().map(|c| c.bytes.as_slice()).collect();
-        self.found_sums = Some(checksum::find(&copies));
+    /// What was found from the copies no longer applies once they change.
+    fn copies_changed(&mut self) {
+        self.found = None;
+        self.found_sums = None;
+        self.sums_running = None;
+    }
+
+    /// Starts looking for a checksum in the copies on a worker thread;
+    /// [`Self::poll_sums`] collects the answer. `wake` repaints the window
+    /// when it is ready.
+    fn find_sums(&mut self, wake: egui::Context) {
+        let copies: Vec<Vec<u8>> = self.copies.iter().map(|c| c.bytes.clone()).collect();
+        let (answer, receiver) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = std::sync::Arc::clone(&stop);
+        self.found_sums = None;
+        self.sums_running = Some(SumsJob {
+            answer: receiver,
+            stop,
+        });
+        super::backend::spawn_worker(move || {
+            let copies: Vec<&[u8]> = copies.iter().map(Vec::as_slice).collect();
+            let found = checksum::find_until(&copies, &worker_stop);
+            if !worker_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = answer.send(found);
+                wake.request_repaint();
+            }
+        });
+    }
+
+    /// Takes the answer of a finished checksum search, if there is one.
+    fn poll_sums(&mut self) {
+        let Some(job) = &self.sums_running else {
+            return;
+        };
+        match job.answer.try_recv() {
+            Ok(found) => {
+                self.found_sums = Some(found);
+                self.sums_running = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.found_sums = Some(Err(
+                    "The checksum search stopped unexpectedly. Nothing was changed; try again, \
+                     or describe the checksum by hand below."
+                        .into(),
+                ));
+                self.sums_running = None;
+            }
+        }
     }
 
     /// Adds a checksum only if it matches every copy and the template stays
@@ -671,7 +735,7 @@ fn copies(ui: &mut egui::Ui, creator: &mut Creator) {
         });
     if let Some(index) = remove {
         creator.copies.remove(index);
-        creator.found = None;
+        creator.copies_changed();
     }
     ui.horizontal_wrapped(|ui| {
         if action_button(ui, "Add copies of the save…", ActionStyle::Secondary, true).clicked()
@@ -783,31 +847,47 @@ fn results(ui: &mut egui::Ui, creator: &mut Creator) {
                                 } else {
                                     ("Use this", None)
                                 };
-                                ui.horizontal(|ui| {
-                                    let button = ui.small_button(text);
-                                    let button = match candidate.width_note() {
-                                        Some(note) => button.on_hover_text(note),
-                                        None => button,
-                                    };
-                                    if button.clicked() {
-                                        chosen = Some(candidate.clone());
-                                    }
-                                    if let Some(badge) = badge {
-                                        status_badge(
-                                            ui,
-                                            badge,
-                                            if candidate.narrowest {
-                                                StatusTone::Info
-                                            } else {
-                                                StatusTone::Warning
-                                            },
-                                        );
-                                    }
-                                });
+                                let button = ui.small_button(text);
+                                let button = match candidate.width_note() {
+                                    Some(note) => button.on_hover_text(note),
+                                    None => button,
+                                };
+                                if button.clicked() {
+                                    chosen = Some(candidate.clone());
+                                }
                                 ui.end_row();
+                                // On a row of its own, under the size it is
+                                // about, so it is never cut off at the edge.
+                                if let Some(badge) = badge {
+                                    ui.label("");
+                                    status_badge(
+                                        ui,
+                                        badge,
+                                        if candidate.narrowest {
+                                            StatusTone::Info
+                                        } else {
+                                            StatusTone::Warning
+                                        },
+                                    );
+                                    ui.end_row();
+                                }
                             }
                         });
                 });
+            // The whole of each size warning, wrapped to the page width.
+            for candidate in &found.candidates {
+                if let Some(note) = candidate.width_note() {
+                    let text = format!(
+                        "Position {}, {} bytes: {note}",
+                        candidate.at, candidate.shape.size
+                    );
+                    if candidate.wider_than.is_some() {
+                        ui.colored_label(theme::warning(ui), text);
+                    } else {
+                        ui.label(text);
+                    }
+                }
+            }
         }
     }
     if let Some(candidate) = chosen {
@@ -910,15 +990,32 @@ fn checksums(ui: &mut egui::Ui, creator: &mut Creator) {
     if let Some(index) = remove {
         creator.draft.checksums.remove(index);
     }
+    creator.poll_sums();
     if action_button(
         ui,
         "Look for a checksum in my copies",
         ActionStyle::Secondary,
-        creator.copies.len() >= 2,
+        creator.copies.len() >= 2 && creator.sums_running.is_none(),
     )
     .clicked()
     {
-        creator.find_sums();
+        creator.find_sums(ui.ctx().clone());
+    }
+    if creator.sums_running.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label(
+                "Looking for a checksum in your copies. With many copies this can take a \
+                 minute; you can carry on meanwhile.",
+            );
+            if ui.button("Cancel").clicked() {
+                creator.sums_running = None;
+                creator.message = Some((
+                    StatusTone::Info,
+                    "Checksum search cancelled. Nothing was changed.".into(),
+                ));
+            }
+        });
     }
     let mut chosen = None;
     match &creator.found_sums {
@@ -1353,6 +1450,42 @@ mod tests {
         creator
     }
 
+    /// Runs the checksum search as the page does, on its worker, and waits
+    /// for the answer the page would collect on a later frame.
+    fn find_sums_and_wait(creator: &mut Creator) {
+        creator.find_sums(egui::Context::default());
+        assert!(
+            creator.found_sums.is_none(),
+            "the search runs off the window's thread"
+        );
+        let job = creator.sums_running.take().expect("a running search");
+        let found = job
+            .answer
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the search finishes");
+        creator.found_sums = Some(found);
+    }
+
+    #[test]
+    fn changing_the_copies_stops_a_running_checksum_search() {
+        let mut creator = creator_with_copies();
+        creator.find_sums(egui::Context::default());
+        let stop = std::sync::Arc::clone(&creator.sums_running.as_ref().unwrap().stop);
+        assert!(!stop.load(std::sync::atomic::Ordering::Relaxed));
+        creator.copies.pop();
+        creator.copies_changed();
+        assert!(creator.sums_running.is_none());
+        assert!(
+            stop.load(std::sync::atomic::Ordering::Relaxed),
+            "the worker is told to stop"
+        );
+        creator.poll_sums();
+        assert!(
+            creator.found_sums.is_none(),
+            "no answer for copies that changed"
+        );
+    }
+
     #[test]
     fn a_checksum_is_found_in_the_copies_and_kept_only_if_it_matches_every_one() {
         let mut creator = creator_with_copies();
@@ -1363,7 +1496,7 @@ mod tests {
                 .fold(0, u16::wrapping_add);
             copy.bytes[510..].copy_from_slice(&sum.to_le_bytes());
         }
-        creator.find_sums();
+        find_sums_and_wait(&mut creator);
         let found = creator.found_sums.clone().unwrap().unwrap().found;
         let wanted = found
             .iter()

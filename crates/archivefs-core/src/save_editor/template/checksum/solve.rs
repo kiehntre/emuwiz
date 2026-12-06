@@ -26,6 +26,7 @@ use super::{
 };
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Longest range followed byte by byte from a place (a CRC after it).
 const MAX_FOLLOW: usize = 64 * 1024;
@@ -186,10 +187,12 @@ pub(super) struct Shared<'a> {
     ranked: std::cell::OnceCell<Vec<(usize, usize)>>,
     pub(super) follow_budget: usize,
     pub(super) follow_cut: bool,
+    /// Set from another thread to stop the search early.
+    pub(super) stop: &'a AtomicBool,
 }
 
 impl<'a> Shared<'a> {
-    pub(super) fn new(copies: &'a [&'a [u8]]) -> Self {
+    pub(super) fn new(copies: &'a [&'a [u8]], stop: &'a AtomicBool) -> Self {
         let mut differing = Vec::with_capacity(copies[0].len() + 1);
         differing.push(0);
         for i in 0..copies[0].len() {
@@ -218,6 +221,7 @@ impl<'a> Shared<'a> {
             differing,
             follow_budget: FOLLOW_BUDGET,
             follow_cut: false,
+            stop,
         }
     }
 
@@ -515,6 +519,9 @@ pub(super) fn find_sums(
     let mut tables: HashMap<(usize, usize), Table> = HashMap::new();
     let mut out = Vec::new();
     for &at in places {
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
         if !at.is_multiple_of(word_size) || !(at + width).is_multiple_of(word_size) {
             continue;
         }
@@ -670,6 +677,9 @@ pub(super) fn find_crcs(
     let mut tables: HashMap<(usize, usize), Pair> = HashMap::new();
     let mut out = Vec::new();
     for &at in places {
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
         let users = shared.users(at, width, order);
         for (a, b, va, vb) in pairs(shared, &users) {
             let table = tables.entry((a, b)).or_insert_with(|| {
@@ -836,6 +846,7 @@ pub(super) fn find_folded(
     skip: &dyn Fn(usize) -> bool,
     budget: &mut usize,
     cut: &mut bool,
+    stop: &AtomicBool,
 ) -> Vec<FoundChecksum> {
     let size = copies[0].len();
     let Some(first) = (0..size).find(|&i| copies.iter().any(|c| c[i] != copies[0][i])) else {
@@ -855,7 +866,7 @@ pub(super) fn find_folded(
                 .map(move |c| &c[slot * stride..slot * stride + len])
         })
         .collect();
-    let mut shared = Shared::new(&samples);
+    let mut shared = Shared::new(&samples, stop);
     shared.slots = slots;
     shared.per = copies.len();
     shared.follow_budget = *budget;

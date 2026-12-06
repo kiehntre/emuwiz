@@ -24,6 +24,7 @@ use crate::identity_source::hashing::Crc32;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Bytes a checksum covers, and the bytes inside them counted as zero (the
 /// checksum itself, when it is kept inside what it covers).
@@ -761,6 +762,16 @@ enum Form {
 /// marked ambiguous, a range whose edge lies somewhere in blank bytes says
 /// so, and short checksums are marked weak.
 pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
+    find_until(copies, &AtomicBool::new(false))
+}
+
+/// What [`find_until`] answers when it was stopped.
+pub const FIND_STOPPED: &str = "the checksum search was stopped";
+
+/// [`find`], stopping early once `stop` is set (from another thread): it
+/// then answers `Err(FIND_STOPPED)`, never a partial list.
+pub fn find_until(copies: &[&[u8]], stop: &AtomicBool) -> Result<Findings, String> {
+    let stopped = || stop.load(Ordering::Relaxed);
     let Some(first) = copies.first() else {
         return Err("add copies of the save first".into());
     };
@@ -794,10 +805,13 @@ pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
                 }
             }
             let places = &places[..places.len().min(MAX_PLACES)];
+            if stopped() {
+                return Err(FIND_STOPPED.into());
+            }
             if algorithm.is_crc() {
-                found.extend(find_crc(copies, algorithm, order, places));
+                found.extend(find_crc(copies, algorithm, order, places, stop));
             } else if !algorithm.is_xor() {
-                found.extend(find_sum(copies, algorithm, order, places));
+                found.extend(find_sum(copies, algorithm, order, places, stop));
             }
         }
     }
@@ -808,7 +822,7 @@ pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
         .filter(|f| evidence(copies, &f.checksum) >= 2)
         .map(|f| f.checksum.at)
         .collect();
-    let mut shared = solve::Shared::new(copies);
+    let mut shared = solve::Shared::new(copies, stop);
     let mut loose = Vec::new();
     let mut flooded = false;
     // How many bytes up to each position differ between the copies.
@@ -860,13 +874,23 @@ pub fn find(copies: &[&[u8]]) -> Result<Findings, String> {
         places[..places.len().min(MAX_PLACES)].to_vec()
     };
     let skip = |at: usize| settled.contains(&(at as u64));
+    if stopped() {
+        return Err(FIND_STOPPED.into());
+    }
     thin(&mut loose);
     for stride in solve::strides(size, &loose) {
-        let mut more = solve::find_folded(copies, stride, &changed, &skip, &mut budget, &mut cut);
+        if stopped() {
+            return Err(FIND_STOPPED.into());
+        }
+        let mut more =
+            solve::find_folded(copies, stride, &changed, &skip, &mut budget, &mut cut, stop);
         thin(&mut more);
         found.extend(more);
     }
     found.extend(loose);
+    if stopped() {
+        return Err(FIND_STOPPED.into());
+    }
     if flooded {
         findings.limits.push(
             "These copies fit a very large number of possible rules, so only some were looked \
@@ -1012,6 +1036,7 @@ fn find_sum(
     algorithm: Algorithm,
     order: ByteOrder,
     places: &[usize],
+    stop: &AtomicBool,
 ) -> Vec<FoundChecksum> {
     let size = copies[0].len();
     let word_size = algorithm.word();
@@ -1085,6 +1110,9 @@ fn find_sum(
     };
     let mut out = Vec::new();
     for &at in places {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         let place = at..at + width;
         let stored_in: Vec<u64> = copies
             .iter()
@@ -1112,7 +1140,8 @@ fn find_sum(
                     finish.apply(totals.value(algorithm, covered, zero), mask) == *stored
                 })
             };
-            let mut tried: Vec<(Form, Vec<usize>, Box<dyn Fn(usize) -> Hit>)> = Vec::new();
+            type Solver = Box<dyn Fn(usize) -> Hit>;
+            let mut tried: Vec<(Form, Vec<usize>, Solver)> = Vec::new();
             // Before: [s, at).
             if at.is_multiple_of(word_size) && at >= MIN_COVERED {
                 let starts: Vec<usize> = if free_ranges {
@@ -1303,6 +1332,7 @@ fn find_crc(
     algorithm: Algorithm,
     order: ByteOrder,
     places: &[usize],
+    stop: &AtomicBool,
 ) -> Vec<FoundChecksum> {
     let size = copies[0].len();
     let width = algorithm.width();
@@ -1312,6 +1342,9 @@ fn find_crc(
     // Exact CRCs of what follows are costly: only for the first places.
     let mut after_tries = 512usize;
     for &at in places {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         for finish in [Finish::None, Finish::Invert] {
             let stored = word(&copies[0][at..at + width], order);
             let mut layouts = Vec::new();
