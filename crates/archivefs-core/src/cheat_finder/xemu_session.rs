@@ -494,6 +494,8 @@ impl StandaloneEmulator for XemuEmulator {
         let app = FlatpakApp {
             flatpak: flatpak.flatpak.clone(),
             user_dir: flatpak.user_dir.clone(),
+            // EmuWiz reads the per-user installation's commit (`installed_flatpak_commit`).
+            system: false,
             app_id: APP_ID.into(),
             commit: Some(flatpak.commit.clone()),
             read_write: vec![scratch.to_path_buf()],
@@ -632,6 +634,8 @@ impl XemuEmulator {
             session_file: merged,
             original: players.clone(),
             label: DISK_LABEL.into(),
+            // Set at close; an emulator's own list says `false`.
+            left_by_itself: false,
         }))
     }
 }

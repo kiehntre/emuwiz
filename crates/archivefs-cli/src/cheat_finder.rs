@@ -573,9 +573,8 @@ pub fn run(args: Vec<String>) -> Outcome {
         );
         return match run {
             Ok(mut run) => {
-                match run.session().emulator().check_outcome.take() {
-                    Some(Ok(said) | Err(said)) => say(&said),
-                    None => {}
+                if let Some(Ok(said) | Err(said)) = run.session().emulator().check_outcome.take() {
+                    say(&said);
                 }
                 drive(run, mode, commands, json)
             }

@@ -82,7 +82,7 @@ pub fn xbox(path: &Path) -> Result<DiscKey, String> {
 pub fn xbox_from_executable(xbe: &[u8]) -> Result<DiscKey, String> {
     let unreadable = || "the game's executable header could not be read".to_string();
     let headers = le32(xbe, XBE_SIZE_OF_HEADERS).ok_or_else(unreadable)? as usize;
-    if headers < XBE_SIZE_OF_HEADERS + 4 || headers > EXECUTABLE_BUDGET || headers > xbe.len() {
+    if !(XBE_SIZE_OF_HEADERS + 4..=EXECUTABLE_BUDGET).contains(&headers) || headers > xbe.len() {
         return Err(unreadable());
     }
     let cert_at = xbe_certificate_file_offset(xbe)
@@ -162,7 +162,7 @@ pub fn xbox360_from_executable(xex: &[u8]) -> Result<DiscKey, String> {
     let unreadable = || "the game's executable header could not be read".to_string();
     let parsed = parse_xex2_header(xex).ok_or_else(unreadable)?;
     let header = be32(xex, XEX_HEADER_SIZE).ok_or_else(unreadable)? as usize;
-    if header < XEX_TABLE || header > EXECUTABLE_BUDGET || header > xex.len() {
+    if !(XEX_TABLE..=EXECUTABLE_BUDGET).contains(&header) || header > xex.len() {
         return Err(unreadable());
     }
     let count = be32(xex, XEX_HEADER_COUNT).ok_or_else(unreadable)? as usize;
