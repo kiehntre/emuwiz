@@ -2157,7 +2157,8 @@ mod tests {
         fs::write(&source, b"first").unwrap();
         let first = create_snapshot(&request(&source, &dir.path().join("snapshots"))).unwrap();
         fs::write(&source, b"second").unwrap();
-        let second = create_snapshot(&request(&source, &dir.path().join("snapshots"))).unwrap();
+        // Its own folder: snapshot ids are per folder.
+        let second = create_snapshot(&request(&source, &dir.path().join("snapshots-2"))).unwrap();
         fs::write(&source, b"played").unwrap();
         let restore = |snapshot: &SaveSnapshot, now: u64| {
             let binding = SaveTargetBinding::from_snapshot(snapshot);
