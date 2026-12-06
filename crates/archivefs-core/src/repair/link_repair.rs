@@ -956,7 +956,7 @@ pub fn link_repair_records(journal_dir: &Path) -> Vec<LinkRepairRecord> {
             })
         })
         .collect();
-    records.sort_by(|a, b| b.started_unix.cmp(&a.started_unix));
+    records.sort_by_key(|record| std::cmp::Reverse(record.started_unix));
     records
 }
 
