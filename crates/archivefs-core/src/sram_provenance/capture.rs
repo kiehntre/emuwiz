@@ -143,13 +143,13 @@ fn private_rw(path: &Path) -> Result<File, String> {
     }
     Ok(f)
 }
-struct Lock(File);
+pub(super) struct Lock(File);
 impl Drop for Lock {
     fn drop(&mut self) {
         let _ = flock(&self.0, libc::LOCK_UN);
     }
 }
-fn lock(root: &Path) -> Result<Lock, String> {
+pub(super) fn lock(root: &Path) -> Result<Lock, String> {
     let f = private_rw(&root.join("coordination.lock"))?;
     flock(&f, libc::LOCK_EX)?;
     Ok(Lock(f))
@@ -189,6 +189,12 @@ struct Prepared {
     eligible: BTreeMap<PathBuf, SramOrigin>,
     /// Every save path any origin record names, for any game.
     claimed: BTreeSet<PathBuf>,
+    /// Those a record names for a game other than this one.
+    other_games: BTreeSet<PathBuf>,
+    /// Saves with a record under exactly this session's context.
+    same_context: BTreeSet<PathBuf>,
+    /// Saves with a record that differs from this session's context.
+    recorded_differently: BTreeSet<PathBuf>,
     _scratch: tempfile::TempDir,
     library: PathBuf,
     /// Set for an attested Play with cheats run.
@@ -207,6 +213,15 @@ struct Prepared {
     /// The HOME the launched RetroArch inherits, against which RetroArch
     /// writes `~/` paths when it saves its settings on exit.
     launch_home: Option<PathBuf>,
+    /// The selected installation's own settings values, measured or sealed
+    /// at launch, which the end-of-session comparison uses unchanged.
+    defaults: Option<super::settings_check::Defaults>,
+    /// The launch's own kind of core, which the scope is found for again
+    /// at the end.
+    core_stem: String,
+    /// The core path RetroArch was given; at the end it must still be the
+    /// recorded core file (a link not pointed elsewhere meanwhile).
+    core_link: PathBuf,
 }
 impl Prepared {
     fn new(
@@ -222,30 +237,22 @@ impl Prepared {
                 "Existing dynamic-loader overrides prevent trusted SRAM observation".into(),
             );
         }
-        let scope = discover_scope(command.selection.profile)?;
+        // A launch may measure the installation's own settings values.
+        let (scope, defaults) = discover_scope(
+            command.selection.profile,
+            Some(&command.selection.core_stem),
+            true,
+        )?;
         let launch_config = launch_settings(&command.arguments, &scope, cheats)?;
-        let report = crate::game_identity::inspect_library_game_identity(
-            &command.selection.content_path,
-            Some(&command.selection.platform_id),
-        );
-        let game = report
-            .evidence
-            .iter()
-            .find(|e| {
-                e.kind == crate::game_identity::IdentityKind::LooseRomSha256
-                    && e.status == crate::game_identity::IdentityStatus::Verified
-            })
-            .ok_or("Fresh verified cartridge bytes unavailable")?
-            .clone();
-        let (cartridge, rom) = object(&command.selection.content_path)?;
-        if Some(&cartridge.sha256) != game.value.as_ref() {
-            return Err("Cartridge changed during observation preparation".into());
-        }
+        let (cartridge, container, game, rom) = cartridge_of(
+            &command.selection,
+            crate::game_identity::inspect_library_game_identity,
+        )?;
         if cheats.is_some_and(|a| !a.game_sha256.eq_ignore_ascii_case(&cartridge.sha256)) {
             return Err("The cheat run's attestation names another game".into());
         }
         let (executable, exe) = object(&command.executable)?;
-        let (core, library_file) = object(&command.selection.core_library)?;
+        let (core, library_file) = object(&real_core(&command.selection.core_library)?)?;
         if scope.selected_executable != executable.path || scope.selected_core != core.path {
             return Err(
                 "Selected native installation/core changed during capture preparation".into(),
@@ -253,28 +260,69 @@ impl Prepared {
         }
         let ctx = Context {
             cartridge,
+            container,
             cartridge_identity: game,
             executable,
             core,
             scope,
         };
         let store = store::Store::open(&catalogue_root()?, true)?;
+        // Existing records made with this exact settings file can be
+        // compared by what it says about saves from now on (S4 migration).
+        store.remember_settings(&ctx.scope)?;
         let session = store::session_id()?;
         let lease = Lease::register(&store.root, &session)?;
         let before = baseline(&ctx.scope.saves)?;
         let mut eligible = BTreeMap::new();
         let mut claims: BTreeMap<PathBuf, Context> = BTreeMap::new();
+        // Saves with a record under exactly this context, whatever their
+        // bytes are now; and saves whose record differs from this context
+        // in any detail, the exact settings file included.
+        let mut same_context = BTreeSet::new();
+        let mut recorded_differently = BTreeSet::new();
+        let put_back = PutBack::recorded();
         for receipt in store.receipts()? {
-            for origin in receipt.origins {
+            for mut origin in receipt.origins {
+                if origin.context == ctx {
+                    same_context.insert(origin.artifact.path.clone());
+                }
+                if !strictly_same(&origin.context, &ctx) {
+                    recorded_differently.insert(origin.artifact.path.clone());
+                }
                 if let Some(previous) =
                     claims.insert(origin.artifact.path.clone(), origin.context.clone())
-                    && previous != origin.context
+                    && previous.cartridge.sha256 != origin.context.cartridge.sha256
                 {
                     return Err("Conflicting historical artifact ownership".into());
                 }
-                if origin.context == ctx && current(&origin.artifact).is_ok() {
+                // The recorded bytes, also when put back by a restore or
+                // its Undo as a new file (see `as_now`).
+                if origin.context == ctx
+                    && origin.state == OriginState::Associated
+                    && !eligible.contains_key(&origin.artifact.path)
+                    && let Ok(now) = as_now(&origin.artifact, &put_back)
+                {
+                    origin.artifact = now;
                     eligible.insert(origin.artifact.path.clone(), origin);
                 }
+            }
+        }
+        // A save the person confirmed as this game's (never withdrawn) may
+        // be read like a recorded one, while everything is still as sealed.
+        for adopted in adopt::live(&store)? {
+            if let Some(previous) =
+                claims.insert(adopted.artifact.path.clone(), adopted.context.clone())
+                && previous.cartridge.sha256 != adopted.context.cartridge.sha256
+            {
+                return Err("Conflicting historical artifact ownership".into());
+            }
+            if adopted.context == ctx
+                && !eligible.contains_key(&adopted.artifact.path)
+                && let Ok(now) = as_now(&adopted.artifact, &put_back)
+            {
+                let mut origin = adopted.origin();
+                origin.artifact = now;
+                eligible.insert(origin.artifact.path.clone(), origin);
             }
         }
         let scratch = tempfile::Builder::new()
@@ -334,11 +382,21 @@ impl Prepared {
             launch_file,
             launch_bytes,
             launch_home,
+            defaults,
+            core_stem: command.selection.core_stem.clone(),
+            core_link: command.selection.core_library.clone(),
             store,
             session,
             lease,
             before,
+            other_games: claims
+                .iter()
+                .filter(|(_, context)| context.cartridge.sha256 != ctx.cartridge.sha256)
+                .map(|(path, _)| path.clone())
+                .collect(),
             claimed: claims.into_keys().collect(),
+            same_context,
+            recorded_differently,
             eligible,
             _scratch: scratch,
             library,
@@ -348,6 +406,7 @@ impl Prepared {
     fn finish(self, report: &ProcessExitReport, transcript: Result<protocol::Transcript, String>) {
         let mut reason = None;
         let mut origins = Vec::new();
+        let mut candidates = Vec::new();
         let coordination = lock(&self.lease.root);
         let result = (|| -> Result<(), String> {
             if self.store.root.join("coordination-uncertain").exists() {
@@ -365,20 +424,36 @@ impl Prepared {
             if !self.lease.untainted() {
                 return Err("Concurrent Blue emulator sessions; no new provenance".into());
             }
-            current(&self.ctx.cartridge)?;
+            current_game(self.ctx.game_file())?;
             current(&self.ctx.core)?;
+            if real_core(&self.core_link)? != self.ctx.core.path {
+                return Err("The selected core now names another file; no association".into());
+            }
             current(&self.ctx.executable)?;
-            current(&self.ctx.scope.configuration)?;
+            // A cheat session reads a composed file, and the person's own
+            // settings file must not change at all meanwhile. Plain Play
+            // reads the person's own file, which RetroArch may rewrite on
+            // exit: the scope found at the end (below) must still say the
+            // same about everything that decides save provenance.
+            if self.cheats.is_some() {
+                current(&self.ctx.scope.configuration)?;
+            }
             unchanged_since_launch(
                 &self.launch_file,
                 &self.launch_config,
                 &self.launch_bytes,
                 self.launch_home.as_deref(),
+                self.defaults.as_ref(),
             )?;
-            if discover_scope(crate::emulator_environment::retroarch::ProfileRef {
-                profile_kind: ProfileKind::Native,
-                scope: crate::emulator_environment::retroarch::ProfileScope::User,
-            })? != self.ctx.scope
+            if discover_scope(
+                crate::emulator_environment::retroarch::ProfileRef {
+                    profile_kind: ProfileKind::Native,
+                    scope: crate::emulator_environment::retroarch::ProfileScope::User,
+                },
+                Some(&self.core_stem),
+                false,
+            )?
+            .0 != self.ctx.scope
             {
                 return Err("Selected save configuration scope changed".into());
             }
@@ -389,8 +464,27 @@ impl Prepared {
             }
             let t = transcript?;
             if !t.complete() {
-                if made_before_tracking(&t, &self.claimed) {
-                    return Err(super::SAVE_MADE_BEFORE_TRACKING.into());
+                let lapsed =
+                    tracking_lapsed(&t, &self.claimed, &self.other_games, &self.same_context);
+                if lapsed || made_before_tracking(&t, &self.claimed) {
+                    // What each such save is now, sealed for the person to
+                    // confirm later (see `adopt`): what the game wrote, as
+                    // observed, or the file it read and left.
+                    for path in t.unrecorded() {
+                        let seen = match t.artifacts.get(path) {
+                            Some(written) => current(written).map(|()| written.clone()),
+                            None => object(path).map(|(o, _)| o),
+                        };
+                        if let Ok(seen) = seen {
+                            candidates.push(seen);
+                        }
+                    }
+                    return Err(if lapsed {
+                        super::SAVE_TRACKING_LAPSED
+                    } else {
+                        super::SAVE_MADE_BEFORE_TRACKING
+                    }
+                    .into());
                 }
                 return Err(t.reason.clone().unwrap_or_else(|| {
                     if t.unrecorded().is_empty() {
@@ -407,7 +501,42 @@ impl Prepared {
                     continue;
                 }
                 current(&artifact)?;
-                origins.push(SramOrigin{state:OriginState::Associated,session:self.session.clone(),context:self.ctx.clone(),artifact,explanation:if self.cheats.is_some(){"Blue observed this verified cartridge's SRAM being written to this file during Play with cheats, after the save was backed up. These exact bytes are linked to that session and were made with cheats. Restore and save-state compatibility require separate checks."}else{"Blue observed this verified cartridge's SRAM being written to this file. These exact bytes are linked to that session. Restore and save-state compatibility require separate checks."}.into(),made_with_cheats:self.cheats.is_some()});
+                // What was read at the start may rest on a confirmation; it
+                // counts only if that confirmation still stands now.
+                let continues = self
+                    .eligible
+                    .get(&artifact.path)
+                    .and_then(|e| e.confirmation())
+                    .map(str::to_owned);
+                if let Some(id) = &continues
+                    && !adopt::standing(&self.store)?.contains(id)
+                {
+                    return Err(
+                        "The confirmation this save rested on was taken back during the session"
+                            .into(),
+                    );
+                }
+                let explanation = match (self.cheats.is_some(), continues.is_some()) {
+                    (true, _) => {
+                        "Blue observed this verified cartridge's SRAM being written to this file during Play with cheats, after the save was backed up. These exact bytes are linked to that session and were made with cheats. Restore and save-state compatibility require separate checks."
+                    }
+                    (false, true) => {
+                        "Blue observed this verified cartridge's SRAM being written to this file, continuing a save you confirmed as this game's. What was observed starts at your confirmation, not before it. Restore and save-state compatibility require separate checks."
+                    }
+                    (false, false) => {
+                        "Blue observed this verified cartridge's SRAM being written to this file. These exact bytes are linked to that session. Restore and save-state compatibility require separate checks."
+                    }
+                };
+                origins.push(SramOrigin {
+                    state: OriginState::Associated,
+                    session: self.session.clone(),
+                    context: self.ctx.clone(),
+                    explanation: explanation.into(),
+                    made_with_cheats: self.cheats.is_some(),
+                    adopted: None,
+                    continues_adopted: continues,
+                    artifact,
+                });
             }
             if origins.is_empty() {
                 return Err(
@@ -430,12 +559,25 @@ impl Prepared {
             origins,
             reason,
         };
+        // A save recorded before under a context that differs in any
+        // detail is recorded again as the later kind (see `store::LATER`).
+        let kind = if receipt
+            .origins
+            .iter()
+            .any(|o| self.recorded_differently.contains(&o.artifact.path))
+        {
+            store::LATER
+        } else {
+            "json"
+        };
         if self
             .store
-            .publish(&format!("{}.json", self.session), &receipt)
+            .publish(&format!("{}.{kind}", self.session), &receipt)
             .is_ok()
         {
             let _ = fs::remove_file(self.store.root.join(format!("{}.pending", self.session)));
+            // Best effort: without it the save simply cannot be confirmed.
+            let _ = adopt::publish_candidate(&self.store, &self.session, &self.ctx, candidates);
         }
         REVISION.fetch_add(1, Ordering::Release);
     }
@@ -510,7 +652,7 @@ pub(super) fn read_held(file: &File, proved: &Object) -> Result<Vec<u8>, String>
 
 /// From the start of a held file, at most `limit + 1` bytes, so a file
 /// longer than `limit` is seen as longer.
-fn read_up_to(file: &File, limit: u64) -> Result<Vec<u8>, String> {
+pub(super) fn read_up_to(file: &File, limit: u64) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::FileExt;
     let want = limit as usize + 1;
     let mut bytes = Vec::new();
@@ -532,11 +674,14 @@ fn read_up_to(file: &File, limit: u64) -> Result<Vec<u8>, String> {
 /// proof, still have exactly the proved bytes, or (owner 2026-12-03, Option
 /// B) RetroArch's own save-on-exit rewrite left every provenance-critical
 /// setting with the same meaning (see `settings_check`).
+/// `defaults` are the selected installation's own settings values, as
+/// known at launch (see `defaults_probe`).
 pub(super) fn unchanged_since_launch(
     file: &File,
     proved: &Object,
     launch: &[u8],
     home: Option<&Path>,
+    defaults: Option<&super::settings_check::Defaults>,
 ) -> Result<(), String> {
     // The whole file as it is now, not just the proved length: RetroArch's
     // rewrite may be longer, and nothing past the old length may go unread.
@@ -549,7 +694,7 @@ pub(super) fn unchanged_since_launch(
     if sha(&now) == proved.sha256 {
         return Ok(());
     }
-    super::settings_check::equivalent(launch, &now, home).map_err(|why| {
+    super::settings_check::equivalent(launch, &now, home, defaults).map_err(|why| {
         format!("Launch settings changed during the session ({why}); no new provenance")
     })
 }
@@ -698,6 +843,28 @@ pub(super) fn made_before_tracking(t: &protocol::Transcript, claimed: &BTreeSet<
         && t.unrecorded().iter().all(|p| !claimed.contains(p))
 }
 
+/// S4 (owner 2026-12-04): the only thing wrong was that the game read saves
+/// recorded for this same game (and for no other) whose records are no
+/// longer current: a setting that decides save provenance, the core or
+/// RetroArch changed since. Tracking lapsed; the person can confirm the save
+/// to track it again (see `adopt`). A save recorded for another game, or
+/// any other problem in the session, is not this.
+pub(super) fn tracking_lapsed(
+    t: &protocol::Transcript,
+    claimed: &BTreeSet<PathBuf>,
+    other_games: &BTreeSet<PathBuf>,
+    same_context: &BTreeSet<PathBuf>,
+) -> bool {
+    !t.unrecorded().is_empty()
+        && t.complete_but_unrecorded()
+        && t.unrecorded().iter().any(|p| claimed.contains(p))
+        && t.unrecorded().iter().all(|p| !other_games.contains(p))
+        // A save recorded under these very settings, core and RetroArch
+        // whose bytes are no longer the recorded ones was changed by
+        // something else: that stays a failure, not a lapse.
+        && t.unrecorded().iter().all(|p| !same_context.contains(p))
+}
+
 /// Why a finished session recorded no origin. For Play with cheats it says
 /// that tracking could not be verified; the reason is kept in the session's
 /// receipt, which the Saves page lists as a warning for as long as it exists.
@@ -732,6 +899,84 @@ pub(super) fn cheat_tracking(
 /// Why observation does not apply to a launch at all, as opposed to failing.
 const UNSUPPORTED_LAUNCH: &str = "Automatic SRAM observation is not supported for this launch";
 
+/// The game a launch plays, as tracking records it: the verified bytes of
+/// the file tracking identifies ([`game_source`]): the file's own, or (S6)
+/// the one ROM's inside a ZIP, with the ZIP as `container`. Also the file,
+/// held open for the session. `inspect` is the catalogue's identity check.
+pub(super) fn cartridge_of(
+    selection: &crate::launch::RetroArchCommandSelection,
+    inspect: impl Fn(&Path, Option<&str>) -> crate::game_identity::GameIdentityReport,
+) -> Result<
+    (
+        Object,
+        Option<Object>,
+        crate::game_identity::IdentityEvidence,
+        File,
+    ),
+    String,
+> {
+    let game_path = game_source(selection);
+    // A game reached through a library link is identified through the
+    // library's own link roots (AUTODAT's scan_links), which this build
+    // does not have yet: until then it is not tracked, and says so.
+    if fs::symlink_metadata(game_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("Games reached through a library link are not tracked yet".into());
+    }
+    let report = inspect(game_path, Some(&selection.platform_id));
+    let game = report
+        .evidence
+        .iter()
+        .find(|e| {
+            e.kind == crate::game_identity::IdentityKind::LooseRomSha256
+                && e.status == crate::game_identity::IdentityStatus::Verified
+        })
+        .ok_or("Fresh verified cartridge bytes unavailable")?
+        .clone();
+    let (file, rom) = game_object(game_path)?;
+    // The verified bytes are the file's own, or (S6) those of the one
+    // ROM inside a ZIP, which RetroArch (or EmuWiz's per-launch copy)
+    // hands to the core.
+    let (cartridge, container) = match game.value.as_ref() {
+        Some(verified) if *verified == file.sha256 => (file, None),
+        Some(verified)
+            if report.format
+                == crate::game_identity::IdentityImageFormat::ZipContainingCartridgeRom
+                && game.provenance.member_path.is_some() =>
+        {
+            (
+                Object {
+                    sha256: verified.clone(),
+                    ..file.clone()
+                },
+                Some(file),
+            )
+        }
+        _ => return Err("Cartridge changed during observation preparation".into()),
+    };
+    // Played from EmuWiz's per-launch copy: RetroArch plays the copy, so its
+    // bytes must be the verified ROM's, or the save would be recorded against
+    // a game that was not played (a ZIP replaced after staging).
+    if game_path != selection.content_path.as_path() {
+        let (played, _) = object(&selection.content_path)?;
+        if !played.sha256.eq_ignore_ascii_case(&cartridge.sha256) {
+            return Err("The game copy RetroArch plays is not the verified game".into());
+        }
+    }
+    Ok((cartridge, container, game, rom))
+}
+
+/// The game file tracking identifies: the library's ZIP when RetroArch is
+/// given EmuWiz's per-launch copy of its one ROM (a new temporary path every
+/// launch, removed at exit, so a record bound to it could never be matched
+/// again: C2 acceptance 2026-12-06, every zipped NES game), else the file
+/// RetroArch is given. Only a copy inside EmuWiz's own staging folder counts.
+pub(super) fn game_source(selection: &crate::launch::RetroArchCommandSelection) -> &Path {
+    match &selection.staged_from {
+        Some(zip) if crate::zip_cartridge_stage::is_staged_copy(&selection.content_path) => zip,
+        _ => &selection.content_path,
+    }
+}
+
 /// Whether save observation exists for this launch at all (owner scope):
 /// see [`observation_applies`]. Everything else is unsupported, not failed.
 #[must_use]
@@ -740,13 +985,36 @@ pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
         && observation_applies(
             command.selection.profile.profile_kind,
             command.selection.profile.scope,
-            &command.selection.core_stem,
+            &core_identity(
+                &command.selection.core_library,
+                &command.selection.core_stem,
+            ),
             &command.selection.platform_id,
         )
 }
 
-/// Native RetroArch in the person's own profile, the Gambatte core, and an
-/// original Game Boy or Game Boy Color game: the only launches observed.
+/// The RetroArch cores whose battery save EmuWiz tracks, each with the
+/// systems it is tracked for (S6, owner 2026-12-04). All of them save one
+/// whole file through libretro's SAVE_RAM, which is what the observer
+/// watches. A row is listed only once a real RetroArch session with that
+/// core has passed acceptance: in-game progress saved, tracked, restored and
+/// loaded again (owner 2026-12-06).
+///
+/// A core is named by its real file ([`super::core_identity`]): a
+/// `nestopia_libretro.so` that links to Mesen is tracked as `mesen`.
+pub(super) const TRACKED: &[(&str, &[&str])] = &[
+    ("gambatte", &["Game Boy", "Game Boy Color"]),
+    // CANDIDATES for the acceptance build only; each row stays only if its
+    // real run passes.
+    ("nestopia", &["NES"]),
+    ("mesen", &["NES"]),
+    ("snes9x", &["SNES"]),
+    ("mgba", &["Game Boy Advance"]),
+    ("genesis_plus_gx", &["MegaDrive"]),
+];
+
+/// Native RetroArch in the person's own profile, with a core and system
+/// listed in [`TRACKED`]: the only launches observed.
 #[must_use]
 pub(super) fn observation_applies(
     kind: ProfileKind,
@@ -756,8 +1024,9 @@ pub(super) fn observation_applies(
 ) -> bool {
     kind == ProfileKind::Native
         && scope == crate::emulator_environment::retroarch::ProfileScope::User
-        && core_stem == "gambatte"
-        && matches!(platform_id, "Game Boy" | "Game Boy Color")
+        && TRACKED
+            .iter()
+            .any(|(core, platforms)| *core == core_stem && platforms.contains(&platform_id))
 }
 
 /// A Play with cheats launch's tracking outcome when it cannot be observed:

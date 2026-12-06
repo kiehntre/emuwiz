@@ -278,6 +278,7 @@ mod tests {
         app.saves_states.single_file.dirs_for_tests(Some(Dirs {
             backup_root: dir.path().join("backups"),
             receipt_root: dir.path().join("receipts"),
+            record_root: dir.path().join("records"),
         }));
         app.saves_states
             .history_restores

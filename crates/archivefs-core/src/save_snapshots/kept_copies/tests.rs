@@ -1261,3 +1261,248 @@ fn nothing_is_copied_while_the_game_runs() {
     assert!(to_restore(&g.folders, &backup, &watch).is_err());
     assert_eq!(watch.copied_first.get(), Some(false));
 }
+
+/// Acceptance with the installed FS-UAE (owner 2026-12-05, process identity):
+/// while a real FS-UAE runs, with the kept disk in a drive or not, Backup and
+/// Restore of that kept disk are refused and the disk is unchanged; once
+/// FS-UAE has closed, Restore and Undo work normally. Uses the production
+/// process scan. Run by name with `--ignored` inside a scratch sandbox with
+/// a display; it starts FS-UAE.
+#[test]
+#[ignore = "starts the installed FS-UAE; run by hand in a scratch sandbox"]
+fn kept_disk_restore_waits_for_a_real_fs_uae_to_close() {
+    use crate::memory_card_inventory::restore_guard::ProcScanQuiescence;
+    let real = ProcScanQuiescence::new();
+    for inserted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let folders = Folders {
+            copies: data.join("game-working"),
+            snapshots: data.join("snapshots"),
+            journals: data.join("kept-copy-restores"),
+            status: data.join("kept-copy-backups"),
+            destination: None,
+            automatic: true,
+            keep: 3,
+        };
+        fs::create_dir_all(&data).unwrap();
+        let game = dir.path().join("Game.adf");
+        fs::write(&game, vec![0_u8; 901_120]).unwrap();
+        let copy = play(&folders, &game).unwrap();
+        let mut good = vec![0_u8; 901_120];
+        good[..13].copy_from_slice(b"good progress");
+        fs::write(&copy, &good).unwrap();
+        let folder = copy.parent().unwrap().to_path_buf();
+        let backup = back_up(&folders, &folder, &real).unwrap().snapshot;
+        let mut later = good.clone();
+        later[..14].copy_from_slice(b"later progress");
+        fs::write(&copy, &later).unwrap();
+
+        // Another system's kept disk, which FS-UAE cannot have in a drive.
+        let other = dir.path().join("Other.d64");
+        fs::write(&other, vec![1_u8; 174_848]).unwrap();
+        let other = play(&folders, &other).unwrap();
+        fs::write(&other, vec![2_u8; 174_848]).unwrap();
+        let other = other.parent().unwrap().to_path_buf();
+
+        let mut command = std::process::Command::new("fs-uae");
+        command
+            .arg("--fullscreen=0")
+            .arg("--writable_floppy_images=1");
+        if inserted {
+            command.arg(format!("--floppy_drive_0={}", copy.display()));
+        }
+        let log = fs::File::create(dir.path().join("fs-uae.log")).unwrap();
+        let mut emulator = command
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("fs-uae starts");
+        std::thread::sleep(Duration::from_secs(10));
+        assert!(emulator.try_wait().unwrap().is_none(), "FS-UAE is running");
+        let while_running = back_up(&folders, &folder, &real).map(|_| ());
+        let offered = preview(&folders, &backup, &real).is_ok_and(|p| p.ready());
+        println!(
+            "inserted={inserted}: while FS-UAE runs: backup {while_running:?}, restore offered={offered}"
+        );
+        let unchanged = fs::read(&copy).unwrap() == later;
+        let why = in_use_why(&folder, &real);
+        let unrelated = back_up(&folders, &other, &real).map(|_| ());
+        println!(
+            "inserted={inserted}: said: {why:?}; unrelated Commodore disk backup {unrelated:?}"
+        );
+        emulator.kill().unwrap();
+        emulator.wait().unwrap();
+        assert!(
+            while_running.is_err(),
+            "inserted={inserted}: backup refused"
+        );
+        assert!(!offered, "inserted={inserted}: restore refused");
+        assert!(unchanged, "inserted={inserted}: the kept disk is unchanged");
+        assert!(why.is_some(), "inserted={inserted}: the player is told why");
+        assert!(unrelated.is_ok(), "inserted={inserted}: {unrelated:?}");
+
+        let ready = preview(&folders, &backup, &real).unwrap();
+        assert!(ready.ready(), "inserted={inserted}: {:?}", ready.refusals);
+        let journal = restore(&folders, &backup, &ready, &real).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), good, "inserted={inserted}");
+        undo(&journal, &real).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), later, "inserted={inserted}");
+        println!("inserted={inserted}: after FS-UAE closed: restore and Undo applied");
+    }
+}
+
+/// Says one emulator runs and every other is closed.
+struct Runs(&'static str);
+impl QuiescenceProvider for Runs {
+    fn observe(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+        if binding.emulator.eq_ignore_ascii_case(self.0) {
+            EmulatorQuiescence::Running
+        } else {
+            EmulatorQuiescence::Closed
+        }
+    }
+}
+
+/// Owner 2026-12-05: a running emulator keeps the kept disks it could be
+/// playing from being backed up or restored, and no others. FS-UAE does not
+/// hold up a Commodore disk nor VICE an Amiga one; a disk whose emulator
+/// cannot be told is still refused; RetroArch, whose game is not known
+/// here, holds up every one. The player is told which emulator and why.
+#[test]
+fn a_running_emulator_keeps_only_the_kept_disks_it_could_be_playing() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let folders = Folders {
+        copies: data.join("game-working"),
+        snapshots: data.join("snapshots"),
+        journals: data.join("kept-copy-restores"),
+        status: data.join("kept-copy-backups"),
+        destination: None,
+        automatic: true,
+        keep: 3,
+    };
+    fs::create_dir_all(&data).unwrap();
+    let kept = |name: &str, byte: u8| {
+        let game = dir.path().join(name);
+        fs::write(&game, vec![byte; 4096]).unwrap();
+        let copy = play(&folders, &game).unwrap();
+        fs::write(&copy, vec![byte + 1; 4096]).unwrap();
+        copy.parent().unwrap().to_path_buf()
+    };
+    let amiga = kept("Amiga Game.adf", 10);
+    let commodore = kept("Commodore Game.d64", 20);
+    let unknown = kept("Other Game.dsk", 30);
+    let free = |folder: &Path, runs: &'static str| {
+        let observer = Runs(runs);
+        let why = in_use_why(folder, &observer);
+        let backed_up = back_up(&folders, folder, &observer).is_ok();
+        assert_eq!(why.is_none(), backed_up, "{runs}: {why:?}");
+        why
+    };
+    // FS-UAE runs: its own kind is protected, the Commodore disk is free.
+    let why = free(&amiga, "fs-uae").expect("the Amiga disk is protected");
+    assert!(
+        why.contains("FS-UAE is running") && why.contains("only FS-UAE plays"),
+        "{why}"
+    );
+    assert_eq!(free(&commodore, "fs-uae"), None);
+    // VICE runs: the other way round.
+    let why = free(&commodore, "VICE").expect("the Commodore disk is protected");
+    assert!(
+        why.contains("VICE is running") && why.contains("only VICE plays"),
+        "{why}"
+    );
+    assert_eq!(free(&amiga, "VICE"), None);
+    // A disk whose emulator cannot be told is refused by either, and says so.
+    for runs in ["fs-uae", "VICE"] {
+        let why = free(&unknown, runs).expect("refused when ownership is not known");
+        assert!(why.contains("cannot tell which emulator"), "{why}");
+    }
+    // RetroArch plays every kind: all are protected, and it is named.
+    for folder in [&amiga, &commodore, &unknown] {
+        let why = free(folder, "RetroArch").expect("protected from RetroArch");
+        assert!(why.contains("RetroArch is running"), "{why}");
+    }
+    // Nothing runs: all free.
+    for folder in [&amiga, &commodore, &unknown] {
+        assert_eq!(free(folder, "nothing"), None);
+    }
+}
+
+/// A stand-in for `/proc` holding these processes (pid, name, command line).
+fn fake_proc(
+    dir: &Path,
+    name: &str,
+    processes: &[(&str, &str, &[u8])],
+) -> crate::memory_card_inventory::restore_guard::ProcScanQuiescence {
+    let root = dir.join(name);
+    fs::create_dir_all(&root).unwrap();
+    for (pid, comm, cmdline) in processes {
+        let base = root.join(pid);
+        fs::create_dir_all(base.join("fd")).unwrap();
+        fs::write(base.join("comm"), format!("{comm}\n")).unwrap();
+        fs::write(base.join("cmdline"), cmdline).unwrap();
+        fs::write(base.join("status"), "State:\tS (sleeping)\n").unwrap();
+    }
+    crate::memory_card_inventory::restore_guard::ProcScanQuiescence::with_root(root)
+}
+
+/// Review of #780: with the production process scan (over a stand-in
+/// `/proc`), an FS-UAE that runs WITHOUT the kept Amiga disk open refuses
+/// its Backup, restore preview, Restore and Undo and leaves it unchanged;
+/// once FS-UAE has gone, each works. A Commodore disk is not held up.
+#[test]
+fn fs_uae_running_without_the_kept_disk_open_still_refuses_until_it_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let folders = Folders {
+        copies: data.join("game-working"),
+        snapshots: data.join("snapshots"),
+        journals: data.join("kept-copy-restores"),
+        status: data.join("kept-copy-backups"),
+        destination: None,
+        automatic: true,
+        keep: 3,
+    };
+    fs::create_dir_all(&data).unwrap();
+    // Each game has its own bytes: kept folders are named by content.
+    let kept = |name: &str| {
+        let game = dir.path().join(name);
+        fs::write(&game, format!("{name} as it came")).unwrap();
+        play(&folders, &game).unwrap()
+    };
+    let amiga = kept("Amiga Game.adf");
+    let commodore = kept("Commodore Game.d64");
+    let folder = amiga.parent().unwrap().to_path_buf();
+    let gone = fake_proc(dir.path(), "gone", &[("30", "bash", b"bash\0")]);
+    let running = fake_proc(
+        dir.path(),
+        "running",
+        &[("31", "fs-uae", b"/usr/bin/fs-uae\0--fullscreen=0\0")],
+    );
+
+    fs::write(&amiga, b"good progress").unwrap();
+    let backup = back_up(&folders, &folder, &gone).unwrap().snapshot;
+    fs::write(&amiga, b"later progress").unwrap();
+
+    // Running, the disk in no drive: nothing is copied or put back.
+    let refused = back_up(&folders, &folder, &running).unwrap_err();
+    assert!(refused.contains("FS-UAE is running"), "{refused}");
+    assert!(!preview(&folders, &backup, &running).is_ok_and(|p| p.ready()));
+    let reviewed = preview(&folders, &backup, &gone).unwrap();
+    assert!(reviewed.ready(), "{:?}", reviewed.refusals);
+    restore(&folders, &backup, &reviewed, &running).unwrap_err();
+    assert_eq!(fs::read(&amiga).unwrap(), b"later progress");
+    // Another system's kept disk is not FS-UAE's to hold.
+    back_up(&folders, commodore.parent().unwrap(), &running).unwrap();
+
+    // Gone: Restore works; Undo is refused while it runs again, then works.
+    let reviewed = preview(&folders, &backup, &gone).unwrap();
+    let journal = restore(&folders, &backup, &reviewed, &gone).unwrap();
+    assert_eq!(fs::read(&amiga).unwrap(), b"good progress");
+    assert!(undo(&journal, &running).is_err());
+    assert_eq!(fs::read(&amiga).unwrap(), b"good progress");
+    undo(&journal, &gone).unwrap();
+    assert_eq!(fs::read(&amiga).unwrap(), b"later progress");
+}
