@@ -34,11 +34,22 @@ impl Controller {
     }
 
     fn start(&mut self, path: PathBuf, whole: bool, ctx: egui::Context) {
+        // Counted against the storage's reader budget; not started while
+        // the storage is not answering (asked again at the next look).
+        let size = if whole {
+            crate::storage_gate::facts_followed(&path).map_or(0, |facts| facts.size)
+        } else {
+            0
+        };
+        let Ok(permit) = crate::storage_gate::permit_for(&path, size) else {
+            return;
+        };
         self.path = Some(path.clone());
         self.context = None;
         let (tx, rx) = mpsc::channel();
         self.receiver = Some((path.clone(), rx));
         std::thread::spawn(move || {
+            let _permit = permit;
             let _ = tx.send(if whole {
                 Context::inspect_whole(path)
             } else {

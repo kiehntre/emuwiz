@@ -1747,7 +1747,11 @@ fn outside_detail(collection: &ExternalCollection, health: &ProbeResult) -> Stri
     } else {
         "Mounted outside EmuWiz."
     };
-    if health.availability.playable() {
+    if health.reader_not_started() {
+        format!(
+            "{mounted} Not checked this time: the check could not be started. Check again in a little while."
+        )
+    } else if health.availability.playable() {
         format!(
             "{mounted} Its folder answered. Each game kept here is still checked when you press Play."
         )
