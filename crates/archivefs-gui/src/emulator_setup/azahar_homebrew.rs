@@ -31,11 +31,17 @@ impl Controller {
     }
 
     fn start(&mut self, path: PathBuf, ctx: egui::Context) {
+        // Counted against the storage's reader budget; not started while
+        // the storage is not answering (asked again at the next look).
+        let Some(permit) = crate::storage_gate::permit(&path) else {
+            return;
+        };
         self.path = Some(path.clone());
         self.context = None;
         let (tx, rx) = mpsc::channel();
         self.receiver = Some((path.clone(), rx));
         std::thread::spawn(move || {
+            let _permit = permit;
             let _ = tx.send(Context::inspect(path));
             crate::emulator_setup::answers::arrived(&ctx);
             ctx.request_repaint();

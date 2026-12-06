@@ -528,6 +528,7 @@ fn discover_source_inner(
     let mut stats = DiscoveryStats::default();
     let mut skip_reasons = SkipReasonCounts::default();
     for item in &items {
+        crate::exit_hold::progress();
         stats.record(item);
         if let Some(reason) = &item.skip_reason {
             skip_reasons.record(reason);
@@ -548,6 +549,7 @@ fn discover_source_inner(
 fn discovery_detail_fingerprint(items: &[GameDiscovery]) -> String {
     let mut hasher = Sha256::new();
     for item in items {
+        crate::exit_hold::progress();
         hasher.update(item.path.to_string_lossy().as_bytes());
         hasher.update([0]);
         hasher.update(
@@ -597,6 +599,7 @@ fn walk_source(
         let entries = std::fs::read_dir(&dir)
             .map_err(|error| DiscoveryError::Io(format!("{}: {error}", dir.display())))?;
         for entry in entries {
+            crate::exit_hold::progress();
             let entry =
                 entry.map_err(|error| DiscoveryError::Io(format!("{}: {error}", dir.display())))?;
             let path = entry.path();

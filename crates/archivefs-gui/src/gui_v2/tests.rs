@@ -7764,18 +7764,21 @@ fn has(strings: &[String], needle: &str) -> bool {
 fn library_load_failure_is_classified_from_the_schema_error() {
     use super::library_failure::{LibraryLoadFailure, LibraryLoadFailureKind};
     assert_eq!(
-        LibraryLoadFailure::from_error(SCHEMA_ERROR).kind,
+        LibraryLoadFailure::from_parts(SCHEMA_ERROR, false).kind,
         LibraryLoadFailureKind::UpgradeRequired {
             found: 21,
             required: 24
         }
     );
     assert!(matches!(
-        LibraryLoadFailure::from_error("schema version 30 is not the required current version 24")
-            .kind,
+        LibraryLoadFailure::from_parts(
+            "schema version 30 is not the required current version 24",
+            false
+        )
+        .kind,
         LibraryLoadFailureKind::NewerThanThisBuild { .. }
     ));
-    let other = LibraryLoadFailure::from_error("disk I/O error");
+    let other = LibraryLoadFailure::from_parts("disk I/O error", false);
     assert_eq!(other.kind, LibraryLoadFailureKind::Other);
     assert_eq!(other.technical, "disk I/O error");
 }

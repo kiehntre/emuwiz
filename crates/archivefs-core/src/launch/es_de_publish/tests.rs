@@ -2238,12 +2238,12 @@ fn the_mount_table_reader_fails_closed_and_reads_escaped_paths() {
     assert!(mounted_as_configured_in(
         &below,
         Some(mounted),
-        &[target.clone()]
+        std::slice::from_ref(&target)
     ));
     assert!(!mounted_as_configured_in(
         &below,
         Some(""),
-        &[target.clone()]
+        std::slice::from_ref(&target)
     ));
     assert!(
         !mounted_as_configured_in(&target, None, &[]),
