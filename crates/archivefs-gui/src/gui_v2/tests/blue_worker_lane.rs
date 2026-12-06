@@ -125,7 +125,14 @@ fn recovery_classification_names_only_undo_and_recovery() {
         }
         .is_recovery()
     );
-    assert!(!Command::Load { scan: false }.is_recovery());
+    assert!(
+        !Command::Load {
+            scan: false,
+            cancel: Default::default(),
+            resume: None,
+        }
+        .is_recovery()
+    );
     assert!(!Command::LoadRepairHistory.is_recovery());
     assert!(
         !Command::CanonicalOrganisation {

@@ -72,6 +72,7 @@ impl Lib {
             candidates: &candidates,
             generation: 1,
             unknown_folder: None,
+            preferred_folders: None,
             link_target_roots: None,
         })
     }
@@ -1159,6 +1160,7 @@ fn catalogue_and_revalidate_phase_profile() {
                 candidates: std::slice::from_ref(&candidate),
                 generation: 1,
                 unknown_folder: None,
+                preferred_folders: None,
                 link_target_roots: None,
             });
         }
@@ -1299,6 +1301,7 @@ fn core_pipeline_benchmark() {
             candidates: &candidates,
             generation: 1,
             unknown_folder: None,
+            preferred_folders: None,
             link_target_roots: None,
         });
         let planning = t.elapsed();

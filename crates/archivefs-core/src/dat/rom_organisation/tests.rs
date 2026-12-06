@@ -86,6 +86,7 @@ fn plan_for(
         candidates,
         generation,
         unknown_folder: None,
+        preferred_folders: None,
         link_target_roots: None,
     })
 }
@@ -103,6 +104,7 @@ fn plan_with_link_roots(
         candidates,
         generation: 1,
         unknown_folder: None,
+        preferred_folders: None,
         link_target_roots: Some(roots),
     })
 }
@@ -1814,6 +1816,7 @@ fn games_only_organisation_blocks_unknown_without_mutation() {
         candidates: &[candidate],
         generation: 1,
         unknown_folder: None,
+        preferred_folders: None,
         link_target_roots: None,
     });
     assert_eq!(plan.entries[0].status, OrganisationStatus::Blocked);
@@ -1860,6 +1863,7 @@ fn games_only_organisation_allows_confirmed_game_classes() {
             candidates: &[candidate],
             generation: 1,
             unknown_folder: None,
+            preferred_folders: None,
             link_target_roots: None,
         });
         assert_eq!(plan.entries[0].status, OrganisationStatus::Suggested);
@@ -2034,6 +2038,7 @@ fn the_preview_reports_its_real_phases_and_matches_the_plain_planner() {
         candidates: &candidates,
         generation: 1,
         unknown_folder: None,
+        preferred_folders: None,
         link_target_roots: None,
     };
     let mut seen: Vec<JobProgress> = Vec::new();
@@ -2074,6 +2079,7 @@ fn a_cancelled_preview_yields_no_plan_and_changes_nothing_on_disk() {
         candidates: &candidates,
         generation: 1,
         unknown_folder: None,
+        preferred_folders: None,
         link_target_roots: None,
     };
     let cancel = AtomicBool::new(false);
@@ -2158,6 +2164,7 @@ fn plan_with_unknown(
         candidates,
         generation: 1,
         unknown_folder: unknown,
+        preferred_folders: None,
         link_target_roots: None,
     })
 }
@@ -2573,6 +2580,7 @@ fn relative_absolute_escaping_chained_and_broken_existing_links() {
             candidates: &[fx.candidate(&relative, None)],
             generation: 1,
             unknown_folder: None,
+            preferred_folders: None,
             link_target_roots: roots,
         });
         assert_eq!(
@@ -2718,4 +2726,40 @@ fn a_relative_link_moves_only_when_it_still_reaches_its_game_from_the_new_folder
         std::fs::canonicalize(&moved).unwrap(),
         fx.games.join("game.iso")
     );
+}
+
+/// Backlog O5: the person's own folder choice for a platform is used only
+/// when it is a single plain folder name the scanner reads as that platform.
+#[test]
+fn a_chosen_platform_folder_is_used_only_when_it_reads_as_that_platform() {
+    use crate::dat::rom_organisation::layout_folder_with;
+    use crate::platform::detect::platform_for_folder_name;
+    let dir = tempfile::tempdir().unwrap();
+    let nes = platform_for_folder_name("nes")
+        .expect("nes is a known folder")
+        .id;
+    let snes = platform_for_folder_name("snes")
+        .expect("snes is a known folder")
+        .id;
+    assert_ne!(nes, snes);
+    let canonical = |id: &str| crate::platform::canonical_layout_folder(id).unwrap();
+    let choice =
+        |name: &str| std::collections::BTreeMap::from([(nes.to_string(), name.to_string())]);
+    assert_eq!(
+        layout_folder_with(dir.path(), nes, None).unwrap(),
+        canonical(nes)
+    );
+    assert_eq!(
+        layout_folder_with(dir.path(), nes, Some(&choice("nes"))).unwrap(),
+        "nes"
+    );
+    // A choice for one platform never moves another platform's games.
+    assert_eq!(
+        layout_folder_with(dir.path(), snes, Some(&choice("nes"))).unwrap(),
+        canonical(snes)
+    );
+    for bad in ["snes", "../nes", "nes/extra", "/nes", "no such system", ""] {
+        let refused = layout_folder_with(dir.path(), nes, Some(&choice(bad)));
+        assert!(refused.is_err(), "{bad:?} was accepted: {refused:?}");
+    }
 }

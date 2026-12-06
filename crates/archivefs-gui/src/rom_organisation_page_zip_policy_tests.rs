@@ -261,6 +261,7 @@ fn plan(lib: &Library, proposal: &Proposal) -> OrganisationPlan {
             candidates: &proposal.candidates,
             generation: 1,
             unknown_folder: None,
+            preferred_folders: None,
             link_target_roots: None,
         },
         &proposal.raw_sha1,
