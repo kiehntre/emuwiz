@@ -200,25 +200,202 @@ fn a_missing_process_listing_is_unknown_not_closed() {
     );
 }
 
-#[test]
-fn a_missing_target_cannot_be_proved_closed() {
-    let f = fixture();
+/// The save as it is after `f.save` was removed: a restore that creates it.
+fn missing(f: &Fixture) -> SaveRestorePreflight {
     fs::remove_file(&f.save).unwrap();
-    let observer = proc(f.dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
-    let confirmed = build_single_file_restore_preflight(
+    build_single_file_restore_preflight(
         &f.snapshot,
         &SaveTargetBinding::from_snapshot(&f.snapshot),
         SaveQuiescenceRequirement::ConfirmedClosed,
-    );
-    let result = restore_single_file_guarded(
+    )
+}
+
+fn restore_missing(
+    f: &Fixture,
+    confirmed: &SaveRestorePreflight,
+    observer: &dyn QuiescenceProvider,
+) -> Result<GuardedRestore, SaveRestoreError> {
+    restore_single_file_guarded(
         &f.snapshot,
-        &confirmed,
+        confirmed,
         StateEmulator::RetroArch,
-        &observer,
-        &options(&f),
-    );
-    assert_eq!(refused(result), SaveRestoreRefusal::EmulatorStateUnknown);
+        observer,
+        &options(f),
+    )
+}
+
+/// VULCAN spec 6.1 (#774): a save that does not exist yet, in a real folder,
+/// with no emulator running, is restored; Undo removes exactly that file.
+/// Refused as Unknown before the change.
+#[test]
+fn a_missing_target_in_a_real_folder_is_restored_and_undo_removes_it() {
+    let f = fixture();
+    let confirmed = missing(&f);
+    assert!(confirmed.ready());
+    let observer = proc(f.dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
+    let done = restore_missing(&f, &confirmed, &observer).expect("restored");
+    assert!(!done.opened_during_restore);
+    assert_eq!(fs::read(&f.save).unwrap(), b"good progress");
+    let receipt = done.result.receipt;
+    assert!(receipt.target_was_missing);
+    assert!(receipt.post_restore_identity.is_some());
+    undo_single_file_guarded(&receipt, StateEmulator::RetroArch, &observer).expect("undone");
     assert!(!f.save.exists());
+    // Only the restore opts in: every other caller of the scan still says
+    // Unknown for a save that is not there.
+    let binding = restore_closure_binding(&f);
+    assert_eq!(observer.report(&binding).state, EmulatorQuiescence::Unknown);
+    assert_eq!(
+        observer.report_for_missing_target(&binding).state,
+        EmulatorQuiescence::Closed
+    );
+}
+
+fn restore_closure_binding(f: &Fixture) -> DirectorySaveBinding {
+    crate::save_snapshots::history::closure_binding(StateEmulator::RetroArch, &f.save)
+}
+
+/// A folder reached through a link is not a real folder: Unknown.
+#[test]
+fn a_missing_target_behind_a_linked_folder_is_unknown() {
+    let f = fixture();
+    let confirmed = missing(&f);
+    let real = f.dir.path().join("real-saves");
+    fs::rename(f.save.parent().unwrap(), &real).unwrap();
+    std::os::unix::fs::symlink(&real, f.save.parent().unwrap()).unwrap();
+    let observer = proc(f.dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
+    assert!(restore_missing(&f, &confirmed, &observer).is_err());
+    assert_eq!(
+        observer
+            .report_for_missing_target(&restore_closure_binding(&f))
+            .state,
+        EmulatorQuiescence::Unknown
+    );
+    assert!(!real.join("game.srm").exists());
+}
+
+/// Undo leaves a file that is not the one the restore created, even with
+/// the same bytes.
+#[test]
+fn undo_of_a_created_save_leaves_a_replacement_with_the_same_bytes() {
+    let f = fixture();
+    let confirmed = missing(&f);
+    let observer = proc(f.dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
+    let receipt = restore_missing(&f, &confirmed, &observer)
+        .unwrap()
+        .result
+        .receipt;
+    let other = f.dir.path().join("other.srm");
+    fs::write(&other, b"good progress").unwrap();
+    fs::rename(&other, &f.save).unwrap();
+    assert_eq!(
+        refused(undo_single_file_guarded(
+            &receipt,
+            StateEmulator::RetroArch,
+            &observer
+        )),
+        SaveRestoreRefusal::DestinationChanged
+    );
+    assert_eq!(fs::read(&f.save).unwrap(), b"good progress");
+}
+
+/// VULCAN spec 6.2: the emulator running refuses; nothing is created.
+#[test]
+fn a_missing_target_with_the_emulator_running_is_refused() {
+    let f = fixture();
+    let confirmed = missing(&f);
+    let observer = proc(
+        f.dir.path(),
+        "running",
+        &[("11", "retroarch", b"/usr/bin/retroarch\0")],
+    );
+    assert_eq!(
+        refused(restore_missing(&f, &confirmed, &observer)),
+        SaveRestoreRefusal::EmulatorRunning
+    );
+    assert!(!f.save.exists());
+}
+
+/// VULCAN spec 6.3: a process that cannot be read keeps it Unknown.
+#[test]
+fn a_missing_target_with_an_unreadable_process_is_unknown() {
+    let f = fixture();
+    let confirmed = missing(&f);
+    let observer = proc(f.dir.path(), "ambiguous", &[("15", "bash", b"/bin/bash\0")]);
+    fs::remove_file(f.dir.path().join("ambiguous/15/comm")).unwrap();
+    fs::create_dir(f.dir.path().join("ambiguous/15/comm")).unwrap();
+    assert_eq!(
+        refused(restore_missing(&f, &confirmed, &observer)),
+        SaveRestoreRefusal::EmulatorStateUnknown
+    );
+    assert!(!f.save.exists());
+}
+
+/// Says Closed; at the pre-publication check, another program creates the
+/// save first.
+struct Appears {
+    target: PathBuf,
+    calls: Cell<u32>,
+}
+impl QuiescenceProvider for Appears {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        self.calls.set(self.calls.get() + 1);
+        if self.calls.get() == 2 {
+            fs::write(&self.target, b"someone else's save").unwrap();
+        }
+        EmulatorQuiescence::Closed
+    }
+    fn observe_under_card_lease(
+        &self,
+        binding: &DirectorySaveBinding,
+        _: &CardWriteLease,
+    ) -> EmulatorQuiescence {
+        self.observe(binding)
+    }
+    fn observe_missing_target(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+        self.observe(binding)
+    }
+}
+
+/// VULCAN spec 6.4: a file that appears between the check and the publish
+/// is never replaced or removed; the restore is refused.
+#[test]
+fn a_save_appearing_before_publication_is_left_alone() {
+    let f = fixture();
+    let confirmed = missing(&f);
+    let observer = Appears {
+        target: f.save.clone(),
+        calls: Cell::new(0),
+    };
+    assert_eq!(
+        refused(restore_missing(&f, &confirmed, &observer)),
+        SaveRestoreRefusal::DestinationChanged
+    );
+    assert_eq!(fs::read(&f.save).unwrap(), b"someone else's save");
+    assert!(
+        list_single_file_restore_receipts(&options(&f).receipt_root, &options(&f).backup_root)
+            .is_empty()
+    );
+    let leftovers: Vec<_> = fs::read_dir(f.save.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        leftovers,
+        [std::ffi::OsString::from("game.srm")],
+        "no staged file left"
+    );
+}
+
+/// VULCAN spec 6.5: a missing folder is refused and not created.
+#[test]
+fn a_missing_target_whose_folder_is_gone_is_refused() {
+    let f = fixture();
+    let confirmed = missing(&f);
+    fs::remove_dir(f.save.parent().unwrap()).unwrap();
+    let observer = proc(f.dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
+    assert!(restore_missing(&f, &confirmed, &observer).is_err());
+    assert!(!f.save.parent().unwrap().exists());
 }
 
 #[test]

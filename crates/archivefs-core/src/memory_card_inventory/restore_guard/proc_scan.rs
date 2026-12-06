@@ -52,7 +52,15 @@ impl ProcScanQuiescence {
     }
     /// Strict scan: every uninspectable process is `Unknown`.
     pub fn report(&self, binding: &DirectorySaveBinding) -> ProcScanReport {
-        self.scan(binding, None)
+        self.scan(binding, None, false)
+    }
+    /// [`Self::report`] for a save that may not exist yet: if the file
+    /// itself is absent ("not found", in a real folder reached without
+    /// following a link), the same strict scan runs with no file to check
+    /// for holders. Used only by a restore that publishes without replacing
+    /// (#774); every other caller keeps "missing" as `Unknown`.
+    pub fn report_for_missing_target(&self, binding: &DirectorySaveBinding) -> ProcScanReport {
+        self.scan(binding, None, true)
     }
     /// Scan while the caller holds `lease` on the card (see module docs).
     pub fn report_under_card_lease(
@@ -60,12 +68,13 @@ impl ProcScanQuiescence {
         binding: &DirectorySaveBinding,
         lease: &CardWriteLease,
     ) -> ProcScanReport {
-        self.scan(binding, Some(lease))
+        self.scan(binding, Some(lease), false)
     }
     fn scan(
         &self,
         binding: &DirectorySaveBinding,
         lease: Option<&CardWriteLease>,
+        missing_ok: bool,
     ) -> ProcScanReport {
         let known = EmulatorIdentity::for_binding(binding);
         let mut report = ProcScanReport {
@@ -85,12 +94,30 @@ impl ProcScanQuiescence {
             report.listing_unavailable = true;
             return report;
         };
-        let Ok(card) = fs::metadata(&binding.profile) else {
-            report.listing_unavailable = true;
-            return report;
+        // A save that does not exist yet (only when the caller asked, see
+        // `report_for_missing_target`) still gets the full process scan:
+        // only the check for programs holding it open has nothing to look
+        // at. Only "not found" for the file itself, in a real folder reached
+        // without following a link; any other error stays Unknown.
+        let card = match fs::metadata(&binding.profile) {
+            Ok(card) => Some(card),
+            Err(error)
+                if missing_ok
+                    && error.kind() == std::io::ErrorKind::NotFound
+                    && missing_in_real_folder(Path::new(&binding.profile)) =>
+            {
+                None
+            }
+            Err(_) => {
+                report.listing_unavailable = true;
+                return report;
+            }
         };
         // A lease on some other inode proves nothing about this card.
-        let lease = lease.filter(|lease| lease.inode() == Some((card.dev(), card.ino())));
+        let lease = lease.filter(|lease| {
+            card.as_ref()
+                .is_some_and(|card| lease.inode() == Some((card.dev(), card.ino())))
+        });
         let Ok(entries) = fs::read_dir(&self.proc_root) else {
             report.listing_unavailable = true;
             return report;
@@ -212,7 +239,9 @@ impl ProcScanQuiescence {
                     for fd in fds {
                         match fd.and_then(|fd| fs::metadata(fd.path())) {
                             Ok(metadata)
-                                if metadata.dev() == card.dev() && metadata.ino() == card.ino() =>
+                                if card.as_ref().is_some_and(|card| {
+                                    metadata.dev() == card.dev() && metadata.ino() == card.ino()
+                                }) =>
                             {
                                 report.card_holders.push(pid)
                             }
@@ -299,6 +328,19 @@ impl QuiescenceProvider for ProcScanQuiescence {
     ) -> EmulatorQuiescence {
         self.report_under_card_lease(binding, lease).state
     }
+    fn observe_missing_target(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+        self.report_for_missing_target(binding).state
+    }
+}
+
+/// `path` itself is absent (not even a dangling link) and its folder is a
+/// real directory reached from `/` without following any link.
+fn missing_in_real_folder(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        && path.is_absolute()
+        && path
+            .parent()
+            .is_some_and(|parent| crate::safe_read::open_directory_no_symlinks(parent).is_ok())
 }
 
 /// What counts as "the emulator is running" for one binding. Names are only

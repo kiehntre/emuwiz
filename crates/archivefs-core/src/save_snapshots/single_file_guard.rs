@@ -63,6 +63,10 @@ struct Window<'a> {
     lease: Option<CardWriteLease>,
     before: SaveQuiescenceRequirement,
     target: &'a Path,
+    /// The save did not exist when the window opened and the caller
+    /// publishes without replacing (restore only, #774): closure is proved
+    /// by the strict scan with no file to lease.
+    missing: bool,
 }
 
 impl<'a> Window<'a> {
@@ -71,7 +75,32 @@ impl<'a> Window<'a> {
         target: &'a Path,
         observer: &'a dyn QuiescenceProvider,
     ) -> Self {
+        Self::open_with(emulator, target, observer, false)
+    }
+
+    /// [`Self::open`] for a restore, which may create a save that does not
+    /// exist yet: its publication refuses rather than replace anything that
+    /// appears (`RENAME_NOREPLACE`).
+    fn open_for_restore(
+        emulator: StateEmulator,
+        target: &'a Path,
+        observer: &'a dyn QuiescenceProvider,
+    ) -> Self {
+        Self::open_with(emulator, target, observer, true)
+    }
+
+    fn open_with(
+        emulator: StateEmulator,
+        target: &'a Path,
+        observer: &'a dyn QuiescenceProvider,
+        may_create: bool,
+    ) -> Self {
         let binding = closure_binding(emulator, target);
+        let missing = may_create
+            && matches!(
+                std::fs::symlink_metadata(target),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            );
         if !snapshot_closure_supported(emulator) {
             return Self {
                 observer,
@@ -79,6 +108,18 @@ impl<'a> Window<'a> {
                 lease: None,
                 before: SaveQuiescenceRequirement::Unknown,
                 target,
+                missing,
+            };
+        }
+        if missing {
+            let state = observer.observe_missing_target(&binding);
+            return Self {
+                observer,
+                binding,
+                lease: None,
+                before: requirement(state),
+                target,
+                missing,
             };
         }
         let (lease, state) = match CardWriteLease::acquire(target, None) {
@@ -105,6 +146,7 @@ impl<'a> Window<'a> {
             lease,
             before: requirement(state),
             target,
+            missing,
         }
     }
 
@@ -118,6 +160,9 @@ impl<'a> Window<'a> {
                     && self.observer.observe_under_card_lease(&self.binding, lease)
                         == EmulatorQuiescence::Closed
                     && lease.intact()
+            }
+            None if self.missing => {
+                self.observer.observe_missing_target(&self.binding) == EmulatorQuiescence::Closed
             }
             None => self.observer.observe(&self.binding) == EmulatorQuiescence::Closed,
         }
@@ -207,7 +252,7 @@ fn restore_guarded(
     options: &SaveRestoreApplyOptions,
 ) -> Result<GuardedRestore, SaveRestoreError> {
     let target = &confirmed.target_binding.target_path;
-    let window = Window::open(emulator, target, observer);
+    let window = Window::open_for_restore(emulator, target, observer);
     let fresh = match state {
         None => {
             build_single_file_restore_preflight(snapshot, &confirmed.target_binding, window.before)
