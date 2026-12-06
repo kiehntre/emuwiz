@@ -16,6 +16,11 @@ pub(super) enum LibraryLoadFailureKind {
         found: i64,
         required: i64,
     },
+    /// Another running EmuWiz holds the library file (established from the
+    /// lock table), so it cannot be read until that one has finished.
+    HeldByAnotherEmuWiz,
+    /// The library stayed busy and who holds it is not known.
+    Busy,
     Other,
 }
 
@@ -26,7 +31,10 @@ pub(super) struct LibraryLoadFailure {
 }
 
 impl LibraryLoadFailure {
-    pub fn from_error(error: &str) -> Self {
+    /// `held`: whether another running EmuWiz was found holding the
+    /// library file. It only counts when the error is the busy one.
+    pub fn from_parts(error: &str, held: bool) -> Self {
+        let busy = crate::library_busy::is_busy(error);
         let kind = match (
             number_after(error, "schema version "),
             number_after(error, "required current version "),
@@ -37,6 +45,8 @@ impl LibraryLoadFailure {
             (Some(found), Some(required)) if found > required => {
                 LibraryLoadFailureKind::NewerThanThisBuild { found, required }
             }
+            _ if busy && held => LibraryLoadFailureKind::HeldByAnotherEmuWiz,
+            _ if busy => LibraryLoadFailureKind::Busy,
             _ => LibraryLoadFailureKind::Other,
         };
         Self {
@@ -51,12 +61,21 @@ impl LibraryLoadFailure {
             LibraryLoadFailureKind::NewerThanThisBuild { .. } => {
                 "This library was made by a newer EmuWiz"
             }
+            LibraryLoadFailureKind::HeldByAnotherEmuWiz => crate::library_busy::LOAD_HELD_HEADING,
+            LibraryLoadFailureKind::Busy => crate::library_busy::LOAD_BUSY_HEADING,
             LibraryLoadFailureKind::Other => "Your game library could not be loaded",
         }
     }
 
-    fn explanation(&self) -> &'static str {
+    fn explanation(&self) -> String {
         match self.kind {
+            LibraryLoadFailureKind::HeldByAnotherEmuWiz => {
+                return crate::library_busy::LOAD_HELD.to_string();
+            }
+            LibraryLoadFailureKind::Busy => return crate::library_busy::load_busy(),
+            _ => {}
+        }
+        let text = match self.kind {
             LibraryLoadFailureKind::UpgradeRequired { .. } => {
                 "EmuWiz can see the existing library, but this version cannot open it until its database format is upgraded. Nothing has been changed and no games have been removed."
             }
@@ -66,7 +85,9 @@ impl LibraryLoadFailure {
             LibraryLoadFailureKind::Other => {
                 "EmuWiz could not read its saved game list. This does not mean you have no games. Your game files were not changed."
             }
-        }
+            LibraryLoadFailureKind::HeldByAnotherEmuWiz | LibraryLoadFailureKind::Busy => "",
+        };
+        text.to_string()
     }
 }
 
@@ -101,7 +122,12 @@ enum Choice {
 
 impl App {
     pub(super) fn library_load_failed(&mut self, error: &str) {
-        self.library_failure = Some(LibraryLoadFailure::from_error(error));
+        // Who holds a busy library is looked up only then: the kernel's lock
+        // table and the library file's own facts, nothing on game storage.
+        let held = crate::library_busy::is_busy(error)
+            && archivefs_core::default_database_path()
+                .is_ok_and(|library| crate::library_busy::held_by_another_emuwiz(&library));
+        self.library_failure = Some(LibraryLoadFailure::from_parts(error, held));
         // Files may have moved since the library that still shows was loaded.
         self.forget_zip_loose_results();
     }
@@ -126,6 +152,12 @@ impl App {
                 ui.label(
                     "Showing the last game list that loaded. Your game files were not changed.",
                 );
+                if matches!(
+                    failure.kind,
+                    LibraryLoadFailureKind::HeldByAnotherEmuWiz | LibraryLoadFailureKind::Busy
+                ) {
+                    ui.label(failure.explanation());
+                }
             } else {
                 ui.heading(failure.heading());
                 ui.label(failure.explanation());
@@ -175,5 +207,47 @@ impl App {
             None => {}
         }
         !retained
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    const BUSY: &str = "database error: failed to read schema version: database is locked";
+
+    #[test]
+    fn a_busy_library_names_the_other_emuwiz_only_when_one_was_found_holding_it() {
+        let held = LibraryLoadFailure::from_parts(BUSY, true);
+        assert_eq!(held.kind, LibraryLoadFailureKind::HeldByAnotherEmuWiz);
+        assert_eq!(
+            held.heading(),
+            "Another EmuWiz is still updating your library"
+        );
+        let said = held.explanation();
+        assert!(said.contains("press Retry"));
+        assert!(said.contains("Your game files were not changed."));
+        // Nothing this screen cannot know is claimed: no "nothing is lost".
+        assert!(!said.contains("Nothing is lost"));
+        // The drive is named as a possible reason, never as the reason,
+        // and the player is told what frees it.
+        assert!(said.contains("it waits for any drive that is not responding"));
+        assert!(said.contains("reconnecting it lets the scan finish"));
+
+        let unknown = LibraryLoadFailure::from_parts(BUSY, false);
+        assert_eq!(unknown.kind, LibraryLoadFailureKind::Busy);
+        assert_eq!(unknown.heading(), "Your game library is busy");
+        assert!(!unknown.explanation().contains("still running"));
+        assert!(
+            unknown
+                .explanation()
+                .contains("close any other EmuWiz window")
+        );
+        assert_eq!(unknown.technical, BUSY);
+
+        // Any other failure keeps its own words, whoever holds a lock.
+        let other = LibraryLoadFailure::from_parts("disk I/O error", true);
+        assert_eq!(other.kind, LibraryLoadFailureKind::Other);
+        assert_eq!(other.heading(), "Your game library could not be loaded");
     }
 }
