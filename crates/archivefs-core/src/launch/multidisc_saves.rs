@@ -59,9 +59,10 @@ impl DiscSaveCheck {
 }
 
 /// Finds this game's saves in `folder` (the core's battery-save folder):
-/// one per disc under the disc's own name, and, when the playlist name has
-/// no save yet, the saves under the names its playlist had before. Reads
-/// only; a save answered before (see [`record_answer`]) is not offered again.
+/// one per disc under the disc's own name, and the saves under the names its
+/// playlist had before. Only saves that differ from the playlist save are
+/// offered. Reads only; a save answered before (see [`record_answer`]) is not
+/// offered again.
 pub fn check_playlist_saves(
     folder: &Path,
     playlist: &MultiDiscPlaylist,
@@ -102,13 +103,15 @@ pub fn check_disc_saves(
             })
         })
         .collect();
-    if current.is_none() {
-        names.extend(
-            earlier_names
-                .iter()
-                .map(|name| (name.clone(), "earlier playlist save".to_string())),
-        );
-    }
+    // Also when the playlist name already has a save: RetroArch makes an
+    // empty one at the first start under the new name ("Not now"), which
+    // must not hide the progress kept under an earlier name. A save equal
+    // to the current one is never offered.
+    names.extend(
+        earlier_names
+            .iter()
+            .map(|name| (name.clone(), "earlier playlist save".to_string())),
+    );
     let answered = answered(answers, &target);
     let mut seen: BTreeSet<String> = current.iter().map(|c| c.sha256.clone()).collect();
     let mut offered = Vec::new();

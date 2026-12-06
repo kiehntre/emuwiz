@@ -168,9 +168,14 @@ fn a_save_under_an_earlier_playlist_name_is_offered_when_the_new_name_has_none()
     // Never moved by the check itself.
     assert!(world.saves.join("setidname.srm").exists());
     assert!(!check.target.exists());
-    // With a save at the new name, earlier names are not looked at.
-    world.save("abc123.srm", b"current");
-    assert!(!world.check(&earlier).asks());
+    // RetroArch made an empty save under the new name at a "Not now" start
+    // (seen in acceptance 2026-12-06): the earlier progress is still offered.
+    world.save("abc123.srm", b"empty card");
+    assert_eq!(world.check(&earlier).offered.len(), 2);
+    // A copy of the playlist save under an earlier name is not a choice.
+    world.save("abc123.srm", b"old digest progress");
+    let labels = world.check(&earlier).offered.len();
+    assert_eq!(labels, 1);
 }
 
 #[test]
