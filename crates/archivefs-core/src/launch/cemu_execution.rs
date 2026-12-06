@@ -183,13 +183,19 @@ pub fn preflight_cemu_launch(
     roots: &CemuProfileDiscoveryRoots,
 ) -> Result<CemuCommand, CemuLaunchPreflightError> {
     // --- 1-3: content path facts + identity capture ---
-    let content_path = &request.selected_content_path;
-    if !content_path.is_absolute() {
+    if !request.selected_content_path.is_absolute() {
         return Err(preflight_error(
             CemuLaunchPreflightErrorKind::ContentPathNotAbsolute,
             "requested content path is not absolute",
         ));
     }
+    // A title folder reached through a library link (the folder itself, or a
+    // linked folder above it) is resolved once through the shared link gate.
+    // Every check below and Cemu itself then use the real folder, exactly as
+    // for an unlinked game. Cemu keeps saves by title ID in its own MLC, so
+    // the save identity does not depend on the path.
+    let launch_content = resolve_linked_content(&request.selected_content_path)?;
+    let content_path = &launch_content.real;
     let content_identity = inspect_and_capture_content_identity(content_path)?;
     let content_stamp = crate::wiiu_content_readiness::WiiUContentStamp::capture(content_path);
     let projection = crate::wiiu_content_readiness::project_wiiu_content_readiness(
@@ -330,8 +336,22 @@ pub fn preflight_cemu_launch(
             "content changed during preflight",
         ));
     }
+    // The row must still lead to the folder that was just checked.
+    if resolve_linked_content(&request.selected_content_path)? != launch_content {
+        return Err(preflight_error(
+            CemuLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
+            "the linked game now leads somewhere else; try again",
+        ));
+    }
 
     Ok(command)
+}
+
+fn resolve_linked_content(
+    row: &Path,
+) -> Result<crate::launch::linked_content::LaunchContent, CemuLaunchPreflightError> {
+    crate::launch::linked_content::resolve_launch_content(row)
+        .map_err(|detail| preflight_error(CemuLaunchPreflightErrorKind::ContentIsSymlink, detail))
 }
 
 fn inspect_and_capture_content_identity(
@@ -657,29 +677,41 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn symlinked_content_is_refused() {
+    fn a_linked_title_folder_launches_from_its_real_folder_and_a_broken_link_is_refused() {
         let d = tempdir().unwrap();
-        let exe = d.path().join("Cemu");
-        let config_root = d.path().join("profile");
-        let mlc = d.path().join("mlc");
-        make_profile(d.path(), &exe, &config_root, &mlc);
-        let real = make_extracted_title(d.path());
-        let link = d.path().join("link-to-game");
-        #[cfg(unix)]
+        let root = d.path().canonicalize().unwrap();
+        let exe = root.join("Cemu");
+        let config_root = root.join("profile");
+        let mlc = root.join("mlc");
+        make_profile(&root, &exe, &config_root, &mlc);
+        let real = make_extracted_title(&root);
+        fs::create_dir(root.join("library")).unwrap();
+        let link = root.join("library/Linked Game");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let roots = roots_for(d.path(), exe.clone(), config_root.clone());
-
-        #[cfg(unix)]
-        {
-            let request = CemuPreflightRequest {
-                selected_content_path: link,
-                profile_id: format!("cemu:{}", config_root.display()),
-                expected_executable: exe,
-            };
-            let error = preflight_cemu_launch(&request, &roots).unwrap_err();
-            assert_eq!(error.kind, CemuLaunchPreflightErrorKind::ContentIsSymlink);
-        }
+        let roots = roots_for(&root, exe.clone(), config_root.clone());
+        let request = CemuPreflightRequest {
+            selected_content_path: link.clone(),
+            profile_id: format!("cemu:{}", config_root.display()),
+            expected_executable: exe,
+        };
+        // Cemu is given the real folder (saves are kept by title ID in its
+        // own MLC, so they do not depend on the path).
+        let command = preflight_cemu_launch(&request, &roots).expect("the linked game launches");
+        assert_eq!(
+            command.arguments,
+            vec![
+                OsString::from("-g"),
+                real.join("code/game.rpx").into_os_string()
+            ]
+        );
+        // The link leads nowhere: refused with the cause.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), &link).unwrap();
+        let error = preflight_cemu_launch(&request, &roots).unwrap_err();
+        assert_eq!(error.kind, CemuLaunchPreflightErrorKind::ContentIsSymlink);
+        assert!(error.detail.contains("not there"), "{}", error.detail);
     }
 
     #[test]

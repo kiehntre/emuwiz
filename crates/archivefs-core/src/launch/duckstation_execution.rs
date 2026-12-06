@@ -73,7 +73,6 @@ use std::path::{Path, PathBuf};
 
 use crate::dat::firmware_evidence::FirmwareIdentityRecord;
 use crate::emulator_environment::retroarch::RetroArchEnvironmentReport;
-use crate::game_identity::inspect_catalogued_game_identity;
 use crate::launch::duckstation_command::{
     DUCKSTATION_SUPPORTED_PLATFORM_ID, DuckStationCommand, build_duckstation_command_plan,
     direct_ps1_extension,
@@ -275,6 +274,18 @@ pub fn capture_duckstation_cue_release(
     cue: &Path,
 ) -> Result<Vec<crate::identity_source::hashing::FileFingerprint>, DuckStationLaunchPreflightError>
 {
+    // A linked sheet is read where it really is, with its tracks beside it
+    // (resolved through the shared link gate); the receipt is of those files.
+    let real_cue = match crate::launch::linked_content::linked_real_file(cue) {
+        Some(real) => real.map_err(|detail| {
+            preflight_error(
+                DuckStationLaunchPreflightErrorKind::ContentIsSymlink,
+                detail,
+            )
+        })?,
+        None => cue.to_path_buf(),
+    };
+    let cue = real_cue.as_path();
     let disc = crate::ingestion::ps1_cue_disc::inspect_ps1_cue_disc(cue).map_err(|error| {
         preflight_error(
             DuckStationLaunchPreflightErrorKind::ContentFormatUnsupported,
@@ -569,13 +580,20 @@ fn inspect_and_capture_content_identity(
             format!("{}: {io_error}", path.display()),
         )
     })?;
-    if metadata.file_type().is_symlink() {
-        return Err(preflight_error(
-            DuckStationLaunchPreflightErrorKind::ContentIsSymlink,
-            "content path is a symlink",
-        ));
-    }
-    if !metadata.is_file() {
+    // A library link (the file itself, or a followed folder above it): the
+    // game is read through it and never written. What is bound is the
+    // opened target, through the shared link gate, so the re-check before
+    // the start compares the game itself. The emulator is still given the
+    // row path, so anything it names after the content keeps its name.
+    let linked = crate::launch::linked_content::linked_file_identity(path)
+        .transpose()
+        .map_err(|detail| {
+            preflight_error(
+                DuckStationLaunchPreflightErrorKind::ContentIsSymlink,
+                detail,
+            )
+        })?;
+    if linked.is_none() && !metadata.is_file() {
         return Err(preflight_error(
             DuckStationLaunchPreflightErrorKind::ContentNotRegularFile,
             "content path is not a regular file",
@@ -594,7 +612,7 @@ fn inspect_and_capture_content_identity(
              slice",
         ));
     }
-    Ok(CapturedFileIdentity::capture(&metadata))
+    Ok(linked.unwrap_or_else(|| CapturedFileIdentity::capture(&metadata)))
 }
 
 fn fresh_identity_status(
@@ -609,8 +627,10 @@ fn fresh_identity_status(
     // catalogued/identified earlier; the platform hint here is fixed to
     // this slice's own supported platform, never derived from this path's
     // name or extension.
-    let report =
-        inspect_catalogued_game_identity(content_path, Some(DUCKSTATION_SUPPORTED_PLATFORM_ID));
+    let report = crate::launch::linked_content::inspect_row_identity(
+        content_path,
+        Some(DUCKSTATION_SUPPORTED_PLATFORM_ID),
+    );
     let (identity_status, facts) = canonical_identity_from_game_report(&report);
     match &identity_status {
         CanonicalIdentityStatus::Resolved(resolved) => {
@@ -731,6 +751,9 @@ pub struct LaunchedDuckStationProcess {
     pub pid: u32,
     pub command_facts: DuckStationLaunchCommandFacts,
     watched: WatchedProcess,
+    /// A linked multi-file game's staged layout, held while the emulator
+    /// runs and retired when its exit is seen.
+    linked_layout: crate::launch::linked_content::StagedForLaunch,
 }
 
 impl LaunchedDuckStationProcess {
@@ -738,6 +761,9 @@ impl LaunchedDuckStationProcess {
     /// thread has observed the process exit, `None` while it is still
     /// running. Safe to call every GUI frame.
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
+        if self.watched.poll().is_some() {
+            self.linked_layout.retire();
+        }
         self.watched.poll()
     }
 
@@ -756,13 +782,23 @@ pub fn spawn_duckstation(
     command: DuckStationCommand,
 ) -> Result<LaunchedDuckStationProcess, DuckStationLaunchSpawnError> {
     let facts = command_facts(&command);
-    let prepared = command.command_spec();
-    let watched = process_spawn::spawn_watched_process(&prepared)
-        .map_err(DuckStationLaunchSpawnError::Spawn)?;
+    let mut prepared = command.command_spec();
+    // A linked CUE or M3U game: DuckStation looks for the tracks beside the
+    // file it is given, so it is given the staged layout's file instead.
+    let mut linked_layout = crate::launch::linked_content::stage_linked_media_for_spawn(
+        &mut prepared.arguments,
+        &command.selection.content_path,
+    )
+    .map_err(|reason| DuckStationLaunchSpawnError::Spawn(std::io::Error::other(reason)))?;
+    let watched = process_spawn::spawn_watched_process(&prepared).map_err(|error| {
+        linked_layout.retire();
+        DuckStationLaunchSpawnError::Spawn(error)
+    })?;
     Ok(LaunchedDuckStationProcess {
         pid: watched.pid,
         command_facts: facts,
         watched,
+        linked_layout,
     })
 }
 

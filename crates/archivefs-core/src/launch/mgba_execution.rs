@@ -82,11 +82,43 @@ fn file(path: &Path) -> Result<CapturedFileIdentity, MgbaLaunchPreflightError> {
     Ok(CapturedFileIdentity::capture(&meta))
 }
 
+/// The game file: bound through the shared link gate when the row involves a
+/// library link (mGBA is still given the row path, so its save keeps the
+/// library name), otherwise the strict check. Only the game file goes
+/// through here; the executable and the configuration stay strict.
+fn content_file(path: &Path) -> Result<CapturedFileIdentity, MgbaLaunchPreflightError> {
+    match crate::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => {
+            linked.map_err(|detail| error(MgbaLaunchPreflightErrorKind::ContentIsSymlink, detail))
+        }
+        None => file(path),
+    }
+}
+
 const MAX_MGBA_VERIFIED_FILE_BYTES: u64 = crate::patch_manager::MGBA_MAX_EXECUTABLE_BYTES;
 
 fn digest_regular(path: &Path) -> io::Result<(CapturedFileIdentity, [u8; 32])> {
-    let mut opened = process_spawn::open_regular_file_nonblocking(path)?;
+    let opened = process_spawn::open_regular_file_nonblocking(path)?;
     let before = CapturedFileIdentity::capture(&opened.metadata()?);
+    digest_opened(opened, before, || file(path).ok())
+}
+
+/// The game file's digest, read through the shared link gate when the row
+/// involves a library link. Only the game file goes through here.
+fn digest_content(path: &Path) -> io::Result<(CapturedFileIdentity, [u8; 32])> {
+    let (opened, before) = crate::launch::linked_content::open_content_file(path)
+        .map_err(|detail| io::Error::new(io::ErrorKind::InvalidData, detail))?;
+    digest_opened(opened, before, || content_file(path).ok())
+}
+
+/// Hashes one already opened file. `before` is the identity the caller bound
+/// to it; `recheck` captures that identity again from the path afterwards.
+fn digest_opened(
+    mut opened: fs::File,
+    before: CapturedFileIdentity,
+    recheck: impl Fn() -> Option<CapturedFileIdentity>,
+) -> io::Result<(CapturedFileIdentity, [u8; 32])> {
+    let handle_before = CapturedFileIdentity::capture(&opened.metadata()?);
     if before.size > MAX_MGBA_VERIFIED_FILE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -110,8 +142,8 @@ fn digest_regular(path: &Path) -> io::Result<(CapturedFileIdentity, [u8; 32])> {
         }
         digest.update(&buffer[..count]);
     }
-    if CapturedFileIdentity::capture(&opened.metadata()?) != before
-        || file(path).ok() != Some(before)
+    if CapturedFileIdentity::capture(&opened.metadata()?) != handle_before
+        || recheck() != Some(before)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -152,7 +184,7 @@ pub fn preflight_mgba_launch(
             "native mGBA accepts only direct .gb, .gbc, or .gba content matching the selected platform",
         ));
     }
-    if file(&request.selected_content_path)? != request.content_identity {
+    if content_file(&request.selected_content_path)? != request.content_identity {
         return Err(error(
             MgbaLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
             "selected content changed since authorization",
@@ -281,7 +313,7 @@ pub fn preflight_mgba_launch(
             "mGBA executable changed since authorization",
         ));
     }
-    let (content_identity, content_sha256) = digest_regular(&request.selected_content_path)
+    let (content_identity, content_sha256) = digest_content(&request.selected_content_path)
         .map_err(|e| {
             error(
                 MgbaLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
@@ -310,14 +342,44 @@ fn sealed_launch_file(
     path: &Path,
     expected: CapturedFileIdentity,
 ) -> io::Result<(fs::File, [u8; 32])> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let mut source = process_spawn::open_regular_file_nonblocking(path)?;
+    let source = process_spawn::open_regular_file_nonblocking(path)?;
     if CapturedFileIdentity::capture(&source.metadata()?) != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "mGBA launch file changed before binding",
         ));
     }
+    seal_opened(source, || file(path).ok() == Some(expected))
+}
+
+/// The game file sealed for the launch, read through the shared link gate
+/// when the row involves a library link. Only the game file goes through
+/// here; the executable stays strict.
+#[cfg(target_os = "linux")]
+fn sealed_content_file(
+    path: &Path,
+    expected: CapturedFileIdentity,
+) -> io::Result<(fs::File, [u8; 32])> {
+    let (source, opened) = crate::launch::linked_content::open_content_file(path)
+        .map_err(|detail| io::Error::new(io::ErrorKind::InvalidData, detail))?;
+    if opened != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "mGBA launch file changed before binding",
+        ));
+    }
+    seal_opened(source, || content_file(path).ok() == Some(expected))
+}
+
+/// Copies one already opened and identity-checked file into a sealed memory
+/// file. `unchanged` re-checks the path's identity after the copy.
+#[cfg(target_os = "linux")]
+fn seal_opened(
+    mut source: fs::File,
+    unchanged: impl Fn() -> bool,
+) -> io::Result<(fs::File, [u8; 32])> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let handle_before = CapturedFileIdentity::capture(&source.metadata()?);
     let raw = unsafe {
         libc::memfd_create(
             c"emuwiz-mgba-launch".as_ptr(),
@@ -346,9 +408,7 @@ fn sealed_launch_file(
         digest.update(&buffer[..count]);
         sealed.write_all(&buffer[..count])?;
     }
-    if CapturedFileIdentity::capture(&source.metadata()?) != expected
-        || file(path).ok() != Some(expected)
-    {
+    if CapturedFileIdentity::capture(&source.metadata()?) != handle_before || !unchanged() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "mGBA launch file changed during binding",
@@ -464,8 +524,19 @@ fn spawn_mgba_with_before_spawn(
                 "mGBA executable changed before spawn",
             ));
         }
+        // A cartridge reached through a library link: the sealed bytes are
+        // bound over the real file the link leads to, so mGBA, which is
+        // still given the link path (its save keeps the library name),
+        // reads exactly the verified bytes through the link.
+        let content_bind_path =
+            match crate::launch::linked_content::linked_real_file(&request.selected_content_path) {
+                Some(real) => {
+                    real.map_err(|detail| io::Error::new(io::ErrorKind::InvalidData, detail))?
+                }
+                None => request.selected_content_path.clone(),
+            };
         let (content, content_sha256) =
-            sealed_launch_file(&request.selected_content_path, request.content_identity)?;
+            sealed_content_file(&request.selected_content_path, request.content_identity)?;
         let content_key = content_sha256
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -508,7 +579,7 @@ fn spawn_mgba_with_before_spawn(
             request.expected_executable.clone().into_os_string(),
             "--ro-bind-data".into(),
             content.as_raw_fd().to_string().into(),
-            request.selected_content_path.clone().into_os_string(),
+            content_bind_path.into_os_string(),
         ];
         if let (Some(path), Some(config)) = (&request.expected_config_path, &config) {
             arguments.extend([
@@ -639,6 +710,39 @@ mod tests {
             };
             assert!(report.status.as_ref().unwrap().success());
         }
+    }
+
+    #[test]
+    fn a_library_link_to_the_cartridge_launches_and_a_broken_one_is_refused() {
+        let (dir, roots, mut request, identity) = fixture("gba", "Game Boy Advance");
+        let real = request.selected_content_path.clone();
+        let library = dir.path().join("library");
+        fs::create_dir(&library).unwrap();
+        let link = library.join("Linked Game.gba");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let before = fs::read(&real).unwrap();
+        request.selected_content_path = link.clone();
+        request.content_identity = crate::launch::linked_content::linked_file_identity(&link)
+            .expect("the row is a link")
+            .expect("the link is usable");
+        // mGBA is given the row (link) path, so its save keeps the library
+        // name; the verified bytes are those of the file the link leads to.
+        let command = preflight_mgba_launch(&request, &roots, &identity).unwrap();
+        assert_eq!(command.arguments, vec![link.clone().into_os_string()]);
+        let mut process = spawn_mgba(&command, &request).unwrap();
+        let report = loop {
+            if let Some(report) = process.poll() {
+                break report;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(report.status.as_ref().unwrap().success());
+        assert_eq!(fs::read(&real).unwrap(), before);
+        // The link leads nowhere: refused with the cause.
+        fs::remove_file(&real).unwrap();
+        let error = preflight_mgba_launch(&request, &roots, &identity).unwrap_err();
+        assert_eq!(error.kind, MgbaLaunchPreflightErrorKind::ContentIsSymlink);
+        assert!(error.detail.contains("not there"), "{}", error.detail);
     }
 
     #[test]

@@ -1,7 +1,15 @@
-//! Read-only NES/FDS readiness. Native dispatch deliberately remains blocked
-//! until executable generation and Mesen's typed settings contract are bound.
+//! Read-only NES/FDS readiness for native Mesen 2.
+//!
+//! A Mesen profile is eligible only when everything the launch contract
+//! needs is established: one safe executable bound to the profile Mesen
+//! itself would use, a recorded explicit version check of that exact file
+//! saying Mesen 2 (`archivefs_core::launch::mesen_version`; Mesen is never
+//! run to learn it), a settings.json that passes the typed settings contract
+//! (single instance off, no firmware-folder override), supported direct
+//! media and, for FDS, a verified BIOS. Each missing piece is a visible,
+//! specific blocker. Nothing here runs Mesen or writes anything.
 use archivefs_core::{
-    launch,
+    launch::{self, version_probe::VersionEvidence},
     patch_manager::{self, MesenProfileDiscoveryRoots},
 };
 use std::{
@@ -12,16 +20,61 @@ use std::{
     },
     time::{Duration, Instant},
 };
-pub(crate) const NATIVE_CONTRACT_BLOCKER: &str = "Native Mesen launch is unavailable: automatic discovery does not establish a supported Mesen 2 executable or validate its complete typed settings. Single-instance forwarding could use a different BIOS directory. No emulator was launched. No settings or media were changed.";
+/// Appended to every Mesen blocker: what did and did not happen.
+pub(crate) const NOTHING_CHANGED: &str =
+    "No emulator was launched. No settings or media were changed.";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
     pub path: PathBuf,
     pub identity: launch::CanonicalIdentityStatus,
+    /// The library holds a current verified catalogue match for this file.
+    /// Readiness only: Play reads the library again for a zipped game.
+    pub verified: bool,
+}
+
+/// Whether Play would hand Mesen a zipped NES cartridge's extracted member:
+/// a resolved NES identity, content on the zipped-cartridge route, and a ZIP
+/// holding exactly one member NES staging accepts. Every other standalone
+/// option on archived content stays RetroArch-only.
+pub(crate) fn stages_zipped_nes(
+    identity: &launch::CanonicalIdentityStatus,
+    content: &launch::LaunchContentRef,
+    focused: Option<&std::path::Path>,
+) -> bool {
+    matches!(identity, launch::CanonicalIdentityStatus::Resolved(resolved) if resolved.platform_id == "NES")
+        && content.provenance == launch::ZIPPED_CARTRIDGE_PROVENANCE
+        && content.resolved_path.as_deref() == focused
+        // Asked through the shared bounded worker: never a blocking archive
+        // read on the interface thread. Still checking is "not yet".
+        && focused.is_some_and(|path| {
+            crate::emulator_setup::media_checks::cartridge(path, "NES")
+                == crate::emulator_setup::media_checks::Checked::Known(Some(true))
+        })
+}
+
+/// Whether Mesen can be given `content` as Play would prepare it: a direct
+/// file by its own structure, a zipped NES cartridge by the zipped route's
+/// preview (Play decides again from the extracted file).
+fn media_check(
+    content: &std::path::Path,
+    profile: &patch_manager::MesenProfile,
+    verified: bool,
+) -> Result<(), String> {
+    if archivefs_core::zip_cartridge_stage::zip_cartridge_member_fits(content, "NES") == Some(true)
+    {
+        return launch::mesen_nes_zip::zipped_mesen_nes_preview(content, profile, verified);
+    }
+    launch::mesen_nes::validate_mesen_nes_media(content)
+        .map_err(|detail| format!("Media is unsupported: {detail}"))
 }
 #[derive(Clone)]
 struct Profile {
     input: launch::StandaloneProfileInput,
-    detail: String,
+    /// Why this profile cannot launch; `None` when the contract holds.
+    blocker: Option<String>,
+    /// The blocker is Mesen refusing the game file as it is stored (an
+    /// archive, UNIF, a header it does not recognise), not its setup.
+    media_refused: bool,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
@@ -38,13 +91,16 @@ impl Snapshot {
                     eligible: false,
                     firmware: launch::FirmwareReadiness::Unknown,
                 },
-                detail: detail.into(),
+                blocker: Some(detail.into()),
+                media_refused: false,
             }],
         }
     }
     pub(crate) fn inputs(&self) -> impl Iterator<Item = launch::StandaloneProfileInput> + '_ {
         self.profiles.iter().map(|p| p.input.clone())
     }
+    /// Puts each ineligible profile's specific reason first on its candidate.
+    /// An eligible profile is left exactly as the planner decided.
     pub(crate) fn apply(&self, plan: &mut launch::LaunchPlan) {
         for candidate in &mut plan.candidates {
             let launch::LaunchTarget::Standalone {
@@ -55,24 +111,109 @@ impl Snapshot {
             else {
                 continue;
             };
-            if let Some(p) = self
+            if let Some(profile) = self
                 .profiles
                 .iter()
                 .find(|p| &p.input.profile_id == profile_id)
+                && let Some(blocker) = profile.blocker.as_ref()
             {
+                // Mesen refusing the file as stored is said as exactly that.
+                // The file itself was found: the generic "archive launches
+                // through RetroArch only" content refusal on this option
+                // would read as a missing file (#753 acceptance).
+                let kind = if profile.media_refused {
+                    candidate.blockers.retain(|other| {
+                        !(other.kind == launch::LaunchBlockerKind::ContentNotResolved
+                            && other.detail
+                                == crate::emulator_setup::readiness_input::ARCHIVE_NEEDS_RETROARCH)
+                    });
+                    launch::LaunchBlockerKind::MesenContentFormatUnsupported
+                } else {
+                    launch::LaunchBlockerKind::MesenBindingUnavailable
+                };
                 candidate.blockers.insert(
                     0,
-                    launch::LaunchBlocker::new(
-                        launch::LaunchBlockerKind::MesenBindingUnavailable,
-                        format!("{} {}", p.detail, NATIVE_CONTRACT_BLOCKER),
-                    ),
+                    launch::LaunchBlocker::new(kind, format!("{blocker} {NOTHING_CHANGED}")),
                 );
                 candidate.readiness = launch::LaunchReadiness::Blocked;
             }
         }
     }
 }
-fn gather(selection: &Selection, roots: MesenProfileDiscoveryRoots) -> Snapshot {
+/// The first unmet part of the launch contract for `profile`, or `None`.
+pub(crate) fn contract_blocker(
+    profile: &patch_manager::MesenProfile,
+    roots: &MesenProfileDiscoveryRoots,
+    store: &[VersionEvidence],
+    failures: &std::collections::BTreeMap<std::path::PathBuf, String>,
+    content: &std::path::Path,
+    verified: bool,
+) -> Option<String> {
+    if let Err(detail) = media_check(content, profile, verified) {
+        return Some(detail);
+    }
+    let binding = match patch_manager::resolve_mesen_native_launch_binding(profile) {
+        Ok(binding) => binding,
+        Err(error) => return Some(format!("Mesen setup is incomplete: {}.", error.detail)),
+    };
+    match launch::mesen_version::current_evidence(store, &binding.executable) {
+        None => {
+            if let Some(reason) = failures.get(&binding.executable) {
+                return Some(format!(
+                    "Check the Mesen version first: EmuWiz could not read it from {} ({reason}). Press Check Mesen version to try again.",
+                    binding.executable.display()
+                ));
+            }
+            return Some(format!(
+                "Check the Mesen version first: {} has no current version check (EmuWiz reads it from the program file without running Mesen).",
+                binding.executable.display()
+            ));
+        }
+        Some(evidence) if !launch::mesen_version::is_supported(evidence) => {
+            return Some(format!(
+                "{} reports Mesen {}; native launch supports Mesen 2 only.",
+                binding.executable.display(),
+                evidence.version
+            ));
+        }
+        Some(_) => {}
+    }
+    if let Err(detail) =
+        launch::mesen_nes::validate_mesen_profile_binding(profile, roots, &binding.executable)
+    {
+        return Some(format!("Mesen settings: {detail}."));
+    }
+    let firmware = launch::mesen_nes::inspect_mesen_nes_firmware(profile, content);
+    if !matches!(
+        firmware.firmware,
+        launch::FirmwareReadiness::Verified | launch::FirmwareReadiness::NotRequired
+    ) {
+        return Some(firmware.detail);
+    }
+    None
+}
+#[cfg(test)]
+fn gather(
+    selection: &Selection,
+    roots: MesenProfileDiscoveryRoots,
+    store: &[VersionEvidence],
+) -> Snapshot {
+    gather_recording(selection, roots, store.to_vec(), None)
+}
+
+/// Readiness for `selection`. A discovered Mesen program without current
+/// version evidence (an upgrade, or an updated Mesen) has its version read
+/// automatically first, without running it, and recorded at `store_path`.
+fn gather_recording(
+    selection: &Selection,
+    mut roots: MesenProfileDiscoveryRoots,
+    mut store: Vec<VersionEvidence>,
+    store_path: Option<&std::path::Path>,
+) -> Snapshot {
+    let failures =
+        launch::mesen_version::refresh_missing_evidence(&roots, &mut store, store_path, true);
+    let store = store.as_slice();
+    launch::mesen_version::apply_version_evidence(&mut roots, store);
     let discovery = patch_manager::discover_mesen_profiles(&roots);
     if discovery.profiles.is_empty() {
         return Snapshot::unavailable(
@@ -83,29 +224,40 @@ fn gather(selection: &Selection, roots: MesenProfileDiscoveryRoots) -> Snapshot 
         .profiles
         .into_iter()
         .map(|profile| {
-            let media = launch::mesen_nes::validate_mesen_nes_media(&selection.path);
+            let media_ok = media_check(&selection.path, &profile, selection.verified).is_ok();
             let firmware = launch::mesen_nes::inspect_mesen_nes_firmware(&profile, &selection.path);
-            let detail = match &media {
-                Ok(()) => firmware.detail,
-                Err(detail) => format!("Media is unsupported: {detail}"),
-            };
+            let blocker = contract_blocker(
+                &profile,
+                &roots,
+                store,
+                &failures,
+                &selection.path,
+                selection.verified,
+            );
             Profile {
                 input: launch::StandaloneProfileInput {
                     adapter_id: "mesen",
+                    eligible: blocker.is_none(),
                     profile_id: profile.profile_id,
                     profile_path: Some(profile.configuration_path),
-                    eligible: false,
-                    firmware: if media.is_ok() {
+                    firmware: if media_ok {
                         firmware.firmware
                     } else {
                         launch::FirmwareReadiness::Unknown
                     },
                 },
-                detail,
+                blocker,
+                media_refused: !media_ok,
             }
         })
         .collect();
     Snapshot { profiles }
+}
+/// Every recorded version check (empty when none). An unreadable record is
+/// reported as the blocker instead of being treated as "never checked".
+pub(crate) fn load_store() -> Result<Vec<VersionEvidence>, String> {
+    launch::mesen_version::store_path_from_environment()
+        .and_then(|path| launch::mesen_version::load_version_store(&path))
 }
 #[derive(Default)]
 pub(crate) struct Controller {
@@ -155,9 +307,19 @@ impl Controller {
             let repaint = state.repaint.clone();
             std::thread::spawn(move || {
                 let _permit = permit;
-                let snapshot = MesenProfileDiscoveryRoots::from_environment()
-                    .map(|roots| gather(&selection, roots))
-                    .unwrap_or_else(|e| Snapshot::unavailable(&e.to_string()));
+                let snapshot = match (MesenProfileDiscoveryRoots::from_environment(), load_store())
+                {
+                    (Ok(roots), Ok(store)) => gather_recording(
+                        &selection,
+                        roots,
+                        store,
+                        launch::mesen_version::store_path_from_environment()
+                            .ok()
+                            .as_deref(),
+                    ),
+                    (Err(error), _) => Snapshot::unavailable(&error.to_string()),
+                    (_, Err(error)) => Snapshot::unavailable(&error),
+                };
                 let _ = tx.send(snapshot);
                 if let Some(context) = repaint {
                     crate::emulator_setup::answers::arrived(&context);
@@ -179,4 +341,4 @@ impl Controller {
     }
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

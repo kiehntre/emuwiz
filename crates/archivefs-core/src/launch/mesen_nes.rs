@@ -24,7 +24,7 @@ pub struct MesenNesReadiness {
     pub firmware_sha256: Option<String>,
     pub detail: String,
 }
-fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     let safe = open_bounded_read(path, &TrustedRoots::none()).map_err(|e| e.detail())?;
     if safe.len() > limit as u64 {
         return Err("file exceeds inspection bound".into());
@@ -75,29 +75,110 @@ pub fn validate_mesen_profile_binding(
     )?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Mesen settings.json is malformed: {e}"))?;
-    if !value.is_object() {
-        return Err("Mesen settings.json must be a configuration object".into());
+    validate_mesen_settings(&value)
+}
+
+/// Top-level `settings.json` sections Mesen 2 deserializes into typed
+/// configuration objects (`UI/Config/Configuration.cs`). A wrong JSON type for
+/// any of them makes Mesen's typed loader fail and fall back to defaults,
+/// which turns single-instance forwarding back on, so each present one must be
+/// an object. Sections not listed here are ignored, as Mesen's own JSON reader
+/// ignores members it does not know.
+const MESEN_OBJECT_SECTIONS: &[&str] = &[
+    "Audio",
+    "AudioPlayer",
+    "Cheats",
+    "Convert",
+    "Cv",
+    "Debug",
+    "Emulation",
+    "Gameboy",
+    "Gba",
+    "HistoryViewer",
+    "Input",
+    "MainWindow",
+    "MovieRecord",
+    "Nes",
+    "NetplayConfig",
+    "PcEngine",
+    "Preferences",
+    "Sms",
+    "Snes",
+    "Video",
+    "VideoRecord",
+    "Ws",
+];
+
+/// Mesen's typed settings contract, as far as EmuWiz relies on it:
+///
+/// - a JSON object (Mesen writes one; anything else is refused);
+/// - `Preferences.SingleInstance` present and exactly `false`, so the launch
+///   cannot be forwarded to an already running Mesen that uses a different
+///   profile and BIOS folder;
+/// - every known section present with the type Mesen deserializes it into
+///   (objects; `Version` a string; `Preferences.Override*` booleans and
+///   `Preferences.*Folder` strings), so the typed loader does not discard the
+///   file and fall back to defaults;
+/// - no firmware-folder override. Mesen 2 reads firmware from
+///   `<profile>/Firmware` ([`mesen_firmware_directory`]); a settings key that
+///   would move it is not a contract EmuWiz has verified, so it is refused
+///   rather than letting the FDS BIOS check look at the wrong folder.
+///
+/// Unrelated keys are ignored. Nothing is ever written back.
+pub fn validate_mesen_settings(value: &serde_json::Value) -> Result<(), String> {
+    const SCHEMA: &str = "Mesen typed settings schema is not established for this profile";
+    let object = value
+        .as_object()
+        .ok_or("Mesen settings.json must be a configuration object")?;
+    for (key, section) in object {
+        if MESEN_OBJECT_SECTIONS.contains(&key.as_str()) && !section.is_object() {
+            return Err(format!(
+                "{SCHEMA}: \"{key}\" is not a settings section, so Mesen would discard these settings; native launch is refused without changing settings"
+            ));
+        }
+        if key == "Version" && !section.is_string() {
+            return Err(format!(
+                "{SCHEMA}: \"Version\" is not text; native launch is refused without changing settings"
+            ));
+        }
+        if key.to_ascii_lowercase().contains("firmware") {
+            return Err(format!(
+                "Mesen setting \"{key}\" would move the firmware folder; EmuWiz only checks the FDS BIOS in the profile's own Firmware folder, so native launch is refused"
+            ));
+        }
     }
-    // Mesen's typed deserializer can reject syntactically valid settings and
-    // replace them with defaults. Only this compact known schema is currently
-    // certified; richer production profiles remain explicitly unsupported.
-    let object = value.as_object().unwrap();
-    if object.keys().any(|key| key != "Preferences")
-        || value
-            .get("Preferences")
-            .and_then(|v| v.as_object())
-            .is_none_or(|p| p.keys().any(|key| key != "SingleInstance"))
-    {
-        return Err("Mesen typed settings schema is not established for this profile; native launch is refused without changing settings".into());
+    let preferences = object
+        .get("Preferences")
+        .and_then(|v| v.as_object())
+        .ok_or("Mesen settings.json has no Preferences section; launching could forward to another Mesen instance. Open Mesen once, turn off Single instance in Preferences and save.")?;
+    for (key, setting) in preferences {
+        let lower = key.to_ascii_lowercase();
+        if lower.contains("firmware") {
+            return Err(format!(
+                "Mesen preference \"{key}\" would move the firmware folder; EmuWiz only checks the FDS BIOS in the profile's own Firmware folder, so native launch is refused"
+            ));
+        }
+        let wrong_type = (key.starts_with("Override") && !setting.is_boolean())
+            || (!key.starts_with("Override")
+                && key.ends_with("Folder")
+                && !(setting.is_string() || setting.is_null()));
+        if wrong_type {
+            return Err(format!(
+                "{SCHEMA}: preference \"{key}\" has an unexpected type; native launch is refused without changing settings"
+            ));
+        }
     }
-    if value
-        .pointer("/Preferences/SingleInstance")
-        .and_then(|v| v.as_bool())
-        != Some(false)
-    {
+    if preferences.get("SingleInstance").and_then(|v| v.as_bool()) != Some(false) {
         return Err("Disable Single instance in Mesen preferences and save settings before launching from Blue; forwarding cannot bind the checked BIOS directory".into());
     }
     Ok(())
+}
+
+/// The one folder Mesen 2 reads firmware from for this profile
+/// (`ConfigManager.FirmwareFolder`: `<home folder>/Firmware`). Settings that
+/// would move it are refused by [`validate_mesen_settings`].
+pub fn mesen_firmware_directory(profile: &MesenProfile) -> PathBuf {
+    profile.configuration_path.join("Firmware")
 }
 /// Structural evidence is reused, never inferred from the suffix alone.
 pub fn validate_mesen_nes_media(path: &Path) -> Result<(), String> {
@@ -138,7 +219,7 @@ pub fn inspect_mesen_nes_firmware(profile: &MesenProfile, content: &Path) -> Mes
             detail: "NES cartridge launch does not require the FDS BIOS".into(),
         };
     }
-    let directory = profile.configuration_path.join("Firmware");
+    let directory = mesen_firmware_directory(profile);
     if directory
         .ancestors()
         .any(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()))

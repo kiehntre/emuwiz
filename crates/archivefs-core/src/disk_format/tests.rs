@@ -1524,7 +1524,8 @@ fn a_pasti_track_table_longer_than_the_budget_stops_at_the_bound() {
 #[test]
 fn an_unhandled_extension_is_refused_without_opening_the_file() {
     let fixture = Fixture::new("dispatch");
-    for name in ["game.bin", "game.iso", "RESOURCE.GEN", "game.msa"] {
+    // MSA now has its own structural adapter (`atari_msa`); IPF still has none.
+    for name in ["game.bin", "game.iso", "RESOURCE.GEN", "game.ipf"] {
         let path = fixture.write(&format!("library/{name}"), &st_720k());
         let evidence = fixture.inspect(&path);
         assert_eq!(evidence.format, None, "{name} has no adapter");

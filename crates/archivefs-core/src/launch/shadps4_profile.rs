@@ -228,7 +228,9 @@ pub struct ShadPs4Profile {
     pub sysmodules: ShadPs4SysmoduleState,
     pub(crate) executable_binding: ExecutableBinding,
     pub(crate) executable_file: BoundFile,
-    pub(crate) config_file: BoundFile,
+    /// `None`: shadPS4 has not written its configuration yet (never started
+    /// a game); its own defaults apply.
+    pub(crate) config_file: Option<BoundFile>,
     pub(crate) xdg_data: PathBuf,
 }
 impl ShadPs4Profile {
@@ -364,7 +366,17 @@ pub fn inspect_shadps4_profile(
         ));
     }
     let user_directory = user_root(working_directory, user_data)?;
-    if !real_directory(&user_directory) {
+    // A shadPS4 that was installed and never started has no user directory
+    // and no configuration file. Measured with 0.16.0 in an empty home: it
+    // creates the directory on any start and writes config.json the first
+    // time it starts a game. So an absent directory or file is the ordinary
+    // first-run state and shadPS4's own defaults apply; anything else at
+    // that path (a link, a file) is still refused.
+    let user_directory_absent = matches!(
+        fs::symlink_metadata(&user_directory),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    if !user_directory_absent && !real_directory(&user_directory) {
         return Err(refuse(
             ShadPs4RefusalKind::ConfigurationUnavailable,
             "existing shadPS4 user directory is unavailable",
@@ -379,9 +391,16 @@ pub fn inspect_shadps4_profile(
         ),
         Err(e) => return Err(config_io(e)),
     };
-    let config_file = BoundFile::capture(&config_path, MAX_CONFIG_BYTES)?;
-    let bytes = config_file.bytes(MAX_CONFIG_BYTES)?;
+    let config_file = match fs::symlink_metadata(&config_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        _ => Some(BoundFile::capture(&config_path, MAX_CONFIG_BYTES)?),
+    };
+    let bytes = match &config_file {
+        Some(file) => file.bytes(MAX_CONFIG_BYTES)?,
+        None => Vec::new(),
+    };
     let config: serde_json::Value = match config_format {
+        _ if config_file.is_none() => serde_json::Value::Object(Default::default()),
         ShadPs4ConfigFormat::Json => serde_json::from_slice(&bytes)
             .map_err(|e| refuse(ShadPs4RefusalKind::ConfigurationUnavailable, e.to_string()))?,
         ShadPs4ConfigFormat::LegacyToml => {

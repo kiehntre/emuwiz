@@ -656,8 +656,8 @@ fn publish(
         .ok_or("The downloaded file is not a game EmuWiz recognises. It was not kept.")?;
     if !same_family(format, approved.platform()) {
         return Err(format!(
-            "The downloaded file is a {} game, not the {} game its page lists. It was not kept.",
-            format.platform,
+            "The downloaded file is {} game, not the {} game its page lists. It was not kept.",
+            crate::platform::with_article(format.platform),
             approved.platform()
         ));
     }

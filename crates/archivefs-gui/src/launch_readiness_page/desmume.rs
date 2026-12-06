@@ -58,7 +58,7 @@ impl Request {
         Ok(Self {
             plan: plan.clone(),
             candidate: candidate.clone(),
-            content_identity: capture(path)?,
+            content_identity: super::row_link::offered(path, capture)?,
         })
     }
 
@@ -117,6 +117,15 @@ impl Request {
     }
 }
 
+/// The game file's identity: through the shared link gate when the row
+/// involves a library link, otherwise a regular file that is not a link.
+fn content_capture(path: &Path) -> Result<CapturedFileIdentity, String> {
+    match archivefs_core::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => linked,
+        None => capture(path),
+    }
+}
+
 fn capture(path: &Path) -> Result<CapturedFileIdentity, String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -126,11 +135,9 @@ fn capture(path: &Path) -> Result<CapturedFileIdentity, String> {
 }
 
 fn cartridge_code(path: &Path, authorized_file: &CapturedFileIdentity) -> Result<String, String> {
-    let mut file = archivefs_core::launch::process_spawn::open_regular_file_nonblocking(path)
+    let (mut file, opened) = archivefs_core::launch::linked_content::open_content_file(path)
         .map_err(|error| format!("Nintendo DS cartridge could not be opened: {error}"))?;
-    if CapturedFileIdentity::capture(&file.metadata().map_err(|error| error.to_string())?)
-        != *authorized_file
-    {
+    if opened != *authorized_file {
         return Err("Nintendo DS cartridge changed during identity inspection.".into());
     }
     let mut header = [0_u8; 0x200];
@@ -140,7 +147,7 @@ fn cartridge_code(path: &Path, authorized_file: &CapturedFileIdentity) -> Result
     if !code
         .iter()
         .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-        || capture(path)? != *authorized_file
+        || content_capture(path)? != *authorized_file
     {
         return Err("Nintendo DS cartridge identity is invalid or changed.".into());
     }
@@ -171,7 +178,7 @@ pub(crate) fn selected_identity(
     {
         return None;
     }
-    let code = cartridge_code(path, &capture(path).ok()?).ok()?;
+    let code = cartridge_code(path, &content_capture(path).ok()?).ok()?;
     Some(CanonicalIdentityStatus::Resolved(
         archivefs_core::launch::ResolvedIdentity {
             platform_id: "Nintendo DS".into(),
@@ -333,6 +340,8 @@ mod tests {
 
     #[test]
     fn selected_nds_starts_and_reports_exit_without_touching_the_game() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         for code in [0, 7] {
             let (_dir, roots, plan, candidate) = fixture(code);
             let game = candidate.content.resolved_path.as_ref().unwrap();
@@ -381,6 +390,8 @@ mod tests {
 
     #[test]
     fn a_ready_ds_cartridge_reaches_the_blue_play_action_as_local_identity() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         let (_dir, _roots, plan, _candidate) = fixture(0);
         let GamerPlayAction::Launch(request) = blue_play_action(&plan) else {
             panic!("Blue Play must offer the DeSmuME launch");
@@ -425,6 +436,8 @@ mod tests {
 
     #[test]
     fn changed_content_and_archive_are_refused() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         let (_dir, roots, plan, candidate) = fixture(0);
         let request = Request::offer(&plan, &candidate).unwrap();
         std::fs::write(

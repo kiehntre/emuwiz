@@ -118,6 +118,10 @@ mod editions;
 #[path = "database/gdi_disc_tests.rs"]
 mod gdi_disc_tests;
 mod preservation_fingerprint;
+mod tosec_disk_identity;
+#[cfg(test)]
+#[path = "database/tosec_disk_identity_tests.rs"]
+pub(crate) mod tosec_disk_identity_tests;
 pub use preservation_fingerprint::PreservationFreshness;
 mod disc_order;
 pub use dat_current::{
@@ -18252,6 +18256,7 @@ echo "$out"
             crate::launch::LaunchReadiness::Ready
         );
         let request = crate::launch::ScummVmLaunchRequest {
+            offered_content: None,
             selected_game_folder: game.clone(),
             expected_game_key: plan.game_key.clone().unwrap(),
             expected_executable: exe.clone(),
@@ -18264,6 +18269,7 @@ echo "$out"
         for folder in [&ambiguous, &unrelated] {
             let refused =
                 crate::launch::preflight_scummvm_launch(&crate::launch::ScummVmLaunchRequest {
+                    offered_content: None,
                     selected_game_folder: folder.clone(),
                     expected_game_key: "queen:queen".into(),
                     expected_executable: exe.clone(),

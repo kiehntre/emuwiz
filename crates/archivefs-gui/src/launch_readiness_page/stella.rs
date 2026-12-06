@@ -52,7 +52,7 @@ impl Request {
         Ok(Self {
             plan: plan.clone(),
             candidate: candidate.clone(),
-            content_identity: capture(path)?,
+            content_identity: super::row_link::offered(path, capture)?,
         })
     }
 
@@ -111,6 +111,15 @@ impl Request {
     }
 }
 
+/// The game file's identity: through the shared link gate when the row
+/// involves a library link, otherwise a regular file that is not a link.
+fn content_capture(path: &Path) -> Result<CapturedFileIdentity, String> {
+    match archivefs_core::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => linked,
+        None => capture(path),
+    }
+}
+
 fn capture(path: &Path) -> Result<CapturedFileIdentity, String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -126,11 +135,9 @@ fn fresh_identity(
 ) -> Result<CanonicalIdentityStatus, String> {
     // A path-based evidence read may block if this ROM is replaced by a FIFO.
     // Read and hash one validated, nonblocking regular-file handle instead.
-    let file = archivefs_core::launch::process_spawn::open_regular_file_nonblocking(path)
+    let (file, opened) = archivefs_core::launch::linked_content::open_content_file(path)
         .map_err(|error| format!("Atari 2600 cartridge could not be opened safely: {error}"))?;
-    let opened =
-        CapturedFileIdentity::capture(&file.metadata().map_err(|error| error.to_string())?);
-    if opened != *authorized_file || capture(path)? != opened {
+    if opened != *authorized_file || content_capture(path)? != opened {
         return Err("Atari 2600 cartridge changed since launch was selected.".into());
     }
     let mut bytes = Vec::new();
@@ -140,7 +147,7 @@ fn fresh_identity(
     if bytes.len() as u64 > archivefs_core::game_identity::MAX_LOOSE_ROM_BYTES {
         return Err("Atari 2600 cartridge exceeds the supported identity size.".into());
     }
-    if capture(path)? != opened {
+    if content_capture(path)? != opened {
         return Err("Atari 2600 cartridge changed during identity inspection.".into());
     }
     let actual_key = Sha256::digest(&bytes)
@@ -293,6 +300,8 @@ mod tests {
 
     #[test]
     fn selected_atari2600_starts_and_reports_exit_without_touching_the_game() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         for code in [0, 7] {
             let (_dir, roots, plan, candidate) = fixture(code);
             let game = candidate.content.resolved_path.as_ref().unwrap();
@@ -315,6 +324,8 @@ mod tests {
 
     #[test]
     fn changed_content_and_archive_are_refused() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         let (_dir, roots, plan, candidate) = fixture(0);
         let request = Request::offer(&plan, &candidate).unwrap();
         std::fs::write(
@@ -337,6 +348,8 @@ mod tests {
 
     #[test]
     fn fifo_replacing_selected_cartridge_is_refused_without_blocking() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         let (_dir, roots, plan, candidate) = fixture(0);
         let request = Request::offer(&plan, &candidate).unwrap();
         let path = candidate.content.resolved_path.as_ref().unwrap();

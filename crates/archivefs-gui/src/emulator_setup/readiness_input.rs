@@ -14,6 +14,11 @@ use super::profile_resolution::{
     select_for_launch,
 };
 
+/// The content refusal every standalone option gets for a game Play would
+/// serve from a temporary place (a zipped cartridge, a mounted archive).
+pub(crate) const ARCHIVE_NEEDS_RETROARCH: &str =
+    "a game inside an archive launches through RetroArch only";
+
 /// What the builder reads, borrowed. The app builds one from itself; nothing
 /// here is mutated and nothing is launched.
 pub(crate) struct ReadinessSources<'a> {
@@ -41,6 +46,10 @@ pub(crate) struct ReadinessSources<'a> {
     /// The system a current verified catalogue match gives exactly this
     /// unchanged file (see `unverified_media::Established`).
     pub(crate) verified_system: &'a dyn Fn(&Path) -> Option<&'static str>,
+    /// The system exactly this path was verified as, when the file has
+    /// plainly been changed since (`VerifiedSystem::changed_since_verified`).
+    /// Only words the refusal; it never allows a launch.
+    pub(crate) verified_then_changed: &'a dyn Fn(&Path) -> Option<&'static str>,
     /// A one-launch "Try anyway" system for exactly this path (in memory
     /// only; see `unverified_media`). Background workers never have one.
     pub(crate) system_trial: &'a dyn Fn(&Path) -> Option<&'static str>,
@@ -264,9 +273,71 @@ impl ReadinessSources<'_> {
             identity_status = inputs.identity.clone();
         }
 
-        // Read-only Atari ST setup/media projection has no typed launch request.
-        // Preserve stronger/conflicting identities and keep this separate from
-        // canonical game identity, verification and the executable Plan lane.
+        // A Nintendo Switch game file cannot be read without the console's
+        // keys, which EmuWiz never touches, so no route above can resolve it.
+        // Ryujinx starts the file as it is; the snapshot carries the answer.
+        if matches!(
+            identity_status,
+            archivefs_core::launch::CanonicalIdentityStatus::Unknown
+        ) && let Some(path) = focused
+            && crate::emulator_setup::ryujinx::applies(
+                path,
+                (self.platform_hint)(path).as_deref(),
+                selected_game_identity_report.is_some_and(|r| {
+                    r.platform == archivefs_core::game_identity::IdentityPlatform::Switch
+                }),
+            )
+        {
+            return LaunchReadinessInput::Switch(
+                crate::emulator_setup::ryujinx::Controller::snapshot(
+                    &self.readiness.ryujinx,
+                    path.into(),
+                    (self.verified_system)(path)
+                        == Some(archivefs_core::launch::ryujinx::PLATFORM_ID),
+                ),
+            );
+        }
+
+        // An Atari ST disk with an exact TOSEC match proving a single-medium
+        // game takes the planner lane: the identity (AtariST + AtariStTitle)
+        // comes only from that catalogue match, and Hatari is a planner
+        // candidate whose Play request re-derives it at click time.
+        let hatari_dat = matches!(
+            identity_status,
+            archivefs_core::launch::CanonicalIdentityStatus::Unknown
+        )
+        .then(|| {
+            focused.and_then(|path| {
+                crate::emulator_setup::hatari_dat::launch_inputs(
+                    path,
+                    focused_record.and_then(|r| r.mount_plan.archive.identity.platform.as_deref()),
+                )
+            })
+        })
+        .flatten();
+        if let Some(inputs) = &hatari_dat {
+            identity_status = inputs.identity.clone();
+        }
+
+        // An Amstrad CPC disk or tape with an exact TOSEC single-medium match
+        // is a catalogue-verified game. Without one, nothing changes here and
+        // RetroArch's cap32 route keeps its own labelled launch-only key.
+        if matches!(
+            identity_status,
+            archivefs_core::launch::CanonicalIdentityStatus::Unknown
+        ) && let Some(identity) = focused.and_then(|path| {
+            crate::emulator_setup::amstrad_cpc::launch_identity(
+                path,
+                focused_record.and_then(|r| r.mount_plan.archive.identity.platform.as_deref()),
+            )
+        }) {
+            identity_status = identity;
+        }
+
+        // Otherwise the local Atari ST media route (labelled unverified, its
+        // own snapshot and typed request). Preserve stronger/conflicting
+        // identities; the snapshot itself refuses when the catalogue holds
+        // evidence about this disk that is not a verified game.
         if matches!(
             identity_status,
             archivefs_core::launch::CanonicalIdentityStatus::Unknown
@@ -274,6 +345,8 @@ impl ReadinessSources<'_> {
             && (path
                 .extension()
                 .and_then(|x| x.to_str())
+                // `.msa` keeps main's route (the unverified-media lane, where
+                // RetroArch's hatari core may already play it): #753 review.
                 .is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "st" | "stx"))
                 || selected_game_identity_report.is_some_and(|r| {
                     r.platform == archivefs_core::game_identity::IdentityPlatform::AtariST
@@ -496,10 +569,48 @@ impl ReadinessSources<'_> {
                         identity_unverified = Some(basis);
                     }
                     Outcome::NeedsConfirmation(platform) => {
-                        lane_reason =
-                            Some(launch_readiness_page::IdentityUnknownReason::FolderOnly(
-                                archivefs_core::platform::display_name_for(platform),
-                            ));
+                        use launch_readiness_page::IdentityUnknownReason as Reason;
+                        // The same refusal, said as what happened: this is
+                        // not the file that was verified any more.
+                        let changed = prepared_copy.is_none()
+                            && (self.verified_then_changed)(path) == Some(platform);
+                        let name = archivefs_core::platform::display_name_for(platform);
+                        // "Try anyway" is promised only where something
+                        // installed can give it: the same list the Launch
+                        // page offers from. Undecided until RetroArch's
+                        // cores have been looked at.
+                        let scanned = matches!(
+                            self.readiness.retroarch_profiles,
+                            RetroArchProfilesState::Ready(_)
+                        );
+                        // A prepared copy is tried as its own system only;
+                        // that lane is unchanged here.
+                        let tryable = changed
+                            || !scanned
+                            || prepared_copy.is_some()
+                            || match unverified_media::checked_trial_systems(
+                                path,
+                                Some(platform),
+                                &|system| {
+                                    crate::emulator_setup::beebjit::has_route(path, system)
+                                        || crate::emulator_setup::amiga_adf::has_route(path, system)
+                                        || archivefs_core::launch::planning::retroarch_core_installed_for(
+                                            system,
+                                            retroarch_environment,
+                                        )
+                                },
+                            ) {
+                                Ok(systems) => !systems.is_empty(),
+                                Err(Outcome::NotChecked(why)) => return not_checked(why),
+                                Err(_) => return LaunchReadinessInput::EvidenceNotLoaded,
+                            };
+                        lane_reason = Some(if changed {
+                            Reason::ChangedSinceVerified(name)
+                        } else if tryable {
+                            Reason::FolderOnly(name)
+                        } else {
+                            Reason::FolderOnlyNoRoute(name)
+                        });
                     }
                     Outcome::Contradicted { recorded, content } => {
                         lane_reason = Some(
@@ -517,6 +628,7 @@ impl ReadinessSources<'_> {
                             None,
                             &|system| {
                                 crate::emulator_setup::beebjit::has_route(path, system)
+                                    || crate::emulator_setup::amiga_adf::has_route(path, system)
                                     || archivefs_core::launch::planning::retroarch_core_installed_for(
                                         system,
                                         retroarch_environment,
@@ -925,6 +1037,18 @@ impl ReadinessSources<'_> {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        #[allow(unused_mut)]
+        let mut amiberry_adf_requests = amiga_adf
+            .as_ref()
+            .map(|inputs| inputs.amiberry.clone())
+            .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        #[allow(unused_mut)]
+        let mut amiberry_refusals = amiga_adf
+            .as_ref()
+            .map(|inputs| inputs.amiberry_refusals.clone())
+            .unwrap_or_default();
         let (mut amiga_adf_profiles, amiga_adf_requests, mut amiga_adf_scanned) = match amiga_adf {
             Some(inputs) => (inputs.profiles, inputs.requests, true),
             None => (Vec::new(), Vec::new(), false),
@@ -946,14 +1070,52 @@ impl ReadinessSources<'_> {
             inputs.requests
         })
         .unwrap_or_default();
+        // "Try anyway" on an unidentified ADF the unverified lane settled as
+        // Amiga (the person confirmed the system): native Amiberry beside
+        // RetroArch PUAE, bound to the file's own content key and re-derived
+        // at the click; it carries the "game not identified" warning and
+        // records nothing (owner batch #753).
+        #[cfg(target_os = "linux")]
+        let amiberry_trial_routes: Vec<(String, String)> = match (&identity_status, focused) {
+            (archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved), Some(path))
+                if identity_unverified.is_some() && resolved.platform_id == "Amiga" =>
+            {
+                crate::emulator_setup::amiga_adf::unverified_amiberry_inputs(
+                    path,
+                    &resolved.game_key,
+                )
+            }
+            _ => None,
+        }
+        .map(|(profiles, requests, refusals)| {
+            amiberry_refusals.extend(refusals);
+            amiga_adf_profiles.extend(profiles);
+            amiga_adf_scanned = true;
+            let routes = requests
+                .iter()
+                .map(|(adapter, profile, _)| (adapter.clone(), profile.clone()))
+                .collect();
+            amiberry_adf_requests.extend(requests);
+            routes
+        })
+        .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let amiberry_trial_routes: Vec<(String, String)> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let has_amiberry_adf = !amiberry_adf_requests.is_empty();
+        #[cfg(not(target_os = "linux"))]
+        let has_amiberry_adf = false;
         let amiga_whdload_context = (!amiga_whdload_requests.is_empty()
             || !amiga_adf_requests.is_empty()
-            || !amiga_ipf_zip_requests.is_empty())
-        .then_some(launch_readiness_page::AmigaWHDLoadLaunchContext {
-            requests: amiga_whdload_requests,
-            adf: amiga_adf_requests,
-            ipf_zip: amiga_ipf_zip_requests,
-        });
+            || !amiga_ipf_zip_requests.is_empty()
+            || has_amiberry_adf)
+            .then_some(launch_readiness_page::AmigaWHDLoadLaunchContext {
+                requests: amiga_whdload_requests,
+                adf: amiga_adf_requests,
+                ipf_zip: amiga_ipf_zip_requests,
+                #[cfg(target_os = "linux")]
+                amiberry_adf: amiberry_adf_requests,
+            });
         if let Some(binding) = verified_whdload_content {
             content.kind = Some(archivefs_core::launch::LaunchContentKind::Whdload(binding));
         }
@@ -1129,6 +1291,7 @@ impl ReadinessSources<'_> {
                 .chain(flycast_standalone_profiles)
                 .chain(amiga_whdload_profiles)
                 .chain(amiga_adf_profiles)
+                .chain(hatari_dat.map(|inputs| inputs.profiles).unwrap_or_default())
                 .collect();
 
         if let Some(context) = &vice_context {
@@ -1528,6 +1691,10 @@ impl ReadinessSources<'_> {
         #[cfg(target_os = "linux")]
         standalone_profiles
             .extend(crate::launch_readiness_page::atari800::standalone_profile_input());
+        // Native Caprice32: the same, from the user's own Caprice32 setup.
+        #[cfg(target_os = "linux")]
+        standalone_profiles
+            .extend(crate::launch_readiness_page::caprice32::standalone_profile_input());
         let snes9x_roots =
             archivefs_core::patch_manager::Snes9xProfileDiscoveryRoots::from_environment();
         standalone_profiles.extend(
@@ -1592,26 +1759,26 @@ impl ReadinessSources<'_> {
         {
             standalone_profiles.push(profile);
         }
-        if let XeniaProfilesState::Ready(discovery) = &self.readiness.xenia_profiles {
-            let (title_id, media_id) = game_identity_report
-                .map(|report| {
-                    (
-                        report.verified_xex_title_id().map(str::to_owned),
-                        report.verified_xex_media_id().map(str::to_owned),
-                    )
-                })
-                .unwrap_or((None, None));
-            standalone_profiles.extend(discovery.profiles.iter().map(|profile| {
-                archivefs_core::launch::StandaloneProfileInput {
-                    adapter_id: "xenia",
-                    profile_id: profile.profile_id.clone(),
-                    profile_path: Some(profile.configuration_path.clone()),
-                    eligible: profile.eligible,
-                    firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
-                }
-            }));
-            let _ = (title_id, media_id);
-        }
+        // Xenia is found without a scan: its standard profile folder (when
+        // Xenia has made it), any folder already named in Cheats & Mods, and
+        // the program chosen in Set up emulator. Metadata of those few local
+        // paths only; nothing is searched for.
+        let (xenia_roots, xenia_discovery) = xenia_launch_discovery(
+            &self.readiness.xenia_profiles,
+            self.readiness
+                .emulator_setup_overrides
+                .executable(crate::emulator_setup_overrides::OverridableEmulator::Xenia),
+            archivefs_core::patch_manager::xenia_data_home_from_environment().as_deref(),
+        );
+        standalone_profiles.extend(xenia_discovery.profiles.iter().map(|profile| {
+            archivefs_core::launch::StandaloneProfileInput {
+                adapter_id: "xenia",
+                profile_id: profile.profile_id.clone(),
+                profile_path: Some(profile.configuration_path.clone()),
+                eligible: profile.eligible,
+                firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
+            }
+        }));
 
         // The focused game's verified media set(s), from the cached library
         // snapshot, for the shared multi-disc launch decision.
@@ -1716,23 +1883,12 @@ impl ReadinessSources<'_> {
                     }),
                 });
         let xenia_context =
-            if let XeniaProfilesState::Ready(discovery) = &self.readiness.xenia_profiles {
-                let roots = archivefs_core::patch_manager::XeniaProfileDiscoveryRoots {
-                    explicit_configuration_roots: discovery
-                        .profiles
-                        .iter()
-                        .map(|profile| profile.configuration_path.clone())
-                        .collect(),
-                };
-                game_identity_report.map(|report| launch_readiness_page::XeniaLaunchContext {
-                    discovery: discovery.clone(),
-                    roots,
-                    verified_xex_title_id: report.verified_xex_title_id().map(str::to_owned),
-                    verified_xex_media_id: report.verified_xex_media_id().map(str::to_owned),
-                })
-            } else {
-                None
-            };
+            game_identity_report.map(|report| launch_readiness_page::XeniaLaunchContext {
+                discovery: xenia_discovery,
+                roots: xenia_roots,
+                verified_xex_title_id: report.verified_xex_title_id().map(str::to_owned),
+                verified_xex_media_id: report.verified_xex_media_id().map(str::to_owned),
+            });
 
         let standalone_scans_complete = match &identity_status {
             archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity) => {
@@ -1747,13 +1903,10 @@ impl ReadinessSources<'_> {
                         self.readiness.pcsx2_launch_profiles,
                         Pcsx2LaunchProfilesState::Ready(_)
                     ),
-                    "Xbox360" => {
-                        matches!(self.readiness.xenia_profiles, XeniaProfilesState::Ready(_))
-                    }
                     // These lanes are already discovered synchronously by
                     // this read-only input builder using their existing
                     // adapter roots.
-                    "PSX" | "PSP" | "PS3" | "Xbox" => true,
+                    "PSX" | "PSP" | "PS3" | "Xbox" | "Xbox360" => true,
                     "Amiga" => amiga_whdload_context.is_some() || amiga_adf_scanned,
                     _ => true,
                 }
@@ -1825,6 +1978,7 @@ impl ReadinessSources<'_> {
                     crate::emulator_setup::mesen::Selection {
                         path: path.into(),
                         identity: identity_status.clone(),
+                        verified: (self.verified_system)(path) == Some("NES"),
                     },
                 );
                 standalone_profiles.extend(snapshot.inputs());
@@ -1840,19 +1994,34 @@ impl ReadinessSources<'_> {
             &remembered,
         );
         // Only RetroArch can launch a zipped cartridge; a standalone emulator
-        // would be handed the ZIP itself, which its preflight refuses.
+        // would be handed the ZIP itself, which its preflight refuses. Mesen
+        // is the one exception, for a zipped NES cartridge: its Play extracts
+        // the member and prepares it (`launch::mesen_nes_zip`).
         if archivefs_core::launch::is_staged_provenance(&content.provenance) {
+            let mesen_zip = crate::emulator_setup::mesen::stages_zipped_nes(
+                &identity_status,
+                &content,
+                focused,
+            );
             for candidate in &mut plan.candidates {
                 if matches!(
                     candidate.target,
                     archivefs_core::launch::LaunchTarget::Standalone { .. }
-                ) {
+                ) && !(mesen_zip
+                    && matches!(
+                        candidate.target,
+                        archivefs_core::launch::LaunchTarget::Standalone {
+                            adapter_id: "mesen",
+                            ..
+                        }
+                    ))
+                {
                     candidate.readiness = archivefs_core::launch::LaunchReadiness::Blocked;
                     candidate
                         .blockers
                         .push(archivefs_core::launch::LaunchBlocker::new(
                             archivefs_core::launch::LaunchBlockerKind::ContentNotResolved,
-                            "a game inside an archive launches through RetroArch only",
+                            ARCHIVE_NEEDS_RETROARCH,
                         ));
                 }
             }
@@ -1914,11 +2083,27 @@ impl ReadinessSources<'_> {
                         adapter_id,
                         profile_id,
                         ..
-                    } => ipf_zip_routes.contains(&(*adapter_id, profile_id.as_str())),
+                    } => {
+                        ipf_zip_routes.contains(&(*adapter_id, profile_id.as_str()))
+                            || amiberry_trial_routes.iter().any(|(adapter, profile)| {
+                                adapter == adapter_id && profile == profile_id
+                            })
+                    }
                     _ => false,
                 },
             );
         }
+        // After the unverified lane's own warning step: an Amiberry try on
+        // the library-platform local route gets its "game not identified"
+        // warning here, and a refused Amiberry shows its own reason.
+        #[cfg(target_os = "linux")]
+        crate::emulator_setup::amiga_adf::warn_unidentified_tries(
+            &mut plan,
+            amiga_whdload_context
+                .as_ref()
+                .map_or(&[][..], |context| context.amiberry_adf.as_slice()),
+            &amiberry_refusals,
+        );
         if let Some(probe) = &arcade_probe {
             crate::arcade_mame_probe::apply_warnings(&mut plan, probe);
         }
@@ -2264,6 +2449,93 @@ fn bbc_route_basis(
         identity_unverified
             .unwrap_or(crate::emulator_setup::unverified_media::SystemBasis::Verified)
     })
+}
+
+/// The Xenia folders and program a launch may use, and what is in them now:
+/// the standard profile folder of `data_home` when Xenia has made it, every
+/// folder a Cheats & Mods scan already found, and the program chosen in Set
+/// up emulator. Reads metadata of those paths only.
+pub(crate) fn xenia_launch_discovery(
+    scanned: &XeniaProfilesState,
+    chosen_executable: Option<&std::path::Path>,
+    data_home: Option<&std::path::Path>,
+) -> (
+    archivefs_core::patch_manager::XeniaProfileDiscoveryRoots,
+    archivefs_core::patch_manager::XeniaProfileDiscovery,
+) {
+    let explicit = match scanned {
+        XeniaProfilesState::Ready(discovery) => discovery
+            .profiles
+            .iter()
+            .map(|profile| profile.configuration_path.clone())
+            .collect(),
+        XeniaProfilesState::NotScanned => Vec::new(),
+    };
+    let roots = archivefs_core::patch_manager::XeniaProfileDiscoveryRoots {
+        explicit_configuration_roots: explicit,
+        chosen_executable: chosen_executable.map(std::path::Path::to_path_buf),
+    }
+    .with_standard_profile(data_home);
+    let discovery = archivefs_core::patch_manager::discover_xenia_profiles(&roots);
+    (roots, discovery)
+}
+
+#[cfg(all(test, unix))]
+mod xenia_launch_discovery_tests {
+    use super::xenia_launch_discovery;
+    use crate::emulator_setup::XeniaProfilesState;
+    use archivefs_core::patch_manager::resolve_xenia_launch_binding_with;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_never_started_xenia_has_no_profile_and_nothing_is_made() {
+        let home = tempfile::tempdir().unwrap();
+        let (roots, discovery) =
+            xenia_launch_discovery(&XeniaProfilesState::NotScanned, None, Some(home.path()));
+        assert!(roots.explicit_configuration_roots.is_empty());
+        assert!(discovery.profiles.is_empty());
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_standard_profile_and_the_chosen_appimage_give_a_launch_binding() {
+        let home = tempfile::tempdir().unwrap();
+        let data_home = home.path().canonicalize().unwrap();
+        let profile = data_home.join("Xenia");
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::write(profile.join("xenia-canary.config.toml"), b"").unwrap();
+        let appimage = data_home.join("Xenia.AppImage");
+        std::fs::write(&appimage, b"\x7fELF\x02\x01\x01\x00 not a real program").unwrap();
+        std::fs::set_permissions(&appimage, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Found without any scan and without typing a folder anywhere.
+        let (roots, discovery) = xenia_launch_discovery(
+            &XeniaProfilesState::NotScanned,
+            Some(&appimage),
+            Some(&data_home),
+        );
+        assert_eq!(roots.explicit_configuration_roots, vec![profile.clone()]);
+        assert_eq!(roots.chosen_executable.as_deref(), Some(appimage.as_path()));
+        assert_eq!(discovery.profiles.len(), 1);
+        assert!(discovery.profiles[0].eligible);
+        let binding = resolve_xenia_launch_binding_with(
+            &discovery.profiles[0],
+            roots.chosen_executable.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(binding.executable, appimage);
+
+        // Without a chosen program the profile is found but cannot start.
+        let (roots, discovery) =
+            xenia_launch_discovery(&XeniaProfilesState::NotScanned, None, Some(&data_home));
+        assert!(
+            resolve_xenia_launch_binding_with(
+                &discovery.profiles[0],
+                roots.chosen_executable.as_deref()
+            )
+            .is_err()
+        );
+    }
 }
 
 #[cfg(test)]

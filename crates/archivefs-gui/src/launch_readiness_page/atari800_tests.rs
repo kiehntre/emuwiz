@@ -21,6 +21,24 @@ fn atr_bytes() -> Vec<u8> {
     bytes
 }
 
+/// Stores a "Check version" result for `program` (bound to its bytes).
+fn record_version(paths: &Atari800Paths, program: &Path) {
+    use archivefs_core::launch::version_probe::{
+        ExecutableStamp, VersionEvidence, VersionSource, hash_regular_file, hex,
+    };
+    archivefs_core::launch::atari800_setup::save_version_evidence(
+        paths,
+        &VersionEvidence {
+            executable: program.to_owned(),
+            version: "5.0.0".into(),
+            sha256: hex(&hash_regular_file(program).unwrap()),
+            stamp: ExecutableStamp::of_path(program).unwrap(),
+            source: VersionSource::SelfReportedOutput,
+        },
+    )
+    .unwrap();
+}
+
 fn write_program(path: &Path, body: &str) {
     std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -76,6 +94,16 @@ impl Fixture {
         ] {
             apply_edit(&paths, edit).unwrap();
         }
+        // The configured program is checked automatically. The stand-in is a
+        // script, which the real probe refuses to run, so that check fails
+        // with its reason; the check is then recorded as the button would.
+        let (_, resolution) = resolve_from(&paths).unwrap();
+        assert!(matches!(
+            resolution.blockers.as_slice(),
+            [archivefs_core::launch::atari800_setup::Atari800SetupBlocker::VersionCheckFailed(reason)]
+                if reason.contains("Atari800 version was not checked")
+        ));
+        record_version(&paths, &root.join("atari800"));
         let (_, resolution) = resolve_from(&paths).unwrap();
         assert!(resolution.eligible(), "{:?}", resolution.blockers);
         // This thread's Atari800 environment is the scratch setup above.
@@ -176,7 +204,14 @@ fn a_ready_atr_reaches_blue_play_with_every_caveat() {
     let warnings = request.unverified_warnings();
     assert!(warnings.iter().any(|line| line.contains("not a DAT check")));
     assert!(warnings.iter().any(|line| line.contains("cannot verify")));
-    assert!(warnings.iter().any(|line| line.contains("discarded")));
+    // Owner instruction 10 (2026-12-05): the disk is a kept working disk, so
+    // the page no longer says its changes are discarded.
+    assert!(!warnings.iter().any(|line| line.contains("discarded")));
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("your original disk is never changed"))
+    );
 }
 
 #[test]
@@ -601,4 +636,112 @@ fn tied_other_routes_never_let_native_atari800_win_play_by_default() {
     assert!(atari800_launchable(&plan, &plan.candidates[2]));
     plan.candidates[2].preference = CandidatePreference::Remembered;
     assert!(is_atari800_launch(&gamer_play_action(&blue_input(&plan))));
+}
+
+#[test]
+fn the_version_check_button_refuses_an_unpinnable_program_and_keeps_the_setup() {
+    let fixture = Fixture::new(0);
+    let program = fixture.root().join("atari800");
+    let before = load_setup(&fixture.paths.setup_file).unwrap();
+    // A script cannot be descriptor-pinned, so it is never run.
+    let error = apply_edit(&fixture.paths, Edit::CheckVersion(program.clone())).unwrap_err();
+    assert!(
+        error.contains("Atari800 version was not checked"),
+        "{error}"
+    );
+    assert_eq!(load_setup(&fixture.paths.setup_file).unwrap(), before);
+    // A program changed after its check is rechecked automatically; this
+    // one cannot be pinned, so it is blocked with that reason.
+    write_program(&program, "exit 0 # another build");
+    let (_, resolution) = resolve_from(&fixture.paths).unwrap();
+    assert!(matches!(
+        resolution.blockers.as_slice(),
+        [archivefs_core::launch::atari800_setup::Atari800SetupBlocker::VersionCheckFailed(_)]
+    ));
+    // The setup file stays in the format the installed EmuWiz reads.
+    let text = std::fs::read_to_string(&fixture.paths.setup_file).unwrap();
+    assert!(
+        text.contains("\"version\": 1") && !text.contains("version_check"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_program_that_cannot_be_checked_is_usable_after_one_confirmation() {
+    let fixture = Fixture::new(0);
+    let program = fixture.root().join("atari800");
+    // A wrapper script replaces the checked program: the automatic check
+    // refuses it unrun, and the setup offers "use it anyway", not a dead end.
+    write_program(&program, "exit 0 # a wrapper");
+    let (_, resolution) = resolve_from(&fixture.paths).unwrap();
+    let blocker = resolution.blockers.first().unwrap().clone();
+    assert!(blocker.acknowledgeable(), "{blocker:?}");
+    assert!(blocker.to_string().ends_with("Use it anyway?"), "{blocker}");
+    let message = apply_edit(
+        &fixture.paths,
+        Edit::UseUnchecked(program.clone(), blocker.to_string()),
+    )
+    .unwrap();
+    assert!(message.contains("without a version check"), "{message}");
+    let (setup, resolution) = resolve_from(&fixture.paths).unwrap();
+    assert!(resolution.eligible(), "{:?}", resolution.blockers);
+    assert!(setup.unchecked_use.is_some());
+    // The setup file stays in the format the installed EmuWiz reads.
+    let text = std::fs::read_to_string(&fixture.paths.setup_file).unwrap();
+    assert!(
+        text.contains("\"version\": 1") && !text.contains("unchecked"),
+        "{text}"
+    );
+    // A different program file asks again.
+    write_program(&program, "exit 0 # another wrapper");
+    let (_, resolution) = resolve_from(&fixture.paths).unwrap();
+    assert!(resolution.blockers.iter().any(|b| b.acknowledgeable()));
+}
+
+/// The Atari800 card in Emulator Setup saves the same program setting as the
+/// Launch page, so an Atari800 off PATH becomes a candidate whose setup panel
+/// (machine, ROMs, version check) is then reachable.
+#[test]
+fn a_program_off_path_chosen_in_emulator_setup_makes_atari800_a_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+    let program = root.join("elsewhere/atari800");
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let paths = Atari800Paths {
+        setup_file: root.join("config/atari800_setup.json"),
+        seed_directory: root.join("data/atari800"),
+    };
+    TEST_PATHS.with(|slot| *slot.borrow_mut() = Some(paths.clone()));
+    assert!(standalone_profile_input().is_none());
+    assert!(select_program(PathBuf::from("atari800")).is_err());
+    assert!(standalone_profile_input().is_none());
+    select_program(program.clone()).unwrap();
+    assert_eq!(selected_program(), Some(program.clone()));
+    let input = standalone_profile_input().expect("now a candidate");
+    assert_eq!(input.profile_path, Some(program));
+    assert!(!input.eligible);
+    TEST_PATHS.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// #753 acceptance: after "Use this Atari800 anyway" the row said "Used
+/// without a version check", though the check had run and refused. It now
+/// says why the version was not confirmed.
+#[test]
+fn a_program_used_anyway_says_why_its_version_was_not_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("atari800");
+    std::fs::write(&program, "#!/bin/sh\n").unwrap();
+    let agreed = archivefs_core::launch::atari800_setup::UncheckedProgramUse {
+        executable: program.clone(),
+        sha256: "00".repeat(32),
+        stamp: archivefs_core::launch::version_probe::ExecutableStamp::of_path(&program).unwrap(),
+        reason: "Atari800 version check failed: the executable is owned by another user.".into(),
+    };
+    let note = unchecked_use_note(&agreed);
+    assert!(note.contains("owned by another user"), "{note}");
+    assert!(note.contains("Used anyway, as you chose"), "{note}");
+    assert!(!note.contains("without a version check"), "{note}");
+    assert!(!note.contains(".)"), "{note}");
 }

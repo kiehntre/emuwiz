@@ -244,14 +244,56 @@ fn disc_image_replaced_by_a_directory_is_rejected() {
 }
 
 #[test]
-fn symlink_content_is_rejected() {
-    let ready = build_ready_fixture("symlink-content");
-    let link = ready.fixture.path("games/link.iso");
-    symlink(&ready.request.selected_content_path, &link).unwrap();
+fn a_library_link_to_the_game_launches_through_the_link_path() {
+    let ready = build_ready_fixture("linked-game");
+    let real = ready.request.selected_content_path.clone();
+    let before = fs::read(&real).unwrap();
+    let siblings = fs::read_dir(real.parent().unwrap()).unwrap().count();
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    let link = ready.fixture.path("library/link.iso");
+    symlink(&real, &link).unwrap();
+    let mut request = ready.request.clone();
+    request.selected_content_path = link.clone();
+    let command = preflight_xemu_launch(&request, &ready.roots).expect("the linked game launches");
+    // The emulator is given the row (link) path, so what it names after the
+    // content keeps its name; the real game and its folder are untouched.
+    assert_eq!(command.selection.content_path, link);
+    assert!(command.arguments.contains(&link.into_os_string()));
+    assert_eq!(fs::read(&real).unwrap(), before);
+    assert_eq!(
+        fs::read_dir(real.parent().unwrap()).unwrap().count(),
+        siblings
+    );
+}
+
+#[test]
+fn a_game_below_a_linked_folder_launches_through_the_row_path() {
+    let ready = build_ready_fixture("linked-folder");
+    let real = ready.request.selected_content_path.clone();
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    symlink(real.parent().unwrap(), ready.fixture.path("library/system")).unwrap();
+    let row = ready
+        .fixture
+        .path("library/system")
+        .join(real.file_name().unwrap());
+    let mut request = ready.request.clone();
+    request.selected_content_path = row.clone();
+    let command = preflight_xemu_launch(&request, &ready.roots)
+        .expect("the game below a linked folder launches");
+    assert_eq!(command.selection.content_path, row);
+}
+
+#[test]
+fn a_broken_library_link_is_refused_with_its_cause() {
+    let ready = build_ready_fixture("broken-link");
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    let link = ready.fixture.path("library/link.iso");
+    symlink(ready.fixture.path("gone/game.iso"), &link).unwrap();
     let mut request = ready.request.clone();
     request.selected_content_path = link;
     let error = preflight_xemu_launch(&request, &ready.roots).unwrap_err();
     assert_eq!(error.kind, XemuLaunchPreflightErrorKind::ContentIsSymlink);
+    assert!(error.detail.contains("not there"), "{}", error.detail);
 }
 
 #[test]

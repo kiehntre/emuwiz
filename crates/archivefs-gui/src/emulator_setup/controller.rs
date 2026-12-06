@@ -375,6 +375,22 @@ impl ArchiveFsApp {
                     .set_configuration_folder(emulator, None);
                 self.start_doctor_scan(context.clone());
             }
+            Some(emulator_setup_page::EmulatorSetupAction::StartXeniaOnce(executable)) => {
+                let started = archivefs_core::patch_manager::xenia_data_home_from_environment()
+                    .ok_or_else(|| "the home folder is unknown".to_string())
+                    .and_then(|data_home| {
+                        archivefs_core::launch::xenia_first_start::start_xenia_for_first_setup(
+                            &executable,
+                            &data_home,
+                        )
+                    });
+                if let Err(reason) = started {
+                    self.emulator_readiness.emulator_setup_page.reject(
+                        crate::emulator_setup_overrides::OverridableEmulator::Xenia,
+                        format!("Xenia was not started: {reason}."),
+                    );
+                }
+            }
             None => {}
         }
     }
@@ -1058,6 +1074,12 @@ impl ArchiveFsApp {
                     )?
                 })
         };
+        let verified_then_changed = |path: &Path| {
+            self.catalogued_verified_system
+                .as_ref()
+                .filter(|(hinted, _)| hinted == path)
+                .and_then(|(path, system)| system.changed_since_verified(path))
+        };
         let system_unknown = |path: &Path| {
             self.catalogued_row_health
                 .as_ref()
@@ -1095,6 +1117,7 @@ impl ArchiveFsApp {
             platform_hint: &platform_hint,
             platform_source: &platform_source,
             verified_system: &verified_system,
+            verified_then_changed: &verified_then_changed,
             system_trial: &system_trial,
             remembered_system: &remembered_system,
             system_unknown: &system_unknown,
