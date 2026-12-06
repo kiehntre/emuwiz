@@ -42,13 +42,39 @@ pub struct ProcScanReport {
 
 pub struct ProcScanQuiescence {
     proc_root: PathBuf,
+    /// The emulator executables the person configured (a chosen AppImage
+    /// under any file name). Matched only by the scan for a save that does
+    /// not exist yet, so every present-save scan is exactly as before.
+    executables: Vec<PathBuf>,
 }
 impl ProcScanQuiescence {
     pub fn new() -> Self {
         Self::with_root(PathBuf::from("/proc"))
     }
     pub fn with_root(proc_root: PathBuf) -> Self {
-        Self { proc_root }
+        Self {
+            proc_root,
+            executables: Vec::new(),
+        }
+    }
+    /// Also count a process running one of `executables` (as given and as
+    /// resolved) as the emulator, in [`Self::report_for_missing_target`].
+    pub fn with_executables(mut self, executables: impl IntoIterator<Item = PathBuf>) -> Self {
+        for executable in executables {
+            if let Ok(real) = fs::canonicalize(&executable)
+                && !self.executables.contains(&real)
+            {
+                self.executables.push(real);
+            }
+            if !self.executables.contains(&executable) {
+                self.executables.push(executable);
+            }
+        }
+        self
+    }
+    fn configured_executable(&self, value: &str) -> bool {
+        let value = Path::new(value.trim().trim_end_matches(" (deleted)"));
+        !value.as_os_str().is_empty() && self.executables.iter().any(|known| known == value)
     }
     /// Strict scan: every uninspectable process is `Unknown`.
     pub fn report(&self, binding: &DirectorySaveBinding) -> ProcScanReport {
@@ -181,6 +207,14 @@ impl ProcScanQuiescence {
                         if leaf == "cmdline" && who.launch_arguments(&tokens) {
                             report.emulator_processes.push(pid);
                         }
+                        // The configured executable, by path (missing-save
+                        // scan only, see `executables`).
+                        if card.is_none()
+                            && leaf == "cmdline"
+                            && self.configured_executable(executable)
+                        {
+                            report.emulator_processes.push(pid);
+                        }
                         tokens_seen.extend(tokens.iter().map(|token| token.to_string()));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound && !dir.exists() => {
@@ -229,6 +263,13 @@ impl ProcScanQuiescence {
             }
             // After an update or a replaced AppImage the kernel shows the
             // running file as "<path> (deleted)": still the same program.
+            if card.is_none()
+                && executable.as_ref().is_ok_and(|executable| {
+                    self.configured_executable(&executable.to_string_lossy())
+                })
+            {
+                report.emulator_processes.push(pid);
+            }
             if let Ok(executable) = executable
                 && who.name(executable.to_string_lossy().trim_end_matches(" (deleted)"))
             {

@@ -27,6 +27,9 @@ pub(super) struct DiscChoice {
     game_key: String,
     check: DiscSaveCheck,
     answers: PathBuf,
+    /// The RetroArch executable the person chose (an AppImage under any
+    /// name), so a running one is seen when the save does not exist yet.
+    executables: Vec<PathBuf>,
     carrying: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     failure: Option<String>,
 }
@@ -42,7 +45,7 @@ pub(super) enum DiscCheck {
 }
 
 /// The playlist launch of `request`, if it is one RetroArch keeps a battery
-/// save for: (save folder inputs, playlist, game key).
+/// save for: (save folder inputs, playlist, game key, chosen executable).
 fn playlist_launch(
     request: &launch_readiness_page::TypedLaunchRequest,
 ) -> Option<(
@@ -50,6 +53,7 @@ fn playlist_launch(
     String,
     archivefs_core::launch::MultiDiscPlaylist,
     String,
+    Vec<PathBuf>,
 )> {
     match request {
         launch_readiness_page::TypedLaunchRequest::RetroArch(r, Some((_, playlist))) => Some((
@@ -57,6 +61,7 @@ fn playlist_launch(
             r.core_stem.clone(),
             playlist.clone(),
             r.expected_game_key.clone(),
+            r.expected_appimage_executable.iter().cloned().collect(),
         )),
         _ => None,
     }
@@ -91,7 +96,8 @@ impl NativeWorkflows {
         asked: std::time::Instant,
         request: &launch_readiness_page::TypedLaunchRequest,
     ) -> bool {
-        let Some((profile, core_stem, playlist, game_key)) = playlist_launch(request) else {
+        let Some((profile, core_stem, playlist, game_key, executables)) = playlist_launch(request)
+        else {
             return true;
         };
         if self.disc_choice.is_some() {
@@ -110,6 +116,7 @@ impl NativeWorkflows {
                             game_key,
                             check,
                             answers,
+                            executables,
                             carrying: None,
                             failure: None,
                         });
@@ -262,6 +269,7 @@ impl NativeWorkflows {
         let check = choice.check.clone();
         let answers = choice.answers.clone();
         let game_key = choice.game_key.clone();
+        let executables = choice.executables.clone();
         let repaint = context.clone();
         std::thread::spawn(move || {
             let now = std::time::SystemTime::now()
@@ -275,7 +283,8 @@ impl NativeWorkflows {
                         &chosen,
                         &roots,
                         &game_key,
-                        &archivefs_core::save_snapshots::history::default_closure_observer(),
+                        &archivefs_core::save_snapshots::history::default_closure_observer()
+                            .with_executables(executables),
                         now,
                     )
                 })
@@ -327,6 +336,7 @@ mod tests {
             game_key: "quest".into(),
             check: check.clone(),
             answers: PathBuf::from("/nonexistent/answers.json"),
+            executables: Vec::new(),
             carrying: None,
             failure: None,
         });

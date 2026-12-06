@@ -316,6 +316,35 @@ fn a_missing_target_with_the_emulator_running_is_refused() {
     assert!(!f.save.exists());
 }
 
+/// Owner approval 2026-12-06 / VULCAN (2): RetroArch started from the
+/// executable the person chose, under a name that says nothing, is the
+/// emulator by its path: refused.
+#[test]
+fn a_missing_target_with_a_custom_executable_running_is_refused() {
+    let f = fixture();
+    let confirmed = missing(&f);
+    let chosen = PathBuf::from("/opt/games/MyEmulator-build.AppImage");
+    let processes: &[(&str, &str, &[u8])] = &[(
+        "12",
+        "MyEmulator-bui",
+        b"/opt/games/MyEmulator-build.AppImage\0--fullscreen\0",
+    )];
+    // By name alone it is not RetroArch: the scan would say Closed.
+    let by_name = proc(f.dir.path(), "custom", processes);
+    assert_eq!(
+        by_name
+            .report_for_missing_target(&restore_closure_binding(&f))
+            .state,
+        EmulatorQuiescence::Closed
+    );
+    let observer = proc(f.dir.path(), "custom", processes).with_executables([chosen]);
+    assert_eq!(
+        refused(restore_missing(&f, &confirmed, &observer)),
+        SaveRestoreRefusal::EmulatorRunning
+    );
+    assert!(!f.save.exists());
+}
+
 /// VULCAN spec 6.3: a process that cannot be read keeps it Unknown.
 #[test]
 fn a_missing_target_with_an_unreadable_process_is_unknown() {
