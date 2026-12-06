@@ -42,6 +42,10 @@ pub(super) enum Action {
     Open(PathBuf, Box<Stored>),
 }
 
+/// A copy read from disk on a worker: its path and its bytes, or why it
+/// could not be read.
+type ReadCopy = (PathBuf, Result<Vec<u8>, String>);
+
 #[derive(Default)]
 pub(super) struct Creator {
     copies: Vec<SaveCopy>,
@@ -57,7 +61,7 @@ pub(super) struct Creator {
     sums_running: Option<SumsJob>,
     /// Copies being read on a worker thread (the files may be on a slow or
     /// remote disk).
-    reading: Option<std::sync::mpsc::Receiver<Vec<(PathBuf, Result<Vec<u8>, String>)>>>,
+    reading: Option<std::sync::mpsc::Receiver<Vec<ReadCopy>>>,
     /// A checksum search over the current copies finished and found none.
     searched_none: bool,
     /// The person confirmed the game does not check its save.
@@ -377,7 +381,7 @@ impl Creator {
         }
     }
 
-    fn take_copies(&mut self, read: Vec<(PathBuf, Result<Vec<u8>, String>)>) {
+    fn take_copies(&mut self, read: Vec<ReadCopy>) {
         for (path, bytes) in read {
             let name = path.display().to_string();
             match bytes {
