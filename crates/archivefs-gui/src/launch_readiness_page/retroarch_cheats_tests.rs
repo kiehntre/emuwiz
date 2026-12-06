@@ -855,6 +855,70 @@ fn a_cheat_launch_that_exits_normally_after_a_failed_save_warns_about_the_save()
     assert_eq!(kept_output(&mut state), 0);
 }
 
+#[test]
+fn an_ended_play_hands_its_build_core_and_game_on_so_its_new_states_become_verified() {
+    use archivefs_core::save_library::state_origin::{self, RetroArchRun};
+    use archivefs_core::save_snapshots::StateCompatibility;
+    use std::sync::{Arc, Mutex};
+    let world = World::new("Genesis Plus GX");
+    let choice = world.choice(CHT, &["Infinite Lives"]);
+    let mut state = state_for(&world, choice);
+    let runs: Arc<Mutex<Vec<RetroArchRun>>> = Arc::default();
+    let seen = runs.clone();
+    state.record_states_with(Arc::new(move |run| seen.lock().unwrap().push(run)));
+    // RetroArch and the core were installed before this run started: a
+    // change at or after the launch second means nothing is recorded.
+    std::thread::sleep(Duration::from_millis(1100));
+    state.start_with_cheats(world.request.clone());
+    run_state(&mut state);
+    let runs = runs.lock().unwrap().clone();
+    let [run] = runs.as_slice() else {
+        panic!("one ended run, got {}", runs.len())
+    };
+    assert!(run.made_with_cheats);
+    assert_eq!(
+        run.game_key.as_deref(),
+        Some(world.request.expected_game_key.as_str())
+    );
+    assert!(run.arguments.iter().any(|a| a == "-L"));
+    // A state RetroArch wrote during that run is recorded for that build,
+    // core and game, and then restores as Verified; one from before is not.
+    let states = world.root.join("states");
+    let before = states.join("game.state1");
+    fs::write(&before, b"older").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&before)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(run.launched_unix_seconds - 600))
+        .unwrap();
+    let written = states.join("game.state2");
+    fs::write(&written, b"made during the run").unwrap();
+    let records = world.root.join("state-records");
+    let now = run.launched_unix_seconds + 5;
+    assert_eq!(
+        state_origin::record_retroarch_run(&records, run, &states, now).unwrap(),
+        1
+    );
+    let recorded = state_origin::recorded_for_sha(&records, &{
+        use sha2::Digest;
+        sha2::Sha256::digest(b"made during the run")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    })
+    .unwrap();
+    let installed = state_origin::as_installed_now(&recorded).unwrap();
+    assert_eq!(
+        state_origin::compatibility_of_path(&records, &written, Some(&installed)),
+        StateCompatibility::Verified
+    );
+    assert!(matches!(
+        state_origin::compatibility_of_path(&records, &before, Some(&installed)),
+        StateCompatibility::Unknown(_)
+    ));
+}
+
 /// A fake process table: `comm` running, or only a shell.
 fn processes(
     world: &World,
