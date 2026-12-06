@@ -1241,6 +1241,12 @@ pub fn undo_journal_recovery(
 
     if live_journal.as_ref() != Some(&receipt.journal) {
         put_back(&original_journal, &journal_path, &receipt.journal)?;
+        // Make the restored journal durable before the database is replaced:
+        // a power cut between the two renames must never leave the old
+        // database's replacement on disk without its journal.
+        if let Some(parent) = journal_path.parent() {
+            sync_dir(parent)?;
+        }
     }
     #[cfg(test)]
     if UNDO_STOP_AFTER_JOURNAL.with(std::cell::Cell::get) {
