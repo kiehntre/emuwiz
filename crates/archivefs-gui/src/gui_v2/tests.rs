@@ -94,6 +94,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         game_dat_check: Default::default(),
         session_checks: (None, None),
         saved_recheck: Default::default(),
+        scan_pause: Default::default(),
         auto_identify: Default::default(),
         dat_auto_update: Default::default(),
         folder_check: Default::default(),
@@ -134,6 +135,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         interacted: false,
         loaded: true,
         library_failure: None,
+        library_repair: Default::default(),
         notice: None,
         handoff_status: None,
         confirm_scan: false,
@@ -759,6 +761,25 @@ pub(super) fn text(output: &egui::FullOutput) -> Vec<String> {
     texts
 }
 
+/// Every drawn text with its top edge, for failure messages.
+pub(super) fn all_text_tops(output: &egui::FullOutput) -> Vec<(String, i32)> {
+    fn gather(shape: &egui::Shape, output: &mut Vec<(String, i32)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let short: String = text.galley.text().chars().take(28).collect();
+                output.push((short, text.pos.y as i32));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| gather(shape, output)),
+            _ => {}
+        }
+    }
+    let mut tops = Vec::new();
+    for shape in &output.shapes {
+        gather(&shape.shape, &mut tops);
+    }
+    tops
+}
+
 pub(super) fn text_bounds(output: &egui::FullOutput, wanted: &str) -> Vec<egui::Rect> {
     fn gather(shape: &egui::Shape, wanted: &str, output: &mut Vec<egui::Rect>) {
         match shape {
@@ -1349,6 +1370,7 @@ fn gui_v2_frontend_projection_preview_runs_on_the_background_worker() {
                 state: Box::new(crate::playing_library_page::PlayingLibraryPageState::default()),
                 generation: 12,
                 kind: super::PlayingLibraryJobKind::PreviewRomm,
+                cancel: Default::default(),
             },
         )
         .unwrap();
@@ -1460,6 +1482,157 @@ fn gui_v2_duplicate_playing_library_submit_is_refused() {
     app.playing_library_generation = 1;
     app.start_playing_library_job(super::PlayingLibraryJobKind::Preview);
     assert_eq!(app.playing_library_job.as_ref().unwrap().id, 99);
+}
+
+// Owner (2026-12-04, release blocker): the export Undo preview runs as one
+// cancellable background job. Asking again while it runs starts no second
+// reader; after a Cancel, a new request waits until the old one has ended.
+#[test]
+fn gui_v2_undo_preview_is_one_cancellable_job_and_repeats_never_pile_up() {
+    use crate::playing_library_page::{PlayingLibraryPageAction, UndoReviewState, UndoTarget};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    let job = app
+        .playing_library_job
+        .as_ref()
+        .expect("a background job")
+        .id;
+    assert_eq!(
+        app.playing_library_job.as_ref().unwrap().kind,
+        super::PlayingLibraryJobKind::PrepareUndoPreview
+    );
+    assert!(
+        app.playing_library.undo_preview_preparing(),
+        "nothing read on the GUI thread"
+    );
+    assert!(matches!(
+        app.activity.jobs.get(&job).unwrap().cancel_policy,
+        super::activity::CancelPolicy::SafeNow
+    ));
+    // Asked again (or Recheck) while it runs: the same job answers.
+    for _ in 0..5 {
+        app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(
+            UndoTarget::Linked,
+        ));
+        assert_eq!(app.playing_library_job.as_ref().unwrap().id, job);
+        assert!(app.playing_library.undo_preview_preparing());
+    }
+    // Cancel: the job is told to stop and the preview closes.
+    app.handle_playing_library_action(PlayingLibraryPageAction::CancelUndo);
+    assert!(
+        app.job_cancel_flag(job)
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    assert!(
+        app.playing_library
+            .undo_review(UndoTarget::Linked)
+            .is_none()
+    );
+    // Asked again before the stopped job has ended: refused with a reason,
+    // no second reader.
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    assert_eq!(app.playing_library_job.as_ref().unwrap().id, job);
+    match app.playing_library.undo_review(UndoTarget::Linked) {
+        Some(UndoReviewState::Ready { text: Err(why), .. }) => {
+            assert_eq!(why, crate::playing_library_page::UNDO_PREVIEW_BUSY)
+        }
+        _ => panic!("refused while the earlier job is still running"),
+    }
+    // The stopped job ends: its result is not shown.
+    let mut finished = app.playing_library.clone();
+    finished.cancel_undo();
+    let generation = app.playing_library_job.as_ref().unwrap().generation;
+    app.finish_playing_library_job(
+        job,
+        super::PlayingLibraryJobKind::PrepareUndoPreview,
+        Box::new(finished),
+        generation,
+    );
+    assert!(app.playing_library_job.is_none());
+    // Now a new request starts a fresh job, whose result is shown.
+    app.playing_library.cancel_undo();
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    let second = app.playing_library_job.as_ref().expect("a fresh job");
+    let (second_id, generation) = (second.id, second.generation);
+    assert_ne!(second_id, job);
+    let mut finished = app.playing_library.clone();
+    finished.prepare_undo_preview(
+        &archivefs_core::launch::es_de_publish::DirectReader,
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    app.finish_playing_library_job(
+        second_id,
+        super::PlayingLibraryJobKind::PrepareUndoPreview,
+        Box::new(finished),
+        generation,
+    );
+    assert!(matches!(
+        app.playing_library.undo_review(UndoTarget::Linked),
+        Some(UndoReviewState::Ready { .. })
+    ));
+}
+
+// History asks for another export's preview while the page's own is still
+// being prepared: it is told why it must wait, never left waiting silently.
+#[test]
+fn gui_v2_undo_preview_for_another_export_waits_with_a_reason() {
+    use crate::playing_library_page::{PlayingLibraryPageAction, UndoReviewState, UndoTarget};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    let job = app.playing_library_job.as_ref().unwrap().id;
+    let other = super::history_view::tests::tx(
+        "history-row",
+        archivefs_core::dat::rename_apply::model::TransactionState::Applied,
+        vec![],
+    );
+    app.request_undo_preview(UndoTarget::Linked, Some(other));
+    assert_eq!(
+        app.playing_library_job.as_ref().unwrap().id,
+        job,
+        "no second reader"
+    );
+    match app.playing_library.undo_review_for("history-row") {
+        Some(UndoReviewState::Ready { text: Err(why), .. }) => {
+            assert_eq!(why, crate::playing_library_page::UNDO_PREVIEW_BUSY)
+        }
+        _ => panic!("History's row is told why it waits"),
+    }
+}
+
+// Cancel on the activity card stops the job; the preview it leaves behind
+// is closed rather than left "preparing" for ever.
+#[test]
+fn gui_v2_undo_preview_stopped_from_activity_closes_the_preview() {
+    use crate::playing_library_page::{PlayingLibraryPageAction, UndoTarget};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    let job = app.playing_library_job.as_ref().unwrap();
+    let (id, generation) = (job.id, job.generation);
+    // Stopped part-way: the worker's copy is still "preparing".
+    let unfinished = app.playing_library.clone();
+    app.finish_playing_library_job(
+        id,
+        super::PlayingLibraryJobKind::PrepareUndoPreview,
+        Box::new(unfinished),
+        generation,
+    );
+    assert!(!app.playing_library.undo_preview_preparing());
+    assert!(
+        app.playing_library
+            .undo_review(UndoTarget::Linked)
+            .is_none()
+    );
+    assert!(
+        app.activity
+            .jobs
+            .get(&id)
+            .unwrap()
+            .summary
+            .contains("stopped")
+    );
 }
 
 #[test]
@@ -9282,6 +9455,34 @@ fn the_system_chooser_keeps_confirm_and_cancel_on_screen_at_the_supported_window
                     .iter()
                     .any(|rect| rect.max.y <= height && rect.min.y >= 0.0),
                 "{label} is off-screen at {width}x{height}: {bounds:?}"
+            );
+        }
+    }
+}
+
+/// Once a system is picked the confirmation text is added below the list. It
+/// used to push "Confirm system" off a 900 px window (found in the 1cdfc4a4
+/// Organise acceptance check).
+#[test]
+fn the_system_chooser_keeps_confirm_on_screen_after_a_system_is_picked() {
+    for (width, height) in [(1000.0_f32, 700.0_f32), (1290.0, 850.0), (1600.0, 900.0)] {
+        let context = egui::Context::default();
+        let mut app = review_app(&context, vec![(1, "Mystery", "Unknown system")]);
+        app.review.choosing = Some(super::identity_review_page::SystemChoice {
+            query: "game".into(),
+            selected: Some("GameCube"),
+        });
+        app.router.current = Route::ReviewIdentity(1);
+        frame(&context, &mut app, [width, height]);
+        let output = frame(&context, &mut app, [width, height]);
+        for label in ["Confirm system", "Cancel"] {
+            let bounds = text_bounds(&output, label);
+            assert!(
+                bounds
+                    .iter()
+                    .any(|rect| rect.max.y <= height && rect.min.y >= 0.0),
+                "{label} is off-screen at {width}x{height} with a system picked: {bounds:?}; drawn: {:?}",
+                all_text_tops(&output)
             );
         }
     }
