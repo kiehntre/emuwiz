@@ -516,17 +516,46 @@ fn malformed_and_truncated_atr_fail_soft() {
     }
 }
 
+/// Owner instruction 2026-12-05 (linked launch, instruction 7): a linked
+/// disk works like an ordinary one, bound to the real file; a link that
+/// cannot be used is still refused.
 #[test]
-fn source_and_parent_symlinks_refused() {
+fn source_and_parent_symlinks_are_planned_from_the_real_disk_and_unusable_links_refused() {
     let mut f = Fixture::new(Atari800MediaFormat::Atr);
-    let link = f.temp.path().join("link.atr");
-    symlink(&f.media.path, &link).unwrap();
-    f.media.path = link;
-    assert!(plan_atari800(&f.profile, &f.media).is_err());
-    let parent = f.temp.path().join("parent-link");
-    symlink(f.temp.path(), &parent).unwrap();
-    f.media.path = parent.join("Not an Atari 5200 title.dat");
-    assert!(plan_atari800(&f.profile, &f.media).is_err());
+    let real = f.media.path.canonicalize().unwrap();
+    let before = fs::read(&real).unwrap();
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("link.atr");
+    symlink(&real, &link).unwrap();
+    let parent = links.path().join("parent-link");
+    symlink(real.parent().unwrap(), &parent).unwrap();
+    for path in [link, parent.join("Not an Atari 5200 title.dat")] {
+        f.media.path = path.clone();
+        let plan = plan_atari800(&f.profile, &f.media).unwrap();
+        assert!(
+            plan.sandbox.sources().any(|source| {
+                source.original_path == real && source.sha256 == f.media.verified_source_sha256
+            }),
+            "{}",
+            path.display()
+        );
+        assert!(
+            plan.sandbox
+                .sources()
+                .all(|source| source.original_path != path)
+        );
+    }
+    assert_eq!(fs::read(&real).unwrap(), before);
+    // A link that leads nowhere, and two that lead to each other.
+    let broken = links.path().join("broken.atr");
+    symlink(links.path().join("gone.atr"), &broken).unwrap();
+    let (loop_a, loop_b) = (links.path().join("a.atr"), links.path().join("b.atr"));
+    symlink(&loop_b, &loop_a).unwrap();
+    symlink(&loop_a, &loop_b).unwrap();
+    for unusable in [broken, loop_a] {
+        f.media.path = unusable;
+        assert!(plan_atari800(&f.profile, &f.media).is_err());
+    }
 }
 
 #[test]

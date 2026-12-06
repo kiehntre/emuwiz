@@ -185,23 +185,143 @@ fn insufficient_total_space_refuses_before_copying_any_member() {
     assert!(f.transactions().is_empty());
 }
 
+/// A separate folder for library links, so that nothing else in a test is
+/// reached through one.
+fn links() -> TempDir {
+    tempfile::tempdir().unwrap()
+}
+
 #[test]
-fn source_symlink_parent_symlink_and_path_traversal_refused() {
+fn source_path_traversal_relative_path_and_unusable_links_refused() {
     let f = Fixture::new();
-    let linked = f.temp.path().join("link.d88");
-    symlink(&f.source, &linked).unwrap();
-    let parent = f.temp.path().join("linked-parent");
-    symlink(f.temp.path(), &parent).unwrap();
+    let links = links();
+    // A link that leads nowhere.
+    let broken = links.path().join("broken.d88");
+    symlink(links.path().join("gone.d88"), &broken).unwrap();
+    // Two links that lead to each other.
+    let (loop_a, loop_b) = (
+        links.path().join("loop-a.d88"),
+        links.path().join("loop-b.d88"),
+    );
+    symlink(&loop_b, &loop_a).unwrap();
+    symlink(&loop_a, &loop_b).unwrap();
+    // A link into a place the link gate never reads.
+    let system = links.path().join("system.d88");
+    symlink("/proc/version", &system).unwrap();
+    // A link to a folder where a game file is expected.
+    let folder = links.path().join("folder.d88");
+    symlink(f.temp.path(), &folder).unwrap();
     for path in [
-        linked,
-        parent.join("source.d88"),
+        broken,
+        loop_a,
+        system,
+        folder,
         f.temp.path().join("a/../source.d88"),
         PathBuf::from("relative.d88"),
     ] {
         let mut member = f.member();
-        member.source = path;
-        assert!(plan_sandbox(declaration(), &[member], ProfileSeed::Empty).is_err());
+        member.source = path.clone();
+        assert!(
+            plan_sandbox(declaration(), &[member], ProfileSeed::Empty).is_err(),
+            "{}",
+            path.display()
+        );
     }
+    assert!(f.transactions().is_empty());
+}
+
+/// Owner instruction 2026-12-05 (linked launch, instruction 7): an authorised
+/// linked game works like an ordinary one. The link gate resolves it and the
+/// plan is bound to the REAL file; the emulator only ever sees the copy.
+#[test]
+fn source_symlink_and_parent_symlink_are_planned_from_the_real_file() {
+    let f = Fixture::new();
+    let real = f.source.canonicalize().unwrap();
+    let links = links();
+    let linked = links.path().join("link.d88");
+    symlink(&real, &linked).unwrap();
+    let parent = links.path().join("linked-parent");
+    symlink(real.parent().unwrap(), &parent).unwrap();
+    let bytes = b"entirely synthetic disk bytes";
+    let expected: [u8; 32] = Sha256::digest(bytes).into();
+    for path in [linked, parent.join("source.d88")] {
+        let mut member = f.member();
+        member.source = path.clone();
+        let plan = plan_sandbox(declaration(), &[member], ProfileSeed::Empty).unwrap();
+        let sources: Vec<_> = plan.sources().collect();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].original_path, real, "{}", path.display());
+        assert_eq!(sources[0].sha256, expected);
+        let prepared = f.manager.prepare(&plan).unwrap();
+        let scratch = prepared.mappings()[0].scratch_path.clone();
+        assert!(scratch.starts_with(prepared.workspace_path()));
+        assert!(
+            host_fs::symlink_metadata(&scratch)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(host_fs::read(&scratch).unwrap(), bytes);
+        assert_ne!(scratch, real);
+        assert_eq!(host_fs::read(&real).unwrap(), bytes);
+        prepared.cleanup().unwrap();
+    }
+}
+
+#[test]
+fn only_game_media_may_be_reached_through_a_link() {
+    let f = Fixture::new();
+    let real = f.source.canonicalize().unwrap();
+    let links = links();
+    let linked = links.path().join("link.d88");
+    symlink(&real, &linked).unwrap();
+    for role in [
+        MediaRole::Config,
+        MediaRole::State,
+        MediaRole::ConfigReferenced,
+    ] {
+        let mut member = f.member();
+        member.source = linked.clone();
+        member.role = role;
+        assert!(
+            plan_sandbox(declaration(), &[f.member(), member], ProfileSeed::Empty).is_err(),
+            "{role:?}"
+        );
+    }
+    // The profile seed is never taken through a link either.
+    let seed = ProfileSeed::KnownProfile {
+        source: linked,
+        scratch_relative: "seed.cfg".into(),
+    };
+    assert!(plan_sandbox(declaration(), &[f.member()], seed).is_err());
+}
+
+/// The plan binds the real file, not the link. A link re-pointed after the
+/// plan cannot swap in other content: what is prepared is the file that was
+/// planned, and a planned file that itself changed is refused.
+#[test]
+fn a_link_re_pointed_after_the_plan_never_swaps_in_other_content() {
+    let f = Fixture::new();
+    let real = f.source.canonicalize().unwrap();
+    let links = links();
+    let linked = links.path().join("link.d88");
+    symlink(&real, &linked).unwrap();
+    let mut member = f.member();
+    member.source = linked.clone();
+    let plan = plan_sandbox(declaration(), &[member], ProfileSeed::Empty).unwrap();
+    let other = links.path().join("other.d88");
+    host_fs::write(&other, b"a different disk altogether!!").unwrap();
+    host_fs::remove_file(&linked).unwrap();
+    symlink(&other, &linked).unwrap();
+    let prepared = f.manager.prepare(&plan).unwrap();
+    assert_eq!(
+        host_fs::read(&prepared.mappings()[0].scratch_path).unwrap(),
+        b"entirely synthetic disk bytes"
+    );
+    prepared.cleanup().unwrap();
+    // The planned file itself is replaced: refused before any copy is used.
+    host_fs::write(&real, b"replaced after the plan was made").unwrap();
+    assert!(f.manager.prepare(&plan).is_err());
 }
 
 #[test]
