@@ -13,8 +13,8 @@
 
 use super::*;
 use archivefs_core::launch::multidisc_saves::{
-    CarryRoots, DiscSaveCheck, FoundSave, carry_over, check_playlist_saves, default_answers_path,
-    record_answer,
+    CarryRoots, DiscSaveCheck, FoundSave, carry_over, check_playlist_saves_with_confirmations,
+    default_answers_path, record_answer,
 };
 
 /// Said wherever this question is shown (ORACLE 2026-12-06).
@@ -61,10 +61,30 @@ fn playlist_launch(
             r.core_stem.clone(),
             playlist.clone(),
             r.expected_game_key.clone(),
-            r.expected_appimage_executable.iter().cloned().collect(),
+            launch_executables(r),
         )),
         _ => None,
     }
+}
+
+/// The RetroArch programs this launch uses, as configured and shown to the
+/// person: the exact program (a native build resolved from PATH, under any
+/// file name) and the chosen AppImage. The missing-save scan counts a
+/// process running any of them as RetroArch (owner approval 2026-12-06:
+/// custom executable identities).
+fn launch_executables(request: &archivefs_core::launch::RetroArchLaunchRequest) -> Vec<PathBuf> {
+    let mut executables: Vec<PathBuf> = Vec::new();
+    for path in request
+        .expected_executable_binding
+        .iter()
+        .map(|binding| binding.path.clone())
+        .chain(request.expected_appimage_executable.iter().cloned())
+    {
+        if !executables.contains(&path) {
+            executables.push(path);
+        }
+    }
+    executables
 }
 
 /// What the person sees for one save: its time and size.
@@ -140,7 +160,21 @@ impl NativeWorkflows {
                     .ok()
                     .zip(default_answers_path().ok())
                     .map(|(folder, answers)| {
-                        (check_playlist_saves(&folder, &playlist, &answers), answers)
+                        // The player's confirmations of these discs: a set
+                        // later covered by a catalogue set keeps its save.
+                        let confirmations = archivefs_core::default_database_path()
+                            .map(|database| {
+                                archivefs_core::media_set::player_confirmed::PlayerConfirmedStore::beside_database(&database)
+                            });
+                        let check = match &confirmations {
+                            Ok(store) => check_playlist_saves_with_confirmations(
+                                &folder, &playlist, &answers, store,
+                            ),
+                            Err(_) => archivefs_core::launch::multidisc_saves::check_playlist_saves(
+                                &folder, &playlist, &answers,
+                            ),
+                        };
+                        (check, answers)
                     });
             let _ = sender.send(found);
             context.request_repaint();
@@ -300,6 +334,46 @@ impl NativeWorkflows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of #774 (R3): the carry-over's closure scan is given the
+    /// exact RetroArch program of the launch (a native build under any
+    /// name) and the chosen AppImage, not only the AppImage.
+    #[test]
+    fn the_carry_over_knows_the_launchs_own_retroarch_programs() {
+        use archivefs_core::emulator_environment::retroarch::{
+            ProfileKind, ProfileRef, ProfileScope,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("ra-nightly-build");
+        std::fs::write(&program, b"#!").unwrap();
+        let mut request = archivefs_core::launch::RetroArchLaunchRequest {
+            launch_choice: None,
+            selected_content_path: "/library/Quest (Disc 1).cue".into(),
+            expected_platform_id: "PSX".into(),
+            expected_game_key: "a".repeat(64),
+            profile: ProfileRef {
+                profile_kind: ProfileKind::Native,
+                scope: ProfileScope::User,
+            },
+            core_stem: "pcsx_rearmed".into(),
+            saturn_core_selection: None,
+            expected_snapshot_evidence: None,
+            expected_appimage_executable: None,
+            expected_executable_binding: Some(
+                archivefs_core::launch::execution::RetroArchExecutableBinding::capture(
+                    program.clone(),
+                )
+                .unwrap(),
+            ),
+            expected_configuration_file: None,
+        };
+        assert_eq!(launch_executables(&request), [program.clone()]);
+        let appimage = PathBuf::from("/opt/RA/Custom.AppImage");
+        request.expected_appimage_executable = Some(appimage.clone());
+        assert_eq!(launch_executables(&request), [program.clone(), appimage]);
+        request.expected_appimage_executable = Some(program.clone());
+        assert_eq!(launch_executables(&request), [program]);
+    }
 
     fn save(name: &str, size: u64, at: u64) -> FoundSave {
         FoundSave {

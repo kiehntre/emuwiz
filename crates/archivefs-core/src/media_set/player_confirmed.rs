@@ -110,8 +110,10 @@ const MAX_RETIRED: usize = 64;
 
 fn new_set_id() -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|error| format!("a new id for the set could not be made ({error})"))?;
+    use ring::rand::{SecureRandom, SystemRandom};
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "a new id for the set could not be made".to_string())?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 

@@ -253,6 +253,26 @@ fn restore_guarded(
 ) -> Result<GuardedRestore, SaveRestoreError> {
     let target = &confirmed.target_binding.target_path;
     let window = Window::open_for_restore(emulator, target, observer);
+    // A save that does not exist yet is created only on a proved closure,
+    // whatever the caller's preview said.
+    if window.missing {
+        match window.before {
+            SaveQuiescenceRequirement::ConfirmedClosed => {}
+            SaveQuiescenceRequirement::Running => {
+                return Err(SaveRestoreError::Refused(
+                    SaveRestoreRefusal::EmulatorRunning,
+                ));
+            }
+            SaveQuiescenceRequirement::InUse => {
+                return Err(SaveRestoreError::Refused(SaveRestoreRefusal::SaveInUse));
+            }
+            SaveQuiescenceRequirement::Unknown => {
+                return Err(SaveRestoreError::Refused(
+                    SaveRestoreRefusal::EmulatorStateUnknown,
+                ));
+            }
+        }
+    }
     let fresh = match state {
         None => {
             build_single_file_restore_preflight(snapshot, &confirmed.target_binding, window.before)

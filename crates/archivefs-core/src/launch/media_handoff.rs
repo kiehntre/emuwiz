@@ -373,6 +373,29 @@ pub fn playlist_names(set: &MediaSet, discs: &[PathBuf]) -> PlaylistNames {
     PlaylistNames { current, earlier }
 }
 
+/// The names a player-confirmed set with id `key` and discs `discs` had
+/// (its set-id name and the old path name), for a save left under them after
+/// a catalogue set came to cover the same discs (review of #774, R2). Same
+/// rules as [`playlist_names`] for that set.
+pub fn player_confirmed_names(key: &str, discs: &[PathBuf]) -> Vec<String> {
+    let mut hash = Sha256::new();
+    for part in ["emuwiz-playlist-set-v1", key] {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    let by_set = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let legacy = legacy_path_digest(key, discs);
+    if legacy == by_set {
+        vec![by_set]
+    } else {
+        vec![by_set, legacy]
+    }
+}
+
 /// The catalogue content hash recorded for `disc` in `set`, if any.
 fn content_hash_of(set: &MediaSet, disc: &Path) -> Option<String> {
     set.members

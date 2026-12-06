@@ -683,6 +683,9 @@ fn a_carried_multi_disc_save_has_its_undo_on_the_saves_page() {
         ) -> EmulatorQuiescence {
             EmulatorQuiescence::Closed
         }
+        fn observe_missing_target(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+            EmulatorQuiescence::Closed
+        }
     }
     let dir = tempfile::tempdir().unwrap();
     let saves = dir.path().join("saves");

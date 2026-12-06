@@ -17,6 +17,9 @@ impl QuiescenceProvider for Closed {
     ) -> EmulatorQuiescence {
         EmulatorQuiescence::Closed
     }
+    fn observe_missing_target(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        EmulatorQuiescence::Closed
+    }
 }
 
 struct World {
@@ -108,6 +111,81 @@ fn a_disc_named_save_is_offered_and_carried_over_verified_with_undo() {
     undo_single_file_guarded(&listed[0], StateEmulator::RetroArch, &Closed).expect("undone");
     assert!(!check.target.exists());
     assert_eq!(fs::read(&original).unwrap(), b"progress on disc 1");
+}
+
+/// A fake process table for the real scan: one process per (pid, comm,
+/// command line).
+fn fake_proc(
+    root: &std::path::Path,
+    processes: &[(&str, &str, &[u8])],
+) -> crate::memory_card_inventory::restore_guard::ProcScanQuiescence {
+    for (pid, comm, cmdline) in processes {
+        let base = root.join(pid);
+        fs::create_dir_all(base.join("fd")).unwrap();
+        fs::write(base.join("comm"), format!("{comm}\n")).unwrap();
+        fs::write(base.join("cmdline"), cmdline).unwrap();
+        fs::write(base.join("status"), "State:\tS (sleeping)\n").unwrap();
+    }
+    crate::memory_card_inventory::restore_guard::ProcScanQuiescence::with_root(root.to_path_buf())
+}
+
+/// Review of #774 (B1): with the real process scan (over a fake /proc), a
+/// disc-named save is carried over to a playlist save that does not exist
+/// yet (In Cold Blood's case) when RetroArch is not running, and refused
+/// while it runs, or runs from the executable the person chose.
+#[test]
+fn the_real_scan_carries_over_to_a_missing_playlist_save_only_when_retroarch_is_closed() {
+    let world = World::new();
+    world.save("Quest (Disc 1).srm", b"progress on disc 1");
+    let check = world.check(&[]);
+    assert!(check.current.is_none());
+
+    let running = fake_proc(
+        &world.dir.path().join("proc-running"),
+        &[("21", "retroarch", b"/usr/bin/retroarch\0--verbose\0")],
+    );
+    let refused = carry_over(
+        &check,
+        &check.offered[0],
+        &world.roots(),
+        "quest",
+        &running,
+        100,
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(!check.target.exists());
+
+    let custom: &[(&str, &str, &[u8])] = &[("22", "my-emu", b"/opt/emu/my-emu\0")];
+    let chosen = fake_proc(&world.dir.path().join("proc-custom"), custom)
+        .with_executables([std::path::PathBuf::from("/opt/emu/my-emu")]);
+    assert!(
+        carry_over(
+            &check,
+            &check.offered[0],
+            &world.roots(),
+            "quest",
+            &chosen,
+            101
+        )
+        .is_err()
+    );
+    assert!(!check.target.exists());
+
+    let closed = fake_proc(
+        &world.dir.path().join("proc-closed"),
+        &[("23", "bash", b"/bin/bash\0")],
+    );
+    let receipt = carry_over(
+        &check,
+        &check.offered[0],
+        &world.roots(),
+        "quest",
+        &closed,
+        102,
+    )
+    .expect("carried with the real scan");
+    assert!(receipt.target_was_missing);
+    assert_eq!(fs::read(&check.target).unwrap(), b"progress on disc 1");
 }
 
 #[test]

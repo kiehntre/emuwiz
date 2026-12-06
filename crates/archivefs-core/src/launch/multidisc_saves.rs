@@ -16,8 +16,9 @@ use crate::persistent_state_inventory::StateEmulator;
 use crate::save_snapshots::{
     EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveRestoreApplyOptions,
     SaveRestoreReceipt, SaveSnapshotRequest, SaveTargetBinding,
-    build_single_file_restore_preflight, create_snapshot_of_file_for, history::restore_quiescence,
-    single_file_guard::restore_single_file_guarded, tree_restore::safety::QuiescenceProvider,
+    build_single_file_restore_preflight, create_snapshot_of_file_for,
+    history::restore_quiescence_creating, single_file_guard::restore_single_file_guarded,
+    tree_restore::safety::QuiescenceProvider,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -75,6 +76,59 @@ pub fn check_playlist_saves(
         &playlist.earlier_names,
         answers,
     )
+}
+
+/// [`check_playlist_saves`], also offering saves under the names of the
+/// player's stored confirmations of exactly these discs: a set confirmed by
+/// the player and later covered by a catalogue set keeps its earlier save
+/// (review of #774, R2). An unavailable store adds nothing. Reads files:
+/// call from a worker.
+pub fn check_playlist_saves_with_confirmations(
+    folder: &Path,
+    playlist: &MultiDiscPlaylist,
+    answers: &Path,
+    confirmations: &crate::media_set::player_confirmed::PlayerConfirmedStore,
+) -> DiscSaveCheck {
+    let mut earlier = playlist.earlier_names.clone();
+    if let Ok(orders) = confirmations.load() {
+        let current = playlist
+            .playlist_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned());
+        for name in confirmed_earlier_names(&orders, &playlist.discs) {
+            if Some(&name) != current.as_ref() && !earlier.contains(&name) {
+                earlier.push(name);
+            }
+        }
+    }
+    check_disc_saves(
+        folder,
+        &playlist.playlist_path,
+        &playlist.discs,
+        &earlier,
+        answers,
+    )
+}
+
+/// The earlier playlist names of every confirmation in `orders` whose discs
+/// are exactly `discs` (any order).
+pub fn confirmed_earlier_names(
+    orders: &[crate::media_set::player_confirmed::PlayerConfirmedOrder],
+    discs: &[PathBuf],
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for order in orders {
+        let paths: Vec<PathBuf> = order.discs.iter().map(|disc| disc.path.clone()).collect();
+        if paths.len() != discs.len() || !paths.iter().all(|path| discs.contains(path)) {
+            continue;
+        }
+        for name in super::media_handoff::player_confirmed_names(&order.key(), &paths) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 /// [`check_playlist_saves`] from the playlist's parts.
@@ -290,7 +344,7 @@ pub fn carry_over(
         return Err("The copy does not match the chosen save. Nothing was changed.".into());
     }
     let binding = SaveTargetBinding::from_snapshot(&snapshot);
-    let quiescence = restore_quiescence(StateEmulator::RetroArch, &check.target, observer);
+    let quiescence = restore_quiescence_creating(StateEmulator::RetroArch, &check.target, observer);
     let preflight = build_single_file_restore_preflight(&snapshot, &binding, quiescence);
     if !preflight.ready() {
         return Err(format!(

@@ -861,3 +861,83 @@ fn a_set_that_gains_hashes_remembers_its_set_id_and_old_path_names() {
     );
     assert_eq!(unhashed.earlier[0], hashed.earlier[1]);
 }
+
+/// Review of #774 (R2): a set the player confirmed, later covered by a
+/// catalogue set (its discs gained hashes), is named by content from then
+/// on; the save under its confirmed name is still offered to carry over.
+#[test]
+fn a_confirmed_set_covered_by_a_catalogue_set_keeps_its_earlier_save_offered() {
+    use crate::media_set::player_confirmed::{
+        PlayerConfirmedOrder, PlayerConfirmedStore, player_confirmed_set,
+    };
+    let r = root("confirmed-then-catalogue");
+    let paths: Vec<PathBuf> = (1..=2).map(|n| disc(&r, n)).collect();
+    for (n, path) in paths.iter().enumerate() {
+        write_disc(path, n as u16 + 1);
+    }
+    let store = PlayerConfirmedStore::at(r.join("player-confirmed-disc-orders.json"));
+    store
+        .confirm(PlayerConfirmedOrder::capture(&paths).unwrap())
+        .unwrap();
+    let order = store.load().unwrap().remove(0);
+    let records: Vec<MediaRecord> = paths
+        .iter()
+        .map(|path| MediaRecord {
+            source: MediaSource {
+                path: path.clone(),
+                archive_member: None,
+            },
+            platform: Some("PSX".into()),
+            family: Some(MediaFamily::Optical),
+            format: "cue".into(),
+            availability: MediaAvailability::Observed,
+            evidence: Vec::new(),
+            warnings: Vec::new(),
+        })
+        .collect();
+    let cache = r.join("playlists");
+    let confirmed = playlist(plan_multidisc_launch(
+        &[player_confirmed_set(&order, &records).unwrap()],
+        &paths[0],
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    let catalogue = playlist(plan_multidisc_launch(
+        &[hashed_set_with(&paths)],
+        &paths[0],
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    let confirmed_name = confirmed
+        .playlist_path
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_ne!(catalogue.playlist_path, confirmed.playlist_path);
+    // The catalogue set alone does not know the confirmed name.
+    assert!(!catalogue.earlier_names.contains(&confirmed_name));
+
+    let saves = r.join("saves");
+    fs::create_dir_all(&saves).unwrap();
+    fs::write(
+        saves.join(format!("{confirmed_name}.srm")),
+        b"confirmed progress",
+    )
+    .unwrap();
+    let answers = r.join("answers.json");
+    let without = super::super::multidisc_saves::check_playlist_saves(&saves, &catalogue, &answers);
+    assert!(without.offered.is_empty());
+    let with = super::super::multidisc_saves::check_playlist_saves_with_confirmations(
+        &saves, &catalogue, &answers, &store,
+    );
+    assert_eq!(with.offered.len(), 1, "{with:?}");
+    assert_eq!(
+        with.offered[0].path,
+        saves.join(format!("{confirmed_name}.srm"))
+    );
+}
