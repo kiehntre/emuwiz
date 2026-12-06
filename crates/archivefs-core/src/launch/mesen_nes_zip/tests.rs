@@ -190,7 +190,16 @@ impl Fixture {
     ) -> Result<LaunchedMesenProcess, crate::launch::mesen_execution::MesenLaunchPreflightError>
     {
         let (request, identity) = self.request(member_bytes);
-        preflight_and_launch_mesen(&request, &self.roots, &identity, move || evidence)
+        // A private sandbox root of its own, as every session test uses.
+        let sandbox = self.root.join("sandbox");
+        fs::create_dir_all(&sandbox).unwrap();
+        crate::launch::mesen_execution::launch_mesen_with(
+            &request,
+            &self.roots,
+            &identity,
+            move || evidence,
+            || crate::launch::safe_launch_sandbox::SandboxManager::open(&sandbox),
+        )
     }
 
     fn release(&self) {
@@ -255,13 +264,20 @@ fn a_headerless_dump_in_mesens_database_launches_natively_under_its_stem_as_nes(
         .launch(&data, MesenNesCatalogueEvidence::default())
         .expect("a dump Mesen's own database names starts natively");
     let given = f.given();
-    assert_eq!(given.file_name().unwrap(), "Game (USA).nes");
+    // Mesen gets the private session's copy of the extracted file.
+    assert_eq!(given.file_name().unwrap(), "primary-00.nes");
     assert_eq!(
         fs::read(&given).unwrap(),
         data,
         "bytes unchanged, no header"
     );
-    assert_eq!(process.staged_path(), Some(given.as_path()));
+    let staged = process
+        .staged_path()
+        .expect("the extracted file")
+        .to_path_buf();
+    assert_eq!(staged.file_name().unwrap(), "Game (USA).nes");
+    assert_ne!(staged, given);
+    assert_eq!(fs::read(&staged).unwrap(), data);
     assert_eq!(fs::read(&f.zip).unwrap(), zip_before, "ZIP never modified");
     f.release();
     wait_for_exit(&mut process);
@@ -292,10 +308,10 @@ fn a_verified_dump_gets_the_catalogues_header_when_the_result_hashes_to_the_entr
         )
         .expect("a verified dump with an exact catalogue header starts");
     let given = f.given();
+    assert_eq!(given.file_name().unwrap(), "primary-00.nes");
     assert_eq!(
-        given.file_name().unwrap(),
-        "Game (USA).nes",
-        "same name: saves follow it"
+        process.staged_path().unwrap().file_name().unwrap(),
+        "Game (USA).nes"
     );
     let mut expected = header.to_vec();
     expected.extend_from_slice(&data);
@@ -417,7 +433,7 @@ fn a_mapper_conflict_with_mesens_database_is_settled_by_the_catalogue_header() {
         )
         .expect("the verified header route starts it");
     let given = f.given();
-    assert_eq!(given.file_name().unwrap(), "Game (USA).nes");
+    assert_eq!(given.file_name().unwrap(), "primary-00.nes");
     let bytes = fs::read(&given).unwrap();
     assert_eq!(
         crate::nes_header_evidence::parse_ines_header(&bytes[..16])
@@ -439,27 +455,35 @@ fn the_extracted_copy_is_kept_while_mesen_runs_and_removed_after_it_exits() {
         .launch(&data, MesenNesCatalogueEvidence::default())
         .unwrap();
     let given = f.given();
-    let folder = given.parent().unwrap().to_path_buf();
+    let staged = process.staged_path().unwrap().to_path_buf();
+    let folder = staged.parent().unwrap().to_path_buf();
     for _ in 0..5 {
         assert!(process.poll().is_none());
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(given.exists(), "kept while Mesen may still read it");
+    assert!(
+        given.exists() && staged.exists(),
+        "kept while Mesen may still read them"
+    );
     f.release();
     wait_for_exit(&mut process);
     assert!(!folder.exists(), "removed once Mesen has exited");
 
-    // Dropped while still running (EmuWiz closed): the copy stays.
+    // Dropped while still running (EmuWiz closed): the extracted copy stays.
     fs::remove_file(f.root.join("release")).unwrap();
     fs::remove_file(f.root.join("given")).unwrap();
     let process = f
         .launch(&data, MesenNesCatalogueEvidence::default())
         .unwrap();
     let given = f.given();
+    let staged = process.staged_path().unwrap().to_path_buf();
     drop(process);
-    assert!(given.exists(), "never removed under a running Mesen");
+    assert!(
+        given.exists() && staged.exists(),
+        "never removed under a running Mesen"
+    );
     f.release();
-    fs::remove_dir_all(given.parent().unwrap()).unwrap();
+    fs::remove_dir_all(staged.parent().unwrap()).unwrap();
 }
 
 #[test]

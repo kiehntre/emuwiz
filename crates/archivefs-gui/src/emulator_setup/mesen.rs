@@ -183,6 +183,11 @@ pub(crate) fn contract_blocker(
     {
         return Some(format!("Mesen settings: {detail}."));
     }
+    if let Some(reason) =
+        launch::mesen_execution::mesen_session_refusal(profile, &binding.executable)
+    {
+        return Some(reason);
+    }
     let firmware = launch::mesen_nes::inspect_mesen_nes_firmware(profile, content);
     if !matches!(
         firmware.firmware,

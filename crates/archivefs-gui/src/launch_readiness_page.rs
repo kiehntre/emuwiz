@@ -2032,7 +2032,7 @@ impl StandaloneLaunchState {
                 process.exit_report().and_then(snes9x::exit_failure)
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Mesen(process)))) => {
-                process.exit_report().and_then(mesen::exit_failure)
+                mesen::exit_failure(process)
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::SameBoy(process)))) => {
                 process.exit_report().and_then(sameboy::exit_failure)
@@ -6976,7 +6976,7 @@ pub(crate) fn show_standalone_launch_action(
                 }
             }
             Some(StandaloneLaunchStage::Exited(StandaloneProcess::Mesen(p))) => {
-                if p.exit_report().and_then(mesen::exit_failure).is_some() {
+                if mesen::exit_failure(p).is_some() {
                     "Failed"
                 } else {
                     "Exited"
