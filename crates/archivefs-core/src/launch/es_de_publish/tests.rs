@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tempfile::tempdir;
 
@@ -2104,4 +2104,345 @@ fn gamelist_republication_after_links_were_undone_is_not_stale() {
     std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&source, &destination).unwrap();
     apply_es_de_gamelist_publication(&publication).unwrap();
+}
+
+// Review B1: a stock ES-DE home defines no custom systems, but keeps a game
+// list per system under gamelists/. Every one of them is checked: a bundled
+// system's list protects links by file name (its ROM folder is not known);
+// a custom system's list resolves `./` against its ROM folder.
+#[test]
+fn undo_checks_the_game_list_of_every_system_not_only_custom_ones() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("ES-DE");
+    let profile = profile_with_psx_system(&home);
+    for system in ["psx", "nes"] {
+        std::fs::create_dir_all(home.join("gamelists").join(system)).unwrap();
+    }
+    std::fs::write(
+        home.join("gamelists/nes/gamelist.xml"),
+        "<gameList><game><path>./Played.nes</path><name>Played</name><playcount>3</playcount></game></gameList>",
+    )
+    .unwrap();
+    let lists = es_de_profile_gamelists(&profile).unwrap();
+    let nes = home.join("gamelists/nes/gamelist.xml");
+    let (_, nes_root) = lists
+        .iter()
+        .find(|(path, _)| *path == nes)
+        .expect("bundled system checked");
+    assert!(
+        nes_root.is_none(),
+        "an unknown ROM folder protects by file name"
+    );
+    // The custom system's list is checked once (with its ROM folder when
+    // ES-DE's settings make it known; this fixture sets none).
+    assert_eq!(
+        lists
+            .iter()
+            .filter(|(path, _)| *path == home.join("gamelists/psx/gamelist.xml"))
+            .count(),
+        1
+    );
+
+    let references = es_de_gamelist_references(&nes, nes_root.as_deref(), &DirectReader).unwrap();
+    assert!(references.references(std::path::Path::new("/anywhere/nes/Played.nes")));
+    assert!(!references.references(std::path::Path::new("/anywhere/nes/Other.nes")));
+
+    // A link out of the profile is never followed. ES-DE would follow it
+    // and read a list there, so the lists cannot all be inspected and the
+    // caller keeps every link (review of #779, R1; was: skipped).
+    std::os::unix::fs::symlink(dir.path(), home.join("gamelists/escape")).unwrap();
+    let error = es_de_profile_gamelists(&profile).unwrap_err().to_string();
+    assert!(
+        error.contains("gamelists/escape") && error.contains("is a link"),
+        "{error}"
+    );
+}
+
+/// Runs `body` with a fake mount table: `configured` mount points, of which
+/// only `mounted` are in the current mount table.
+fn with_mount_table<T>(configured: &[&Path], mounted: &[&Path], body: impl FnOnce() -> T) -> T {
+    use super::removal::MOUNT_TABLES_FOR_TEST;
+    let mountinfo: String = mounted
+        .iter()
+        .map(|m| {
+            let field = m.display().to_string().replace(' ', "\\040");
+            format!("36 25 8:1 / {field} rw - ext4 /dev/sda1 rw\n")
+        })
+        .collect();
+    let configured = configured.iter().map(|p| p.to_path_buf()).collect();
+    MOUNT_TABLES_FOR_TEST.with(|t| *t.borrow_mut() = Some((mountinfo, configured)));
+    let result = body();
+    MOUNT_TABLES_FOR_TEST.with(|t| *t.borrow_mut() = None);
+    result
+}
+
+fn legacy_settings(profile: &EsDeProfile, roms: &Path) {
+    let settings = PathBuf::from(&profile.settings_file.path.display);
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, format!("<string name=\"ROMDirectory\" value=\"{}\" />\n<bool name=\"LegacyGamelistFileLocation\" value=\"true\" />\n", roms.display())).unwrap();
+}
+
+// Review of #779 (R1): ES-DE follows a linked system folder and reads the
+// list in it; EmuWiz does not follow it, so it cannot be inspected.
+#[test]
+fn a_linked_system_folder_is_a_list_that_cannot_be_inspected() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("ES-DE");
+    let profile = profile_with_psx_system(&home);
+    let elsewhere = dir.path().join("elsewhere/psx");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("gamelist.xml"), "<gameList>\n</gameList>\n").unwrap();
+    std::fs::create_dir_all(home.join("gamelists")).unwrap();
+    assert!(es_de_profile_gamelists(&profile).is_ok());
+    std::os::unix::fs::symlink(&elsewhere, home.join("gamelists/psx")).unwrap();
+    let error = es_de_profile_gamelists(&profile).unwrap_err().to_string();
+    assert!(error.contains("is a link"), "{error}");
+}
+
+// Review of #779 (R2): a configured mount point that is not mounted is not
+// storage that is there, even with leftover files in it.
+#[test]
+fn an_unmounted_mount_point_with_leftover_files_is_not_storage_that_is_there() {
+    let dir = tempdir().unwrap();
+    let drive = dir.path().join("drive");
+    let home = drive.join("ES-DE");
+    let profile = profile_with_psx_system(&home);
+    std::fs::write(drive.join("leftover.txt"), "left while unmounted").unwrap();
+    // ES-DE's folder exists (leftovers), its gamelists folder does not.
+    assert!(!home.join("gamelists").exists());
+    assert!(with_mount_table(&[&drive], &[&drive], || es_de_profile_gamelists(&profile)).is_ok());
+    assert!(with_mount_table(&[&drive], &[], || es_de_profile_gamelists(&profile)).is_err());
+    // The gamelists folder itself on the unmounted drive: not trusted either.
+    std::fs::create_dir_all(home.join("gamelists")).unwrap();
+    let error = with_mount_table(&[&drive], &[], || es_de_profile_gamelists(&profile))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not mounted now"), "{error}");
+
+    // A ROMDirectory that is itself the mount point, in-folder list mode.
+    let roms = dir.path().join("roms mount");
+    std::fs::create_dir_all(&roms).unwrap();
+    std::fs::write(roms.join("leftover.txt"), "x").unwrap();
+    legacy_settings(&profile, &roms);
+    let profile = profile_with_psx_system(&home);
+    assert!(with_mount_table(&[&roms], &[&roms], || es_de_profile_gamelists(&profile)).is_ok());
+    assert!(with_mount_table(&[&roms], &[], || es_de_profile_gamelists(&profile)).is_err());
+}
+
+#[test]
+fn an_es_de_folder_linked_onto_an_unmounted_drive_is_not_storage_that_is_there() {
+    let dir = tempdir().unwrap();
+    let drive = dir.path().join("drive");
+    // Leftover lists on the bare mount point of a drive that is not mounted.
+    std::fs::create_dir_all(drive.join("ES-DE/gamelists/psx")).unwrap();
+    std::fs::write(
+        drive.join("ES-DE/gamelists/psx/gamelist.xml"),
+        "<gameList></gameList>",
+    )
+    .unwrap();
+    // ES-DE's home is a link to the folder on that drive.
+    let home = dir.path().join("ES-DE");
+    std::os::unix::fs::symlink(drive.join("ES-DE"), &home).unwrap();
+    let profile = profile_with_psx_system(&home);
+    let error = with_mount_table(&[&drive], &[], || es_de_profile_gamelists(&profile))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not mounted now"), "{error}");
+    // Mounted: the same lists are checked as usual.
+    let lists =
+        with_mount_table(&[&drive], &[&drive], || es_de_profile_gamelists(&profile)).unwrap();
+    assert!(
+        lists
+            .iter()
+            .any(|(path, _)| path.ends_with("psx/gamelist.xml"))
+    );
+
+    // A missing gamelists folder under a linked home on that drive proves
+    // nothing either while the drive is not mounted.
+    std::fs::remove_dir_all(drive.join("ES-DE/gamelists")).unwrap();
+    std::fs::write(drive.join("ES-DE/leftover.txt"), "x").unwrap();
+    assert!(with_mount_table(&[&drive], &[], || es_de_profile_gamelists(&profile)).is_err());
+    assert!(with_mount_table(&[&drive], &[&drive], || es_de_profile_gamelists(&profile)).is_ok());
+}
+
+#[test]
+fn the_mount_table_reader_fails_closed_and_reads_escaped_paths() {
+    use super::removal::mounted_as_configured_in;
+    let target = PathBuf::from("/media/My Drive");
+    let mounted = "36 25 8:1 / /media/My\\040Drive rw - ext4 /dev/sda1 rw\n";
+    let below = target.join("ES-DE");
+    assert!(mounted_as_configured_in(
+        &below,
+        Some(mounted),
+        std::slice::from_ref(&target)
+    ));
+    assert!(!mounted_as_configured_in(
+        &below,
+        Some(""),
+        std::slice::from_ref(&target)
+    ));
+    assert!(
+        !mounted_as_configured_in(&target, None, &[]),
+        "unreadable mount table"
+    );
+    assert!(mounted_as_configured_in(
+        Path::new("/elsewhere"),
+        Some(""),
+        &[target]
+    ));
+}
+
+// Review of #779 (R3): in-folder list mode, a game folder with no
+// gamelist.xml counts as "no list" only when its own storage is there.
+#[test]
+fn a_game_folder_without_a_list_on_an_unmounted_mount_point_proves_nothing() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("ES-DE");
+    let roms = dir.path().join("ROMs");
+    let psx = roms.join("psx");
+    std::fs::create_dir_all(&psx).unwrap();
+    let profile = profile_with_psx_system(&home);
+    legacy_settings(&profile, &roms);
+    let profile = profile_with_psx_system(&home);
+    // psx is its own mount point, mounted: an empty game folder, no list.
+    let lists = with_mount_table(&[&psx], &[&psx], || es_de_profile_gamelists(&profile)).unwrap();
+    assert!(
+        lists.iter().any(|(path, _)| path.starts_with(&psx)),
+        "{lists:?}"
+    );
+    // Not mounted: the empty folder proves nothing.
+    let error = with_mount_table(&[&psx], &[], || es_de_profile_gamelists(&profile))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not mounted now"), "{error}");
+}
+
+// Owner 2026-12-05: a missing gamelists folder is "no lists" only when the
+// ES-DE folder it belongs in is there; otherwise the storage may be offline.
+#[test]
+fn a_missing_gamelists_folder_proves_nothing_when_its_storage_is_not_there() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("ES-DE");
+    let mut profile = profile_with_psx_system(&home);
+    assert!(!home.join("gamelists").exists());
+    assert!(
+        es_de_profile_gamelists(&profile).is_ok(),
+        "ES-DE is there, no lists yet"
+    );
+
+    let offline = dir.path().join("unmounted/gamelists");
+    profile.gamelists_directory.path.display = offline.to_str().unwrap().to_string();
+    let error = es_de_profile_gamelists(&profile).unwrap_err().to_string();
+    assert!(error.contains("is not available"), "{error}");
+    // An empty mount point is no better.
+    std::fs::create_dir_all(offline.parent().unwrap()).unwrap();
+    assert!(es_de_profile_gamelists(&profile).is_err());
+
+    // The standard ~/ES-DE, never set up on this computer: its home folder
+    // is there and holds other things, so there are no lists to check.
+    let user_home = dir.path().join("user");
+    std::fs::create_dir_all(user_home.join("Documents")).unwrap();
+    let mut native = profile.clone();
+    native.profile_kind = crate::emulator_environment::es_de::ProfileKind::Native;
+    native.gamelists_directory.path.display = user_home
+        .join("ES-DE/gamelists")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(es_de_profile_gamelists(&native).is_ok());
+    // The same for a configured ES-DE folder proves nothing.
+    let mut configured = native.clone();
+    configured.profile_kind = profile.profile_kind;
+    assert!(es_de_profile_gamelists(&configured).is_err());
+}
+
+// Owner 2026-12-05: lists kept inside the game folders are checked, from
+// ES-DE's own configuration. Where a system's game folder cannot be worked
+// out, the lists cannot be enumerated and the caller keeps links.
+#[test]
+fn lists_es_de_keeps_in_the_game_folders_are_checked() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("ES-DE");
+    let roms = dir.path().join("ROMs");
+    let profile = profile_with_psx_system(&home);
+    let settings = std::path::PathBuf::from(&profile.settings_file.path.display);
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings,
+        format!(
+            "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"{}\" />\n<bool name=\"LegacyGamelistFileLocation\" value=\"true\" />\n",
+            roms.display()
+        ),
+    )
+    .unwrap();
+    // The game storage is not there at all (an unmounted drive looks like
+    // this, as a missing or an empty folder): nothing is proven.
+    let in_folder = roms.join("psx/gamelist.xml");
+    let error = es_de_profile_gamelists(&profile).unwrap_err().to_string();
+    assert!(error.contains("is not available"), "{error}");
+    std::fs::create_dir_all(&roms).unwrap();
+    let error = es_de_profile_gamelists(&profile).unwrap_err().to_string();
+    assert!(error.contains("is not available"), "{error}");
+    // The storage is there and this system simply has no folder: skipped.
+    std::fs::create_dir_all(roms.join("nes")).unwrap();
+    let lists = es_de_profile_gamelists(&profile).unwrap();
+    assert!(
+        !lists.iter().any(|(path, _)| *path == in_folder),
+        "{lists:?}"
+    );
+    std::fs::create_dir_all(roms.join("psx")).unwrap();
+    let lists = es_de_profile_gamelists(&profile).unwrap();
+    let (_, root) = lists
+        .iter()
+        .find(|(path, _)| *path == in_folder)
+        .unwrap_or_else(|| panic!("{lists:?}"));
+    assert_eq!(root.as_deref(), Some(roms.join("psx").as_path()));
+    // ES-DE falls back to its usual list when the folder has none.
+    assert!(
+        lists
+            .iter()
+            .any(|(path, _)| *path == home.join("gamelists/psx/gamelist.xml"))
+    );
+
+    std::fs::write(
+        &in_folder,
+        "<gameList>\n<game><path>./Played.cue</path></game>\n</gameList>\n",
+    )
+    .unwrap();
+    let references = es_de_gamelist_references(&in_folder, root.as_deref(), &DirectReader).unwrap();
+    assert!(references.references(&roms.join("psx/Played.cue")));
+    assert!(!references.references(&roms.join("psx/Other.cue")));
+
+    // A stock ES-DE: ROMDirectory left at its home-based default, resolved
+    // only for the ordinary ~/ES-DE profile.
+    std::fs::write(
+        &settings,
+        "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"~/ROMs\" />\n<bool name=\"LegacyGamelistFileLocation\" value=\"true\" />\n",
+    )
+    .unwrap();
+    assert!(
+        es_de_profile_gamelists(&profile).is_err(),
+        "not the ~/ES-DE profile"
+    );
+    let mut native = profile.clone();
+    native.profile_kind = crate::emulator_environment::es_de::ProfileKind::Native;
+    let lists = es_de_profile_gamelists(&native).unwrap();
+    assert!(
+        lists.iter().any(|(path, _)| *path == in_folder),
+        "{lists:?}"
+    );
+
+    // The game folder cannot be worked out: no enumeration, links are kept.
+    std::fs::write(
+        &settings,
+        "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"/a\" />\n<string name=\"ROMDirectory\" value=\"/b\" />\n<bool name=\"LegacyGamelistFileLocation\" value=\"true\" />\n",
+    )
+    .unwrap();
+    match es_de_profile_gamelists(&profile) {
+        Err(error) => assert!(
+            error.to_string().contains("LegacyGamelistFileLocation"),
+            "{error}"
+        ),
+        Ok(lists) => panic!("an ambiguous game folder was accepted: {lists:?}"),
+    }
 }

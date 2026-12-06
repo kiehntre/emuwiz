@@ -184,6 +184,64 @@ fn summaries_follow_the_recorded_operation_not_message_text() {
     assert_eq!(linked.family, Family::Organisation);
 }
 
+// An Undo that removed some links and kept others is its own state, read
+// from the receipt (so the same after a restart), and Undo stays on offer.
+#[test]
+fn a_partly_undone_link_export_says_so_and_can_be_undone_again() {
+    let link = |index: usize, state| {
+        let mut entry = item(
+            &format!("/library/{index}.gba"),
+            &format!("/links/{index}.gba"),
+            state,
+        );
+        entry.operation = TransactionOperation::CreateSymlink {
+            expected_target: PathBuf::from(format!("/library/{index}.gba")),
+            destination_root: PathBuf::from("/links"),
+        };
+        entry
+    };
+    let partly = entry_of(
+        &tx(
+            "partly",
+            TransactionState::Applied,
+            vec![
+                link(0, EntryState::RolledBack),
+                link(1, EntryState::RolledBack),
+                link(2, EntryState::Applied),
+            ],
+        ),
+        Source::PlayingLibrary,
+    );
+    assert_eq!(
+        partly.outcome,
+        Outcome::PartlyUndone {
+            removed: 2,
+            kept: 1
+        }
+    );
+    assert_eq!(partly.outcome.label(), "Partly undone (2 removed, 1 kept)");
+    assert_eq!(partly.undo, UndoStatus::Available);
+    // Nothing undone yet, and everything undone, are the other two states.
+    let untouched = entry_of(
+        &tx(
+            "all",
+            TransactionState::Applied,
+            vec![link(0, EntryState::Applied), link(1, EntryState::Applied)],
+        ),
+        Source::PlayingLibrary,
+    );
+    assert_eq!(untouched.outcome, Outcome::Completed);
+    let undone = entry_of(
+        &tx(
+            "none",
+            TransactionState::RolledBack,
+            vec![link(0, EntryState::RolledBack)],
+        ),
+        Source::PlayingLibrary,
+    );
+    assert_eq!(undone.outcome, Outcome::Undone);
+}
+
 #[test]
 fn a_failed_operation_is_distinct_from_a_completed_one() {
     let completed = entry_of(

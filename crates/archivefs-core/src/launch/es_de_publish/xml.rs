@@ -35,6 +35,14 @@ pub(super) fn inspect(text: &str, path: &Path) -> Result<GamelistXml, EsDePublic
     let mut declaration_seen = false;
     let mut root_seen = false;
     let mut root_closed = false;
+    // ES-DE writes a system's alternative-emulator choice as its own
+    // element before the root: `<alternativeEmulator><label>..</label>
+    // </alternativeEmulator>`, then `<gameList>`. Exactly that is accepted:
+    // at most one, before the root, complete, holding only plain `<label>`
+    // text. It is never a place for games, so nothing in it is counted or
+    // read as a path.
+    let mut prelude_seen = false;
+    let mut in_prelude = false;
     let mut offset = None;
     let mut empty_root = false;
     let mut paths = BTreeSet::new();
@@ -50,7 +58,21 @@ pub(super) fn inspect(text: &str, path: &Path) -> Result<GamelistXml, EsDePublic
                     return Err(fail("multiple roots or excessive nesting".into()));
                 }
                 let name = e.name().as_ref().to_vec();
-                if stack.is_empty() {
+                let opens_prelude = stack.is_empty()
+                    && !root_seen
+                    && !prelude_seen
+                    && name == b"alternativeEmulator";
+                if opens_prelude {
+                    prelude_seen = true;
+                    if e.attributes().next().is_some() {
+                        return Err(fail("unexpected alternativeEmulator content".into()));
+                    }
+                    in_prelude = !empty;
+                } else if in_prelude {
+                    if stack.len() != 1 || name != b"label" || e.attributes().next().is_some() {
+                        return Err(fail("unexpected alternativeEmulator content".into()));
+                    }
+                } else if stack.is_empty() {
                     if root_seen || name != b"gameList" {
                         return Err(fail("expected one gameList root".into()));
                     }
@@ -74,7 +96,7 @@ pub(super) fn inspect(text: &str, path: &Path) -> Result<GamelistXml, EsDePublic
                 if stack.len() == 3 && stack[1] == b"game" && stack[2] == b"path" {
                     return Err(fail("nested markup in game path".into()));
                 }
-                if stack.len() == 1 {
+                if stack.len() == 1 && !in_prelude {
                     match name.as_slice() {
                         b"game" => games += 1,
                         b"folder" => folders += 1,
@@ -85,7 +107,7 @@ pub(super) fn inspect(text: &str, path: &Path) -> Result<GamelistXml, EsDePublic
                     game_path.clear();
                 }
                 if empty {
-                    if stack.is_empty() {
+                    if stack.is_empty() && !opens_prelude {
                         root_closed = true;
                         empty_root = true;
                         offset = Some(reader.buffer_position() as usize - 2);
@@ -104,8 +126,12 @@ pub(super) fn inspect(text: &str, path: &Path) -> Result<GamelistXml, EsDePublic
                     return Err(fail("mismatched closing element".into()));
                 }
                 if stack.is_empty() {
-                    root_closed = true;
-                    offset = Some(before);
+                    if in_prelude {
+                        in_prelude = false;
+                    } else {
+                        root_closed = true;
+                        offset = Some(before);
+                    }
                 }
             }
             Event::Text(e) => {
@@ -124,7 +150,7 @@ pub(super) fn inspect(text: &str, path: &Path) -> Result<GamelistXml, EsDePublic
                 }
             }
             Event::CData(e) => {
-                if stack.is_empty() {
+                if stack.is_empty() || in_prelude {
                     return Err(fail("CDATA outside root".into()));
                 }
                 if stack.len() == 3 && stack[1] == b"game" && stack[2] == b"path" {
@@ -174,7 +200,7 @@ pub(super) fn inspect(text: &str, path: &Path) -> Result<GamelistXml, EsDePublic
             _ => {}
         }
     }
-    if !root_seen || !root_closed || !stack.is_empty() {
+    if !root_seen || !root_closed || !stack.is_empty() || in_prelude {
         return Err(fail("incomplete gameList document".into()));
     }
     let offset = bom + offset.ok_or_else(|| fail("missing root closing span".into()))?;
