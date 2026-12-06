@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# garm-ci - pre-push CI on Fox's GARM runners (replaces fox-ci).
+# Pushes the commit you name (or your working tree with --dirty) to the PRIVATE mirror
+# kiehntre/emuwiz-dev as branch job/<id> and starts the normal CI workflow (ci.yml) there.
+#   garm-ci [--dirty] [--ref REF] [--bg]     default ref HEAD; --dirty adds uncommitted TRACKED changes
+#                                            (untracked files are not sent); --bg returns right after dispatch
+#   garm-ci status                           recent runs        garm-ci cancel RUN_ID
+# Results: GitHub run page (live logs) and Pipedash. Exit 0 only if the run passed.
+# The mirror holds only what you push here. Never put secrets in the tree you send.
+set -uo pipefail
+DEV=${GARM_CI_REPO:-kiehntre/emuwiz-dev}
+die() { echo "garm-ci: $*" >&2; exit 2; }
+case ${1:-} in
+  status) exec gh run list -R "$DEV" --workflow ci.yml --limit 10;;
+  cancel) [[ ${2:-} =~ ^[0-9]+$ ]] || die "usage: garm-ci cancel RUN_ID"; exec gh run cancel "$2" -R "$DEV";;
+esac
+dirty=0 bg=0 ref=HEAD
+while [[ ${1:-} == --* ]]; do case $1 in --dirty) dirty=1;; --bg) bg=1;; --ref) ref=${2:?}; shift;; *) die "unknown option $1";; esac; shift; done
+git rev-parse --git-dir >/dev/null 2>&1 || die "run inside an EmuWiz worktree"
+sha=$(git rev-parse --verify "$ref^{commit}") || die "bad ref $ref"
+if ((dirty)); then
+  # Temporary commit of tracked changes on top of $sha, built with a private index; the worktree is untouched.
+  idx=$(mktemp -u); trap 'rm -f "$idx"' EXIT
+  GIT_INDEX_FILE=$idx git read-tree "$sha" && GIT_INDEX_FILE=$idx git add -u && tree=$(GIT_INDEX_FILE=$idx git write-tree) || die "cannot snapshot tree"
+  sha=$(git -c user.name=garm-ci -c user.email=garm-ci@localhost commit-tree "$tree" -p "$sha" -m "garm-ci: dirty tree on ${sha:0:8}")
+fi
+id=$(date -u +%Y%m%dT%H%M%S)-${sha:0:8}
+git push -q "https://github.com/$DEV.git" "$sha:refs/heads/job/$id" || die "push to $DEV failed (gh auth setup-git?)"
+gh workflow run ci.yml -R "$DEV" --ref "job/$id" >/dev/null || die "could not start the workflow"
+sleep 5
+run=$(gh run list -R "$DEV" --workflow ci.yml --branch "job/$id" --limit 1 --json databaseId -q '.[0].databaseId')
+echo "garm-ci: job/$id  https://github.com/$DEV/actions/runs/$run"
+((bg)) && exit 0
+exec gh run watch "$run" -R "$DEV" --exit-status
