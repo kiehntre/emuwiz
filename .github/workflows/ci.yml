@@ -288,10 +288,7 @@ jobs:
   # the R2 filesystem-gate proofs from running. The gate itself is not relaxed.
   r2-filesystem-gate:
     name: R2 filesystem gate
-    # Trusted runs (main, same-repo PRs) use the private GARM pool; fork PRs stay on GitHub-hosted runners.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","garm-ci"]') || 'ubuntu-latest' }}
-    # The cache write password lives only in this environment, which GitHub restricts to main (repository setting, not this file).
-    environment: ${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && 'cache-write' || '' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       # Same as the validation and DOSBox jobs: the archivefs-core test build
@@ -305,11 +302,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97.1"
-      - uses: ./.github/actions/garm-cache
-        with:
-          write-password: ${{ secrets.SCCACHE_WRITE_PASSWORD }}
       - uses: Swatinem/rust-cache@v2
-        if: runner.environment != 'self-hosted'
         with:
           # Only main saves a cache; every branch and pull request restores main's.
           save-if: ${{ github.ref == 'refs/heads/main' }}
