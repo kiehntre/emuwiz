@@ -540,6 +540,7 @@ impl Creator {
         self.found_sums = None;
         self.sums_running = None;
         self.searched_none = false;
+        self.no_sum_confirmed = false;
     }
 
     /// Starts looking for a checksum in the copies on a worker thread;
@@ -1570,6 +1571,18 @@ mod tests {
         assert!(
             creator.found_sums.is_none(),
             "no answer for copies that changed"
+        );
+    }
+
+    #[test]
+    fn a_no_checksum_confirmation_does_not_carry_over_to_other_copies() {
+        let mut creator = creator_with_copies();
+        creator.no_sum_confirmed = true;
+        creator.copies.pop();
+        creator.copies_changed();
+        assert!(
+            !creator.no_sum_confirmed,
+            "the tick belongs to the copies it was given for"
         );
     }
 
