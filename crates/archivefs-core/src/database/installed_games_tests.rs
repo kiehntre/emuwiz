@@ -305,6 +305,74 @@ fn only_a_read_inventory_says_a_game_is_gone_and_it_returns_as_the_same_entry() 
     assert_eq!(library_titles(&database), ["A Game", "Another (v2)"]);
 }
 
+/// The library file and any journal beside it, byte for byte.
+fn database_files(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let file = PathBuf::from(name);
+        if let Ok(bytes) = fs::read(&file) {
+            files.push((file, bytes));
+        }
+    }
+    files
+}
+
+#[test]
+fn a_library_load_that_finds_nothing_changed_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite3");
+    let installed = [game("NPEB00747", "A Game"), game("NPUB30196", "Another")];
+    let mut gone = installed.to_vec();
+    gone.pop();
+    {
+        let mut database = open(&path);
+        sync(&mut database, &installed);
+        // One game uninstalled, then a look that could not read the folder:
+        // the states a later unchanged look has to leave alone.
+        sync(&mut database, &gone);
+        database
+            .sync_installed_games(
+                Path::new(ROOT),
+                InstallerKind::Rpcs3,
+                InstalledInventory::CouldNotBeRead,
+            )
+            .unwrap();
+        sync(&mut database, &gone);
+    }
+    let before = database_files(&path);
+    {
+        // The same look again, as every Library load makes it.
+        let mut database = Database::open_existing(&path).unwrap();
+        let outcome = sync(&mut database, &gone);
+        assert_eq!(outcome, InstalledSyncOutcome::default());
+        let outcome = database
+            .sync_installed_game_folders(
+                InstallerKind::Rpcs3,
+                &[InstalledFolderReport {
+                    install_root: PathBuf::from(ROOT),
+                    listed: true,
+                    complete: true,
+                    not_judged: Vec::new(),
+                    records: gone.clone(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(outcome, InstalledSyncOutcome::default());
+        assert_eq!(row_of(&database, "NPEB00747").last_check, InstalledCheck::Installed);
+        assert_eq!(
+            row_of(&database, "NPUB30196").last_check,
+            InstalledCheck::NotInstalled
+        );
+    }
+    assert_eq!(
+        database_files(&path),
+        before,
+        "an unchanged installed-games look rewrote the library database"
+    );
+}
+
 #[test]
 fn remove_from_emuwiz_hides_by_identity_survives_rescans_and_show_again_restores() {
     let dir = tempfile::tempdir().unwrap();

@@ -339,10 +339,16 @@ impl Database {
                 .map_err(|error| db_error("failed to look up an installed game", error))?;
             let archive_id = match known {
                 Some(archive_id) => {
-                    tx.execute(
+                    // Only what changed is written: a Library load that finds
+                    // every installed game as it was writes nothing at all, so
+                    // a plain load stays a reader.
+                    let renamed = tx.execute(
                         "UPDATE archives SET relative_path = ?2, absolute_path_cached = ?3, \
                            file_name_cached = ?4, display_name = ?5, normalized_name = ?6, \
-                           last_seen_at = ?7, updated_at = ?7 WHERE id = ?1",
+                           last_seen_at = ?7, updated_at = ?7 WHERE id = ?1 \
+                           AND (relative_path IS NOT ?2 OR absolute_path_cached IS NOT ?3 \
+                             OR file_name_cached IS NOT ?4 OR display_name IS NOT ?5 \
+                             OR normalized_name IS NOT ?6)",
                         params![
                             archive_id,
                             path_bytes(relative),
@@ -354,13 +360,16 @@ impl Database {
                         ],
                     )
                     .map_err(|error| db_error("failed to refresh an installed game", error))?;
-                    tx.execute(
-                        "UPDATE installed_games SET last_check = ?2, last_check_at = ?3 \
-                         WHERE archive_id = ?1",
-                        params![archive_id, InstalledCheck::Installed.stored(), now],
-                    )
-                    .map_err(|error| db_error("failed to refresh an installed game", error))?;
-                    outcome.refreshed += 1;
+                    let rechecked = tx
+                        .execute(
+                            "UPDATE installed_games SET last_check = ?2, last_check_at = ?3 \
+                             WHERE archive_id = ?1 AND last_check IS NOT ?2",
+                            params![archive_id, InstalledCheck::Installed.stored(), now],
+                        )
+                        .map_err(|error| db_error("failed to refresh an installed game", error))?;
+                    if renamed + rechecked > 0 {
+                        outcome.refreshed += 1;
+                    }
                     archive_id
                 }
                 None => {
