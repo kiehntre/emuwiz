@@ -328,6 +328,58 @@ fn a_repair_cut_off_during_its_last_step_is_finished_not_restarted() {
     assert_eq!(committed_games(&database), GAMES);
 }
 
+/// Independent review of a419a93f (R1): the Undo offer stays on screen
+/// after the repair, and a player who then scans, renames or corrects
+/// something must not lose that to Undo. Undo is refused plainly and the
+/// library is left exactly as it is.
+#[test]
+fn undo_after_the_library_changed_since_the_repair_is_refused_and_says_why() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = killed_mid_write(temp.path());
+    let context = egui::Context::default();
+    let mut repair = LibraryRepair::pinned(&context, database.clone());
+    repair.library_unavailable();
+    settle(&mut repair);
+    repair.ask();
+    repair.confirm();
+    assert_eq!(settle(&mut repair), Some(Finished::Reload));
+    let Phase::Repaired(repaired) = repair.phase().clone() else {
+        panic!("{:?}", repair.phase());
+    };
+    // Something is saved to the library after the repair.
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE archives SET display_name = 'renamed after repair' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    let changed = library_files(&database);
+
+    repair.ask_undo();
+    repair.confirm_undo();
+    settle(&mut repair);
+    let Phase::Stopped(failure) = repair.phase().clone() else {
+        panic!("{:?}", repair.phase());
+    };
+    assert!(failure.changed_since_repair);
+    assert!(failure.unchanged);
+    let (heading, said) = words(repair.phase()).unwrap();
+    assert_eq!(heading, UNDO_REFUSED_HEADING);
+    assert!(
+        said.contains("changed since the repair, so Undo would lose those changes"),
+        "{said}"
+    );
+    assert!(said.contains("Nothing was changed"), "{said}");
+    assert_eq!(library_files(&database), changed);
+    assert_eq!(
+        archivefs_core::read_journal_recovery_receipt(&repaired.receipt.recovery_dir)
+            .unwrap()
+            .state,
+        JournalRecoveryState::Applied
+    );
+}
+
 #[test]
 fn an_inert_controller_never_looks_at_a_library() {
     let mut repair = LibraryRepair::default();
@@ -345,6 +397,7 @@ fn what_the_player_reads_never_names_the_journal_or_a_command() {
         unchanged,
         folder: Some(folder.clone()),
         next,
+        changed_since_repair: false,
         technical: "rollback journal".into(),
     };
     let phases = [

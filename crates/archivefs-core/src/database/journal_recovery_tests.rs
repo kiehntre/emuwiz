@@ -612,8 +612,8 @@ fn review_a_cut_short_database_ends_untouched_or_exactly_recovered() {
 // ---- Classification, listing and undo (guided repair in Blue) --------------
 
 use super::journal_recovery::{
-    InterruptedWrite, UNDO_STOP_AFTER_JOURNAL, interrupted_write, journal_recoveries,
-    library_database_open_by, undo_journal_recovery,
+    InterruptedWrite, UNDO_STOP_AFTER_JOURNAL, changed_since_journal_recovery, interrupted_write,
+    journal_recoveries, library_database_open_by, undo_journal_recovery,
 };
 
 #[test]
@@ -664,17 +664,7 @@ fn undo_puts_back_the_exact_originals_and_keeps_the_repaired_library() {
     let originals = library_files(temp.path());
     let prepared = prepare_journal_recovery(&database).unwrap();
     apply_journal_recovery(&database, &prepared.recovery_dir).unwrap();
-    // The library is used after the repair.
-    let db = Database::open_or_create(&database).unwrap();
-    drop(db);
-    Connection::open(&database)
-        .unwrap()
-        .execute(
-            "UPDATE archives SET display_name = 'played' WHERE id = 1",
-            [],
-        )
-        .unwrap();
-    let repaired_and_used = fs::read(&database).unwrap();
+    let repaired = fs::read(&database).unwrap();
 
     let undone = undo_journal_recovery(&database, &prepared.recovery_dir).unwrap();
     assert_eq!(undone.state, JournalRecoveryState::Undone);
@@ -685,14 +675,14 @@ fn undo_puts_back_the_exact_originals_and_keeps_the_repaired_library() {
         InterruptedWrite::NeedsRecovery
     );
     assert!(Database::open_or_create(&database).is_err());
-    // What was undone is kept, and the receipt says it had changed.
+    // What was undone is kept: the library exactly as the repair left it.
     let undo = undone.undo.clone().unwrap();
-    assert!(undo.changed_since_recovery);
+    assert!(!undo.changed_since_recovery);
     assert!(undo.undone_at.is_some());
     assert!(undo.set_aside_dir.starts_with(&prepared.recovery_dir));
     assert_eq!(
         fs::read(undo.set_aside_dir.join("library.sqlite3")).unwrap(),
-        repaired_and_used
+        repaired
     );
     assert_eq!(
         read_journal_recovery_receipt(&prepared.recovery_dir).unwrap(),
@@ -714,6 +704,67 @@ fn undo_puts_back_the_exact_originals_and_keeps_the_repaired_library() {
     let second = prepare_journal_recovery(&database).unwrap();
     apply_journal_recovery(&database, &second.recovery_dir).unwrap();
     assert_eq!(committed_rows(&database), ROWS as i64);
+}
+
+/// Independent review of a419a93f (R1): Undo after the library was used
+/// put back the pre-repair library and silently dropped everything saved
+/// since (scans, renames, corrections). It is refused instead, and nothing
+/// is changed or created.
+#[test]
+fn undo_is_refused_once_the_library_has_changed_since_the_repair() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    let prepared = prepare_journal_recovery(&database).unwrap();
+    let applied = apply_journal_recovery(&database, &prepared.recovery_dir).unwrap();
+    assert!(!changed_since_journal_recovery(&database, &applied).unwrap());
+    // The library is used after the repair: one row is saved.
+    Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE archives SET display_name = 'played' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    assert!(changed_since_journal_recovery(&database, &applied).unwrap());
+    let used = library_files(temp.path());
+
+    let error = undo_journal_recovery(&database, &prepared.recovery_dir)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("changed since the repair, so Undo would lose those changes"),
+        "{error}"
+    );
+    assert!(error.contains("Nothing was changed"), "{error}");
+    // The library, the row saved after the repair and the receipt are as
+    // they were; no set-aside folder was made.
+    assert_eq!(library_files(temp.path()), used);
+    let display: String =
+        Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT display_name FROM archives WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(display, "played");
+    assert_eq!(
+        read_journal_recovery_receipt(&prepared.recovery_dir)
+            .unwrap()
+            .state,
+        JournalRecoveryState::Applied
+    );
+    assert!(
+        !fs::read_dir(&prepared.recovery_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("before-undo"))
+    );
 }
 
 #[test]

@@ -1023,6 +1023,20 @@ fn put_back(source: &Path, target: &Path, expected: &PreservedFile) -> Result<()
     result
 }
 
+/// Why Undo is refused once the library has changed since the repair.
+pub const UNDO_REFUSED_CHANGED_SINCE_REPAIR: &str = "the library has changed since the repair, so Undo would lose those changes. Nothing was \
+     changed.";
+
+/// Whether the library database is no longer the repaired copy this
+/// receipt recorded: something was saved to it after the repair. Undo of
+/// an applied repair is refused then (it would drop those changes).
+pub fn changed_since_journal_recovery(
+    database_path: &Path,
+    receipt: &JournalRecoveryReceipt,
+) -> Result<bool> {
+    Ok(hash_file(database_path)? != receipt.recovered)
+}
+
 /// Puts the library back exactly as it was before an applied recovery: the
 /// preserved database and journal from `original/`, byte for byte. The
 /// library as it is now is first copied into a new folder inside the
@@ -1131,6 +1145,13 @@ pub fn undo_journal_recovery(
     };
 
     if receipt.state == JournalRecoveryState::Applied {
+        // Undo puts back the library as it was before the repair. Anything
+        // saved since the repair (a scan, a rename, corrections) would leave
+        // the library silently, so Undo is offered only while the library is
+        // still exactly the repaired copy.
+        if live_database != receipt.recovered {
+            return Err(refuse(UNDO_REFUSED_CHANGED_SINCE_REPAIR));
+        }
         let before = (
             stamp(database_path)?,
             live_journal

@@ -84,6 +84,9 @@ pub(super) struct Failure {
     pub folder: Option<PathBuf>,
     /// What to offer next (a cut-off repair is finished, not restarted).
     pub next: Option<Offer>,
+    /// Undo was refused because the library has changed since the repair
+    /// (it would drop those changes).
+    pub changed_since_repair: bool,
     pub technical: String,
 }
 
@@ -307,6 +310,7 @@ impl LibraryRepair {
                             unchanged: false,
                             folder: None,
                             next: None,
+                            changed_since_repair: false,
                             technical: "The repair worker stopped before reporting.".into(),
                         }));
                     }
@@ -388,6 +392,7 @@ fn require_nobody_holds(database: &Path) -> Result<(), Failure> {
         unchanged: true,
         folder: None,
         next: None,
+        changed_since_repair: false,
         technical,
     };
     match archivefs_core::interrupted_write(database) {
@@ -448,6 +453,7 @@ pub(super) fn run_repair(
                     unchanged: true,
                     folder: None,
                     next: None,
+                    changed_since_repair: false,
                     technical: error.to_string(),
                 })?
                 .recovery_dir
@@ -467,6 +473,7 @@ pub(super) fn run_repair(
             } else {
                 Offer::Repair
             }),
+            changed_since_repair: false,
             technical: error.to_string(),
         }
     })?;
@@ -495,10 +502,26 @@ pub(super) fn run_undo(
                 unchanged: true,
                 folder: Some(folder.to_path_buf()),
                 next: None,
+                changed_since_repair: false,
                 technical: format!("The library database is open in process {}.", holders[0]),
             });
         }
         _ => {}
+    }
+    // Undo would put back the library as it was before the repair and
+    // silently drop anything saved since: refuse that, plainly.
+    if let Ok(receipt) = archivefs_core::read_journal_recovery_receipt(folder)
+        && receipt.state == JournalRecoveryState::Applied
+        && archivefs_core::changed_since_journal_recovery(database, &receipt).unwrap_or(false)
+    {
+        return Err(Failure {
+            holder: None,
+            unchanged: true,
+            folder: Some(folder.to_path_buf()),
+            next: None,
+            changed_since_repair: true,
+            technical: archivefs_core::UNDO_REFUSED_CHANGED_SINCE_REPAIR.into(),
+        });
     }
     report(Step::Undoing);
     archivefs_core::undo_journal_recovery(database, folder)
@@ -513,6 +536,9 @@ pub(super) fn run_undo(
                 folder: Some(folder.to_path_buf()),
                 next: (state == Some(JournalRecoveryState::Undoing))
                     .then(|| Offer::FinishUndo(folder.to_path_buf())),
+                changed_since_repair: error
+                    .to_string()
+                    .contains(archivefs_core::UNDO_REFUSED_CHANGED_SINCE_REPAIR),
                 technical: error.to_string(),
             }
         })
@@ -544,6 +570,8 @@ pub(super) const DONE: &str = "Done";
 pub(super) const CONFIRM_UNDO_HEADING: &str = "Undo the repair?";
 pub(super) const CONFIRM_UNDO: &str = "This puts your library back exactly as it was before the repair, including the half-finished change, so EmuWiz cannot open it again until it is repaired. Your library as it is now is saved in the repair folder first.";
 pub(super) const STOPPED_HEADING: &str = "The repair could not be finished";
+pub(super) const UNDO_REFUSED_HEADING: &str = "Undo was not done";
+pub(super) const UNDO_REFUSED: &str = "Your library has changed since the repair, so Undo would lose those changes. Nothing was changed: your library is exactly as it is now, and the safety copy is still kept.";
 pub(super) const HELD_HEADING: &str = "Your library is in use";
 pub(super) const MANUAL: &str = "If this keeps happening, the manual recovery steps are in the EmuWiz documentation (DATABASE_RECOVERY.md).";
 
@@ -583,6 +611,7 @@ pub(super) fn words(phase: &Phase) -> Option<(&'static str, String)> {
                 HELD_HEADING,
                 format!("{} Nothing was changed.", holder_sentence(holder)),
             ),
+            None if failure.changed_since_repair => (UNDO_REFUSED_HEADING, UNDO_REFUSED.into()),
             None => (STOPPED_HEADING, stopped_text(failure)),
         },
         Phase::Repaired(repaired) | Phase::ConfirmUndo(repaired) => {

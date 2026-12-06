@@ -156,7 +156,8 @@ mod journal_recovery_tests;
 mod journal_state;
 pub use journal_recovery::{
     InterruptedWrite, JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo,
-    PreservedFile, apply_journal_recovery, interrupted_write, journal_recoveries,
+    PreservedFile, UNDO_REFUSED_CHANGED_SINCE_REPAIR, apply_journal_recovery,
+    changed_since_journal_recovery, interrupted_write, journal_recoveries,
     library_database_open_by, prepare_journal_recovery, read_journal_recovery_receipt,
     undo_journal_recovery,
 };
