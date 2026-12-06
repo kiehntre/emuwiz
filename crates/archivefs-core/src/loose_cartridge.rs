@@ -345,28 +345,31 @@ fn member_bytes_equal(zip: &Path, expected: &[u8]) -> bool {
 }
 
 /// The whole file when it is a regular file of at most `limit` bytes, opened
-/// without following symbolic links and without blocking on a FIFO.
+/// without blocking on a FIFO. A link is followed only for a library row
+/// reached through one, by the library's link rules.
 /// `Ok(None)`: not a regular file, or too large.
 fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
-    let safe =
-        match crate::safe_read::open_bounded_read(path, &crate::safe_read::TrustedRoots::none()) {
-            Ok(safe) => safe,
-            // A structural refusal (symlink, FIFO, device, directory, odd
-            // path) means "not a cartridge"; a failed or racing read of a
-            // file that exists is an error to report.
-            Err(refusal) => {
-                use crate::safe_read::SafeReadRefusal as Refusal;
-                return match refusal {
-                    Refusal::Unreadable(detail)
-                    | Refusal::OpenFailed(detail)
-                    | Refusal::UnresolvableTarget(detail) => Err(std::io::Error::other(detail)),
-                    Refusal::ChangedWhileOpening => Err(std::io::Error::other(
-                        "the file changed while it was being opened",
-                    )),
-                    _ => Ok(None),
-                };
-            }
-        };
+    let safe = match crate::scan_links::open_scanned_row(path) {
+        Ok(safe) => safe,
+        // A structural refusal (symlink, FIFO, device, directory, odd
+        // path) means "not a cartridge"; a failed or racing read of a
+        // file that exists is an error to report.
+        // A link that cannot be followed now is reported by the scanner as
+        // a broken or unavailable link, not as an unreadable cartridge.
+        Err(_) if crate::scan_links::runs_through_link(path) => return Ok(None),
+        Err(refusal) => {
+            use crate::safe_read::SafeReadRefusal as Refusal;
+            return match refusal {
+                Refusal::Unreadable(detail)
+                | Refusal::OpenFailed(detail)
+                | Refusal::UnresolvableTarget(detail) => Err(std::io::Error::other(detail)),
+                Refusal::ChangedWhileOpening => Err(std::io::Error::other(
+                    "the file changed while it was being opened",
+                )),
+                _ => Ok(None),
+            };
+        }
+    };
     if safe.len() > limit {
         return Ok(None);
     }

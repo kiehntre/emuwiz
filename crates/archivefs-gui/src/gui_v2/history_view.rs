@@ -1553,6 +1553,8 @@ impl super::App {
         self.duckstation_history.ensure_fresh(ui.ctx(), false);
         self.retroarch_cheat_history.poll(ui.ctx());
         self.retroarch_cheat_history.ensure_fresh(ui.ctx(), false);
+        self.link_repair_history.poll(ui.ctx());
+        self.link_repair_history.ensure_fresh(ui.ctx(), false);
 
         ui.label("This is a record of what EmuWiz did earlier. It is history, not the current state of your files. Browsing it changes nothing.");
 
@@ -1590,6 +1592,8 @@ impl super::App {
                     || !self.duckstation_history.operations().is_empty()
                     || self.retroarch_cheat_history.is_loading()
                     || !self.retroarch_cheat_history.is_empty()
+                    || self.link_repair_history.is_loading()
+                    || !self.link_repair_history.is_empty()
                     || self.discovery_import_history.has_records()
                     || self.organisation.r2.has_state()
                     || has_conversion_records => {}
@@ -1687,6 +1691,9 @@ impl super::App {
         // existing exact-match rollback.
         if scoped_game.is_none() {
             self.retroarch_cheat_history.show(ui);
+            // Link repairs: the same receipts and Undo as the Repair links
+            // screen.
+            self.link_repair_history.show(ui);
             // Save restores: the Saves page's own receipts and Undo job.
             super::history_save_restores::show(ui, self);
             // System choices: the library's own assignment history, undone

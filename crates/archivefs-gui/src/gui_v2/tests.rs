@@ -182,6 +182,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         database_recovery: Default::default(),
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
+        link_repair_history: Default::default(),
         recently_played: Default::default(),
         play_history: Default::default(),
         canonical_organisation_generation: 0,
@@ -1045,7 +1046,7 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
     ]));
     app.router.current = Route::Section(Section::Saves);
 
-    let strings = text(&saves_frame(&context, &mut app, [1280.0, 720.0]));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 2400.0]));
     for expected in [
         "Game save",
         "Savestate",
@@ -1054,12 +1055,22 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
         "SLUS-20312",
         "Read-only inspection",
         "Open Emulator Setup",
-        // The disabled Restore buttons are explained, not left to imply a feature.
-        "Restore is not available on this page",
+        // Owner 2026-12-06: no Restore here, and the page says why and where.
+        super::saves_states::RESTORE_FROM_GAME,
     ] {
         assert!(
             strings.iter().any(|value| value.contains(expected)),
             "missing {expected}"
+        );
+    }
+    // The old wording told players Restore did not exist even where it does.
+    for misleading in [
+        "Restore is not available on this page",
+        "restoring is not offered here",
+    ] {
+        assert!(
+            !strings.iter().any(|value| value.contains(misleading)),
+            "still shows {misleading}"
         );
     }
 }

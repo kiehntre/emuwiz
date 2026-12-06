@@ -1,0 +1,507 @@
+use super::*;
+use crate::save_snapshots::{
+    EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveSnapshotRequest,
+    create_snapshot,
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn h(c: char) -> String {
+    c.to_string().repeat(64)
+}
+
+fn retroarch(build: Option<&str>, core: Option<&str>) -> StateOrigin {
+    StateOrigin {
+        emulator: StateEmulator::RetroArch,
+        emulator_version: Some("1.21.0".into()),
+        emulator_executable: None,
+        emulator_build_sha256: build.map(Into::into),
+        core_path: core.map(|_| PathBuf::from("/cores/core.so")),
+        core_sha256: core.map(Into::into),
+        core_library_name: core.map(|_| "Core".into()),
+        core_version: None,
+    }
+}
+
+fn unknown(c: &StateCompatibility) -> bool {
+    matches!(c, StateCompatibility::Unknown(_))
+}
+
+#[test]
+fn verified_needs_the_same_fingerprinted_build_and_core_and_nothing_else_is_certified() {
+    let (a, c) = (h('a'), h('c'));
+    let made = retroarch(Some(&a), Some(&c));
+    assert_eq!(
+        compatibility(&made, &made.clone()),
+        StateCompatibility::Verified
+    );
+    // Case does not matter; versions never decide.
+    let mut upper = retroarch(Some(&a.to_uppercase()), Some(&c.to_uppercase()));
+    upper.emulator_version = Some("1.21.0-git".into());
+    assert_eq!(compatibility(&made, &upper), StateCompatibility::Verified);
+    // Another build of the same RetroArch or core: unknown, not incompatible.
+    for now in [
+        retroarch(Some(&h('b')), Some(&c)),
+        retroarch(Some(&a), Some(&h('d'))),
+        retroarch(None, Some(&c)),
+        retroarch(Some(&a), None),
+        retroarch(Some("aa"), Some(&c)),
+    ] {
+        assert!(unknown(&compatibility(&made, &now)), "{now:?}");
+    }
+    // A malformed or missing fingerprint on the record proves nothing, and
+    // the version alone never makes a state Verified.
+    for recorded in [
+        retroarch(Some("aa"), Some(&c)),
+        retroarch(Some(&a), None),
+        retroarch(None, None),
+    ] {
+        assert!(
+            unknown(&compatibility(&recorded, &recorded.clone())),
+            "{recorded:?}"
+        );
+    }
+    let fs_uae = |build: Option<String>| StateOrigin {
+        emulator: StateEmulator::FsUae,
+        ..retroarch(build.as_deref(), None)
+    };
+    assert!(unknown(&compatibility(&fs_uae(None), &fs_uae(None))));
+    assert_eq!(
+        compatibility(&fs_uae(Some(a.clone())), &fs_uae(Some(a.clone()))),
+        StateCompatibility::Verified
+    );
+    // Another emulator, or another core: known incompatible.
+    let mut other_core = made.clone();
+    other_core.core_library_name = Some("Other".into());
+    for now in [fs_uae(Some(a.clone())), other_core] {
+        assert!(
+            matches!(
+                compatibility(&made, &now),
+                StateCompatibility::Incompatible(_)
+            ),
+            "{now:?}"
+        );
+    }
+}
+
+#[test]
+fn the_installed_build_is_hashed_again_and_a_missing_core_proves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("retroarch");
+    let core = dir.path().join("core_libretro.so");
+    fs::write(&exe, b"retroarch build 1").unwrap();
+    fs::write(&core, b"core build 1").unwrap();
+    let mut made = retroarch(None, None);
+    made.emulator_executable = Some(exe.clone());
+    made.core_path = Some(core.clone());
+    let made = as_installed_now(&made).unwrap();
+    assert!(made.fingerprinted());
+    assert_eq!(
+        compatibility(&made, &as_installed_now(&made).unwrap()),
+        StateCompatibility::Verified
+    );
+    fs::write(&exe, b"retroarch build 2").unwrap();
+    assert!(unknown(&compatibility(
+        &made,
+        &as_installed_now(&made).unwrap()
+    )));
+    fs::write(&exe, b"retroarch build 1").unwrap();
+    // A core fingerprint with no core file, or a RetroArch state without a
+    // core: nothing to look at, so no "now" at all.
+    let mut no_core_path = made.clone();
+    no_core_path.core_path = None;
+    assert_eq!(as_installed_now(&no_core_path), None);
+    no_core_path.core_sha256 = None;
+    assert_eq!(as_installed_now(&no_core_path), None);
+    fs::remove_file(&core).unwrap();
+    assert_eq!(as_installed_now(&made), None);
+    let mut bare = made.clone();
+    bare.emulator_executable = None;
+    assert_eq!(as_installed_now(&bare), None);
+}
+
+fn state_snapshot(dir: &Path, emulator: &str, name: &str, bytes: &[u8]) -> SaveSnapshot {
+    let state = dir.join("states").join(name);
+    fs::create_dir_all(state.parent().unwrap()).unwrap();
+    fs::write(&state, bytes).unwrap();
+    create_snapshot(&SaveSnapshotRequest {
+        location: SaveLocation {
+            path: state,
+            emulator: Some(emulator.into()),
+            profile: None,
+            artifact_type: SaveArtifactType::SaveState,
+            provenance: SaveProvenance::EmulatorProfile,
+        },
+        game_identity: Some(format!("LooseRomSha256:{}", h('e'))),
+        platform: None,
+        storage_root: dir.join("snapshots"),
+        available_space_bytes: None,
+        snapshot_id: None,
+        now_unix_seconds: Some(5),
+        emulator_use: EmulatorUseStatus::NotDetected,
+    })
+    .unwrap()
+}
+
+fn installed(dir: &Path) -> StateOrigin {
+    let exe = dir.join("retroarch");
+    let core = dir.join("core_libretro.so");
+    fs::write(&exe, b"retroarch build 1").unwrap();
+    fs::write(&core, b"core build 1").unwrap();
+    let mut origin = retroarch(None, None);
+    origin.emulator_executable = Some(exe);
+    origin.core_path = Some(core);
+    origin.core_library_name = Some("Core".into());
+    as_installed_now(&origin).unwrap()
+}
+
+fn seconds(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+fn now_s() -> u64 {
+    seconds(SystemTime::now()) + 1
+}
+
+/// EmuWiz last started the game with key `key` with `origin`.
+fn last_started(records: &Path, key: &str, origin: &StateOrigin) {
+    record_last_launch(records, key, origin, 1).unwrap();
+}
+
+fn set_mtime(path: &Path, at: u64) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(at))
+        .unwrap();
+}
+
+#[test]
+fn only_states_written_during_an_emuwiz_run_are_recorded_and_only_for_their_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let origin = installed(dir.path());
+    let states = dir.path().join("states");
+    fs::create_dir_all(&states).unwrap();
+    let old = states.join("game.state1");
+    let new = states.join("game.state2");
+    fs::write(&old, b"older state").unwrap();
+    fs::write(&new, b"state from this run").unwrap();
+    let launched = SystemTime::now() - Duration::from_secs(5);
+    // The older state predates the launch.
+    fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(launched - Duration::from_secs(600))
+        .unwrap();
+    let link = states.join("game.state3");
+    std::os::unix::fs::symlink(&new, &link).unwrap();
+    let all = [old.clone(), new.clone(), link, states.join("missing.state")];
+    // Without fingerprints nothing is recorded.
+    let bare = retroarch(None, None);
+    assert!(
+        record_after_run(
+            &records,
+            &all,
+            &bare,
+            None,
+            false,
+            seconds(launched),
+            now_s()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        record_after_run(
+            &records,
+            &all,
+            &origin,
+            Some("aa11"),
+            true,
+            seconds(launched),
+            now_s()
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        compatibility_of_path(&records, &new, Some(&origin)),
+        StateCompatibility::Verified
+    );
+    assert!(unknown(&compatibility_of_path(
+        &records,
+        &old,
+        Some(&origin)
+    )));
+    // The run had cheats on: recorded and shown, compatibility unchanged.
+    let new_sha = state_sha256(&new).unwrap();
+    assert!(record_for_sha(&records, &new_sha).unwrap().made_with_cheats);
+    // Played on: other bytes, no record.
+    fs::write(&new, b"played on").unwrap();
+    assert!(unknown(&compatibility_of_path(
+        &records,
+        &new,
+        Some(&origin)
+    )));
+    // A record for other bytes, or behind a link, is never read; nothing
+    // partial is left behind.
+    let entries: Vec<_> = fs::read_dir(&records).unwrap().flatten().collect();
+    assert_eq!(entries.len(), 1);
+    let path = entries[0].path();
+    let mut record = load(&path).unwrap();
+    let sha = record.state_sha256.clone();
+    record.state_sha256 = h('0');
+    save(&path, &record).unwrap();
+    assert_eq!(recorded_for_sha(&records, &sha), None);
+    record.state_sha256 = sha.clone();
+    let elsewhere = dir.path().join("elsewhere.json");
+    save(&elsewhere, &record).unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    assert_eq!(recorded_for_sha(&records, &sha), None);
+    assert!(
+        !fs::read_dir(&records)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("partial"))
+    );
+}
+
+#[test]
+fn a_kept_state_is_gated_by_its_record_and_try_restore_is_only_what_was_chosen() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let origin = installed(dir.path());
+    let snapshot = state_snapshot(dir.path(), "RetroArch", "game.state", b"state");
+    let gate = gate_now(&records, &snapshot, false);
+    assert!(unknown(&gate.compatibility) && !gate.try_unknown);
+    assert!(gate_now(&records, &snapshot, true).try_unknown);
+    let launched = seconds(SystemTime::now()) - 5;
+    let key = h('e');
+    record_after_run(
+        &records,
+        std::slice::from_ref(&snapshot.manifest.original_save_path),
+        &origin,
+        Some(&key),
+        false,
+        launched,
+        now_s(),
+    )
+    .unwrap();
+    // Recorded, but EmuWiz has no record of how it last started the game.
+    assert!(unknown(&gate_now(&records, &snapshot, false).compatibility));
+    last_started(&records, &key, &origin);
+    assert_eq!(
+        gate_now(&records, &snapshot, false).compatibility,
+        StateCompatibility::Verified
+    );
+    // Without an absolute record folder nothing is looked up.
+    assert!(unknown(
+        &gate_now(Path::new(""), &snapshot, false).compatibility
+    ));
+    // The game is now started with another core: never loads.
+    let mut other_core = origin.clone();
+    other_core.core_library_name = Some("Other".into());
+    last_started(&records, &key, &other_core);
+    assert!(matches!(
+        gate_now(&records, &snapshot, true).compatibility,
+        StateCompatibility::Incompatible(_)
+    ));
+    last_started(&records, &key, &origin);
+    // Kept for another game than the one its record names: at most Unknown.
+    let mut elsewhere = snapshot.clone();
+    elsewhere.manifest.game_identity = Some(format!("LooseRomSha256:{}", h('f')));
+    last_started(&records, &h('f'), &origin);
+    assert!(unknown(
+        &gate_now(&records, &elsewhere, false).compatibility
+    ));
+    assert!(!made_with_cheats(&records, &snapshot));
+    // RetroArch updated in place since: unknown again, never certified.
+    fs::write(origin.emulator_executable.as_ref().unwrap(), b"build 2").unwrap();
+    assert!(unknown(&gate_now(&records, &snapshot, false).compatibility));
+}
+
+#[test]
+fn an_fs_uae_state_beside_disk_overlays_is_never_put_back_on_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let snapshot = state_snapshot(dir.path(), "fs-uae", "Saved State 1.uss", b"uss");
+    let folder = snapshot.manifest.original_save_path.parent().unwrap();
+    fs::write(folder.join("Saved State 2.uss"), b"other slot").unwrap();
+    assert!(unknown(&gate_now(&records, &snapshot, true).compatibility));
+    fs::write(folder.join("Turrican II.sdf"), b"overlay").unwrap();
+    assert!(matches!(
+        gate_now(&records, &snapshot, true).compatibility,
+        StateCompatibility::Incompatible(_)
+    ));
+}
+
+#[test]
+fn a_retroarch_run_records_its_build_core_and_game_for_the_states_it_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let exe = dir.path().join("retroarch");
+    let core = dir.path().join("gambatte_libretro.so");
+    fs::write(&exe, b"retroarch build 1").unwrap();
+    fs::write(&core, b"core build 1").unwrap();
+    // Installed before the run (a change at or after the launch second, or
+    // a later ctime, means nothing is recorded).
+    std::thread::sleep(Duration::from_millis(1100));
+    let launched = seconds(SystemTime::now());
+    let folder = dir.path().join("states");
+    fs::create_dir_all(folder.join("Gambatte")).unwrap();
+    let flat = folder.join("Tetris.state");
+    let written = [
+        folder.join("Gambatte/Tetris.state3"),
+        folder.join("Gambatte/Tetris.state.auto"),
+    ];
+    for path in written.iter().chain([&flat]) {
+        fs::write(path, path.to_string_lossy().as_bytes()).unwrap();
+    }
+    // Not this game's, or not a state.
+    fs::write(folder.join("Tetris 2.state"), b"x").unwrap();
+    fs::write(folder.join("Gambatte/Tetris.state1.png"), b"x").unwrap();
+    let mut all = written.to_vec();
+    all.push(flat.clone());
+    all.sort();
+    assert_eq!(
+        retroarch_states(&folder, Path::new("/roms/Game Boy/Tetris.gb")),
+        all
+    );
+    let key = h('e');
+    let run = RetroArchRun {
+        executable: exe.clone(),
+        arguments: vec!["-L".into(), core.clone().into(), "/roms/Tetris.gb".into()],
+        content: PathBuf::from("/roms/Game Boy/Tetris.gb"),
+        game_key: Some(key.clone()),
+        made_with_cheats: false,
+        launched_unix_seconds: launched,
+    };
+    // Written in two folders during the run: not all this run's, none kept.
+    assert!(record_retroarch_run(&records, &run, &folder, now_s()).is_err());
+    assert!(!records.exists());
+    // The flat one predates the launch; one is dated in the future.
+    set_mtime(&flat, launched - 10);
+    let future = folder.join("Gambatte/Tetris.state7");
+    fs::write(&future, b"future").unwrap();
+    set_mtime(&future, now_s() + 3600);
+    assert_eq!(
+        record_retroarch_run(&records, &run, &folder, now_s()).unwrap(),
+        2
+    );
+    let sha = state_sha256(&written[0]).unwrap();
+    let record = record_for_snapshot_sha(&records, &sha);
+    assert_eq!(record.game_key.as_deref(), Some(key.as_str()));
+    assert!(!record.made_with_cheats);
+    assert_eq!(record.origin.core_path.as_deref(), Some(core.as_path()));
+    assert_eq!(
+        record.origin.core_library_name.as_deref(),
+        Some("gambatte_libretro")
+    );
+    assert!(record_for_sha(&records, &state_sha256(&flat).unwrap()).is_none());
+    assert!(record_for_sha(&records, &state_sha256(&future).unwrap()).is_none());
+    // How EmuWiz last started the game is kept too.
+    assert_eq!(last_launch(&records, &key).unwrap().origin, record.origin);
+    // No core named: nothing recorded.
+    let mut coreless = run.clone();
+    coreless.arguments = vec!["/roms/Tetris.gb".into()];
+    assert!(record_retroarch_run(&dir.path().join("other"), &coreless, &folder, now_s()).is_err());
+    assert!(!dir.path().join("other").exists());
+    // RetroArch reached through a link re-pointed during the run, to a build
+    // installed earlier: the link itself changed, so nothing is recorded.
+    let older = dir.path().join("retroarch-older");
+    fs::copy(&exe, &older).unwrap();
+    let linked = dir.path().join("retroarch-link");
+    std::os::unix::fs::symlink(&exe, &linked).unwrap();
+    let mut through_link = run.clone();
+    through_link.executable = linked.clone();
+    through_link.launched_unix_seconds = seconds(SystemTime::now()) + 1;
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::remove_file(&linked).unwrap();
+    std::os::unix::fs::symlink(&older, &linked).unwrap();
+    assert!(
+        record_retroarch_run(
+            &dir.path().join("fourth"),
+            &through_link,
+            &folder,
+            now_s() + 1
+        )
+        .unwrap_err()
+        .contains("changed during the run")
+    );
+    assert!(!dir.path().join("fourth").exists());
+    // RetroArch replaced during the run: its hash at the end proves nothing
+    // about the launch, so nothing is recorded.
+    fs::write(&exe, b"retroarch build 2").unwrap();
+    assert!(
+        record_retroarch_run(&dir.path().join("third"), &run, &folder, now_s())
+            .unwrap_err()
+            .contains("changed during the run")
+    );
+    assert!(!dir.path().join("third").exists());
+}
+
+fn record_for_snapshot_sha(root: &Path, sha: &str) -> StateOriginRecord {
+    record_for_sha(root, sha).expect("recorded")
+}
+
+#[test]
+fn only_a_state_emuwiz_saw_written_for_a_game_is_tied_to_it() {
+    use crate::persistent_state_inventory::{
+        PersistentStateInventory, PersistentStateRoot, PersistentStateType,
+        inventory_persistent_state,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let origin = installed(dir.path());
+    let folder = dir.path().join("states");
+    fs::create_dir_all(&folder).unwrap();
+    let seen = folder.join("Tetris.state1");
+    let unseen = folder.join("Tetris.state2");
+    fs::write(&seen, b"seen").unwrap();
+    fs::write(&unseen, b"unseen").unwrap();
+    let key = h('e');
+    record_after_run(
+        &records,
+        std::slice::from_ref(&seen),
+        &origin,
+        Some(&key),
+        false,
+        seconds(SystemTime::now()) - 60,
+        now_s(),
+    )
+    .unwrap();
+    let mut inventory: PersistentStateInventory =
+        inventory_persistent_state(&[PersistentStateRoot::configured(
+            StateEmulator::RetroArch,
+            &folder,
+            Some(PersistentStateType::SaveState),
+        )]);
+    attach_recorded_games(&records, &mut inventory);
+    let identity = |path: &Path| {
+        inventory
+            .records
+            .iter()
+            .find(|r| r.path == path)
+            .map(|r| r.game_identity.clone())
+            .unwrap()
+    };
+    let tied = identity(&seen);
+    assert_eq!(tied.len(), 1);
+    assert_eq!(tied[0].value.as_deref(), Some(key.as_str()));
+    // Review of #780: named and timed like the game's state is a candidate.
+    // It never reads as verified, so it never joins a game as its own and
+    // its key never reaches a backup.
+    assert_eq!(
+        tied[0].status,
+        crate::game_identity::IdentityStatus::Candidate
+    );
+    let listed = inventory.records.iter().find(|r| r.path == seen).unwrap();
+    assert_eq!(run_candidate_key(listed), Some(key.as_str()));
+    assert!(!crate::save_state_compatibility::same_game(&tied, &tied));
+    assert!(
+        identity(&unseen).is_empty(),
+        "a file name is never evidence"
+    );
+}

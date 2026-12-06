@@ -296,7 +296,14 @@ pub(super) enum Command {
         cancel: Arc<AtomicBool>,
     },
     PersistentStateInventory {
+        /// Roots a caller already has. The save locations on this computer
+        /// are found by the worker, never on the page's thread.
         roots: Vec<archivefs_core::persistent_state_inventory::PersistentStateRoot>,
+        /// The library's verified cartridge keys (EmuWiz's Snes9x folders
+        /// are named by them).
+        snes9x_keys: Vec<String>,
+        /// The library's games, for states matched by file name.
+        games: Vec<archivefs_core::save_library::state_names::Candidate>,
         generation: u64,
     },
     SaveSnapshotHistory {
@@ -312,6 +319,7 @@ pub(super) enum Command {
         target: super::save_snapshots::SnapshotTarget,
     },
     CardRestore(Box<super::card_restore::Job>),
+    SaveTracking(super::save_tracking::Job),
     SingleFileRestore(Box<super::single_file_restore::Job>),
     /// Test only: holds the worker until `gate` is released, so queue order
     /// can be observed deterministically.
@@ -428,8 +436,15 @@ pub(super) enum Payload {
     PersistentStateInventory {
         inventory: archivefs_core::persistent_state_inventory::PersistentStateInventory,
         cheat_failures: Vec<archivefs_core::sram_provenance::CheatTrackingFailure>,
+        adoption_offers: Vec<archivefs_core::sram_provenance::AdoptionOffer>,
+        adopted: Vec<archivefs_core::sram_provenance::AdoptedSave>,
+        /// The person's remembered game choices for states, as read by the
+        /// worker, and each listed state's file-name match.
+        state_names: archivefs_core::save_library::state_names::Associations,
+        name_matches: super::saves_states::NameMatches,
         generation: u64,
     },
+    SaveTracking(Result<String, String>),
     SaveSnapshotHistory {
         report: super::save_snapshots::SnapshotReport,
         generation: u64,
@@ -956,6 +971,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                         Some(
                             archivefs_core::ArchiveKind::ArcadeSetDirectory
                                 | archivefs_core::ArchiveKind::ScummVmDirectory
+                                | archivefs_core::ArchiveKind::GameDirectory
                         )
                     ) && game.archive.absolute_path.is_dir());
                 let status = if !is_present {
@@ -1264,13 +1280,41 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 kind,
             })
         }
-        Command::PersistentStateInventory { roots, generation } => {
+        Command::PersistentStateInventory {
+            mut roots,
+            snes9x_keys,
+            games,
+            generation,
+        } => {
+            roots.extend(super::saves_states::configured_roots());
+            roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
+            let state_names = archivefs_core::save_library::state_names::default_path()
+                .map(|path| archivefs_core::save_library::state_names::Associations::load(&path))
+                .unwrap_or_default();
+            #[allow(unused_mut)]
+            let mut inventory =
+                archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
+            // States EmuWiz saw written while it ran a game are tied to it.
+            #[cfg(not(test))]
+            if let Ok(records) = archivefs_core::save_library::state_origin::default_record_root() {
+                archivefs_core::save_library::state_origin::attach_recorded_games(
+                    &records,
+                    &mut inventory,
+                );
+            }
+            let name_matches =
+                super::saves_states::name_matches(&inventory.records, &state_names, &games);
             Ok(Payload::PersistentStateInventory {
-                inventory: archivefs_core::sram_provenance::inventory_with_sram_origins(&roots),
+                state_names,
+                name_matches,
+                inventory,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
+                adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
+                adopted: archivefs_core::sram_provenance::adopted_saves(),
                 generation,
             })
         }
+        Command::SaveTracking(job) => Ok(Payload::SaveTracking(super::save_tracking::run(job))),
         Command::SaveSnapshotHistory {
             root,
             targets,

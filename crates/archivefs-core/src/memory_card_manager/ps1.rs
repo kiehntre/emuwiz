@@ -118,6 +118,7 @@ pub(super) fn report(path: &Path, bytes: &[u8], format: CardFormat, sha256: Stri
                 file_count: None,
                 modified: None,
                 notes: Vec::new(),
+                repairable: false,
             }
         })
         .collect::<Vec<_>>();
