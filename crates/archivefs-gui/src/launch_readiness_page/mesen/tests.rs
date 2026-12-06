@@ -35,6 +35,23 @@ fn ready(layout: &Layout, rom: &Path) -> (LaunchPlan, LaunchCandidate) {
     (plan, candidate)
 }
 
+/// A Mesen session started through the real click-time preflight and
+/// sandbox, whose stand-in program keeps running until it is stopped.
+/// The layout must outlive the process.
+pub(crate) fn running_session() -> (Layout, PathBuf, LaunchedMesenProcess) {
+    let layout = layout(GOOD_SETTINGS);
+    std::fs::write(&layout.exe, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&layout.exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let rom = nes_rom(&layout.root);
+    let (plan, candidate) = ready(&layout, &rom);
+    let request = offer_for(&plan, &candidate).unwrap().unwrap();
+    private_sandbox(&layout);
+    let process = request
+        .execute_with(layout.roots(), &layout.evidence("2.1.1"))
+        .unwrap();
+    (layout, rom, process)
+}
+
 #[test]
 fn a_ready_nes_cartridge_is_offered_and_launches_through_core_preflight() {
     let layout = layout(GOOD_SETTINGS);

@@ -18,6 +18,9 @@ mod cemu_stop_tests;
 #[cfg(test)]
 mod fresh_session_cheats_tests;
 #[cfg(all(test, target_os = "linux"))]
+#[path = "native_workflows/mesen_stop_tests.rs"]
+mod mesen_stop_tests;
+#[cfg(all(test, target_os = "linux"))]
 mod retroarch_stop_tests;
 
 #[path = "native_collection.rs"]
@@ -1122,6 +1125,7 @@ impl NativeWorkflows {
             let launch_active = self.launch_active();
             if launch_active {
                 self.app.launch_standalone.show_cemu_lifecycle(ui);
+                self.app.launch_standalone.show_mesen_lifecycle(ui);
                 self.app.launch_retroarch.show_stop_control(ui);
             }
             match &source {

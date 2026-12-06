@@ -439,6 +439,28 @@ pub(super) fn show_running(ui: &mut egui::Ui, process: &mut LaunchedMesenProcess
     }
 }
 
+impl StandaloneLaunchState {
+    /// Blue disables the launch panel while a launch is active, so a running
+    /// Mesen's Stop is drawn here too, independent of readiness or the
+    /// selected game (as Cemu's lifecycle is).
+    pub(crate) fn show_mesen_lifecycle(&mut self, ui: &mut egui::Ui) {
+        if let Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Mesen(process)))) =
+            self.tracked.as_mut()
+        {
+            show_running(ui, process);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn track_test_mesen(&mut self, path: PathBuf, process: LaunchedMesenProcess) {
+        self.tracked = Some((
+            path,
+            "mesen".into(),
+            StandaloneLaunchStage::Running(StandaloneProcess::Mesen(process)),
+        ));
+    }
+}
+
 fn stop_message(
     outcome: archivefs_core::launch::process_spawn::GracefulStopOutcome,
 ) -> &'static str {
@@ -485,4 +507,4 @@ pub(super) fn exit_failure(process: &LaunchedMesenProcess) -> Option<String> {
 }
 
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;
