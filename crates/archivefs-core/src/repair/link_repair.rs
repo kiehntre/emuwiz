@@ -119,8 +119,11 @@ pub struct LinkRepairPart {
     pub create_transaction: Option<String>,
 }
 
-/// Links per Undo record.
-const LINKS_PER_PART: usize = 200;
+/// Links per Undo record. The engine rewrites a record's journal for every
+/// entry, so one part costs about the square of its size while the parts
+/// add up linearly: measured on Saltbox (2026-12-06), 100 links took 29 s
+/// and every 200-link part about 110 s (0.29 against 0.55 s a link).
+const LINKS_PER_PART: usize = 100;
 
 fn refuse_linked_folders(root: &Path, link: &Path) -> Result<(), String> {
     let parent = link.parent().ok_or("the link has no folder")?;
