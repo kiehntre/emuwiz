@@ -559,6 +559,7 @@ pub fn plan_library(
         candidates: &candidates,
         generation: context.generation,
         unknown_folder: None,
+        preferred_folders: None,
         link_target_roots: None,
     });
 

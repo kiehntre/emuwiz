@@ -63,7 +63,7 @@ pub use model::{
 pub use plan::{
     NEEDS_VERIFICATION_REASON, OrganisationCandidate, OrganisationPlanRequest,
     build_organisation_plan, build_organisation_plan_reporting, build_rename_plan_from_evidence,
-    layout_folder_in,
+    layout_folder_in, layout_folder_with,
 };
 pub use transaction::{
     BUILD_CANCELLED, OrganisationRollbackOutcome, PlatformCorrection,

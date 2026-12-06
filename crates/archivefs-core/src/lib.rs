@@ -196,8 +196,9 @@ pub use database::{
     DatabaseHealthReport, DatabaseOpenOutcome, DatabaseRestorePlan, DatabaseRestoreReceipt,
     DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding, DatabaseSidecarKind,
     DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord, DiscoveryDetailsPage,
-    DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition, JournalRecoveryReceipt,
-    JournalRecoveryState, LibraryDatState, MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS,
+    DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition, InterruptedWrite,
+    JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo, LibraryDatState,
+    MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice,
     MissingArchiveRemovalResult, PersistedArchive, PersistedSetAuditDependency,
     PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate,
     PlatformCorrectionGroup, PlatformCorrectionPreview, PlatformCorrectionReceiptSummary,
@@ -209,15 +210,17 @@ pub use database::{
     RecentScanAdditions, RegisteredSourceFolder, RommPlatformSuggestion,
     SOURCE_PLATFORM_ASSIGNMENT_SOURCE, SavedDatEvidenceRow, SavedDatEvidenceStatus,
     ScanPersistSummary, ScanRunCounts, ScummVmScanReport, SourceFolderRecord, SourceRole,
-    SourceScanStatus, TopologyPersistOutcome, UpgradeBackupInspection, UpgradeBackupState,
-    VERIFIED_DAT_PLATFORM_SOURCE, VerifiedDatEvidence, VerifiedDatName, VerifiedSystem,
-    WeakStorageMatch, WeakStorageOutcome, WhenSomeChanged, apply_journal_recovery,
-    check_database_health, default_database_path, diagnose_database, format_unix_timestamp_utc,
-    inspect_upgrade_backup_evidence, inspect_upgrade_backups, latest_schema_version,
+    SourceScanStatus, TopologyPersistOutcome, UNDO_REFUSED_CHANGED_SINCE_REPAIR,
+    UpgradeBackupInspection, UpgradeBackupState, VERIFIED_DAT_PLATFORM_SOURCE, VerifiedDatEvidence,
+    VerifiedDatName, VerifiedSystem, WeakStorageMatch, WeakStorageOutcome, WhenSomeChanged,
+    apply_journal_recovery, changed_since_journal_recovery, check_database_health,
+    default_database_path, diagnose_database, format_unix_timestamp_utc,
+    inspect_upgrade_backup_evidence, inspect_upgrade_backups, interrupted_write,
+    journal_recoveries, latest_schema_version, library_database_open_by,
     pending_schema_migration_versions, persisted_archive_has_unknown_platform,
     platform_source_words, prepare_database_restore, prepare_journal_recovery,
     read_journal_recovery_receipt, restore_database, rollback_database_restore, scan_and_persist,
-    upgrade_library_database,
+    undo_journal_recovery, upgrade_library_database,
 };
 pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,
@@ -4179,7 +4182,9 @@ pub fn scan_source_folder_at(
         triggered_by,
         &configured_mount_root_at(config_path)?,
     )?;
-    refresh_configured_mame_arcade_identity(&mut database, &[target.to_path_buf()])?;
+    ScanControl::run_unwatched(|control| {
+        refresh_configured_mame_arcade_identity(&mut database, &[target.to_path_buf()], control)
+    })?;
     Ok(summary)
 }
 
@@ -4208,10 +4213,154 @@ pub fn configured_mount_root_at(config_path: &Path) -> Result<PathBuf> {
         .unwrap_or_default())
 }
 
+/// What the caller of a library scan can do while it runs: ask it to stop at
+/// the next safe point, and hear how far it has got (phases and counts that
+/// were measured, never estimated). Stopping keeps what is finished: sources
+/// already scanned are saved, sources not reached are left exactly as they
+/// were (never marked missing), and the arcade check keeps its previous
+/// results.
+pub struct ScanControl<'a> {
+    pub cancel: &'a std::sync::atomic::AtomicBool,
+    pub progress: &'a mut dyn FnMut(job_progress::JobProgress),
+    /// Set when the scan stopped early: where [`resume_scan_controlled`]
+    /// carries on from. Nothing is held open while it waits.
+    pub stopped_at: Option<ScanStoppedAt>,
+}
+
+/// Where a stopped scan can carry on from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanStoppedAt {
+    /// These enabled sources were not reached (their games are untouched);
+    /// the arcade check had not run either.
+    Sources(Vec<PathBuf>),
+    /// `source` was stopped part-way through, after `entries_checked` of its
+    /// directory entries: the games it reached are saved, the rest of it is
+    /// kept exactly as it was (never marked missing). `later` sources were
+    /// not reached at all, nor was the arcade check. No total is known
+    /// without listing the whole source, so none is given.
+    WithinSource {
+        source: PathBuf,
+        entries_checked: u64,
+        later: Vec<PathBuf>,
+    },
+    /// Every source was scanned and saved; the arcade check had not finished
+    /// (its previous results are kept).
+    ArcadeCheck,
+}
+
+impl ScanStoppedAt {
+    /// The sources a resumed scan walks, the part-scanned one first. Walking
+    /// it again lists its folders, but files saved before the stop match
+    /// their saved fingerprints and are not read again.
+    pub fn sources_left(&self) -> Vec<PathBuf> {
+        match self {
+            Self::Sources(left) => left.clone(),
+            Self::WithinSource { source, later, .. } => std::iter::once(source.clone())
+                .chain(later.iter().cloned())
+                .collect(),
+            Self::ArcadeCheck => Vec::new(),
+        }
+    }
+}
+
+impl<'a> ScanControl<'a> {
+    pub fn new(
+        cancel: &'a std::sync::atomic::AtomicBool,
+        progress: &'a mut dyn FnMut(job_progress::JobProgress),
+    ) -> Self {
+        Self {
+            cancel,
+            progress,
+            stopped_at: None,
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn report(&mut self, progress: job_progress::JobProgress) {
+        (self.progress)(progress)
+    }
+
+    /// Runs `work` with a control nobody stops or watches.
+    pub(crate) fn run_unwatched<T>(work: impl FnOnce(&mut ScanControl<'_>) -> T) -> T {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut ignore = |_: job_progress::JobProgress| {};
+        work(&mut ScanControl::new(&cancel, &mut ignore))
+    }
+}
+
+/// [`scan_all_enabled_sources_default`] that `control` can stop and watch.
+pub fn scan_all_enabled_sources_controlled(
+    control: &mut ScanControl<'_>,
+) -> Result<ScanPersistSummary> {
+    scan_all_enabled_sources_at_controlled(
+        &default_config_path()?,
+        &default_database_path()?,
+        "cli-scan-all-sources",
+        None,
+        control,
+    )
+}
+
+/// Carries on a scan that stopped at `from`: scans only the sources it had
+/// not reached and then runs the arcade check, or runs only the arcade check.
+/// Returns the scan summary when sources were scanned. A source no longer
+/// enabled is simply not scanned.
+pub fn resume_scan_controlled(
+    from: &ScanStoppedAt,
+    control: &mut ScanControl<'_>,
+) -> Result<Option<ScanPersistSummary>> {
+    let (config_path, database_path) = (default_config_path()?, default_database_path()?);
+    match from {
+        ScanStoppedAt::Sources(_) | ScanStoppedAt::WithinSource { .. } => {
+            scan_all_enabled_sources_at_controlled(
+                &config_path,
+                &database_path,
+                "cli-scan-all-sources",
+                Some(&from.sources_left()),
+                control,
+            )
+            .map(Some)
+        }
+        ScanStoppedAt::ArcadeCheck => {
+            let paths: Vec<PathBuf> = load_source_folder_configs_from(&config_path)?
+                .into_iter()
+                .filter(|source| source.enabled)
+                .map(|source| source.path)
+                .collect();
+            let mut database = Database::open_or_create(&database_path)?;
+            refresh_configured_mame_arcade_identity(&mut database, &paths, control)?;
+            Ok(None)
+        }
+    }
+}
+
 pub fn scan_all_enabled_sources_at(
     config_path: &Path,
     database_path: &Path,
     triggered_by: &str,
+) -> Result<ScanPersistSummary> {
+    ScanControl::run_unwatched(|control| {
+        scan_all_enabled_sources_at_controlled(
+            config_path,
+            database_path,
+            triggered_by,
+            None,
+            control,
+        )
+    })
+}
+
+/// `only`: scan just these enabled sources (a resumed scan); the others are
+/// recorded as not attempted, so nothing of theirs is marked missing.
+pub fn scan_all_enabled_sources_at_controlled(
+    config_path: &Path,
+    database_path: &Path,
+    triggered_by: &str,
+    only: Option<&[PathBuf]>,
+    control: &mut ScanControl<'_>,
 ) -> Result<ScanPersistSummary> {
     let sources = load_source_folder_configs_from(config_path)?;
     let all_paths: Vec<PathBuf> = sources.iter().map(|source| source.path.clone()).collect();
@@ -4234,18 +4383,28 @@ pub fn scan_all_enabled_sources_at(
         .filter(|s| !s.enabled)
         .map(|s| s.path.clone())
         .collect();
-    let summary = database::scan_and_persist_folders_with_skipped(
+    let scanned: Vec<RegisteredSourceFolder> = enabled_folders
+        .iter()
+        .filter(|folder| only.is_none_or(|only| only.contains(&folder.path)))
+        .cloned()
+        .collect();
+    let summary = database::scan_and_persist_folders_controlled(
         &mut database,
-        &enabled_folders,
+        &scanned,
         triggered_by,
         &skipped,
         &configured_mount_root_at(config_path)?,
+        control,
     )?;
+    if control.stopped() {
+        control.stopped_at.get_or_insert(ScanStoppedAt::ArcadeCheck);
+        return Ok(summary);
+    }
     let paths = enabled_folders
         .iter()
         .map(|folder| folder.path.clone())
         .collect::<Vec<_>>();
-    refresh_configured_mame_arcade_identity(&mut database, &paths)?;
+    refresh_configured_mame_arcade_identity(&mut database, &paths, control)?;
     Ok(summary)
 }
 
@@ -4257,6 +4416,7 @@ pub fn scan_all_enabled_sources_at(
 fn refresh_configured_mame_arcade_identity(
     database: &mut Database,
     roots: &[PathBuf],
+    control: &mut ScanControl<'_>,
 ) -> Result<()> {
     let config_path = dat::sources::default_dat_sources_config_path()?;
     let config = dat::sources::load_dat_sources_config_from(config_path)?;
@@ -4272,6 +4432,10 @@ fn refresh_configured_mame_arcade_identity(
         .map_err(ArchiveFsError::Config)?;
     let audited_at = format!("{:?}", std::time::SystemTime::now());
     for root in roots {
+        if control.stopped() {
+            control.stopped_at = Some(ScanStoppedAt::ArcadeCheck);
+            return Ok(());
+        }
         let arcade_root = if root
             .file_name()
             .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("arcade"))
@@ -4283,16 +4447,53 @@ fn refresh_configured_mame_arcade_identity(
         if !arcade_root.is_dir() {
             continue;
         }
+        // Member hashes are reused only where a replaced file shows.
+        let mut reader = if identity_source::hashing::storage_is_weak(&arcade_root) {
+            dat::mame_arcade_join::PhysicalReader::default()
+        } else {
+            dat::mame_arcade_join::PhysicalReader::with_cache(
+                dat::arcade_member_hashes::MemberHashCache::open_beside(database.path()),
+            )
+        };
         let join_started = std::time::Instant::now();
-        let report =
-            dat::mame_arcade_join::join_extracted_arcade_root(&dat, &arcade_root, &audited_at)
-                .map_err(ArchiveFsError::Config)?;
+        let report = dat::mame_arcade_join::join_extracted_arcade_root_controlled(
+            &dat,
+            &arcade_root,
+            &audited_at,
+            &mut reader,
+            control,
+        );
+        // What was read is worth keeping even when the check stopped.
+        if let Some(cache) = reader.cache.as_mut() {
+            cache.save();
+        }
+        let Some(report) = report.map_err(ArchiveFsError::Config)? else {
+            control.stopped_at = Some(ScanStoppedAt::ArcadeCheck);
+            log::info!(
+                "MAME Arcade check stopped at {}; earlier results kept",
+                arcade_root.display()
+            );
+            return Ok(());
+        };
         log::info!(
-            "MAME Arcade join prepared {} logical sets from {} in {:?}",
+            "MAME Arcade join prepared {} logical sets from {} in {:?} ({} members reused, {} read)",
             report.evidence.len(),
             arcade_root.display(),
-            join_started.elapsed()
+            join_started.elapsed(),
+            reader.reused,
+            reader.read
         );
+        if arcade_join_unchanged(database, &report)? {
+            log::info!(
+                "MAME Arcade audit for {} unchanged; saved results kept",
+                arcade_root.display()
+            );
+            continue;
+        }
+        control.report(job_progress::JobProgress::new(
+            "Saving arcade results",
+            "steps",
+        ));
         let persist_started = std::time::Instant::now();
         let rows = database.persist_mame_arcade_join(&report)?;
         log::info!(
@@ -4302,6 +4503,33 @@ fn refresh_configured_mame_arcade_identity(
         );
     }
     Ok(())
+}
+
+/// Whether the saved join for this DAT already says exactly what `report`
+/// says, set for set (only the time it was checked differs). Then nothing is
+/// written.
+fn arcade_join_unchanged(
+    database: &Database,
+    report: &dat::mame_arcade_join::ArcadeJoinReport,
+) -> Result<bool> {
+    let mut saved = database.mame_arcade_join_for_dat(&report.dat_sha256)?;
+    let mut fresh: Vec<_> = report
+        .evidence
+        .iter()
+        .filter(|evidence| evidence.class != dat::mame_arcade_join::ArcadeJoinClass::NotFound)
+        .cloned()
+        .collect();
+    if saved.len() != fresh.len()
+        || !database.mame_arcade_join_exists_for_dat(&report.dat_sha256)?
+    {
+        return Ok(false);
+    }
+    for evidence in saved.iter_mut().chain(fresh.iter_mut()) {
+        evidence.audited_at.clear();
+    }
+    saved.sort_by(|a, b| a.logical_set_name.cmp(&b.logical_set_name));
+    fresh.sort_by(|a, b| a.logical_set_name.cmp(&b.logical_set_name));
+    Ok(saved == fresh)
 }
 
 /// Resolves a CLI-style `<id-or-path>` argument to a configured source
@@ -6425,6 +6653,8 @@ pub struct ArchiveScanner<'a> {
     /// Folders followed through a link in this scan, by device and inode,
     /// with the link that was followed: one folder is walked once.
     followed_folders: std::sync::Mutex<HashMap<(u64, u64), PathBuf>>,
+    /// Asked to stop (see [`ArchiveScanner::with_stop`]).
+    stop: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 // v2 records that stable direct-media classifications are reusable under the
@@ -6653,6 +6883,9 @@ pub struct ArchiveScanDiscovery {
     pub skipped_files: Vec<SkippedFile>,
     pub timings: ScanPhaseTimings,
     pub entries_seen: usize,
+    /// The walk was stopped part-way (see [`ArchiveScanner::with_stop`]):
+    /// what it found is real, what it did not reach is unknown.
+    pub stopped: bool,
     pub scan_errors: Vec<ScanError>,
     pub scan_errors_total: usize,
     /// Compact fingerprints for deterministic skipped files. This is retained
@@ -6760,7 +6993,7 @@ impl ArchiveScanDiscovery {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.scan_errors_total == 0
+        self.scan_errors_total == 0 && !self.stopped
     }
 
     /// Records an error against the nested area it happened in, or against
@@ -6800,6 +7033,28 @@ impl ArchiveScanDiscovery {
     }
 }
 
+/// Lets a test act at an exact point of the walk (after each archive found).
+#[cfg(test)]
+pub(crate) mod scan_test_hook {
+    use std::cell::RefCell;
+    thread_local! {
+        static ARCHIVE_FOUND: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    }
+    pub(crate) fn on_archive_found(action: impl FnMut() + 'static) {
+        ARCHIVE_FOUND.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
+    }
+    pub(crate) fn clear() {
+        ARCHIVE_FOUND.with(|slot| *slot.borrow_mut() = None);
+    }
+    pub(super) fn archive_found() {
+        ARCHIVE_FOUND.with(|slot| {
+            if let Some(action) = slot.borrow_mut().as_mut() {
+                action()
+            }
+        });
+    }
+}
+
 impl<'a> ArchiveScanner<'a> {
     pub fn new(config: &'a Config) -> Self {
         Self {
@@ -6809,6 +7064,7 @@ impl<'a> ArchiveScanner<'a> {
             links: std::sync::Mutex::new(scan_links::LinkResolver::live(None)),
             follow_folder_links: scan_links::ScanLinkSettings::load().follow_folder_links,
             followed_folders: std::sync::Mutex::new(HashMap::new()),
+            stop: None,
         }
     }
 
@@ -6832,6 +7088,21 @@ impl<'a> ArchiveScanner<'a> {
     pub(crate) fn with_link_resolver(self, resolver: scan_links::LinkResolver) -> Self {
         *self.links.lock().unwrap_or_else(|e| e.into_inner()) = resolver;
         self
+    }
+
+    /// Stop the walk when `stop` is set: checked before each directory and
+    /// each file, so the file being inspected is finished first and nothing
+    /// after it is read. The discovery is then marked
+    /// [`ArchiveScanDiscovery::stopped`] and is never complete, so nothing it
+    /// did not reach can be called missing.
+    pub fn with_stop(mut self, stop: &'a std::sync::atomic::AtomicBool) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop
+            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The disc sheets and ISOs already in the library, each with whether it
@@ -6893,6 +7164,9 @@ impl<'a> ArchiveScanner<'a> {
             }
         }
         for (source_index, source) in self.config.source_folders.iter().enumerate() {
+            if discovery.stopped {
+                break;
+            }
             debug!("scanning source folder {}", source.display());
             let source_id = fingerprints.get(source_index).map(|(id, _)| *id);
             let mut excluded_roots = nested_source_roots(source, &self.config.source_folders);
@@ -7123,6 +7397,10 @@ impl<'a> ArchiveScanner<'a> {
         )];
         let untrusted_fingerprints = HashMap::new();
         while let Some((directory, depth, parent_mount, mut area, walk)) = directories.pop() {
+            if self.stop_requested() {
+                discovery.stopped = true;
+                return Ok(());
+            }
             discovery.timings.directories_visited += 1;
             let traversal_started = Instant::now();
             let before = match fs::symlink_metadata(&directory) {
@@ -7246,6 +7524,10 @@ impl<'a> ArchiveScanner<'a> {
             discovery.timings.filesystem_traversal_ns += traversal_started.elapsed().as_nanos();
             for entry in LinksLast::new(read_dir) {
                 crate::exit_hold::progress();
+                if self.stop_requested() {
+                    discovery.stopped = true;
+                    return Ok(());
+                }
                 discovery.entries_seen = discovery.entries_seen.saturating_add(1);
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -7403,6 +7685,8 @@ impl<'a> ArchiveScanner<'a> {
                         });
                     }
                     discovery.archives.push(archive);
+                    #[cfg(test)]
+                    scan_test_hook::archive_found();
                     discovery.timings.candidate_discovery_ns +=
                         candidate_started.elapsed().as_nanos();
                 } else if is_file {

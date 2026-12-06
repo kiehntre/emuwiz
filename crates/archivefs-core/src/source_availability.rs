@@ -606,6 +606,19 @@ impl SourceProber {
         self.ledger.total()
     }
 
+    /// Readers not yet ended in each budget (a mount's, or a folder's
+    /// when the mount table cannot place it): for tests that hold every
+    /// budget to its own limit.
+    #[cfg(test)]
+    pub(crate) fn readers_per_budget(&self) -> Vec<usize> {
+        let mounts = self
+            .ledger
+            .mounts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        mounts.values().map(|count| count.alive).collect()
+    }
+
     /// Probes `path` unless the mount table says it is on this machine's own
     /// disks, where the ordinary file checks already answer at once. Reads
     /// the mount table only to decide; blocks no longer than the deadline
