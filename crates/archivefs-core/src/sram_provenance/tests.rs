@@ -2259,3 +2259,90 @@ fn a_zipped_game_played_from_a_launch_copy_is_identified_by_its_zip() {
         Path::new("/library/nes/Game.nes")
     );
 }
+
+/// C2 acceptance 2026-12-06 (owner's NES library: ZIPs of headerless .unh
+/// dumps, played from EmuWiz's per-launch copy): two launches from two
+/// different copies of the same ZIP record the same game, bound to the ZIP,
+/// and that record stays current after the copies are gone. Before the fix
+/// each launch was bound to its own temporary copy, so the next session was
+/// refused and the Saves page showed the save as unassigned.
+#[test]
+fn two_launches_from_fresh_copies_of_one_zip_record_the_same_game() {
+    use crate::emulator_environment::retroarch::{ProfileKind, ProfileRef, ProfileScope};
+    use crate::game_identity::{
+        GameIdentityReport, IdentityConfidence, IdentityEvidence, IdentityImageFormat,
+        IdentityKind, IdentityPlatform, IdentityProvenance, IdentityStatus,
+    };
+    let library = tempfile::tempdir().unwrap();
+    let zip = library
+        .path()
+        .join("Legend of Zelda, The (USA) (Rev 1).zip");
+    fs::write(&zip, b"the library zip, never changed").unwrap();
+    let rom = b"headerless NES program bytes".to_vec();
+    let rom_sha = sha(&rom);
+    // The catalogue: a ZIP's one ROM is verified as the member; a loose
+    // copy is verified as its own bytes (what the old binding recorded).
+    let inspect = |path: &Path, _: Option<&str>| {
+        let in_zip = path == zip.as_path();
+        GameIdentityReport {
+            archive_path: path.to_path_buf(),
+            platform: IdentityPlatform::from_catalogue(Some("NES")),
+            format: if in_zip {
+                IdentityImageFormat::ZipContainingCartridgeRom
+            } else {
+                IdentityImageFormat::LooseCartridgeRom
+            },
+            evidence: vec![IdentityEvidence {
+                kind: IdentityKind::LooseRomSha256,
+                status: IdentityStatus::Verified,
+                value: Some(rom_sha.clone()),
+                confidence: IdentityConfidence::ExactBytes,
+                provenance: IdentityProvenance {
+                    archive_path: path.to_path_buf(),
+                    member_path: in_zip.then(|| b"Legend of Zelda, The (USA) (Rev 1).unh".to_vec()),
+                    member_index: in_zip.then_some(0),
+                    method: "test".into(),
+                },
+                diagnostic: String::new(),
+            }],
+            warnings: Vec::new(),
+            bytes_read: 0,
+            archive_members_inspected: 1,
+            metadata_paths_inspected: 0,
+            nested_container_depth: 0,
+            complete: true,
+        }
+    };
+    let launch = || {
+        let stage = tempfile::Builder::new()
+            .prefix(crate::zip_cartridge_stage::STAGE_PREFIX)
+            .tempdir_in(std::env::temp_dir())
+            .unwrap();
+        let copy = stage.path().join("Legend of Zelda, The (USA) (Rev 1).nes");
+        fs::write(&copy, &rom).unwrap();
+        let selection = crate::launch::RetroArchCommandSelection {
+            profile: ProfileRef {
+                profile_kind: ProfileKind::Native,
+                scope: ProfileScope::User,
+            },
+            core_stem: "nestopia".into(),
+            platform_id: "NES".into(),
+            core_library: PathBuf::from("/cores/nestopia_libretro.so"),
+            content_path: copy,
+            staged_from: Some(zip.clone()),
+        };
+        let (cartridge, container, _, _) = capture::cartridge_of(&selection, &inspect).unwrap();
+        (cartridge, container)
+    };
+    let first = launch();
+    let second = launch();
+    assert_eq!(first, second, "both sessions record the same game");
+    let (cartridge, container) = first;
+    assert_eq!(cartridge.path, zip);
+    assert_eq!(cartridge.sha256, rom_sha);
+    let container = container.expect("bound to the ZIP");
+    assert_eq!(container.path, zip);
+    // The copies are gone (their folders were removed); the record is still
+    // current because it names the unchanged ZIP.
+    super::current_game(&container).unwrap();
+}
