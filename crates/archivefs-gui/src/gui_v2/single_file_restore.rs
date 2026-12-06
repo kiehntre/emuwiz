@@ -133,7 +133,7 @@ pub(super) struct State {
     pub(super) feedback: Option<(PathBuf, bool, String)>,
     /// Multi-disc carry-overs that can still be undone, and when they were
     /// last read (see [`show_carried`]).
-    carried: Vec<Box<SaveRestoreReceipt>>,
+    carried: Vec<SaveRestoreReceipt>,
     carried_read: Option<std::time::Instant>,
 }
 
@@ -667,10 +667,7 @@ const CARRIED_PREFIX: &str = "carried-";
 
 /// The newest undoable carry-over for each playlist save: its file still
 /// holds the bytes the carry-over published.
-pub(super) fn carried_receipts(
-    receipt_root: &Path,
-    backup_root: &Path,
-) -> Vec<Box<SaveRestoreReceipt>> {
+pub(super) fn carried_receipts(receipt_root: &Path, backup_root: &Path) -> Vec<SaveRestoreReceipt> {
     let mut seen = std::collections::BTreeSet::new();
     list_single_file_restore_receipts(receipt_root, backup_root)
         .into_iter()
@@ -680,6 +677,7 @@ pub(super) fn carried_receipts(
             let path = receipt.target_binding.target_path.clone();
             undoable_receipt(receipt_root, backup_root, &path)
                 .filter(|undoable| undoable.transaction_id == receipt.transaction_id)
+                .map(|undoable| *undoable)
         })
         .collect()
 }
@@ -728,7 +726,7 @@ pub(super) fn show_carried(ui: &mut egui::Ui, app: &mut super::App) {
                     })
                     .clicked()
                 {
-                    undo = Some(receipt.clone());
+                    undo = Some(Box::new(receipt.clone()));
                 }
             });
             show_flow(ui, app, path);

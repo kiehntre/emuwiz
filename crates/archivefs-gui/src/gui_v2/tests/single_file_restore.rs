@@ -758,7 +758,7 @@ fn a_carried_multi_disc_save_has_its_undo_on_the_saves_page() {
     let outcome = sfr::run_with(
         Job::Undo {
             target: Box::new(sfr::carried_target_for_tests(&receipt)),
-            receipt,
+            receipt: Box::new(receipt),
         },
         &LeaseClosed,
     );
