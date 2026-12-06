@@ -2209,10 +2209,11 @@ fn a_core_linked_under_another_name_is_known_by_its_real_file() {
     assert_eq!(super::real_core(&link).unwrap(), real);
     assert_eq!(super::core_identity(&link, "nestopia"), "mesen");
     assert_eq!(super::core_identity(&real, "mesen"), "mesen");
-    // Not a core file: the launch's own name, and no recorded file.
+    // A real file not named like a core keeps its own name: it never
+    // borrows the launch's (tracked) name.
     let odd = dir.path().join("odd.so");
     fs::write(&odd, b"x").unwrap();
-    assert_eq!(super::core_identity(&odd, "snes9x"), "snes9x");
+    assert_eq!(super::core_identity(&odd, "snes9x"), "odd.so");
     let dangling = dir.path().join("gone_libretro.so");
     std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
     assert!(super::real_core(&dangling).is_err());
