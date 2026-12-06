@@ -16278,6 +16278,17 @@ mod tests {
             .unwrap();
         let history = database.manual_platform_choice_history(10).unwrap();
         assert!(history.iter().all(|choice| !choice.previous_recorded));
+        // Older libraries hold other text there (for example "exact"): not a
+        // record either, and never read as one.
+        database
+            .connection
+            .execute(
+                "UPDATE platform_assignments SET confidence = 'exact' WHERE source = ?1",
+                params![MANUAL_PLATFORM_SOURCE],
+            )
+            .unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert!(history.iter().all(|choice| !choice.previous_recorded));
         let _ = fs::remove_dir_all(&root);
     }
 
