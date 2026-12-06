@@ -3709,7 +3709,13 @@ impl App {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if let Some(id) = game_id.filter(|id| self.mods.finder_offer_needed(*id, now)) {
+        let platform_of = |id: i64| self.library.game(id).map(|g| g.platform.clone());
+        if let Some(id) = game_id.filter(|id| {
+            self.mods.finder_offer_needed(*id, now)
+                && !platform_of(*id).is_some_and(|platform| {
+                    self.mods.offer_finder_on_standalone(*id, &platform, now)
+                })
+        }) {
             // Read only, no process: does the launched core match a finder
             // profile? The launch request is looked up here (in memory);
             // the file checks run on their own thread. An answer is kept for

@@ -15,6 +15,32 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Who a backup is for, which decides whether EmuWiz may ever remove it by
+/// itself (see [`super::retention`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupKind {
+    /// Asked for by the person. Older records without a kind are these:
+    /// EmuWiz never removes one by itself.
+    #[default]
+    Manual,
+    /// Made by EmuWiz itself around a change; kept by the retention policy.
+    Automatic,
+    /// A Cheat Finder session's card, kept until the player recovers its
+    /// saves or discards it.
+    RecoveryCopy,
+}
+
+impl BackupKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "made by you",
+            Self::Automatic => "made by EmuWiz",
+            Self::RecoveryCopy => "Cheat Finder recovery copy",
+        }
+    }
+}
+
 /// The record written beside each backup (`<backup>.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardBackup {
@@ -33,6 +59,8 @@ pub struct CardBackup {
     /// put back only on that. Nothing in older records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_storage: Option<SourceStorage>,
+    #[serde(default)]
+    pub kind: BackupKind,
     /// Set when this is not a copy of the card but the card repaired: it is
     /// put on the card only while the card is still exactly what was repaired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,6 +119,41 @@ pub fn default_backup_root() -> crate::Result<PathBuf> {
 /// card; never overwrites an existing backup.
 pub fn backup_card(card: &Path, backup_root: &Path) -> Result<CardBackup, CardError> {
     let bytes = read_card_bytes(card)?;
+    write_backup(card, backup_root, bytes, BackupKind::Manual)
+}
+
+/// Room left beside a new backup, so that a backup never fills the disk.
+pub const SPACE_MARGIN: u64 = 64 * 1024 * 1024;
+
+/// As [`backup_card`], for a backup EmuWiz makes by itself: when a verified
+/// backup with exactly this content is already in `backup_root`, that one is
+/// returned and nothing is written (`false`); otherwise free space is checked
+/// first and a new backup of `kind` is made (`true`).
+pub fn backup_card_reusing(
+    card: &Path,
+    backup_root: &Path,
+    kind: BackupKind,
+    space: &dyn crate::save_snapshots::tree_restore::safety::RestoreSpaceProvider,
+) -> Result<(CardBackup, bool), CardError> {
+    let bytes = read_card_bytes(card)?;
+    let sha256 = sha256_hex(&bytes);
+    for existing in list_backups(backup_root) {
+        if existing.sha256 == sha256
+            && read_card_bytes(&existing.backup_file).is_ok_and(|copy| sha256_hex(&copy) == sha256)
+        {
+            return Ok((existing, false));
+        }
+    }
+    super::retention::ensure_space(space, backup_root, bytes.len() as u64)?;
+    write_backup(card, backup_root, bytes, kind).map(|backup| (backup, true))
+}
+
+fn write_backup(
+    card: &Path,
+    backup_root: &Path,
+    bytes: Vec<u8>,
+    kind: BackupKind,
+) -> Result<CardBackup, CardError> {
     let sha256 = sha256_hex(&bytes);
     let report = report_bytes(card, &bytes);
     if report.format == CardFormat::NotACard {
@@ -145,6 +208,7 @@ pub fn backup_card(card: &Path, backup_root: &Path) -> Result<CardBackup, CardEr
         card_kind: report.format.label().to_string(),
         save_names: report.saves.iter().map(|save| save.name.clone()).collect(),
         source_storage: SourceStorage::of(card),
+        kind,
         repair: None,
     };
     let record = serde_json::to_vec_pretty(&backup)
@@ -220,6 +284,8 @@ pub fn repaired_backup(
         card_kind: report.format.label().to_string(),
         save_names: report.saves.iter().map(|save| save.name.clone()).collect(),
         source_storage: SourceStorage::of(card),
+        // Asked for by the person: retention never removes it by itself.
+        kind: BackupKind::Manual,
         repair: Some(CardRepair {
             save_name: save_name.to_string(),
             card_sha256,

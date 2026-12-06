@@ -284,10 +284,23 @@ fn running_sandbox_must_report_the_tested_application_and_deployment() {
         ))
         .unwrap();
         assert_eq!(
-            flatpak::verify_deployment(&ini).is_ok(),
+            flatpak::verify_deployment(&ini, TESTED_DEPLOYMENT).is_ok(),
             app == APP_ID && commit == TESTED_DEPLOYMENT
         );
     }
+}
+
+/// After a PCSX2 update that passed the compatibility check, the launch
+/// runs and verifies exactly that newer build, and still no other.
+#[test]
+fn the_running_sandbox_must_be_the_build_this_launch_checked() {
+    let updated = "b".repeat(64);
+    let ini = config::Ini::parse(&format!(
+        "[Application]\nname={APP_ID}\n[Instance]\napp-commit={updated}\n"
+    ))
+    .unwrap();
+    assert!(flatpak::verify_deployment(&ini, &updated).is_ok());
+    assert!(flatpak::verify_deployment(&ini, TESTED_DEPLOYMENT).is_err());
 }
 
 #[test]
