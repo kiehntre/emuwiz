@@ -14,13 +14,19 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # ready_for_review: a draft's Rust analysis is skipped (see analyze-rust),
+    # so marking the pull request ready must start it.
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: "23 3 * * 1"
   workflow_dispatch:
 
+# A newer push to main cancels an older main scan that is still running: only
+# the latest main commit needs a complete scan (the install gate checks it).
+# Scheduled and manual runs keep their own group and are never cancelled.
 concurrency:
-  group: codeql-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: codeql-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -84,7 +90,10 @@ jobs:
   analyze-rust:
     name: Analyze (rust)
     needs: rust-relevance
-    if: needs.rust-relevance.outputs.rust == 'true'
+    # Not on a draft: a draft cannot be merged, and ready_for_review runs it.
+    if: >-
+      needs.rust-relevance.outputs.rust == 'true' &&
+      !(github.event_name == 'pull_request' && github.event.pull_request.draft)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:

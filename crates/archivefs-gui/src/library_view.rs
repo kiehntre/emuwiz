@@ -505,6 +505,11 @@ pub(crate) fn show_loaded_data(
             ui.visuals().error_fg_color
         };
         ui.colored_label(color, &feedback.message);
+        if crate::library_busy::is_plain(&feedback.message)
+            && let Some(details) = &feedback.more_information
+        {
+            ui.weak(format!("Details: {details}"));
+        }
         if let Some(warning) = &feedback.warning {
             ui.colored_label(egui::Color32::from_rgb(210, 140, 40), warning);
         }

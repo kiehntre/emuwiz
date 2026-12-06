@@ -29,6 +29,15 @@ const FRESH_FOR_PLAY: Duration = Duration::from_secs(10);
 
 pub(crate) type Prober = Arc<dyn Fn(&Path) -> ProbeResult + Send + Sync>;
 type Classifier = fn(&Path) -> Storage;
+/// The sentence when the mount a path is on is remembered as not
+/// answering (by any reader, on any page); asks nothing.
+type MountAnswer = fn(&Path) -> Option<String>;
+
+/// Unit tests ask nothing of the shared watch (see `SourceCheck::default`).
+#[cfg(not(test))]
+fn shared_mount_answer(path: &Path) -> Option<String> {
+    crate::storage_gate::watch().unavailable(path)
+}
 
 /// A worker's answer: its generation, the answer, and when the probe
 /// finished (not when this thread got round to reading it).
@@ -50,11 +59,19 @@ pub(crate) struct SourceCheck {
     result: Option<(ProbeResult, Instant)>,
     /// The generation a worker is out for.
     in_flight: Option<u64>,
+    /// The mount that worker is asking.
+    in_flight_mount: Option<u64>,
+    /// The mount a path is on: a check of one mount never waits behind a
+    /// check of another that has hung.
+    mount_of: fn(&Path) -> Option<u64>,
     /// The shown game wants an answer while a worker is out for another:
     /// asked for (with this to wake) as soon as that one is back.
     queued: Option<egui::Context>,
     classify: Classifier,
     prober: Option<Prober>,
+    mount_answer: MountAnswer,
+    /// Recheck also forgets what the shared watch holds about the file.
+    shared: bool,
     tx: Sender<Finished>,
     rx: Receiver<Finished>,
 }
@@ -65,11 +82,21 @@ impl Default for SourceCheck {
     fn default() -> Self {
         #[cfg(not(test))]
         let check = {
-            let prober = archivefs_core::source_availability::SourceProber::live();
-            Self::new(
+            // The shared watch's own reader: one budget, one remembered
+            // answer per mount, and this file's answer held for every page.
+            let watch = crate::storage_gate::watch();
+            let mut check = Self::new(
                 live_storage,
-                Some(Arc::new(move |path: &Path| prober.probe(path)) as Prober),
-            )
+                Some(Arc::new(move |path: &Path| {
+                    let result = watch.prober().probe(path);
+                    watch.note_probe(path, &result);
+                    result
+                }) as Prober),
+            );
+            check.mount_answer = shared_mount_answer;
+            check.mount_of = |path| crate::storage_gate::watch().place(path).mount_id;
+            check.shared = true;
+            check
         };
         #[cfg(test)]
         let check = Self::new(|_| Storage::Local, None);
@@ -94,12 +121,63 @@ impl SourceCheck {
             generation: 0,
             result: None,
             in_flight: None,
+            in_flight_mount: None,
+            mount_of: |_| None,
             queued: None,
             classify,
             prober,
+            mount_answer: |_| None,
+            shared: false,
             tx,
             rx,
         }
+    }
+
+    /// Which mount a path is on comes from `mount_of`.
+    #[cfg(test)]
+    pub(crate) fn with_mounts(mut self, mount_of: fn(&Path) -> Option<u64>) -> Self {
+        self.mount_of = mount_of;
+        self
+    }
+
+    /// The mount's remembered answer comes from `mount_answer`.
+    #[cfg(test)]
+    pub(crate) fn with_mount_answer(mut self, mount_answer: MountAnswer) -> Self {
+        self.mount_answer = mount_answer;
+        self
+    }
+
+    /// The mount stopped answering after this file's own check (or before
+    /// one was made): the card says so now, and no reader is started.
+    fn note_mount(&mut self) -> bool {
+        if self.storage == Storage::Local || self.prober.is_none() {
+            return false;
+        }
+        let Some(path) = self.path.as_deref() else {
+            return false;
+        };
+        let Some(detail) = (self.mount_answer)(path) else {
+            return false;
+        };
+        match &mut self.result {
+            // The file's own refusal keeps its words; it is as current as
+            // the mount's.
+            Some((result, at)) if !result.availability.playable() => *at = Instant::now(),
+            result => {
+                *result = Some((
+                    ProbeResult {
+                        availability: Availability::Unavailable,
+                        storage: self.storage,
+                        elapsed: Duration::ZERO,
+                        bytes_read: 0,
+                        reader_ended: true,
+                        detail,
+                    },
+                    Instant::now(),
+                ));
+            }
+        }
+        true
     }
 
     /// Every file is treated as remote-backed and answered by `prober`.
@@ -174,11 +252,14 @@ impl SourceCheck {
         if self.in_flight == Some(self.generation) {
             return;
         }
-        if self.in_flight.is_some() {
-            // One probe out at a time: this game's waits for it.
+        let mount = (self.mount_of)(&path);
+        if self.in_flight.is_some() && self.in_flight_mount == mount {
+            // One probe out at a time on a mount: this game's waits for it.
             self.queued = Some(repaint.clone());
             return;
         }
+        // A probe out on another mount (a hung one, perhaps) is not waited
+        // for: its answer is for another game and is dropped when it comes.
         let (generation, tx, repaint) = (self.generation, self.tx.clone(), repaint.clone());
         let spawned = std::thread::Builder::new()
             .name("source-availability".into())
@@ -200,6 +281,7 @@ impl SourceCheck {
             });
         if spawned.is_ok() {
             self.in_flight = Some(self.generation);
+            self.in_flight_mount = mount;
         }
     }
 
@@ -211,6 +293,7 @@ impl SourceCheck {
         if let Some(local) = self.unprobed() {
             return Answer::Known(local);
         }
+        self.note_mount();
         match (&self.result, repaint) {
             (Some((result, _)), _) => Answer::Known(result.clone()),
             (None, Some(repaint)) => {
@@ -222,8 +305,10 @@ impl SourceCheck {
     }
 
     /// The answer a Play pressed at `asked` may start on: one taken no
-    /// earlier than shortly before the press. An older one is asked again,
-    /// and the card says Checking meanwhile.
+    /// earlier than shortly before the press. An older one is asked again.
+    /// The older answer stays on the card meanwhile, so the button that was
+    /// pressed stays as it is (and keeps the focus), the one press is
+    /// enough, and pressing again while it waits asks nothing more.
     pub(crate) fn fresh_for_play(
         &mut self,
         path: &Path,
@@ -235,12 +320,22 @@ impl SourceCheck {
         if let Some(local) = self.unprobed() {
             return Answer::Known(local);
         }
+        // A mount remembered as not answering refuses at once: only a
+        // Recheck asks it again.
+        let refusing = self.note_mount();
         if let Some((result, at)) = &self.result
-            && *at + FRESH_FOR_PLAY >= asked
+            && (refusing || *at + FRESH_FOR_PLAY >= asked)
         {
             return Answer::Known(result.clone());
         }
-        self.result = None;
+        if self
+            .result
+            .as_ref()
+            .is_some_and(|(result, _)| !result.availability.playable())
+        {
+            // A refusal from before is not kept on the card while asking.
+            self.result = None;
+        }
         self.start(repaint);
         Answer::Pending
     }
@@ -249,6 +344,17 @@ impl SourceCheck {
     pub(crate) fn forget(&mut self) {
         self.generation += 1;
         self.result = None;
+        if self.shared
+            && let Some(path) = &self.path
+        {
+            crate::storage_gate::recheck(path);
+        }
+    }
+
+    /// Whether the game's storage has answered that it is delivering the
+    /// file: only then is anything of the game read or checked.
+    pub(crate) fn open(&mut self, path: &Path, repaint: Option<&egui::Context>) -> bool {
+        matches!(self.poll(path, repaint), Answer::Known(result) if result.availability.playable())
     }
 }
 
@@ -307,6 +413,12 @@ pub(crate) fn apply_pending(summary: &mut GameReadinessSummary) {
     {
         return;
     }
+    apply_checking(summary);
+}
+
+/// Nothing of the game has been read or checked yet: its storage is asked
+/// first, and the card says so.
+pub(crate) fn apply_checking(summary: &mut GameReadinessSummary) {
     summary.status = ReadinessPresentationState::Checking;
     summary.headline = "Checking the game's storage".into();
     summary.explanation =
@@ -441,6 +553,63 @@ pub(crate) mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 3);
     }
 
+    /// One press is enough: while Play's own check is out, the card keeps
+    /// its answer (so its button stays on and focused), pressing again
+    /// asks nothing more, and the new answer is the one Play starts on.
+    #[test]
+    fn a_play_press_on_an_aged_answer_keeps_the_card_and_asks_once() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        let prober: Prober = Arc::new(move |_: &Path| {
+            if seen.fetch_add(1, Ordering::SeqCst) > 0 {
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            }
+            result(Availability::Available)
+        });
+        let mut check = SourceCheck::with_prober(prober);
+        let path = Path::new("/remote/a.zip");
+        assert!(matches!(settle(&mut check, path), Answer::Known(_)));
+        let context = egui::Context::default();
+        // Pressed well after that answer.
+        let pressed = Instant::now() + FRESH_FOR_PLAY + Duration::from_secs(1);
+        assert_eq!(
+            check.fresh_for_play(path, pressed, &context),
+            Answer::Pending
+        );
+        // Pressed again and again while it waits; the card is drawn too.
+        for _ in 0..20 {
+            assert_eq!(
+                check.fresh_for_play(path, pressed, &context),
+                Answer::Pending
+            );
+            assert!(
+                matches!(check.poll(path, Some(&context)), Answer::Known(r) if r.availability.playable()),
+                "the card lost its answer while Play was checking"
+            );
+        }
+        let until = Instant::now() + Duration::from_secs(10);
+        while count.load(Ordering::SeqCst) < 2 {
+            assert!(Instant::now() < until, "the press did not ask");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        release.send(()).unwrap();
+        // The new answer is taken (its time is past the press's allowance
+        // only in this test's shifted clock, so it is read through poll).
+        let until = Instant::now() + Duration::from_secs(10);
+        while check.in_flight.is_some() {
+            assert!(Instant::now() < until, "no answer");
+            check.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            2,
+            "pressing again asked again"
+        );
+    }
+
     #[test]
     fn play_takes_an_answer_from_the_press_not_an_old_one() {
         let (prober, count) = counted(Availability::Available);
@@ -454,10 +623,9 @@ pub(crate) mod tests {
             Answer::Known(_)
         ));
         assert_eq!(count.load(Ordering::SeqCst), 1);
-        // Pressed long after the look: asked again, Checking meanwhile.
+        // Pressed long after the look: asked again; Play waits for it.
         let later = Instant::now() + FRESH_FOR_PLAY + Duration::from_secs(1);
         assert_eq!(check.fresh_for_play(path, later, &context), Answer::Pending);
-        assert_eq!(check.poll(path, None), Answer::Pending);
         let until = Instant::now() + Duration::from_secs(10);
         while count.load(Ordering::SeqCst) < 2 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
@@ -504,6 +672,40 @@ pub(crate) mod tests {
         assert_eq!(started.load(Ordering::SeqCst), 2);
     }
 
+    /// A game on healthy storage is not kept waiting behind a check of
+    /// another mount that has hung (it used to queue for the hung check's
+    /// whole deadline).
+    #[test]
+    fn a_game_on_another_mount_is_asked_while_a_hung_check_is_still_out() {
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let prober: Prober = Arc::new(move |path: &Path| {
+            if path.starts_with("/hung") {
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            }
+            ProbeResult {
+                detail: path.display().to_string(),
+                ..result(Availability::Available)
+            }
+        });
+        let mut check = SourceCheck::with_prober(prober)
+            .with_mounts(|path| Some(u64::from(path.starts_with("/hung"))));
+        let context = egui::Context::default();
+        assert_eq!(
+            check.poll(Path::new("/hung/a.zip"), Some(&context)),
+            Answer::Pending
+        );
+        // The hung check is still out; the healthy mount answers at once.
+        let healthy = Path::new("/healthy/b.zip");
+        let asked = Instant::now();
+        let Answer::Known(answer) = settle(&mut check, healthy) else {
+            panic!("the healthy game waited for the hung check");
+        };
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        assert_eq!(answer.detail, healthy.display().to_string());
+        release.send(()).unwrap();
+    }
+
     #[test]
     fn a_probe_that_fails_answers_and_frees_the_slot() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -545,6 +747,14 @@ pub(crate) mod tests {
             assert!(
                 dispatch < at(later),
                 "{later} comes before the probe reader"
+            );
+        }
+        // The other helpers that read storage hold no writer registration
+        // either.
+        for helper in ["pdf_render::HELPER_ARGUMENT", "disc_check::HELPER_ARGUMENT"] {
+            assert!(
+                at(helper) < at("writer_gate::register_at_startup()"),
+                "{helper} is dispatched after the writer registration"
             );
         }
         // And only there: no second, later dispatch.

@@ -548,13 +548,12 @@ impl ArchiveFsApp {
                     ActivityOutcome::Failed,
                     message.clone(),
                 ));
-                self.feedback = Some(ActionFeedback {
-                    succeeded: false,
+                // A view action writes the configuration, the library and
+                // sometimes the view's folder in turn.
+                self.feedback = Some(crate::library_busy::failed(
                     message,
-                    cleanup: None,
-                    warning: None,
-                    more_information: None,
-                });
+                    crate::library_busy::Saved::Earlier,
+                ));
                 // Deliberately does not clear `library_view_form_dialog`/
                 // `library_view_remove_dialog` on failure - exactly like
                 // `poll_source_action`, a failed Add/Edit/Remove should

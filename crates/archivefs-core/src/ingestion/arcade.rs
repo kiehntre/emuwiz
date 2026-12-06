@@ -201,6 +201,7 @@ fn discover_extracted_sets_inner(
     let mut direct_members = Vec::new();
     let mut root_malformed = false;
     for entry in std::fs::read_dir(root)? {
+        crate::exit_hold::progress();
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => {
@@ -280,6 +281,7 @@ fn discover_extracted_sets_inner(
         result.scan_errors_total += 1;
     }
     for path in directories.into_iter().take(MAX_SET_DIRECTORIES) {
+        crate::exit_hold::progress();
         // A logical set cannot absorb a delegated descendant either.
         if excluded.iter().any(|owned| owned.starts_with(&path)) {
             continue;
@@ -302,6 +304,7 @@ fn discover_extracted_sets_inner(
         let mut members = Vec::new();
         let mut malformed = false;
         for entry in entries.take(MAX_SET_MEMBERS + 1) {
+            crate::exit_hold::progress();
             let Ok(entry) = entry else {
                 result.scan_errors_total += 1;
                 malformed = true;

@@ -826,20 +826,65 @@ pub(crate) fn compute_selected_evidence_enrichment_from_sources(
     )],
     cancel: Option<&AtomicBool>,
 ) -> Result<SelectedEvidenceEnrichment, String> {
-    let trusted_root = path.parent().unwrap_or(path).to_path_buf();
+    // On this computer's own disks an unchanged file is hashed once, however
+    // often it is selected: the held checksums are used only while the
+    // fingerprint taken when they were read (device, inode, size,
+    // modification and change time) equals what the file shows now.
+    // Elsewhere (network, FUSE and archive mounts) the storage cannot show a
+    // replaced file, so the file is hashed again each time rather than a
+    // DAT match be shown for bytes that may no longer be there. There the
+    // child reader hashes it, stopped at a deadline that grows with the
+    // file's size (or when `cancel` is set): only the checksums come back,
+    // and no read is ever inside this process.
+    use archivefs_core::source_availability::Bounded;
     // The fingerprint can be offered to an online lookup, so a linked game
-    // is read only when that is allowed for it (real place in a game folder,
-    // or its link authorised); otherwise the strict read refuses the link.
-    let trusted = if archivefs_core::scan_links::runs_through_link(path)
+    // is read through its link only when that is allowed for it (real place
+    // in a game folder, or its link authorised); otherwise the child's
+    // strict read refuses the link.
+    let arguments: &[&str] = if archivefs_core::scan_links::runs_through_link(path)
         && archivefs_core::scan_links::online_lookup_allowed(path).is_ok()
     {
-        archivefs_core::scan_links::library_link_roots(path)
+        &["linked"]
     } else {
-        TrustedRoots::from_paths([trusted_root.as_path()])
+        &[]
     };
-    let hashes = hash_file(path, &trusted, cancel)
-        .map_err(|refusal| format!("could not hash {}: {}", path.display(), refusal.detail()))?;
+    let could_not = |why: &str| format!("could not hash {}: {why}", path.display());
+    let hashes: LocalHashes = match crate::storage_gate::watch().job_waiting_if(
+        "hashes",
+        arguments,
+        path,
+        cancel,
+        held_hashes_still_describe,
+    ) {
+        Bounded::Answered(answer) => match &*answer {
+            Ok(json) => {
+                serde_json::from_slice(json).map_err(|error| could_not(&error.to_string()))?
+            }
+            Err(detail) => return Err(could_not(detail)),
+        },
+        other => {
+            return Err(could_not(
+                other.refusal().unwrap_or("its storage did not answer"),
+            ));
+        }
+    };
     Ok(enrichment_from_hashes(hashes, sources))
+}
+
+/// Whether checksums held from an earlier read may stand for the file as it
+/// is now: only on this computer's own disks, and only while the fingerprint
+/// they were read with equals the file's facts as just asked.
+fn held_hashes_still_describe(
+    held: &Result<Vec<u8>, String>,
+    now: &archivefs_core::source_availability::FileFacts,
+    local: bool,
+) -> bool {
+    local
+        && held
+            .as_ref()
+            .ok()
+            .and_then(|json| serde_json::from_slice::<LocalHashes>(json).ok())
+            .is_some_and(|hashes| hashes.fingerprint.agrees_with(now))
 }
 
 fn enrichment_from_hashes(
@@ -2319,6 +2364,78 @@ mod tests {
         let result =
             gather_selected_evidence_fast(Path::new("/nonexistent/definitely-not-here.gb"), None);
         assert!(result.is_err());
+    }
+
+    /// A DAT match is decided from these checksums. Rewritten in place to
+    /// the same length with its modification time put back, the file shows
+    /// the same size and time as before; only its change time tells.
+    #[test]
+    fn a_same_length_rewrite_with_its_time_put_back_is_hashed_again() {
+        let dir = write_temp_rom("Rewritten.gb", &gb_rom_bytes());
+        let path = dir.path().join("Rewritten.gb");
+        let first = compute_selected_evidence_enrichment(&path, None)
+            .expect("enrichment succeeds")
+            .hashes;
+        // Unchanged: the held checksums stand, and they are the file's.
+        let again = compute_selected_evidence_enrichment(&path, None)
+            .expect("enrichment succeeds")
+            .hashes;
+        assert_eq!(again.sha1, first.sha1);
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let before = std::fs::metadata(&path).unwrap();
+        let mut bytes = gb_rom_bytes();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+
+        let rewritten = compute_selected_evidence_enrichment(&path, None)
+            .expect("enrichment succeeds")
+            .hashes;
+        assert_ne!(
+            rewritten.sha1, first.sha1,
+            "the checksums of the earlier bytes were handed over for the rewritten file"
+        );
+    }
+
+    #[test]
+    fn held_checksums_stand_only_on_local_disks_and_only_for_the_same_object() {
+        let dir = write_temp_rom("Held.gb", &gb_rom_bytes());
+        let path = dir.path().join("Held.gb");
+        let hashes = compute_selected_evidence_enrichment(&path, None)
+            .expect("enrichment succeeds")
+            .hashes;
+        let held = Ok(serde_json::to_vec(&hashes).unwrap());
+        let now = match crate::storage_gate::watch().stat_waiting(&path, true) {
+            archivefs_core::source_availability::Bounded::Answered(facts) => facts,
+            other => panic!("no facts: {other:?}"),
+        };
+        assert!(held_hashes_still_describe(&held, &now, true));
+        // Storage that cannot show a replaced file: hashed again.
+        assert!(!held_hashes_still_describe(&held, &now, false));
+        // Another object at the same path with the same size and times.
+        let mut other = now;
+        other.inode += 1;
+        assert!(!held_hashes_still_describe(&held, &other, true));
+        // A change time that moved on.
+        let mut touched = now;
+        touched.changed = touched.changed.map(|(seconds, nanos)| (seconds + 1, nanos));
+        assert!(!held_hashes_still_describe(&held, &touched, true));
+        // A refusal is never held as checksums.
+        assert!(!held_hashes_still_describe(
+            &Err("refused".into()),
+            &now,
+            true
+        ));
     }
 
     #[test]
