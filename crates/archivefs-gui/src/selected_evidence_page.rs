@@ -51,7 +51,6 @@ use archivefs_core::chd_identity::{
 use archivefs_core::content_evidence::ContentEvidence;
 use archivefs_core::dat::model::ChecksumAlgorithm;
 use archivefs_core::disk_format::{DiskFormatContext, DiskFormatEvidence, inspect_disk_format};
-use archivefs_core::game_identity::inspect_catalogued_game_identity;
 use archivefs_core::gb_header_evidence::{observe_gb_evidence, parse_gb_header};
 use archivefs_core::gba_header_evidence::{observe_gba_evidence, parse_gba_header};
 use archivefs_core::identity_source::hasheous::client::{
@@ -597,7 +596,9 @@ fn inspect_catalogued_identity_for_cdi_snapshot(
             )
             .map_err(|_| "CDI source changed during inspection; refresh Game Details".to_string())
         }
-        None => Ok(inspect_catalogued_game_identity(path, platform_hint)),
+        None => {
+            Ok(archivefs_core::game_identity::inspect_library_game_identity(path, platform_hint))
+        }
     }
 }
 
@@ -836,10 +837,20 @@ pub(crate) fn compute_selected_evidence_enrichment_from_sources(
     // file's size (or when `cancel` is set): only the checksums come back,
     // and no read is ever inside this process.
     use archivefs_core::source_availability::Bounded;
+    // The fingerprint can be offered to an online lookup, so a linked game
+    // is read through its link only when that is allowed for it (real place
+    // in a game folder, or its link authorised). The reader decides that
+    // where it reads (`linked`), so the settings and the link chain are
+    // never read in this process for it.
+    let arguments: &[&str] = if archivefs_core::scan_links::runs_through_link(path) {
+        &["linked"]
+    } else {
+        &[]
+    };
     let could_not = |why: &str| format!("could not hash {}: {why}", path.display());
     let hashes: LocalHashes = match crate::storage_gate::watch().job_waiting_if(
         "hashes",
-        &[],
+        arguments,
         path,
         cancel,
         held_hashes_still_describe,
@@ -1016,7 +1027,16 @@ pub(crate) fn gather_selected_evidence_with_platform(
     let explanation = fuse_platform_evidence(structural_facts.clone());
 
     let trusted_root = path.parent().unwrap_or(path).to_path_buf();
-    let trusted = TrustedRoots::from_paths([trusted_root.as_path()]);
+    // The fingerprint can be offered to an online lookup, so a linked game
+    // is read only when that is allowed for it (real place in a game folder,
+    // or its link authorised); otherwise the strict read refuses the link.
+    let trusted = if archivefs_core::scan_links::runs_through_link(path)
+        && archivefs_core::scan_links::online_lookup_allowed(path).is_ok()
+    {
+        archivefs_core::scan_links::library_link_roots(path)
+    } else {
+        TrustedRoots::from_paths([trusted_root.as_path()])
+    };
     let (hashes, enrichment) = match hash_file(path, &trusted, None) {
         Ok(hashes) => (Some(hashes), SelectedEvidenceEnrichmentStatus::Complete),
         Err(refusal) => (
@@ -1740,6 +1760,9 @@ fn show_ready_report(
     // Hasheous - explicit button only.
     widgets::section_header(ui, "Hasheous", Some("Never called automatically."));
     let has_sha1 = report.hashes.is_some();
+    // Whether it may go online is found off this thread; asked ahead so a
+    // click finds the answer ready.
+    let _ = crate::online_permission::online_answer(&report.path);
     match hasheous {
         HasheousState::Idle => {
             if widgets::action_button(
