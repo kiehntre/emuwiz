@@ -1109,6 +1109,25 @@ fn unsupported_cheat_tracking_is_information_and_supported_failure_is_a_warning(
         "sameboy",
         "Game Boy"
     ));
+    // Owner 2026-12-06: Nestopia waits for a real accepted session.
+    assert!(!applies(
+        ProfileKind::Native,
+        ProfileScope::User,
+        "nestopia",
+        "NES"
+    ));
+    for (core, platform) in [
+        ("snes9x", "SNES"),
+        ("mgba", "Game Boy Advance"),
+        ("genesis_plus_gx", "MegaDrive"),
+    ] {
+        assert!(applies(
+            ProfileKind::Native,
+            ProfileScope::User,
+            core,
+            platform
+        ));
+    }
     assert!(!applies(
         ProfileKind::Flatpak,
         ProfileScope::User,
