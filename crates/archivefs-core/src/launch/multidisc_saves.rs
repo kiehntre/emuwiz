@@ -188,13 +188,16 @@ fn answered(answers: &Path, target: &Path) -> BTreeSet<String> {
 
 /// Remembers that the person decided about every save `check` offered (kept
 /// what was there, or carried one over), so Play asks no more about them.
-/// "Not now" records nothing. Written beside, then renamed over.
+/// The save that was at the playlist name is part of the decision too: a
+/// disc save identical to it was not shown separately, and must not be
+/// asked about once a carry-over replaced it (seen in acceptance
+/// 2026-12-06). "Not now" records nothing. Written beside, then renamed over.
 pub fn record_answer(answers: &Path, check: &DiscSaveCheck) -> Result<(), String> {
     let mut all = fs::read(answers)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Answers>(&bytes).ok())
         .unwrap_or_default();
-    for save in &check.offered {
+    for save in check.offered.iter().chain(check.current.iter()) {
         let entry = (check.target.clone(), save.sha256.clone());
         if !all.decided.contains(&entry) {
             all.decided.push(entry);

@@ -154,6 +154,31 @@ fn identical_saves_ask_nothing_and_a_kept_answer_is_remembered() {
     assert!(world.check(&[]).asks());
 }
 
+/// A disc save identical to the playlist save is not shown; once the person
+/// carries another save over it, that disc save must not be asked about at
+/// the next Play (acceptance 2026-12-06, Blue restart).
+#[test]
+fn after_a_carry_over_the_replaced_contents_are_not_asked_about_again() {
+    let world = World::new();
+    world.save("abc123.srm", b"empty card");
+    world.save("Quest (Disc 1).srm", b"empty card");
+    world.save("setidname.srm", b"real progress");
+    let earlier = vec!["setidname".to_string()];
+    let check = world.check(&earlier);
+    assert_eq!(check.offered.len(), 1);
+    carry_over(
+        &check,
+        &check.offered[0],
+        &world.roots(),
+        "quest",
+        &Closed,
+        100,
+    )
+    .expect("carried");
+    record_answer(&world.answers(), &check).unwrap();
+    assert!(!world.check(&earlier).asks(), "nothing left to decide");
+}
+
 /// ORACLE condition 2: when the playlist name has no save, the save under
 /// the set's earlier names (set-id form, old path digest) is offered.
 #[test]
