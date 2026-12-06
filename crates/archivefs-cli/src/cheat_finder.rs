@@ -184,7 +184,8 @@ pub(crate) struct Standalone {
     /// The player's xemu settings file (default: the one EmuWiz finds).
     xemu_config: Option<PathBuf>,
     /// Run the compatibility check for the installed emulator build, in a
-    /// fresh session, and remember a pass.
+    /// fresh session, and remember a pass. (xemu needs no option: an
+    /// unchecked xemu build is checked as its session starts.)
     check_version: bool,
     /// Keep the session's progress: at quit, this game's saves on the
     /// session's card copies go onto the player's cards (backed up first,
@@ -583,7 +584,6 @@ pub fn run(args: Vec<String>) -> Outcome {
                 blind,
                 test_display: standalone.test_display,
                 config: standalone.xemu_config.clone(),
-                check_build: standalone.check_version,
             },
         );
         return match run {

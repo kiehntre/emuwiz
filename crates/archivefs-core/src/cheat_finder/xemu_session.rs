@@ -306,8 +306,6 @@ pub struct XemuEmulator {
     pub silent: bool,
     /// Where passed build checks are remembered (the cheat store's root).
     pub verified_store: Option<PathBuf>,
-    /// Run the build check when this build has not passed it before.
-    pub check_build: bool,
     /// What the build check said, in the player's words: `Ok` a pass.
     pub check_outcome: Option<Result<String, String>>,
     pub files: XemuFiles,
@@ -321,7 +319,8 @@ pub struct XemuEmulator {
     pub blank_hard_disk: Option<PathBuf>,
     disk: Option<SessionDisk>,
     notes: Vec<String>,
-    /// The build started: the Flatpak commit, or the program's SHA-256.
+    /// The build running: the Flatpak commit, or the id `running_build`
+    /// gives the running program. Empty while not established.
     build: String,
 }
 
@@ -336,7 +335,6 @@ impl XemuEmulator {
             keyboard: false,
             silent: false,
             verified_store: None,
-            check_build: false,
             check_outcome: None,
             disk_tool: None,
             blank_hard_disk: None,
@@ -464,7 +462,10 @@ impl StandaloneEmulator for XemuEmulator {
         ]);
         let sockets = vec![monitor, debugger];
         let Some(flatpak) = &self.flatpak else {
-            self.build = file_sha256(&self.executable).unwrap_or_default();
+            // Which build this is, is asked of the running program once it
+            // answers (see `connect`): the file started here can be a
+            // wrapper around the emulator.
+            self.build = String::new();
             // (A Flatpak xemu is told through its own launch options.)
             if self.silent {
                 environment.push((SILENT.0.into(), SILENT.1.into()));
@@ -512,12 +513,21 @@ impl StandaloneEmulator for XemuEmulator {
     fn connect(&mut self, scratch: &Path, _deadline: Instant) -> Result<Self::Backend, String> {
         let told = |e: std::io::Error| format!("xemu's monitor: {e}");
         let stream = UnixStream::connect(scratch.join(MONITOR)).map_err(told)?;
+        let emulator_process = running_build::peer_process(&stream);
         stream.set_read_timeout(Some(ANSWER)).map_err(told)?;
         stream.set_write_timeout(Some(ANSWER)).map_err(told)?;
         let qmp = Qmp::connect(stream).map_err(|e| e.to_string())?;
         let mut backend = XemuBackend::new(qmp, scratch, self.ram, self.expected_title_id)
             .map_err(|e| e.to_string())?;
         backend.probe().map_err(|e| e.to_string())?;
+        if self.flatpak.is_none() {
+            // The build is the emulator that is running, not the file that
+            // started it. Not established: no id, and so never remembered.
+            self.build = emulator_process
+                .and_then(|process| running_build::running_build(process, &self.executable))
+                .unwrap_or_default();
+        }
+        let established = !self.build.is_empty();
         let mut work = XemuWork::new(backend, scratch.join(DEBUGGER), self.build.clone());
         // No version pinning: a build is trusted when Cheat Finder shipped
         // tested on it, or when this computer's own check passed on it.
@@ -525,30 +535,37 @@ impl StandaloneEmulator for XemuEmulator {
         // changed.
         if !work.verified() {
             let builds = self.verified_store.as_deref().map(VerifiedBuilds::at);
-            if builds
-                .as_ref()
-                .is_some_and(|b| b.is_verified(CHECK_ID, &self.build, &[]))
+            if established
+                && builds
+                    .as_ref()
+                    .is_some_and(|b| b.is_verified(CHECK_ID, &self.build, &[]))
             {
                 work.set_verified(true);
-            } else if self.check_build {
-                let short: String = self.build.chars().take(12).collect();
-                let checked = work.self_check().and_then(|()| {
-                    builds
-                        .ok_or("there is nowhere to remember the result")?
-                        .record(CHECK_ID, &self.build)
-                });
+            } else {
+                // Checked without being asked: a new or updated xemu, or one
+                // whose build could not be established, is checked again.
+                let passed = work.self_check();
                 // A failed check never leaves the build trusted.
-                work.set_verified(checked.is_ok());
-                self.check_outcome = Some(match checked {
-                    Ok(()) => Ok(format!(
-                        "Cheat Finder can change values with this version of xemu (build \
-                         {short}). This is remembered: the check is not needed again until \
-                         xemu changes."
-                    )),
+                work.set_verified(passed.is_ok());
+                let remembered = passed.is_ok()
+                    && established
+                    && builds.is_some_and(|b| b.record(CHECK_ID, &self.build).is_ok());
+                self.check_outcome = Some(match passed {
+                    Ok(()) if remembered => Ok(
+                        "EmuWiz checked this version of xemu: Cheat Finder can change values \
+                         with it. The check is not needed again until xemu changes."
+                            .to_string(),
+                    ),
+                    Ok(()) => Ok(
+                        "EmuWiz checked this xemu: Cheat Finder can change values with it. \
+                         EmuWiz could not tell exactly which version of xemu this is, so it \
+                         checks again each time."
+                            .to_string(),
+                    ),
                     Err(why) => Err(format!(
-                        "This version of xemu (build {short}) does not work with Cheat Finder \
-                         at the moment: the check did not pass ({why}). Playing the game \
-                         normally in xemu is not affected."
+                        "This version of xemu does not work with Cheat Finder at the moment: \
+                         the check did not pass ({why}). Playing the game normally in xemu is \
+                         not affected."
                     )),
                 });
             }
@@ -619,28 +636,6 @@ impl XemuEmulator {
     }
 }
 
-/// A program's SHA-256 (lowercase hex): the build a standalone xemu is.
-fn file_sha256(program: &Path) -> Result<String, String> {
-    use sha2::{Digest as _, Sha256};
-    use std::io::Read as _;
-    let told = |e: std::io::Error| format!("{}: {e}", program.display());
-    let mut file = std::fs::File::open(program).map_err(told)?;
-    let mut sha = Sha256::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buffer).map_err(told)?;
-        if n == 0 {
-            break;
-        }
-        sha.update(&buffer[..n]);
-    }
-    Ok(sha
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
-}
-
 /// `path` as a TOML literal string. A path such a string cannot hold
 /// refuses, rather than being written some other way.
 fn quoted(path: &Path) -> Result<String, String> {
@@ -677,5 +672,6 @@ fn write_new(file: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub mod player;
+mod running_build;
 #[cfg(test)]
 mod tests;

@@ -161,6 +161,25 @@ impl<S: Read + Write> XemuBackend<S> {
         Ok(title)
     }
 
+    /// Runs `work` with the machine paused, and leaves the machine as it was
+    /// found. Memory is only ever read through the monitor this way: a read
+    /// from a running machine can leave xemu not answering (stock 0.8.136,
+    /// measured 2026-12-05 while a game was loading).
+    fn held<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let was_paused = self.qmp.is_paused()?;
+        if !was_paused {
+            self.qmp.pause()?;
+        }
+        let done = work(self);
+        if !was_paused {
+            self.qmp.resume()?;
+        }
+        done
+    }
+
     /// Exactly `len` bytes of physical RAM at `addr`, through a file of the
     /// Finder's own that is removed again.
     fn read_physical(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, BackendError> {
@@ -242,13 +261,7 @@ impl<S: Read + Write> MemoryBackend for XemuBackend<S> {
     /// records what was seen to work: reading, and pausing (the machine is
     /// left as it was found).
     fn probe(&mut self) -> Result<BackendReport, BackendError> {
-        let was_paused = self.qmp.is_paused()?;
-        self.qmp.pause()?;
-        let title = self.checked_title();
-        if !was_paused {
-            self.qmp.resume()?;
-        }
-        let title = title?;
+        let title = self.held(Self::checked_title)?;
         self.capabilities.scan = CapabilityStatus::Measured;
         self.capabilities.pause = CapabilityStatus::Measured;
         self.capabilities.frame_advance = CapabilityStatus::Unsupported;
@@ -271,7 +284,7 @@ impl<S: Read + Write> MemoryBackend for XemuBackend<S> {
     }
 
     fn identity(&mut self) -> Result<ContentIdentity, BackendError> {
-        Ok(identity_of(&self.checked_title()?))
+        Ok(identity_of(&self.held(Self::checked_title)?))
     }
 
     fn read(&mut self, addr: u64, max_len: usize) -> Result<ReadReply, BackendError> {
@@ -281,7 +294,7 @@ impl<S: Read + Write> MemoryBackend for XemuBackend<S> {
             .min(usize::try_from(left).unwrap_or(MAX_READ));
         Ok(ReadReply {
             echoed_addr: addr,
-            bytes: self.read_physical(addr, len)?,
+            bytes: self.held(|this| this.read_physical(addr, len))?,
         })
     }
 

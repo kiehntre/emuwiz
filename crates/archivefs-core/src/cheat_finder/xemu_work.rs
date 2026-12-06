@@ -164,8 +164,8 @@ impl<S: Read + Write> XemuWork<S> {
             self.still_drawing().map_err(|why| {
                 format!("the game has to be running and on screen for the check ({why})")
             })?;
-            // What a search does: the whole memory, read while the game
-            // runs, twice.
+            // What a search does, twice: the game held for a moment, its
+            // memory read, the game let go again.
             for _ in 0..2 {
                 self.backend.identity().map_err(not_held)?;
             }

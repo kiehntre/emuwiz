@@ -15,9 +15,8 @@ use super::super::profiles::{self, XEMU_PROFILE_ID};
 use super::super::standalone::flatpak::Devices;
 use super::super::standalone::run::{StandaloneArgs, StandaloneRun};
 use super::super::standalone::{Environment, SaveChoice, Waits};
-use super::super::verified_builds::{VerifiedBuilds, installed_flatpak_commit};
+use super::super::verified_builds::installed_flatpak_commit;
 use super::super::xemu_backend::RETAIL_RAM;
-use super::super::xemu_work::TESTED_BUILDS;
 use super::{APP_ID, QemuImg, SILENT, XemuEmulator, XemuFiles, XemuFlatpak};
 use crate::patch_manager::{
     XemuGameRequest, XemuInstallationType, XemuProfileDiscoveryRoots, XemuSystemFileKind,
@@ -36,11 +35,6 @@ pub struct XemuStart {
     pub test_display: bool,
     /// The player's xemu settings file, when not the one EmuWiz finds.
     pub config: Option<PathBuf>,
-    /// When this xemu build has not passed Cheat Finder's check before,
-    /// run it as the session starts (one byte of the running game is
-    /// changed and put back) and remember a pass. What it said is then in
-    /// the session's emulator: `check_outcome`.
-    pub check_build: bool,
 }
 
 fn refusal(reason: impl Into<String>) -> StartFailure {
@@ -182,7 +176,6 @@ pub fn start_for_player(
     emulator.keyboard = options.test_display;
     emulator.silent = options.test_display;
     emulator.verified_store = StandaloneRun::<XemuEmulator>::default_store().ok();
-    emulator.check_build = options.check_build;
     let qemu_img = PathBuf::from("/usr/bin/qemu-img");
     if std::fs::metadata(&qemu_img).is_ok_and(|m| m.is_file()) {
         emulator.disk_tool = Some(Box::new(QemuImg { program: qemu_img }));
