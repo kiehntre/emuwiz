@@ -12,7 +12,7 @@ use super::history::{SnapshotHistoryEntry, SnapshotListing, history_for_location
 use super::tree_restore::safety::{
     DirectoryRestorePreview, DirectorySaveBinding, EmulatorQuiescence, FilesystemSpace,
     QuiescenceProvider, ResolvedSaveGame, RestoreSpaceProvider, apply_directory_restore,
-    preview_directory_restore, recover_directory_restore, undo_directory_restore,
+    preview_directory_restore, recover_directory_restore, undo_directory_restore_marking,
 };
 use super::tree_restore::{
     TreeRestoreError, TreeRestoreJournal, TreeRestoreOptions, TreeRestoreRefusal,
@@ -1231,7 +1231,9 @@ pub fn undo(
         super::tree_restore::unsettled(&journal.destination_root, journals);
     }
     if journal.status == TreeRestoreStatus::Published {
-        undo_directory_restore(&journal.journal_path, &provider, now)
+        // `<journal>.undone` first: an earlier saved disk this restore kept
+        // for its Undo is released by it (game_working_earlier::undo_hold).
+        undo_directory_restore_marking(&journal.journal_path, &provider, now, true)
     } else {
         recover_directory_restore(&journal.journal_path, &provider, now)
     }

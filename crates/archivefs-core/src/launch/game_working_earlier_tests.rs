@@ -5,6 +5,7 @@ use crate::launch::game_working_copy::{
     start_again_for_row,
 };
 use crate::save_snapshots::kept_copies::{self, Folders};
+use crate::save_snapshots::tree_restore::TreeRestoreJournal;
 use crate::save_snapshots::tree_restore::safety::DirectorySaveBinding;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -185,10 +186,10 @@ fn use_this_one_again_brings_back_the_exact_bytes_and_deletes_nothing() {
 
     assert_eq!(used.folder, kept.folder);
     assert_eq!(fs::read(&game.keep().handed).unwrap(), b"first playthrough");
-    // The disk that was current is kept too, and marked as needed for Undo.
+    // The disk that was current is kept too, and needed for Undo.
     let replaced = used.replaced.unwrap();
     assert_eq!(replaced.record.reason, Reason::ReplacedByEarlier);
-    assert!(replaced.record.undo_needed);
+    assert_eq!(replaced.undo_hold, Some(UndoHold::Live));
     assert_eq!(
         fs::read(replaced.copy.join("Game.adf")).unwrap(),
         b"second playthrough"
@@ -432,7 +433,7 @@ fn a_backup_from_before_a_reset_restores_and_undo_brings_fresh_progress_back() {
 
 /// VULCAN's Test B: a restore, then a Reset, then that restore's Undo. The
 /// Undo must never be applied over the fresh copy, and the copy the Reset
-/// moved aside is flagged as needed for Undo.
+/// moved aside is held for that Undo.
 #[test]
 fn an_undo_from_before_a_reset_is_never_applied_over_the_fresh_copy() {
     let _serial = staging_serial();
@@ -449,7 +450,7 @@ fn an_undo_from_before_a_reset_is_never_applied_over_the_fresh_copy() {
     assert_eq!(fs::read(&kept.disk).unwrap(), b"backed up progress");
 
     let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
-    assert!(aside.record.undo_needed);
+    assert_eq!(aside.undo_hold, Some(UndoHold::Live));
     let fresh = game.played(b"fresh progress");
     let earlier_before = everything(&aside.entry);
 
@@ -502,20 +503,149 @@ fn an_earlier_saved_disk_is_removed_only_by_the_player_and_never_a_kept_or_neede
     assert_eq!(fs::read(&game.keep().handed).unwrap(), b"second");
 }
 
+/// Backs the kept disk up, saves `then` over it and restores the backup:
+/// the restore's journal.
+fn restored(game: &Game, folders: &Folders, kept: &KeptDisk, then: &[u8]) -> TreeRestoreJournal {
+    let backup = kept_copies::back_up(folders, &kept.folder, &NoEmulator)
+        .unwrap()
+        .snapshot;
+    fs::write(&kept.disk, then).unwrap();
+    let preview = kept_copies::preview(folders, &backup, &NoEmulator).unwrap();
+    assert!(preview.ready(), "{:?}", preview.refusals);
+    let _ = game;
+    kept_copies::restore(folders, &backup, &preview, &NoEmulator).unwrap()
+}
+
+/// Moves when an earlier disk was set aside by `seconds` (all of a test runs
+/// within one second; the order of events is what is tested).
+fn shift_moved(entry: &Path, seconds: i64) {
+    let path = entry.join(RECORD_NAME);
+    let mut record: EarlierRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record.moved_unix_seconds = record.moved_unix_seconds.saturating_add_signed(seconds);
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+fn listed(game: &Game, entry: &Path) -> Earlier {
+    earlier_of_row(&game.root, &game.row)
+        .into_iter()
+        .find(|found| found.entry == entry)
+        .unwrap()
+}
+
+/// VULCAN rule 2026-12-06: an undone restore holds nothing.
 #[test]
-fn an_earlier_saved_disk_a_restore_may_need_is_not_removed() {
+fn an_undone_restore_releases_the_disk_it_named() {
     let _serial = staging_serial();
-    let game = game(&[0x73; 4096]);
+    let game = game(&[0x74; 4096]);
+    let folders = folders(&game);
+    let kept = game.played(b"saved");
+    let journal = restored(&game, &folders, &kept, b"later");
+    kept_copies::undo(&journal, &NoEmulator).unwrap();
+    assert!(
+        crate::save_snapshots::tree_restore::safety::undone_marker_path(&journal.journal_path)
+            .is_file()
+    );
+    assert!(journal.journal_path.is_file(), "the journal itself is kept");
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+
+    assert_eq!(aside.undo_hold, None);
+    assert_eq!(listed(&game, &aside.entry).undo_hold, None);
+    remove_earlier(&game.root, &aside.entry, &NoEmulator).unwrap();
+    assert!(!aside.entry.exists());
+}
+
+/// A newer "Use this one again" supersedes a restore that was never undone.
+#[test]
+fn a_superseded_restore_releases_the_disk_it_named() {
+    let _serial = staging_serial();
+    let game = game(&[0x75; 4096]);
+    let folders = folders(&game);
+    let kept = game.played(b"saved");
+    let _journal = restored(&game, &folders, &kept, b"later");
+    let first = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    assert_eq!(first.undo_hold, Some(UndoHold::Live));
+    game.played(b"second disk");
+
+    let used = use_again(&game.root, &first.entry, &NoEmulator).unwrap();
+    let replaced = used.replaced.unwrap();
+    shift_moved(&replaced.entry, 10);
+
+    assert_eq!(listed(&game, &first.entry).undo_hold, None);
+    assert_eq!(
+        listed(&game, &replaced.entry).undo_hold,
+        Some(UndoHold::Live)
+    );
+    let refused = remove_earlier(&game.root, &replaced.entry, &NoEmulator).unwrap_err();
+    assert!(refused.contains("undo a restore"), "{refused}");
+    remove_earlier(&game.root, &first.entry, &NoEmulator).unwrap();
+    assert!(replaced.copy.exists());
+}
+
+/// A live restore holds only the disk it went into, also after later play.
+#[test]
+fn a_live_restore_holds_only_its_own_disk() {
+    let _serial = staging_serial();
+    let game = game(&[0x76; 4096]);
+    let folders = folders(&game);
+    let first = game.played(b"first");
+    let other = reset(&game.root, &first.folder, Reason::Reset, &NoEmulator).unwrap();
+    shift_moved(&other.entry, -10);
+    let kept = game.played(b"second");
+    let _journal = restored(&game, &folders, &kept, b"later");
+    let named = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    // Later play on a new disk releases nothing.
+    game.played(b"played after the restore");
+
+    assert_eq!(listed(&game, &named.entry).undo_hold, Some(UndoHold::Live));
+    assert_eq!(listed(&game, &other.entry).undo_hold, None);
+    let refused = remove_earlier(&game.root, &named.entry, &NoEmulator).unwrap_err();
+    assert!(refused.contains("undo a restore"), "{refused}");
+    assert!(named.copy.exists());
+    remove_earlier(&game.root, &other.entry, &NoEmulator).unwrap();
+}
+
+/// A journal that cannot be read holds every disk, and says why.
+#[test]
+fn an_unreadable_restore_journal_keeps_holding() {
+    let _serial = staging_serial();
+    let game = game(&[0x77; 4096]);
     let kept = game.played(b"progress");
     let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
-    // As recorded when a restore journal named the folder at the time.
+    // A stored flag of the old format is no longer what holds a disk.
     let record_path = aside.entry.join(RECORD_NAME);
     let mut record: EarlierRecord =
         serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
     record.undo_needed = true;
     fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(listed(&game, &aside.entry).undo_hold, None);
 
+    let journals = game.data.join("kept-copy-restores");
+    fs::create_dir_all(&journals).unwrap();
+    let broken = journals.join("tree-restore-1-1-1.json");
+    fs::write(&broken, b"{ not a journal").unwrap();
+
+    assert_eq!(
+        listed(&game, &aside.entry).undo_hold,
+        Some(UndoHold::Unreadable(broken.clone()))
+    );
     let refused = remove_earlier(&game.root, &aside.entry, &NoEmulator).unwrap_err();
-    assert!(refused.contains("undo a restore"), "{refused}");
+    assert!(refused.contains("cannot be read"), "{refused}");
     assert!(aside.copy.exists());
+}
+
+/// The Undo is refused, changing nothing, when its marker cannot be written.
+#[test]
+fn an_undo_whose_marker_cannot_be_written_is_refused() {
+    let _serial = staging_serial();
+    let game = game(&[0x78; 4096]);
+    let folders = folders(&game);
+    let kept = game.played(b"saved");
+    let journal = restored(&game, &folders, &kept, b"later");
+    let marker =
+        crate::save_snapshots::tree_restore::safety::undone_marker_path(&journal.journal_path);
+    fs::create_dir(&marker).unwrap();
+
+    assert!(kept_copies::undo(&journal, &NoEmulator).is_err());
+    assert_eq!(fs::read(&kept.disk).unwrap(), b"saved");
+    assert!(marker.is_dir());
 }

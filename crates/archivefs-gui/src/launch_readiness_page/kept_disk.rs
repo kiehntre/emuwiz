@@ -61,6 +61,8 @@ pub(crate) struct EarlierRow {
 pub(crate) const LOCKED_BY_KEEP: &str = "You marked this one to keep. Untick Keep to remove it.";
 pub(crate) const LOCKED_BY_UNDO: &str =
     "This one may still be needed to undo a restore, so it cannot be removed.";
+pub(crate) const LOCKED_BY_UNREADABLE: &str = "A restore record for this game cannot be read, so \
+     EmuWiz cannot tell whether an Undo still needs this one. It cannot be removed.";
 pub(crate) const REMOVE_EARLIER_LABEL: &str = "Remove earlier saved disk";
 pub(crate) const REMOVE_UNFINISHED_LABEL: &str = "Remove unfinished copy";
 
@@ -155,10 +157,12 @@ impl From<&Earlier> for EarlierRow {
             bytes: Some(earlier.record.total_bytes),
             locked: if earlier.record.kept_by_player {
                 Some(LOCKED_BY_KEEP)
-            } else if earlier.record.undo_needed {
-                Some(LOCKED_BY_UNDO)
             } else {
-                None
+                match earlier.undo_hold {
+                    Some(earlier::UndoHold::Live) => Some(LOCKED_BY_UNDO),
+                    Some(earlier::UndoHold::Unreadable(_)) => Some(LOCKED_BY_UNREADABLE),
+                    None => None,
+                }
             },
         }
     }

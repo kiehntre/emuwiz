@@ -29,16 +29,20 @@
 //!   `CardWriteLease` is held on every file from before it is read until
 //!   after the rename.
 //!
-//! A copy moved aside while a restore of its folder has a journal is flagged
-//! `undo_needed` as well.
-//!
 //! "Use this one again" copies an earlier disk back into place after moving
-//! the current one aside (flagged `undo_needed`). The earlier copy stays
-//! where it is, unchanged, so it can be used again.
+//! the current one aside. The earlier copy stays where it is, unchanged, so
+//! it can be used again.
+//!
+//! Whether an Undo still needs an earlier disk is derived on every read, never
+//! stored ([`UndoHold`], VULCAN rule 2026-12-06): only the newest restore or
+//! "Use this one again" of the game's disk can still be undone, and only
+//! while its journal has no `<journal>.undone` marker. Such a live one holds
+//! only the disk it names. A journal that cannot be read holds every disk.
+//! The record's old `undo_needed` field is no longer read or set.
 //!
 //! A later retention setting (the existing save-management one) must skip
-//! every copy with `kept_by_player` or `undo_needed`. No code here removes
-//! anything.
+//! every copy with `kept_by_player` or an [`UndoHold`]. No code here removes
+//! anything by itself.
 
 use std::path::{Path, PathBuf};
 
@@ -198,8 +202,9 @@ pub struct EarlierRecord {
     /// The player ticked "Keep": no retention rule may remove this copy.
     #[serde(default)]
     pub kept_by_player: bool,
-    /// An Undo still needs this copy: it was the current disk when an
-    /// earlier one was used again.
+    /// No longer read or set (always written `false`): whether an Undo needs
+    /// this copy is derived on every read ([`UndoHold`]). Kept so records
+    /// stay readable by the installed version.
     #[serde(default)]
     pub undo_needed: bool,
     pub files: Vec<RecordedFile>,
@@ -214,6 +219,36 @@ pub struct Earlier {
     /// The kept folder as it was, inside `entry`.
     pub copy: PathBuf,
     pub record: EarlierRecord,
+    /// Why an Undo may still need it, worked out when it was listed.
+    pub undo_hold: Option<UndoHold>,
+}
+
+/// Why an Undo may still need an earlier saved disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoHold {
+    /// The newest restore or "Use this one again" of the game's disk can
+    /// still be undone, and it names this disk.
+    Live,
+    /// This restore journal cannot be read, so EmuWiz cannot tell which disk
+    /// its Undo needs.
+    Unreadable(PathBuf),
+}
+
+impl UndoHold {
+    /// The sentence shown where the disk cannot be removed.
+    #[must_use]
+    pub fn sentence(&self) -> String {
+        match self {
+            Self::Live => "This earlier saved disk may still be needed to undo a restore, so \
+                           it is not removed"
+                .into(),
+            Self::Unreadable(journal) => format!(
+                "The restore record {} cannot be read, so EmuWiz cannot tell whether an Undo \
+                 still needs this earlier saved disk. It is not removed",
+                journal.display()
+            ),
+        }
+    }
 }
 
 fn is_key(name: &str) -> bool {
@@ -244,13 +279,100 @@ fn earlier_at(entry: PathBuf) -> Option<Earlier> {
     }
     let record = read_record(&entry)?;
     let copy = entry.join(COPY);
-    std::fs::symlink_metadata(&copy)
-        .is_ok_and(|m| m.is_dir())
-        .then_some(Earlier {
-            entry,
-            copy,
-            record,
+    if !std::fs::symlink_metadata(&copy).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let undo_hold = undo_hold_of(&entry, &record);
+    Some(Earlier {
+        entry,
+        copy,
+        record,
+        undo_hold,
+    })
+}
+
+/// Something of the game's disk that an Undo may reverse.
+struct Undoable {
+    unix_seconds: u64,
+    /// The earlier disk its Undo needs; `None` is the disk in use now.
+    names: Option<PathBuf>,
+    /// A restore's `<journal>.undone` marker, if it can have one.
+    marker: Option<PathBuf>,
+}
+
+/// Derives, from the records beside it and the restore journals, whether an
+/// Undo may still need the earlier disk at `entry` (VULCAN rule 2026-12-06).
+fn undo_hold_of(entry: &Path, record: &EarlierRecord) -> Option<UndoHold> {
+    let key_folder = entry.parent()?;
+    let data = key_folder.parent()?.parent()?;
+    // Every earlier disk of the same kept folder, and when it was set aside.
+    let siblings: Vec<(PathBuf, EarlierRecord)> = folders_in(key_folder)
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.'))
         })
+        .filter_map(|path| read_record(&path).map(|found| (path, found)))
+        .filter(|(_, found)| found.key == record.key)
+        .collect();
+    // "Use this one again" set the disk that was in use aside: its Undo is
+    // using that one again.
+    let mut undoable: Vec<Undoable> = siblings
+        .iter()
+        .filter(|(_, found)| found.reason == Reason::ReplacedByEarlier)
+        .map(|(path, found)| Undoable {
+            unix_seconds: found.moved_unix_seconds,
+            names: Some(path.clone()),
+            marker: None,
+        })
+        .collect();
+    // `save_snapshots::kept_copies` keeps its restore journals here.
+    let mut journals: Vec<PathBuf> = std::fs::read_dir(data.join("kept-copy-restores"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|found| found.path())
+        .filter(|path| path.extension().is_some_and(|x| x == "json"))
+        .collect();
+    journals.sort();
+    for path in journals {
+        let journal = match crate::save_snapshots::tree_restore::load_tree_restore_journal(&path) {
+            Ok(journal) => journal,
+            Err(_) => return Some(UndoHold::Unreadable(path)),
+        };
+        let destination = &journal.destination_root;
+        if destination.file_name().and_then(|n| n.to_str()) != Some(record.key.as_str())
+            || destination.parent().and_then(Path::parent) != Some(data)
+        {
+            continue;
+        }
+        // The disk the restore went into is the first one set aside after it
+        // began, or the one in use now.
+        let names = siblings
+            .iter()
+            .filter(|(_, found)| found.moved_unix_seconds >= journal.started_unix_seconds)
+            .min_by(|a, b| (a.1.moved_unix_seconds, &a.0).cmp(&(b.1.moved_unix_seconds, &b.0)))
+            .map(|(found, _)| found.clone());
+        undoable.push(Undoable {
+            unix_seconds: journal.started_unix_seconds,
+            names,
+            marker: Some(crate::save_snapshots::tree_restore::safety::undone_marker_path(&path)),
+        });
+    }
+    // Only the newest can still be undone; within one second neither is
+    // known to be older, so each counts.
+    let newest = undoable.iter().map(|one| one.unix_seconds).max()?;
+    undoable
+        .iter()
+        .filter(|one| one.unix_seconds == newest)
+        .filter(|one| {
+            !one.marker
+                .as_deref()
+                .is_some_and(|marker| std::fs::symlink_metadata(marker).is_ok_and(|m| m.is_file()))
+        })
+        .any(|one| one.names.as_deref() == Some(entry))
+        .then_some(UndoHold::Live)
 }
 
 fn folders_in(dir: &Path) -> Vec<PathBuf> {
@@ -331,33 +453,10 @@ fn new_entry(all: &Path, key: &str, reason: Reason, now: u64) -> Result<PathBuf,
     Err("cannot name a folder for the earlier saved disk".into())
 }
 
-/// Whether a restore of the kept folder `folder` has a journal: its Undo may
-/// still need the bytes the folder holds now. A journal that cannot be read
-/// counts.
-fn a_restore_names(folder: &Path) -> bool {
-    let Some(data) = folder.parent().and_then(Path::parent) else {
-        return false;
-    };
-    // `save_snapshots::kept_copies` keeps its restore journals here.
-    std::fs::read_dir(data.join("kept-copy-restores"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|x| x == "json"))
-        .any(
-            |path| match crate::save_snapshots::tree_restore::load_tree_restore_journal(&path) {
-                Ok(journal) => journal.destination_root == folder,
-                Err(_) => true,
-            },
-        )
-}
-
 fn move_aside(
     root: &Path,
     folder: &Path,
     reason: Reason,
-    undo_needed: bool,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Earlier, String> {
     let key = folder
@@ -412,9 +511,8 @@ fn move_aside(
         reason,
         moved_unix_seconds: now_unix_seconds(),
         kept_by_player: false,
-        // Also when a restore of this folder has a journal: retention must
-        // never remove bytes an Undo may need.
-        undo_needed: undo_needed || a_restore_names(folder),
+        // Derived on every read instead (`UndoHold`).
+        undo_needed: false,
         files,
         total_bytes: listing.total_bytes,
     };
@@ -449,10 +547,12 @@ fn move_aside(
         ))
     })?;
     drop(leases);
+    let undo_hold = undo_hold_of(&entry, &record);
     Ok(Earlier {
         entry,
         copy,
         record,
+        undo_hold,
     })
 }
 
@@ -469,7 +569,7 @@ pub fn reset(
     reason: Reason,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Earlier, String> {
-    move_aside(root, folder, reason, false, observer)
+    move_aside(root, folder, reason, observer)
 }
 
 /// Sets or clears the player's "Keep" tick on an earlier saved disk. Only
@@ -490,8 +590,9 @@ pub fn set_kept_by_player(entry: &Path, kept: bool) -> Result<(), String> {
 pub struct UsedAgain {
     /// The kept folder, holding the earlier disk again.
     pub folder: PathBuf,
-    /// The disk that was current until now, moved aside and flagged
-    /// `undo_needed` (when there was one).
+    /// The disk that was current until now, moved aside (when there was
+    /// one). Its Undo hold lasts while this is the game's newest restore or
+    /// "Use this one again".
     pub replaced: Option<Earlier>,
 }
 
@@ -571,10 +672,7 @@ pub fn use_again(
     }
     let folder = root.join(&chosen.record.key);
     let replaced = if std::fs::symlink_metadata(&folder).is_ok() {
-        Some(
-            move_aside(root, &folder, Reason::ReplacedByEarlier, true, observer)
-                .map_err(&give_up)?,
-        )
+        Some(move_aside(root, &folder, Reason::ReplacedByEarlier, observer).map_err(&give_up)?)
     } else {
         None
     };
@@ -596,7 +694,8 @@ pub struct Removed {
 }
 
 /// Why this earlier saved disk may not be removed, or `None`. Reads its
-/// record and the restore journals only.
+/// record, the records beside it and the restore journals only; the Undo hold
+/// is worked out again here, never taken from when it was listed.
 #[must_use]
 pub fn removal_refusal(root: &Path, earlier: &Earlier) -> Option<String> {
     if earlier.record.kept_by_player {
@@ -607,17 +706,10 @@ pub fn removal_refusal(root: &Path, earlier: &Earlier) -> Option<String> {
         );
     }
     let current = root.join(&earlier.record.key);
-    if earlier.record.undo_needed
-        || kept_copies::restore_unsettled(&current)
-        || a_restore_names(&current)
-    {
-        return Some(
-            "This earlier saved disk may still be needed to undo a restore, so it is not \
-             removed"
-                .into(),
-        );
+    if kept_copies::restore_unsettled(&current) {
+        return Some(UndoHold::Live.sentence());
     }
-    None
+    undo_hold_of(&earlier.entry, &earlier.record).map(|hold| hold.sentence())
 }
 
 /// "Remove this earlier saved disk": the player's own, confirmed, permanent

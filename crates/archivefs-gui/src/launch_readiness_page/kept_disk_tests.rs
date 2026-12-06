@@ -138,7 +138,7 @@ fn reset_then_use_again_brings_the_exact_saved_disk_back_and_nothing_is_deleted(
     assert_eq!(shown.earlier.len(), 2);
     let replaced = with_reason(&shown, Reason::ReplacedByEarlier);
     assert_eq!(replaced.len(), 1);
-    assert!(replaced[0].record.undo_needed);
+    assert_eq!(replaced[0].undo_hold, Some(earlier::UndoHold::Live));
     assert_eq!(
         std::fs::read(replaced[0].copy.join("Game.adf")).unwrap(),
         b"disk + second save"
