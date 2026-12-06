@@ -219,6 +219,9 @@ struct Prepared {
     /// The launch's own kind of core, which the scope is found for again
     /// at the end.
     core_stem: String,
+    /// The core path RetroArch was given; at the end it must still be the
+    /// recorded core file (a link not pointed elsewhere meanwhile).
+    core_link: PathBuf,
 }
 impl Prepared {
     fn new(
@@ -286,7 +289,7 @@ impl Prepared {
             return Err("The cheat run's attestation names another game".into());
         }
         let (executable, exe) = object(&command.executable)?;
-        let (core, library_file) = object(&command.selection.core_library)?;
+        let (core, library_file) = object(&real_core(&command.selection.core_library)?)?;
         if scope.selected_executable != executable.path || scope.selected_core != core.path {
             return Err(
                 "Selected native installation/core changed during capture preparation".into(),
@@ -418,6 +421,7 @@ impl Prepared {
             launch_home,
             defaults,
             core_stem: command.selection.core_stem.clone(),
+            core_link: command.selection.core_library.clone(),
             store,
             session,
             lease,
@@ -459,6 +463,9 @@ impl Prepared {
             }
             current_game(self.ctx.game_file())?;
             current(&self.ctx.core)?;
+            if real_core(&self.core_link)? != self.ctx.core.path {
+                return Err("The selected core now names another file; no association".into());
+            }
             current(&self.ctx.executable)?;
             // A cheat session reads a composed file, and the person's own
             // settings file must not change at all meanwhile. Plain Play
@@ -937,7 +944,10 @@ pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
         && observation_applies(
             command.selection.profile.profile_kind,
             command.selection.profile.scope,
-            &command.selection.core_stem,
+            &core_identity(
+                &command.selection.core_library,
+                &command.selection.core_stem,
+            ),
             &command.selection.platform_id,
         )
 }
@@ -946,17 +956,17 @@ pub(crate) fn observation_supported(command: &RetroArchCommand) -> bool {
 /// systems it is tracked for (S6, owner 2026-12-04). All of them save one
 /// whole file through libretro's SAVE_RAM, which is what the observer
 /// watches. A row is listed only once a real RetroArch session with that
-/// core has passed acceptance: a save written, tracked, and returned.
+/// core has passed acceptance: in-game progress saved, tracked, restored and
+/// loaded again (owner 2026-12-06).
 ///
-/// Real runs 2026-12-05 (stock layout, RetroArch 1.21.0): snes9x, mgba and
-/// genesis_plus_gx each tracked a session. Nestopia (NES) is not listed yet
-/// and still launches normally, untracked: the test machine's
-/// `nestopia_libretro.so` links to Mesen, and the official Nestopia core
-/// could not open the test game (a headerless `.unh` dump), so no real
-/// Nestopia session has been shown. Owner 2026-12-06: recorded for later
-/// acceptance, not abandoned.
+/// A core is named by its real file ([`super::core_identity`]): a
+/// `nestopia_libretro.so` that links to Mesen is tracked as `mesen`.
 pub(super) const TRACKED: &[(&str, &[&str])] = &[
     ("gambatte", &["Game Boy", "Game Boy Color"]),
+    // CANDIDATES for the acceptance build only; each row stays only if its
+    // real run passes.
+    ("nestopia", &["NES"]),
+    ("mesen", &["NES"]),
     ("snes9x", &["SNES"]),
     ("mgba", &["Game Boy Advance"]),
     ("genesis_plus_gx", &["MegaDrive"]),

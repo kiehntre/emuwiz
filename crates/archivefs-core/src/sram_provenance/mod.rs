@@ -601,6 +601,33 @@ pub(crate) fn restore_put_back(
     PutBack::from_receipts(receipts).names(path, sha256)
 }
 
+/// The core file a RetroArch core path really is. A core installed under
+/// another core's name as a link (on the test machine `nestopia_libretro.so`
+/// links to `mesen_libretro.so`) is tracked as the file it points to: that
+/// file's bytes are what RetroArch runs (owner 2026-12-06: recognise Mesen
+/// by its actual identity). Must end at a regular file.
+pub(super) fn real_core(path: &Path) -> Result<PathBuf, String> {
+    let real = fs::canonicalize(path).map_err(|e| format!("Core unavailable: {e}"))?;
+    if !fs::metadata(&real).is_ok_and(|m| m.is_file()) || real.to_str().is_none() {
+        return Err("The selected core is not a regular file with a usable name".into());
+    }
+    Ok(real)
+}
+
+/// The core's identity for [`capture::TRACKED`]: its real file's name
+/// without `_libretro.so`; the launch's own name when it cannot be read.
+pub(super) fn core_identity(library: &Path, launch_stem: &str) -> String {
+    real_core(library)
+        .ok()
+        .and_then(|real| {
+            real.file_name()?
+                .to_str()?
+                .strip_suffix("_libretro.so")
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| launch_stem.to_string())
+}
+
 /// A recorded save as it applies to the file now: unchanged, or exactly the
 /// recorded bytes again in a new file where an EmuWiz Restore or Undo
 /// record proves they were put back at that path ([`PutBack`]). Restore and
@@ -761,12 +788,13 @@ fn discover_scope_in(
     let [exe] = p.evidence.executables.as_slice() else {
         return Err("Selected native executable is unavailable or ambiguous".into());
     };
-    // Exactly one installed core of a kind, with a path that can be named.
+    // Exactly one installed core of a kind, with a path that can be named,
+    // as the file it really is (see [`real_core`]).
     let only = |stem: &str| -> Option<PathBuf> {
         let mut found = p.cores.iter().filter(|c| c.core_stem == stem);
         match (found.next(), found.next()) {
             (Some(core), None) if !core.full_path.lossy => {
-                Some(core.full_path.display.clone().into())
+                real_core(Path::new(&core.full_path.display)).ok()
             }
             _ => None,
         }

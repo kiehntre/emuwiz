@@ -1109,14 +1109,9 @@ fn unsupported_cheat_tracking_is_information_and_supported_failure_is_a_warning(
         "sameboy",
         "Game Boy"
     ));
-    // Owner 2026-12-06: Nestopia waits for a real accepted session.
-    assert!(!applies(
-        ProfileKind::Native,
-        ProfileScope::User,
-        "nestopia",
-        "NES"
-    ));
     for (core, platform) in [
+        ("nestopia", "NES"),
+        ("mesen", "NES"),
         ("snes9x", "SNES"),
         ("mgba", "Game Boy Advance"),
         ("genesis_plus_gx", "MegaDrive"),
@@ -2198,4 +2193,31 @@ fn a_game_reached_through_a_file_link_is_proved_by_its_bytes_under_the_link_path
     symlink(&b, &a).unwrap();
     symlink(&a, &b).unwrap();
     assert!(game_object(&a).is_err());
+}
+
+/// Owner 2026-12-06: a core installed under another core's name as a link
+/// (`nestopia_libretro.so` -> `mesen_libretro.so` on the test machine) is
+/// known by the file it points to, and that file is what is recorded.
+#[test]
+fn a_core_linked_under_another_name_is_known_by_its_real_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("mesen_libretro.so");
+    fs::write(&real, b"core bytes").unwrap();
+    let link = dir.path().join("nestopia_libretro.so");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let real = fs::canonicalize(&real).unwrap();
+    assert_eq!(super::real_core(&link).unwrap(), real);
+    assert_eq!(super::core_identity(&link, "nestopia"), "mesen");
+    assert_eq!(super::core_identity(&real, "mesen"), "mesen");
+    // Not a core file: the launch's own name, and no recorded file.
+    let odd = dir.path().join("odd.so");
+    fs::write(&odd, b"x").unwrap();
+    assert_eq!(super::core_identity(&odd, "snes9x"), "snes9x");
+    let dangling = dir.path().join("gone_libretro.so");
+    std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+    assert!(super::real_core(&dangling).is_err());
+    assert_eq!(super::core_identity(&dangling, "gone"), "gone");
+    let folder = dir.path().join("folder_libretro.so");
+    fs::create_dir(&folder).unwrap();
+    assert!(super::real_core(&folder).is_err());
 }
