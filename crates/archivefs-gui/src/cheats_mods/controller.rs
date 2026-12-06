@@ -1126,6 +1126,11 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet (it is found off this thread): nothing is
+            // started or marked; asked again on the next frame or click.
+            if cheat_lookups_still_checking(workflow) {
+                return;
+            }
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.dolphin_provider, CheatStepResource::Failed(_))
             {
@@ -1564,6 +1569,11 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet (it is found off this thread): nothing is
+            // started or marked; asked again on the next frame or click.
+            if cheat_lookups_still_checking(workflow) {
+                return;
+            }
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.xenia_provider, CheatStepResource::Failed(_))
             {
@@ -3011,6 +3021,11 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet (it is found off this thread): nothing is
+            // started or marked; asked again on the next frame or click.
+            if cheat_lookups_still_checking(workflow) {
+                return;
+            }
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.pcsx2_gamehacking, CheatStepResource::Failed(_))
             {
@@ -3105,6 +3120,11 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet (it is found off this thread): nothing is
+            // started or marked; asked again on the next frame or click.
+            if cheat_lookups_still_checking(workflow) {
+                return;
+            }
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.pcsx2_gamehacking, CheatStepResource::Failed(_))
             {
@@ -3235,6 +3255,11 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet (it is found off this thread): nothing is
+            // started or marked; asked again on the next frame or click.
+            if cheat_lookups_still_checking(workflow) {
+                return;
+            }
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.gamecube_gamehacking, CheatStepResource::Failed(_))
             {
@@ -3412,6 +3437,11 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet (it is found off this thread): nothing is
+            // started or marked; asked again on the next frame or click.
+            if cheat_lookups_still_checking(workflow) {
+                return;
+            }
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.gamecube_gamehacking, CheatStepResource::Failed(_))
             {
@@ -3495,6 +3525,11 @@ impl ArchiveFsApp {
         // Nothing about a game whose real file is outside the game folders
         // (reached through a link) is sent to an online cheat provider.
         if !cheat_lookups_may_go_online(workflow) {
+            // Not answered yet (it is found off this thread): nothing is
+            // started or marked; asked again on the next frame or click.
+            if cheat_lookups_still_checking(workflow) {
+                return;
+            }
             if let Some(workflow) = self.cheat_workflow.as_mut()
                 && !matches!(workflow.gamecube_gamehacking, CheatStepResource::Failed(_))
             {

@@ -130,8 +130,9 @@ impl ScreenScraperEnrichmentState {
         };
         let path = record.mount_plan.archive.path.clone();
         // Nothing about a linked game outside the game folders is sent
-        // unless its link is authorised for online lookups.
-        if let Err(reason) = archivefs_core::scan_links::online_lookup_allowed(&path) {
+        // unless its link is authorised for online lookups. Answered off
+        // this thread (asked ahead when the page is shown).
+        if let Err(reason) = crate::online_permission::online_allowed(&path) {
             self.view = WorkflowView::Error(reason);
             return;
         }
@@ -185,6 +186,8 @@ pub(crate) fn show(
     existing: Option<&archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
 ) -> Option<ScreenScraperEnrichmentAction> {
     state.poll();
+    // Asked ahead, off this thread, so a click finds the answer ready.
+    let _ = crate::online_permission::online_answer(&record.mount_plan.archive.path);
     let mut action = None;
     let mut next_view = None;
     ui.add_space(6.0);

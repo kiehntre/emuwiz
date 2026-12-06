@@ -420,21 +420,44 @@ Tests for steps 1 and 2 use synthetic files and links only: a working link to an
 a linked folder, a link broken by a moved folder, by a vanished location and by a missing file,
 a loop, and a link out of the library folder.
 
-## 9. Design: repairing broken links (not implemented)
+## 9. Repairing broken links
 
 Repairing a link changes the filesystem, so it is a separate, explicit operation and never part
-of the read-only check. Any repair needs a preview, a record of every link's original text, a
-verification step, and an Undo that writes the original text back.
+of the read-only check. In Blue it is the "Repair links" tab of Library files check
+(`gui_v2/link_repair_section.rs`); the engine is `repair::link_repair`.
 
 Two situations come up, and they call for different answers.
 
-| Situation | Evidence | Proposal |
+| Situation | Evidence | What happens |
 |---|---|---|
-| A folder was moved or renamed, breaking every link into it. The files exist at the same relative path under the new folder and are older than the links | Target identified | Either put one link at the old folder name, which repairs every link at once and touches no library folder, or rewrite each link to the new location. Verify that each link resolves to the inode recorded by the check |
-| The storage a link pointed at is gone, and a newer file with the same relative path sits beside the link | Plausible candidate only | Do not retarget. The newer file is a later copy and nothing was recorded about the original target, so retargeting would present a path pattern as verified content. If the links are unwanted, removing them is a deletion and needs its own approval |
+| A folder was moved or renamed, breaking every link into it. The file exists at the same relative path under the new folder and is older than the link | Target identified | Offered for repair: the link is rewritten to the file's new location |
+| The storage a link pointed at is gone, and a newer file with the same relative path sits beside the link | Plausible candidate only | Never selected. Listed as left alone, with the reason: the newer file is a later copy, and nothing was recorded about the original target |
+| No file found | Unresolved | Listed as left alone, with the cause |
 
-Repairing links does not add their games to the library. That needs symlink-aware discovery
-(section 8).
+How a repair runs:
+
+- **Preview:** every proposed link with its new target, and every link left alone with why.
+  Planning refuses a link outside the library folders, a path that is not a link, and a target
+  that is not absolute, is itself a link, or is not a regular, non-empty file.
+- **Receipt first:** before a part is touched, a receipt naming the part is written under the
+  data folder (`link-repair/`). Each user link is renamed aside (`renameat2` with
+  `RENAME_NOREPLACE`, never deleted). The new link is created under a hidden name and renamed
+  into place.
+- **Parts:** at most 100 links per part, pinned at compile time. The per-entry journal rewrite
+  makes one part's cost quadratic in its size; across parts it adds up linearly. Measured on
+  Saltbox: 0.29 s/link at 100, 0.56 s/link at 200.
+- **Progress, Cancel and failure:** progress is reported per part, with the shared job card's
+  time estimate. Cancel stops at the next part boundary. The finished parts stay, and the
+  receipt records them as stopped. A failing part is put back exactly as it was.
+- **Results:** repaired, skipped (left alone, refused or not attempted) and failed links, each
+  with a reason.
+- **One Undo:** for the whole repair, from the results, for an earlier repair after a restart,
+  or from History & Undo. Both places use the same receipt and the same `undo_link_repair`. It
+  renames the receipt to `.undone.json` under a process-wide lock, so a second Undo is refused.
+  A repair killed part-way is undone completely from its receipt (rehearsed on 8,046 scratch
+  links, 2026-12-06).
+
+Repairing links does not add their games to the library; the scan does that (section 8).
 
 ## 10. Known limits
 

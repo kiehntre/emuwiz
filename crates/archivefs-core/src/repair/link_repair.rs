@@ -185,6 +185,12 @@ fn validate(root: &Path, change: &LinkChange, id: &str) -> Result<PlannedLinkCha
         if !target.is_absolute() {
             return Err("the new target is not absolute".into());
         }
+        // Applying refuses a target that is itself a link; so does the plan,
+        // so the preview never promises what the repair will not do.
+        if std::fs::symlink_metadata(target).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return Err("the new target is itself a link".into());
+        }
         let mut resolver = crate::scan_links::LinkResolver::live(None);
         let resolved = resolver
             .resolve_path(target)
@@ -1069,6 +1075,22 @@ mod tests {
         assert_eq!(again, "this link repair has already been undone");
         let again = undo_link_repair(&records[0].path, &mut |_, _| {}).unwrap_err();
         assert_eq!(again, "this link repair has already been undone");
+    }
+
+    #[test]
+    fn a_new_target_that_is_itself_a_link_is_refused_by_the_plan() {
+        let fx = fixture();
+        let hop = fx.root.join("downloads/hop.st");
+        symlink(fx.moved.join("Alpha.st"), &hop).unwrap();
+        let plan = plan_link_changes(
+            &fx.root.join("usbdrive/games"),
+            &[LinkChange {
+                link: fx.games.join("Alpha.st"),
+                new_target: Some(hop),
+            }],
+        );
+        assert!(plan.changes.is_empty());
+        assert_eq!(plan.refused[0].1, "the new target is itself a link");
     }
 
     #[test]
