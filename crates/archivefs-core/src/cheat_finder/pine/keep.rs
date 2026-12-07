@@ -446,15 +446,27 @@ fn remove_copy(record: &Path, recovery: &Recovery, keeping: &Keeping<'_>) -> Str
 /// Merges the saves `names` from `source` into the player's card as it is
 /// now: a copy with them added (or, where the card has a save of that name,
 /// replacing it) is made and checked, then put in place.
+///
+/// `checked` is the hash of the card as the conflict check read it. When it
+/// is given and the card is no longer that, nothing is written: another
+/// program saved in between, and the player has not chosen to overwrite
+/// that newer progress.
 fn merge(
     source: &Path,
     card: &Path,
     names: &[String],
+    checked: Option<&str>,
     keeping: &Keeping<'_>,
 ) -> Result<Kept, String> {
     // Hashed before it is read: a card that changes from here on is refused
     // at the write.
     let seen = card_sha256(card)?;
+    if checked.is_some_and(|checked| checked != seen) {
+        return Err(format!(
+            "{} changed after it was checked for conflicts, so nothing was written; try again",
+            card.display()
+        ));
+    }
     let (_, on_card) =
         read_card_with_fingerprints(card).map_err(|e| format!("{}: {e}", card.display()))?;
     let tag = format!("{}-kept-{}", stem(card), keeping.unix_seconds);
@@ -552,6 +564,15 @@ pub fn describe_kept(kept: &Kept) -> String {
     )
 }
 
+/// Whether the session's card is still byte for byte the player's card as the
+/// session began with it (so nothing it could hold is lost).
+fn session_card_unchanged(progress: &Progress, baseline: &Baseline) -> bool {
+    baseline
+        .sha256
+        .as_deref()
+        .is_some_and(|began| card_sha256(&progress.session_file).is_ok_and(|now| now == began))
+}
+
 /// Whether the player's card holds a different copy of `name` now than at
 /// the start of the session.
 fn conflicts(baseline: &Baseline, now: &BTreeMap<String, String>, name: &str) -> bool {
@@ -582,14 +603,31 @@ pub fn keep_progress(
         )
     };
     if comparison.changed.is_empty() {
+        // An empty list is only "nothing changed" when the card was read in
+        // full, or is still exactly the card the session began with. A card
+        // damaged by a crash or an interrupted save can read as no saves at
+        // all: that is not a success, and the session folder (the only copy
+        // of the progress) must stay.
+        if !comparison.trusted && !session_card_unchanged(progress, baseline) {
+            return Err(format!(
+                "{}: the session's card was not read in full, so what it holds could not be \
+                 compared or kept. Nothing was written to your card; the session folder is \
+                 kept with the session's card in it.",
+                progress.label
+            ));
+        }
         return Ok(format!(
             "{}: no save changed in the session, so nothing was kept.{removed}",
             progress.label
         ));
     }
-    let now = read_card_with_fingerprints(&progress.original)
-        .map(|(_, saves)| saves)
-        .ok();
+    // The player's card as it is now, with the hash of the very bytes the
+    // conflict check below reads: a merge is bound to this version.
+    let read_now = read_card_with_fingerprints(&progress.original).ok();
+    let checked_sha = read_now
+        .as_ref()
+        .and_then(|(report, _)| report.sha256.clone());
+    let now = read_now.map(|(_, saves)| saves);
     let conflict = |name: &str| {
         now.as_ref()
             .is_none_or(|now| conflicts(baseline, now, name))
@@ -602,7 +640,13 @@ pub fn keep_progress(
     let mut kept_automatically = Vec::new();
     if !mine.is_empty() {
         let names: Vec<String> = mine.iter().map(|s| s.name.clone()).collect();
-        match merge(&progress.session_file, &progress.original, &names, keeping) {
+        match merge(
+            &progress.session_file,
+            &progress.original,
+            &names,
+            checked_sha.as_deref(),
+            keeping,
+        ) {
             Ok(kept) => {
                 kept_text = describe_kept(&kept);
                 kept_automatically = kept.saves;
@@ -868,8 +912,16 @@ pub struct Recoverable {
 /// The saves still waiting in `record`, against the player's card now.
 /// Read-only.
 pub fn recoverable(record: &Path) -> Result<(Recovery, Vec<Recoverable>), String> {
+    recoverable_checked(record).map(|(recovery, list, _)| (recovery, list))
+}
+
+/// [`recoverable`], with the hash of the card as it was read for the
+/// conflict check (nothing if it has none).
+fn recoverable_checked(
+    record: &Path,
+) -> Result<(Recovery, Vec<Recoverable>, Option<String>), String> {
     let recovery = load_recovery(record)?;
-    let (_, now) = read_card_with_fingerprints(&recovery.card)
+    let (report, now) = read_card_with_fingerprints(&recovery.card)
         .map_err(|e| format!("{}: {e}", recovery.card.display()))?;
     let list = recovery
         .remaining()
@@ -880,7 +932,7 @@ pub fn recoverable(record: &Path) -> Result<(Recovery, Vec<Recoverable>), String
             save: save.clone(),
         })
         .collect();
-    Ok((recovery, list))
+    Ok((recovery, list, report.sha256))
 }
 
 /// Merges the chosen waiting saves into the player's card as it is now. A
@@ -894,7 +946,7 @@ pub fn recover_saves(
     use_session_copy: &[String],
     keeping: &Keeping<'_>,
 ) -> Result<Kept, String> {
-    let (recovery, list) = recoverable(record)?;
+    let (recovery, list, checked) = recoverable_checked(record)?;
     if names.is_empty() {
         return Err("choose at least one save to recover".into());
     }
@@ -922,7 +974,7 @@ pub fn recover_saves(
         }
     }
     let source = recovery_copy(&recovery)?;
-    let mut kept = merge(&source, &recovery.card, names, keeping)?;
+    let mut kept = merge(&source, &recovery.card, names, checked.as_deref(), keeping)?;
     let mut updated = recovery;
     updated.recovered.extend(names.iter().cloned());
     rewrite_record(record, &updated, keeping.unix_seconds).map_err(|e| {
