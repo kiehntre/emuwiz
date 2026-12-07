@@ -669,6 +669,84 @@ fn after_a_shutdown_that_was_not_clean_nothing_is_merged_and_every_save_waits() 
     );
 }
 
+/// A session card damaged by a crash or an interrupted save can read as a
+/// card with no saves. That is not "nothing changed": the session folder is
+/// the only copy of the progress, so the keeper must not report success.
+#[test]
+fn a_session_card_that_cannot_be_read_in_full_is_not_reported_as_nothing_changed() {
+    let rig = Rig::new();
+    let baseline = rig.baseline();
+    rig.session(&[(THIS_GAME, 1)]);
+    // Damage the directory: the card still parses as a card, with no saves.
+    let mut damaged = fs::read(&rig.progress.session_file).unwrap();
+    let keep = damaged.len().min(512);
+    for byte in &mut damaged[keep..keep + 8192] {
+        *byte = 0xFF;
+    }
+    fs::write(&rig.progress.session_file, &damaged).unwrap();
+    let comparison = compare(&baseline, &rig.progress.session_file, SERIAL).unwrap();
+    assert!(
+        !comparison.trusted && comparison.changed.is_empty(),
+        "the damage must make a card that reads as trusted=false with no changes"
+    );
+    let before = rig.players();
+    let refused = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000))
+        .expect_err("a card that could not be read in full is not a success");
+    assert!(refused.contains("not read in full"), "{refused}");
+    assert_eq!(
+        rig.players(),
+        before,
+        "nothing written to the player's card"
+    );
+    assert!(
+        rig.progress.session_file.exists(),
+        "the session's copy is still there"
+    );
+
+    // A session card that is still exactly the card it began with is a real
+    // "nothing changed", readable or not.
+    fs::copy(&rig.progress.original, &rig.progress.session_file).unwrap();
+    let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_001)).unwrap();
+    assert!(said.contains("nothing was kept"), "{said}");
+}
+
+/// The merge is bound to the card version the conflict check read: another
+/// emulator saving in between is refused, not overwritten.
+#[test]
+fn a_merge_is_refused_when_the_card_changed_after_the_conflict_check() {
+    let rig = Rig::new();
+    rig.session(&[(THIS_GAME, 1)]);
+    let (report, _) = read_card_with_fingerprints(&rig.progress.original).unwrap();
+    let checked = report.sha256.unwrap();
+    // Another emulator finishes saving after the check.
+    rig.player_saves(&[(NEWER, 7)]);
+    let after = rig.players();
+    let refused = merge(
+        &rig.progress.session_file,
+        &rig.progress.original,
+        &[THIS_GAME.to_string()],
+        Some(&checked),
+        &rig.keeping(&CLOSED, 1_000),
+    )
+    .unwrap_err();
+    assert!(
+        refused.contains("changed after it was checked"),
+        "{refused}"
+    );
+    assert_eq!(rig.players(), after, "the newer progress is untouched");
+    // Checked again on the card as it is now, it goes through and keeps both.
+    let (report, _) = read_card_with_fingerprints(&rig.progress.original).unwrap();
+    merge(
+        &rig.progress.session_file,
+        &rig.progress.original,
+        &[THIS_GAME.to_string()],
+        report.sha256.as_deref(),
+        &rig.keeping(&CLOSED, 1_001),
+    )
+    .unwrap();
+    assert!(rig.saves().contains_key(NEWER) && rig.saves().contains_key(THIS_GAME));
+}
+
 #[test]
 fn a_card_that_changed_while_a_merge_was_prepared_is_not_overwritten() {
     let rig = Rig::new();
