@@ -182,16 +182,30 @@ fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
     roots
 }
 
-/// Adds RetroArch's save-state folder unless it and a root already listed
-/// contain one another (compared as real paths), so nothing is listed twice.
+/// Adds RetroArch's save-state folder unless a root already listed covers it
+/// (compared as real paths), so nothing is listed twice. When the new folder
+/// instead contains RetroArch roots already listed (a remembered per-core
+/// folder inside the discovered one), it replaces them, so states directly in
+/// it and in sibling core folders are still inventoried. A contained root of
+/// any other emulator is left alone and the new folder is not added.
 pub(super) fn add_state_folder(roots: &mut Vec<PersistentStateRoot>, folder: std::path::PathBuf) {
     let real = |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
     let new = real(&folder);
-    if roots.iter().any(|root| {
+    let mut inside_new = Vec::new();
+    for (index, root) in roots.iter().enumerate() {
         let old = real(&root.path);
-        new.starts_with(&old) || old.starts_with(&new)
-    }) {
-        return;
+        if new.starts_with(&old) {
+            return;
+        }
+        if old.starts_with(&new) {
+            if root.emulator != StateEmulator::RetroArch {
+                return;
+            }
+            inside_new.push(index);
+        }
+    }
+    for index in inside_new.into_iter().rev() {
+        roots.remove(index);
     }
     roots.push(PersistentStateRoot::configured(
         StateEmulator::RetroArch,
@@ -1693,7 +1707,19 @@ mod tests {
         // A listed root inside the state folder.
         let mut roots = vec![root(&inner)];
         add_state_folder(&mut roots, states.clone());
+        // The broader folder replaces the narrower one, so states directly in
+        // it and in sibling core folders are inventoried too.
         assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, states);
+        // A contained root of another emulator is left alone.
+        let mut roots = vec![PersistentStateRoot::configured(
+            StateEmulator::DuckStation,
+            &inner,
+            None,
+        )];
+        add_state_folder(&mut roots, states.clone());
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].emulator, StateEmulator::DuckStation);
         // The state folder inside a listed root, reached through a link.
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&states, &link).unwrap();
