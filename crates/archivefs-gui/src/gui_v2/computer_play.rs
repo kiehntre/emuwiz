@@ -147,28 +147,26 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
         return;
     }
     let mut again = false;
-    let chosen = egui::Frame::group(ui.style())
-        .show(ui, |ui| match &state.play {
-            None => {
-                ui.weak("Checking how this game is played…");
-                None
-            }
-            Some(Err(error)) => {
-                ui.colored_label(
-                    theme::warning(ui),
-                    format!("How this game is played could not be read or kept: {error}"),
-                );
-                again = ui.button("Try again").clicked();
-                None
-            }
-            Some(Ok(play)) => {
-                ui.add_enabled_ui(state.doing.is_none(), |ui| {
-                    choices(ui, play, &game.platform)
-                })
-                .inner
-            }
-        })
-        .inner;
+    let chosen = bounded_box(ui, &path, |ui| match &state.play {
+        None => {
+            ui.weak("Checking how this game is played…");
+            None
+        }
+        Some(Err(error)) => {
+            ui.colored_label(
+                theme::warning(ui),
+                format!("How this game is played could not be read or kept: {error}"),
+            );
+            again = ui.button("Try again").clicked();
+            None
+        }
+        Some(Ok(play)) => {
+            ui.add_enabled_ui(state.doing.is_none(), |ui| {
+                choices(ui, play, &game.platform)
+            })
+            .inner
+        }
+    });
     ui.add_space(theme::SPACE_SM);
     if again {
         state.shown = None;
@@ -176,6 +174,29 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     if let Some(choice) = chosen {
         start(state, ui.ctx(), &path, Some(choice), core);
     }
+}
+
+/// The most of the Launch page's remaining height this box may take. The
+/// readiness list below it scrolls in what is left, so an unbounded box (an
+/// unknown game's full explanation) squeezed that list to nothing at
+/// 1600x1000 (#753 acceptance).
+const BOX_SHARE: f32 = 0.4;
+/// Below this the box would be too short to read; it then scrolls.
+const BOX_MIN_HEIGHT: f32 = 120.0;
+
+/// The box, scrolling inside at most [`BOX_SHARE`] of the height left.
+fn bounded_box<R>(ui: &mut egui::Ui, path: &Path, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let max_height = (ui.available_height() * BOX_SHARE).max(BOX_MIN_HEIGHT);
+    egui::Frame::group(ui.style())
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("computer-play-box", path))
+                .max_height(max_height)
+                .auto_shrink([false, true])
+                .show(ui, content)
+                .inner
+        })
+        .inner
 }
 
 /// Said for a game whose saves are kept with its private copy.
@@ -370,6 +391,40 @@ mod tests {
         assert!(c64.contains("joystick port chosen here does not apply"));
         assert!(c64.contains("VICE's own port (port 2 unless changed)."));
         assert!(!c64.contains("screen is"));
+    }
+
+    /// #753 acceptance: with this box shown, the Launch readiness list
+    /// below it (which scrolls in the remaining height) was squeezed to about
+    /// 0 px at 1600x1000.
+    #[test]
+    fn the_box_leaves_most_of_the_page_to_the_readiness_list() {
+        let context = egui::Context::default();
+        let mut left_below = 0.0;
+        let mut box_height = 0.0;
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    let before = ui.available_height();
+                    let top = ui.cursor().min.y;
+                    bounded_box(ui, Path::new("/games/Game.dsk"), |ui| {
+                        // Far taller than the page, like the full explanation.
+                        ui.allocate_space(egui::vec2(400.0, 3000.0));
+                    });
+                    box_height = ui.cursor().min.y - top;
+                    left_below = ui.available_height();
+                    assert!(before > 900.0);
+                });
+            },
+        );
+        assert!(box_height <= 1000.0 * BOX_SHARE + 40.0, "{box_height}");
+        assert!(left_below >= 500.0, "{left_below}");
     }
 
     #[test]

@@ -447,3 +447,49 @@ fn tab_and_modifier_keys_do_not_count_as_opening_a_page_by_keyboard() {
     settle(&context, &seen);
     assert_eq!(context.memory(|m| m.focused()), None);
 }
+
+/// #753 acceptance at 1100x720: under the cover, the notices and the "How do
+/// you play this game?" box only about 80 px was left, and the readiness list
+/// scrolled in that one-row strip. It now keeps a readable height and the
+/// page scrolls to it.
+#[test]
+fn the_readiness_list_keeps_a_readable_height_in_a_small_window() {
+    let context = egui::Context::default();
+    let shown = RefCell::new(None);
+    for _ in 0..4 {
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    super::super::simple_shell::show_page_scroll(
+                        ui,
+                        Section::Launch,
+                        false,
+                        |ui| {
+                            // Title, notices, cover card and the play box.
+                            ui.allocate_space(egui::vec2(100.0, 620.0));
+                            let top = ui.cursor().top();
+                            super::super::native_workflows::launch_scroll(ui, 7, |ui| {
+                                for _ in 0..40 {
+                                    ui.label("A readiness row");
+                                }
+                            });
+                            *shown.borrow_mut() = Some(ui.cursor().top() - top);
+                        },
+                    );
+                });
+            },
+        );
+    }
+    let height: f32 = shown.borrow().expect("the list was shown");
+    let least = super::super::native_workflows::LAUNCH_LIST_MIN_HEIGHT;
+    assert!(height >= least - 1.0, "list viewport {height} px");
+    // It still scrolls inside itself instead of growing to all 40 rows.
+    assert!(height <= least + 40.0, "list viewport {height} px");
+}

@@ -12,13 +12,15 @@ pub(super) fn discover(path: &Path, source_root: &Path) -> GameDiscovery {
         DiskFormatContext::default(),
         None,
     );
-    let Some(format @ (DiskFormat::AtariStRawFloppy | DiskFormat::AtariStPasti)) = evidence.format
+    let Some(
+        format @ (DiskFormat::AtariStRawFloppy | DiskFormat::AtariStPasti | DiskFormat::AtariStMsa),
+    ) = evidence.format
     else {
         let detail = evidence
             .refusal
             .as_ref()
             .map(|r| r.detail())
-            .unwrap_or_else(|| "not recognised ST/STX structure".into());
+            .unwrap_or_else(|| "not recognised ST/STX/MSA structure".into());
         let reason = if matches!(
             evidence.refusal,
             Some(
@@ -37,7 +39,7 @@ pub(super) fn discover(path: &Path, source_root: &Path) -> GameDiscovery {
             Some(ContentKind::ComputerDisk),
             reason,
             format!(
-                "ST/STX structure did not validate: {detail}. A filename/folder does not validate a disk."
+                "ST/STX/MSA structure did not validate: {detail}. A filename/folder does not validate a disk."
             ),
         );
     };

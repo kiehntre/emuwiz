@@ -75,6 +75,10 @@ pub struct HatariSession {
 pub struct SessionOptions<'a> {
     /// Full-file SHA-256 (hex) the selected media must still have.
     pub expected_sha256: Option<&'a str>,
+    /// A DAT-verified whole-file digest `(algorithm, hex)` the copied bytes
+    /// must still have (`SHA-256`, `SHA-1` or `MD5`; anything else refuses),
+    /// so a disk swapped in after a catalogue check is never booted.
+    pub expected_dat_digest: Option<(&'a str, &'a str)>,
     /// Root of persistent per-game saves; `None` = disposable, read-only.
     pub saves_root: Option<&'a Path>,
     /// Validated hardware flags (see [`hardware_arguments`]).
@@ -381,6 +385,13 @@ pub fn prepare_session_with(
             );
         }
     }
+    if let Some((algorithm, expected)) = options.expected_dat_digest
+        && !dat_digest_matches(&bytes, algorithm, expected)
+    {
+        return Err(
+            "the selected disk no longer matches its catalogue entry; nothing was launched".into(),
+        );
+    }
 
     private_dir(sessions_root)?;
     let unique = SystemTime::now()
@@ -394,6 +405,26 @@ pub fn prepare_session_with(
         let _ = std::fs::remove_dir_all(&root);
     }
     built
+}
+
+/// Whether `bytes` hash to `expected` under the named DAT algorithm. An
+/// unknown algorithm never matches. Shared with the Caprice32 route.
+pub(crate) fn dat_digest_matches(bytes: &[u8], algorithm: &str, expected: &str) -> bool {
+    fn hex(digest: &[u8]) -> String {
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    let normalised: String = algorithm
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let actual = match normalised.as_str() {
+        "sha256" => hex(&Sha256::digest(bytes)),
+        "sha1" => hex(&<sha1::Sha1 as sha1::Digest>::digest(bytes)),
+        "md5" => hex(&<md5::Md5 as md5::Digest>::digest(bytes)),
+        _ => return false,
+    };
+    !expected.trim().is_empty() && actual.eq_ignore_ascii_case(expected.trim())
 }
 
 fn build_session(
