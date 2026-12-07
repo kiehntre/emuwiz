@@ -119,16 +119,20 @@ pub(crate) fn warning_text_with_header(
         .map_or(platform_id, |p| p.display_name);
     match basis {
         SystemBasis::Verified => format!(
-            "Verified by a catalogue: this file is an exact match for a {name} game. EmuWiz has no check of its own for this format, so the match identifies the file; it does not promise the game starts."
+            "Verified by a catalogue: this file is an exact match for {a_name} game. EmuWiz has no check of its own for this format, so the match identifies the file; it does not promise the game starts.",
+            a_name = archivefs_core::platform::with_article(name)
         ),
         SystemBasis::Remembered if header_agrees => format!(
-            "Game not identified: you chose to remember {name} as the launch choice for this unchanged file, and the file's own header says it is a {name} game. EmuWiz could not confirm which game it is; your choice is not identification, and it stops applying if the file changes."
+            "Game not identified: you chose to remember {name} as the launch choice for this unchanged file, and the file's own header says it is {a_name} game. EmuWiz could not confirm which game it is; your choice is not identification, and it stops applying if the file changes.",
+            a_name = archivefs_core::platform::with_article(name)
         ),
         SystemBasis::Trial if header_agrees => format!(
-            "Game not identified: this is a one-time try as {name}, and the file's own header says it is a {name} game. EmuWiz has no system recorded for it yet and could not confirm which game it is; nothing is saved."
+            "Game not identified: this is a one-time try as {name}, and the file's own header says it is {a_name} game. EmuWiz has no system recorded for it yet and could not confirm which game it is; nothing is saved.",
+            a_name = archivefs_core::platform::with_article(name)
         ),
         SystemBasis::Media => format!(
-            "Game not identified: the file itself shows it is a {name} game EmuWiz can start, but EmuWiz could not confirm which game it is. It will still play; catalogue (DAT) verification is optional."
+            "Game not identified: the file itself shows it is {a_name} game EmuWiz can start, but EmuWiz could not confirm which game it is. It will still play; catalogue (DAT) verification is optional.",
+            a_name = archivefs_core::platform::with_article(name)
         ),
         SystemBasis::Chosen => format!(
             "Game not identified: you chose {name} for this file, and EmuWiz could not confirm which game it is. It will still play; your choice is not catalogue (DAT) verification."
@@ -586,7 +590,8 @@ pub(crate) fn manual_choice_warning(path: &Path, selected: &str) -> Option<Strin
     {
         let other = archivefs_core::platform::display_name_for(other);
         return Some(format!(
-            "Warning: this file's own header says it is a {other} game, not {chosen}. You can still save {chosen}, but EmuWiz will refuse to start this file as {chosen}."
+            "Warning: this file's own header says it is {a_other} game, not {chosen}. You can still save {chosen}, but EmuWiz will refuse to start this file as {chosen}.",
+            a_other = archivefs_core::platform::with_article(other)
         ));
     }
     folder_hint(path)
@@ -594,8 +599,7 @@ pub(crate) fn manual_choice_warning(path: &Path, selected: &str) -> Option<Strin
         .map(|hint| {
             let hint = archivefs_core::platform::display_name_for(hint);
             format!(
-                "Caution: this file is in a {hint} folder. Nothing in the file confirms {chosen}; if it is a {hint} game, {chosen} may not run it correctly."
-            )
+                "Caution: this file is in {a_hint} folder. Nothing in the file confirms {chosen}; if it is {a_hint} game, {chosen} may not run it correctly.", a_hint = archivefs_core::platform::with_article(hint))
         })
 }
 
@@ -615,8 +619,7 @@ pub(crate) fn folder_hint_caution(path: &Path, system: &str) -> Option<String> {
     // Trying the folder's own system is not a reason for this caution.
     folder_hint(path).filter(|hint| *hint != system).map(|hint| {
         format!(
-            " This file is in a {hint} folder: it may be a {hint} game, which this system may not run correctly. This try cannot be remembered."
-        )
+            " This file is in {a_hint} folder: it may be {a_hint} game, which this system may not run correctly. This try cannot be remembered.", a_hint = archivefs_core::platform::with_article(hint))
     })
 }
 

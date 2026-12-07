@@ -89,7 +89,8 @@ fn an_unwired_adapter_is_not_ready_even_though_the_plan_is() {
     let dir = tempfile::tempdir().unwrap();
     let rom = dir.path().join("game.nes");
     std::fs::write(&rom, b"x").unwrap();
-    for adapter in ["mesen", "snes9x", "hatari", "fuse"] {
+    {
+        let adapter = "fuse";
         let input = input(
             "k",
             vec![candidate(adapter, &rom, LaunchContainerKind::PlainFile)],
@@ -112,6 +113,42 @@ fn an_unwired_adapter_is_not_ready_even_though_the_plan_is() {
         );
         assert_ne!(summary.primary_action, Some(ReadinessAction::Play));
     }
+    // Hatari now has a builder (#753, catalogue-verified Atari ST only): a
+    // candidate it declines (no tosec-st identity) is still never Play, but
+    // is not described as having no builder at all.
+    let input = input(
+        "k",
+        vec![candidate("hatari", &rom, LaunchContainerKind::PlainFile)],
+    );
+    let mut summary = ready_summary(&input);
+    apply(&mut summary, &assess(&input));
+    assert_ne!(summary.status, ReadinessPresentationState::Ready);
+    assert!(!summary.headline.starts_with("No Play route for"));
+    assert_ne!(summary.primary_action, Some(ReadinessAction::Play));
+}
+
+/// Mesen and Snes9x have request builders now: a direct cartridge they
+/// accept is a Play route, and one they decline is told apart from "no
+/// route at all".
+#[test]
+fn mesen_and_snes9x_have_builders_and_decline_with_their_own_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("game.nes");
+    std::fs::write(&rom, b"x").unwrap();
+    let mesen = input(
+        "k",
+        vec![candidate("mesen", &rom, LaunchContainerKind::PlainFile)],
+    );
+    assert_eq!(assess(&mesen), RouteVerdict::Constructible);
+    // Snes9x accepts only .sfc/.smc: declined, but not "no Play route".
+    let snes9x = input(
+        "k",
+        vec![candidate("snes9x", &rom, LaunchContainerKind::PlainFile)],
+    );
+    let mut summary = ready_summary(&snes9x);
+    apply(&mut summary, &assess(&snes9x));
+    assert_eq!(summary.status, ReadinessPresentationState::Blocked);
+    assert!(!summary.headline.starts_with("No Play route for"));
 }
 
 #[test]
@@ -244,19 +281,20 @@ fn repeated_frames_run_the_expensive_check_once_and_changes_rerun_it() {
 #[test]
 fn an_outdated_worker_response_is_discarded() {
     let dir = tempfile::tempdir().unwrap();
-    let rom = dir.path().join("game.nes");
+    let rom = dir.path().join("game.tzx");
     std::fs::write(&rom, b"x").unwrap();
     let a = input(
         "a",
-        vec![candidate("mesen", &rom, LaunchContainerKind::PlainFile)],
+        vec![candidate("fuse", &rom, LaunchContainerKind::PlainFile)],
     );
     let b = input(
         "b",
-        vec![candidate("mesen", &rom, LaunchContainerKind::PlainFile)],
+        vec![candidate("fuse", &rom, LaunchContainerKind::PlainFile)],
     );
     let mut cache =
         RouteCache::with_assessor(slow_by_key).with_revalidate(Duration::from_secs(3600));
     assert_eq!(cache.poll(1, &rom, &a, None), Answer::Pending);
+    // `fuse` has no request builder, so B reads as Refused.
     // Selection moves on before A's worker returns: B must never read as
     // A's (Constructible) answer.
     assert_eq!(cache.poll(1, &rom, &b, None), Answer::Pending);

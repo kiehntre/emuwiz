@@ -15,8 +15,8 @@ pub fn discovered_native_save_root() -> Option<PersistentStateRoot> {
     native_save_root_for(&native_user_scope())
 }
 
-fn native_user_scope() -> Result<Scope, String> {
-    discover_scope(native_user_profile())
+pub(super) fn native_user_scope() -> Result<Scope, String> {
+    discover_scope(native_user_profile(), None, false).map(|(scope, _)| scope)
 }
 
 fn native_user_profile() -> ProfileRef {
@@ -77,8 +77,27 @@ pub fn inventory_with_sram_origins(roots: &[PersistentStateRoot]) -> PersistentS
     if root.join("coordination-uncertain").exists() {
         result.warnings.push("SRAM coordination needs review after an unobserved session. New association capture is disabled.".into());
     }
+    // S4 migration: seeing the settings file as it is now is enough to
+    // upgrade every record made with exactly this file; no game is played.
+    // EmuWiz's own record only; best effort.
+    if let (Ok(store), Ok(scope)) = (store::Store::open(&root, false), scope.as_ref()) {
+        let _ = store.remember_settings(scope);
+    }
     match store::Store::open(&root, false).and_then(|s| s.receipts()) {
-        Ok(receipts) => project(&mut result, receipts, scope.as_ref().ok()),
+        Ok(receipts) => {
+            let put_back = PutBack::recorded();
+            project_with(&mut result, receipts, scope.as_ref().ok(), &put_back);
+            if let Ok(store) = store::Store::open(&root, false) {
+                match adopt::live(&store) {
+                    Ok(adopted) => {
+                        project_adopted(&mut result, adopted, scope.as_ref().ok(), &put_back)
+                    }
+                    Err(e) => result.warnings.push(format!(
+                        "Confirmed saves need review: {e}. No confirmation was applied."
+                    )),
+                }
+            }
+        }
         Err(e) => result.warnings.push(format!(
             "SRAM associations need review: {e}. No origin associations were applied."
         )),
@@ -95,7 +114,7 @@ pub fn inventory_with_sram_origins(roots: &[PersistentStateRoot]) -> PersistentS
     }
     result
 }
-fn context_current(ctx: &Context, scope: Option<&Scope>) -> Result<(), String> {
+pub(super) fn context_current(ctx: &Context, scope: Option<&Scope>) -> Result<(), String> {
     if scope != Some(&ctx.scope) {
         return Err("Selected RetroArch configuration/save scope changed or is unavailable".into());
     }
@@ -106,15 +125,86 @@ fn context_current(ctx: &Context, scope: Option<&Scope>) -> Result<(), String> {
     {
         return Err("Verified Gold cartridge evidence unavailable".into());
     }
-    current(&ctx.scope.configuration)?;
-    current(&ctx.cartridge)?;
+    // The settings file is covered by the scope comparison above: the same
+    // file saying the same about save provenance (S4), or, for a record
+    // without that value, exactly the same file.
+    current_game(ctx.game_file())?;
     current(&ctx.core)?;
     current(&ctx.executable)
 }
+/// Shows each save the person confirmed, on a record no session's origin
+/// already describes: "You confirmed…", never Associated, never a warning.
+/// A confirmation whose save or context is no longer as sealed is shown as
+/// that, and gives nothing.
+pub(super) fn project_adopted(
+    result: &mut PersistentStateInventory,
+    adopted: Vec<adopt::AdoptionRecord>,
+    scope: Option<&Scope>,
+    put_back: &PutBack,
+) {
+    for adoption in adopted {
+        let valid = context_current(&adoption.context, scope)
+            .and_then(|()| as_now(&adoption.artifact, put_back).map(|_| ()));
+        // As for an observed origin: an inventory record that says this
+        // file is another verified game's is a conflict, never answered by
+        // a confirmation.
+        let conflict = result
+            .records
+            .iter()
+            .filter(|r| r.path == adoption.artifact.path && r.emulator == StateEmulator::RetroArch)
+            .flat_map(|r| r.game_identity.iter())
+            .any(|e| {
+                e.kind == crate::game_identity::IdentityKind::LooseRomSha256
+                    && e.status == crate::game_identity::IdentityStatus::Verified
+                    && e.value
+                        .as_ref()
+                        .is_some_and(|v| v != &adoption.context.cartridge.sha256)
+            });
+        let valid = if conflict {
+            Err("Conflicting cartridge identity metadata".to_string())
+        } else {
+            valid
+        };
+        for record in result.records.iter_mut().filter(|r| {
+            r.path == adoption.artifact.path
+                && r.emulator == StateEmulator::RetroArch
+                && r.sram_origin
+                    .as_ref()
+                    .is_none_or(|o| o.state != OriginState::Associated && valid.is_ok())
+                && matches!(
+                    r.state_type,
+                    PersistentStateType::NativeSave | PersistentStateType::Unknown
+                )
+        }) {
+            let mut origin = adoption.origin();
+            if valid.is_err() {
+                origin.adopted = None;
+                origin.explanation = "You confirmed this save belongs to this game, but the save, the game, RetroArch, its core or its settings changed since. It is not tracked.".into();
+            }
+            if origin.adopted.is_some() {
+                // The lapsed record's warning is answered by the confirmation.
+                record.warnings.retain(|w| !w.starts_with(NEEDS_REVIEW));
+            }
+            record.sram_origin = Some(origin);
+        }
+    }
+}
+/// How a record's warning about an origin that is not current begins.
+pub(crate) const NEEDS_REVIEW: &str = "SRAM origin needs review: ";
+#[cfg(test)]
 pub(super) fn project(
     result: &mut PersistentStateInventory,
     receipts: Vec<Receipt>,
     scope: Option<&Scope>,
+) {
+    project_with(result, receipts, scope, &PutBack::default());
+}
+
+pub(super) fn project_with(
+    result: &mut PersistentStateInventory,
+    receipts: Vec<Receipt>,
+    scope: Option<&Scope>,
+    put_back: &PutBack,
 ) {
     let mut by_path: BTreeMap<PathBuf, Vec<SramOrigin>> = BTreeMap::new();
     for receipt in receipts {
@@ -132,11 +222,16 @@ pub(super) fn project(
                     return Err("Inconsistent capture receipt".into());
                 }
                 context_current(&origin.context, scope)?;
-                current(&origin.artifact)
+                // Put back by a restore or its Undo: the same save.
+                origin.artifact = as_now(&origin.artifact, put_back)?;
+                Ok(())
             })();
             if let Err(e) = valid {
+                // A withdrawn confirmation's own explanation is kept.
+                if origin.explanation != CONFIRMATION_WITHDRAWN {
+                    origin.explanation = e;
+                }
                 origin.state = OriginState::NeedsReview;
-                origin.explanation = e;
             }
             by_path
                 .entry(origin.artifact.path.clone())
@@ -148,7 +243,13 @@ pub(super) fn project(
         // Multiple successful refreshes of the same context are normal. Only
         // exact current evidence can associate; different claimed contexts
         // for this artifact are an ownership conflict, including old receipts.
-        let conflict = origins.iter().any(|o| o.context != origins[0].context);
+        // Records of the same game made under settings, a core or a
+        // RetroArch that changed since are that save's history: the ones
+        // no longer current are already NeedsReview, and never selected
+        // over a current one.
+        let conflict = origins
+            .iter()
+            .any(|o| o.context.cartridge.sha256 != origins[0].context.cartridge.sha256);
         let mut selected = origins
             .iter()
             .find(|o| o.state == OriginState::Associated)
@@ -215,7 +316,7 @@ pub(super) fn project(
             if origin.state == OriginState::NeedsReview {
                 record
                     .warnings
-                    .push(format!("SRAM origin needs review: {}", origin.explanation));
+                    .push(format!("{NEEDS_REVIEW}{}", origin.explanation));
             }
             record.sram_origin = Some(origin);
         }

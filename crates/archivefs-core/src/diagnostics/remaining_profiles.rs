@@ -237,15 +237,22 @@ pub fn discover_remaining_emulator_readiness() -> Vec<RemainingEmulatorReadiness
 /// setup: its absence is not a finding for everyone else.
 #[cfg(target_os = "linux")]
 fn atari800_readiness() -> Option<RemainingEmulatorReadiness> {
-    use crate::launch::atari800_setup::{Atari800Paths, Atari800Setup, load_setup, resolve_setup};
+    use crate::launch::atari800_setup::{
+        Atari800Paths, Atari800Setup, load_setup_with_evidence, resolve_setup,
+    };
     let paths = Atari800Paths::from_environment().ok()?;
-    let setup = load_setup(&paths.setup_file);
+    // Read-only: a diagnostic never runs the program to check its version.
+    let setup = load_setup_with_evidence(&paths);
     let resolved = setup
         .as_ref()
         .ok()
         .map(|setup| resolve_setup(setup, std::env::var_os("PATH").as_deref()));
     if let (Ok(setup), Some(resolved)) = (&setup, &resolved)
-        && *setup == Atari800Setup::default()
+        && (Atari800Setup {
+            version_check: None,
+            unchecked_use: None,
+            ..setup.clone()
+        }) == Atari800Setup::default()
         && resolved.discovered.is_empty()
     {
         return None;

@@ -3,7 +3,7 @@
 //! History, integrity and freshness come from
 //! `archivefs_core::save_snapshots::history`, computed by the worker. Creation
 //! uses the reviewed `create_snapshot` copy and is offered only when the
-//! emulator's closure is proven by a reviewed observer (PCSX2 and RetroArch).
+//! emulator's closure is proven by a reviewed observer (PCSX2, RetroArch and FS-UAE).
 //! Snapshots never write to a live save. Restore is offered only for
 //! single-file SRAM with verified cartridge association (see
 //! `single_file_restore`); other save types keep their own routes.
@@ -20,7 +20,9 @@ use crate::ui::{
 use archivefs_core::save_library::pre_cheat::is_pre_cheat;
 use archivefs_core::{
     game_identity::IdentityStatus,
-    persistent_state_inventory::{PersistentStateRecord, PersistentStateType, StateEmulator},
+    persistent_state_inventory::{
+        PersistentStateRecord, PersistentStateType, SAVE_STATE_VERSION_WARNING, StateEmulator,
+    },
     save_snapshots::{
         EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveRestoreConflict,
         SaveSnapshot, SaveSnapshotError, SaveSnapshotRequest,
@@ -139,17 +141,12 @@ pub(super) fn snapshot_target(
             );
         }
     };
-    // A Snes9x state slot carries only the general "states are version
-    // bound" warning; its restore stays compatibility Unknown (shown at the
-    // confirm), so that one warning does not block it.
-    let snes9x_slot = record.emulator == StateEmulator::Snes9x
-        && artifact_type == SaveArtifactType::SaveState
-        && archivefs_core::launch::snes9x_saves::is_state_slot(&record.path);
-    let blocking = record.warnings.iter().any(|warning| {
-        !(snes9x_slot
-            && warning == archivefs_core::persistent_state_inventory::SAVE_STATE_VERSION_WARNING)
+    // A state's version warning says what a state is; it is shown on the
+    // state and in its restore preview, and does not hide it.
+    let needs_review = record.warnings.iter().any(|warning| {
+        !(artifact_type == SaveArtifactType::SaveState && warning == SAVE_STATE_VERSION_WARNING)
     });
-    if blocking {
+    if needs_review {
         return Err(
             "This save location needs review first. Check the warnings in Advanced details.",
         );
@@ -307,7 +304,7 @@ pub(super) fn create(
         target.emulator,
         SaveSnapshotRequest {
         location,
-        game_identity: Some(target.game_identity.clone()),
+        game_identity: recorded_identity(target),
         platform: Some(target.platform.clone()),
         storage_root: root.to_path_buf(),
         available_space_bytes,
@@ -408,6 +405,29 @@ pub(super) fn pre_cheat_undo(
 
 /// The restore target for a backup taken before cheats: the place and game
 /// it was kept for, with its current owner unproved.
+/// The target for an existing RetroArch save state listed under `game` only
+/// by its file name (owner 2026-12-02). It carries NO game identity, so its
+/// backups record none: the file-name match stays a hint, kept only in the
+/// person's separate, correctable choices and recomputed from names. Such a
+/// backup can never reach the Verified tier (that needs a verified game key
+/// in the backup), so every restore of it is Try restore, with the
+/// unproved-owner confirm, a verified backup first and Undo.
+pub(super) fn filename_target(record: &PersistentStateRecord, game: &Game) -> SnapshotTarget {
+    SnapshotTarget {
+        location: save_location(record, SaveArtifactType::SaveState),
+        emulator: record.emulator,
+        game_identity: String::new(),
+        platform: game.platform.clone(),
+        owner_unproven: true,
+    }
+}
+
+/// The identity a snapshot of `target` records: none for a file-name match
+/// (see [`filename_target`]). The one place this is decided.
+pub(super) fn recorded_identity(target: &SnapshotTarget) -> Option<String> {
+    (!target.game_identity.is_empty()).then(|| target.game_identity.clone())
+}
+
 pub(super) fn backup_target(
     snapshot: &archivefs_core::save_snapshots::SaveSnapshot,
 ) -> SnapshotTarget {
@@ -451,7 +471,7 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
         ui.weak("Kept just before Play with cheats. The save has changed since, so it is not listed as this game's save above.");
     } else {
         ui.label(egui::RichText::new("Earlier saves EmuWiz kept").strong());
-        ui.weak("Kept before Play with cheats or before a save of yours replaced EmuWiz's. Each can be put back, with Undo.");
+        ui.weak("Snapshots of this game's save, and saves kept before Play with cheats or before a save of yours replaced EmuWiz's. The save may have changed since, so it is not listed above. Each can be put back, with Undo.");
     }
     use archivefs_core::save_library::pre_cheat::BackupMatch;
     let busy = app.saves_states.snapshots.history_job.is_some()
@@ -724,6 +744,9 @@ fn history_row(ui: &mut egui::Ui, entry: &SnapshotHistoryEntry, restore: Option<
             }
         });
         ui.label(freshness_label(entry.freshness));
+        if manifest.artifact_type == SaveArtifactType::SaveState {
+            ui.label(egui::RichText::new(STATE_NOTE).color(theme::warning(ui)));
+        }
         for conflict in &entry.compatibility_conflicts {
             ui.label(egui::RichText::new(conflict_label(conflict)).color(theme::warning(ui)));
         }
@@ -775,6 +798,10 @@ fn history_row(ui: &mut egui::Ui, entry: &SnapshotHistoryEntry, restore: Option<
     });
     clicked
 }
+
+/// Shown on every kept save state: it is never hidden, and restoring it is
+/// limited to the same emulator build.
+pub(super) const STATE_NOTE: &str = "Save state: it loads only in the emulator build (and core) that made it. It is kept whatever happens; Preview restore says whether it can go back now, and why not.";
 
 /// Shown on a snapshot EmuWiz kept before cheats were switched on.
 pub(super) const PRE_CHEAT_BADGE: &str = "Before cheats";

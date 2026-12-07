@@ -8306,8 +8306,9 @@ impl DatSourcesPageState {
                     if saved.platform != self.draft.get(&row.id).and_then(|e| e.platform.clone()) {
                         out.push(match &row.platform_display {
                             Some(platform) => format!(
-                                "'{}' will be treated as a {platform} catalogue.",
-                                row.display_name
+                                "'{}' will be treated as {a_platform} catalogue.",
+                                row.display_name,
+                                a_platform = archivefs_core::platform::with_article(platform)
                             ),
                             None => format!(
                                 "'{}' will no longer be tied to one platform.",
