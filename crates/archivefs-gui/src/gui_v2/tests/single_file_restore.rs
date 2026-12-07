@@ -693,6 +693,15 @@ fn undo_after_play_is_explained_cancellable_and_keeps_the_newer_progress() {
     // The game is played: the plain Undo is no longer offered, the explained
     // one is.
     std::fs::write(&world.save, b"PLAYED-AFTER-THE-RESTORE").unwrap();
+    // The page is still open on the restore it just did: its plain Undo and
+    // "restored" message give way to the explained Undo once the history is
+    // read again.
+    world.reload_history(&mut app);
+    let strings = shown(&context, &mut app);
+    assert!(has(&strings, "Undo last restore\u{2026}"), "{strings:?}");
+    assert!(!has(&strings, "Undo this restore"), "{strings:?}");
+    assert!(!has(&strings, "Save restored and verified"), "{strings:?}");
+    // And the same after a restart.
     let mut app = world.app(&context);
     let strings = shown(&context, &mut app);
     assert!(has(&strings, "Undo last restore\u{2026}"), "{strings:?}");

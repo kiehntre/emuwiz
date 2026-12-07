@@ -662,6 +662,20 @@ pub(super) fn show(
         }
     });
     if restorable {
+        // The game was played since the restore this page still shows as
+        // just done: its plain Undo would only refuse, so it and its
+        // "restored" message give way to the explained Undo.
+        if undoable.is_none()
+            && played_since.is_some()
+            && matches!(
+                &app.saves_states.single_file.flow,
+                super::single_file_restore::Flow::Done { target: done, undone: false, .. }
+                    if done.location.path == target.location.path
+            )
+        {
+            app.saves_states.single_file.flow = super::single_file_restore::Flow::Idle;
+            app.saves_states.single_file.feedback = None;
+        }
         let idle = matches!(
             app.saves_states.single_file.flow,
             super::single_file_restore::Flow::Idle
