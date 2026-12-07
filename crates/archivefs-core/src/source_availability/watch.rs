@@ -606,16 +606,21 @@ impl StorageWatch {
             Err(Refused::Checking) => return meanwhile(Held::Pending),
             Err(refused) => return refused.bounded(),
         };
-        self.state().working.insert(key.clone());
+        if !self.state().working.insert(key.clone()) {
+            return meanwhile(Held::Pending);
+        }
         let watch = self.clone();
         let job = move || {
             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compute(&key.1)));
             watch.0.jobs_run.fetch_add(1, Ordering::Relaxed);
             drop(permit);
-            watch.state().working.remove(&key);
+            // Held before the key stops counting as being worked on: in
+            // between, a caller would see neither and read the file again.
+            let done = key.clone();
             if let Ok(found) = found {
                 watch.remember(key, also, evidence, Arc::new(found));
             }
+            watch.state().working.remove(&done);
             watch.wake();
         };
         // A thread of its own: a read that never comes back must not take

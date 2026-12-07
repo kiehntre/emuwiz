@@ -209,7 +209,7 @@ const SET_WORDS: [&str; 14] = [
 
 /// Lowercase, single spaces, and no spaces beside brackets, so
 /// `Game (1990) (Pub)` and `Game (1990)(Pub)` compare equal.
-fn normalise(text: &str) -> String {
+pub(crate) fn normalise(text: &str) -> String {
     let joined = text
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -458,7 +458,28 @@ pub fn prove_single_disk<'a>(
     convention: CatalogueConvention,
 ) -> Result<StandaloneEvidence, AmigaAdfIdentityRefusal> {
     let adf_rom = rom_name.is_some_and(|name| name.to_ascii_lowercase().ends_with(".adf"));
-    if rom_count != 1 || !adf_rom {
+    prove_single_medium(
+        entry_name,
+        rom_count,
+        adf_rom,
+        catalogue_names,
+        convention == CatalogueConvention::TosecAmigaAdfGames,
+    )
+}
+
+/// The catalogue-only single-medium rules shared by every TOSEC whole-file
+/// identity (see also `crate::dat::tosec_disk_identity`): the entry must list
+/// exactly one ROM of the expected format (`rom_ok`), and completeness rests
+/// on an explicit `(Disk 1 of 1)` or, only when `tosec_single_medium` holds
+/// for the matched catalogue, on TOSEC's single-medium convention.
+pub(crate) fn prove_single_medium<'a>(
+    entry_name: &str,
+    rom_count: usize,
+    rom_ok: bool,
+    catalogue_names: impl IntoIterator<Item = &'a str>,
+    tosec_single_medium: bool,
+) -> Result<StandaloneEvidence, AmigaAdfIdentityRefusal> {
+    if rom_count != 1 || !rom_ok {
         return Err(AmigaAdfIdentityRefusal::NotSingleRom(rom_count));
     }
     if !balanced(entry_name) {
@@ -475,7 +496,7 @@ pub fn prove_single_disk<'a>(
         return Err(AmigaAdfIdentityRefusal::NotStandaloneGame(what));
     }
     if groups.is_empty() {
-        if convention != CatalogueConvention::TosecAmigaAdfGames {
+        if !tosec_single_medium {
             // No indicator and no convention: completeness unknown.
             return Err(AmigaAdfIdentityRefusal::CompletenessUnknown);
         }
