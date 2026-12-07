@@ -621,6 +621,37 @@ fn a_confirmed_set_keeps_its_id_through_rename_move_change_and_remove() {
     assert_ne!(keys[0], keys[1]);
 }
 
+/// Review #774: correcting the order of a confirmed set keeps its id, so its
+/// playlist and save keep their names; it replaces the earlier order.
+#[test]
+fn putting_a_confirmed_sets_discs_in_another_order_keeps_its_id() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = discs(root.path(), &["r1.chd", "r2.chd", "r3.chd"]);
+    let store = PlayerConfirmedStore::beside_database(&root.path().join("library.sqlite3"));
+    let first = PlayerConfirmedOrder::capture(&paths).unwrap();
+    let id = first.key();
+    store.confirm(first).unwrap();
+    let reordered = [paths[1].clone(), paths[0].clone(), paths[2].clone()];
+    store
+        .confirm(PlayerConfirmedOrder::capture(&reordered).unwrap())
+        .unwrap();
+    let saved = store.load().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].key(), id);
+    let order: Vec<&PathBuf> = saved[0].discs.iter().map(|disc| &disc.path).collect();
+    assert_eq!(order, reordered.iter().collect::<Vec<_>>());
+
+    // Reordered and one disc renamed at the same time: still the same set.
+    let renamed = root.path().join("Quest (Disc 3).chd");
+    fs::rename(&paths[2], &renamed).unwrap();
+    let again = [renamed, paths[0].clone(), paths[1].clone()];
+    store
+        .confirm(PlayerConfirmedOrder::capture(&again).unwrap())
+        .unwrap();
+    assert_eq!(store.load().unwrap()[0].key(), id);
+    assert_eq!(store.load().unwrap().len(), 1);
+}
+
 /// A confirmation written before ids existed keeps the id its paths gave
 /// it, and passes it on when its discs are renamed and confirmed again.
 #[test]

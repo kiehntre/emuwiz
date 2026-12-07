@@ -357,6 +357,19 @@ pub fn carry_over(
                 .join("; ")
         ));
     }
+    // The player chose while looking at `check.current`. The restore guard
+    // protects the target from here on; this refuses a playlist save that was
+    // written, changed or removed while the question was open.
+    let shown = check.current.as_ref().map(|save| save.sha256.as_str());
+    let present = fs::symlink_metadata(&check.target).is_ok();
+    let now = read_save(&check.target, "playlist save");
+    if now.as_ref().map(|save| save.sha256.as_str()) != shown || (shown.is_none() && present) {
+        return Err(
+            "The playlist save changed since the question was shown. Nothing was changed; \
+             press Play again to choose."
+                .into(),
+        );
+    }
     let options = SaveRestoreApplyOptions {
         backup_root: roots.backups.clone(),
         receipt_root: roots.receipts.clone(),

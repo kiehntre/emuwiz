@@ -211,19 +211,37 @@ impl PlayerConfirmedOrder {
             .collect()
     }
 
-    /// Whether `self` is `earlier` confirmed again: the same number of
-    /// discs, each the same size, and each either at the same path (a file
-    /// that changed in place) or, when it was renamed or moved, with the same
-    /// modification time while nothing is left at its old path. Reads only
-    /// file metadata.
+    /// Whether `self` is `earlier` confirmed again, in any order: the same
+    /// number of discs, each paired with a different earlier disc of the same
+    /// size that is either at the same path (a file that changed in place) or,
+    /// when it was renamed or moved, has the same modification time while
+    /// nothing is left at its old path. Putting the discs in another order
+    /// keeps the set's id. Reads only file metadata.
     fn continues(&self, earlier: &PlayerConfirmedOrder) -> bool {
-        self.discs.len() == earlier.discs.len()
-            && self.discs.iter().zip(&earlier.discs).all(|(now, then)| {
-                now.size == then.size
-                    && (now.path == then.path
-                        || (now.modified == then.modified
-                            && std::fs::symlink_metadata(&then.path).is_err()))
-            })
+        if self.discs.len() != earlier.discs.len() {
+            return false;
+        }
+        let mut paired = vec![false; earlier.discs.len()];
+        // Discs still at their own path first, so a moved disc of the same
+        // size cannot take the place of one that stayed put.
+        let mut unpaired = Vec::new();
+        for now in &self.discs {
+            match earlier.discs.iter().enumerate().position(|(index, then)| {
+                !paired[index] && now.size == then.size && now.path == then.path
+            }) {
+                Some(index) => paired[index] = true,
+                None => unpaired.push(now),
+            }
+        }
+        unpaired.into_iter().all(|now| {
+            let found = earlier.discs.iter().enumerate().position(|(index, then)| {
+                !paired[index]
+                    && now.size == then.size
+                    && now.modified == then.modified
+                    && std::fs::symlink_metadata(&then.path).is_err()
+            });
+            found.map(|index| paired[index] = true).is_some()
+        })
     }
 }
 

@@ -188,6 +188,60 @@ fn the_real_scan_carries_over_to_a_missing_playlist_save_only_when_retroarch_is_
     assert_eq!(fs::read(&check.target).unwrap(), b"progress on disc 1");
 }
 
+/// Review #774: the choice is bound to the playlist save shown with the
+/// question. A save written, changed or removed while it was open is never
+/// replaced; the player is asked again.
+#[test]
+fn a_playlist_save_that_changed_while_the_question_was_open_is_left_alone() {
+    // None shown, then one written before "Use this one".
+    let world = World::new();
+    world.save("Quest (Disc 1).srm", b"disc 1 progress");
+    let check = world.check(&[]);
+    assert!(check.current.is_none());
+    world.save("abc123.srm", b"written meanwhile");
+    let refused = carry_over(
+        &check,
+        &check.offered[0],
+        &world.roots(),
+        "quest",
+        &Closed,
+        100,
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(fs::read(&check.target).unwrap(), b"written meanwhile");
+
+    // One shown, then changed before "Use this one".
+    let world = World::new();
+    world.save("abc123.srm", b"playlist progress");
+    world.save("Quest (Disc 1).srm", b"disc 1 progress");
+    let check = world.check(&[]);
+    assert!(check.current.is_some());
+    world.save("abc123.srm", b"newer playlist progress");
+    let refused = carry_over(
+        &check,
+        &check.offered[0],
+        &world.roots(),
+        "quest",
+        &Closed,
+        100,
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(fs::read(&check.target).unwrap(), b"newer playlist progress");
+
+    // One shown, then removed: not silently recreated either.
+    fs::remove_file(&check.target).unwrap();
+    let refused = carry_over(
+        &check,
+        &check.offered[0],
+        &world.roots(),
+        "quest",
+        &Closed,
+        101,
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(!check.target.exists());
+}
+
 #[test]
 fn two_different_saves_are_both_offered_and_the_playlist_save_is_backed_up() {
     let world = World::new();

@@ -527,6 +527,7 @@ fn flatpak_command_plan(
                 platform_id: platform_id.to_string(),
                 core_library,
                 content_path,
+                staged_from: None,
             },
         }),
         blockers: Vec::new(),
