@@ -472,7 +472,7 @@ fn one_of_the_players_own_game_folders_is_never_listed_as_an_installation() {
 /// checked the same way before its file's count is changed here: it must
 /// not be able to plan a change to an installed game.
 const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
-    ("database.rs", 37),
+    ("database.rs", 38),
     ("database/amiga_adf_identity.rs", 1),
     ("database/attention.rs", 6),
     ("database/authority.rs", 3),
@@ -491,6 +491,7 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/preservation_fingerprint.rs", 4),
     ("database/reconciliation.rs", 1),
     ("database/restore.rs", 2),
+    ("database/tosec_disk_identity.rs", 1),
     ("lib.rs", 1),
 ];
 
