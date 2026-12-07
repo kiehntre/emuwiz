@@ -585,6 +585,53 @@ fn retrodeck_direct_undo_never_removes_what_its_preview_kept() {
     f.unchanged();
 }
 
+// Codex P2 on #779 (removal.rs sibling lists): a sibling system folder that is
+// a link to another folder was skipped, so its list (which ES-DE follows) was
+// never consulted and a link it names could be removed. It is now an
+// unchecked list: every link is kept, and the result says so.
+#[test]
+fn retrodeck_direct_undo_keeps_every_link_while_a_sibling_system_folder_is_a_link() {
+    let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
+    let out = f.apply().unwrap();
+    let id = out.transaction.transaction_id.clone();
+    let metadata = f.projection.es_de_publication.gamelist_path.clone();
+    let launcher = f.projection.games[0].launcher.destination_path.clone();
+    let gamelists = metadata.parent().and_then(Path::parent).unwrap();
+    // The real "snes" folder lives elsewhere and its list names the link.
+    let elsewhere = gamelists.parent().unwrap().join("elsewhere-snes");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(
+        elsewhere.join("gamelist.xml"),
+        format!(
+            "<gameList>\n<game><path>{}</path></game>\n</gameList>\n",
+            quick_xml::escape::escape(launcher.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&elsewhere, gamelists.join("snes")).unwrap();
+
+    let plan = restore_preview_with(&f.journal, &id, &DirectReader).unwrap();
+    assert!(plan.keep.contains(&launcher), "{}", plan.text);
+    let result = restore_with(
+        &f.journal,
+        &id,
+        &AtomicBool::new(false),
+        &DirectReader,
+        &plan.keep,
+    )
+    .unwrap();
+    assert_eq!(result.phase, Phase::Completed, "{:?}", result.detail);
+    assert!(
+        launcher.is_symlink(),
+        "a link a linked folder may name stays"
+    );
+
+    // Without the link a fresh Undo finishes: nothing else keeps it.
+    fs::remove_file(gamelists.join("snes")).unwrap();
+    let plan = restore_preview_with(&f.journal, &id, &DirectReader).unwrap();
+    assert!(plan.keep.is_empty(), "{}", plan.text);
+}
+
 // Owner 2026-12-04/05: another system's list can name this export's link by
 // an absolute path, so it is consulted even when the export's own list is
 // exactly as published. Listed there: the link stays. That list cut off
