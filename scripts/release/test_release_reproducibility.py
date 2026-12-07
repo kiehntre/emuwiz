@@ -97,6 +97,16 @@ class ReproducibilityTests(unittest.TestCase):
         self.assertEqual(archives[0].read_bytes(), archives[1].read_bytes())
         self.assertEqual(self.compare(*archives).returncode, 0)
 
+    def test_release_build_disables_thin_local_lto_and_keeps_symbols(self):
+        # Thin local LTO suffixes private symbols with ".llvm.<hash>" values that
+        # differ between identical-source builds (only .strtab changed, 2026-12-07).
+        script = (REPO / "scripts/build-release.sh").read_text()
+        self.assertIn("-Clto=off", script)
+        # Stripping would hide the instability but also blind the symbol-based
+        # Ouroboros executor-boundary check on shipped binaries.
+        for flag in ("-Cstrip=", "strip=symbols", "--strip-all"):
+            self.assertNotIn(flag, script)
+
     def test_non_reproducible_builds_still_record_the_host_kernel(self):
         original = fixtures.packager.platform.release
         fixtures.packager.platform.release = lambda: "6.8.0-test"

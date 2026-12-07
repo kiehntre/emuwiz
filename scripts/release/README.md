@@ -103,6 +103,13 @@ Rust flags are retained. This is necessary for embedded panic locations and
 real-rustc regression demonstrates different unremapped binaries and identical
 remapped binaries; the complete release comparison remains the final gate.
 
+The script also builds with `-Clto=off`. With rustc's default thin local LTO,
+LLVM renames promoted private symbols with a `.llvm.<number>` suffix that can
+differ between two builds of the same source, so the archives differed only in
+`.strtab` and the build-id derived from it (code and data identical). Without
+that renaming the comparison stays byte-for-byte, and symbol names remain in the
+shipped binaries for `scripts/check-ouroboros-executor-boundary.sh`.
+
 The existing packager is unchanged: sorted PAX tar members, fixed mtimes,
 zero uid/gid, empty owner/group names, 0755 directories/executables and 0644
 other files, xz preset 9. Long-name PAX records are preserved. Links/special
