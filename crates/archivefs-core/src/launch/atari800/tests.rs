@@ -516,6 +516,93 @@ fn malformed_and_truncated_atr_fail_soft() {
     }
 }
 
+/// A synthetic ATR envelope: header words only, zero sector bytes.
+fn atr_with(paragraphs: u32, sector: u16, data: usize) -> Vec<u8> {
+    let mut bytes = vec![0; 16 + data];
+    bytes[..2].copy_from_slice(&[0x96, 0x02]);
+    bytes[2..4].copy_from_slice(&(paragraphs as u16).to_le_bytes());
+    bytes[4..6].copy_from_slice(&sector.to_le_bytes());
+    bytes[6..8].copy_from_slice(&((paragraphs >> 16) as u16).to_le_bytes());
+    bytes
+}
+
+/// #753 acceptance: catalogue-verified ATRs stored without their unused tail
+/// sectors were refused. Shapes copied from the two refused disks (header
+/// words and file size only): Boulder Dash declares 0x0ad0 paragraphs (346
+/// sectors) in 22160 bytes, Star Raiders 0x0440 (136 sectors) in 8720 bytes.
+#[test]
+fn short_catalogued_atrs_and_every_floppy_layout_plan() {
+    let mut f = Fixture::new(Atari800MediaFormat::Atr);
+    for (paragraphs, sector, data) in [
+        (0x0ad0, 128, 22144),        // Boulder Dash (USA): 173 of 346 sectors
+        (0x0440, 128, 8704),         // Star Raiders (USA): 68 of 136 sectors
+        (5760, 128, 92160),          // single density, complete
+        (8320, 128, 133120),         // enhanced density, complete
+        (11496, 256, 183936),        // double density, 3 x 128 boot sectors
+        (11520, 256, 184320),        // double density, every sector 256
+        (11496, 256, 3 * 128 + 256), // logical layout cut after sector 4
+        (11496, 256, 2 * 128),       // logical layout cut inside the boot sectors
+        (11520, 256, 512),           // physical layout cut after sector 2
+        (23040, 256, 368640),        // double-sided double density: 1440 sectors
+    ] {
+        f.set_bytes(&atr_with(paragraphs, sector, data));
+        assert!(
+            plan_atari800(&f.profile, &f.media).is_ok(),
+            "{paragraphs:#x} paragraphs, {sector}-byte sectors, {data} bytes"
+        );
+    }
+}
+
+#[test]
+fn atr_envelope_refuses_inconsistent_or_oversized_headers() {
+    let mut f = Fixture::new(Atari800MediaFormat::Atr);
+    let mut bad_magic = atr_with(5760, 128, 92160);
+    bad_magic[1] = 0x03;
+    for (bytes, why) in [
+        (bad_magic, "wrong magic"),
+        (atr_with(5760, 512, 92160), "sector size 512"),
+        (atr_with(5760, 0, 92160), "sector size 0"),
+        (
+            atr_with(0x0440, 128, 17408 + 128),
+            "more data than declared",
+        ),
+        (atr_with(0x0440, 128, 8700), "ends inside a sector"),
+        (
+            atr_with(5761, 128, 92160),
+            "declared size not whole sectors",
+        ),
+        (
+            atr_with(11496, 256, 3 * 128 + 128),
+            "logical layout ends inside a sector",
+        ),
+        (
+            atr_with(11520, 256, 384),
+            "physical layout ends inside a sector",
+        ),
+        (
+            atr_with(8, 256, 128),
+            "logical layout shorter than its boot sectors",
+        ),
+        (atr_with(0x0440, 128, 0), "header only"),
+        (atr_with(0, 128, 0), "declares nothing"),
+        (atr_with(23056, 256, 512), "declares more than 1440 sectors"),
+        (
+            atr_with(0x0001_0000, 128, 1024),
+            "hard-disk scale (high paragraph word)",
+        ),
+    ] {
+        f.set_bytes(&bytes);
+        assert!(
+            matches!(
+                plan_atari800(&f.profile, &f.media),
+                Err(Atari800Error::UnsupportedMedia(_))
+            ),
+            "{why}"
+        );
+        assert_eq!(f.transactions(), 0, "{why}");
+    }
+}
+
 /// Owner instruction 2026-12-05 (linked launch, instruction 7): a linked
 /// disk works like an ordinary one, bound to the real file; a link that
 /// cannot be used is still refused.

@@ -21,6 +21,7 @@
 //! `main.rs`, so Part 2 does not need to move it.
 
 pub(crate) mod amiga_adf;
+pub(crate) mod amstrad_cpc;
 pub(crate) mod answers;
 pub(crate) mod archive_member;
 pub(crate) mod azahar_homebrew;
@@ -31,8 +32,10 @@ pub(crate) mod dosbox_folder;
 pub(crate) mod firmware_answers;
 pub(crate) mod flycast_gdi;
 pub(crate) mod hatari;
+pub(crate) mod hatari_dat;
 pub(crate) mod media_checks;
 pub(crate) mod mesen;
+pub(crate) mod native_program;
 pub(crate) mod prepared_media;
 pub(crate) mod profile_resolution;
 pub(crate) mod readiness_input;

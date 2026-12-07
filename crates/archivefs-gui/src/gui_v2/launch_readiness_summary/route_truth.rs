@@ -1,7 +1,7 @@
 //! Whether a Ready projection has a launch request that can actually be built.
 //!
 //! The projector reads the launch plan, which can say Ready for a candidate
-//! whose adapter has no Play route (Mesen, Snes9x, FBNeo, Fuse...) or whose
+//! whose adapter has no Play route (FBNeo, Fuse...) or whose
 //! request cannot be assembled (media the route does not accept). This module
 //! asks the one authority Play already uses,
 //! [`launch_readiness_page::gamer_play_action`], so no second compatibility
@@ -42,7 +42,7 @@ const WARNING_TOLERANT: [&str; 4] = ["azahar", "vita3k", "xroar", "shadps4"];
 
 /// Wording only: adapters with no request builder at all, as opposed to a
 /// builder that declined this game.
-const NO_BUILDER: [&str; 5] = ["mesen", "snes9x", "hatari", "fbneo", "fuse"];
+const NO_BUILDER: [&str; 2] = ["fbneo", "fuse"];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RouteVerdict {

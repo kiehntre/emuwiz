@@ -30,10 +30,18 @@ use crate::playing_library::PlayingLibraryPlan;
 mod matching;
 pub mod operation;
 mod preservation;
+mod removal;
 mod xml;
 pub use matching::MatchEvidence;
 pub use preservation::DestinationEvidence;
 use preservation::{PublicationLock, conflict, read_current};
+pub use removal::{
+    BoundedRead, DirectReader, EsDeGamelistReferences, EsDeGamelistRemoval, EsDePublicationRecord,
+    EsDePublishedEntry, EsDePublishedList, GAMELIST_READ_MAX, GameFileReader, ReadAsStorage,
+    apply_es_de_gamelist_removal, es_de_gamelist_references, es_de_profile_gamelists,
+    es_de_publication_record_path, plan_es_de_gamelist_removal, read_es_de_publication_record,
+    record_es_de_publication, sibling_gamelists, with_companions,
+};
 
 /// Bumped only if this record's on-disk shape changes incompatibly. An
 /// unrecognised version is treated as [`EsDePublicationError::RecoveryCorrupt`]

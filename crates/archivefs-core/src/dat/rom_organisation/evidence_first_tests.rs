@@ -78,6 +78,7 @@ fn preview(case: &Case, raw_sha1: &HashMap<PathBuf, String>) -> OrganisationPlan
             candidates: &case.candidates,
             generation: 1,
             unknown_folder: None,
+            preferred_folders: None,
             link_target_roots: None,
         },
         raw_sha1,

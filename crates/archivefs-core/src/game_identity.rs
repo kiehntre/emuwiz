@@ -304,6 +304,13 @@ pub enum IdentityKind {
     ThreeDsEncryption,
     ThreeDsClassification,
     ThreeDsPartition,
+    /// An exact whole-file SHA-256/SHA-1/MD5 match in a current, complete
+    /// TOSEC catalogue of exactly this platform's system that also proves a
+    /// single-medium release (`crate::dat::tosec_disk_identity`). The value
+    /// is the platform-scoped hash key (for example `tosec-st-sha1:<hex>`),
+    /// never a filename or title. Produced only by
+    /// [`GameIdentityReport::apply_tosec_disk_identity`].
+    TosecWholeFileMatch,
 }
 
 impl fmt::Display for IdentityKind {
@@ -350,6 +357,7 @@ impl fmt::Display for IdentityKind {
             Self::ThreeDsEncryption => "Nintendo 3DS encryption state",
             Self::ThreeDsClassification => "Nintendo 3DS title classification",
             Self::ThreeDsPartition => "Nintendo 3DS partition metadata",
+            Self::TosecWholeFileMatch => "TOSEC whole-file match",
         };
         f.write_str(value)
     }
@@ -415,6 +423,10 @@ pub enum IdentityPlatform {
     AtariLynx,
     AtariJaguar,
     AtariST,
+    /// Amstrad CPC disks and tapes. No structural identity exists for this
+    /// platform; a resolved identity comes only from an exact TOSEC
+    /// whole-file match ([`IdentityKind::TosecWholeFileMatch`]).
+    AmstradCpc,
     Arcade,
     Enterprise,
     Other,
@@ -523,6 +535,10 @@ impl IdentityPlatform {
             }
             "atari st" | "atarist" | "atari ste" | "atariste" | "atari tt" | "atarittu"
             | "atari falcon" | "atarifalcon" => Self::AtariST,
+            "amstrad cpc" | "amstradcpc" | "amstrad" | "cpc" | "amstrad cpc 464"
+            | "amstrad cpc 6128" | "amstradcpc464" | "amstradcpc6128" | "cpc464" | "cpc6128" => {
+                Self::AmstradCpc
+            }
             "arcade" | "mame" | "mame arcade" => Self::Arcade,
             "enterprise" | "enterprise 64" | "enterprise64" | "ep64" | "enterprise 128"
             | "enterprise128" | "ep128" => Self::Enterprise,
@@ -579,6 +595,7 @@ impl IdentityPlatform {
             Self::AtariLynx => "Atari Lynx",
             Self::AtariJaguar => "Atari Jaguar",
             Self::AtariST => "Atari ST",
+            Self::AmstradCpc => "Amstrad CPC",
             Self::Arcade => "Arcade",
             Self::Enterprise => "Enterprise 64/128",
             Self::Other => "Unsupported platform",
@@ -739,6 +756,48 @@ mod path_bytes_serde {
 }
 
 impl GameIdentityReport {
+    /// Records a DAT-verified Atari ST / Amstrad CPC identity on this report.
+    /// The only producer of [`IdentityKind::TosecWholeFileMatch`]: the value is
+    /// the identity's platform-scoped hash key, never a filename or title.
+    /// Refused (returns `false`, report unchanged) when the identity belongs
+    /// to another path or the report already names another platform.
+    pub fn apply_tosec_disk_identity(
+        &mut self,
+        path: &Path,
+        identity: &crate::dat::tosec_disk_identity::TosecDiskLaunchIdentity,
+    ) -> bool {
+        let platform = identity.platform.identity_platform();
+        if self.archive_path != path
+            || !(self.platform == platform || self.platform == IdentityPlatform::Other)
+        {
+            return false;
+        }
+        self.platform = platform;
+        self.evidence
+            .retain(|evidence| evidence.kind != IdentityKind::TosecWholeFileMatch);
+        self.evidence.push(IdentityEvidence {
+            kind: IdentityKind::TosecWholeFileMatch,
+            status: IdentityStatus::Verified,
+            value: Some(identity.game_key.clone()),
+            confidence: IdentityConfidence::ExactBytes,
+            provenance: IdentityProvenance {
+                archive_path: self.archive_path.clone(),
+                member_path: None,
+                member_index: None,
+                method: format!(
+                    "exact {} whole-file match in TOSEC catalogue {} ({})",
+                    identity.matched_algorithm, identity.source_id, identity.source_revision
+                ),
+            },
+            diagnostic: format!(
+                "TOSEC entry \"{}\" (display only): {}",
+                identity.entry_name,
+                identity.standalone.describe()
+            ),
+        });
+        true
+    }
+
     pub fn verified_value(&self, kind: IdentityKind) -> Option<&str> {
         self.evidence.iter().find_map(|evidence| {
             (evidence.kind == kind && evidence.status == IdentityStatus::Verified)
@@ -4686,6 +4745,7 @@ fn inspect_iso_source(
         | IdentityPlatform::AtariLynx
         | IdentityPlatform::AtariJaguar
         | IdentityPlatform::AtariST
+        | IdentityPlatform::AmstradCpc
         | IdentityPlatform::Arcade
         | IdentityPlatform::Enterprise
         | IdentityPlatform::Amiga
@@ -7698,7 +7758,9 @@ fn add_unavailable(report: &mut GameIdentityReport, status: IdentityStatus, diag
         | IdentityPlatform::Atari8Bit
         | IdentityPlatform::AtariLynx
         | IdentityPlatform::AtariJaguar => &[IdentityKind::LooseRomSha256],
-        IdentityPlatform::AtariST => &[],
+        IdentityPlatform::AtariST | IdentityPlatform::AmstradCpc => {
+            &[IdentityKind::TosecWholeFileMatch]
+        }
         IdentityPlatform::Arcade => &[IdentityKind::MameMachineName],
         IdentityPlatform::Enterprise => &[],
         IdentityPlatform::GameCube | IdentityPlatform::Wii => {
@@ -7940,6 +8002,7 @@ fn add_filename_candidate(report: &mut GameIdentityReport) {
         | IdentityPlatform::AtariLynx
         | IdentityPlatform::AtariJaguar
         | IdentityPlatform::AtariST
+        | IdentityPlatform::AmstradCpc
         | IdentityPlatform::Arcade
         | IdentityPlatform::Enterprise
         | IdentityPlatform::Amiga

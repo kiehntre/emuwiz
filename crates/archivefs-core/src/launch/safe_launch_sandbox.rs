@@ -1140,9 +1140,29 @@ impl PreparedSandbox {
     /// member is attached as a separate scratch argv token, refuses source argv,
     /// sets private cwd/config env and owns cleanup until the watched child exits.
     pub fn spawn(
+        self,
+        command: PreparedProcessCommand,
+    ) -> Result<SandboxedProcess, SafeLaunchSandboxError> {
+        self.spawn_with_environment(command, &[])
+    }
+
+    /// [`Self::spawn`], with `extra` set on the child after the sandbox's own
+    /// environment (an adapter's private `TMPDIR`, a preloaded system
+    /// library). The private `HOME` and `XDG_*` folders cannot be replaced.
+    pub fn spawn_with_environment(
         mut self,
         mut command: PreparedProcessCommand,
+        extra: &[(OsString, OsString)],
     ) -> Result<SandboxedProcess, SafeLaunchSandboxError> {
+        if extra.iter().any(|(key, _)| {
+            ISOLATING_VARIABLES
+                .iter()
+                .any(|isolating| key.as_os_str() == OsStr::new(isolating))
+        }) {
+            return Err(SafeLaunchSandboxError::ConfigIsolationFailed {
+                reason: "the private HOME and XDG folders cannot be replaced",
+            });
+        }
         self.revalidate()?;
         let config = self.config_arguments();
         // The validated scratch config is the only way a config-referenced
@@ -1208,7 +1228,8 @@ impl PreparedSandbox {
             });
         }
         command.working_directory = Some(self.workspace_path().to_owned());
-        let environment = self.environment();
+        let mut environment = self.environment();
+        environment.extend(extra.iter().cloned());
         let inherited_lease = self
             .workspace
             .as_ref()
@@ -1288,6 +1309,16 @@ impl Drop for PreparedSandbox {
         }
     }
 }
+
+/// What [`PreparedSandbox::spawn_with_environment`] never lets an adapter
+/// replace.
+const ISOLATING_VARIABLES: [&str; 5] = [
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanupOutcome {

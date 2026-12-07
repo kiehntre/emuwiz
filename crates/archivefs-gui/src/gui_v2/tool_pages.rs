@@ -139,6 +139,7 @@ impl App {
                 let upgrading = state.upgrading();
                 let scan_job = super::scan_history::session_scan_job(&self.activity, self.scan_job);
                 super::scan_history::show(ui, &mut self.tools.scan_history, scan_job, upgrading);
+                ui.horizontal_wrapped(|ui| self.show_scan_pause(ui, false));
                 // Kept until no other load is in flight, so the reload is not lost.
                 if self.load_job.is_none()
                     && std::mem::take(&mut self.tools.database.library_changed)

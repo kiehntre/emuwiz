@@ -21,7 +21,8 @@ use crate::save_snapshots::history::{
     list_snapshots, nearest_existing_directory, restore_quiescence,
 };
 use crate::save_snapshots::single_file_guard::{
-    GuardedRestore, GuardedUndo, restore_single_file_guarded, undo_single_file_guarded,
+    GuardedRestore, GuardedUndo, restore_single_file_guarded, restore_state_guarded,
+    undo_single_file_guarded,
 };
 use crate::save_snapshots::tree_restore::safety::{
     FilesystemSpace, QuiescenceProvider, RestoreSpaceProvider,
@@ -29,8 +30,8 @@ use crate::save_snapshots::tree_restore::safety::{
 use crate::save_snapshots::{
     EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveRestoreApplyOptions,
     SaveRestoreError, SaveRestorePreflight, SaveRestoreReceipt, SaveSnapshot, SaveSnapshotError,
-    SaveSnapshotRequest, SaveTargetBinding, build_single_file_restore_preflight,
-    default_single_file_restore_roots,
+    SaveSnapshotRequest, SaveTargetBinding, StateRestoreGate, build_single_file_restore_preflight,
+    build_state_restore_preflight, default_single_file_restore_roots,
 };
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -342,6 +343,17 @@ pub fn backups_for_catalogued_game(
                 .then_some((snapshot, BackupMatch::ByFileName))
         })
         .chain(kept_by_choice)
+        .chain(
+            // Ordinary snapshots of a RetroArch battery save, found by the
+            // game recorded when each was taken. A save rewritten since by
+            // something EmuWiz did not observe is no longer listed as this
+            // game's, and its history must not vanish with it. Verified
+            // key only: never by file name.
+            retroarch_ordinary_sram(root)
+                .into_iter()
+                .filter(verified)
+                .map(|snapshot| (snapshot, BackupMatch::Verified)),
+        )
         .collect();
     found.sort_by(|a, b| {
         b.0.manifest
@@ -367,6 +379,22 @@ fn snes9x_save_choice_sram(root: &Path) -> Vec<SaveSnapshot> {
                     .emulator
                     .as_deref()
                     .is_some_and(|e| e.eq_ignore_ascii_case(StateEmulator::Snes9x.as_str()))
+                && crate::save_snapshots::verify_snapshot(snapshot).is_ok()
+        })
+        .collect()
+}
+
+/// Every verified ordinary (not pre-cheat) snapshot of one RetroArch battery
+/// save file.
+fn retroarch_ordinary_sram(root: &Path) -> Vec<SaveSnapshot> {
+    list_snapshots(root)
+        .snapshots
+        .into_iter()
+        .filter(|snapshot| {
+            !is_pre_cheat(snapshot)
+                && snapshot.manifest.artifact_type == SaveArtifactType::Sram
+                && snapshot.manifest.emulator.as_deref() == Some(StateEmulator::RetroArch.as_str())
+                && snapshot.manifest.artifacts.len() == 1
                 && crate::save_snapshots::verify_snapshot(snapshot).is_ok()
         })
         .collect()
@@ -431,6 +459,56 @@ pub fn protect(
     guard: &Guard,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Protection, String> {
+    protect_as(
+        PREFIX,
+        emulator,
+        location,
+        game_identity,
+        platform,
+        root,
+        guard,
+        observer,
+    )
+}
+
+/// How the id of a backup taken before a save is confirmed as a game's
+/// begins (`sram_provenance::adopt`). It is not a before-cheats backup and
+/// is never listed or reused as one.
+pub const BEFORE_TRACKING_PREFIX: &str = "before-tracking-";
+
+/// [`protect`], for the backup taken before a save is confirmed as a game's:
+/// the same checks and the same verified copy, under its own kind of id.
+pub fn protect_before_tracking(
+    emulator: StateEmulator,
+    location: &SaveLocation,
+    game_identity: &str,
+    root: &Path,
+    guard: &Guard,
+    observer: &dyn QuiescenceProvider,
+) -> Result<Protection, String> {
+    protect_as(
+        BEFORE_TRACKING_PREFIX,
+        emulator,
+        location,
+        game_identity,
+        None,
+        root,
+        guard,
+        observer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn protect_as(
+    prefix: &str,
+    emulator: StateEmulator,
+    location: &SaveLocation,
+    game_identity: &str,
+    platform: Option<String>,
+    root: &Path,
+    guard: &Guard,
+    observer: &dyn QuiescenceProvider,
+) -> Result<Protection, String> {
     // Decided from the mount table before the save itself is touched.
     let place = guard.place(&location.path);
     if place.absent && !place.through_link && place.storage != Storage::Remote {
@@ -438,7 +516,7 @@ pub fn protect(
     }
     guard.require_whole(&location.path)?;
     guard.require_local_destination(root)?;
-    if let Some(newest) = newest_entry(root, location, game_identity)
+    if let Some(newest) = newest_entry_of(prefix, root, location, game_identity)
         && newest.freshness == SnapshotFreshness::MatchesCurrentSave
     {
         // Only the copy is skipped: the emulator must be proved closed now,
@@ -471,7 +549,7 @@ pub fn protect(
             platform: platform.clone(),
             storage_root: root.to_path_buf(),
             available_space_bytes,
-            snapshot_id: Some(format!("{PREFIX}{now}-{n}")),
+            snapshot_id: Some(format!("{prefix}{now}-{n}")),
             now_unix_seconds: Some(now),
             // Decided by the observer, under a kernel lease where possible.
             emulator_use: EmulatorUseStatus::Unknown,
@@ -505,24 +583,41 @@ fn newest_entry(
     location: &SaveLocation,
     game_identity: &str,
 ) -> Option<SnapshotHistoryEntry> {
+    newest_entry_of(PREFIX, root, location, game_identity)
+}
+
+fn newest_entry_of(
+    prefix: &str,
+    root: &Path,
+    location: &SaveLocation,
+    game_identity: &str,
+) -> Option<SnapshotHistoryEntry> {
     let listing = list_snapshots(root);
     history_for_location(&listing, location, game_identity)
         .into_iter()
         // Verified, and made for this same emulator and profile: one the Saves
         // page would offer to restore. An older profile's snapshot of the
         // same file is never reused or offered.
-        .find(|entry| is_pre_cheat(&entry.snapshot) && entry.compatible())
+        .find(|entry| entry.snapshot.manifest.snapshot_id.starts_with(prefix) && entry.compatible())
 }
 
-/// The preview a restore of `entry` needs, observed now.
+/// The preview a restore of `entry` needs, observed now. A save state needs
+/// `state`, its gate decided now (`state_origin::gate_now`); without one, or
+/// when the gate does not allow it, the preview refuses and says why.
 pub fn preview(
     entry: &SnapshotHistoryEntry,
     emulator: StateEmulator,
     observer: &dyn QuiescenceProvider,
+    state: Option<&StateRestoreGate>,
 ) -> SaveRestorePreflight {
     let binding = SaveTargetBinding::from_snapshot(&entry.snapshot);
     let quiescence = restore_quiescence(emulator, &binding.target_path, observer);
-    build_single_file_restore_preflight(&entry.snapshot, &binding, quiescence)
+    match state {
+        Some(gate) if entry.snapshot.manifest.artifact_type == SaveArtifactType::SaveState => {
+            build_state_restore_preflight(&entry.snapshot, &binding, quiescence, gate)
+        }
+        _ => build_single_file_restore_preflight(&entry.snapshot, &binding, quiescence),
+    }
 }
 
 /// Why a restore of `entry` would be refused now, in words; `None` when it
@@ -531,8 +626,9 @@ pub fn restore_refusal(
     entry: &SnapshotHistoryEntry,
     emulator: StateEmulator,
     observer: &dyn QuiescenceProvider,
+    state: Option<&StateRestoreGate>,
 ) -> Option<String> {
-    preview(entry, emulator, observer)
+    preview(entry, emulator, observer, state)
         .refusals
         .first()
         .map(ToString::to_string)
@@ -546,9 +642,24 @@ pub fn restore(
     confirmed: &SaveRestorePreflight,
     emulator: StateEmulator,
     observer: &dyn QuiescenceProvider,
+    state: Option<&StateRestoreGate>,
     options: &SaveRestoreApplyOptions,
 ) -> Result<GuardedRestore, SaveRestoreError> {
-    restore_single_file_guarded(&entry.snapshot, confirmed, emulator, observer, options)
+    match state {
+        // Decided again by the caller now: a build changed since the preview
+        // refuses.
+        Some(gate) if entry.snapshot.manifest.artifact_type == SaveArtifactType::SaveState => {
+            restore_state_guarded(
+                &entry.snapshot,
+                confirmed,
+                gate,
+                emulator,
+                observer,
+                options,
+            )
+        }
+        _ => restore_single_file_guarded(&entry.snapshot, confirmed, emulator, observer, options),
+    }
 }
 
 /// Where the Saves page keeps restore backups and receipts, so a pre-cheat
