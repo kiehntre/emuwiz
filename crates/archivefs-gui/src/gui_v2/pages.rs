@@ -681,9 +681,11 @@ impl App {
                     // strip follows the page rather than preceding it.
                     // Organisation's one primary action must not sit under a
                     // multi-line strip on a short window; the strip follows it.
+                    // Museum's title cards need that height for their buttons.
                     let guidance_last =
                         matches!(route, Route::Section(Section::Settings | Section::Build))
-                            || (matches!(route, Route::Game(_)) && short_window(ui.ctx()));
+                            || (matches!(route, Route::Game(_) | Route::Section(Section::Museum))
+                                && short_window(ui.ctx()));
                     if !guidance_last && let Some(guidance) = pinned_guidance.clone() {
                         super::guidance::show(ui, &mut self.guidance, guidance);
                         ui.add_space(theme::SPACE_SM);
@@ -2051,9 +2053,14 @@ impl App {
             / columns as f32)
             .max(160.0);
         let rows = games.len().div_ceil(columns);
+        // The grid has whatever height the page above it leaves. A card that
+        // is taller than that hides its Details and Play buttons below the
+        // grid's edge, so the cover is sized to keep a whole card in view.
+        let cover_height = super::museum_card::cover_height(ui, ui.available_height());
+        let row_height = cover_height + super::museum_card::height_around_cover(ui);
         egui::ScrollArea::vertical()
             .id_salt(("v2_museum_titles", &selected_platform))
-            .show_rows(ui, 300.0, rows, |ui, visible| {
+            .show_rows(ui, row_height, rows, |ui, visible| {
                 for row in visible {
                     ui.horizontal(|ui| {
                         for column in 0..columns {
@@ -2064,37 +2071,35 @@ impl App {
                                 continue;
                             };
                             ui.push_id(("museum-game", game.archive.id), |ui| {
-                                egui::Frame::group(ui.style()).show(ui, |ui| {
-                                    ui.set_width(card_width);
-                                    self.picture(
-                                        ui,
-                                        game,
-                                        Kind::Cover,
-                                        egui::vec2(card_width, 180.0),
-                                    );
-                                    ui.strong(&game.title);
-                                    let status = game.status();
-                                    let short_status =
-                                        if status.starts_with("Platform recognised ·") {
-                                            "Platform recognised"
-                                        } else {
-                                            status
-                                        };
-                                    ui.label(short_status).on_hover_text(status);
-                                    ui.horizontal(|ui| {
-                                        if ui.button("Details").clicked() {
-                                            self.go(Route::Game(game.archive.id));
-                                        }
-                                        if !game.is_preservation_only()
-                                            && ui.button("Play").clicked()
-                                        {
-                                            self.go(Route::Task {
-                                                section: Section::Launch,
-                                                game: game.archive.id,
-                                            });
-                                        }
-                                    });
-                                });
+                                let status = game.status();
+                                let click = super::museum_card::show(
+                                    ui,
+                                    card_width,
+                                    &game.title,
+                                    status,
+                                    !game.is_preservation_only(),
+                                    cover_height < super::museum_card::COVER_HEIGHT,
+                                    |ui| {
+                                        self.picture(
+                                            ui,
+                                            game,
+                                            Kind::Cover,
+                                            egui::vec2(card_width, cover_height),
+                                        );
+                                    },
+                                );
+                                match click {
+                                    Some(super::museum_card::Click::Details) => {
+                                        self.go(Route::Game(game.archive.id));
+                                    }
+                                    Some(super::museum_card::Click::Play) => {
+                                        self.go(Route::Task {
+                                            section: Section::Launch,
+                                            game: game.archive.id,
+                                        });
+                                    }
+                                    None => {}
+                                }
                             });
                             if column + 1 < columns {
                                 ui.add_space(16.0);
@@ -4404,6 +4409,7 @@ impl App {
         });
         self.setup_portability.render(ui);
         self.amiga_hdf_storage.render(ui);
+        super::amiga_display::settings(self, ui);
         super::kept_copies::settings(self, ui);
         super::play_history_settings::show(ui, &mut self.play_history);
         ui.label("Readable text and a permanent sidebar are on by default. The library view and current location are remembered separately from the legacy interface.");

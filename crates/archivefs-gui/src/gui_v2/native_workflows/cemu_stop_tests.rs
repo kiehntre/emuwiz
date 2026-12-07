@@ -5,7 +5,7 @@ use archivefs_core::launch::{
     cemu_execution::spawn_cemu,
 };
 
-fn frame(
+pub(super) fn frame(
     ctx: &egui::Context,
     workflows: &mut NativeWorkflows,
     path: &Path,
@@ -28,7 +28,7 @@ fn frame(
     )
 }
 
-fn visible_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+pub(super) fn visible_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
     fn visit(shape: &egui::Shape, clip: egui::Rect, label: &str) -> Option<egui::Pos2> {
         match shape {
             egui::Shape::Text(t) if t.galley.text() == label => {
@@ -47,7 +47,7 @@ fn visible_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
         .unwrap_or_else(|| panic!("{label} not visible at 1024x600"))
 }
 
-fn click(
+pub(super) fn click(
     ctx: &egui::Context,
     workflows: &mut NativeWorkflows,
     path: &Path,

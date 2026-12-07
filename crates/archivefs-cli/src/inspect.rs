@@ -292,9 +292,8 @@ fn category(kind: IdentityKind) -> &'static str {
         AmigaWHDLoad | Ps1Serial | Ps2Serial | PspDiscId | Ps3TitleId | Ps4TitleId
         | Ps4ContentId | SaturnProductNumber | DreamcastProductCode | SegaCdProductCode
         | Pcsx2ExecutableCrc | DolphinGameId | MameMachineName | XbeTitleId | XexTitleId
-        | XexMediaId | ScummVmGameId | ThreeDoDiscId | ThreeDsTitleId | ThreeDsProductCode => {
-            "identity"
-        }
+        | XexMediaId | ScummVmGameId | ThreeDoDiscId | ThreeDsTitleId | ThreeDsProductCode
+        | TosecWholeFileMatch => "identity",
         LooseRomSha256 | LooseRomCanonicalSha256 | PcfxDiscHash => "checksum",
         DolphinRevision
         | DolphinDiscNumber

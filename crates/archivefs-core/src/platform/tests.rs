@@ -3462,3 +3462,70 @@ fn a_c16_tape_header_names_the_c16_and_contradicts_a_c64_folder() {
         report.candidates
     );
 }
+
+/// #753 acceptance at 3e641d7c read "a Amstrad CPC game". Every registry id
+/// and display name is listed here with its article, so a new system is read
+/// aloud once before it ships.
+#[test]
+fn every_system_name_takes_the_article_it_is_spoken_with() {
+    let an = [
+        "Acorn Archimedes",
+        "Acorn Electron",
+        "Amiga",
+        "Amiga CD32",
+        "AmigaCD32",
+        "Amstrad CPC",
+        "Amstrad GX4000",
+        "AmstradGX4000",
+        "Apple II",
+        "Apple Macintosh",
+        "Arcade",
+        "Atari 2600",
+        "Atari 5200",
+        "Atari 7800",
+        "Atari 8-bit",
+        "Atari Jaguar",
+        "Atari Lynx",
+        "Atari ST",
+        "Atari2600",
+        "Atari5200",
+        "Atari7800",
+        "AtariST",
+        "Enterprise",
+        "Enterprise 64/128",
+        "FM Towns",
+        "Intellivision",
+        "MS-DOS",
+        "MSX",
+        "MSX2",
+        "N64",
+        "NEC PC-8801",
+        "NEC PC-98",
+        "NEC PC-9801",
+        "NES",
+        "Oric",
+        "Xbox",
+        "Xbox360",
+    ];
+    let mut seen = Vec::new();
+    for platform in PLATFORMS {
+        for name in [platform.id, platform.display_name] {
+            let said = with_article(name);
+            let expected = if an.contains(&name) { "an" } else { "a" };
+            assert_eq!(said, format!("{expected} {name}"));
+            if expected == "an" && !seen.contains(&name) {
+                seen.push(name);
+            }
+        }
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, an, "a name listed here is no longer in the registry");
+    assert_eq!(with_article("Amstrad CPC"), "an Amstrad CPC");
+    assert_eq!(with_article("Sega Saturn"), "a Sega Saturn");
+    assert_eq!(
+        with_article("Super Nintendo Entertainment System"),
+        "a Super Nintendo Entertainment System"
+    );
+    assert_eq!(with_article("SNES"), "a SNES");
+    assert_eq!(with_article("MAME"), "a MAME");
+}

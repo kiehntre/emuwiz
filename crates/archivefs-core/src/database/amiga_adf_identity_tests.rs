@@ -749,3 +749,7 @@ fn a_persisted_filename_only_result_is_not_silence() {
         assert_eq!(refusal, R::NoCurrentMatch);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "amiga_adf_identity_amiberry_tests.rs"]
+mod amiberry;

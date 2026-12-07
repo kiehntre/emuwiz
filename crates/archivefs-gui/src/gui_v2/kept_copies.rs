@@ -761,14 +761,14 @@ fn one_copy(ui: &mut egui::Ui, copy: &KeptCopy, busy: bool) -> Option<(&'static 
     if let Some(problem) = &copy.last.problem {
         ui.colored_label(theme::warning(ui), problem);
     }
-    let blocked = match copy.in_use {
-        EmulatorQuiescence::Closed => None,
-        EmulatorQuiescence::Running => Some("Close the emulator first."),
-        EmulatorQuiescence::CardInUse => Some("A program has this copy open. Close it first."),
-        EmulatorQuiescence::Unknown => {
-            Some("EmuWiz cannot tell whether the emulator is closed, so nothing is copied.")
-        }
-    };
+    // Which emulator is in the way and why, as the check itself found it.
+    let blocked =
+        match copy.in_use {
+            EmulatorQuiescence::Closed => None,
+            _ => Some(copy.in_use_why.as_deref().unwrap_or(
+                "EmuWiz cannot tell whether the emulator is closed, so nothing is copied.",
+            )),
+        };
     if let Some(reason) = blocked {
         ui.colored_label(theme::warning(ui), reason);
     }

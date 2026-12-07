@@ -2,7 +2,7 @@ use super::*;
 use crate::memory_card_inventory::restore_guard::ProcScanQuiescence;
 use crate::save_library::storage::Mounts;
 use crate::save_snapshots::{
-    SaveArtifactType, SaveProvenance, SaveRestoreRefusal, create_snapshot,
+    SaveArtifactType, SaveProvenance, SaveRestoreRefusal, StateCompatibility, create_snapshot,
     list_single_file_restore_receipts,
 };
 use std::fs;
@@ -211,10 +211,10 @@ fn restore_pre_cheat_save_puts_it_back_and_undo_returns_the_later_one() {
     fs::write(&w.save, b"cheated progress").unwrap();
     let entry = newest(&w.root, &sram(&w), GAME).unwrap();
     assert_eq!(
-        restore_refusal(&entry, StateEmulator::RetroArch, &observer),
+        restore_refusal(&entry, StateEmulator::RetroArch, &observer, None),
         None
     );
-    let confirmed = preview(&entry, StateEmulator::RetroArch, &observer);
+    let confirmed = preview(&entry, StateEmulator::RetroArch, &observer, None);
     let options = SaveRestoreApplyOptions {
         backup_root: w.dir.path().join("restore-backups"),
         receipt_root: w.dir.path().join("restore-receipts"),
@@ -225,6 +225,7 @@ fn restore_pre_cheat_save_puts_it_back_and_undo_returns_the_later_one() {
         &confirmed,
         StateEmulator::RetroArch,
         &observer,
+        None,
         &options,
     )
     .unwrap();
@@ -247,27 +248,105 @@ fn a_restore_is_refused_with_a_reason_while_retroarch_runs() {
         "running",
         &[("12", "retroarch", b"/usr/bin/retroarch\0")],
     );
-    let why = restore_refusal(&entry, StateEmulator::RetroArch, &running).unwrap();
+    let why = restore_refusal(&entry, StateEmulator::RetroArch, &running, None).unwrap();
     assert_eq!(why, SaveRestoreRefusal::EmulatorRunning.to_string());
     assert_eq!(fs::read(&w.save).unwrap(), b"cheated progress");
 }
 
-#[test]
-fn a_save_state_is_kept_but_its_restore_is_refused_by_the_guard() {
+fn gate(compatibility: StateCompatibility, try_unknown: bool) -> StateRestoreGate {
+    StateRestoreGate {
+        compatibility,
+        try_unknown,
+    }
+}
+
+fn state_world() -> (World, SaveLocation) {
     let w = world();
     let state = w.save.with_file_name("game.state1");
     fs::write(&state, b"state before cheats").unwrap();
     let at = location(&state, SaveArtifactType::SaveState);
+    (w, at)
+}
+
+fn options(w: &World) -> SaveRestoreApplyOptions {
+    SaveRestoreApplyOptions {
+        backup_root: w.dir.path().join("restore-backups"),
+        receipt_root: w.dir.path().join("restore-receipts"),
+        now_unix_seconds: 600,
+    }
+}
+
+#[test]
+fn a_verified_state_goes_back_and_undo_returns_the_later_one() {
+    let (w, at) = state_world();
     let observer = closed(&w);
-    assert!(matches!(
-        protect_now(&w, &at, &observer).unwrap(),
-        Protection::Made(_)
-    ));
+    protect_now(&w, &at, &observer).unwrap();
+    fs::write(&at.path, b"state after cheats").unwrap();
     let entry = newest(&w.root, &at, GAME).unwrap();
-    assert_eq!(
-        restore_refusal(&entry, StateEmulator::RetroArch, &observer),
-        Some(SaveRestoreRefusal::SaveStateRestoreNotSupported.to_string())
-    );
+    let verified = gate(StateCompatibility::Verified, false);
+    let r = StateEmulator::RetroArch;
+    assert_eq!(restore_refusal(&entry, r, &observer, Some(&verified)), None);
+    let confirmed = preview(&entry, r, &observer, Some(&verified));
+    let done = restore(
+        &entry,
+        &confirmed,
+        r,
+        &observer,
+        Some(&verified),
+        &options(&w),
+    )
+    .unwrap();
+    assert!(!done.opened_during_restore);
+    assert_eq!(fs::read(&at.path).unwrap(), b"state before cheats");
+    // Its Undo is listed with the others and returns the later state.
+    let o = options(&w);
+    let receipts = list_single_file_restore_receipts(&o.receipt_root, &o.backup_root);
+    assert_eq!(receipts.len(), 1);
+    undo(&receipts[0], r, &observer).unwrap();
+    assert_eq!(fs::read(&at.path).unwrap(), b"state after cheats");
+}
+
+#[test]
+fn an_unknown_state_needs_try_restore_and_an_incompatible_or_ungated_one_is_never_written() {
+    let (w, at) = state_world();
+    let observer = closed(&w);
+    protect_now(&w, &at, &observer).unwrap();
+    fs::write(&at.path, b"state after cheats").unwrap();
+    let entry = newest(&w.root, &at, GAME).unwrap();
+    let r = StateEmulator::RetroArch;
+    let unknown = || StateCompatibility::Unknown("no record".into());
+    let tried = gate(unknown(), true);
+    // A preview confirmed with Try restore, applied with a gate decided again.
+    let good = preview(&entry, r, &observer, Some(&tried));
+    assert!(good.ready(), "{:?}", good.refusals);
+    for (state, says) in [
+        (Some(gate(unknown(), false)), "Try restore"),
+        (
+            Some(gate(
+                StateCompatibility::Incompatible("another core".into()),
+                true,
+            )),
+            "another core",
+        ),
+        (None, "compatibility checks"),
+    ] {
+        let why = restore_refusal(&entry, r, &observer, state.as_ref()).unwrap();
+        assert!(why.contains(says), "{why}");
+        let refused = restore(&entry, &good, r, &observer, state.as_ref(), &options(&w));
+        assert!(
+            matches!(refused, Err(SaveRestoreError::Refused(_))),
+            "{refused:?}"
+        );
+        assert_eq!(fs::read(&at.path).unwrap(), b"state after cheats");
+        assert!(!options(&w).backup_root.exists());
+    }
+    // Try restore itself: backed up first, put back, and undoable.
+    restore(&entry, &good, r, &observer, Some(&tried), &options(&w)).unwrap();
+    assert_eq!(fs::read(&at.path).unwrap(), b"state before cheats");
+    let o = options(&w);
+    let receipts = list_single_file_restore_receipts(&o.receipt_root, &o.backup_root);
+    undo(&receipts[0], r, &observer).unwrap();
+    assert_eq!(fs::read(&at.path).unwrap(), b"state after cheats");
 }
 
 fn retroarch_root(
@@ -619,4 +698,52 @@ fn play_with_cheats_finds_a_save_in_retroarchs_own_folder_without_a_remembered_p
         both[0].installation.as_ref().unwrap().installation_id,
         "retroarch-main"
     );
+}
+
+/// S3 (AIO Collection 2): an ordinary snapshot stays listed by the game
+/// recorded when it was taken, after the live save was rewritten by
+/// something EmuWiz did not observe; only for that verified game, never by
+/// file name, and never once damaged.
+#[test]
+fn an_ordinary_snapshot_stays_listed_by_its_game_after_the_save_is_rewritten() {
+    let w = world();
+    let ordinary = create_snapshot(&SaveSnapshotRequest {
+        location: sram(&w),
+        game_identity: Some(GAME.into()),
+        platform: Some("Game Boy".into()),
+        storage_root: w.root.clone(),
+        available_space_bytes: None,
+        snapshot_id: Some("manual".into()),
+        now_unix_seconds: Some(1),
+        emulator_use: EmulatorUseStatus::NotDetected,
+    })
+    .unwrap();
+    fs::write(&w.save, b"rewritten by something unobserved").unwrap();
+    let game = |verified: Option<&str>, name: &str| CataloguedGame {
+        content: w.dir.path().join(name),
+        platform: Some("Game Boy".into()),
+        verified_sha256: verified.map(str::to_string),
+    };
+    let found = backups_for_catalogued_game(&w.root, &game(Some("ABC"), "game.gb"));
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].0.manifest.snapshot_id,
+        ordinary.manifest.snapshot_id
+    );
+    assert_eq!(found[0].1, BackupMatch::Verified);
+    assert_eq!(backup_location(&found[0].0), sram(&w));
+    // Another verified game, or a game with no verified key (whatever its
+    // file name): not offered.
+    assert!(backups_for_catalogued_game(&w.root, &game(Some("def"), "game.gb")).is_empty());
+    let stem = w.save.file_stem().unwrap().to_string_lossy().into_owned();
+    assert!(backups_for_catalogued_game(&w.root, &game(None, &format!("{stem}.gb"))).is_empty());
+    // Play with cheats still reuses only its own backups.
+    assert!(backups_for_game(&w.root, "ABC").is_empty());
+    // A damaged snapshot is not offered.
+    let kept = ordinary
+        .storage_path
+        .join("files")
+        .join(&ordinary.manifest.artifacts[0].relative_path);
+    fs::write(&kept, b"tampered").unwrap();
+    assert!(backups_for_catalogued_game(&w.root, &game(Some("ABC"), "game.gb")).is_empty());
 }

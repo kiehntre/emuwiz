@@ -904,6 +904,7 @@ mod tests {
                 platform_id: "AMIGA".into(),
                 core_library: PathBuf::from("/core.so"),
                 content_path: PathBuf::from("/game.hdf"),
+                staged_from: None,
             },
         };
         let updated = command_with_retroarch_resource_plan(&command, &plan).unwrap();
