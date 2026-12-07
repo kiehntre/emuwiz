@@ -304,6 +304,13 @@ pub enum IdentityKind {
     ThreeDsEncryption,
     ThreeDsClassification,
     ThreeDsPartition,
+    /// An exact whole-file SHA-256/SHA-1/MD5 match in a current, complete
+    /// TOSEC catalogue of exactly this platform's system that also proves a
+    /// single-medium release (`crate::dat::tosec_disk_identity`). The value
+    /// is the platform-scoped hash key (for example `tosec-st-sha1:<hex>`),
+    /// never a filename or title. Produced only by
+    /// [`GameIdentityReport::apply_tosec_disk_identity`].
+    TosecWholeFileMatch,
 }
 
 impl fmt::Display for IdentityKind {
@@ -350,6 +357,7 @@ impl fmt::Display for IdentityKind {
             Self::ThreeDsEncryption => "Nintendo 3DS encryption state",
             Self::ThreeDsClassification => "Nintendo 3DS title classification",
             Self::ThreeDsPartition => "Nintendo 3DS partition metadata",
+            Self::TosecWholeFileMatch => "TOSEC whole-file match",
         };
         f.write_str(value)
     }
@@ -415,6 +423,10 @@ pub enum IdentityPlatform {
     AtariLynx,
     AtariJaguar,
     AtariST,
+    /// Amstrad CPC disks and tapes. No structural identity exists for this
+    /// platform; a resolved identity comes only from an exact TOSEC
+    /// whole-file match ([`IdentityKind::TosecWholeFileMatch`]).
+    AmstradCpc,
     Arcade,
     Enterprise,
     Other,
@@ -523,6 +535,10 @@ impl IdentityPlatform {
             }
             "atari st" | "atarist" | "atari ste" | "atariste" | "atari tt" | "atarittu"
             | "atari falcon" | "atarifalcon" => Self::AtariST,
+            "amstrad cpc" | "amstradcpc" | "amstrad" | "cpc" | "amstrad cpc 464"
+            | "amstrad cpc 6128" | "amstradcpc464" | "amstradcpc6128" | "cpc464" | "cpc6128" => {
+                Self::AmstradCpc
+            }
             "arcade" | "mame" | "mame arcade" => Self::Arcade,
             "enterprise" | "enterprise 64" | "enterprise64" | "ep64" | "enterprise 128"
             | "enterprise128" | "ep128" => Self::Enterprise,
@@ -579,6 +595,7 @@ impl IdentityPlatform {
             Self::AtariLynx => "Atari Lynx",
             Self::AtariJaguar => "Atari Jaguar",
             Self::AtariST => "Atari ST",
+            Self::AmstradCpc => "Amstrad CPC",
             Self::Arcade => "Arcade",
             Self::Enterprise => "Enterprise 64/128",
             Self::Other => "Unsupported platform",
@@ -739,6 +756,48 @@ mod path_bytes_serde {
 }
 
 impl GameIdentityReport {
+    /// Records a DAT-verified Atari ST / Amstrad CPC identity on this report.
+    /// The only producer of [`IdentityKind::TosecWholeFileMatch`]: the value is
+    /// the identity's platform-scoped hash key, never a filename or title.
+    /// Refused (returns `false`, report unchanged) when the identity belongs
+    /// to another path or the report already names another platform.
+    pub fn apply_tosec_disk_identity(
+        &mut self,
+        path: &Path,
+        identity: &crate::dat::tosec_disk_identity::TosecDiskLaunchIdentity,
+    ) -> bool {
+        let platform = identity.platform.identity_platform();
+        if self.archive_path != path
+            || !(self.platform == platform || self.platform == IdentityPlatform::Other)
+        {
+            return false;
+        }
+        self.platform = platform;
+        self.evidence
+            .retain(|evidence| evidence.kind != IdentityKind::TosecWholeFileMatch);
+        self.evidence.push(IdentityEvidence {
+            kind: IdentityKind::TosecWholeFileMatch,
+            status: IdentityStatus::Verified,
+            value: Some(identity.game_key.clone()),
+            confidence: IdentityConfidence::ExactBytes,
+            provenance: IdentityProvenance {
+                archive_path: self.archive_path.clone(),
+                member_path: None,
+                member_index: None,
+                method: format!(
+                    "exact {} whole-file match in TOSEC catalogue {} ({})",
+                    identity.matched_algorithm, identity.source_id, identity.source_revision
+                ),
+            },
+            diagnostic: format!(
+                "TOSEC entry \"{}\" (display only): {}",
+                identity.entry_name,
+                identity.standalone.describe()
+            ),
+        });
+        true
+    }
+
     pub fn verified_value(&self, kind: IdentityKind) -> Option<&str> {
         self.evidence.iter().find_map(|evidence| {
             (evidence.kind == kind && evidence.status == IdentityStatus::Verified)
@@ -919,6 +978,27 @@ pub fn inspect_catalogued_game_identity(
     inspect_game_identity_with_platform_trust(path, platform_hint, true, &TrustedRoots::none())
 }
 
+/// [`inspect_catalogued_game_identity`] for a library row that may be reached
+/// through a library link (a file link, or a followed folder link above it):
+/// such a row is read through the library-link gate, exactly as the scanner
+/// read it; any other row keeps the strict rule. For local use only (Play,
+/// Game Details, saves): what it reads through a link, hashes included, must
+/// not be sent to an online service.
+pub fn inspect_library_game_identity(
+    path: &Path,
+    platform_hint: Option<&str>,
+) -> GameIdentityReport {
+    if crate::scan_links::runs_through_link(path) {
+        return inspect_game_identity_with_platform_trust(
+            path,
+            platform_hint,
+            true,
+            &crate::scan_links::library_link_roots(path),
+        );
+    }
+    inspect_catalogued_game_identity(path, platform_hint)
+}
+
 /// Catalogue CDI inspection bound to a caller's initial file stamp. A changed
 /// source produces invalid CDI evidence before descriptor or boot reads.
 #[cfg(feature = "dreamcast-cdi")]
@@ -997,6 +1077,33 @@ fn inspect_game_identity_with_platform_trust(
     )
 }
 
+/// Where a linked game folder or linked disc sheet really is, resolved
+/// through the library-link gate ([`crate::scan_links::linked_game_folder`],
+/// [`crate::scan_links::linked_game_binding`]). `None` for anything else,
+/// and when the link cannot be used (the ordinary inspection then refuses
+/// it as before).
+fn linked_real_for_identity(path: &Path) -> Option<PathBuf> {
+    if !crate::scan_links::runs_through_link(path) {
+        return None;
+    }
+    // Resolved through the link gate only (never a plain stat through the
+    // link, which could enter an unchecked remote mount).
+    let real = if let Ok(folder) = crate::scan_links::linked_game_folder(path) {
+        folder.real
+    } else if crate::launch::linked_media::DescriptorKind::of(path).is_some()
+        || crate::scan_links::parent_runs_through_link(path)
+    {
+        // A disc sheet (its tracks are beside the real sheet), or any game
+        // file below a followed folder link (the strict readers refuse a
+        // link above the file, so the real file is what they are given).
+        crate::scan_links::linked_game_binding(path).ok()?.target
+    } else {
+        return None;
+    };
+    // Resolved paths hold no link, so this cannot recurse twice.
+    (!crate::scan_links::runs_through_link(&real) && real != path).then_some(real)
+}
+
 fn inspect_game_identity_with_platform_trust_and_budget(
     path: &Path,
     platform_hint: Option<&str>,
@@ -1005,6 +1112,30 @@ fn inspect_game_identity_with_platform_trust_and_budget(
     native_budget: Option<u64>,
     cdi_expected: CdiExpectedStamp<'_>,
 ) -> GameIdentityReport {
+    // A game folder, or a disc sheet, reached through a library link is
+    // inspected where it really is: its inner files and tracks are found
+    // beside the real folder or sheet, and every existing rule (no link
+    // inside the game, tracks beside the sheet) applies there unchanged.
+    // The report still names the row path.
+    if trusted.allows_library_links()
+        && let Some(real) = linked_real_for_identity(path)
+    {
+        let mut report = inspect_game_identity_with_platform_trust_and_budget(
+            &real,
+            platform_hint,
+            trusted_platform,
+            trusted,
+            native_budget,
+            cdi_expected,
+        );
+        report.archive_path = path.to_path_buf();
+        for item in &mut report.evidence {
+            if item.provenance.archive_path == real {
+                item.provenance.archive_path = path.to_path_buf();
+            }
+        }
+        return report;
+    }
     let platform = IdentityPlatform::from_catalogue(platform_hint);
     let mut report = GameIdentityReport {
         archive_path: path.to_path_buf(),
@@ -3910,12 +4041,14 @@ fn ps3_directory_paths_are_regular(root: &Path) -> bool {
     } else {
         root.join("PS3_GAME")
     };
+    // (path, must be a file). Decided by what each item is, never by whether
+    // its name holds a dot: "Game (USA) (v02.00)" is a folder.
     let paths = [
-        root.to_path_buf(),
-        game_dir.clone(),
-        game_dir.join("USRDIR"),
-        game_dir.join("PARAM.SFO"),
-        game_dir.join("USRDIR").join("EBOOT.BIN"),
+        (root.to_path_buf(), false),
+        (game_dir.clone(), false),
+        (game_dir.join("USRDIR"), false),
+        (game_dir.join("PARAM.SFO"), true),
+        (game_dir.join("USRDIR").join("EBOOT.BIN"), true),
     ];
     let mut component_path = PathBuf::new();
     let components_safe = root.components().all(|component| {
@@ -3924,11 +4057,14 @@ fn ps3_directory_paths_are_regular(root: &Path) -> bool {
             .is_ok_and(|metadata| !metadata.file_type().is_symlink())
     });
     components_safe
-        && paths.iter().all(|path| {
+        && paths.iter().all(|(path, file)| {
             std::fs::symlink_metadata(path).is_ok_and(|metadata| {
                 !metadata.file_type().is_symlink()
-                    && ((path.extension().is_some() && metadata.is_file())
-                        || (path.extension().is_none() && metadata.is_dir()))
+                    && if *file {
+                        metadata.is_file()
+                    } else {
+                        metadata.is_dir()
+                    }
             })
         })
 }
@@ -4437,6 +4573,7 @@ fn inspect_iso_source(
         | IdentityPlatform::AtariLynx
         | IdentityPlatform::AtariJaguar
         | IdentityPlatform::AtariST
+        | IdentityPlatform::AmstradCpc
         | IdentityPlatform::Arcade
         | IdentityPlatform::Enterprise
         | IdentityPlatform::Amiga
@@ -7449,7 +7586,9 @@ fn add_unavailable(report: &mut GameIdentityReport, status: IdentityStatus, diag
         | IdentityPlatform::Atari8Bit
         | IdentityPlatform::AtariLynx
         | IdentityPlatform::AtariJaguar => &[IdentityKind::LooseRomSha256],
-        IdentityPlatform::AtariST => &[],
+        IdentityPlatform::AtariST | IdentityPlatform::AmstradCpc => {
+            &[IdentityKind::TosecWholeFileMatch]
+        }
         IdentityPlatform::Arcade => &[IdentityKind::MameMachineName],
         IdentityPlatform::Enterprise => &[],
         IdentityPlatform::GameCube | IdentityPlatform::Wii => {
@@ -7691,6 +7830,7 @@ fn add_filename_candidate(report: &mut GameIdentityReport) {
         | IdentityPlatform::AtariLynx
         | IdentityPlatform::AtariJaguar
         | IdentityPlatform::AtariST
+        | IdentityPlatform::AmstradCpc
         | IdentityPlatform::Arcade
         | IdentityPlatform::Enterprise
         | IdentityPlatform::Amiga
@@ -8129,6 +8269,77 @@ mod tests {
         let sce_sys = root.join("sce_sys");
         fs::create_dir_all(&sce_sys).unwrap();
         fs::write(sce_sys.join("param.sfo"), sfo_bytes).unwrap();
+    }
+
+    /// The owner's layout: one link at the system folder, the extracted games
+    /// below it. The game is identified exactly as at its real place, the
+    /// report names the row path, and a link INSIDE a game is still refused.
+    #[test]
+    #[cfg(unix)]
+    fn ps3_and_ps4_folders_below_a_linked_system_folder_are_identified() {
+        use std::os::unix::fs::symlink;
+        let drive = FixtureDir::new("linked-nvme");
+        let library = FixtureDir::new("linked-library");
+        // A dot in the folder's name (a version) must not matter.
+        let ps3_real = drive.0.join("ps3").join("Game Three (USA) (v02.00)");
+        fs::create_dir_all(&ps3_real).unwrap();
+        ps3_folder(&ps3_real, "BLUS30000", true);
+        let ps4_real = drive.0.join("ps4").join("Game Four").join("CUSA00001");
+        fs::create_dir_all(&ps4_real).unwrap();
+        ps4_folder(&ps4_real, &ps4_sfo(&[("TITLE_ID", "CUSA00001")]));
+        symlink(drive.0.join("ps3"), library.0.join("ps3")).unwrap();
+        symlink(drive.0.join("ps4"), library.0.join("ps4")).unwrap();
+
+        let ps3_row = library.0.join("ps3").join("Game Three (USA) (v02.00)");
+        let report = inspect_library_game_identity(&ps3_row, Some("PS3"));
+        assert_eq!(report.verified_ps3_title_id(), Some("BLUS30000"));
+        assert_eq!(report.archive_path, ps3_row);
+        assert!(
+            report
+                .evidence
+                .iter()
+                .all(|item| item.provenance.archive_path == ps3_row),
+            "evidence names the real folder, not the row"
+        );
+        let values = |report: &GameIdentityReport| {
+            report
+                .evidence
+                .iter()
+                .map(|item| (item.kind, item.status, item.value.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            values(&report),
+            values(&inspect_catalogued_game_identity(&ps3_real, Some("PS3")))
+        );
+
+        let ps4_row = library.0.join("ps4").join("Game Four").join("CUSA00001");
+        let report = inspect_library_game_identity(&ps4_row, Some("PS4"));
+        assert_eq!(report.verified_ps4_title_id(), Some("CUSA00001"));
+        assert_eq!(report.archive_path, ps4_row);
+
+        // Without the library opt-in a linked path is still refused.
+        for strict in [
+            inspect_game_identity(&ps3_row, Some("PS3")),
+            inspect_catalogued_game_identity(&ps3_row, Some("PS3")),
+        ] {
+            assert_eq!(strict.verified_ps3_title_id(), None);
+        }
+        // A link inside the game is refused even through the linked folder.
+        let sfo = ps3_real.join("PS3_GAME").join("PARAM.SFO");
+        let moved = drive.0.join("PARAM.SFO");
+        fs::rename(&sfo, &moved).unwrap();
+        symlink(&moved, &sfo).unwrap();
+        assert_eq!(
+            inspect_library_game_identity(&ps3_row, Some("PS3")).verified_ps3_title_id(),
+            None
+        );
+        // The drive goes away: no identity, no panic.
+        fs::rename(drive.0.join("ps4"), drive.0.join("ps4-away")).unwrap();
+        assert_eq!(
+            inspect_library_game_identity(&ps4_row, Some("PS4")).verified_ps4_title_id(),
+            None
+        );
     }
 
     #[test]

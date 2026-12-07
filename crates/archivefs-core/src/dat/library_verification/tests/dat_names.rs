@@ -313,6 +313,7 @@ fn a_verified_match_states_the_recorded_system_until_the_file_changes() {
     let path = f.root.join(name_on_disk(&f));
     let before = system().expect("a current match to the recorded system");
     assert_eq!(before.current_for(&path), Some("ZX Spectrum"));
+    assert_eq!(before.changed_since_verified(&path), None, "unchanged");
     assert_eq!(before.current_for(&f.dat), None, "another file");
 
     // A row that says the match is ambiguous, weaker or for another system.
@@ -382,8 +383,11 @@ fn a_verified_match_states_the_recorded_system_until_the_file_changes() {
     std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(&path, bytes).unwrap();
     assert_eq!(before.current_for(&path), None);
+    // The refusal can then say the verified file was changed.
+    assert_eq!(before.changed_since_verified(&path), Some("ZX Spectrum"));
     std::fs::remove_file(&path).unwrap();
     assert_eq!(before.current_for(&path), None);
+    assert_eq!(before.changed_since_verified(&path), None, "missing");
 }
 
 fn name_on_disk(f: &Fixture) -> String {

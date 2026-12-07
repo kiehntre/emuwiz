@@ -1104,6 +1104,98 @@ pub(crate) fn restore_require_data_only_pages(
     Ok(())
 }
 
+/// Root slots of save folders whose own "." record does not say where the
+/// folder is. The console writes the root's cluster and the folder's slot in
+/// the root there, and games find their save through it: such a folder is
+/// listed by EmuWiz, but the game reports it missing or corrupt. EmuWiz builds
+/// before this fix wrote it so when they added a save from a .psu. Read-only.
+pub(crate) fn ps2_misplaced_folder_slots(
+    bytes: &[u8],
+    geometry: &Ps2Geometry,
+    inventory: &Ps2MemoryCardInventory,
+) -> Vec<usize> {
+    inventory
+        .root_entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            entry.kind == Ps2DirectoryEntryKind::Directory
+                && entry.display_name != "."
+                && entry.display_name != ".."
+        })
+        .filter(|(slot, entry)| {
+            let (_, records, _) =
+                ps2_read_directory(bytes, geometry, entry.start_cluster, entry.length.min(1));
+            records.first().is_some_and(|dot| {
+                dot.display_name == "."
+                    && (dot.start_cluster != geometry.rootdir_cluster
+                        || dot.parent_entry as usize != *slot)
+            })
+        })
+        .map(|(slot, _)| slot)
+        .collect()
+}
+
+/// Rewrites the records of the save folder in root `slot` as the console
+/// writes them ("." = the root and this slot, ".." and the files = nothing),
+/// in a data-only card image. Nothing else changes: not the folder's entry in
+/// the root, not a file's data, name, size, times or place.
+pub(crate) fn ps2_rewrite_folder_records(
+    bytes: &mut [u8],
+    geometry: &Ps2Geometry,
+    inventory: &Ps2MemoryCardInventory,
+    slot: usize,
+) -> Result<(), Ps2PsuRestoreError> {
+    restore_require_data_only_pages(geometry)?;
+    let folder = inventory
+        .root_entries
+        .get(slot)
+        .filter(|entry| entry.kind == Ps2DirectoryEntryKind::Directory)
+        .ok_or_else(|| Ps2PsuRestoreError::InvalidPlan("no save folder at that slot".into()))?;
+    let (chain, records, warnings) =
+        ps2_read_directory(bytes, geometry, folder.start_cluster, folder.length);
+    if !warnings.is_empty() || !chain.complete || records.len() != folder.length as usize {
+        return Err(Ps2PsuRestoreError::InvalidPlan(
+            "the save folder cannot be read completely, so it is not changed".into(),
+        ));
+    }
+    let entry_bytes = |offset: u64| -> Result<Vec<u8>, Ps2PsuRestoreError> {
+        let cluster_bytes = ps2_cluster_bytes(geometry) as u64;
+        let cluster = (offset / cluster_bytes) as u32;
+        let within = (offset % cluster_bytes) as usize;
+        ps2_logical_cluster(bytes, geometry, cluster)
+            .and_then(|raw| {
+                raw.get(within..within + PS2_DIRECTORY_ENTRY_BYTES)
+                    .map(<[u8]>::to_vec)
+            })
+            .ok_or_else(|| {
+                Ps2PsuRestoreError::InvalidPlan("a folder record is outside the card".into())
+            })
+    };
+    let mut updates = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        let wanted = match (index, record.display_name.as_str(), record.kind) {
+            (0, ".", _) => (geometry.rootdir_cluster, slot as u32),
+            (1, "..", _) => (0, 0),
+            (_, _, Ps2DirectoryEntryKind::RegularFile) if index >= 2 => (record.start_cluster, 0),
+            (0 | 1, _, _) => {
+                return Err(Ps2PsuRestoreError::InvalidPlan(
+                    "the save folder does not start with \".\" and \"..\"".into(),
+                ));
+            }
+            _ => continue,
+        };
+        let mut raw = entry_bytes(record.raw_entry_offset)?;
+        restore_set_entry_u32(&mut raw, 0x10, wanted.0);
+        restore_set_entry_u32(&mut raw, 0x14, wanted.1);
+        updates.push((record.raw_entry_offset, raw));
+    }
+    for (offset, raw) in updates {
+        restore_set_entry(bytes, geometry, offset, &raw)?;
+    }
+    Ok(())
+}
+
 pub fn plan_ps2_psu_restore(
     card: &MemoryCardInventory,
     source_psu: &Path,
@@ -1316,8 +1408,39 @@ pub(crate) fn build_restored_card(
         restore_set_entry_u32(&mut first_raw, 4, root_count);
         restore_write_logical_cluster(&mut bytes, &plan.geometry, root_absolute, &first_raw)?;
     }
+    // The folder's own records are written as the console writes them: "."
+    // names the parent folder (the root) and this folder's place in it, ".."
+    // and the files name nothing. A game finds its save folder through ".":
+    // copied from a .psu (where these are placeholders) the card still reads
+    // fine, but the game reports that it has no save.
+    let per_cluster = cluster_bytes as usize / PS2_DIRECTORY_ENTRY_BYTES;
+    let slot_cluster = (root_slot_offset / cluster_bytes) as u32;
+    let slot_within = (root_slot_offset % cluster_bytes) as usize / PS2_DIRECTORY_ENTRY_BYTES;
+    let root_position = inventory
+        .root_chain_health
+        .clusters
+        .iter()
+        .position(|&cluster| plan.geometry.alloc_offset + cluster == slot_cluster)
+        .or_else(|| {
+            root_extra
+                .filter(|&extra| plan.geometry.alloc_offset + extra == slot_cluster)
+                .map(|_| inventory.root_chain_health.clusters.len())
+        })
+        .ok_or_else(|| {
+            Ps2PsuRestoreError::InvalidPlan("the save's root slot is not in the root".into())
+        })?;
+    let mut dot = plan.parsed.dot.clone();
+    restore_set_entry_u32(&mut dot, 0x10, plan.geometry.rootdir_cluster);
+    restore_set_entry_u32(
+        &mut dot,
+        0x14,
+        (root_position * per_cluster + slot_within) as u32,
+    );
+    let mut dotdot = plan.parsed.dotdot.clone();
+    restore_set_entry_u32(&mut dotdot, 0x10, 0);
+    restore_set_entry_u32(&mut dotdot, 0x14, 0);
     let mut directory_bytes = vec![0u8; directory_clusters * cluster_bytes as usize];
-    let mut records_raw = vec![plan.parsed.dot.clone(), plan.parsed.dotdot.clone()];
+    let mut records_raw = vec![dot, dotdot];
     for ((raw, _), chain) in plan.parsed.files.iter().zip(&file_chains) {
         let mut updated = raw.clone();
         restore_set_entry_u32(
@@ -1325,7 +1448,7 @@ pub(crate) fn build_restored_card(
             0x10,
             chain.first().copied().unwrap_or(u32::MAX),
         );
-        restore_set_entry_u32(&mut updated, 0x14, directory_chain[0]);
+        restore_set_entry_u32(&mut updated, 0x14, 0);
         records_raw.push(updated);
     }
     for (index, raw) in records_raw.iter().enumerate() {
@@ -2956,7 +3079,11 @@ pub(crate) mod tests {
         entry(&mut card, 0, 0, 0x8427, 3, 0, b".");
         entry(&mut card, 0, 1, 0xa426, 0, 0, b"..");
         entry(&mut card, 9, 0, 0x8427, 3, 2, b"BASLUS-00001TEST");
-        entry(&mut card, 2, 0, 0x8427, 3, 2, b".");
+        // As the console writes it: the folder's "." names the root cluster
+        // and the folder's slot there (slot 2, after the root's "." and "..").
+        entry(&mut card, 2, 0, 0x8427, 3, 0, b".");
+        let dot = (41 + 2) * 1024 + 0x14;
+        card[dot..dot + 4].copy_from_slice(&2u32.to_le_bytes());
         entry(&mut card, 2, 1, 0xa426, 0, 0, b"..");
         entry(&mut card, 4, 0, 0x8497, 100, 3, b"icon.sys");
         card[(41 + 3) * 1024..(41 + 3) * 1024 + 100].fill(0x5a);

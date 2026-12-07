@@ -322,10 +322,29 @@ impl<'a> Scraper<'a> {
             cancelled: false,
         };
         let refresh = self.policy.mode == ScrapeMode::Refresh;
+        // The one place every online provider is asked from. Nothing about a
+        // linked game whose real place is outside the game folders is sent
+        // (no fingerprint, serial, title or name) unless its link is
+        // authorised for online lookups. RomM answers from a local cache.
+        let not_online = evidence
+            .local_path
+            .as_deref()
+            .and_then(|path| crate::scan_links::online_lookup_allowed(path).err());
         for provider in self.policy.enabled_order() {
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 report.cancelled = true;
                 break;
+            }
+            if provider != Provider::Romm
+                && let Some(reason) = &not_online
+            {
+                report.steps.push((
+                    provider,
+                    ProviderStep::NotApplicable {
+                        detail: reason.clone(),
+                    },
+                ));
+                continue;
             }
             let (missing_fields, missing_assets) =
                 self.missing(&record, evidence, known, request, &queue_state, refresh);

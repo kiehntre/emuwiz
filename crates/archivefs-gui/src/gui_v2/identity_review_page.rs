@@ -18,6 +18,28 @@ use std::path::Path;
 mod contextual_actions;
 pub(super) mod selected_evidence;
 
+/// Heights for the Choose system window's two scrolling parts: the system
+/// list and, once a system is picked, the confirmation text. Together with
+/// the fixed rows they always fit the window, so the buttons stay on screen.
+/// Measured on Fox (jobs 20261204T040157, T042446, T045335): this window
+/// is never taller than about 530 px, whatever the screen height (top 85
+/// and bottom 615 at 700; top 160 and bottom 690 at 850), and content past
+/// that is not drawn at all. That fixed cap is why Confirm was clipped at
+/// 900 px in the field. Title, margins and the fixed rows take about 340,
+/// so the list and the scrolling text share at most 170 px: the split that
+/// kept both buttons on screen at 1000x700. Shorter screens get less.
+pub(super) fn choose_system_heights(screen_height: f32, selected: bool) -> (f32, f32) {
+    const FIXED: f32 = 530.0;
+    if selected {
+        let room = (screen_height - FIXED).clamp(120.0, 170.0);
+        let list = (room * 0.3).clamp(48.0, 120.0);
+        (list, (room - list).clamp(72.0, 420.0))
+    } else {
+        // Unchanged from before a system is picked.
+        ((screen_height - 330.0).clamp(80.0, 260.0), 0.0)
+    }
+}
+
 #[cfg(test)]
 mod dat_freshness_tests;
 
@@ -91,6 +113,8 @@ pub(super) struct ReviewUi {
     pub knowledge_job: Option<u64>,
     pub choosing: Option<SystemChoice>,
     pub assign_job: Option<(u64, i64)>,
+    /// The system choices History lists (its page state is taken while it draws).
+    pub history_choices: super::history_system_choices::State,
     /// Set when a setup page was opened from a review, so it can offer a way back.
     pub dat_context: Option<(i64, String)>,
 }
@@ -479,7 +503,12 @@ impl App {
         let source_note = system_source_note(source_code.as_deref());
         let suggestion = self.folder_check.finding_for(id).cloned();
         // Leave room for the heading, search, confirmation text and buttons.
-        let list_height = (context.screen_rect().height() - 330.0).clamp(80.0, 260.0);
+        // Once a system is picked the confirmation text appears below the
+        // list: the list shrinks and that text scrolls in the rest of the
+        // window, so "Confirm system" is never pushed off the screen.
+        let screen_height = context.screen_rect().height();
+        let (list_height, details_height) =
+            choose_system_heights(screen_height, choice.selected.is_some());
         let busy = self.review.assign_job.is_some();
         let mut confirm = None;
         let mut cancel = false;
@@ -520,6 +549,10 @@ impl App {
                         "Assign {} to {name}?",
                         archivefs_core::platform::display_name_for(selected)
                     ));
+                    egui::ScrollArea::vertical()
+                        .id_salt("v2_choose_system_details")
+                        .max_height(details_height)
+                        .show(ui, |ui| {
                     ui.label("This is a lasting change for this one game: it outranks later automatic detection until you choose \"Use the detected system again\". No game file is changed. To try a launch once without saving anything, use Try anyway on the Launch page.");
                     for line in super::folder_check::system_change_preview(
                         &current_system,
@@ -538,6 +571,7 @@ impl App {
                     {
                         ui.colored_label(ui.visuals().warn_fg_color, warning);
                     }
+                        });
                 }
                 ui.horizontal(|ui| {
                     if ui
@@ -560,7 +594,7 @@ impl App {
         }
     }
 
-    fn start_system_assignment(&mut self, id: i64, system: &'static str) {
+    pub(super) fn start_system_assignment(&mut self, id: i64, system: &'static str) {
         if self.review.assign_job.is_some() {
             return;
         }
@@ -586,7 +620,7 @@ impl App {
         );
     }
 
-    fn start_system_clear(&mut self, id: i64) {
+    pub(super) fn start_system_clear(&mut self, id: i64) {
         if self.review.assign_job.is_some() {
             return;
         }

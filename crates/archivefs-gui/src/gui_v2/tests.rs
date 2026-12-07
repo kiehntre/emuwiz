@@ -94,6 +94,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         game_dat_check: Default::default(),
         session_checks: (None, None),
         saved_recheck: Default::default(),
+        scan_pause: Default::default(),
         auto_identify: Default::default(),
         dat_auto_update: Default::default(),
         folder_check: Default::default(),
@@ -181,6 +182,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         database_recovery: Default::default(),
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
+        link_repair_history: Default::default(),
         recently_played: Default::default(),
         play_history: Default::default(),
         canonical_organisation_generation: 0,
@@ -194,6 +196,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         setup_actions: Default::default(),
         welcome_dismissed: false,
         beginner_hints_enabled: true,
+        amiga_display: Default::default(),
         doctor_platform: None,
         doctor_picker: Default::default(),
         guidance: super::guidance::GuidanceState::default(),
@@ -760,6 +763,25 @@ pub(super) fn text(output: &egui::FullOutput) -> Vec<String> {
     texts
 }
 
+/// Every drawn text with its top edge, for failure messages.
+pub(super) fn all_text_tops(output: &egui::FullOutput) -> Vec<(String, i32)> {
+    fn gather(shape: &egui::Shape, output: &mut Vec<(String, i32)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let short: String = text.galley.text().chars().take(28).collect();
+                output.push((short, text.pos.y as i32));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| gather(shape, output)),
+            _ => {}
+        }
+    }
+    let mut tops = Vec::new();
+    for shape in &output.shapes {
+        gather(&shape.shape, &mut tops);
+    }
+    tops
+}
+
 pub(super) fn text_bounds(output: &egui::FullOutput, wanted: &str) -> Vec<egui::Rect> {
     fn gather(shape: &egui::Shape, wanted: &str, output: &mut Vec<egui::Rect>) {
         match shape {
@@ -1025,7 +1047,7 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
     ]));
     app.router.current = Route::Section(Section::Saves);
 
-    let strings = text(&saves_frame(&context, &mut app, [1280.0, 720.0]));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 2400.0]));
     for expected in [
         "Game save",
         "Savestate",
@@ -1034,12 +1056,22 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
         "SLUS-20312",
         "Read-only inspection",
         "Open Emulator Setup",
-        // The disabled Restore buttons are explained, not left to imply a feature.
-        "Restore is not available on this page",
+        // Owner 2026-12-06: no Restore here, and the page says why and where.
+        super::saves_states::RESTORE_FROM_GAME,
     ] {
         assert!(
             strings.iter().any(|value| value.contains(expected)),
             "missing {expected}"
+        );
+    }
+    // The old wording told players Restore did not exist even where it does.
+    for misleading in [
+        "Restore is not available on this page",
+        "restoring is not offered here",
+    ] {
+        assert!(
+            !strings.iter().any(|value| value.contains(misleading)),
+            "still shows {misleading}"
         );
     }
 }
@@ -1350,6 +1382,7 @@ fn gui_v2_frontend_projection_preview_runs_on_the_background_worker() {
                 state: Box::new(crate::playing_library_page::PlayingLibraryPageState::default()),
                 generation: 12,
                 kind: super::PlayingLibraryJobKind::PreviewRomm,
+                cancel: Default::default(),
             },
         )
         .unwrap();
@@ -1461,6 +1494,157 @@ fn gui_v2_duplicate_playing_library_submit_is_refused() {
     app.playing_library_generation = 1;
     app.start_playing_library_job(super::PlayingLibraryJobKind::Preview);
     assert_eq!(app.playing_library_job.as_ref().unwrap().id, 99);
+}
+
+// Owner (2026-12-04, release blocker): the export Undo preview runs as one
+// cancellable background job. Asking again while it runs starts no second
+// reader; after a Cancel, a new request waits until the old one has ended.
+#[test]
+fn gui_v2_undo_preview_is_one_cancellable_job_and_repeats_never_pile_up() {
+    use crate::playing_library_page::{PlayingLibraryPageAction, UndoReviewState, UndoTarget};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    let job = app
+        .playing_library_job
+        .as_ref()
+        .expect("a background job")
+        .id;
+    assert_eq!(
+        app.playing_library_job.as_ref().unwrap().kind,
+        super::PlayingLibraryJobKind::PrepareUndoPreview
+    );
+    assert!(
+        app.playing_library.undo_preview_preparing(),
+        "nothing read on the GUI thread"
+    );
+    assert!(matches!(
+        app.activity.jobs.get(&job).unwrap().cancel_policy,
+        super::activity::CancelPolicy::SafeNow
+    ));
+    // Asked again (or Recheck) while it runs: the same job answers.
+    for _ in 0..5 {
+        app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(
+            UndoTarget::Linked,
+        ));
+        assert_eq!(app.playing_library_job.as_ref().unwrap().id, job);
+        assert!(app.playing_library.undo_preview_preparing());
+    }
+    // Cancel: the job is told to stop and the preview closes.
+    app.handle_playing_library_action(PlayingLibraryPageAction::CancelUndo);
+    assert!(
+        app.job_cancel_flag(job)
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    assert!(
+        app.playing_library
+            .undo_review(UndoTarget::Linked)
+            .is_none()
+    );
+    // Asked again before the stopped job has ended: refused with a reason,
+    // no second reader.
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    assert_eq!(app.playing_library_job.as_ref().unwrap().id, job);
+    match app.playing_library.undo_review(UndoTarget::Linked) {
+        Some(UndoReviewState::Ready { text: Err(why), .. }) => {
+            assert_eq!(why, crate::playing_library_page::UNDO_PREVIEW_BUSY)
+        }
+        _ => panic!("refused while the earlier job is still running"),
+    }
+    // The stopped job ends: its result is not shown.
+    let mut finished = app.playing_library.clone();
+    finished.cancel_undo();
+    let generation = app.playing_library_job.as_ref().unwrap().generation;
+    app.finish_playing_library_job(
+        job,
+        super::PlayingLibraryJobKind::PrepareUndoPreview,
+        Box::new(finished),
+        generation,
+    );
+    assert!(app.playing_library_job.is_none());
+    // Now a new request starts a fresh job, whose result is shown.
+    app.playing_library.cancel_undo();
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    let second = app.playing_library_job.as_ref().expect("a fresh job");
+    let (second_id, generation) = (second.id, second.generation);
+    assert_ne!(second_id, job);
+    let mut finished = app.playing_library.clone();
+    finished.prepare_undo_preview(
+        &archivefs_core::launch::es_de_publish::DirectReader,
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    app.finish_playing_library_job(
+        second_id,
+        super::PlayingLibraryJobKind::PrepareUndoPreview,
+        Box::new(finished),
+        generation,
+    );
+    assert!(matches!(
+        app.playing_library.undo_review(UndoTarget::Linked),
+        Some(UndoReviewState::Ready { .. })
+    ));
+}
+
+// History asks for another export's preview while the page's own is still
+// being prepared: it is told why it must wait, never left waiting silently.
+#[test]
+fn gui_v2_undo_preview_for_another_export_waits_with_a_reason() {
+    use crate::playing_library_page::{PlayingLibraryPageAction, UndoReviewState, UndoTarget};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    let job = app.playing_library_job.as_ref().unwrap().id;
+    let other = super::history_view::tests::tx(
+        "history-row",
+        archivefs_core::dat::rename_apply::model::TransactionState::Applied,
+        vec![],
+    );
+    app.request_undo_preview(UndoTarget::Linked, Some(other));
+    assert_eq!(
+        app.playing_library_job.as_ref().unwrap().id,
+        job,
+        "no second reader"
+    );
+    match app.playing_library.undo_review_for("history-row") {
+        Some(UndoReviewState::Ready { text: Err(why), .. }) => {
+            assert_eq!(why, crate::playing_library_page::UNDO_PREVIEW_BUSY)
+        }
+        _ => panic!("History's row is told why it waits"),
+    }
+}
+
+// Cancel on the activity card stops the job; the preview it leaves behind
+// is closed rather than left "preparing" for ever.
+#[test]
+fn gui_v2_undo_preview_stopped_from_activity_closes_the_preview() {
+    use crate::playing_library_page::{PlayingLibraryPageAction, UndoTarget};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    let job = app.playing_library_job.as_ref().unwrap();
+    let (id, generation) = (job.id, job.generation);
+    // Stopped part-way: the worker's copy is still "preparing".
+    let unfinished = app.playing_library.clone();
+    app.finish_playing_library_job(
+        id,
+        super::PlayingLibraryJobKind::PrepareUndoPreview,
+        Box::new(unfinished),
+        generation,
+    );
+    assert!(!app.playing_library.undo_preview_preparing());
+    assert!(
+        app.playing_library
+            .undo_review(UndoTarget::Linked)
+            .is_none()
+    );
+    assert!(
+        app.activity
+            .jobs
+            .get(&id)
+            .unwrap()
+            .summary
+            .contains("stopped")
+    );
 }
 
 #[test]
@@ -3498,6 +3682,7 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             },
             welcome_dismissed: false,
             beginner_hints_enabled: true,
+            amiga_display: Default::default(),
             auto_identify: true,
             document_roots: Vec::new(),
             document_associations: std::collections::BTreeMap::new(),
@@ -9288,6 +9473,34 @@ fn the_system_chooser_keeps_confirm_and_cancel_on_screen_at_the_supported_window
     }
 }
 
+/// Once a system is picked the confirmation text is added below the list. It
+/// used to push "Confirm system" off a 900 px window (found in the 1cdfc4a4
+/// Organise acceptance check).
+#[test]
+fn the_system_chooser_keeps_confirm_on_screen_after_a_system_is_picked() {
+    for (width, height) in [(1000.0_f32, 700.0_f32), (1290.0, 850.0), (1600.0, 900.0)] {
+        let context = egui::Context::default();
+        let mut app = review_app(&context, vec![(1, "Mystery", "Unknown system")]);
+        app.review.choosing = Some(super::identity_review_page::SystemChoice {
+            query: "game".into(),
+            selected: Some("GameCube"),
+        });
+        app.router.current = Route::ReviewIdentity(1);
+        frame(&context, &mut app, [width, height]);
+        let output = frame(&context, &mut app, [width, height]);
+        for label in ["Confirm system", "Cancel"] {
+            let bounds = text_bounds(&output, label);
+            assert!(
+                bounds
+                    .iter()
+                    .any(|rect| rect.max.y <= height && rect.min.y >= 0.0),
+                "{label} is off-screen at {width}x{height} with a system picked: {bounds:?}; drawn: {:?}",
+                all_text_tops(&output)
+            );
+        }
+    }
+}
+
 #[test]
 fn the_system_picker_only_offers_registry_systems_and_never_guesses() {
     let (all, total) = system_choices("");
@@ -12548,6 +12761,36 @@ fn restoring_a_games_first_cheats_shows_them_on_its_card() {
     );
 }
 
+#[test]
+fn amiga_display_choices_are_saved_in_blues_settings_and_read_back_by_the_launch() {
+    use archivefs_core::launch::{AmigaBorders, AmigaDisplaySettings, AmigaScaling};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("gui-v2.json");
+    let display = AmigaDisplaySettings {
+        aspect_correction: Some(false),
+        scaling: Some(AmigaScaling::WholeMultiples),
+        borders: Some(AmigaBorders::Cropped),
+        fullscreen: Some(true),
+    };
+    let preferences = Preferences {
+        amiga_display: display,
+        ..Default::default()
+    };
+    assert_eq!(save_and_reload(&path, &preferences).amiga_display, display);
+    assert_eq!(
+        archivefs_core::launch::amiga_display::load_amiga_display_from(&path),
+        display
+    );
+    // No choice: nothing is written, so a first-start save is unchanged.
+    let untouched = serde_json::to_value(Preferences::default()).unwrap();
+    assert!(untouched.get("amiga_display").is_none());
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = Backend::disconnected();
+    app.restore_preferences(preferences);
+    assert_eq!(app.saved_preferences().amiga_display, display);
+}
+
 /// A restore that worked, followed by a card that could not be read again
 /// (here: the game file became unreadable), must show both: the restore
 /// result and the card's error. The error used to be cleared.
@@ -12838,4 +13081,138 @@ fn gui_v2_history_undoes_an_rvz_conversion_after_a_restart() {
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].summary, "Converted Game.iso to RVZ");
     assert_eq!(after[0].undo, UndoStatus::AlreadyUndone);
+}
+
+/// The real page at 1280x720: Blue (the production default) adds the
+/// breadcrumb, the page heading and the Mr Wiz strip above the Museum grid,
+/// about 100 px more than the classic view the other Museum tests draw. The
+/// classic fixture passed at b767193a while the application still had
+/// Details and Play below the grid's edge (#753 acceptance at 3e641d7c,
+/// mesen-1/steps/07). A long title is used, as real catalogue titles are.
+#[test]
+fn museum_card_buttons_are_on_screen_at_1280x720_in_blue() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.library = Arc::new(Library::new(vec![
+        archive(
+            41,
+            "Ninja JaJaMaru - The Legend of the Golden Castle (USA, Europe) (Switch)",
+            Some("SNES"),
+        ),
+        archive(42, "thwaite", Some("SNES")),
+    ]));
+    app.filter.select_platform("SNES".into());
+    app.router.current = Route::Section(Section::Museum);
+    let mut output = frame(&context, &mut app, [1280.0, 720.0]);
+    for _ in 0..3 {
+        output = frame(&context, &mut app, [1280.0, 720.0]);
+    }
+    // Drawn and not cut off: each button's text lies wholly inside the clip
+    // rectangle it was drawn with (the grid's visible area) and the window.
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+    let mut visible: Vec<(String, egui::Rect, egui::Rect)> = Vec::new();
+    fn gather(
+        shape: &egui::Shape,
+        clip: egui::Rect,
+        output: &mut Vec<(String, egui::Rect, egui::Rect)>,
+    ) {
+        match shape {
+            egui::Shape::Text(text) => output.push((
+                text.galley.text().to_owned(),
+                egui::Rect::from_min_size(text.pos, text.galley.size()),
+                clip,
+            )),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| gather(s, clip, output)),
+            _ => {}
+        }
+    }
+    for clipped in &output.shapes {
+        gather(&clipped.shape, clipped.clip_rect, &mut visible);
+    }
+    for wanted in ["Details", "Play"] {
+        let drawn: Vec<_> = visible
+            .iter()
+            .filter(|(text, _, _)| text == wanted)
+            .collect();
+        assert_eq!(drawn.len(), 2, "{wanted} on both cards: {drawn:?}");
+        for (_, rect, clip) in drawn {
+            assert!(
+                clip.intersect(screen).contains_rect(*rect),
+                "{wanted} at {rect:?} is cut off by {clip:?}"
+            );
+        }
+    }
+}
+
+/// "Set up emulator" for a game whose native emulator has no program yet
+/// opens Emulator Setup at that emulator's card. The request is one-shot;
+/// in the application the page stayed at its top (#753 acceptance at
+/// 3e641d7c, atari800-1/steps/03 and caprice32-1/steps/16).
+#[test]
+fn emulator_setup_opens_at_the_requested_native_card_in_blue() {
+    for card in ["Atari800", "Caprice32"] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.simple.enabled = true;
+        // Draw another page first, as the Library is before the click.
+        app.router.current = Route::Section(Section::Museum);
+        frame(&context, &mut app, [1280.0, 720.0]);
+        let workflows = app.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ))
+        });
+        workflows.app.emulator_readiness.emulator_setup_focus =
+            Some(crate::EmulatorSetupFocus::Emulator(card.to_lowercase()));
+        app.go(Route::Section(Section::Emulators));
+        let mut output = frame(&context, &mut app, [1280.0, 720.0]);
+        for _ in 0..4 {
+            output = frame(&context, &mut app, [1280.0, 720.0]);
+        }
+        let names = text_bounds(&output, card);
+        assert!(
+            names
+                .iter()
+                .any(|rect| rect.min.y > 60.0 && rect.max.y < 660.0),
+            "{card}'s card is not in view: {names:?}"
+        );
+    }
+}
+
+/// At 1280x720 a Museum title's Details and Play buttons are on screen
+/// without scrolling (CI run 47481600700: "Details" was not drawn at all).
+#[test]
+fn museum_card_buttons_are_on_screen_at_1280x720() {
+    let mut seen = Vec::new();
+    for height in [720.0, 800.0, 900.0, 1000.0] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.library = Arc::new(Library::new(vec![archive(
+            41,
+            "Play From Museum",
+            Some("SNES"),
+        )]));
+        app.filter.select_platform("SNES".into());
+        app.router.current = Route::Section(Section::Museum);
+        let output = frame(&context, &mut app, [1280.0, height]);
+        for wanted in [
+            "Details",
+            "Play",
+            "Play From Museum",
+            "Open this platform in Games",
+        ] {
+            seen.push((height, wanted, text_bounds(&output, wanted)));
+        }
+    }
+    for wanted in ["Details", "Play"] {
+        let (_, _, bounds) = seen
+            .iter()
+            .find(|(height, text, _)| *height == 720.0 && *text == wanted)
+            .unwrap();
+        assert!(
+            bounds.iter().any(|rect| rect.max.y <= 720.0),
+            "{wanted} is not on screen at 1280x720: {seen:?}"
+        );
+    }
 }

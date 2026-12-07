@@ -58,7 +58,10 @@ mod hex_workshop;
 mod hex_workshop_large;
 mod history_discovery_import;
 mod history_duckstation;
+mod history_link_repair;
 mod history_retroarch_cheats;
+mod history_save_restores;
+mod history_system_choices;
 mod history_view;
 mod home_blue;
 mod homebrew_browser;
@@ -75,6 +78,7 @@ mod library_reconciliation;
 mod library_repair;
 mod library_selection;
 mod library_views_page;
+mod link_repair_section;
 mod local_artwork_folders;
 mod mame_collection_health;
 mod mame_reconstruction;
@@ -88,6 +92,7 @@ mod mod_discovery;
 mod mods;
 mod mounts_page;
 mod multi_selection;
+mod museum_card;
 mod native_workflows;
 mod needs_attention_page;
 mod netplay_preview;
@@ -109,6 +114,7 @@ mod save_editor;
 mod saved_recheck;
 mod suggest;
 pub(crate) use pad_shell::mark_secret;
+mod amiga_display;
 mod amiga_hdf_storage;
 mod optical_patch_apply;
 mod pages;
@@ -141,8 +147,10 @@ mod save_continuity_page;
 mod save_manager;
 mod save_snapshots;
 mod save_state_guidance;
+mod save_tracking;
 mod saves_states;
 mod scan_history;
+mod scan_pause;
 #[cfg(test)]
 mod scummvm_journey_tests;
 mod session_tracking;
@@ -400,6 +408,8 @@ enum PlayingLibraryJobKind {
     Rollback,
     RollbackRomm,
     RollbackRetroDeck,
+    /// Read-only: the Undo preview of an export (game lists and sheets).
+    PrepareUndoPreview,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -483,6 +493,8 @@ pub(super) struct App {
     review: identity_review_page::ReviewUi,
     game_dat_check: game_dat_check::State,
     saved_recheck: saved_recheck::State,
+    /// Pause and Resume for the folder scan.
+    scan_pause: scan_pause::ScanPause,
     auto_identify: auto_identify::State,
     dat_auto_update: dat_auto_update::State,
     folder_check: folder_check::State,
@@ -538,6 +550,8 @@ pub(super) struct App {
     duckstation_history: history_duckstation::State,
     /// Boxed: `App` values are large and some tests hold several on one stack.
     retroarch_cheat_history: Box<history_retroarch_cheats::State>,
+    /// Link repairs (Library files check → Repair links), with Undo.
+    link_repair_history: Box<history_link_repair::State>,
     /// Home's "Continue playing" row, from RetroArch's own history.
     recently_played: recently_played::State,
     /// Settings: the play-history switch and "Clear play history".
@@ -558,6 +572,8 @@ pub(super) struct App {
     setup_actions: onboarding::SetupActions,
     welcome_dismissed: bool,
     beginner_hints_enabled: bool,
+    /// Amiga display choices applied when Amiberry starts a floppy game.
+    amiga_display: archivefs_core::launch::AmigaDisplaySettings,
     doctor_platform: Option<String>,
     /// Setup & Doctor's chosen game for its launch check.
     doctor_picker: doctor_launch_check::Picker,
@@ -652,6 +668,7 @@ impl App {
             review: Default::default(),
             game_dat_check: Default::default(),
             saved_recheck: Default::default(),
+            scan_pause: Default::default(),
             auto_identify: Default::default(),
             dat_auto_update: Default::default(),
             folder_check: Default::default(),
@@ -703,6 +720,7 @@ impl App {
             database_recovery: Default::default(),
             duckstation_history: Default::default(),
             retroarch_cheat_history: Default::default(),
+            link_repair_history: Default::default(),
             recently_played: Default::default(),
             play_history: Default::default(),
             canonical_organisation_generation: 0,
@@ -716,6 +734,7 @@ impl App {
             setup_actions: Default::default(),
             welcome_dismissed: false,
             beginner_hints_enabled: true,
+            amiga_display: Default::default(),
             doctor_platform: None,
             doctor_picker: Default::default(),
             guidance: guidance::GuidanceState::default(),
@@ -911,6 +930,8 @@ impl App {
     /// Applies a finished library load or scan: the catalogue, the
     /// routes that name games, and the one Activity outcome for the job.
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
+        self.scan_pause
+            .library_arrived(library.scan_stopped_at.as_ref());
         // One settle per job: a scan that skipped
         // unreadable folders is "Needs attention",
         // never a plain success (Night Watch S06-06).
@@ -974,6 +995,11 @@ impl App {
         self.index_job = None;
     }
     fn load(&mut self, scan: bool) {
+        self.load_from(scan, None);
+    }
+
+    /// `resume`: scan only what a paused scan left (see `scan_pause`).
+    fn load_from(&mut self, scan: bool, resume: Option<archivefs_core::ScanStoppedAt>) {
         if self.load_job.is_some() {
             return;
         }
@@ -1017,22 +1043,34 @@ impl App {
             });
             return;
         }
-        let id = self.activity.queue(
+        let id = self.activity.queue_with(
             if scan {
                 scan_history::SCAN_JOB_TITLE
             } else {
                 "Loading your library"
             },
             Route::Section(Section::Games),
-            false,
+            if scan {
+                activity::CancelPolicy::AfterCurrentStep
+            } else {
+                activity::CancelPolicy::NotCancellable
+            },
         );
+        let cancel = self.job_cancel_flag(id);
         self.load_job = Some(id);
         self.scan_job = scan.then_some(id);
         if scan && let Some(workflows) = &mut self.native_workflows {
             // Close the one-frame window before the next per-frame sync.
             workflows.app.external_catalogue_writer_busy = true;
         }
-        if !self.send(id, Command::Load { scan }) {
+        if !self.send(
+            id,
+            Command::Load {
+                scan,
+                cancel,
+                resume,
+            },
+        ) {
             // load_job keeps its existing contract (the refused job stays
             // recorded, as the disconnected-backend tests rely on). Only the
             // scan state added for the writer gate is released, so a refused
@@ -1041,6 +1079,8 @@ impl App {
             if let Some(workflows) = &mut self.native_workflows {
                 workflows.app.external_catalogue_writer_busy = false;
             }
+        } else if scan {
+            self.scan_pause.scan_started();
         }
     }
     /// Whether the embedded native app is writing the catalogue (a Sources
@@ -1111,6 +1151,23 @@ impl App {
             self.saves_states.snapshots.create_job = None;
         }
     }
+    fn start_save_tracking(&mut self, job: save_tracking::Job) {
+        if self.saves_states.tracking.job.is_some() {
+            return;
+        }
+        let label = match job {
+            save_tracking::Job::Confirm { .. } => "Tracking an existing save",
+            save_tracking::Job::Withdraw { .. } => "Taking back a save confirmation",
+            save_tracking::Job::RememberStateChoices(_) => "Remembering your choice of game",
+        };
+        let id = self
+            .activity
+            .queue(label, Route::Section(Section::Saves), false);
+        self.saves_states.tracking.job = Some(id);
+        if !self.send(id, Command::SaveTracking(job)) {
+            self.saves_states.tracking.job = None;
+        }
+    }
     fn start_card_restore(&mut self, label: &'static str, job: card_restore::Job) {
         if self.saves_states.card_restore.job.is_some() {
             return;
@@ -1160,14 +1217,15 @@ impl App {
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
         self.saves_states.error = None;
+        // Finding the save locations, reading the person's remembered game
+        // choices and matching states by file name all happen in the worker
+        // (review of #780: no filesystem work on this thread).
         if !self.send(
             id,
             Command::PersistentStateInventory {
-                roots: {
-                    let mut roots = saves_states::configured_roots();
-                    roots.extend(saves_states::emuwiz_snes9x_roots(&self.library.games));
-                    roots
-                },
+                roots: Vec::new(),
+                snes9x_keys: saves_states::verified_cartridge_keys(&self.library.games),
+                games: saves_states::name_candidates(&self.library.games),
                 generation,
             },
         ) {
@@ -1419,6 +1477,7 @@ impl App {
             welcome_dismissed: self.welcome_dismissed,
             cheat_tracking_dismissed: self.saves_states.cheat_tracking_dismissed.clone(),
             beginner_hints_enabled: self.beginner_hints_enabled,
+            amiga_display: self.amiga_display,
             auto_identify: self.auto_identify.enabled,
             document_roots: self.document_preferences.roots.clone(),
             document_associations: self.document_preferences.associations.clone(),
@@ -1436,6 +1495,7 @@ impl App {
         self.saves_states.cheat_tracking_dismissed = preferences.cheat_tracking_dismissed.clone();
         self.beginner_hints_enabled = preferences.beginner_hints_enabled;
         self.auto_identify.enabled = preferences.auto_identify;
+        self.amiga_display = preferences.amiga_display;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
         self.simple.set_ui_scale(preferences.ui_scale);
         self.document_preferences.roots = preferences.document_roots.clone();
@@ -1869,6 +1929,11 @@ impl App {
                 // The RomM title, if EmuWiz changed it for this rename.
                 self.start_romm_title(romm_title::RommTitleAction::AfterUndo { transaction_id });
             }
+            if kind == CanonicalOrganisationJobKind::Rollback {
+                // The games are back at their earlier paths: read them again,
+                // wherever the Undo was started (this page or History).
+                self.game_rename.reload_pending = true;
+            }
             self.activity.finish(
                 job.id,
                 match kind {
@@ -1933,11 +1998,15 @@ impl App {
                 PlayingLibraryJobKind::Rollback
                 | PlayingLibraryJobKind::RollbackRomm
                 | PlayingLibraryJobKind::RollbackRetroDeck => "Undoing linked-library changes",
+                PlayingLibraryJobKind::PrepareUndoPreview => "Preparing the Undo preview",
             },
             Route::Section(Section::Build),
             // A preview only reads files, so it can stop between files; every
             // other kind writes or undoes and must run to its own safe end.
-            if kind == PlayingLibraryJobKind::Preview {
+            if matches!(
+                kind,
+                PlayingLibraryJobKind::Preview | PlayingLibraryJobKind::PrepareUndoPreview
+            ) {
                 activity::CancelPolicy::SafeNow
             } else {
                 activity::CancelPolicy::NotCancellable
@@ -1961,11 +2030,55 @@ impl App {
                 state,
                 generation,
                 kind,
+                cancel: self.job_cancel_flag(id),
             },
         };
         if !self.send(id, command) {
             self.playing_library_job = None;
         }
+    }
+
+    /// Asks for an Undo preview and prepares it in the background. One
+    /// library job runs at a time, so repeated previews or Rechecks never
+    /// pile up: while one is still running, the request is refused.
+    fn request_undo_preview(
+        &mut self,
+        target: crate::playing_library_page::UndoTarget,
+        transaction: Option<archivefs_core::dat::rename_apply::RenameTransaction>,
+    ) {
+        if let Some(job) = &self.playing_library_job {
+            if job.kind == PlayingLibraryJobKind::PrepareUndoPreview
+                && self
+                    .playing_library
+                    .undo_preview_preparing_for(target, transaction.as_ref())
+            {
+                // Already being prepared: a second request starts no second
+                // reader; the running one answers both.
+                return;
+            }
+            self.playing_library.undo_preview_refused(
+                target,
+                transaction,
+                crate::playing_library_page::UNDO_PREVIEW_BUSY,
+            );
+            return;
+        }
+        self.playing_library.request_undo_for(target, transaction);
+        self.start_playing_library_job(PlayingLibraryJobKind::PrepareUndoPreview);
+        if self.playing_library_job.is_none() {
+            self.playing_library.cancel_undo();
+        }
+    }
+
+    /// Closes the Undo preview, stopping its preparation if it is running.
+    fn cancel_undo_preview(&mut self) {
+        if let Some(job) = &self.playing_library_job
+            && job.kind == PlayingLibraryJobKind::PrepareUndoPreview
+        {
+            self.job_cancel_flag(job.id)
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.playing_library.cancel_undo();
     }
 
     fn handle_playing_library_action(&mut self, action: PlayingLibraryPageAction) {
@@ -2022,6 +2135,8 @@ impl App {
                 };
                 self.start_playing_library_job(kind);
             }
+            RequestUndo(target) => self.request_undo_preview(target, None),
+            CancelUndo => self.cancel_undo_preview(),
             RollbackLast => {
                 self.start_playing_library_job(PlayingLibraryJobKind::Rollback);
             }
@@ -2081,6 +2196,26 @@ impl App {
             return;
         }
         match kind {
+            PlayingLibraryJobKind::PrepareUndoPreview => {
+                // Only the preview is taken: the page may have moved on
+                // while it was prepared, and nothing else changed.
+                self.playing_library.accept_undo_preview(&state);
+                if self.playing_library.undo_preview_preparing() {
+                    // Stopped before it finished (Cancel on its activity).
+                    self.playing_library.cancel_undo();
+                    self.activity.finish(
+                        job.id,
+                        "The Undo preview was stopped. Nothing was changed.".into(),
+                        None,
+                    );
+                } else {
+                    self.activity.finish(
+                        job.id,
+                        "Undo preview ready. Nothing has been changed.".into(),
+                        None,
+                    );
+                }
+            }
             PlayingLibraryJobKind::Preview => {
                 if generation != self.playing_library_generation
                     || job.input_fingerprint != self.playing_library.input_fingerprint()
@@ -2183,6 +2318,7 @@ impl App {
                     state.destination_error().map(str::to_owned)
                 };
                 let transaction = state.destination_transaction().cloned();
+                let undo_summary = state.esde_undo_summary().map(str::to_owned);
                 self.playing_library = *state;
                 if let Some(transaction) = transaction {
                     if let Some(existing) = self
@@ -2227,11 +2363,27 @@ impl App {
                         | PlayingLibraryJobKind::RollbackRetroDeck => {
                             "Linked-library changes were undone safely."
                         }
-                        PlayingLibraryJobKind::Preview | PlayingLibraryJobKind::Apply => {
+                        PlayingLibraryJobKind::Preview
+                        | PlayingLibraryJobKind::Apply
+                        | PlayingLibraryJobKind::PrepareUndoPreview => {
                             unreachable!()
                         }
                     };
-                    self.activity.finish(job.id, summary.into(), None);
+                    let summary = match (&undo_summary, kind) {
+                        // Say what the Undo kept, not just that it ran.
+                        // It leads with what happened (complete, partly
+                        // undone, or nothing removed yet), so no opening
+                        // "undone safely" that could contradict it.
+                        (
+                            Some(game_lists),
+                            PlayingLibraryJobKind::Rollback | PlayingLibraryJobKind::RollbackRomm,
+                        ) => game_lists.clone(),
+                        (Some(game_lists), PlayingLibraryJobKind::RollbackRetroDeck) => {
+                            format!("RetroDECK Undo finished. {game_lists}")
+                        }
+                        _ => summary.to_string(),
+                    };
+                    self.activity.finish(job.id, summary, None);
                 }
             }
         }
@@ -2344,6 +2496,10 @@ impl App {
                                 Payload::PersistentStateInventory {
                                     inventory,
                                     cheat_failures,
+                                    adoption_offers,
+                                    adopted,
+                                    state_names,
+                                    name_matches,
                                     generation,
                                 } => {
                                     if self.saves_states.job == Some(id) {
@@ -2352,7 +2508,11 @@ impl App {
                                     }
                                     if generation == self.saves_states.generation {
                                         self.saves_states.inventory = Some(inventory);
+                                        self.saves_states.state_names = state_names;
+                                        self.saves_states.name_matches = name_matches;
                                         self.saves_states.cheat_failures = cheat_failures;
+                                        self.saves_states.tracking.offers = adoption_offers;
+                                        self.saves_states.tracking.adopted = adopted;
                                         self.activity.finish(
                                             id,
                                             "Save locations checked. No files were changed.".into(),
@@ -2381,6 +2541,16 @@ impl App {
                                 Payload::SingleFileRestore(outcome) => {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
+                                    self.settle_save_step(id, message, ok);
+                                }
+                                Payload::SaveTracking(result) => {
+                                    let tracking = &mut self.saves_states.tracking;
+                                    if tracking.job == Some(id) {
+                                        tracking.job = None;
+                                    }
+                                    tracking.message = Some(result.clone());
+                                    let ok = result.is_ok();
+                                    let message = result.unwrap_or_else(|why| why);
                                     self.settle_save_step(id, message, ok);
                                 }
                                 Payload::CardRestore(outcome) => {
@@ -2628,6 +2798,7 @@ impl App {
                                 self.finish_folder_systems(Err(error.clone()));
                             }
                             if was_load_job {
+                                self.scan_pause.scan_failed();
                                 self.library_load_failed(&error);
                             }
                             if self
@@ -2976,6 +3147,10 @@ impl eframe::App for App {
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {
             // Moved games have new paths: reload, and check again from fresh.
             reload_library = true;
+            // The move (or its Undo) wrote an Organisation record: History
+            // reads those only when asked, so ask now. Without this the
+            // record first appeared in History after EmuWiz was reopened.
+            self.send(0, Command::LoadRepairHistory);
             self.folder_check.ran = false;
             self.folder_check.findings.clear();
             self.folder_check.unknown.clear();

@@ -62,6 +62,8 @@
 //! "Launch-preparation workflows" note for the wider design context this
 //! module implements the first slice of.
 
+#[cfg(target_os = "linux")]
+pub mod amiberry_adf;
 pub mod amiberry_cd_command;
 pub mod amiberry_cd_discovery;
 pub mod amiberry_cd_execution;
@@ -69,6 +71,7 @@ pub mod amiberry_cd_profile;
 pub mod amiberry_command;
 pub mod amiberry_execution;
 pub mod amiga_caps_plugin;
+pub mod amiga_display;
 pub mod amiga_hdf_working_copy;
 pub mod amiga_whdload_command;
 pub mod amiga_whdload_execution;
@@ -85,6 +88,8 @@ pub mod b_em;
 pub mod beebjit;
 #[cfg(target_os = "linux")]
 pub mod caprice32;
+#[cfg(target_os = "linux")]
+pub mod caprice32_setup;
 pub mod cemu_command;
 pub mod cemu_execution;
 pub mod cemu_readiness;
@@ -129,6 +134,7 @@ pub mod game_working_copy;
 pub mod hatari_command;
 pub mod hatari_execution;
 pub mod hatari_session;
+pub mod hatari_tos_evidence;
 pub mod input_projection;
 pub mod integration;
 pub mod mame_command;
@@ -137,13 +143,16 @@ pub mod media_handoff;
 pub mod multidisc_launch;
 pub mod pc8801_disk_saves;
 pub mod save_disk;
+pub mod tosec_disk_launch;
 pub use multidisc_launch::{MultiDiscLaunch, MultiDiscPlaylist, plan_multidisc_launch};
 #[cfg(target_os = "linux")]
 pub mod libretro_probe;
+pub mod linked_media;
 pub mod melonds_command;
 pub mod melonds_execution;
 pub mod mesen_command;
 pub mod mesen_execution;
+pub mod mesen_version;
 pub mod mgba_command;
 pub mod mgba_execution;
 #[cfg(target_os = "linux")]
@@ -210,6 +219,7 @@ pub mod stella_execution;
 pub mod topology;
 pub mod tsugaru_command;
 pub mod tsugaru_execution;
+pub mod version_probe;
 pub mod vice_command;
 pub mod vice_execution;
 pub mod vita3k_command;
@@ -231,6 +241,13 @@ mod plan_to_spawn_tests;
 #[cfg(test)]
 mod tests;
 
+#[cfg(target_os = "linux")]
+pub use amiberry_adf::{
+    AMIBERRY_ADF_DISPOSABLE_WARNING, AMIBERRY_ADF_LIMITATION, AmiberryAdfLaunchRequest,
+    AmiberryAdfRefusal, LaunchedAmiberryAdf, ReviewedAmiberryAdfProfile,
+    build_amiberry_adf_request, build_unverified_amiberry_adf_request,
+    preflight_and_launch_amiberry_adf, review_amiberry_adf_profile,
+};
 pub use amiberry_cd_command::{
     AmiberryCdCommand, AmiberryCdCommandPlan, AmiberryCdFileBinding, AmiberryCdLaunchRequest,
     build_amiberry_cd_command_plan,
@@ -248,6 +265,9 @@ pub use amiberry_execution::{
     AmiberryLaunchExecutionError, AmiberryLaunchExitReport, AmiberryLaunchPreflightError,
     AmiberryLaunchPreflightErrorKind, AmiberryLaunchSpawnError, LaunchedAmiberryProcess,
     preflight_amiberry_launch, preflight_and_launch_amiberry, spawn_amiberry,
+};
+pub use amiga_display::{
+    AmigaBorders, AmigaDisplaySettings, AmigaScaling, load_saved_amiga_display,
 };
 pub use amiga_whdload_command::{
     AmigaWHDLoadCommand, AmigaWHDLoadCommandPlan, SelectedWHDLoadSlave, VerifiedWHDLoadTarget,
@@ -455,8 +475,8 @@ pub use mesen_command::{
     MesenCommandSelection, build_mesen_command_plan,
 };
 pub use mesen_execution::{
-    MesenLaunchPreflightError, MesenLaunchPreflightErrorKind, MesenLaunchRequest,
-    preflight_mesen_launch, spawn_mesen,
+    LaunchedMesenProcess, MesenLaunchPreflightError, MesenLaunchPreflightErrorKind,
+    MesenLaunchRequest, preflight_and_launch_mesen, preflight_mesen_launch, spawn_mesen,
 };
 pub use mgba_command::{
     MGBA_SUPPORTED_PLATFORM_IDS, MgbaCommand, MgbaCommandPlan, MgbaCommandSelection,
@@ -594,6 +614,11 @@ pub use topology::{
     MediaTopologyActionSafety, MediaTopologyLaunchProjection, MediaTopologyMissingMedia,
     build_launch_plan_with_media_set, project_media_set_for_launch,
 };
+pub use tosec_disk_launch::{
+    TosecDiskDecision, current_tosec_disk_launch_decision, default_tosec_identity_paths,
+    recheck_tosec_disk_identity, tosec_disk_canonical_identity, tosec_disk_launch_decision,
+    tosec_disk_launch_decision_at,
+};
 pub use tsugaru_command::{
     TSUGARU_SUPPORTED_PLATFORM_ID, TsugaruCommand, TsugaruCommandPlan, TsugaruMediaFormat,
     build_tsugaru_command_plan, tsugaru_media_format,
@@ -667,6 +692,8 @@ pub mod dolphin_profile_composition;
 
 /// NES/FDS media and firmware launch gates.
 pub mod mesen_nes;
+/// Zipped NES cartridges for native Mesen: native or verified-header route.
+pub mod mesen_nes_zip;
 
 pub mod nkit_readiness;
 

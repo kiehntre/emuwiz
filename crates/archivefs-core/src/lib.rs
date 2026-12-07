@@ -198,15 +198,16 @@ pub use database::{
     DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord, DiscoveryDetailsPage,
     DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition, InterruptedWrite,
     JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo, LibraryDatState,
-    MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS, MissingArchiveRemovalResult,
-    PersistedArchive, PersistedSetAuditDependency, PersistedSetAuditResult, PlatformAlias,
-    PlatformAssignmentChange, PlatformCorrectionCandidate, PlatformCorrectionGroup,
-    PlatformCorrectionPreview, PlatformCorrectionReceiptSummary, PlatformCorrectionRecordSummary,
-    PlatformCorrectionRefusal, PlatformCorrectionReview, PlatformCorrections,
-    PlatformCorrectionsApplied, PlatformCorrectionsUndone, PlatformIdentityApplyOutcome,
-    PlatformIdentityConflictDetail, PlatformIdentityEnrichmentSummary, PlatformProvenanceClass,
-    PlatformProvenanceDetails, PlatformRefusalCounts, PlatformReviewItem, PreservedFile,
-    ROMM_PLATFORM_SOURCE, RecentScanAdditions, RegisteredSourceFolder, RommPlatformSuggestion,
+    MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice,
+    MissingArchiveRemovalResult, PersistedArchive, PersistedSetAuditDependency,
+    PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate,
+    PlatformCorrectionGroup, PlatformCorrectionPreview, PlatformCorrectionReceiptSummary,
+    PlatformCorrectionRecordSummary, PlatformCorrectionRefusal, PlatformCorrectionReview,
+    PlatformCorrections, PlatformCorrectionsApplied, PlatformCorrectionsUndone,
+    PlatformIdentityApplyOutcome, PlatformIdentityConflictDetail,
+    PlatformIdentityEnrichmentSummary, PlatformProvenanceClass, PlatformProvenanceDetails,
+    PlatformRefusalCounts, PlatformReviewItem, PreservedFile, ROMM_PLATFORM_SOURCE,
+    RecentScanAdditions, RegisteredSourceFolder, RommPlatformSuggestion,
     SOURCE_PLATFORM_ASSIGNMENT_SOURCE, SavedDatEvidenceRow, SavedDatEvidenceStatus,
     ScanPersistSummary, ScanRunCounts, ScummVmScanReport, SourceFolderRecord, SourceRole,
     SourceScanStatus, TopologyPersistOutcome, UNDO_REFUSED_CHANGED_SINCE_REPAIR,
@@ -272,6 +273,7 @@ pub mod archive_play_route;
 pub mod floppy_set_stage;
 pub mod game_identity;
 pub mod ipf_info;
+pub mod scan_links;
 pub mod scummvm_detection;
 pub mod zip_cartridge_stage;
 pub mod zip_floppy_set;
@@ -591,6 +593,10 @@ pub mod gamecube_wii_boot_evidence;
 /// Pure, read-only PS3 folder-install layout evidence (`PS3_GAME/`
 /// directory tree) and a bounded `.pkg` header observer.
 pub mod ps3_disc_evidence;
+
+/// What a PlayStation 3 `.pkg` says about itself (game, add-on data, licence
+/// need, sizes), package grouping by title, and incomplete extracted games.
+pub mod ps3_packages;
 
 /// Pure, read-only 3DO ("Opera" filesystem) boot/volume evidence.
 pub mod threedo_boot_evidence;
@@ -4176,7 +4182,9 @@ pub fn scan_source_folder_at(
         triggered_by,
         &configured_mount_root_at(config_path)?,
     )?;
-    refresh_configured_mame_arcade_identity(&mut database, &[target.to_path_buf()])?;
+    ScanControl::run_unwatched(|control| {
+        refresh_configured_mame_arcade_identity(&mut database, &[target.to_path_buf()], control)
+    })?;
     Ok(summary)
 }
 
@@ -4205,10 +4213,154 @@ pub fn configured_mount_root_at(config_path: &Path) -> Result<PathBuf> {
         .unwrap_or_default())
 }
 
+/// What the caller of a library scan can do while it runs: ask it to stop at
+/// the next safe point, and hear how far it has got (phases and counts that
+/// were measured, never estimated). Stopping keeps what is finished: sources
+/// already scanned are saved, sources not reached are left exactly as they
+/// were (never marked missing), and the arcade check keeps its previous
+/// results.
+pub struct ScanControl<'a> {
+    pub cancel: &'a std::sync::atomic::AtomicBool,
+    pub progress: &'a mut dyn FnMut(job_progress::JobProgress),
+    /// Set when the scan stopped early: where [`resume_scan_controlled`]
+    /// carries on from. Nothing is held open while it waits.
+    pub stopped_at: Option<ScanStoppedAt>,
+}
+
+/// Where a stopped scan can carry on from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanStoppedAt {
+    /// These enabled sources were not reached (their games are untouched);
+    /// the arcade check had not run either.
+    Sources(Vec<PathBuf>),
+    /// `source` was stopped part-way through, after `entries_checked` of its
+    /// directory entries: the games it reached are saved, the rest of it is
+    /// kept exactly as it was (never marked missing). `later` sources were
+    /// not reached at all, nor was the arcade check. No total is known
+    /// without listing the whole source, so none is given.
+    WithinSource {
+        source: PathBuf,
+        entries_checked: u64,
+        later: Vec<PathBuf>,
+    },
+    /// Every source was scanned and saved; the arcade check had not finished
+    /// (its previous results are kept).
+    ArcadeCheck,
+}
+
+impl ScanStoppedAt {
+    /// The sources a resumed scan walks, the part-scanned one first. Walking
+    /// it again lists its folders, but files saved before the stop match
+    /// their saved fingerprints and are not read again.
+    pub fn sources_left(&self) -> Vec<PathBuf> {
+        match self {
+            Self::Sources(left) => left.clone(),
+            Self::WithinSource { source, later, .. } => std::iter::once(source.clone())
+                .chain(later.iter().cloned())
+                .collect(),
+            Self::ArcadeCheck => Vec::new(),
+        }
+    }
+}
+
+impl<'a> ScanControl<'a> {
+    pub fn new(
+        cancel: &'a std::sync::atomic::AtomicBool,
+        progress: &'a mut dyn FnMut(job_progress::JobProgress),
+    ) -> Self {
+        Self {
+            cancel,
+            progress,
+            stopped_at: None,
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn report(&mut self, progress: job_progress::JobProgress) {
+        (self.progress)(progress)
+    }
+
+    /// Runs `work` with a control nobody stops or watches.
+    pub(crate) fn run_unwatched<T>(work: impl FnOnce(&mut ScanControl<'_>) -> T) -> T {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut ignore = |_: job_progress::JobProgress| {};
+        work(&mut ScanControl::new(&cancel, &mut ignore))
+    }
+}
+
+/// [`scan_all_enabled_sources_default`] that `control` can stop and watch.
+pub fn scan_all_enabled_sources_controlled(
+    control: &mut ScanControl<'_>,
+) -> Result<ScanPersistSummary> {
+    scan_all_enabled_sources_at_controlled(
+        &default_config_path()?,
+        &default_database_path()?,
+        "cli-scan-all-sources",
+        None,
+        control,
+    )
+}
+
+/// Carries on a scan that stopped at `from`: scans only the sources it had
+/// not reached and then runs the arcade check, or runs only the arcade check.
+/// Returns the scan summary when sources were scanned. A source no longer
+/// enabled is simply not scanned.
+pub fn resume_scan_controlled(
+    from: &ScanStoppedAt,
+    control: &mut ScanControl<'_>,
+) -> Result<Option<ScanPersistSummary>> {
+    let (config_path, database_path) = (default_config_path()?, default_database_path()?);
+    match from {
+        ScanStoppedAt::Sources(_) | ScanStoppedAt::WithinSource { .. } => {
+            scan_all_enabled_sources_at_controlled(
+                &config_path,
+                &database_path,
+                "cli-scan-all-sources",
+                Some(&from.sources_left()),
+                control,
+            )
+            .map(Some)
+        }
+        ScanStoppedAt::ArcadeCheck => {
+            let paths: Vec<PathBuf> = load_source_folder_configs_from(&config_path)?
+                .into_iter()
+                .filter(|source| source.enabled)
+                .map(|source| source.path)
+                .collect();
+            let mut database = Database::open_or_create(&database_path)?;
+            refresh_configured_mame_arcade_identity(&mut database, &paths, control)?;
+            Ok(None)
+        }
+    }
+}
+
 pub fn scan_all_enabled_sources_at(
     config_path: &Path,
     database_path: &Path,
     triggered_by: &str,
+) -> Result<ScanPersistSummary> {
+    ScanControl::run_unwatched(|control| {
+        scan_all_enabled_sources_at_controlled(
+            config_path,
+            database_path,
+            triggered_by,
+            None,
+            control,
+        )
+    })
+}
+
+/// `only`: scan just these enabled sources (a resumed scan); the others are
+/// recorded as not attempted, so nothing of theirs is marked missing.
+pub fn scan_all_enabled_sources_at_controlled(
+    config_path: &Path,
+    database_path: &Path,
+    triggered_by: &str,
+    only: Option<&[PathBuf]>,
+    control: &mut ScanControl<'_>,
 ) -> Result<ScanPersistSummary> {
     let sources = load_source_folder_configs_from(config_path)?;
     let all_paths: Vec<PathBuf> = sources.iter().map(|source| source.path.clone()).collect();
@@ -4231,18 +4383,28 @@ pub fn scan_all_enabled_sources_at(
         .filter(|s| !s.enabled)
         .map(|s| s.path.clone())
         .collect();
-    let summary = database::scan_and_persist_folders_with_skipped(
+    let scanned: Vec<RegisteredSourceFolder> = enabled_folders
+        .iter()
+        .filter(|folder| only.is_none_or(|only| only.contains(&folder.path)))
+        .cloned()
+        .collect();
+    let summary = database::scan_and_persist_folders_controlled(
         &mut database,
-        &enabled_folders,
+        &scanned,
         triggered_by,
         &skipped,
         &configured_mount_root_at(config_path)?,
+        control,
     )?;
+    if control.stopped() {
+        control.stopped_at.get_or_insert(ScanStoppedAt::ArcadeCheck);
+        return Ok(summary);
+    }
     let paths = enabled_folders
         .iter()
         .map(|folder| folder.path.clone())
         .collect::<Vec<_>>();
-    refresh_configured_mame_arcade_identity(&mut database, &paths)?;
+    refresh_configured_mame_arcade_identity(&mut database, &paths, control)?;
     Ok(summary)
 }
 
@@ -4254,6 +4416,7 @@ pub fn scan_all_enabled_sources_at(
 fn refresh_configured_mame_arcade_identity(
     database: &mut Database,
     roots: &[PathBuf],
+    control: &mut ScanControl<'_>,
 ) -> Result<()> {
     let config_path = dat::sources::default_dat_sources_config_path()?;
     let config = dat::sources::load_dat_sources_config_from(config_path)?;
@@ -4269,6 +4432,10 @@ fn refresh_configured_mame_arcade_identity(
         .map_err(ArchiveFsError::Config)?;
     let audited_at = format!("{:?}", std::time::SystemTime::now());
     for root in roots {
+        if control.stopped() {
+            control.stopped_at = Some(ScanStoppedAt::ArcadeCheck);
+            return Ok(());
+        }
         let arcade_root = if root
             .file_name()
             .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("arcade"))
@@ -4280,16 +4447,53 @@ fn refresh_configured_mame_arcade_identity(
         if !arcade_root.is_dir() {
             continue;
         }
+        // Member hashes are reused only where a replaced file shows.
+        let mut reader = if identity_source::hashing::storage_is_weak(&arcade_root) {
+            dat::mame_arcade_join::PhysicalReader::default()
+        } else {
+            dat::mame_arcade_join::PhysicalReader::with_cache(
+                dat::arcade_member_hashes::MemberHashCache::open_beside(database.path()),
+            )
+        };
         let join_started = std::time::Instant::now();
-        let report =
-            dat::mame_arcade_join::join_extracted_arcade_root(&dat, &arcade_root, &audited_at)
-                .map_err(ArchiveFsError::Config)?;
+        let report = dat::mame_arcade_join::join_extracted_arcade_root_controlled(
+            &dat,
+            &arcade_root,
+            &audited_at,
+            &mut reader,
+            control,
+        );
+        // What was read is worth keeping even when the check stopped.
+        if let Some(cache) = reader.cache.as_mut() {
+            cache.save();
+        }
+        let Some(report) = report.map_err(ArchiveFsError::Config)? else {
+            control.stopped_at = Some(ScanStoppedAt::ArcadeCheck);
+            log::info!(
+                "MAME Arcade check stopped at {}; earlier results kept",
+                arcade_root.display()
+            );
+            return Ok(());
+        };
         log::info!(
-            "MAME Arcade join prepared {} logical sets from {} in {:?}",
+            "MAME Arcade join prepared {} logical sets from {} in {:?} ({} members reused, {} read)",
             report.evidence.len(),
             arcade_root.display(),
-            join_started.elapsed()
+            join_started.elapsed(),
+            reader.reused,
+            reader.read
         );
+        if arcade_join_unchanged(database, &report)? {
+            log::info!(
+                "MAME Arcade audit for {} unchanged; saved results kept",
+                arcade_root.display()
+            );
+            continue;
+        }
+        control.report(job_progress::JobProgress::new(
+            "Saving arcade results",
+            "steps",
+        ));
         let persist_started = std::time::Instant::now();
         let rows = database.persist_mame_arcade_join(&report)?;
         log::info!(
@@ -4299,6 +4503,33 @@ fn refresh_configured_mame_arcade_identity(
         );
     }
     Ok(())
+}
+
+/// Whether the saved join for this DAT already says exactly what `report`
+/// says, set for set (only the time it was checked differs). Then nothing is
+/// written.
+fn arcade_join_unchanged(
+    database: &Database,
+    report: &dat::mame_arcade_join::ArcadeJoinReport,
+) -> Result<bool> {
+    let mut saved = database.mame_arcade_join_for_dat(&report.dat_sha256)?;
+    let mut fresh: Vec<_> = report
+        .evidence
+        .iter()
+        .filter(|evidence| evidence.class != dat::mame_arcade_join::ArcadeJoinClass::NotFound)
+        .cloned()
+        .collect();
+    if saved.len() != fresh.len()
+        || !database.mame_arcade_join_exists_for_dat(&report.dat_sha256)?
+    {
+        return Ok(false);
+    }
+    for evidence in saved.iter_mut().chain(fresh.iter_mut()) {
+        evidence.audited_at.clear();
+    }
+    saved.sort_by(|a, b| a.logical_set_name.cmp(&b.logical_set_name));
+    fresh.sort_by(|a, b| a.logical_set_name.cmp(&b.logical_set_name));
+    Ok(saved == fresh)
 }
 
 /// Resolves a CLI-style `<id-or-path>` argument to a configured source
@@ -4475,7 +4706,10 @@ fn parse_string_array(value: &str, line_number: usize) -> Result<Vec<String>> {
 /// Whether a stored `archive_kind` names a directory-shaped catalogue item
 /// (an extracted arcade set or ScummVM game folder) rather than a file.
 pub fn archive_kind_is_directory_item(kind: &str) -> bool {
-    matches!(kind, "arcade_set_directory" | "scummvm_directory")
+    matches!(
+        kind,
+        "arcade_set_directory" | "scummvm_directory" | "game_directory"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -4503,6 +4737,12 @@ pub enum ArchiveKind {
     /// files are never mounted, and the row implies detection, not launchability
     /// (a launch re-detects).
     ScummVmDirectory,
+    /// One extracted console game folder (PlayStation 3, PlayStation 4)
+    /// recognised from its own layout and its verified `PARAM.SFO` title ID.
+    /// The folder is the single catalogue item: scanning does not descend
+    /// into it, so its executables and assets never become games, and it is
+    /// never a mount input.
+    GameDirectory,
     /// A preservation-only media record: kept in the library with an
     /// import-time SHA-256 fingerprint, but never a game entry, never a DAT
     /// game match, and never a mount or launch input. Today only a structurally recognised ZX Spectrum RZX
@@ -4521,6 +4761,7 @@ impl ArchiveKind {
             "direct_game_image" => Some(Self::DirectGameImage),
             "arcade_set_directory" => Some(Self::ArcadeSetDirectory),
             "scummvm_directory" => Some(Self::ScummVmDirectory),
+            "game_directory" => Some(Self::GameDirectory),
             "preservation_recording" => Some(Self::PreservationRecording),
             _ => None,
         }
@@ -4536,6 +4777,7 @@ impl ArchiveKind {
             Self::DirectGameImage => "direct_game_image",
             Self::ArcadeSetDirectory => "arcade_set_directory",
             Self::ScummVmDirectory => "scummvm_directory",
+            Self::GameDirectory => "game_directory",
             Self::PreservationRecording => "preservation_recording",
         }
     }
@@ -4559,6 +4801,7 @@ impl ArchiveKind {
                 | Self::DirectGameImage
                 | Self::ArcadeSetDirectory
                 | Self::ScummVmDirectory
+                | Self::GameDirectory
                 | Self::PreservationRecording
         )
     }
@@ -4825,6 +5068,48 @@ impl Archive {
         })
     }
 
+    /// One recognised extracted game folder. `row_path` is where the library
+    /// lists it (under a followed folder link, the path through the link);
+    /// `real` is the folder itself, already verified by the caller.
+    fn from_game_directory(
+        row_path: &Path,
+        real: &Path,
+        source_root: &Path,
+        game: &GameFolder,
+    ) -> Option<Self> {
+        let metadata = fs::symlink_metadata(real)
+            .ok()
+            .filter(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())?;
+        let mut identity = ArchiveIdentity::from_path(row_path, source_root, Some(&metadata));
+        identity.platform = Some(game.platform.into());
+        identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
+        // A folder named only by its title ID (`CUSA12345`) says nothing to
+        // a person: the game's own title, or the folder above, reads better.
+        let own_name = row_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if own_name.eq_ignore_ascii_case(&game.title_id) {
+            let better = game.title.clone().or_else(|| {
+                row_path
+                    .parent()
+                    .filter(|parent| *parent != source_root)
+                    .and_then(|parent| parent.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+            });
+            if let Some(title) = better.filter(|title| !title.trim().is_empty()) {
+                identity.display_name = title.trim().to_string();
+                identity.normalized_name = safe_mount_name(Path::new(title.trim())).to_lowercase();
+            }
+        }
+        Some(Self {
+            path: row_path.to_path_buf(),
+            kind: ArchiveKind::GameDirectory,
+            identity,
+            health: ArchiveHealth::Pending,
+        })
+    }
+
     fn from_scan_fingerprint(
         path: &Path,
         source_root: &Path,
@@ -4907,9 +5192,14 @@ impl Archive {
                 .flatten()
             })?,
         };
-        let metadata = fs::symlink_metadata(path)
-            .ok()
-            .filter(|metadata| metadata.is_file() && !metadata.file_type().is_symlink());
+        // A game file reached through a link is described by its target (the
+        // scanner has already followed the link through `scan_links`, which
+        // checks remote mounts first); the row's path stays the link.
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => fs::metadata(path).ok(),
+            other => other.ok(),
+        }
+        .filter(fs::Metadata::is_file);
         Some(Self {
             path: path.to_path_buf(),
             kind,
@@ -5235,7 +5525,7 @@ fn detect_game_boy_header_platform(path: &Path) -> Option<&'static str> {
     if !matches!(extension.as_str(), "gb" | "gbc") {
         return None;
     }
-    let safe = safe_read::open_bounded_read(path, &safe_read::TrustedRoots::none()).ok()?;
+    let safe = scan_links::open_scanned_row(path).ok()?;
     if safe.len() < gb_header_evidence::GB_MIN_ROM_BYTES {
         return None;
     }
@@ -6335,6 +6625,16 @@ pub struct ArchiveStatus {
     pub state: MountState,
 }
 
+/// What following one link during a scan gave.
+enum Followed {
+    /// A file link: the stored target text and the real file.
+    File(PathBuf, PathBuf),
+    /// A folder link to walk.
+    Folder(scan_links::FolderWalk),
+    /// Not followed (a diagnostic says why).
+    No,
+}
+
 pub struct ArchiveScanner<'a> {
     config: &'a Config,
     /// Nested mounts whose cached observations may be reused (see
@@ -6344,6 +6644,17 @@ pub struct ArchiveScanner<'a> {
     /// present (see
     /// [`ArchiveScanner::with_listed_discs`]).
     listed_discs: HashMap<PathBuf, bool>,
+    /// Follows game-file links (see [`scan_links`]); shared by the whole scan
+    /// so each remote mount is checked at most once.
+    links: std::sync::Mutex<scan_links::LinkResolver>,
+    /// Whether links to folders are followed (see
+    /// [`scan_links::ScanLinkSettings`]).
+    follow_folder_links: bool,
+    /// Folders followed through a link in this scan, by device and inode,
+    /// with the link that was followed: one folder is walked once.
+    followed_folders: std::sync::Mutex<HashMap<(u64, u64), PathBuf>>,
+    /// Asked to stop (see [`ArchiveScanner::with_stop`]).
+    stop: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 // v2 records that stable direct-media classifications are reusable under the
@@ -6572,6 +6883,9 @@ pub struct ArchiveScanDiscovery {
     pub skipped_files: Vec<SkippedFile>,
     pub timings: ScanPhaseTimings,
     pub entries_seen: usize,
+    /// The walk was stopped part-way (see [`ArchiveScanner::with_stop`]):
+    /// what it found is real, what it did not reach is unknown.
+    pub stopped: bool,
     pub scan_errors: Vec<ScanError>,
     pub scan_errors_total: usize,
     /// Compact fingerprints for deterministic skipped files. This is retained
@@ -6585,6 +6899,55 @@ pub struct ArchiveScanDiscovery {
     /// are counted there, not against the source, so one unreadable mount
     /// cannot make the rest of the source partial.
     pub nested_areas: Vec<DiscoveredNestedArea>,
+    /// Links met in source folders that did not become rows, with why
+    /// (broken, looping, unavailable, a linked folder, or folded because the
+    /// game is already listed). Never counted as scan errors.
+    pub links: Vec<scan_links::LinkDiagnostic>,
+    /// Links that became rows, with their resolved targets.
+    pub linked_rows: Vec<scan_links::LinkedRow>,
+    /// Extracted game folders recognised in this scan, by row path: one
+    /// library row each (kind `game_directory`), never walked into.
+    pub game_folders: Vec<(PathBuf, GameFolder)>,
+    /// Folders laid out as an extracted game that cannot be played because
+    /// required items are absent. Never a library row and never walked into
+    /// (their insides are not games); reported so the folder does not just
+    /// vanish. Nothing is repaired or created.
+    pub incomplete_game_folders: Vec<IncompleteGameFolder>,
+    /// PlayStation packages grouped by the title ID each states in its own
+    /// header: one library entry per game. See [`PackageGroupRow`].
+    pub package_groups: Vec<PackageGroupRow>,
+}
+
+/// The packages of one PlayStation game (base game, game data, updates) and,
+/// when there is one, its extracted game folder: ONE library entry (`row`).
+/// The other packages are not listed as games of their own, except a package
+/// that already had a library entry before this scan, which keeps it (its
+/// favourites, history and choices are never dropped by grouping). The files
+/// themselves are never touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageGroupRow {
+    /// The library entry: the game folder when there is one, otherwise the
+    /// base-game package, otherwise the first package.
+    pub row: PathBuf,
+    pub platform: &'static str,
+    pub title_id: String,
+    /// Packages of this game that are part of `row`'s entry, not entries.
+    pub folded: Vec<PathBuf>,
+    /// Packages of this game that keep an entry they already had.
+    pub kept: Vec<PathBuf>,
+    /// PlayStation 3 only: what can be done with the packages as they are.
+    pub state: Option<ps3_packages::PackageGroupState>,
+}
+
+/// An extracted game folder with required items missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompleteGameFolder {
+    /// Where the library would have shown it (under a link when reached
+    /// through one).
+    pub path: PathBuf,
+    pub platform: &'static str,
+    /// What is missing, in plain words.
+    pub missing: Vec<&'static str>,
 }
 
 /// One nested filesystem found inside a source during discovery.
@@ -6630,7 +6993,7 @@ impl ArchiveScanDiscovery {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.scan_errors_total == 0
+        self.scan_errors_total == 0 && !self.stopped
     }
 
     /// Records an error against the nested area it happened in, or against
@@ -6670,13 +7033,76 @@ impl ArchiveScanDiscovery {
     }
 }
 
+/// Lets a test act at an exact point of the walk (after each archive found).
+#[cfg(test)]
+pub(crate) mod scan_test_hook {
+    use std::cell::RefCell;
+    thread_local! {
+        static ARCHIVE_FOUND: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    }
+    pub(crate) fn on_archive_found(action: impl FnMut() + 'static) {
+        ARCHIVE_FOUND.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
+    }
+    pub(crate) fn clear() {
+        ARCHIVE_FOUND.with(|slot| *slot.borrow_mut() = None);
+    }
+    pub(super) fn archive_found() {
+        ARCHIVE_FOUND.with(|slot| {
+            if let Some(action) = slot.borrow_mut().as_mut() {
+                action()
+            }
+        });
+    }
+}
+
 impl<'a> ArchiveScanner<'a> {
     pub fn new(config: &'a Config) -> Self {
         Self {
             config,
             trusted_nested_areas: Vec::new(),
             listed_discs: HashMap::new(),
+            links: std::sync::Mutex::new(scan_links::LinkResolver::live(None)),
+            follow_folder_links: scan_links::ScanLinkSettings::load().follow_folder_links,
+            followed_folders: std::sync::Mutex::new(HashMap::new()),
+            stop: None,
         }
+    }
+
+    /// Follows links to folders (or not), overriding the saved setting.
+    pub fn with_folder_links(mut self, follow: bool) -> Self {
+        self.follow_folder_links = follow;
+        self
+    }
+
+    /// The bounded availability check used before a link is followed into a
+    /// remote (FUSE or network) mount. Without one, such links are reported
+    /// as not checked and never followed.
+    pub fn with_remote_probe(self, probe: Box<scan_links::RemoteProbe>) -> Self {
+        *self.links.lock().unwrap_or_else(|e| e.into_inner()) =
+            scan_links::LinkResolver::live(Some(probe));
+        self
+    }
+
+    /// Tests: scan with a given link resolver (a synthetic mount table).
+    #[cfg(test)]
+    pub(crate) fn with_link_resolver(self, resolver: scan_links::LinkResolver) -> Self {
+        *self.links.lock().unwrap_or_else(|e| e.into_inner()) = resolver;
+        self
+    }
+
+    /// Stop the walk when `stop` is set: checked before each directory and
+    /// each file, so the file being inspected is finished first and nothing
+    /// after it is read. The discovery is then marked
+    /// [`ArchiveScanDiscovery::stopped`] and is never complete, so nothing it
+    /// did not reach can be called missing.
+    pub fn with_stop(mut self, stop: &'a std::sync::atomic::AtomicBool) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop
+            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The disc sheets and ISOs already in the library, each with whether it
@@ -6731,7 +7157,16 @@ impl<'a> ArchiveScanner<'a> {
             })
             .collect();
         let mut discovery = ArchiveScanDiscovery::default();
+        {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            for source in &self.config.source_folders {
+                links.trust_mount_of(source);
+            }
+        }
         for (source_index, source) in self.config.source_folders.iter().enumerate() {
+            if discovery.stopped {
+                break;
+            }
             debug!("scanning source folder {}", source.display());
             let source_id = fingerprints.get(source_index).map(|(id, _)| *id);
             let mut excluded_roots = nested_source_roots(source, &self.config.source_folders);
@@ -6753,6 +7188,8 @@ impl<'a> ArchiveScanner<'a> {
                 &excluded_roots,
             )?;
         }
+        self.fold_linked_rows(&mut discovery);
+        self.group_package_rows(&mut discovery, fingerprints, &fingerprint_map);
         discovery.skipped_files.sort_by(|left, right| {
             left.path
                 .cmp(&right.path)
@@ -6772,6 +7209,119 @@ impl<'a> ArchiveScanner<'a> {
             discovery.archives.len()
         );
         Ok(discovery)
+    }
+
+    /// Groups PlayStation 3 and 4 package rows by the title ID each package
+    /// states in its own header (never by file name), together with an
+    /// extracted game folder of the same title, so one game is one entry.
+    /// A package on storage that is remote, or that cannot be read as a
+    /// package, is left as it is.
+    fn group_package_rows(
+        &self,
+        discovery: &mut ArchiveScanDiscovery,
+        fingerprints: &[(i64, ScanFingerprint)],
+        fingerprint_map: &HashMap<(i64, PathBuf), &ScanFingerprint>,
+    ) {
+        use std::collections::BTreeMap;
+        let had_row = |path: &Path| {
+            self.config
+                .source_folders
+                .iter()
+                .enumerate()
+                .any(|(index, source)| {
+                    fingerprints.get(index).is_some_and(|(id, _)| {
+                        path.strip_prefix(source).is_ok_and(|relative| {
+                            fingerprint_map.contains_key(&(*id, relative.to_path_buf()))
+                        })
+                    })
+                })
+        };
+        let resolver = scan_links::LinkResolver::live(None);
+        // (platform, title ID) -> packages, in path order.
+        let mut packages: BTreeMap<(&'static str, String), Vec<PathBuf>> = BTreeMap::new();
+        let mut ps3_facts = Vec::new();
+        let mut rows: Vec<&Archive> = discovery
+            .archives
+            .iter()
+            .filter(|archive| {
+                archive.kind == ArchiveKind::DirectGameImage
+                    && archive
+                        .path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("pkg"))
+            })
+            .collect();
+        rows.sort_by(|left, right| left.path.cmp(&right.path));
+        for archive in rows {
+            let path = &archive.path;
+            if !scan_links::runs_through_link(path) && resolver.is_remote(path) {
+                continue;
+            }
+            // The package's own header says what it is. A folder that names
+            // another platform is respected; a folder that names none (a
+            // linked collection under any name) leaves it to the header.
+            let platform = archive.identity.platform.as_deref();
+            if matches!(platform, Some("PS3") | None)
+                && let Ok(fact) = ps3_packages::observe_package_row(path)
+            {
+                if let Some(title_id) = fact.title_id.clone() {
+                    packages
+                        .entry(("PS3", title_id))
+                        .or_default()
+                        .push(path.clone());
+                }
+                ps3_facts.push(fact);
+            } else if matches!(platform, Some("PS4") | None)
+                && let Some((_, title_id)) = ps3_packages::observe_ps4_package_title(path)
+            {
+                packages
+                    .entry(("PS4", title_id))
+                    .or_default()
+                    .push(path.clone());
+            }
+        }
+        let (ps3_groups, _) = ps3_packages::group_packages(ps3_facts);
+        let mut folded_rows = std::collections::HashSet::new();
+        for ((platform, title_id), members) in packages {
+            let ps3_group = ps3_groups
+                .iter()
+                .find(|group| platform == "PS3" && group.title_id == title_id);
+            // The entry: a game folder of this title (a base game before an
+            // update or add-on), else the base-game package, else the first.
+            let folder = discovery
+                .game_folders
+                .iter()
+                .filter(|(_, game)| game.platform == platform && game.title_id == title_id)
+                .min_by_key(|(path, game)| (game.content != GameFolderContent::Game, path.clone()))
+                .map(|(path, _)| path.clone());
+            let row = folder
+                .or_else(|| {
+                    ps3_group
+                        .and_then(|group| group.games.iter().map(|fact| fact.path.clone()).min())
+                })
+                .unwrap_or_else(|| members[0].clone());
+            let (kept, folded): (Vec<PathBuf>, Vec<PathBuf>) = members
+                .into_iter()
+                .filter(|member| *member != row)
+                .partition(|member| had_row(member));
+            folded_rows.extend(folded.iter().cloned());
+            discovery.package_groups.push(PackageGroupRow {
+                row,
+                platform,
+                title_id,
+                folded,
+                kept,
+                state: ps3_group.map(ps3_packages::PackageGroup::state),
+            });
+        }
+        if !folded_rows.is_empty() {
+            discovery
+                .archives
+                .retain(|archive| !folded_rows.contains(&archive.path));
+            discovery
+                .linked_rows
+                .retain(|row| !folded_rows.contains(&row.link));
+        }
     }
 
     pub fn mount_plans(&self) -> Result<Vec<MountPlan>> {
@@ -6838,9 +7388,19 @@ impl<'a> ArchiveScanner<'a> {
         let root_mount = catalogue_health::directory_mount(source)
             .map(|mount| mount.mount_id)
             .map_err(|error| ArchiveFsError::io(source.to_path_buf(), error))?;
-        let mut directories = vec![(source.to_path_buf(), 0_usize, root_mount, None::<usize>)];
+        let mut directories = vec![(
+            source.to_path_buf(),
+            0_usize,
+            root_mount,
+            None::<usize>,
+            None::<std::sync::Arc<scan_links::FolderWalk>>,
+        )];
         let untrusted_fingerprints = HashMap::new();
-        while let Some((directory, depth, parent_mount, mut area)) = directories.pop() {
+        while let Some((directory, depth, parent_mount, mut area, walk)) = directories.pop() {
+            if self.stop_requested() {
+                discovery.stopped = true;
+                return Ok(());
+            }
             discovery.timings.directories_visited += 1;
             let traversal_started = Instant::now();
             let before = match fs::symlink_metadata(&directory) {
@@ -6880,6 +7440,19 @@ impl<'a> ArchiveScanner<'a> {
                     continue;
                 }
             };
+            if depth > 0 && directory_mount.mount_id != parent_mount && walk.is_some() {
+                // A further filesystem inside a followed folder link is not
+                // walked (its ownership would have no root of its own).
+                discovery.record_error_in(
+                    area,
+                    directory.clone(),
+                    format!(
+                        "a separate drive inside a followed folder link is not scanned: {}",
+                        directory.display()
+                    ),
+                );
+                continue;
+            }
             if depth > 0 && directory_mount.mount_id != parent_mount {
                 discovery
                     .nested_boundaries
@@ -6922,6 +7495,10 @@ impl<'a> ArchiveScanner<'a> {
                 {
                     &untrusted_fingerprints
                 }
+                // Inside a followed folder the cache is trusted by the same
+                // rule as a plain folder (name, size and time to the
+                // nanosecond), except on a FUSE or network mount.
+                _ if walk.as_ref().is_some_and(|walk| walk.remote) => &untrusted_fingerprints,
                 _ => fingerprints,
             };
             let directory_device = directory_mount.mount_id;
@@ -6937,9 +7514,20 @@ impl<'a> ArchiveScanner<'a> {
                 }
             };
             let mut child_directories = Vec::new();
+            // A marker folder seen in this listing (`PS3_GAME`, `sce_sys`)
+            // makes this folder a possible extracted game; what this listing
+            // adds is dropped again if the folder verifies as one.
+            let mut game_marker = None;
+            let rows_before = discovery.archives.len();
+            let linked_rows_before = discovery.linked_rows.len();
+            let area_rows_before = area.map(|index| discovery.nested_areas[index].archives);
             discovery.timings.filesystem_traversal_ns += traversal_started.elapsed().as_nanos();
-            for entry in read_dir {
+            for entry in LinksLast::new(read_dir) {
                 crate::exit_hold::progress();
+                if self.stop_requested() {
+                    discovery.stopped = true;
+                    return Ok(());
+                }
                 discovery.entries_seen = discovery.entries_seen.saturating_add(1);
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -6953,7 +7541,12 @@ impl<'a> ArchiveScanner<'a> {
                     }
                 };
                 let candidate_started = Instant::now();
-                let path = entry.path();
+                // Inside a followed folder link, the real entry is read and
+                // the game is listed under the link.
+                let real_path = entry.path();
+                let path = walk
+                    .as_ref()
+                    .map_or_else(|| real_path.clone(), |walk| walk.alias(&real_path));
                 let file_type = match entry.file_type() {
                     Ok(file_type) => file_type,
                     Err(error) => {
@@ -6965,17 +7558,59 @@ impl<'a> ArchiveScanner<'a> {
                         continue;
                     }
                 };
-                if file_type.is_symlink() {
+                // A link set aside by Remove link or a retarget (kept only so
+                // Undo can put it back) is never a game.
+                if path.file_name().is_some_and(|name| {
+                    repair::link_repair::is_held_link_name(&name.to_string_lossy())
+                }) {
                     continue;
                 }
+                let mut linked = None;
+                if file_type.is_symlink() {
+                    match self.follow_link(&real_path, &path, &mut discovery.links) {
+                        Followed::File(stored, target) => linked = Some((stored, target)),
+                        Followed::Folder(folder) => {
+                            if depth >= MAX_SCAN_DEPTH {
+                                discovery.record_error_in(area, path.clone(), format!("source scan exceeded the {MAX_SCAN_DEPTH} directory depth limit at {}", path.display()));
+                                continue;
+                            }
+                            let mount = catalogue_health::directory_mount(&folder.target)
+                                .map(|mount| mount.mount_id)
+                                .unwrap_or(directory_device);
+                            child_directories.push((
+                                folder.target.clone(),
+                                depth + 1,
+                                mount,
+                                None,
+                                Some(std::sync::Arc::new(folder)),
+                            ));
+                            continue;
+                        }
+                        Followed::No => continue,
+                    }
+                } else if let Some(walk) = &walk {
+                    // A plain file inside a followed folder: its real path is
+                    // what the library row leads to.
+                    if file_type.is_file() {
+                        linked = Some((walk.stored_target.clone(), real_path.clone()));
+                    }
+                }
+                let is_file = file_type.is_file() || linked.is_some();
                 let mut metadata_error = None;
                 let mut loose_verdict = None;
-                let candidate = if file_type.is_file() {
+                let candidate = if is_file {
                     self.archive_from_fingerprint_or_path(
                         &path,
                         source_root,
                         source_id,
-                        fingerprints,
+                        // A link can be pointed at another file of the same
+                        // size and time, which the stat envelope cannot show,
+                        // so a linked file is always inspected afresh.
+                        if file_type.is_symlink() {
+                            &untrusted_fingerprints
+                        } else {
+                            fingerprints
+                        },
                         &mut discovery.timings,
                         &mut metadata_error,
                         &mut loose_verdict,
@@ -6988,6 +7623,9 @@ impl<'a> ArchiveScanner<'a> {
                     continue;
                 }
                 if file_type.is_dir() {
+                    if depth > 0 && game_marker.is_none() {
+                        game_marker = game_folder_marker(&entry.file_name());
+                    }
                     if excluded_roots.contains(&path) {
                         debug!(
                             "not descending into explicitly configured child source {}",
@@ -7010,7 +7648,13 @@ impl<'a> ArchiveScanner<'a> {
                         discovery.record_error_in(area, path.clone(), format!("source scan exceeded the {MAX_SCAN_DEPTH} directory depth limit at {}", path.display()));
                         continue;
                     }
-                    child_directories.push((path, depth + 1, directory_device, area));
+                    child_directories.push((
+                        real_path,
+                        depth + 1,
+                        directory_device,
+                        area,
+                        walk.clone(),
+                    ));
                 } else if let Some(archive) = candidate {
                     if archive.identity.size_bytes.is_none() {
                         discovery.record_error_in(
@@ -7027,10 +7671,25 @@ impl<'a> ArchiveScanner<'a> {
                     if let Some(index) = area {
                         discovery.nested_areas[index].archives += 1;
                     }
+                    if let Some((stored_target, target)) = linked.take() {
+                        let existing_row = source_id.is_some_and(|id| {
+                            path.strip_prefix(source_root).is_ok_and(|relative| {
+                                fingerprints.contains_key(&(id, relative.to_path_buf()))
+                            })
+                        });
+                        discovery.linked_rows.push(scan_links::LinkedRow {
+                            link: path.clone(),
+                            stored_target,
+                            target,
+                            existing_row,
+                        });
+                    }
                     discovery.archives.push(archive);
+                    #[cfg(test)]
+                    scan_test_hook::archive_found();
                     discovery.timings.candidate_discovery_ns +=
                         candidate_started.elapsed().as_nanos();
-                } else if file_type.is_file() {
+                } else if is_file {
                     discovery.timings.unsupported_files += 1;
                     let extension = path
                         .extension()
@@ -7200,6 +7859,61 @@ impl<'a> ArchiveScanner<'a> {
                     ),
                 );
             }
+            if let Some(platform) = game_marker
+                && let Some(game) = recognise_game_folder(&directory, platform)
+            {
+                // One game: the folder itself. Nothing inside it is a game,
+                // and nothing below it is walked.
+                let row_path = walk
+                    .as_ref()
+                    .map_or_else(|| directory.clone(), |walk| walk.alias(&directory));
+                if let Some(archive) =
+                    Archive::from_game_directory(&row_path, &directory, source_root, &game)
+                {
+                    discovery.archives.truncate(rows_before);
+                    discovery.linked_rows.truncate(linked_rows_before);
+                    if let (Some(index), Some(before)) = (area, area_rows_before) {
+                        discovery.nested_areas[index].archives = before + 1;
+                    }
+                    if let Some(walk) = &walk {
+                        discovery.linked_rows.push(scan_links::LinkedRow {
+                            link: row_path.clone(),
+                            stored_target: walk.stored_target.clone(),
+                            target: directory.clone(),
+                            existing_row: source_id.is_some_and(|id| {
+                                row_path.strip_prefix(source_root).is_ok_and(|relative| {
+                                    fingerprints.contains_key(&(id, relative.to_path_buf()))
+                                })
+                            }),
+                        });
+                    }
+                    discovery.game_folders.push((row_path, game));
+                    discovery.archives.push(archive);
+                    continue;
+                }
+            }
+            if game_marker == Some("PS3")
+                && let Some(missing) = ps3_packages::missing_ps3_game_items(&directory)
+                && !missing.is_empty()
+            {
+                // Laid out as a game but not playable: reported, and its
+                // insides are not listed as games.
+                discovery.archives.truncate(rows_before);
+                discovery.linked_rows.truncate(linked_rows_before);
+                if let (Some(index), Some(before)) = (area, area_rows_before) {
+                    discovery.nested_areas[index].archives = before;
+                }
+                discovery
+                    .incomplete_game_folders
+                    .push(IncompleteGameFolder {
+                        path: walk
+                            .as_ref()
+                            .map_or_else(|| directory.clone(), |walk| walk.alias(&directory)),
+                        platform: "PS3",
+                        missing,
+                    });
+                continue;
+            }
             child_directories.reverse();
             directories.extend(child_directories);
         }
@@ -7210,6 +7924,152 @@ impl<'a> ArchiveScanner<'a> {
             )));
         }
         Ok(())
+    }
+
+    /// Follows the link at `real` (listed as `alias`). A file link gives the
+    /// row's target; a folder link, when following them is on and its games
+    /// are not already listed, gives the folder to walk. Anything else is
+    /// recorded as a diagnostic and never becomes a row.
+    fn follow_link(
+        &self,
+        real: &Path,
+        alias: &Path,
+        diagnostics: &mut Vec<scan_links::LinkDiagnostic>,
+    ) -> Followed {
+        let stored_target = fs::read_link(real).unwrap_or_default();
+        let resolved = {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            links.resolve(real)
+        };
+        let outcome = match resolved {
+            Ok(resolved) if resolved.metadata.is_file() => {
+                return Followed::File(stored_target, resolved.target);
+            }
+            Ok(resolved) if resolved.metadata.is_dir() => {
+                if !self.follow_folder_links {
+                    scan_links::LinkOutcome::LinkedFolder {
+                        target: resolved.target,
+                    }
+                } else {
+                    match self.folder_to_follow(real, alias, &resolved) {
+                        None => {
+                            diagnostics.push(scan_links::LinkDiagnostic {
+                                link: alias.to_path_buf(),
+                                stored_target: stored_target.clone(),
+                                outcome: scan_links::LinkOutcome::FollowedFolder {
+                                    target: resolved.target.clone(),
+                                },
+                            });
+                            let remote = self
+                                .links
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_remote(&resolved.target);
+                            return Followed::Folder(scan_links::FolderWalk {
+                                link: alias.to_path_buf(),
+                                stored_target,
+                                target: resolved.target,
+                                remote,
+                            });
+                        }
+                        Some(outcome) => outcome,
+                    }
+                }
+            }
+            Ok(resolved) => scan_links::LinkOutcome::NotAFile {
+                target: resolved.target,
+            },
+            Err(cause) => scan_links::LinkOutcome::Broken { cause },
+        };
+        debug!("link not followed: {} ({outcome:?})", alias.display());
+        diagnostics.push(scan_links::LinkDiagnostic {
+            link: alias.to_path_buf(),
+            stored_target,
+            outcome,
+        });
+        Followed::No
+    }
+
+    /// Why a folder link must not be walked, or `None` to walk it: its folder
+    /// is, holds or is inside a configured source folder (its games are listed
+    /// from there); the link sits inside the folder it leads to (a loop); or
+    /// this scan already walked the same folder through another link.
+    fn folder_to_follow(
+        &self,
+        real: &Path,
+        alias: &Path,
+        resolved: &scan_links::Resolved,
+    ) -> Option<scan_links::LinkOutcome> {
+        use std::os::unix::fs::MetadataExt;
+        let target = &resolved.target;
+        let sources: Vec<PathBuf> = {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            self.config
+                .source_folders
+                .iter()
+                .filter_map(|source| links.resolve_path(source))
+                .collect()
+        };
+        if sources
+            .iter()
+            .any(|source| target.starts_with(source) || source.starts_with(target))
+        {
+            return Some(scan_links::LinkOutcome::FolderAlreadyListed {
+                target: target.clone(),
+                kept: None,
+            });
+        }
+        let real_parent = {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            real.parent().and_then(|parent| links.resolve_path(parent))
+        };
+        if real_parent.is_none_or(|parent| parent.starts_with(target)) {
+            return Some(scan_links::LinkOutcome::Broken {
+                cause: scan_links::BrokenLinkCause::Loop,
+            });
+        }
+        let key = (resolved.metadata.dev(), resolved.metadata.ino());
+        let mut followed = self
+            .followed_folders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(kept) = followed.get(&key) {
+            return Some(scan_links::LinkOutcome::FolderAlreadyListed {
+                target: target.clone(),
+                kept: Some(kept.clone()),
+            });
+        }
+        followed.insert(key, alias.to_path_buf());
+        None
+    }
+
+    /// Drops linked rows whose game is already listed: links into a
+    /// configured source folder, and all but one link to the same target.
+    fn fold_linked_rows(&self, discovery: &mut ArchiveScanDiscovery) {
+        if discovery.linked_rows.is_empty() {
+            return;
+        }
+        let resolved_sources: Vec<PathBuf> = {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            self.config
+                .source_folders
+                .iter()
+                .filter_map(|source| links.resolve_path(source))
+                .collect()
+        };
+        let folded = scan_links::fold_linked_rows(&discovery.linked_rows, &resolved_sources);
+        if folded.is_empty() {
+            return;
+        }
+        let dropped: HashSet<&Path> = folded.iter().map(|d| d.link.as_path()).collect();
+        discovery
+            .archives
+            .retain(|archive| !dropped.contains(archive.path.as_path()));
+        discovery
+            .linked_rows
+            .retain(|row| !dropped.contains(row.link.as_path()));
+        discovery.links.extend(folded);
+        discovery.links.sort_by(|a, b| a.link.cmp(&b.link));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7541,6 +8401,197 @@ fn non_archive_verdict_is_still_current(path: &Path, verdict: &str) -> bool {
     }
 }
 
+/// What kind of entry a recognised game folder is, read from its own
+/// `PARAM.SFO` `CATEGORY`. Only a base game is offered for Play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameFolderContent {
+    /// A playable base game.
+    Game,
+    /// An update (patch) for a game: not playable by itself.
+    Update,
+    /// Add-on content (DLC): not playable by itself.
+    AddOn,
+    /// The folder does not say, or says something EmuWiz does not know.
+    Unstated,
+}
+
+/// One extracted game folder recognised from its layout and verified title
+/// ID (see [`recognise_game_folder`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameFolder {
+    pub platform: &'static str,
+    pub title_id: String,
+    /// The game's own title, where its metadata carries one (descriptive
+    /// only: it never decides identity).
+    pub title: Option<String>,
+    pub content: GameFolderContent,
+}
+
+/// The directory names that mark a possible extracted game folder: seeing
+/// one in a folder's listing is what makes the scanner check that folder.
+fn game_folder_marker(name: &std::ffi::OsStr) -> Option<&'static str> {
+    match name.to_str()? {
+        "PS3_GAME" => Some("PS3"),
+        "sce_sys" => Some("PS4"),
+        "000D0000" | "00007000" => Some("Xbox360"),
+        _ => None,
+    }
+}
+
+/// Recognises `real` (a real folder: no link on its path) as one extracted
+/// game, using the existing identity readers and nothing else: a PlayStation 3
+/// disc folder (`PS3_GAME/PARAM.SFO` with a verified title ID and a real
+/// `USRDIR/EBOOT.BIN`) or a PlayStation 4 game folder (`sce_sys/param.sfo`
+/// with a verified `CUSA`-family title ID). Bounded: a few small reads,
+/// never a crawl. `None` for anything that does not verify.
+pub fn recognise_game_folder(real: &Path, platform: &str) -> Option<GameFolder> {
+    if platform == "Xbox360" {
+        return recognise_xbox360_content_folder(real).map(|(game, _)| game);
+    }
+    let report = game_identity::inspect_game_identity(real, Some(platform));
+    match platform {
+        "PS3" => Some(GameFolder {
+            platform: "PS3",
+            title_id: report.verified_ps3_title_id()?.to_string(),
+            title: None,
+            // A disc-layout folder (`PS3_GAME/`) is a game by its layout.
+            content: GameFolderContent::Game,
+        }),
+        "PS4" => {
+            let title_id = report.verified_ps4_title_id()?.to_string();
+            let observed = ps4_layout_evidence::observe_ps4_directory(real);
+            let content = match observed.category().map(str::trim) {
+                Some(category) if category.eq_ignore_ascii_case("gd") => GameFolderContent::Game,
+                Some(category) if category.to_ascii_lowercase().starts_with("gp") => {
+                    GameFolderContent::Update
+                }
+                Some(category) if category.eq_ignore_ascii_case("ac") => GameFolderContent::AddOn,
+                _ => GameFolderContent::Unstated,
+            };
+            Some(GameFolder {
+                platform: "PS4",
+                title_id,
+                title: observed.title().map(str::to_owned),
+                content,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The Xbox 360 content folders that hold a whole game: Xbox Live Arcade
+/// (`000D0000`) and Games on Demand (`00007000`), with the content type each
+/// package in them must state.
+const XBOX360_GAME_CONTENT_FOLDERS: [(&str, u32); 2] =
+    [("000D0000", 0x000D_0000), ("00007000", 0x0000_7000)];
+
+/// Recognises `real` as one Xbox 360 game in the console's own content
+/// layout: a folder named by its title ID (8 hex digits) holding `000D0000`
+/// (Arcade) or `00007000` (Games on Demand) with a package whose own header
+/// states the same title ID and that content type. Returns the game and the
+/// package file an emulator is given. Bounded: at most 32 names listed and
+/// one header read per candidate. `None` for anything that does not verify
+/// (title updates, add-ons and saves live in other content folders).
+pub fn recognise_xbox360_content_folder(real: &Path) -> Option<(GameFolder, PathBuf)> {
+    use xbox360_stfs_evidence::{STFS_HEADER_PEEK_BYTES, parse_stfs_header};
+    let name = real.file_name()?.to_str()?;
+    if name.len() != 8 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let title_id = u32::from_str_radix(name, 16).ok().filter(|id| *id != 0)?;
+    for (folder, content_type) in XBOX360_GAME_CONTENT_FOLDERS {
+        let content = real.join(folder);
+        if !fs::symlink_metadata(&content)
+            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+        {
+            continue;
+        }
+        let mut names: Vec<PathBuf> = fs::read_dir(&content)
+            .ok()?
+            .take(32)
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        names.sort();
+        let trusted = safe_read::TrustedRoots::from_paths([content.as_path()]);
+        for package in names {
+            let Ok(mut file) = safe_read::open_bounded_read(&package, &trusted) else {
+                continue;
+            };
+            let Some(header) =
+                file.read_exact_at(0, STFS_HEADER_PEEK_BYTES, STFS_HEADER_PEEK_BYTES)
+            else {
+                continue;
+            };
+            let Some(fact) = parse_stfs_header(&header) else {
+                continue;
+            };
+            if fact.title_id == title_id && fact.content_type == content_type {
+                let title = [&fact.title_name, &fact.display_name]
+                    .into_iter()
+                    .map(|text| text.trim())
+                    .find(|text| !text.is_empty())
+                    .map(str::to_owned);
+                return Some((
+                    GameFolder {
+                        platform: "Xbox360",
+                        title_id: name.to_ascii_uppercase(),
+                        title,
+                        content: GameFolderContent::Game,
+                    },
+                    package,
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// A folder listing with its links handed out last, in name order. Which of
+/// two links to one game (or one folder) keeps the library rows then never
+/// depends on the order the filesystem happens to list them in.
+struct LinksLast {
+    listing: fs::ReadDir,
+    held: Vec<fs::DirEntry>,
+    links: Option<std::vec::IntoIter<fs::DirEntry>>,
+}
+
+impl LinksLast {
+    fn new(listing: fs::ReadDir) -> Self {
+        Self {
+            listing,
+            held: Vec::new(),
+            links: None,
+        }
+    }
+}
+
+impl Iterator for LinksLast {
+    type Item = std::io::Result<fs::DirEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(links) = &mut self.links {
+                return links.next().map(Ok);
+            }
+            match self.listing.next() {
+                Some(Ok(entry))
+                    if entry
+                        .file_type()
+                        .is_ok_and(|file_type| file_type.is_symlink()) =>
+                {
+                    self.held.push(entry);
+                }
+                Some(other) => return Some(other),
+                None => {
+                    let mut held = std::mem::take(&mut self.held);
+                    held.sort_by_key(fs::DirEntry::file_name);
+                    self.links = Some(held.into_iter());
+                }
+            }
+        }
+    }
+}
+
 fn is_container_directory(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     CONTAINER_DIRECTORY_SUFFIXES
@@ -7604,16 +8655,37 @@ pub(crate) fn revalidate_archive_within(
                 archive.identity.source_root.display()
             ))
         })?;
-    let metadata = root.metadata(&archive.path).map_err(|error| {
-        ArchiveFsError::Scanner(format!(
-            "archive path unsafe after scan: {}: {error}",
-            archive.path.display()
-        ))
-    })?;
+    let metadata = match root.metadata(&archive.path) {
+        Ok(metadata) if !metadata.file_type().is_symlink() => metadata,
+        // A row reached through library links (a file link, or a game in a
+        // followed folder link): every link checked again, the real object's
+        // metadata compared below exactly as for a plain file.
+        outcome => {
+            let mut links = scan_links::LinkResolver::live(None);
+            links.trust_mount_of(owner);
+            root.linked_metadata(
+                &archive.path,
+                &mut links,
+                catalogue_health::LINKED_ROOT_BUDGET,
+            )
+            .ok_or_else(|| {
+                ArchiveFsError::Scanner(format!(
+                    "archive path unsafe after scan: {}: {}",
+                    archive.path.display(),
+                    outcome.err().map_or_else(
+                        || "a link on the way cannot be followed safely".to_string(),
+                        |error| error.to_string()
+                    )
+                ))
+            })?
+        }
+    };
     let identity = filesystem_identity(&metadata);
     let expected_shape = if matches!(
         archive.kind,
-        ArchiveKind::ArcadeSetDirectory | ArchiveKind::ScummVmDirectory
+        ArchiveKind::ArcadeSetDirectory
+            | ArchiveKind::ScummVmDirectory
+            | ArchiveKind::GameDirectory
     ) {
         metadata.is_dir()
     } else {

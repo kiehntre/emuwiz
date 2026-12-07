@@ -374,3 +374,19 @@ fn a_pre_cheat_snapshot_is_marked_and_its_restore_says_so() {
     assert_eq!(restore_button_text(&make("1-abc")), "Preview restore…");
     assert_eq!(PRE_CHEAT_BADGE, "Before cheats");
 }
+
+#[test]
+fn a_save_state_is_offered_with_its_version_warning_but_not_with_another() {
+    use archivefs_core::persistent_state_inventory::SAVE_STATE_VERSION_WARNING;
+    use archivefs_core::save_snapshots::SaveArtifactType;
+    use std::path::PathBuf;
+    let game = game_with(&["SLUS-20001"]);
+    let mut record = state_record(PersistentStateType::SaveState, StateEmulator::Pcsx2);
+    record.path = PathBuf::from("/fixture/SLUS-20001.p2s");
+    record.game_identity = vec![serial("SLUS-20001")];
+    record.warnings = vec![SAVE_STATE_VERSION_WARNING.into()];
+    let target = snapshot_target(&record, &game).unwrap();
+    assert_eq!(target.location.artifact_type, SaveArtifactType::SaveState);
+    record.warnings.push("unreadable".into());
+    assert!(snapshot_target(&record, &game).is_err());
+}
