@@ -2231,6 +2231,21 @@ impl App {
                                         )
                                     });
                             }
+                            if super::ps2_style::applies_to_platform(&game.platform) {
+                                ui.add_space(theme::SPACE_SM);
+                                egui::CollapsingHeader::new("Picture, performance and audio")
+                                    .id_salt(("v2_ps2_style", id))
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        super::ps2_style::show(
+                                            ui,
+                                            &mut self.ps2_style,
+                                            id,
+                                            &game.archive.absolute_path,
+                                            &game.title,
+                                        )
+                                    });
+                            }
                             ui.add_space(theme::SPACE_SM);
                             ui.collapsing("Advanced details", |ui| {
                                 self.artwork_provider_details(ui, id);

@@ -205,6 +205,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         archive_inspector: super::archive_inspector::ArchiveInspectorPageState::default(),
         bezel: super::bezel::BezelPanelState::default(),
         picture_style: super::picture_style::PictureStyleState::default(),
+        ps2_style: super::ps2_style::Ps2StyleState::default(),
         hackhash: super::hackhash::HackHashPageState::default(),
         romm_library: super::romm_library::RommBrowserState::default(),
         romm_library_job: None,
