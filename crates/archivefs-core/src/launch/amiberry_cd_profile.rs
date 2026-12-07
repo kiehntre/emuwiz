@@ -18,7 +18,7 @@ pub struct ReviewedAmiberryCdProfile {
     pub request: AmiberryCdLaunchRequest,
     pub machine: AmigaMachineProfile,
 }
-fn binding(path: &Path) -> Result<AmiberryCdFileBinding, String> {
+pub(crate) fn binding(path: &Path) -> Result<AmiberryCdFileBinding, String> {
     if path.as_os_str().len() > 255 {
         return Err(format!(
             "{} exceeds Blue's supported native path length (255 bytes).",
@@ -42,7 +42,7 @@ fn binding(path: &Path) -> Result<AmiberryCdFileBinding, String> {
         identity: CapturedFileIdentity::capture(&m),
     })
 }
-fn executable(path: &Path) -> Result<AmiberryCdFileBinding, String> {
+pub(crate) fn executable(path: &Path) -> Result<AmiberryCdFileBinding, String> {
     let b = binding(path)?;
     #[cfg(unix)]
     {
@@ -60,6 +60,19 @@ fn executable(path: &Path) -> Result<AmiberryCdFileBinding, String> {
     Ok(b)
 }
 fn settings(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    settings_with(path, cd_setting_allowed, |key| {
+        format!(
+            "Profile setting '{key}' is outside Blue's reviewed CD subset. Use an existing supported CD profile; EmuWiz will not rewrite it."
+        )
+    })
+}
+/// The bounded native UAE reader shared by Blue's Amiberry reviews; each
+/// review supplies its own narrow setting allowlist and refusal wording.
+pub(crate) fn settings_with(
+    path: &Path,
+    allowed: fn(&str) -> bool,
+    outside: impl Fn(&str) -> String,
+) -> Result<BTreeMap<String, String>, String> {
     let f = open_regular_file_nonblocking(path).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     f.take(262145)
@@ -99,37 +112,8 @@ fn settings(path: &Path) -> Result<BTreeMap<String, String>, String> {
                 "Amiberry setting name or value exceeds the bounded native profile subset.".into(),
             );
         }
-        // A deliberately narrow native UAE subset. Includes, quickstart,
-        // savestates, Lua, extra drives and host filesystem mounts cannot
-        // introduce dependencies or override the selected machine unnoticed.
-        if !matches!(
-            key.as_str(),
-            "chipset_compatible"
-                | "cpu_model"
-                | "chipset"
-                | "chipmem_size"
-                | "fastmem_size"
-                | "z3mem_size"
-                | "cdimage0"
-                | "kickstart_rom_file"
-                | "kickstart_ext_rom_file"
-                | "use_gui"
-                | "config_description"
-                | "config_version"
-                | "sound_output"
-                | "sound_channels"
-                | "sound_frequency"
-                | "gfx_width"
-                | "gfx_height"
-                | "gfx_width_windowed"
-                | "gfx_height_windowed"
-                | "gfx_fullscreen_amiga"
-                | "joyport0"
-                | "joyport1"
-        ) {
-            return Err(format!(
-                "Profile setting '{key}' is outside Blue's reviewed CD subset. Use an existing supported CD profile; EmuWiz will not rewrite it."
-            ));
+        if !allowed(&key) {
+            return Err(outside(&key));
         }
         if result.insert(key.clone(), value.into()).is_some() {
             return Err(format!("Duplicate profile setting '{key}' is ambiguous."));
@@ -137,7 +121,40 @@ fn settings(path: &Path) -> Result<BTreeMap<String, String>, String> {
     }
     Ok(result)
 }
-fn exact_path(settings: &BTreeMap<String, String>, key: &str) -> Result<PathBuf, String> {
+// A deliberately narrow native UAE subset. Includes, quickstart,
+// savestates, Lua, extra drives and host filesystem mounts cannot
+// introduce dependencies or override the selected machine unnoticed.
+fn cd_setting_allowed(key: &str) -> bool {
+    matches!(
+        key,
+        "chipset_compatible"
+            | "cpu_model"
+            | "chipset"
+            | "chipmem_size"
+            | "fastmem_size"
+            | "z3mem_size"
+            | "cdimage0"
+            | "kickstart_rom_file"
+            | "kickstart_ext_rom_file"
+            | "use_gui"
+            | "config_description"
+            | "config_version"
+            | "sound_output"
+            | "sound_channels"
+            | "sound_frequency"
+            | "gfx_width"
+            | "gfx_height"
+            | "gfx_width_windowed"
+            | "gfx_height_windowed"
+            | "gfx_fullscreen_amiga"
+            | "joyport0"
+            | "joyport1"
+    )
+}
+pub(crate) fn exact_path(
+    settings: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<PathBuf, String> {
     let raw = settings.get(key).ok_or_else(|| {
         format!("Configure {key} explicitly in your Amiberry profile, then check again.")
     })?;

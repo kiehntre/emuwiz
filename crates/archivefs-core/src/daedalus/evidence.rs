@@ -996,7 +996,10 @@ impl Fact {
                 let what = match (title, platform) {
                     (Some(title), Some(platform)) => format!("{title} ({platform})"),
                     (Some(title), None) => title.clone(),
-                    (None, Some(platform)) => format!("a {platform} game"),
+                    (None, Some(platform)) => format!(
+                        "{a_platform} game",
+                        a_platform = crate::platform::with_article(platform)
+                    ),
                     (None, None) => "the game".to_string(),
                 };
                 if *verified {

@@ -444,6 +444,30 @@ pub fn display_name_for(id: &str) -> &str {
     platform_by_id(id).map_or(id, |platform| platform.display_name)
 }
 
+/// `name` with the indefinite article it is spoken with: "an Amstrad CPC",
+/// "an MSX", "a Sega Saturn". For sentences such as "this is {…} game"; a
+/// fixed "a" read "a Amstrad CPC game" (#753 acceptance at 3e641d7c).
+///
+/// The first word decides. A word spelled out letter by letter (all capitals
+/// and digits: MSX, NEC, NES, N64, MS-DOS) takes "an" when its first letter's
+/// name starts with a vowel sound; any other word when it starts with a, e, i
+/// or o, or with an x said "ex" (Xbox). No registry name starts with a "u",
+/// an "8" or a silent "h".
+pub fn with_article(name: &str) -> String {
+    let first = name.split_whitespace().next().unwrap_or_default();
+    let initial = first.chars().next().unwrap_or(' ').to_ascii_uppercase();
+    let spelled_out = first.chars().count() > 1
+        && first.chars().any(|c| c.is_ascii_uppercase())
+        && !first.chars().any(|c| c.is_lowercase());
+    // MAME and SNES are said as words.
+    let an = if spelled_out && !matches!(first, "MAME" | "SNES") {
+        "AEFHILMNORSX".contains(initial)
+    } else {
+        "AEIOX".contains(initial)
+    };
+    format!("{} {name}", if an { "an" } else { "a" })
+}
+
 /// Whether `name` can be a single safe filesystem folder component: one
 /// non-empty, non-control path segment that names the folder itself rather
 /// than something else. This is deliberately local to the registry so the
