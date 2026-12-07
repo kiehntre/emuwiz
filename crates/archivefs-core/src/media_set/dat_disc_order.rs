@@ -180,6 +180,13 @@ pub fn dat_disc_record(
     evidence.release = Some(IdentityKey::new(namespace.clone(), &token.base_title));
     evidence.medium = Some(IdentityKey::new(namespace, &candidate.canonical_name));
     evidence.title = Some(token.base_title.clone());
+    evidence.content_hash = candidate.matched_value.as_deref().map(|value| {
+        format!(
+            "{}:{}",
+            candidate.matched_algorithm.to_ascii_lowercase(),
+            value.to_ascii_lowercase()
+        )
+    });
     evidence.ordinal = Some(MediaOrdinal {
         number: token.number,
         unit: token.unit,

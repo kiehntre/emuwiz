@@ -255,6 +255,15 @@ pub(super) enum Command {
         library: SharedLibrary,
         game: i64,
     },
+    /// Save "these files are discs 1..N of one game", as the player said.
+    ConfirmDiscOrder {
+        discs: Vec<PathBuf>,
+        records: Vec<archivefs_core::media_set::MediaRecord>,
+    },
+    /// Remove the player's confirmation naming these discs.
+    RemoveDiscOrder {
+        discs: Vec<PathBuf>,
+    },
     MissingPreview,
     MissingApply {
         token: String,
@@ -418,6 +427,8 @@ pub(super) enum Payload {
     ReconciliationSupportCheck(Box<super::library_reconciliation::SupportCheckRun>),
     MediaSetReview(Box<super::media_sets::MediaSetReview>),
     DiscLookup(Option<Box<super::game_detail_facts::DiscLookup>>),
+    /// A player's disc order was saved or removed; what to say.
+    DiscOrderChanged(String),
     MissingPreview(Box<archivefs_core::catalogue_health::ForgetMissingPlan>),
     MissingApplied(Box<archivefs_core::catalogue_health::ForgetMissingResult>),
     MissingUndone(usize),
@@ -787,6 +798,18 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::DiscLookup { library, game } => Ok(Payload::DiscLookup(
             super::game_detail_facts::look_up(&library, game).map(Box::new),
         )),
+        Command::ConfirmDiscOrder { discs, records } => {
+            let database = default_database_path().map_err(|error| error.to_string())?;
+            Ok(Payload::DiscOrderChanged(
+                super::media_sets::confirm_disc_order(&database, &discs, &records)?,
+            ))
+        }
+        Command::RemoveDiscOrder { discs } => {
+            let database = default_database_path().map_err(|error| error.to_string())?;
+            Ok(Payload::DiscOrderChanged(
+                super::media_sets::remove_disc_order(&database, &discs)?,
+            ))
+        }
         Command::ReconcileLibrary {
             library,
             hashes,
@@ -1628,6 +1651,24 @@ pub(super) fn load_library_with_catalogues(
     // any other error (permission, I/O) keeps it listed.
     // Storage that does not answer is given up, never waited for.
     let gate = archivefs_core::bounded_paths::PathGate::new();
+    // Saved sets are shown only while they still count. Reading them is
+    // never a reason for the library not to load.
+    let (mut saved_media_sets, saved_disc_files) =
+        crate::multidisc_launch_view::saved_sets_and_disc_files_within(
+            &database, &archives, sources, &gate,
+        )
+        .unwrap_or_else(|error| {
+            log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
+            Default::default()
+        });
+    // The player's own confirmed orders follow; a verified set always wins.
+    let (confirmed, confirmed_orders_problem) = crate::multidisc_launch_view::player_confirmed_sets(
+        path,
+        &archives,
+        &saved_media_sets,
+        &gate,
+    );
+    saved_media_sets.extend(confirmed);
     let mut library =
         Library::with_history_retiring(archives, &renames, Some(&configured), |path| {
             let file = path.to_path_buf();
@@ -1646,6 +1687,9 @@ pub(super) fn load_library_with_catalogues(
             },
         ),
     );
+    library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
+    library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
+    library.confirmed_orders_problem = confirmed_orders_problem;
     library.identity_context = super::library::IdentityContext {
         inventory: crate::dat_catalogue_picker::reference_inventory(),
         matched,

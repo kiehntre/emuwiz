@@ -140,6 +140,10 @@ pub(super) struct State {
     pub(super) owner_ack: bool,
     /// (save path, success, message) for the last action.
     pub(super) feedback: Option<(PathBuf, bool, String)>,
+    /// Multi-disc carry-overs that can still be undone, and when they were
+    /// last read (see [`show_carried`]).
+    carried: Vec<SaveRestoreReceipt>,
+    carried_read: Option<std::time::Instant>,
 }
 
 impl State {
@@ -807,3 +811,113 @@ pub(super) fn confirm_text(state: Option<&StateCompatibility>) -> &'static str {
 
 #[cfg(test)]
 mod tests;
+
+/// Snapshot ids of multi-disc carry-overs
+/// (`archivefs_core::launch::multidisc_saves::carry_over`).
+const CARRIED_PREFIX: &str = "carried-";
+
+/// The newest undoable carry-over for each playlist save: its file still
+/// holds the bytes the carry-over published.
+pub(super) fn carried_receipts(receipt_root: &Path, backup_root: &Path) -> Vec<SaveRestoreReceipt> {
+    let mut seen = std::collections::BTreeSet::new();
+    list_single_file_restore_receipts(receipt_root, backup_root)
+        .into_iter()
+        .filter(|receipt| receipt.snapshot_id.starts_with(CARRIED_PREFIX))
+        .filter(|receipt| seen.insert(receipt.target_binding.target_path.clone()))
+        .filter_map(|receipt| {
+            let path = receipt.target_binding.target_path.clone();
+            undoable_receipt(receipt_root, backup_root, &path)
+                .filter(|undoable| undoable.transaction_id == receipt.transaction_id)
+                .map(|undoable| *undoable)
+        })
+        .collect()
+}
+
+/// The Saves page's list of multi-disc saves carried over at Play, each with
+/// its Undo (owner 2026-12-06: "Ensure its Undo appears on the Saves page").
+/// Read again at most every few seconds and after each restore job.
+pub(super) fn show_carried(ui: &mut egui::Ui, app: &mut super::App) {
+    let state = &mut app.saves_states.single_file;
+    let stale = state
+        .carried_read
+        .is_none_or(|read| read.elapsed() > std::time::Duration::from_secs(3));
+    if stale && state.job.is_none() {
+        state.carried_read = Some(std::time::Instant::now());
+        state.carried = state
+            .dirs()
+            .map(|dirs| carried_receipts(&dirs.receipt_root, &dirs.backup_root))
+            .unwrap_or_default();
+    }
+    if state.carried.is_empty() {
+        return;
+    }
+    let busy = state.job.is_some();
+    let carried = state.carried.clone();
+    let mut undo = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.strong("Multi-disc saves carried over");
+        ui.small("Saves you chose at Play for a multi-disc game, copied to the name its playlist uses. The save you picked was not changed.");
+        for receipt in &carried {
+            let path = &receipt.target_binding.target_path;
+            ui.horizontal_wrapped(|ui| {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                ui.label(format!(
+                    "{name} · carried over {}",
+                    format_unix_seconds(receipt.applied_unix_seconds)
+                ));
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Undo carry-over"))
+                    .on_hover_text(if receipt.target_was_missing {
+                        "Takes the copied save away again; there was no save under this name before."
+                    } else {
+                        "Puts back the save that was under this name before the carry-over."
+                    })
+                    .clicked()
+                {
+                    undo = Some(Box::new(receipt.clone()));
+                }
+            });
+            show_flow(ui, app, path);
+        }
+    });
+    if let Some(receipt) = undo {
+        let target = carried_target(&receipt);
+        app.saves_states.single_file.carried_read = None;
+        app.start_single_file_restore(
+            "Undoing a save carry-over",
+            Job::Undo {
+                receipt,
+                target: Box::new(target),
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+pub(super) fn carried_target_for_tests(receipt: &SaveRestoreReceipt) -> SnapshotTarget {
+    carried_target(receipt)
+}
+
+/// The restore target a carry-over wrote: RetroArch battery save at the
+/// playlist's save name.
+fn carried_target(receipt: &SaveRestoreReceipt) -> SnapshotTarget {
+    use archivefs_core::persistent_state_inventory::StateEmulator;
+    use archivefs_core::save_snapshots::{SaveLocation, SaveProvenance};
+    let binding = &receipt.target_binding;
+    SnapshotTarget {
+        location: SaveLocation {
+            path: binding.target_path.clone(),
+            emulator: binding.emulator.clone(),
+            profile: binding.profile.clone(),
+            artifact_type: SaveArtifactType::Sram,
+            provenance: SaveProvenance::EmulatorProfile,
+        },
+        emulator: StateEmulator::RetroArch,
+        game_identity: binding.game_identity.clone().unwrap_or_default(),
+        platform: String::new(),
+        owner_unproven: false,
+    }
+}

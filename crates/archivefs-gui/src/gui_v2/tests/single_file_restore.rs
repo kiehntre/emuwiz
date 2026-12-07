@@ -793,3 +793,109 @@ fn undo_after_play_is_explained_cancellable_and_keeps_the_newer_progress() {
     let record = &app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save];
     assert!(record.undoable.is_none() && record.played_since.is_none());
 }
+
+/// Owner 2026-12-06: a multi-disc save carried over at Play shows its Undo
+/// on the Saves page, as after a restart (read from disk), and Undo there
+/// takes the copy away while the disc-named original stays.
+#[test]
+fn a_carried_multi_disc_save_has_its_undo_on_the_saves_page() {
+    use archivefs_core::launch::multidisc_saves::{CarryRoots, carry_over, check_disc_saves};
+    use archivefs_core::memory_card_inventory::restore_guard::CardWriteLease;
+    struct LeaseClosed;
+    impl QuiescenceProvider for LeaseClosed {
+        fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+            EmulatorQuiescence::Closed
+        }
+        fn observe_under_card_lease(
+            &self,
+            _: &DirectorySaveBinding,
+            _: &CardWriteLease,
+        ) -> EmulatorQuiescence {
+            EmulatorQuiescence::Closed
+        }
+        fn observe_missing_target(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+            EmulatorQuiescence::Closed
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let saves = dir.path().join("saves");
+    std::fs::create_dir_all(&saves).unwrap();
+    let original = saves.join("Quest (Disc 1).srm");
+    std::fs::write(&original, b"disc one progress").unwrap();
+    let discs = vec![
+        dir.path().join("Quest (Disc 1).cue"),
+        dir.path().join("Quest (Disc 2).cue"),
+    ];
+    let check = check_disc_saves(
+        &saves,
+        &dir.path().join("cache/feed.m3u"),
+        &discs,
+        &[],
+        &dir.path().join("answers.json"),
+    );
+    let dirs = Dirs {
+        backup_root: dir.path().join("restore-backups"),
+        receipt_root: dir.path().join("restore-receipts"),
+        record_root: dir.path().join("state-records"),
+    };
+    let roots = CarryRoots {
+        snapshots: dir.path().join("snapshots"),
+        backups: dirs.backup_root.clone(),
+        receipts: dirs.receipt_root.clone(),
+    };
+    carry_over(
+        &check,
+        &check.offered[0],
+        &roots,
+        "quest",
+        &LeaseClosed,
+        1_790_000_000,
+    )
+    .unwrap();
+
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.saves_states.single_file.dirs_for_tests(Some(dirs));
+    let page = |app: &mut App| {
+        text(&context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 2400.0),
+                )),
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    super::super::saves_states::show(app, ui, None);
+                });
+            },
+        ))
+    };
+    let strings = page(&mut app);
+    assert!(
+        has(&strings, "Multi-disc saves carried over"),
+        "{strings:?}"
+    );
+    assert!(has(&strings, "feed.srm"), "{strings:?}");
+    assert!(has(&strings, "Undo carry-over"), "{strings:?}");
+    // Undo, as the button's job runs it.
+    let receipt = sfr::carried_receipts(
+        &dir.path().join("restore-receipts"),
+        &dir.path().join("restore-backups"),
+    )
+    .remove(0);
+    let outcome = sfr::run_with(
+        Job::Undo {
+            target: Box::new(sfr::carried_target_for_tests(&receipt)),
+            receipt: Box::new(receipt),
+        },
+        &LeaseClosed,
+    );
+    assert!(
+        matches!(&outcome, Outcome::Undone { result: Ok(_), .. }),
+        "undone"
+    );
+    assert!(!check.target.exists(), "the copy is taken away");
+    assert_eq!(std::fs::read(&original).unwrap(), b"disc one progress");
+}

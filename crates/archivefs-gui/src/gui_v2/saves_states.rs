@@ -404,6 +404,9 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             });
         },
     );
+    if !app.saves_states.vault_open {
+        super::single_file_restore::show_carried(ui, app);
+    }
     if app.saves_states.vault_open {
         ui.horizontal(|ui| {
             ui.heading("Save Vault");

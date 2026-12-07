@@ -295,6 +295,8 @@ impl OperationRegistry {
                 || !name.starts_with(&prefix)
                 || !name.contains(".before-")
                 || !name.contains(".backup")
+                // The confirmed disc orders kept beside a backup are not one.
+                || name.ends_with(crate::media_set::player_confirmed::BACKUP_SIDECAR_SUFFIX)
             {
                 continue;
             }

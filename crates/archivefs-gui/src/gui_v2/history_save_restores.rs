@@ -249,6 +249,7 @@ mod tests {
             quiescence: SaveQuiescenceRequirement::ConfirmedClosed,
             applied_unix_seconds: 1_796_376_000,
             target_was_missing: false,
+            post_restore_identity: None,
             rollback_eligible: eligible,
             receipt_path: dir.join("receipt.json"),
         }
