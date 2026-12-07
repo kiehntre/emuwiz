@@ -22,7 +22,9 @@ use archivefs_core::game_identity::{
 use archivefs_core::launch::cheat_runtime_retroarch::RetroArchCheatLaunch;
 use archivefs_core::launch::libretro_probe::ProbeLauncher;
 use archivefs_core::launch::retroarch_cheat_candidates::retroarch_launch_candidates;
-use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_launch};
+use archivefs_core::launch::{
+    Pcsx2LaunchRequest, RetroArchLaunchRequest, preflight_retroarch_launch,
+};
 use archivefs_core::patch_manager::{
     CheatApplicabilityIssue, CheatApplicabilityMatch, CheatApplicabilityReport,
     CheatApplicabilityState, CheatPackAssociation, CheatPackCatalogueGame,
@@ -74,6 +76,23 @@ pub(crate) fn has_cheats_on(request: &RetroArchLaunchRequest) -> bool {
     store
         .list(&key)
         .is_ok_and(|cheats| cheats.iter().any(|c| c.enabled))
+}
+
+/// Whether a PCSX2 Play should use the cheats turned on for this PlayStation
+/// 2 disc in Game Details. Reads the disc's identity only when a game with
+/// saved cheats has exactly its size. Any doubt is `false` (plain Play).
+pub(crate) fn has_ps2_cheats_on(request: &Pcsx2LaunchRequest) -> bool {
+    let Ok(root) = CheatStore::default_root() else {
+        return false;
+    };
+    let Ok(store) = CheatStore::open(&root) else {
+        return false;
+    };
+    play_cheats::ps2_key_if_saved(&store, &request.selected_content_path).is_some_and(|key| {
+        store
+            .list(&key)
+            .is_ok_and(|cheats| cheats.iter().any(|c| c.enabled))
+    })
 }
 
 /// The worker's half: decides the cheats against the exact core RetroArch

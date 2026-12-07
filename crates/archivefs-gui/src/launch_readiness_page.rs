@@ -3827,6 +3827,21 @@ impl Pcsx2LaunchState {
         }
     }
 
+    /// Play with the cheats turned on for this disc in Game Details.
+    pub(crate) fn start_library_cheats(
+        &mut self,
+        request: &Pcsx2LaunchRequest,
+        evidence: &[FirmwareIdentityRecord],
+    ) {
+        if self.is_active() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        self.cheats.start_library(request, evidence);
+        #[cfg(not(target_os = "linux"))]
+        let _ = (request, evidence);
+    }
+
     /// Re-derives the PCSX2 discovery roots fresh from the environment
     /// inside the background thread (never the roots captured at button-
     /// render time) - the same "never trust cached readiness as execution

@@ -1837,6 +1837,16 @@ impl NativeWorkflows {
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
                 }
+                // The same for a PlayStation 2 disc: its turned-on cheats as
+                // this game's PNACH, through the checked PCSX2 cheat launch.
+                if !plain
+                    && let launch_readiness_page::TypedLaunchRequest::Pcsx2(r, evidence) = &*request
+                    && launch_readiness_page::library_cheats::has_ps2_cheats_on(r)
+                {
+                    self.app.launch_pcsx2.start_library_cheats(r, evidence);
+                    self.app.launch_system_trial = None;
+                    return PlayOutcome::Started;
+                }
                 request.start(
                     &mut self.app.launch_retroarch,
                     &mut self.app.launch_dolphin,

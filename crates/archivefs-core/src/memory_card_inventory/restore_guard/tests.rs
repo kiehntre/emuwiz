@@ -1020,6 +1020,97 @@ mod lease_regressions;
 #[path = "review_regressions.rs"]
 mod review_regressions;
 
+/// Found live 2026-12-05: another session's Game Boy game in RetroArch made
+/// a PCSX2 memory-card change refuse. For a PlayStation card, a RetroArch
+/// seen in full with only other machines' cores loaded is not counted;
+/// everything short of that proof still is.
+#[test]
+fn a_retroarch_playing_another_machine_does_not_stop_a_playstation_card_change() {
+    use super::proc_scan::RETROARCH_FOR_PLAYSTATION_CARDS;
+    let world = World::new();
+    let map = |core: &str| {
+        format!(
+            "7f00-7f10 r-xp 00000000 08:01 1 /usr/bin/retroarch\n\
+             7f20-7f30 r-xp 00000000 08:01 2 /home/a b/cores/{core}_libretro.so\n"
+        )
+    };
+    let retroarch = |maps: Option<String>, with_exe: bool| {
+        let root = fake_proc(&[(
+            "200",
+            "retroarch",
+            "/usr/bin/retroarch -L /cores/gambatte_libretro.so game.gb",
+            None,
+        )]);
+        let dir = root.path().join("200");
+        if with_exe {
+            std::os::unix::fs::symlink("/usr/bin/retroarch", dir.join("exe")).unwrap();
+        }
+        if let Some(maps) = maps {
+            fs::write(dir.join("maps"), maps).unwrap();
+        }
+        root
+    };
+    let ask = |root: &Path, emulator: &str| {
+        let mut binding = ps2_card_binding(&world.card, "SAVE");
+        binding.emulator = emulator.into();
+        ProcScanQuiescence::with_root(root.to_path_buf()).observe(&binding)
+    };
+    let card = RETROARCH_FOR_PLAYSTATION_CARDS;
+
+    // A Game Boy core is loaded, and everything about the process is seen.
+    let game_boy = retroarch(Some(map("gambatte")), true);
+    assert_eq!(ask(game_boy.path(), card), EmulatorQuiescence::Closed);
+    // The same process still counts for RetroArch's own saves.
+    assert_eq!(
+        ask(game_boy.path(), "retroarch"),
+        EmulatorQuiescence::Running
+    );
+
+    // Started with a Game Boy core, but a PlayStation core is loaded now.
+    for core in [
+        "pcsx2",
+        "pcsx_rearmed",
+        "mednafen_psx_hw",
+        "swanstation",
+        "play",
+    ] {
+        let playstation = retroarch(Some(map(core)), true);
+        assert_eq!(
+            ask(playstation.path(), card),
+            EmulatorQuiescence::Running,
+            "{core}"
+        );
+    }
+    // A core this list does not know (a PlayStation core by another name).
+    let unknown = retroarch(Some(map("rustation")), true);
+    assert_eq!(ask(unknown.path(), card), EmulatorQuiescence::Running);
+    // Two cores mapped, one of them unknown.
+    let both = retroarch(Some(map("gambatte") + &map("rustation")), true);
+    assert_eq!(ask(both.path(), card), EmulatorQuiescence::Running);
+    // No core loaded (the menu), no memory map, or no program file to see.
+    let menu = retroarch(
+        Some("7f00-7f10 r-xp 00000000 08:01 1 /usr/bin/retroarch\n".into()),
+        true,
+    );
+    assert_eq!(ask(menu.path(), card), EmulatorQuiescence::Running);
+    let no_map = retroarch(None, true);
+    assert_eq!(ask(no_map.path(), card), EmulatorQuiescence::Running);
+    let no_exe = retroarch(Some(map("gambatte")), false);
+    assert_eq!(ask(no_exe.path(), card), EmulatorQuiescence::Running);
+
+    // A program holding the card itself is never cleared by this.
+    let holder = fake_proc(&[(
+        "201",
+        "retroarch",
+        "/usr/bin/retroarch -L /cores/gambatte_libretro.so game.gb",
+        Some(&world.card),
+    )]);
+    let dir = holder.path().join("201");
+    std::os::unix::fs::symlink("/usr/bin/retroarch", dir.join("exe")).unwrap();
+    fs::write(dir.join("maps"), map("gambatte")).unwrap();
+    assert_eq!(ask(holder.path(), card), EmulatorQuiescence::CardInUse);
+}
+
 /// Found by MERCURY 2026-12-05 (code reading): an emulator the scan has no
 /// identity for was looked for as PCSX2, so it read "closed" while running
 /// with the file loaded and shut. It can never be called closed.
