@@ -1,0 +1,58 @@
+# Mirror-only workflow used by `scripts/garm-ci lint|build|test`. Never lives in kiehntre/emuwiz;
+# scripts/garm-ci injects it into the pushed job branch. Job branches only READ the shared cache.
+name: quick
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: lint, build or test
+        required: true
+      filter:
+        description: test filter words (test mode)
+        required: false
+        default: ''
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: 0
+jobs:
+  quick:
+    name: quick (${{ inputs.mode }})
+    runs-on: [self-hosted, linux, x64, garm-ci]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+          components: rustfmt, clippy
+      - name: sccache (read-only on job branches)
+        run: |
+          set -euo pipefail
+          v=v0.21.0; f="sccache-$v-x86_64-unknown-linux-musl.tar.gz"; u="https://github.com/mozilla/sccache/releases/download/$v"; d="$(mktemp -d)"
+          curl -fsSL --retry 5 -o "$d/$f" "$u/$f"; curl -fsSL --retry 5 -o "$d/$f.sha256" "$u/$f.sha256"
+          [ "$(awk '{print $1}' "$d/$f.sha256")" = "$(sha256sum "$d/$f" | awk '{print $1}')" ] || { echo "sccache checksum mismatch" >&2; exit 1; }
+          tar -xzf "$d/$f" -C "$d"; sudo install -m 755 "$d/sccache-$v-x86_64-unknown-linux-musl/sccache" /usr/local/bin/sccache
+          { echo "RUSTC_WRAPPER=sccache"; echo "SCCACHE_WEBDAV_ENDPOINT=http://10.77.0.1:8088"; echo "SCCACHE_IDLE_TIMEOUT=0"
+            echo "CARGO_INCREMENTAL=0"; echo "SCCACHE_BASEDIRS=$GITHUB_WORKSPACE"; } >> "$GITHUB_ENV"
+      - name: lint (fmt + clippy ratchet)
+        if: inputs.mode == 'lint'
+        run: |
+          cargo fmt --all --check
+          scripts/clippy-ratchet.sh
+      - name: build (workspace tests compile)
+        if: inputs.mode == 'build'
+        run: cargo test --workspace --locked --no-run
+      - name: test (same ext4 TMPDIR as CI)
+        if: inputs.mode == 'test'
+        env:
+          FILTER: ${{ inputs.filter }}
+        run: |
+          set -euo pipefail
+          img="$RUNNER_TEMP/r2-ext4.img"; mnt=/tmp/r2e
+          truncate -s 4G "$img"; mkfs.ext4 -q -b 4096 -F "$img"
+          sudo mkdir -p "$mnt"; sudo mount -o loop "$img" "$mnt"; sudo chown "$(id -u):$(id -g)" "$mnt"
+          export TMPDIR="$mnt" EMUWIZ_R2_REQUIRE_QUALIFIED=1
+          read -r -a words <<< "$FILTER"
+          cargo test --workspace --locked --no-fail-fast -- "${words[@]}"

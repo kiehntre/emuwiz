@@ -1,34 +1,53 @@
 #!/usr/bin/env bash
 # garm-ci - pre-push CI on Fox's GARM runners (replaces fox-ci).
 # Pushes the commit you name (or your working tree with --dirty) to the PRIVATE mirror
-# kiehntre/emuwiz-dev as branch job/<id> and starts the normal CI workflow (ci.yml) there.
-#   garm-ci [--dirty] [--ref REF] [--bg]     default ref HEAD; --dirty adds uncommitted TRACKED changes
-#                                            (untracked files are not sent); --bg returns right after dispatch
-#   garm-ci status                           recent runs        garm-ci cancel RUN_ID
-# Results: GitHub run page (live logs) and Pipedash. Exit 0 only if the run passed.
+# kiehntre/emuwiz-dev as branch job/<id> and runs CI there.
+#   garm-ci [full]                     the normal ci.yml (all shards; ~1 h)
+#   garm-ci lint                       cargo fmt --check + clippy ratchet
+#   garm-ci build                      workspace test build (cache-backed)
+#   garm-ci test FILTER...             workspace tests matching FILTER (same ext4 TMPDIR as CI)
+#   options before the mode:           --dirty  include uncommitted TRACKED changes (untracked files are not sent)
+#                                      --ref REF (default HEAD)   --bg  return right after dispatch
+#   garm-ci status                     recent runs        garm-ci cancel RUN_ID
+# Results: the GitHub run page (live logs) and Pipedash. Exit 0 only if the run passed.
 # The mirror holds only what you push here. Never put secrets in the tree you send.
+# Job branches only READ the shared compiler cache; only main on the mirror writes it.
 set -uo pipefail
 DEV=${GARM_CI_REPO:-kiehntre/emuwiz-dev}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "garm-ci: $*" >&2; exit 2; }
 case ${1:-} in
-  status) exec gh run list -R "$DEV" --workflow ci.yml --limit 10;;
+  status) exec gh run list -R "$DEV" --limit 10;;
   cancel) [[ ${2:-} =~ ^[0-9]+$ ]] || die "usage: garm-ci cancel RUN_ID"; exec gh run cancel "$2" -R "$DEV";;
 esac
 dirty=0 bg=0 ref=HEAD
 while [[ ${1:-} == --* ]]; do case $1 in --dirty) dirty=1;; --bg) bg=1;; --ref) ref=${2:?}; shift;; *) die "unknown option $1";; esac; shift; done
+mode=${1:-full}; [[ $# -gt 0 ]] && shift
+case $mode in full|lint|build|test) ;; *) die "unknown mode $mode (full|lint|build|test)";; esac
+filter="$*"
+[[ $mode == test && -z $filter ]] && die "garm-ci test needs a FILTER (a test name or module path)"
+[[ $mode != test && -n $filter ]] && die "a filter only applies to: garm-ci test FILTER"
 git rev-parse --git-dir >/dev/null 2>&1 || die "run inside an EmuWiz worktree"
 sha=$(git rev-parse --verify "$ref^{commit}") || die "bad ref $ref"
-if ((dirty)); then
-  # Temporary commit of tracked changes on top of $sha, built with a private index; the worktree is untouched.
-  idx=$(mktemp -u); trap 'rm -f "$idx"' EXIT
-  GIT_INDEX_FILE=$idx git read-tree "$sha" && GIT_INDEX_FILE=$idx git add -u && tree=$(GIT_INDEX_FILE=$idx git write-tree) || die "cannot snapshot tree"
-  sha=$(git -c user.name=garm-ci -c user.email=garm-ci@localhost commit-tree "$tree" -p "$sha" -m "garm-ci: dirty tree on ${sha:0:8}")
+idx=$(mktemp -u); trap 'rm -f "$idx"' EXIT
+gi() { GIT_INDEX_FILE=$idx git "$@"; }
+if ((dirty)) || [[ $mode != full ]]; then
+  # Temporary commit on top of $sha, built with a private index; the worktree is untouched.
+  gi read-tree "$sha" || die "cannot read $sha"
+  if ((dirty)); then gi add -u || die "cannot snapshot tracked changes"; fi
+  if [[ $mode != full ]]; then
+    blob=$(git hash-object -w "$HERE/garm-ci-quick.yml") || die "cannot read garm-ci-quick.yml"
+    gi update-index --add --cacheinfo "100644,$blob,.github/workflows/quick.yml" || die "cannot add the quick workflow"
+  fi
+  tree=$(gi write-tree) || die "cannot snapshot tree"
+  sha=$(git -c user.name=garm-ci -c user.email=garm-ci@localhost commit-tree "$tree" -p "$sha" -m "garm-ci $mode on ${sha:0:8}") || die "cannot commit snapshot"
 fi
 id=$(date -u +%Y%m%dT%H%M%S)-${sha:0:8}
 git -c credential.helper='!gh auth git-credential' push -q "https://github.com/$DEV.git" "$sha:refs/heads/job/$id" || die "push to $DEV failed"
-gh workflow run ci.yml -R "$DEV" --ref "job/$id" >/dev/null || die "could not start the workflow"
-sleep 5
-run=$(gh run list -R "$DEV" --workflow ci.yml --branch "job/$id" --limit 1 --json databaseId -q '.[0].databaseId')
-echo "garm-ci: job/$id  https://github.com/$DEV/actions/runs/$run"
+if [[ $mode == full ]]; then wf=ci.yml; args=(); else wf=quick.yml; args=(-f "mode=$mode" -f "filter=$filter"); fi
+gh workflow run "$wf" -R "$DEV" --ref "job/$id" "${args[@]}" >/dev/null || die "could not start $wf (is it on $DEV main?)"
+sleep 6
+run=$(gh run list -R "$DEV" --workflow "$wf" --branch "job/$id" --limit 1 --json databaseId -q '.[0].databaseId')
+echo "garm-ci: $mode job/$id  https://github.com/$DEV/actions/runs/$run"
 ((bg)) && exit 0
 exec gh run watch "$run" -R "$DEV" --exit-status
