@@ -1646,6 +1646,14 @@ impl App {
             changed |= ui
                 .checkbox(&mut self.filter.show_missing, "Show missing games")
                 .changed();
+            if !self.library.installed.is_empty() || self.filter.installed_only {
+                changed |= ui
+                    .checkbox(
+                        &mut self.filter.installed_only,
+                        super::browse_play::INSTALLED_FILTER,
+                    )
+                    .changed();
+            }
             if ui.checkbox(&mut attention, "Needs attention").changed() {
                 self.filter.readiness = if attention {
                     super::library::ReadinessFilter::NeedsAttention
@@ -1696,6 +1704,9 @@ impl App {
                 .clicked()
             {
                 self.go(Route::Section(Section::Sources));
+            }
+            if self.filter.platform == "PS3" && ui.button("Games installed in RPCS3").clicked() {
+                self.go(Route::Tool(super::routes::ToolPage::Rpcs3Installed));
             }
         }
         ui.collapsing("Advanced details", |ui| {
@@ -2077,7 +2088,7 @@ impl App {
                                     card_width,
                                     &game.title,
                                     status,
-                                    !game.is_preservation_only(),
+                                    !game.no_file_launch(),
                                     cover_height < super::museum_card::COVER_HEIGHT,
                                     |ui| {
                                         self.picture(
@@ -2844,6 +2855,13 @@ impl App {
             }
             return;
         };
+        // An installed game has its own details: nothing below (the file
+        // checks, readiness, identity and advanced panels) may read, hash or
+        // offer a change to an installation.
+        if game.is_installed_game() {
+            self.installed_game_detail(ui, game);
+            return;
+        }
         self.imagery.note_opened(id);
         let latest_verification = self
             .verification

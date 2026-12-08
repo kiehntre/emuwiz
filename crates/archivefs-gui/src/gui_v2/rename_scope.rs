@@ -17,6 +17,8 @@ pub(super) fn scoped_games<'a>(
     games: impl Iterator<Item = &'a super::library::Game>,
 ) -> Vec<ScopedGame> {
     games
+        // An installed game is never in a rename or organise scope.
+        .filter(|game| !game.is_installed_game())
         .map(|game| ScopedGame {
             archive_id: game.archive.id,
             path: game.archive.absolute_path.clone(),

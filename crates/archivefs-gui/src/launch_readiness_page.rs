@@ -79,6 +79,7 @@ pub(crate) mod hatari;
 pub(crate) mod launch_choice;
 pub(crate) mod mesen;
 pub(crate) mod openrct2;
+pub(crate) mod ps3_package;
 mod rmg;
 mod sameboy;
 pub(crate) mod saturn_core;
@@ -5881,7 +5882,7 @@ fn standalone_launch_request(
             );
             let command = planned.command?;
             let executable = command.executable.clone();
-            let content_metadata = std::fs::symlink_metadata(&path).ok()?;
+            let content_identity = linked_or_plain_content_identity(&path)?;
             let executable_metadata = std::fs::symlink_metadata(&command.executable).ok()?;
             Some(StandaloneLaunchRequest::OpenMsx(
                 archivefs_core::launch::OpenMsxLaunchRequest {
@@ -5891,10 +5892,7 @@ fn standalone_launch_request(
                     profile_id: profile_id.clone(),
                     expected_executable: command.executable,
                     expected_machine: command.machine.into(),
-                    content_identity:
-                        archivefs_core::launch::process_spawn::CapturedFileIdentity::capture(
-                            &content_metadata,
-                        ),
+                    content_identity,
                     executable_identity:
                         archivefs_core::launch::process_spawn::CapturedFileIdentity::capture(
                             &executable_metadata,
@@ -5982,7 +5980,7 @@ fn standalone_launch_request(
             let config_identity = identity_of(profile.config_path.as_deref()?)?;
             Some(StandaloneLaunchRequest::MelonDs(
                 archivefs_core::launch::MelonDsLaunchRequest {
-                    content_identity: identity_of(&path)?,
+                    content_identity: linked_or_plain_content_identity(&path)?,
                     executable_identity: identity_of(&binding.executable)?,
                     config_identity,
                     selected_content_path: path,
@@ -6032,6 +6030,8 @@ fn standalone_launch_request(
                 archivefs_core::patch_manager::resolve_rpcs3_native_launch_binding(profile).ok()?;
             Some(StandaloneLaunchRequest::Rpcs3(
                 Rpcs3LaunchRequest {
+                    offered_content:
+                        archivefs_core::launch::linked_content::resolve_launch_content(&path).ok(),
                     selected_content_path: path,
                     expected_platform_id: platform,
                     expected_game_key: game_key,
@@ -6078,6 +6078,8 @@ fn standalone_launch_request(
                 archivefs_core::patch_manager::resolve_xenia_launch_binding(profile).ok()?;
             Some(StandaloneLaunchRequest::Xenia(
                 XeniaLaunchRequest {
+                    offered_content:
+                        archivefs_core::launch::linked_content::resolve_launch_content(&path).ok(),
                     selected_content_path: path,
                     expected_platform_id: platform,
                     expected_game_key: game_key,
@@ -8288,6 +8290,24 @@ mod retroarch_cheats_tests;
 pub(crate) use retroarch_cheats_tests::TestProbe;
 #[cfg(test)]
 mod scummvm_tests;
+/// The game file's identity for a launch request: bound through the shared
+/// link gate when the row involves a library link (a file link, or a
+/// followed folder link above it), otherwise a regular file that is not a
+/// link. `None` when it cannot be offered.
+fn linked_or_plain_content_identity(
+    path: &std::path::Path,
+) -> Option<archivefs_core::launch::process_spawn::CapturedFileIdentity> {
+    match archivefs_core::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => linked.ok(),
+        None => std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|metadata| metadata.file_type().is_file())
+            .map(|metadata| {
+                archivefs_core::launch::process_spawn::CapturedFileIdentity::capture(&metadata)
+            }),
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

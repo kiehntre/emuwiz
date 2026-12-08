@@ -214,11 +214,12 @@ pub(super) struct State {
 
 /// The library files worth comparing. Arcade sets depend on each other by
 /// name and preservation recordings are always kept, so neither is offered.
-fn candidates(games: &[Game], system: Option<&str>) -> Vec<ArchiveLooseCandidate> {
+pub(super) fn candidates(games: &[Game], system: Option<&str>) -> Vec<ArchiveLooseCandidate> {
     games
         .iter()
         .filter(|game| {
             !game.is_preservation_only()
+                && !game.is_installed_game()
                 && !SET_NAMED_SYSTEMS.contains(&game.platform.as_str())
                 && game.archive.last_verified_missing_at.is_none()
                 && system.is_none_or(|one| game.platform == one)

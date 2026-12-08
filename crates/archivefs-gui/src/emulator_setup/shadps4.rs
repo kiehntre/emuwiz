@@ -356,6 +356,13 @@ impl Snapshot {
             return;
         }
         plan.candidates.clear(); // PS4 currently has exactly this one adapter.
+        // The background check has not answered yet (it reads and hashes the
+        // emulator and the game's executable): no candidate, so the card says
+        // "checking" rather than "an emulator is needed".
+        if self.inspection.is_none() && self.error.is_none() {
+            plan.summary = Default::default();
+            return;
+        }
         let request = self
             .inspection
             .as_ref()
