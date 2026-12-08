@@ -1,0 +1,297 @@
+//! The shared page kit for EmuWiz Blue. Every redesigned page is built from
+//! these, so all pages share one look: readable type, large targets, layouts
+//! that fill the width and wrap (they reflow at 150-200% scale instead of
+//! clipping). Warnings stay at the action: put them in the page, never in an
+//! [`advanced_section`].
+//!
+//! Type scale (Blue sets these text styles; use `RichText::size` only for
+//! these tokens): [`H1`] page title, [`H2`] section, [`H3`] card title,
+//! [`BODY`] reading text, [`SMALL`] subtitles and dates.
+use eframe::egui;
+
+use super::theme::blue;
+
+pub(crate) const H1: f32 = 34.0;
+pub(crate) const H2: f32 = 26.0;
+pub(crate) const H3: f32 = 21.0;
+pub(crate) const BODY: f32 = 19.0;
+pub(crate) const SMALL: f32 = 16.0;
+/// Every button, row and tile target is at least this tall.
+pub(crate) const TARGET: f32 = 48.0;
+pub(crate) const GAP: f32 = 14.0;
+
+/// A page's title, a one-line subtitle and an optional primary action on the
+/// right. Returns true when the action was clicked.
+pub(crate) fn page_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    primary: Option<&str>,
+) -> bool {
+    let mut clicked = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(title)
+                    .size(H1)
+                    .strong()
+                    .color(blue::PRIMARY_TEXT),
+            );
+            if !subtitle.is_empty() {
+                ui.label(
+                    egui::RichText::new(subtitle)
+                        .size(BODY)
+                        .color(blue::SECONDARY_TEXT),
+                );
+            }
+        });
+        if let Some(label) = primary {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                clicked = primary_button(ui, label).clicked();
+            });
+        }
+    });
+    ui.add_space(GAP);
+    clicked
+}
+
+/// A section heading inside a page.
+pub(crate) fn section_title(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(GAP);
+    ui.label(
+        egui::RichText::new(text)
+            .size(H2)
+            .strong()
+            .color(blue::PRIMARY_TEXT),
+    );
+    ui.add_space(6.0);
+}
+
+pub(crate) fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(BODY).strong())
+            .fill(blue::PRIMARY_ACTION)
+            .corner_radius(10)
+            .min_size(egui::vec2(140.0, TARGET)),
+    )
+}
+
+pub(crate) fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(BODY))
+            .fill(blue::RAISED_SURFACE)
+            .stroke(egui::Stroke::new(1.0_f32, blue::BORDER_STRONG))
+            .corner_radius(10)
+            .min_size(egui::vec2(120.0, TARGET)),
+    )
+}
+
+/// The page's action bar: one primary and any number of secondary buttons,
+/// wrapping onto a second line when narrow. Returns the index clicked, the
+/// primary being index 0 and the secondaries following in order.
+pub(crate) fn action_bar(ui: &mut egui::Ui, primary: &str, secondary: &[&str]) -> Option<usize> {
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+        if primary_button(ui, primary).clicked() {
+            clicked = Some(0);
+        }
+        for (index, label) in secondary.iter().enumerate() {
+            if secondary_button(ui, label).clicked() {
+                clicked = Some(index + 1);
+            }
+        }
+    });
+    clicked
+}
+
+/// A framed card that fills the width it is given.
+pub(crate) fn card_frame<R>(
+    ui: &mut egui::Ui,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    egui::Frame::new()
+        .fill(blue::CARD_SURFACE)
+        .stroke(egui::Stroke::new(1.0_f32, blue::BORDER_SUBTLE))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+}
+
+/// How many columns of at least `min_width` fit in `width`.
+pub(crate) fn columns_for(width: f32, min_width: f32) -> usize {
+    (((width + GAP) / (min_width + GAP)).floor() as usize).max(1)
+}
+
+/// A grid of `count` cards that fills the width: as many columns as fit at
+/// `min_width` each, wrapping to fewer (down to one) when the page is narrow
+/// or the scale is large. `cell` draws item `index` inside its own card.
+pub(crate) fn card_grid(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    min_width: f32,
+    count: usize,
+    mut cell: impl FnMut(&mut egui::Ui, usize),
+) {
+    let width = ui.available_width();
+    let columns = columns_for(width, min_width).min(count.max(1));
+    let cell_width = (width - GAP * (columns as f32 - 1.0)) / columns as f32;
+    let id = ui.make_persistent_id(id);
+    let mut index = 0;
+    while index < count {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for column in 0..columns {
+                if index + column >= count {
+                    break;
+                }
+                ui.push_id((id, index + column), |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(cell_width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(cell_width);
+                            card_frame(ui, |ui| cell(ui, index + column));
+                        },
+                    );
+                });
+            }
+        });
+        ui.add_space(GAP - 4.0);
+        index += columns;
+    }
+}
+
+/// Paints an icon into a square, in a colour.
+pub(crate) type IconPainter<'a> = &'a dyn Fn(&egui::Painter, egui::Rect, egui::Color32);
+
+/// What a [`list_row`] shows.
+pub(crate) struct ListRow<'a> {
+    pub name: &'a str,
+    pub subtitle: &'a str,
+    /// A date or other short trailing fact; empty for none.
+    pub date: &'a str,
+    /// Button labels, right-aligned; the first is drawn as primary.
+    pub actions: &'a [&'a str],
+    /// Paints the leading icon in a 28 px square.
+    pub icon: Option<IconPainter<'a>>,
+}
+
+/// One row: icon, name with a subtitle under it, date, action buttons. Wraps
+/// the buttons below the text when narrow. Returns the action index clicked.
+pub(crate) fn list_row(ui: &mut egui::Ui, row: &ListRow<'_>) -> Option<usize> {
+    let mut clicked = None;
+    card_frame(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
+            if let Some(icon) = row.icon {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+                icon(ui.painter(), rect, blue::ACCENT);
+            }
+            ui.vertical(|ui| {
+                ui.set_min_width(180.0);
+                ui.label(
+                    egui::RichText::new(row.name)
+                        .size(H3)
+                        .strong()
+                        .color(blue::PRIMARY_TEXT),
+                );
+                if !row.subtitle.is_empty() {
+                    ui.label(
+                        egui::RichText::new(row.subtitle)
+                            .size(SMALL)
+                            .color(blue::SECONDARY_TEXT),
+                    );
+                }
+            });
+            if !row.date.is_empty() {
+                ui.label(
+                    egui::RichText::new(row.date)
+                        .size(SMALL)
+                        .color(blue::DIM_TEXT),
+                );
+            }
+            for (index, label) in row.actions.iter().enumerate() {
+                let response = if index == 0 {
+                    primary_button(ui, label)
+                } else {
+                    secondary_button(ui, label)
+                };
+                if response.clicked() {
+                    clicked = Some(index);
+                }
+            }
+        });
+    });
+    ui.add_space(8.0);
+    clicked
+}
+
+/// A collapsed-by-default section for filesystem paths and long technical
+/// explanations. Never put a warning the person must see in here.
+pub(crate) fn advanced_section<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Advanced")
+            .size(BODY)
+            .color(blue::SECONDARY_TEXT),
+    )
+    .id_salt(id)
+    .default_open(false)
+    .show(ui, add)
+    .body_returned
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Chip {
+    Good,
+    Attention,
+    Problem,
+    Neutral,
+}
+
+/// A rounded status chip: always a word, never colour alone.
+pub(crate) fn status_chip(ui: &mut egui::Ui, text: &str, tone: Chip) -> egui::Response {
+    let colour = match tone {
+        Chip::Good => blue::OK,
+        Chip::Attention => blue::WARN,
+        Chip::Problem => blue::BAD,
+        Chip::Neutral => blue::SECONDARY_TEXT,
+    };
+    egui::Frame::new()
+        .fill(colour.gamma_multiply(0.18))
+        .stroke(egui::Stroke::new(1.0_f32, colour.gamma_multiply(0.7)))
+        .corner_radius(14)
+        .inner_margin(egui::Margin::symmetric(12, 5))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(SMALL).strong().color(colour));
+        })
+        .response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_wrap_to_one_at_large_scale() {
+        // A 1920 window at 80% leaves ~2000 logical points of page: many columns.
+        assert_eq!(columns_for(2000.0, 360.0), 5);
+        // At 200% the same screen is ~800 points: two columns, then one.
+        assert_eq!(columns_for(800.0, 360.0), 2);
+        assert_eq!(columns_for(300.0, 360.0), 1);
+    }
+
+    #[test]
+    fn type_scale_is_ordered_and_targets_are_large() {
+        const { assert!(H1 > H2 && H2 > H3 && H3 > BODY && BODY > SMALL) };
+        const { assert!(TARGET >= 44.0 && BODY >= 18.0) };
+    }
+}
