@@ -13,6 +13,10 @@ use super::simple_shell::palette;
 const BUTTON_MIN_WIDTH: f32 = 250.0;
 const BUTTON_HEIGHT: f32 = 64.0;
 const GAP: f32 = 12.0;
+const MIN_WINDOW_HEIGHT: f32 = 1000.0;
+const ROW_BUTTON_HEIGHT: f32 = 52.0;
+/// The one-row variant needs this much width per button.
+const ROW_BUTTON_MIN_WIDTH: f32 = 168.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum QuickAction {
@@ -131,6 +135,36 @@ impl QuickAction {
     }
 }
 
+/// Whether the window is tall enough for the panel without pushing the page's
+/// own first-screen content (cards, toolbar, setup) out of view. Smaller
+/// windows keep that content; every action is also a sidebar entry.
+pub(super) fn has_room(ui: &egui::Ui) -> bool {
+    ui.ctx().content_rect().height() >= MIN_WINDOW_HEIGHT
+        && !crate::ui::components::blue_compact(ui)
+}
+
+/// The Library's compact version: one row of ten label-only buttons, drawn
+/// only when they all fit on one line (so it never takes more than one row
+/// from the cards below it). Narrower windows rely on the sidebar.
+pub(super) fn quick_action_row(ui: &mut egui::Ui) -> Option<QuickTarget> {
+    let width = ui.available_width();
+    let count = QUICK_ACTIONS.len() as f32;
+    if width < count * ROW_BUTTON_MIN_WIDTH + (count - 1.0) * 8.0 {
+        return None;
+    }
+    let button_width = (width - 8.0 * (count - 1.0)) / count;
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for action in QUICK_ACTIONS {
+            if let Some(route) = quick_button(ui, action, button_width, true) {
+                chosen = Some(route);
+            }
+        }
+    });
+    chosen
+}
+
 /// Draws the panel and returns the route the person chose.
 pub(super) fn quick_action_panel(ui: &mut egui::Ui) -> Option<QuickTarget> {
     let mut chosen = None;
@@ -148,7 +182,7 @@ pub(super) fn quick_action_panel(ui: &mut egui::Ui) -> Option<QuickTarget> {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             for action in row {
-                if let Some(route) = quick_button(ui, *action, button_width) {
+                if let Some(route) = quick_button(ui, *action, button_width, false) {
                     chosen = Some(route);
                 }
             }
@@ -158,11 +192,23 @@ pub(super) fn quick_action_panel(ui: &mut egui::Ui) -> Option<QuickTarget> {
     chosen
 }
 
-fn quick_button(ui: &mut egui::Ui, action: QuickAction, width: f32) -> Option<QuickTarget> {
+fn quick_button(
+    ui: &mut egui::Ui,
+    action: QuickAction,
+    width: f32,
+    compact: bool,
+) -> Option<QuickTarget> {
     let target = action.target();
     let enabled = !matches!(target, QuickTarget::Pending(_));
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(width, BUTTON_HEIGHT),
+        egui::vec2(
+            width,
+            if compact {
+                ROW_BUTTON_HEIGHT
+            } else {
+                BUTTON_HEIGHT
+            },
+        ),
         if enabled {
             egui::Sense::click()
         } else {
@@ -204,34 +250,48 @@ fn quick_button(ui: &mut egui::Ui, action: QuickAction, width: f32) -> Option<Qu
             painter,
             action.icon(),
             egui::Rect::from_center_size(
-                egui::pos2(rect.left() + 32.0, rect.center().y),
+                egui::pos2(
+                    rect.left() + if compact { 24.0 } else { 32.0 },
+                    rect.center().y,
+                ),
                 egui::vec2(28.0, 28.0),
             ),
             if enabled { palette::ACCENT } else { colour },
         );
-        let text_x = rect.left() + 62.0;
-        let room = rect.right() - text_x - 8.0;
-        let title = painter.layout(
-            action.label().to_owned(),
-            egui::FontId::proportional(18.0),
-            colour,
-            room,
-        );
-        let hint = painter.layout(
-            action.hint().to_owned(),
-            egui::FontId::proportional(13.0),
-            palette::SECONDARY_TEXT,
-            room,
-        );
-        let total = title.size().y + hint.size().y + 2.0;
-        let top = rect.center().y - total / 2.0;
-        let title_height = title.size().y;
-        painter.galley(egui::pos2(text_x, top), title, colour);
-        painter.galley(
-            egui::pos2(text_x, top + title_height + 2.0),
-            hint,
-            palette::SECONDARY_TEXT,
-        );
+        if compact {
+            let label = painter.layout(
+                action.label().to_owned(),
+                egui::FontId::proportional(16.0),
+                colour,
+                width - 48.0,
+            );
+            let top = rect.center().y - label.size().y / 2.0;
+            painter.galley(egui::pos2(rect.left() + 42.0, top), label, colour);
+        } else {
+            let text_x = rect.left() + 62.0;
+            let room = rect.right() - text_x - 8.0;
+            let title = painter.layout(
+                action.label().to_owned(),
+                egui::FontId::proportional(18.0),
+                colour,
+                room,
+            );
+            let hint = painter.layout(
+                action.hint().to_owned(),
+                egui::FontId::proportional(13.0),
+                palette::SECONDARY_TEXT,
+                room,
+            );
+            let total = title.size().y + hint.size().y + 2.0;
+            let top = rect.center().y - total / 2.0;
+            let title_height = title.size().y;
+            painter.galley(egui::pos2(text_x, top), title, colour);
+            painter.galley(
+                egui::pos2(text_x, top + title_height + 2.0),
+                hint,
+                palette::SECONDARY_TEXT,
+            );
+        }
     }
     crate::ui::theme::paint_focus_ring(ui, &response, rect, 12.0);
     let clicked = response.clicked();

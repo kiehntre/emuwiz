@@ -2,7 +2,26 @@
 //! view changes navigation chrome only, every existing location stays
 //! reachable, and the Classic view remains an explicit fallback.
 use super::*;
-use crate::gui_v2::simple_shell::{DESTINATIONS, Destination, palette};
+use crate::gui_v2::nav_groups::{self, ENTRIES, NavEntry, NavTarget, entry_for};
+use crate::gui_v2::simple_shell::{Destination, palette};
+
+/// A sidebar entry of the grouped sidebar.
+type Entry = &'static NavEntry;
+
+/// The entry with this stable id.
+fn nav(id: &str) -> Entry {
+    nav_groups::entry(id).unwrap_or_else(|| panic!("no sidebar entry {id}"))
+}
+
+/// Entries that are shown but deliberately not wired yet (What's New).
+fn disabled(entry: Entry) -> bool {
+    matches!((entry.target)(), NavTarget::Pending(_))
+}
+
+/// Entries that open a page or the All Tools browser.
+fn enabled_entries() -> Vec<Entry> {
+    ENTRIES.iter().filter(|entry| !disabled(entry)).collect()
+}
 
 const DESKTOP: [f32; 2] = [1672.0, 941.0];
 const SMALL: [f32; 2] = [1024.0, 640.0];
@@ -13,32 +32,59 @@ fn simple(context: &egui::Context) -> App {
     app
 }
 
-/// Opens `destination` the way its sidebar row does: its route, or the All
-/// Tools browser for Tools.
-fn open(app: &mut App, destination: Destination) {
-    match destination.route() {
-        Some(route) => {
+/// Opens `entry` the way its sidebar row does: its route, or the All Tools
+/// browser. A disabled entry opens nothing.
+fn open(app: &mut App, entry: Entry) {
+    match (entry.target)() {
+        NavTarget::Route(route) => {
             app.simple.all_tools = false;
             app.router.current = route;
         }
-        None => app.simple.all_tools = true,
+        NavTarget::Tools => app.simple.all_tools = true,
+        NavTarget::Pending(_) => panic!("{} cannot be opened", entry.label()),
     }
 }
 
-/// Whether `destination` is what the person is looking at.
-fn is_open(app: &App, destination: Destination) -> bool {
-    match destination.route() {
-        Some(route) => !app.simple.all_tools_open() && app.router.current == route,
-        None => app.simple.all_tools_open(),
+/// Whether `entry` is what the person is looking at.
+fn is_open(app: &App, entry: Entry) -> bool {
+    match (entry.target)() {
+        NavTarget::Route(route) => !app.simple.all_tools_open() && app.router.current == route,
+        NavTarget::Tools => app.simple.all_tools_open(),
+        NavTarget::Pending(_) => false,
     }
 }
 
-/// The sidebar row of `destination`, as egui last laid it out.
-fn row_rect(context: &egui::Context, destination: Destination) -> egui::Rect {
+/// The sidebar row of `entry`, as egui last laid it out.
+fn row_rect(context: &egui::Context, entry: Entry) -> egui::Rect {
     context
-        .read_response(crate::gui_v2::simple_shell::nav_id(destination))
-        .unwrap_or_else(|| panic!("{} has no row", destination.label()))
+        .read_response(entry.row_id())
+        .unwrap_or_else(|| panic!("{} has no row", entry.label()))
         .rect
+}
+
+/// Reaches `entry` with the mouse like a person: click its row when it shows,
+/// otherwise wheel the sidebar down and look again. Returns whether the row
+/// was ever clicked.
+fn click_row_by_scrolling(
+    context: &egui::Context,
+    app: &mut App,
+    size: [f32; 2],
+    entry: Entry,
+) -> bool {
+    // Down first, then back up (the list opens scrolled to the current page).
+    for delta in [-40.0, 40.0] {
+        for _ in 0..40 {
+            frame(context, app, size);
+            if let Some(row) = visible_row(context, entry) {
+                click_at(context, app, size, row.center());
+                if disabled(entry) || is_open(app, entry) {
+                    return true;
+                }
+            }
+            wheel_sidebar(context, app, size, delta);
+        }
+    }
+    false
 }
 
 /// The visible part of the destination list (below the brand, above the
@@ -57,8 +103,8 @@ fn rail(size: [f32; 2]) -> bool {
 }
 
 /// The row of `destination` when its whole row is visible in the list.
-fn visible_row(context: &egui::Context, destination: Destination) -> Option<egui::Rect> {
-    let row = row_rect(context, destination);
+fn visible_row(context: &egui::Context, entry: Entry) -> Option<egui::Rect> {
+    let row = row_rect(context, entry);
     list_clip(context)
         .expand(0.5)
         .contains_rect(row)
@@ -112,30 +158,121 @@ fn the_default_interface_is_emuwiz_blue_and_classic_stays_available() {
     );
 }
 
+/// The approved sidebar, in order: (group header as shown, its entries).
+const SIDEBAR: [(&str, &[&str]); 4] = [
+    ("HOME", &["Home", "What's New", "Recently Played"]),
+    (
+        "YOUR COLLECTION",
+        &[
+            "Game Library",
+            "Identify Games",
+            "Detect Game Systems",
+            "Rename Games",
+            "Organise Library",
+            "Duplicates",
+            "Game Collections",
+            "Artwork & Metadata",
+        ],
+    ),
+    (
+        "PLAY & CUSTOMISE",
+        &[
+            "Emulators",
+            "Cheats Centre",
+            "Save Centre",
+            "Memory Cards",
+            "Mods & Patches",
+            "Graphics & Enhancements",
+        ],
+    ),
+    (
+        "MANAGE & MAINTAIN",
+        &[
+            "DAT Catalogues",
+            "Storage & Conversion",
+            "Import & Export",
+            "Repair & Recovery",
+            "History & Undo",
+            "Settings",
+            "All Tools",
+        ],
+    ),
+];
+
 #[test]
-fn blue_shows_exactly_the_eight_destinations_and_all_tools() {
+fn blue_shows_exactly_the_approved_groups_and_entries_with_all_tools_last() {
+    use crate::gui_v2::nav_groups::NavGroup;
+    // The table itself: the exact ordered labels, grouped as approved.
+    let expected: Vec<&str> = SIDEBAR
+        .iter()
+        .flat_map(|(_, labels)| *labels)
+        .copied()
+        .collect();
+    let actual: Vec<&str> = ENTRIES.iter().map(|entry| entry.label()).collect();
+    assert_eq!(actual, expected);
+    assert_eq!(ENTRIES.len(), 24);
+    let group_labels: Vec<_> = [
+        NavGroup::Home,
+        NavGroup::Collection,
+        NavGroup::PlayCustomise,
+        NavGroup::ManageMaintain,
+    ]
+    .iter()
+    .map(|group| group.label().to_uppercase())
+    .collect();
+    let headers: Vec<_> = SIDEBAR
+        .iter()
+        .map(|(header, _)| header.to_string())
+        .collect();
+    assert_eq!(group_labels, headers);
+    for (group, (_, labels)) in [
+        NavGroup::Home,
+        NavGroup::Collection,
+        NavGroup::PlayCustomise,
+        NavGroup::ManageMaintain,
+    ]
+    .iter()
+    .zip(SIDEBAR)
+    {
+        let in_group: Vec<&str> = ENTRIES
+            .iter()
+            .filter(|entry| entry.group == *group)
+            .map(|entry| entry.label())
+            .collect();
+        assert_eq!(in_group, labels, "{group:?}");
+    }
+    // What's New is shown but not wired; All Tools opens the browser.
+    assert!(disabled(nav("whats-new")) && nav("whats-new").route().is_none());
+    assert_eq!(ENTRIES.iter().filter(|entry| disabled(entry)).count(), 1);
+    assert!(matches!((nav("all-tools").target)(), NavTarget::Tools));
+    assert_eq!(ENTRIES.last().unwrap().label(), "All Tools");
+
     for size in [DESKTOP, SMALL] {
         let context = egui::Context::default();
         let mut app = simple(&context);
-        let strings = shown(&context, &mut app, size);
-        for destination in DESTINATIONS {
+        let mut strings = shown(&context, &mut app, size);
+        // The list scrolls: wheel down so every row and header is painted once.
+        for _ in 0..40 {
+            wheel_sidebar(&context, &mut app, size, -40.0);
+            strings.extend(text(&frame(&context, &mut app, size)));
+        }
+        for entry in ENTRIES {
             // Every row exists; on the rail it is an icon with an accessible name.
-            row_rect(&context, destination);
+            row_rect(&context, entry);
             if rail(size) {
                 continue;
             }
-            assert_eq!(
-                strings
-                    .iter()
-                    .filter(|value| *value == destination.label())
-                    .count()
-                    .min(1),
-                1,
+            assert!(
+                has(&strings, entry.label()),
                 "{} missing at {size:?}",
-                destination.label()
+                entry.label()
             );
         }
-        assert!(has(&strings, "All Tools"));
+        for (header, _) in SIDEBAR {
+            // The rail has no group headers; the full sidebar shows them upper-case.
+            assert_eq!(has(&strings, header), !rail(size), "{header} at {size:?}");
+        }
+        assert!(!has(&strings, "Pinned"), "nothing is pinned by default");
         // The brand: the name beside the badge, or the badge alone on the rail.
         assert_eq!(has(&strings, "EmuWiz"), !rail(size), "brand at {size:?}");
         // The footer on the full sidebar; the rail has none.
@@ -156,19 +293,98 @@ fn blue_shows_exactly_the_eight_destinations_and_all_tools() {
 }
 
 #[test]
+fn pinning_an_entry_adds_a_pinned_group_first_and_unpinning_removes_it() {
+    let context = egui::Context::default();
+    let mut app = simple(&context);
+    let strings = shown(&context, &mut app, DESKTOP);
+    assert!(!has(&strings, "PINNED"), "nothing is pinned by default");
+    app.simple.nav.toggle_pin("settings");
+    assert!(app.simple.nav.is_pinned("settings"));
+    let strings = shown(&context, &mut app, DESKTOP);
+    let at = |wanted: &str| strings.iter().position(|value| value == wanted);
+    let pinned = at("PINNED").expect("a Pinned group appears");
+    let home = at("HOME").expect("the Home group header");
+    assert!(pinned < home, "the Pinned group is first");
+    // The pinned entry is listed inside it, above the Home group.
+    let listed = strings[pinned..home]
+        .iter()
+        .any(|value| value == "Settings");
+    assert!(listed, "Settings is listed in the Pinned group");
+    // Unpinning removes the group again.
+    app.simple.nav.toggle_pin("settings");
+    let strings = shown(&context, &mut app, DESKTOP);
+    assert!(!has(&strings, "PINNED"));
+}
+
+#[test]
+fn collapsing_a_group_hides_its_rows_and_expanding_shows_them_again() {
+    let context = egui::Context::default();
+    let mut app = simple(&context);
+    shown(&context, &mut app, DESKTOP);
+    let play = [
+        "emulators",
+        "cheats",
+        "save-centre",
+        "memory-cards",
+        "mods",
+        "graphics",
+    ];
+    let others = ["home", "game-library", "settings"];
+    for id in play.iter().chain(&others) {
+        assert!(
+            context.read_response(nav(id).row_id()).is_some(),
+            "{id} row before collapsing"
+        );
+    }
+    app.simple.nav.collapsed.insert("play".into());
+    shown(&context, &mut app, DESKTOP);
+    for id in play {
+        assert!(
+            context.read_response(nav(id).row_id()).is_none(),
+            "{id} row still shown in a collapsed group"
+        );
+    }
+    for id in others {
+        assert!(
+            context.read_response(nav(id).row_id()).is_some(),
+            "{id} row of another group"
+        );
+    }
+    app.simple.nav.collapsed.remove("play");
+    shown(&context, &mut app, DESKTOP);
+    for id in play {
+        assert!(
+            context.read_response(nav(id).row_id()).is_some(),
+            "{id} row after expanding"
+        );
+    }
+}
+
+#[test]
 fn every_destination_opens_its_existing_route_from_the_sidebar() {
-    for destination in DESTINATIONS {
+    for entry in ENTRIES {
         let context = egui::Context::default();
         let mut app = simple(&context);
         // Start somewhere else so the click is what moves us.
-        app.router.current = if destination == Destination::Home {
+        let start = if entry.id == "home" {
             Route::Section(Section::Settings)
         } else {
             Route::Home
         };
+        app.router.current = start.clone();
         frame(&context, &mut app, DESKTOP);
-        click_label(&context, &mut app, DESKTOP, destination.label());
-        assert!(is_open(&app, destination), "{}", destination.label());
+        assert!(
+            click_row_by_scrolling(&context, &mut app, DESKTOP, entry),
+            "{} row never showed",
+            entry.label()
+        );
+        if disabled(entry) {
+            // Shown, but not clickable: nothing opens.
+            assert_eq!(app.router.current, start, "{}", entry.label());
+            assert!(!app.simple.all_tools_open(), "{}", entry.label());
+        } else {
+            assert!(is_open(&app, entry), "{}", entry.label());
+        }
     }
 }
 
@@ -179,10 +395,13 @@ fn all_tools_opens_the_browser_over_the_current_location_and_every_way_closes_it
     app.router.current = Route::Section(Section::Check);
     frame(&context, &mut app, DESKTOP);
 
-    // `click_label` skips the header band, so click All Tools directly.
-    let layout = frame(&context, &mut app, DESKTOP);
-    let point = text_bounds(&layout, "All Tools")[0].center();
-    click_at(&context, &mut app, DESKTOP, point);
+    // The All Tools row is the last in the sidebar list: scroll to it and click it.
+    assert!(click_row_by_scrolling(
+        &context,
+        &mut app,
+        DESKTOP,
+        nav("all-tools")
+    ));
     assert!(app.simple.all_tools_open());
     let strings = shown(&context, &mut app, DESKTOP);
     // The grouped browser, with the Blue sidebar still in place.
@@ -190,7 +409,7 @@ fn all_tools_opens_the_browser_over_the_current_location_and_every_way_closes_it
         "Games & collection",
         "Verification & identification",
         "Platforms",
-        "Library",
+        "Browse & Play",
     ] {
         assert!(has(&strings, wanted), "{wanted} missing from the browser");
     }
@@ -219,9 +438,9 @@ fn all_tools_opens_the_browser_over_the_current_location_and_every_way_closes_it
     assert!(!app.simple.all_tools_open());
     assert_eq!(app.router.current, Route::Section(Section::Platforms));
 
-    // The Tools row opens the same browser and is highlighted while it shows.
-    open(&mut app, Destination::Tools);
-    assert!(is_open(&app, Destination::Tools));
+    // The All Tools row opens the same browser and is highlighted while it shows.
+    open(&mut app, nav("all-tools"));
+    assert!(is_open(&app, nav("all-tools")));
     let strings = shown(&context, &mut app, DESKTOP);
     assert!(has(&strings, "Games & collection"));
     // The All Tools button closes it again.
@@ -262,21 +481,22 @@ fn click_at(context: &egui::Context, app: &mut App, size: [f32; 2], point: egui:
 
 #[test]
 fn every_location_highlights_its_approved_row_and_activity_none() {
-    use crate::gui_v2::simple_shell::destination_for;
-    // A selected row is painted as the primary-blue pill over its whole row.
+    // A selected row is painted as the primary-blue pill over its whole row
+    // (the clickable part plus the pin star at its right end).
     let selected_rows = |context: &egui::Context, output: &egui::FullOutput| -> Vec<String> {
-        DESTINATIONS
+        ENTRIES
             .iter()
-            .filter(|destination| {
-                let row = row_rect(context, **destination);
+            .filter(|entry| {
+                let row = row_rect(context, entry);
                 output.shapes.iter().any(|shape| {
                     matches!(&shape.shape, egui::Shape::Rect(rect)
                         if rect.fill == palette::PRIMARY_ACTION
                             && (rect.rect.min - row.min).length() < 1.0
-                            && (rect.rect.max - row.max).length() < 1.0)
+                            && (rect.rect.max.y - row.max.y).abs() < 1.0
+                            && rect.rect.max.x >= row.max.x - 1.0)
                 })
             })
-            .map(|destination| destination.label().to_owned())
+            .map(|entry| entry.label().to_owned())
             .collect()
     };
     for route in [
@@ -291,8 +511,8 @@ fn every_location_highlights_its_approved_row_and_activity_none() {
         app.router.current = route.clone();
         frame(&context, &mut app, DESKTOP);
         let output = frame(&context, &mut app, DESKTOP);
-        let expected: Vec<String> = destination_for(&route)
-            .map(|d| d.label().to_owned())
+        let expected: Vec<String> = entry_for(&route)
+            .map(|entry| entry.label().to_owned())
             .into_iter()
             .collect();
         assert_eq!(selected_rows(&context, &output), expected, "{route:?}");
@@ -398,14 +618,19 @@ fn keyboard_reaches_the_sidebar_and_enter_activates_it() {
             );
         }
     };
-    // Tab until Enter lands on a sidebar destination other than Settings.
+    // Tab until Enter lands on a sidebar entry other than Settings. Enter is
+    // pressed only while an entry row holds the focus (group headers and pin
+    // stars sit between the rows in the Tab order and are not activated).
     let mut reached = false;
-    for _ in 0..12 {
+    for _ in 0..40 {
         key(egui::Key::Tab, &mut app);
+        if focused_entry(&context).is_none() {
+            continue;
+        }
         key(egui::Key::Enter, &mut app);
-        if DESTINATIONS
+        if ENTRIES
             .iter()
-            .any(|d| is_open(&app, *d) && *d != Destination::Settings)
+            .any(|entry| is_open(&app, entry) && entry.id != "settings")
         {
             reached = true;
             break;
@@ -423,8 +648,8 @@ fn the_shell_starts_no_work_the_classic_interface_would_not() {
         let mut app = fixture(&context);
         app.simple.enabled = enabled;
         app.library = Arc::new(Library::new(vec![archive(1, "Quiet Game", Some("SNES"))]));
-        for destination in DESTINATIONS {
-            open(&mut app, destination);
+        for entry in enabled_entries() {
+            open(&mut app, entry);
             frame(&context, &mut app, DESKTOP);
             frame(&context, &mut app, SMALL);
         }
@@ -541,7 +766,8 @@ fn manage_library_cards_are_keyboard_reachable() {
     // Tab k times from a fresh window, then press Enter once. Every card must
     // be the target for some k, in order.
     let mut reached = Vec::new();
-    for tabs in 1..=30 {
+    // (The grouped sidebar puts 24 rows, their pin stars and 4 headers first.)
+    for tabs in 1..=120 {
         // (Focus order: activity bar, header, sidebar, then the cards.)
         let context = egui::Context::default();
         let mut app = simple(&context);
@@ -584,7 +810,7 @@ fn manage_library_cards_are_keyboard_reachable() {
         }
     }
     let expected: Vec<_> = MANAGE_TASKS.iter().map(|task| task.title).collect();
-    // Thirty tabs can wrap the focus ring, so the first pass is what counts.
+    // A hundred and twenty tabs can wrap the focus ring, so the first pass is what counts.
     assert_eq!(
         reached.get(..expected.len()),
         Some(expected.as_slice()),
@@ -629,7 +855,6 @@ fn key_press(context: &egui::Context, app: &mut App, size: [f32; 2], key: egui::
 
 #[test]
 fn every_destination_is_keyboard_reachable_and_shown_when_focused_at_every_scale() {
-    use crate::gui_v2::simple_shell::nav_id;
     for scale in [0.8, 1.0, 1.25, 1.6] {
         let size = small_window_at(scale);
         let context = egui::Context::default();
@@ -640,14 +865,10 @@ fn every_destination_is_keyboard_reachable_and_shown_when_focused_at_every_scale
         let mut reached = Vec::new();
         // Tab through the window. Enter is pressed only while a sidebar row
         // holds the focus, so no control on the page behind is activated.
-        for _ in 0..24 {
+        // Group headers and pin stars sit between the rows in the Tab order.
+        for _ in 0..120 {
             key_press(&context, &mut app, size, egui::Key::Tab);
-            let focused = context.memory(|memory| memory.focused());
-            let Some(destination) = DESTINATIONS
-                .iter()
-                .copied()
-                .find(|destination| focused == Some(nav_id(*destination)))
-            else {
+            let Some(destination) = focused_entry(&context) else {
                 continue;
             };
             if reached.contains(&destination.label()) {
@@ -671,7 +892,8 @@ fn every_destination_is_keyboard_reachable_and_shown_when_focused_at_every_scale
             );
             reached.push(destination.label());
         }
-        let expected: Vec<_> = DESTINATIONS.iter().map(|d| d.label()).collect();
+        // What's New is shown but disabled, so the keyboard skips it.
+        let expected: Vec<_> = enabled_entries().iter().map(|e| e.label()).collect();
         assert_eq!(reached, expected, "keyboard reach at scale {scale}");
     }
 }
@@ -680,48 +902,30 @@ fn every_destination_is_keyboard_reachable_and_shown_when_focused_at_every_scale
 fn every_destination_is_mouse_reachable_by_scrolling_the_sidebar_at_every_scale() {
     for scale in [0.8, 1.0, 1.25, 1.6] {
         let size = small_window_at(scale);
-        for destination in DESTINATIONS {
+        for destination in ENTRIES {
             let context = egui::Context::default();
             let mut app = scaled(&context, scale);
             app.router.current = Route::Section(Section::Activity);
             frame(&context, &mut app, size);
-            let over_sidebar = egui::pos2(30.0, size[1] * 0.6);
             // Click the row if it is showing; otherwise wheel down over the
             // sidebar and look again, as a person would.
-            for _ in 0..14 {
-                frame(&context, &mut app, size);
-                if let Some(row) = visible_row(&context, destination) {
-                    click_at(&context, &mut app, size, row.center());
-                    if is_open(&app, destination) {
-                        break;
-                    }
-                }
-                let _ = context.run(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(size[0], size[1]),
-                        )),
-                        events: vec![
-                            egui::Event::PointerMoved(over_sidebar),
-                            egui::Event::MouseWheel {
-                                unit: egui::MouseWheelUnit::Point,
-                                delta: egui::vec2(0.0, -40.0),
-                                phase: egui::TouchPhase::Move,
-                                modifiers: egui::Modifiers::NONE,
-                            },
-                        ],
-                        ..Default::default()
-                    },
-                    |context| app.show(context),
-                );
-                frame(&context, &mut app, size);
-            }
+            let clicked = click_row_by_scrolling(&context, &mut app, size, destination);
             assert!(
-                is_open(&app, destination),
+                clicked,
                 "{} not reachable by mouse at {scale}",
                 destination.label()
             );
+            if disabled(destination) {
+                // Shown and reachable, but not clickable: nothing opens.
+                assert_eq!(app.router.current, Route::Section(Section::Activity));
+                assert!(!app.simple.all_tools_open());
+            } else {
+                assert!(
+                    is_open(&app, destination),
+                    "{} not opened by mouse at {scale}",
+                    destination.label()
+                );
+            }
         }
     }
 }
@@ -736,7 +940,7 @@ fn sidebar_labels_are_never_cut_off_by_the_sidebar_edge() {
             frame(&context, &mut app, size);
             let layout = frame(&context, &mut app, size);
             let metrics = crate::gui_v2::simple_shell::shell_metrics(size[0], size[1]);
-            for destination in DESTINATIONS {
+            for destination in ENTRIES {
                 for rect in text_bounds(&layout, destination.label()) {
                     // Sidebar rows only; the page may repeat a label.
                     if rect.min.x < metrics.sidebar {
@@ -932,7 +1136,8 @@ fn settled_card_frame(context: &egui::Context, app: &mut App, size: [f32; 2]) ->
 
 fn tab_to_task(context: &egui::Context, app: &mut App, size: [f32; 2], section: Section) {
     let id = crate::gui_v2::simple_shell::task_id(section);
-    for _ in 0..32 {
+    // The sidebar's rows, pin stars and group headers come first in the Tab order.
+    for _ in 0..120 {
         key_press(context, app, size, egui::Key::Tab);
         frame(context, app, size);
         frame(context, app, size);
@@ -1232,7 +1437,7 @@ fn review_window(window: [f32; 2], scale: f32) -> (egui::Context, App, [f32; 2])
 fn assert_row_shown(
     context: &egui::Context,
     layout: &egui::FullOutput,
-    destination: Destination,
+    destination: Entry,
     when: &str,
 ) {
     let clip = list_clip(context);
@@ -1266,13 +1471,10 @@ fn settled(context: &egui::Context, app: &mut App, size: [f32; 2]) -> egui::Full
     frame(context, app, size)
 }
 
-fn focused_destination(context: &egui::Context) -> Option<Destination> {
-    use crate::gui_v2::simple_shell::nav_id;
+/// The sidebar entry whose row holds the keyboard focus.
+fn focused_entry(context: &egui::Context) -> Option<Entry> {
     let focused = context.memory(|memory| memory.focused());
-    DESTINATIONS
-        .iter()
-        .copied()
-        .find(|destination| focused == Some(nav_id(*destination)))
+    ENTRIES.iter().find(|entry| focused == Some(entry.row_id()))
 }
 
 fn wheel_sidebar(context: &egui::Context, app: &mut App, size: [f32; 2], delta: f32) {
@@ -1305,9 +1507,9 @@ fn tab_reveals_and_opens_every_destination_at_every_window_and_step() {
             let (context, mut app, size) = review_window(window, scale);
             let when = format!("with Tab at {window:?}, {scale}");
             let mut reached = Vec::new();
-            for _ in 0..24 {
+            for _ in 0..120 {
                 key_press(&context, &mut app, size, egui::Key::Tab);
-                let Some(destination) = focused_destination(&context) else {
+                let Some(destination) = focused_entry(&context) else {
                     continue;
                 };
                 if reached.contains(&destination.label()) {
@@ -1319,7 +1521,8 @@ fn tab_reveals_and_opens_every_destination_at_every_window_and_step() {
                 assert!(is_open(&app, destination), "Enter {when}");
                 reached.push(destination.label());
             }
-            let expected: Vec<_> = DESTINATIONS.iter().map(|d| d.label()).collect();
+            // What's New is shown but disabled, so the keyboard skips it.
+            let expected: Vec<_> = enabled_entries().iter().map(|e| e.label()).collect();
             assert_eq!(reached, expected, "{when}");
         }
     }
@@ -1333,23 +1536,21 @@ fn shift_tab_reveals_every_destination_at_every_window_and_step() {
             let when = format!("with Shift+Tab at {window:?}, {scale}");
             let mut reached = Vec::new();
             // Backwards from the end of the window: the page first, then the
-            // header, then the sidebar from Settings up to Home.
-            for _ in 0..240 {
+            // header, then the sidebar from All Tools up to Home.
+            for _ in 0..400 {
                 shift_tab(&context, &mut app, size);
-                let Some(destination) = focused_destination(&context) else {
-                    if reached.is_empty() {
-                        continue;
-                    }
-                    break;
+                // Pin stars and group headers sit between the rows.
+                let Some(destination) = focused_entry(&context) else {
+                    continue;
                 };
                 let layout = settled(&context, &mut app, size);
                 assert_row_shown(&context, &layout, destination, &when);
                 reached.push(destination.label());
-                if reached.len() == DESTINATIONS.len() {
+                if reached.len() == enabled_entries().len() {
                     break;
                 }
             }
-            let expected: Vec<_> = DESTINATIONS.iter().rev().map(|d| d.label()).collect();
+            let expected: Vec<_> = enabled_entries().iter().rev().map(|e| e.label()).collect();
             assert_eq!(reached, expected, "{when}");
         }
     }
@@ -1359,23 +1560,23 @@ fn shift_tab_reveals_every_destination_at_every_window_and_step() {
 fn the_wheel_reaches_every_destination_at_every_window_and_step() {
     for window in REVIEW_WINDOWS {
         for scale in REVIEW_SCALES {
-            for destination in DESTINATIONS {
+            for destination in ENTRIES {
                 let (context, mut app, size) = review_window(window, scale);
-                for _ in 0..14 {
-                    frame(&context, &mut app, size);
-                    if let Some(row) = visible_row(&context, destination) {
-                        click_at(&context, &mut app, size, row.center());
-                        if is_open(&app, destination) {
-                            break;
-                        }
-                    }
-                    wheel_sidebar(&context, &mut app, size, -40.0);
-                }
                 assert!(
-                    is_open(&app, destination),
+                    click_row_by_scrolling(&context, &mut app, size, destination),
                     "{} not reachable by wheel at {window:?}, {scale}",
                     destination.label()
                 );
+                if disabled(destination) {
+                    assert_eq!(app.router.current, Route::Section(Section::Activity));
+                    assert!(!app.simple.all_tools_open());
+                } else {
+                    assert!(
+                        is_open(&app, destination),
+                        "{} not opened by wheel at {window:?}, {scale}",
+                        destination.label()
+                    );
+                }
             }
         }
     }
@@ -1385,10 +1586,13 @@ fn the_wheel_reaches_every_destination_at_every_window_and_step() {
 fn every_label_fits_its_row_at_every_window_and_step() {
     for window in REVIEW_WINDOWS {
         for scale in REVIEW_SCALES {
-            for destination in DESTINATIONS {
+            for destination in ENTRIES {
                 // Selected, so the row is shown whatever the window height.
+                // What's New cannot be selected; it sits at the top of the list.
                 let (context, mut app, size) = review_window(window, scale);
-                open(&mut app, destination);
+                if !disabled(destination) {
+                    open(&mut app, destination);
+                }
                 let layout = settled(&context, &mut app, size);
                 let metrics = crate::gui_v2::simple_shell::shell_metrics(size[0], size[1]);
                 let labels: Vec<_> = text_bounds(&layout, destination.label())
@@ -1428,7 +1632,7 @@ fn the_selected_destination_is_shown_at_every_window_and_step() {
     for window in REVIEW_WINDOWS {
         for scale in REVIEW_SCALES {
             // Opened there: a restored session, or a link from a page.
-            for destination in DESTINATIONS {
+            for destination in enabled_entries() {
                 let (context, mut app, size) = review_window(window, scale);
                 open(&mut app, destination);
                 let layout = settled(&context, &mut app, size);
@@ -1441,13 +1645,8 @@ fn the_selected_destination_is_shown_at_every_window_and_step() {
             }
             // Moving between the ends of the list in one session.
             let (context, mut app, size) = review_window(window, scale);
-            for destination in [
-                Destination::Settings,
-                Destination::Home,
-                Destination::HealthRecovery,
-                Destination::Library,
-                Destination::Settings,
-            ] {
+            for destination in ["all-tools", "home", "history", "game-library", "settings"] {
+                let destination = nav(destination);
                 open(&mut app, destination);
                 let layout = settled(&context, &mut app, size);
                 assert_row_shown(
@@ -1465,16 +1664,17 @@ fn the_selected_destination_is_shown_at_every_window_and_step() {
 fn showing_the_selected_destination_does_not_undo_wheel_scrolling() {
     // 1024x640 at 160%: the list is taller than the sidebar.
     let (context, mut app, size) = review_window([1024.0, 640.0], 1.6);
-    open(&mut app, Destination::Settings);
+    open(&mut app, nav("settings"));
     let layout = settled(&context, &mut app, size);
-    assert_row_shown(&context, &layout, Destination::Settings, "when opened");
-    // The person scrolls back to the top of the list; it stays there.
-    for _ in 0..12 {
+    assert_row_shown(&context, &layout, nav("settings"), "when opened");
+    // The person scrolls back to the top of the list (22 rows are taller than
+    // the old 8, hence more wheel steps); it stays there.
+    for _ in 0..40 {
         wheel_sidebar(&context, &mut app, size, 40.0);
     }
     let layout = settled(&context, &mut app, size);
-    assert_row_shown(&context, &layout, Destination::Home, "after wheeling up");
-    assert!(is_open(&app, Destination::Settings));
+    assert_row_shown(&context, &layout, nav("home"), "after wheeling up");
+    assert!(is_open(&app, nav("settings")));
 }
 
 #[test]
@@ -1586,14 +1786,10 @@ fn hardening_key_frame(
         },
         |context| {
             app.show(context);
-            for id in DESTINATIONS
-                .map(crate::gui_v2::simple_shell::nav_id)
-                .into_iter()
-                .chain(
-                    crate::gui_v2::simple_shell::MANAGE_TASKS
-                        .map(|task| crate::gui_v2::simple_shell::task_id(task.section)),
-                )
-            {
+            for id in ENTRIES.iter().map(|entry| entry.row_id()).chain(
+                crate::gui_v2::simple_shell::MANAGE_TASKS
+                    .map(|task| crate::gui_v2::simple_shell::task_id(task.section)),
+            ) {
                 if let Some(response) = context.read_response(id) {
                     context.data_mut(|data| {
                         data.insert_temp(id.with("hardening_actual_rect"), response.rect)
@@ -1608,12 +1804,10 @@ fn hardening_key_frame(
 fn hardening_row_visible(
     context: &egui::Context,
     output: &egui::FullOutput,
-    destination: Destination,
+    destination: Entry,
     keyboard: bool,
 ) {
-    let response = context
-        .read_response(crate::gui_v2::simple_shell::nav_id(destination))
-        .unwrap();
+    let response = context.read_response(destination.row_id()).unwrap();
     let rect = if keyboard {
         context
             .data(|data| data.get_temp::<egui::Rect>(response.id.with("hardening_actual_rect")))
@@ -1640,12 +1834,12 @@ fn hardening_row_visible(
 
 #[test]
 fn hardening_sidebar_direct_route_reveals_once_matrix() {
-    use crate::gui_v2::simple_shell::nav_id;
     for window in [[1024.0, 640.0], [1280.0, 720.0]] {
         for scale in [0.8, 1.0, 1.3, 1.6] {
             let (context, mut app, size) = manage_window(window, scale);
             // Exercise every route, including changes between the two ends.
-            for destination in DESTINATIONS.into_iter().rev().chain(DESTINATIONS) {
+            let entries = enabled_entries();
+            for destination in entries.iter().rev().chain(entries.iter()).copied() {
                 open(&mut app, destination);
                 frame(&context, &mut app, size);
                 let output = frame(&context, &mut app, size);
@@ -1653,63 +1847,53 @@ fn hardening_sidebar_direct_route_reveals_once_matrix() {
             }
             // Wheel up while Settings stays selected. Idle repaint must leave
             // that deliberate position alone, including at sizes without overflow.
-            open(&mut app, Destination::Settings);
+            open(&mut app, nav("settings"));
             frame(&context, &mut app, size);
             frame(&context, &mut app, size);
-            for _ in 0..12 {
+            // The 22-row list is taller than the old 8: more wheel steps to
+            // reach the top.
+            for _ in 0..40 {
                 wheel_sidebar(&context, &mut app, size, 40.0);
             }
             for _ in 0..20 {
                 frame(&context, &mut app, size);
             }
-            let before = context
-                .read_response(nav_id(Destination::Home))
-                .unwrap()
-                .rect;
+            let home = nav("home").row_id();
+            let before = context.read_response(home).unwrap().rect;
             let output = frame(&context, &mut app, size);
-            assert_eq!(
-                context
-                    .read_response(nav_id(Destination::Home))
-                    .unwrap()
-                    .rect,
-                before
-            );
-            hardening_row_visible(&context, &output, Destination::Home, false);
-            assert!(is_open(&app, Destination::Settings));
+            assert_eq!(context.read_response(home).unwrap().rect, before);
+            hardening_row_visible(&context, &output, nav("home"), false);
+            assert!(is_open(&app, nav("settings")));
         }
     }
 }
 
 #[test]
 fn hardening_sidebar_tabs_every_frame_forward_reverse_matrix() {
-    use crate::gui_v2::simple_shell::nav_id;
     for window in [[1024.0, 640.0], [1280.0, 720.0]] {
         for scale in [0.8, 1.0, 1.3, 1.6] {
             for reverse in [false, true] {
                 let (context, mut app, size) = manage_window(window, scale);
-                let mut reached = Vec::new();
-                for _ in 0..80 {
+                let mut reached: Vec<&str> = Vec::new();
+                // Group headers and pin stars sit between the rows in the Tab order.
+                for _ in 0..300 {
                     let output =
                         hardening_key_frame(&context, &mut app, size, egui::Key::Tab, reverse);
-                    let focused = context.memory(|memory| memory.focused());
-                    if let Some(destination) = DESTINATIONS
-                        .into_iter()
-                        .find(|d| focused == Some(nav_id(*d)))
-                    {
+                    if let Some(destination) = focused_entry(&context) {
                         hardening_row_visible(&context, &output, destination, true);
-                        if reached.last() != Some(&destination) {
-                            reached.push(destination);
+                        if reached.last() != Some(&destination.id) {
+                            reached.push(destination.id);
                         }
-                        if reached.len() == DESTINATIONS.len() {
+                        if reached.len() == enabled_entries().len() {
                             break;
                         }
                     }
                 }
-                let expected: Vec<_> = if reverse {
-                    DESTINATIONS.into_iter().rev().collect()
-                } else {
-                    DESTINATIONS.to_vec()
-                };
+                // What's New is shown but disabled, so the keyboard skips it.
+                let mut expected: Vec<&str> = enabled_entries().iter().map(|e| e.id).collect();
+                if reverse {
+                    expected.reverse();
+                }
                 assert_eq!(reached, expected, "{window:?} {scale} reverse={reverse}");
             }
         }
@@ -2121,7 +2305,7 @@ fn settled_frame(context: &egui::Context, app: &mut App, size: [f32; 2]) -> egui
 #[test]
 fn slice2a_first_tab_never_scrolls_any_page_body_in_either_profile() {
     for blue in [true, false] {
-        for section in DESTINATIONS {
+        for section in enabled_entries() {
             let context = egui::Context::default();
             let mut app = fixture(&context);
             app.simple.enabled = blue;
@@ -2139,7 +2323,8 @@ fn slice2a_first_tab_never_scrolls_any_page_body_in_either_profile() {
             let focus_ring_only = moved.iter().all(|text| content_y(text) > 0);
             assert!(
                 focus_ring_only && moved.len() <= 2,
-                "first Tab moved the {section:?} body (blue={blue}): {moved:?}"
+                "first Tab moved the {} body (blue={blue}): {moved:?}",
+                section.label()
             );
         }
     }
