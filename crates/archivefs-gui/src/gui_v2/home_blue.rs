@@ -255,6 +255,7 @@ impl App {
                     |ui| {
                         ui.set_width(left);
                         self.home_welcome_panel(ui, false);
+                        self.home_whats_new(ui);
                         self.home_tiles(ui);
                         self.home_collection(ui);
                     },
@@ -274,6 +275,7 @@ impl App {
             });
         } else {
             self.home_welcome_panel(ui, compact);
+            self.home_whats_new(ui);
             self.home_tiles(ui);
             if compact {
                 self.home_setup_strip(ui);
@@ -435,6 +437,13 @@ impl App {
         }
         if let Some(section) = chosen {
             self.go(Route::Section(section));
+        }
+    }
+
+    /// The prominent "what's new" card: opens the page of new features.
+    fn home_whats_new(&mut self, ui: &mut egui::Ui) {
+        if super::whats_new::home_card(ui) {
+            self.go(Route::Tool(super::routes::ToolPage::WhatsNew));
         }
     }
 

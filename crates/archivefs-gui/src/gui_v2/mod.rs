@@ -197,6 +197,7 @@ mod verify_journey_tests;
 pub(crate) mod vice_evidence;
 mod view_history_page;
 mod visual_pages;
+mod whats_new;
 mod whdload_option_preview;
 mod wiiu_disc;
 mod zip_loose_duplicates;

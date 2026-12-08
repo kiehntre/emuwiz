@@ -184,6 +184,11 @@ impl App {
                 }
             }
             ToolPage::SaveEditor => super::save_editor::show(ui, &mut self.tools.save_editor),
+            ToolPage::WhatsNew => {
+                if let Some(route) = super::whats_new::show(ui) {
+                    self.go(route);
+                }
+            }
             ToolPage::HexWorkshop => super::hex_workshop::show(ui, &mut self.tools.hex_workshop),
             ToolPage::GameRecovery => {
                 use super::game_recovery::{Request, show};
