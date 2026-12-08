@@ -29,6 +29,22 @@ pub(crate) fn page_header(
     primary: Option<&str>,
 ) -> bool {
     let mut clicked = false;
+    page_header_with(ui, title, subtitle, |ui| {
+        if let Some(label) = primary {
+            clicked = primary_button(ui, label).clicked();
+        }
+    });
+    clicked
+}
+
+/// Like [`page_header`], with `right` drawn right-aligned on the title row
+/// (a menu button, say) at no extra height.
+pub(crate) fn page_header_with(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    right: impl FnOnce(&mut egui::Ui),
+) {
     ui.horizontal_wrapped(|ui| {
         ui.vertical(|ui| {
             ui.label(
@@ -45,14 +61,9 @@ pub(crate) fn page_header(
                 );
             }
         });
-        if let Some(label) = primary {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                clicked = primary_button(ui, label).clicked();
-            });
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
     });
     ui.add_space(GAP);
-    clicked
 }
 
 /// A section heading inside a page.

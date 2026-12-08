@@ -773,9 +773,9 @@ impl App {
                                 self.go(Route::Section(section));
                             }
                         }
+                        Route::Section(Section::CheatsMods) => self.cheats_centre(ui),
                         Route::Section(
                             section @ (Section::DatVerification
-                            | Section::CheatsMods
                             | Section::SavesStates
                             | Section::EmulatorsFamily
                             | Section::Mame
@@ -1320,6 +1320,16 @@ impl App {
         {
             return;
         }
+        // Save Centre paints its own header (page kit), so the generic title
+        // and tip would only repeat it.
+        if self.simple.simple_navigation()
+            && matches!(
+                self.router.current,
+                Route::Section(Section::Saves) | Route::Tool(super::routes::ToolPage::MemoryCards)
+            )
+        {
+            return;
+        }
         if self.simple.simple_navigation()
             && self.router.current == Route::Section(Section::OrganisationFamily)
         {
@@ -1334,6 +1344,11 @@ impl App {
             && self.simple.simple_navigation()
             && short_window(ui.ctx())
         {
+            return;
+        }
+        // Cheats Centre draws its own page-kit header; the old "Cheats & Mods"
+        // family title stays for the jump-to list and search.
+        if self.router.current == Route::Section(Section::CheatsMods) {
             return;
         }
         let family = family_for_route(&self.router.current);
@@ -1357,7 +1372,20 @@ impl App {
                 .map(FeatureFamily::label)
                 .unwrap_or_else(|| self.router.current.section().title()),
         };
-        ui.heading(title);
+        if matches!(self.router.current, Route::BrowsePlay) && self.simple.simple_navigation() {
+            // The Library's quick actions sit on the title row: no extra height.
+            let mut chosen = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(title);
+                ui.add_space(16.0);
+                chosen = super::quick_actions::title_row_actions(ui);
+            });
+            if let Some(route) = chosen {
+                self.go(route);
+            }
+        } else {
+            ui.heading(title);
+        }
         if matches!(
             self.router.current,
             Route::BrowsePlay | Route::BrowsePlayGame(_)
@@ -2931,6 +2959,7 @@ impl App {
                                 self.show_arcade_input_details(ui, game);
                                 self.classic_trainers.show(ui, game);
                                 self.detail_cheats(ui, game);
+                                self.detail_cheats_link(ui, game);
                             });
                             super::game_detail_blue::information_card(ui, game, self.artwork.index.as_deref());
                             self.detail_pbp_export(ui, game);
@@ -3006,6 +3035,7 @@ impl App {
             self.detail_pbp_export(ui, game);
             self.classic_trainers.show(ui, game);
             self.detail_cheats(ui, game);
+            self.detail_cheats_link(ui, game);
             ui.add_space(theme::SPACE_MD);
             ui.collapsing("Advanced details", |ui| {
                 self.detail_advanced(ui, &library, game, &key);
@@ -3188,7 +3218,7 @@ impl App {
     /// itself runs once on the Game recovery page's worker thread.
     /// Stage B: the person's own cheats for this game, beside the other
     /// game add-ons (after the facts, so Play and the facts come first).
-    fn detail_cheats(&mut self, ui: &mut egui::Ui, game: &Game) {
+    pub(super) fn detail_cheats(&mut self, ui: &mut egui::Ui, game: &Game) {
         let id = game.archive.id;
         match self.game_cheats.show(ui, &game.archive.absolute_path) {
             Some(super::game_cheats::CardAction::FindCheat) => self.go(Route::Task {
@@ -3205,6 +3235,14 @@ impl App {
                 }
             }
             None => {}
+        }
+    }
+
+    /// Shortcut to the Cheats Centre with this game already picked.
+    fn detail_cheats_link(&mut self, ui: &mut egui::Ui, game: &Game) {
+        if ui.button("Open Cheats Centre").clicked() {
+            self.cheats_centre.pick(game.archive.id);
+            self.go(Route::Section(Section::CheatsMods));
         }
     }
 

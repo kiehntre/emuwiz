@@ -192,6 +192,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         finder_leave: None,
         native_workflows: None,
         game_cheats: Default::default(),
+        cheats_centre: Default::default(),
         environment: None,
         environment_job: None,
         setup_actions: Default::default(),
@@ -13272,5 +13273,19 @@ fn museum_card_buttons_are_on_screen_at_1280x720() {
             bounds.iter().any(|rect| rect.max.y <= 720.0),
             "{wanted} is not on screen at 1280x720: {seen:?}"
         );
+    }
+}
+
+#[test]
+fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
+    for size in [[1920.0, 1080.0], [1024.0, 768.0], [620.0, 480.0]] {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let context = egui::Context::default();
+            context.set_zoom_factor(scale);
+            let mut app = fixture(&context);
+            app.router.current = Route::Section(Section::CheatsMods);
+            frame(&context, &mut app, size);
+            frame(&context, &mut app, size);
+        }
     }
 }
