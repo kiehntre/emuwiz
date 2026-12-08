@@ -1981,3 +1981,125 @@ fn the_look_at_pcsx2_runs_off_the_interface_thread_and_keeps_the_players_choices
     assert!(standalone.keep_progress);
     assert!(page.act(Action::Start).is_some());
 }
+
+// ------------------------------------------------ standalone emulator (Xbox)
+
+fn xbox_page(fresh_available: bool) -> FinderPage {
+    use super::xemu::{XemuInstall, XemuStandalone};
+    let profile = profiles::by_id(profiles::XEMU_PROFILE_ID).unwrap();
+    let mut page = FinderPage::new(7, Availability::for_standalone(profile));
+    let install = |label: &str, usable: bool, config: &str| XemuInstall {
+        label: label.into(),
+        config: PathBuf::from(config),
+        usable,
+        why_not: if usable { String::new() } else { "no settings".into() },
+    };
+    let mut xemu = XemuStandalone::new(
+        PathBuf::from("/games/halo.iso"),
+        vec![
+            install("xemu on this computer", true, "/home/p/.local/share/xemu/xemu/xemu.toml"),
+            install("xemu (Flatpak)", true, "/home/p/.var/app/app.xemu.xemu/data/xemu/xemu/xemu.toml"),
+            install("xemu (portable folder)", false, "/opt/xemu/xemu.toml"),
+        ],
+    );
+    xemu.fresh_available = fresh_available;
+    page.xemu = Some(xemu);
+    page
+}
+
+#[test]
+fn an_xbox_game_can_search_on_xemu_with_its_limits_noted() {
+    let page = xbox_page(true);
+    // The profile says "partly usable": the page offers the search and says so.
+    assert!(matches!(
+        page.availability,
+        Availability::Search { limits: Some(_), .. }
+    ));
+}
+
+#[test]
+fn an_xbox_session_starts_only_on_an_installation_the_player_chose() {
+    let mut page = xbox_page(true);
+    // Two usable installations: none is used until the player chooses one.
+    assert_eq!(page.xemu.as_ref().unwrap().start(false).config, None);
+    assert_eq!(page.act(Action::Start), None, "nothing starts unchosen");
+    assert_eq!(page.act(Action::PlayWithCheats), None);
+    // An installation that cannot be used is refused, an unknown one too.
+    assert_eq!(page.act(Action::ChooseInstall(2)), None);
+    assert_eq!(page.act(Action::ChooseInstall(9)), None);
+    assert_eq!(page.xemu.as_ref().unwrap().install, None);
+    // The chosen one's own settings file is the session's.
+    assert_eq!(page.act(Action::ChooseInstall(1)), None);
+    assert_eq!(
+        page.xemu.as_ref().unwrap().start(false).config,
+        Some(PathBuf::from(
+            "/home/p/.var/app/app.xemu.xemu/data/xemu/xemu/xemu.toml"
+        ))
+    );
+    assert!(matches!(
+        page.act(Action::Start),
+        Some(Effect::Start { mode: Mode::Find, .. })
+    ));
+}
+
+#[test]
+fn play_with_saved_cheats_starts_the_same_xbox_session() {
+    let mut page = xbox_page(true);
+    assert_eq!(page.act(Action::ChooseInstall(0)), None);
+    assert!(matches!(
+        page.act(Action::PlayWithCheats),
+        Some(Effect::Start { mode: Mode::Find, .. })
+    ));
+    assert!(page.play, "the page plays with the saved cheats");
+}
+
+#[test]
+fn a_fresh_xbox_game_needs_the_blank_hard_disk() {
+    let mut page = xbox_page(false);
+    assert_eq!(page.act(Action::ChooseInstall(0)), None);
+    // Chosen, but EmuWiz has no blank disk: the start stays on the player's own.
+    assert_eq!(page.act(Action::SetFresh(true)), None);
+    assert!(!page.xemu.as_ref().unwrap().start(false).fresh);
+    let mut page = xbox_page(true);
+    assert_eq!(page.act(Action::ChooseInstall(0)), None);
+    assert_eq!(page.act(Action::SetFresh(true)), None);
+    assert!(page.xemu.as_ref().unwrap().start(false).fresh);
+    assert_eq!(page.act(Action::SetFresh(false)), None);
+    assert!(!page.xemu.as_ref().unwrap().start(false).fresh);
+}
+
+#[test]
+fn the_look_at_xemu_runs_off_the_interface_thread_and_keeps_the_players_choices() {
+    use super::xemu::XemuStandalone;
+    let found = xbox_page(true).xemu.unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (woke, woken) = std::sync::mpsc::channel::<()>();
+    let caller = std::thread::current().id();
+    let answer = (found.installs.clone(), true);
+    let mut page = xbox_page(false);
+    let mut looking = XemuStandalone::look(
+        PathBuf::from("/games/halo.iso"),
+        Some(found.installs[1].config.clone()),
+        move || {
+            assert_ne!(std::thread::current().id(), caller);
+            wait.recv().unwrap();
+            Ok(answer)
+        },
+        move || woke.send(()).unwrap(),
+    );
+    looking.fresh = true;
+    page.xemu = Some(looking);
+    // Still looking: nothing answers yet and nothing can be started.
+    page.xemu.as_mut().unwrap().poll();
+    assert!(page.xemu.as_ref().unwrap().looking.is_some());
+    assert_eq!(page.act(Action::Start), None);
+    assert_eq!(page.act(Action::PlayWithCheats), None);
+    go.send(()).unwrap();
+    woken.recv().unwrap();
+    let xemu = page.xemu.as_mut().unwrap();
+    xemu.poll();
+    assert!(xemu.looking.is_none());
+    assert_eq!(xemu.install, Some(1), "the earlier choice stays");
+    assert!(xemu.fresh, "a fresh game stays chosen");
+    assert!(page.act(Action::Start).is_some());
+}
