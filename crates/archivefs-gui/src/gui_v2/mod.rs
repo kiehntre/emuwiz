@@ -143,7 +143,9 @@ pub(crate) use r2_rename::validate_selection_for_test;
 mod computer_play;
 mod keep_progress_view;
 mod kept_copies;
+mod nav_groups;
 mod play_history_settings;
+mod quick_actions;
 mod recently_played;
 mod recording_integrity;
 #[cfg(test)]
@@ -168,8 +170,6 @@ mod setup_portability;
 #[path = "tests/shared_scroll.rs"]
 mod shared_scroll_tests;
 mod shortcuts;
-mod nav_groups;
-mod quick_actions;
 mod simple_shell;
 mod single_file_restore;
 mod source_impact;

@@ -217,10 +217,13 @@ impl App {
             None,
         );
         ui.add_space(if compact { 8.0 } else { 14.0 });
-        if let Some(route) = super::quick_actions::quick_action_panel(ui) {
-            self.go(route);
+        // Short windows keep the welcome actions and setup in view instead.
+        if super::quick_actions::has_room(ui) {
+            if let Some(route) = super::quick_actions::quick_action_panel(ui) {
+                self.go(route);
+            }
+            ui.add_space(14.0);
         }
-        ui.add_space(if compact { 8.0 } else { 14.0 });
         self.folder_check_cards(ui);
         let width = ui.available_width();
         let right = if width >= 1500.0 {
