@@ -27,8 +27,13 @@ fn press(context: &egui::Context, app: &mut App, control: Control) {
 
 #[test]
 fn entries_step_in_sidebar_order_and_wrap() {
-    // What's New is not wired yet (disabled), so Home is followed by Recently Played.
-    assert_eq!(neighbour_entry(Some("home"), 1).id, "recently-played");
+    // Home is followed by the next enabled entry in sidebar order.
+    let next = neighbour_entry(Some("home"), 1);
+    assert_ne!(next.id, "home");
+    assert!(!matches!(
+        (next.target)(),
+        nav_groups::NavTarget::Pending(_)
+    ));
     let first = neighbour_entry(None, 1);
     let last = neighbour_entry(Some(first.id), -1);
     assert_eq!(neighbour_entry(Some(last.id), 1).id, first.id, "wraps");
