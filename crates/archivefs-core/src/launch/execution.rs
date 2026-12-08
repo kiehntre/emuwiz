@@ -1868,8 +1868,82 @@ pub fn preflight_and_launch_retroarch(
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
 ) -> Result<LaunchedRetroArchProcess, LaunchExecutionError> {
-    let command = preflight_retroarch_launch(request, filesystem, environment)?;
-    Ok(spawn_retroarch(command)?)
+    let mut command = preflight_retroarch_launch(request, filesystem, environment)?;
+    let style = add_picture_style(&mut command, request, filesystem, environment);
+    let process = spawn_with_style(command, style)?;
+    Ok(process)
+}
+
+/// [`spawn_retroarch`], then (when a picture style runs RetroArch on a copy
+/// of the person's settings) keeps what they change during play once it exits.
+fn spawn_with_style(
+    command: RetroArchCommand,
+    style: Option<crate::apollo::retroarch::PendingStyleWriteback>,
+) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
+    match spawn_retroarch(command) {
+        Ok(process) => {
+            if let Some(style) = style {
+                style.watch(process.pid);
+            }
+            Ok(process)
+        }
+        Err(error) => {
+            if let Some(style) = style {
+                style.discard();
+            }
+            Err(error)
+        }
+    }
+}
+
+/// APOLLO: adds the picture style remembered for this game (else for its
+/// system) to a plain Play command, after every check and only when the
+/// game is really being started, so a preview or a refused launch writes
+/// nothing. Play with cheats builds its own settings and never calls this.
+/// Never blocks Play: anything missing is logged and RetroArch then uses
+/// the person's own settings, exactly as before.
+fn add_picture_style(
+    command: &mut RetroArchCommand,
+    request: &RetroArchLaunchRequest,
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    environment: &DiscoveryEnvironment,
+) -> Option<crate::apollo::retroarch::PendingStyleWriteback> {
+    if cfg!(test) {
+        return None;
+    }
+    let (store, output_dir, backup_dir) = match (
+        crate::apollo::default_display_presets_path(),
+        crate::app_dirs::data_path("apollo"),
+        crate::app_dirs::data_path("retroarch-settings-backups"),
+    ) {
+        (Ok(store), Ok(dir), Ok(backups)) => (store, dir, backups),
+        _ => return None,
+    };
+    if !store.exists() {
+        return None;
+    }
+    let (config, shaders) = match super::cheat_runtime_retroarch::real_retroarch_display_folders(
+        command,
+        filesystem,
+        environment,
+    ) {
+        Ok(found) => found,
+        Err(error) => {
+            log::warn!("APOLLO: picture style not applied: {error}");
+            return None;
+        }
+    };
+    crate::apollo::retroarch::apply_remembered_retroarch_style(
+        &store,
+        &output_dir,
+        &backup_dir,
+        &request.expected_platform_id,
+        Some(&request.expected_game_key),
+        &config,
+        shaders.as_deref(),
+        &mut command.arguments,
+    )
+    .and_then(|applied| applied.writeback)
 }
 
 /// [`preflight_retroarch_launch`] (unchanged) followed, when Preview planned
@@ -2324,9 +2398,10 @@ pub fn preflight_and_launch_retroarch_with_playlist(
         &crate::launch::multidisc_launch::MultiDiscPlaylist,
     )>,
 ) -> Result<LaunchedRetroArchProcess, LaunchExecutionError> {
-    let prepared =
+    let mut prepared =
         prepare_retroarch_launch_with_playlist(request, filesystem, environment, playlist)?;
-    let mut process = spawn_retroarch(prepared.command)?;
+    let style = add_picture_style(&mut prepared.command, request, filesystem, environment);
+    let mut process = spawn_with_style(prepared.command, style)?;
     process.staged_cartridge = prepared.staged_cartridge;
     process.linked_media = prepared.linked_media;
     Ok(process)

@@ -35,6 +35,9 @@ pub mod amiga_game_readiness;
 /// Bounded WHDLoad `.slave` discovery inside LHA/LZH archives, reusing the
 /// existing archive-member reader and WHDLoad slave parser.
 pub mod amiga_whdload_archive;
+/// APOLLO: friendly picture presets mapped to settings each installed
+/// emulator really supports, remembered per game or per system.
+pub mod apollo;
 /// App-directory resolution with legacy ArchiveFS compatibility. See the
 /// module for the reuse-not-migrate strategy that keeps existing user data
 /// reachable during the EmuWiz rename.
@@ -8061,7 +8064,28 @@ impl<'a> ArchiveScanner<'a> {
                 .filter_map(|source| links.resolve_path(source))
                 .collect()
         };
-        let folded = scan_links::fold_linked_rows(&discovery.linked_rows, &resolved_sources);
+        // The real paths of the rows this scan found inside the source folders:
+        // a link is folded into one of them only when its target is listed.
+        let source_pairs: Vec<(PathBuf, PathBuf)> = {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            self.config
+                .source_folders
+                .iter()
+                .filter_map(|source| Some((source.clone(), links.resolve_path(source)?)))
+                .collect()
+        };
+        let listed: HashSet<PathBuf> = discovery
+            .archives
+            .iter()
+            .flat_map(|archive| {
+                source_pairs.iter().filter_map(|(source, resolved)| {
+                    let rest = archive.path.strip_prefix(source).ok()?;
+                    Some(resolved.join(rest))
+                })
+            })
+            .collect();
+        let folded =
+            scan_links::fold_linked_rows(&discovery.linked_rows, &resolved_sources, &listed);
         if folded.is_empty() {
             return;
         }

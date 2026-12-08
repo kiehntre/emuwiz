@@ -198,6 +198,22 @@ fn selection() -> RetroArchCheatSelection {
 }
 
 #[test]
+fn picture_styles_need_no_save_folders_but_save_protection_still_does() {
+    // A RetroArch with no explicit save / save-state folders: the folders
+    // save protection needs are unresolved, but a picture style only needs the
+    // settings file, so it must still be found (review thread on #783).
+    let world = World::new("display-only", false);
+    let command =
+        preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
+            .unwrap();
+    assert!(real_retroarch_folders(&command, &HostReadOnlyFilesystem, &world.environment).is_err());
+    let (config, _shaders) =
+        real_retroarch_display_folders(&command, &HostReadOnlyFilesystem, &world.environment)
+            .unwrap();
+    assert_eq!(config, world.real_config());
+}
+
+#[test]
 fn selected_installation_drives_plain_and_cheat_launches_and_protected_save_paths() {
     let mut world = World::new("selected-installation", true);
     let second = world.root.join("second/retroarch");

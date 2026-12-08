@@ -609,12 +609,13 @@ pub fn keep_progress(
         // all: that is not a success, and the session folder (the only copy
         // of the progress) must stay.
         if !comparison.trusted && !session_card_unchanged(progress, baseline) {
-            return Err(format!(
-                "{}: the session's card was not read in full, so what it holds could not be \
+            // The caller names the card (`Memory card 1: ...`) once.
+            return Err(
+                "the session's card was not read in full, so what it holds could not be \
                  compared or kept. Nothing was written to your card; the session folder is \
-                 kept with the session's card in it.",
-                progress.label
-            ));
+                 kept with the session's card in it."
+                    .to_string(),
+            );
         }
         return Ok(format!(
             "{}: no save changed in the session, so nothing was kept.{removed}",
@@ -798,7 +799,10 @@ pub fn offer_leftover(folder: &Path, keeping: &Keeping<'_>) -> Result<Option<Str
             keep_automatic: keeping.keep_automatic,
             unix_seconds: keeping.unix_seconds,
         };
-        said.push(keep_progress(&progress, &card.baseline, &keeping)?);
+        said.push(
+            keep_progress(&progress, &card.baseline, &keeping)
+                .map_err(|why| format!("{}: {why}", card.label))?,
+        );
     }
     // Only now: everything it held is in the Save Manager.
     let aside = folder.join(format!(
@@ -810,6 +814,53 @@ pub fn offer_leftover(folder: &Path, keeping: &Keeping<'_>) -> Result<Option<Str
         "A Cheat Finder session that was keeping progress did not end normally. {}",
         said.join(" ")
     )))
+}
+
+/// Read-only: the cards of a session folder (one with the
+/// [`UNKEPT_PROGRESS`] note) that cannot be read in full and are not exactly
+/// as the session began them, so their progress can be neither compared nor
+/// kept. Each is a line saying which card and why. Writes nothing, so it is
+/// safe on a folder that cannot be proven unused. Empty: no such card, or
+/// no note, or the note cannot be read.
+pub fn unreadable_session_cards(folder: &Path) -> Vec<String> {
+    let note = folder.join(UNKEPT_PROGRESS);
+    if !std::fs::symlink_metadata(&note).is_ok_and(|m| m.is_file()) {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read(&note) else {
+        return Vec::new();
+    };
+    let Ok(intent) = serde_json::from_slice::<Intent>(&text) else {
+        return Vec::new();
+    };
+    let Ok(inside) = std::fs::canonicalize(folder) else {
+        return Vec::new();
+    };
+    intent
+        .cards
+        .iter()
+        .filter(|card| {
+            std::fs::symlink_metadata(&card.session_file).is_ok_and(|m| m.is_file())
+                && std::fs::canonicalize(&card.session_file)
+                    .is_ok_and(|real| real.starts_with(&inside))
+        })
+        .filter_map(|card| {
+            let unchanged =
+                card.baseline.sha256.as_deref().is_some_and(|began| {
+                    card_sha256(&card.session_file).is_ok_and(|now| now == began)
+                });
+            match compare(&card.baseline, &card.session_file, &intent.serial) {
+                Ok(comparison) if comparison.trusted || unchanged => None,
+                Ok(comparison) if !comparison.changed.is_empty() => None,
+                _ => Some(format!(
+                    "{}: the session's card was not read in full, so what it holds could not \
+                     be compared or kept. Nothing was written to your card; the session \
+                     folder is kept with the session's card in it.",
+                    card.label
+                )),
+            }
+        })
+        .collect()
 }
 
 /// Where recovery records are kept: beside the saved cheats.
