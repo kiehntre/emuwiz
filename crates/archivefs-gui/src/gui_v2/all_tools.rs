@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(routes.len(), total, "a location is listed twice");
         // Browse & Play and Quick Rename are locations without a section.
         assert!(routes.contains(&format!("{:?}", Route::BrowsePlay)));
-        assert!(routes.contains(&format!("{:?}", Route::QuickRename)));
+        assert!(routes.contains(&format!("{:?}", Route::RenameGames)));
     }
 
     #[test]
