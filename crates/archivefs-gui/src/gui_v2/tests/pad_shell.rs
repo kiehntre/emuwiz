@@ -1301,7 +1301,7 @@ mod journey {
 /// Spatial movement on Blue's real Library: sidebar on the left, a grid of
 /// game cards on the right.
 mod spatial {
-    use super::super::super::simple_shell::nav_id;
+    use super::super::super::nav_groups;
     use super::*;
 
     struct Lib {
@@ -1356,13 +1356,20 @@ mod spatial {
         fn rect(&self, id: egui::Id) -> egui::Rect {
             self.context.read_response(id).expect("drawn").rect
         }
+        /// The Game Library row: the sidebar's reference row (its right edge
+        /// is the sidebar's edge for the clickable rows).
+        fn library_row() -> egui::Id {
+            nav_groups::entry("game-library")
+                .expect("the Game Library entry")
+                .row_id()
+        }
         fn on_sidebar(&self) -> bool {
-            self.focused().is_some_and(|id| {
-                self.rect(id).right() <= self.rect(nav_id(Destination::Library)).right() + 1.0
-            })
+            let edge = nav_groups::sidebar_edge(&self.context).expect("the sidebar is drawn");
+            self.focused()
+                .is_some_and(|id| self.rect(id).right() <= edge + 1.0)
         }
         fn focus_sidebar(&mut self) {
-            let id = nav_id(Destination::Library);
+            let id = Self::library_row();
             self.context.memory_mut(|m| m.request_focus(id));
             self.frames();
             assert!(self.on_sidebar());
@@ -1614,7 +1621,7 @@ mod spatial {
         lib.focus_sidebar();
         lib.app.pad_shell.as_mut().unwrap().reading_order = true;
         let mut seen = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..120 {
             lib.tap(DOWN);
             if let Some(l) = lib.focused_title() {
                 seen.push(l);
@@ -1653,7 +1660,7 @@ mod spatial {
         lib.focus_sidebar();
         lib.app.pad_shell.as_mut().unwrap().reading_order = true;
         let mut seen = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..120 {
             lib.tap(DOWN);
             if let Some(l) = lib.focused_title() {
                 seen.push(l);

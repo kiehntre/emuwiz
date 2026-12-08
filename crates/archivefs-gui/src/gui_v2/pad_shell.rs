@@ -244,7 +244,7 @@ impl App {
             self.pad_shell = None;
             return;
         }
-        let current_nav = destination_for(&self.router.current).map(simple_shell::nav_id);
+        let current_nav = super::nav_groups::current_row_id(&self.router.current);
         let shell = self.pad_shell.get_or_insert_with(Default::default);
         shell.current_nav = current_nav;
         if !shell.started {
@@ -887,11 +887,7 @@ impl App {
 /// Whether a control sits in Blue's sidebar: by position, so every control in
 /// that column counts, not only the eight destination rows.
 fn is_sidebar(context: &egui::Context, id: egui::Id) -> bool {
-    let edge = DESTINATIONS
-        .iter()
-        .filter_map(|d| context.read_response(simple_shell::nav_id(*d)))
-        .map(|r| r.rect.right())
-        .fold(f32::NEG_INFINITY, f32::max);
+    let edge = super::nav_groups::sidebar_edge(context).unwrap_or(f32::NEG_INFINITY);
     edge.is_finite()
         && context
             .read_response(id)
