@@ -714,9 +714,16 @@ pub(crate) fn prepare_boot_with_trainer(
         return Err(fail("inputs changed during preparation"));
     }
     verify_options()?;
+    let mut arguments = vec![workspace.path().join("session.fs-uae").into_os_string()];
+    // APOLLO picture style for this game (display options only).
+    arguments.extend(super::fsuae_execution::apollo_display_arguments(
+        super::fsuae_command::FSUAE_SUPPORTED_PLATFORM_ID,
+        &approval.manifest.game_key,
+        &approval.executable.path,
+    ));
     let command = PreparedProcessCommand {
         executable: approval.executable.path.clone(),
-        arguments: vec![workspace.path().join("session.fs-uae").into_os_string()],
+        arguments,
         working_directory: Some(workspace.path().into()),
     };
     Ok(PreparedBoot {
