@@ -1355,7 +1355,21 @@ impl App {
                 .map(FeatureFamily::label)
                 .unwrap_or_else(|| self.router.current.section().title()),
         };
-        ui.heading(title);
+        if matches!(self.router.current, Route::BrowsePlay) && self.simple.simple_navigation() {
+            // The Library's quick actions sit on the title row: no extra height.
+            let mut chosen = None;
+            ui.horizontal(|ui| {
+                ui.heading(title);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    chosen = super::quick_actions::quick_actions_menu(ui);
+                });
+            });
+            if let Some(route) = chosen {
+                self.go(route);
+            }
+        } else {
+            ui.heading(title);
+        }
         if matches!(
             self.router.current,
             Route::BrowsePlay | Route::BrowsePlayGame(_)
