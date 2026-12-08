@@ -240,8 +240,8 @@ impl App {
             chosen = super::quick_actions::quick_actions_section(ui);
             ui.add_space(14.0);
         }
-        if let Some(route) = chosen {
-            self.go(route);
+        if let Some(target) = chosen {
+            self.quick_target(target);
         }
         self.folder_check_cards(ui);
         let width = ui.available_width();

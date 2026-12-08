@@ -1047,6 +1047,8 @@ pub(super) enum Route {
     LibraryFiles,
     /// Systems confirmed once for whole folders, with bulk confirmation.
     FolderSystems,
+    /// Your game folders: rescan, add a folder, and each folder's games and drive state.
+    LibraryFolders,
     /// A native page for a former legacy-only tool.
     Tool(ToolPage),
     Task {
@@ -1076,6 +1078,7 @@ impl Route {
             Self::GameCheck(_) => Section::Check,
             Self::LibraryFiles => Section::Problems,
             Self::FolderSystems => Section::Check,
+            Self::LibraryFolders => Section::Sources,
             Self::Tool(tool) => tool.home(),
         }
     }
@@ -1134,6 +1137,9 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
     }
     if matches!(route, Route::FolderSystems) {
         return vec!["Check Games".into(), "Folder systems".into()];
+    }
+    if matches!(route, Route::LibraryFolders) {
+        return vec!["Library".into(), "Manage Existing Folders".into()];
     }
     if matches!(route, Route::LibraryFiles) {
         return vec!["Problems & Repair".into(), "Library files check".into()];

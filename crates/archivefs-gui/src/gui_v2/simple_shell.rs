@@ -284,6 +284,7 @@ pub(super) fn destination_for(route: &Route) -> Option<Destination> {
         | Route::PlatformCheck(_)
         | Route::GameCheck(_)
         | Route::LibraryFiles
+        | Route::LibraryFolders
         | Route::FolderSystems => return Some(Destination::Library),
         Route::QuickRename | Route::RenameGames | Route::MameWorkflow => {
             return Some(Destination::OrganiseExport);

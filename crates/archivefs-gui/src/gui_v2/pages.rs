@@ -743,6 +743,7 @@ impl App {
                         Route::GameCheck(id) => self.game_dat_check(ui, id),
                         Route::LibraryFiles => self.library_files_page(ui),
                         Route::FolderSystems => self.folder_systems_page(ui),
+                        Route::LibraryFolders => self.library_folders_page(ui),
                         Route::Tool(tool) => self.tool_page(ui, tool),
                         Route::Section(Section::Duplicates) => self.duplicates(ui),
                         Route::Section(Section::Storage) => self.storage_page(ui),
@@ -895,6 +896,7 @@ impl App {
             Route::PlatformCheck(_) | Route::GameCheck(_) | Route::FolderSystems => {
                 GuidancePage::CheckGames
             }
+            Route::LibraryFolders => GuidancePage::Sources,
             Route::LibraryFiles => GuidancePage::ProblemsRepair,
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
             Route::RenameGames => return None,
@@ -1383,8 +1385,8 @@ impl App {
                 ui.add_space(16.0);
                 chosen = super::quick_actions::title_row_actions(ui);
             });
-            if let Some(route) = chosen {
-                self.go(route);
+            if let Some(target) = chosen {
+                self.quick_target(target);
             }
         } else {
             ui.heading(title);
@@ -2230,55 +2232,15 @@ impl App {
                 });
             });
         }
-        // Read-only journey: renaming lives in DAT Management and All Tools,
-        // not beside a promise that nothing is renamed here.
-        ui.label("Read-only verification. Your original game files are never renamed, moved or deleted here. Verification is optional; you do not need it to play.");
         if self.check_platform.is_none() {
+            self.identify_games_header(ui);
             // Saved results that stopped counting, and the way to check
             // those games again. Shows nothing when there are none.
             self.show_auto_identify(ui);
             self.saved_recheck.show(ui);
-            ui.label(theme::card_title("Choose a platform"));
-            // Arcade readiness is read from the saved DAT registry, the same
-            // way the platform Check page decides whether it can verify
-            // arcade sets. It used to be asserted for every Arcade row
-            // whether or not any MAME catalogue existed.
-            let has_arcade = self
-                .library
-                .platforms
-                .iter()
-                .any(|(platform, _)| platform.eq_ignore_ascii_case("Arcade"));
-            let arcade_ready = has_arcade && {
-                let workflows = self.native_workflows.get_or_insert_with(|| {
-                    Box::new(super::native_workflows::NativeWorkflows::new(
-                        ui.ctx().clone(),
-                    ))
-                });
-                let _ = workflows.app.ensure_dat_sources_page_loaded();
-                workflows.app.arcade_verification_data_ready()
-            };
-            for (platform, count) in self.library.platforms.clone() {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(theme::card_title(&platform));
-                    ui.label(format!("{count} games"));
-                    if platform.eq_ignore_ascii_case("Arcade") {
-                        if arcade_ready {
-                            ui.label("MAME Arcade verification data ready");
-                        } else {
-                            ui.label(
-                                "MAME Arcade verification data not set up yet — add and validate a MAME catalogue in DAT Management first",
-                            );
-                        }
-                    }
-                    if primary(ui, &format!("Check {platform}")) {
-                        self.check_platform(platform.clone());
-                    }
-                });
-            }
-            if self.library.platforms.is_empty() {
-                ui.label("Add a game folder first, then return here to choose a platform.");
-            }
+            self.identify_read_only_note(ui);
+            ui.add_space(8.0);
+            self.identify_system_cards(ui);
             return;
         }
         let platform = self.check_platform.clone().unwrap_or_default();
