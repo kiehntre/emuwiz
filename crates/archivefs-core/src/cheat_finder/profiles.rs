@@ -321,6 +321,12 @@ const PS2_AREAS: &[Area] = &[work_ram(0, 0x200_0000)];
 /// core file: it is never chosen by a RetroArch core, only by starting a
 /// PCSX2 session.
 pub const PCSX2_PROFILE_ID: &str = "playstation-2-pcsx2";
+// PHOENIX 2026-12-04: the original Xbox's 64 MiB, by physical address.
+const XBOX_RANGE: &[(u64, u64)] = &[(0, 0x400_0000)];
+const XBOX_AREAS: &[Area] = &[work_ram(0, 0x400_0000)];
+/// The profile of an xemu session ([`super::xemu_session`]). Like PCSX2's
+/// it has no core file: it is chosen only by starting an xemu session.
+pub const XEMU_PROFILE_ID: &str = "xbox-xemu";
 
 /// Every profile, in the owner's scope order.
 pub const PROFILES: &[Profile] = &[
@@ -732,6 +738,21 @@ pub const PROFILES: &[Profile] = &[
             ByteOrder::Little,
         )
     },
+    Profile {
+        notes: &[
+            "The console's 64 MiB of memory, by physical address, through xemu's own machine monitor.",
+            "xemu does not report frames and cannot step one frame: a search compares the game between one pause and the next.",
+            "8-, 16- and 32-bit values can be changed and held through xemu's debugger; each change is checked against the running game and read back.",
+        ],
+        ..ram_profile(
+            XEMU_PROFILE_ID,
+            "Xbox (xemu)",
+            "",
+            XBOX_RANGE,
+            XBOX_AREAS,
+            ByteOrder::Little,
+        )
+    },
 ];
 
 /// The profile with this id.
@@ -1044,6 +1065,7 @@ mod tests {
                 ("nintendo-ds-noods", "partly usable"),
                 ("nintendo-ds-desmume2015", "partly usable"),
                 ("playstation-2-pcsx2", "partly usable"),
+                ("xbox-xemu", "partly usable"),
             ]
         );
     }
@@ -1140,7 +1162,9 @@ mod tests {
             other => panic!("expected ambiguous, got {other:?}"),
         }
         // Every core with more than one profile is reported as ambiguous.
-        for p in PROFILES {
+        // Standalone emulators (PCSX2, xemu) have no core file: they are
+        // chosen by starting their own session, never by a core.
+        for p in PROFILES.iter().filter(|p| !p.core_file.is_empty()) {
             let n = PROFILES
                 .iter()
                 .filter(|q| q.core_file == p.core_file)
@@ -1152,6 +1176,10 @@ mod tests {
                 "{}",
                 p.id
             );
+        }
+        // ...and no core, however named, picks one of them.
+        for core in ["/x/.so", "/x/pcsx2.so", "/x/xemu.so"] {
+            assert_eq!(for_core(Path::new(core)), CoreProfiles::NoProfile, "{core}");
         }
     }
 

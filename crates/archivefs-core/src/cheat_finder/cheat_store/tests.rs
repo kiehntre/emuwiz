@@ -143,6 +143,38 @@ fn a_ps2_cheat_is_read_again_and_only_in_the_games_memory() {
     assert_eq!(again[0].address, 0x12d_e260);
 }
 
+/// Found live (Robin Hood on xemu, 2026-12-05): a gold cheat at 0x34d204
+/// was saved, and the next read refused the game's cheats.
+#[test]
+fn an_xbox_cheat_is_read_again_and_only_in_the_games_memory() {
+    let at = |address: u64| {
+        let mut c = cheat("Gold").to_json();
+        c["profile"] = super::super::profiles::XEMU_PROFILE_ID.into();
+        c["address"] = address.into();
+        c["type"] = "u32le".into();
+        c["value"] = 9999u64.into();
+        c["kind"] = KIND_FREEZE.into();
+        SavedCheat::from_json(&c)
+    };
+    for good in [0x34_d204, 0x10_0000, 0x3ef_fffc] {
+        assert_eq!(u64::from(at(good).unwrap().address), good);
+    }
+    for bad in [
+        0xf_fffc,   // below the game's memory
+        0x3f0_0000, // past what may be changed
+        0x3ef_fffe, // runs past the end
+        0x34_d206,  // not aligned
+    ] {
+        assert!(at(bad).is_err(), "{bad:#x}");
+    }
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("cheat-workshop");
+    let store = CheatStore::open(&root).unwrap();
+    store.add(&key(), at(0x34_d204).unwrap()).unwrap();
+    let again = CheatStore::open(&root).unwrap().list(&key()).unwrap();
+    assert_eq!(again[0].address, 0x34_d204);
+}
+
 #[test]
 fn a_changed_file_is_never_used_or_repaired() {
     let d = tempfile::tempdir().unwrap();

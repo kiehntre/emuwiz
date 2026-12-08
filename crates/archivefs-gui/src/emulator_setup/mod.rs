@@ -59,7 +59,11 @@ pub(crate) fn catalogued_content_shape_ok(
     matches!(
         media_checks::facts(path),
         media_checks::Checked::Known(Some(facts)) if facts.is_file
-            || (kind == archivefs_core::ArchiveKind::ArcadeSetDirectory && facts.is_dir)
+            || (matches!(
+                kind,
+                archivefs_core::ArchiveKind::ArcadeSetDirectory
+                    | archivefs_core::ArchiveKind::GameDirectory
+            ) && facts.is_dir)
     )
 }
 

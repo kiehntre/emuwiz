@@ -238,6 +238,10 @@ pub use database::{
     interrupted_restore_receipts, preview_interrupted_restore, read_database_restore_receipt,
     review_database_rollback,
 };
+pub use database::{
+    INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
+    InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
+};
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
 pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
 
@@ -592,6 +596,10 @@ pub mod xbox360_stfs_evidence;
 /// Read-only XISO reversible-shrink analysis. No byte-exact shrink writer is
 /// exposed until an exact reconstruction representation is proven.
 pub mod xiso_reversible_shrink;
+
+/// The xemu project's official blank Xbox hard-disk image: verify a supplied
+/// copy against the pinned SHA-256 and keep it read-only for fresh starts.
+pub mod xemu_blank_hdd;
 
 /// Pure, read-only GameCube/Wii disc-structure evidence, backed by the
 /// `nod` crate rather than a hand-written optical filesystem stack.
@@ -8064,7 +8072,28 @@ impl<'a> ArchiveScanner<'a> {
                 .filter_map(|source| links.resolve_path(source))
                 .collect()
         };
-        let folded = scan_links::fold_linked_rows(&discovery.linked_rows, &resolved_sources);
+        // The real paths of the rows this scan found inside the source folders:
+        // a link is folded into one of them only when its target is listed.
+        let source_pairs: Vec<(PathBuf, PathBuf)> = {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            self.config
+                .source_folders
+                .iter()
+                .filter_map(|source| Some((source.clone(), links.resolve_path(source)?)))
+                .collect()
+        };
+        let listed: HashSet<PathBuf> = discovery
+            .archives
+            .iter()
+            .flat_map(|archive| {
+                source_pairs.iter().filter_map(|(source, resolved)| {
+                    let rest = archive.path.strip_prefix(source).ok()?;
+                    Some(resolved.join(rest))
+                })
+            })
+            .collect();
+        let folded =
+            scan_links::fold_linked_rows(&discovery.linked_rows, &resolved_sources, &listed);
         if folded.is_empty() {
             return;
         }
