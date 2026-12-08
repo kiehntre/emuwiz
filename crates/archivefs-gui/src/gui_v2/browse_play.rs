@@ -47,6 +47,16 @@ const SHORT_WINDOW: f32 = 640.0;
 /// Counts by system) are one "View" menu instead of a row of buttons, so the
 /// cover grid keeps the screen at large scale (1080p at 150% is 720 points).
 const VIEW_MENU_BELOW: f32 = 800.0;
+/// Below this height the collections, systems and view controls sit under one
+/// collapsed panel, so the first row of covers is on screen without scrolling
+/// (1080p at 150% is 720 points, at 200% 540, a 1440x900 screen leaves less than 900; a 941-point desktop window keeps
+/// every control in view).
+pub(super) const LIBRARY_COMPACT_BELOW: f32 = 920.0;
+
+/// Whether the Library is laid out compactly for this window.
+pub(super) fn library_compact(context: &egui::Context) -> bool {
+    context.content_rect().height() < LIBRARY_COMPACT_BELOW
+}
 pub(super) const ARTWORK_PICKER_PURPOSE: &str = "Artwork selection: pick up to 25 games, then \
      Enrich metadata looks up their artwork and details on ScreenScraper. Separate from \
      Selected games.";
@@ -190,6 +200,8 @@ pub(super) struct BrowsePlayState {
     cover_note: Option<String>,
     /// The selected game and when it was first shown, for the settle delay.
     settling: Option<(i64, f64)>,
+    /// The compact layout's "Collections, systems and view" panel is open.
+    pub(super) filters_open: bool,
     /// Games whose readiness check has finished positive. Filled only by the
     /// selection check; the Ready view never plans launches in bulk.
     pub(super) readiness: ReadinessCache,
@@ -472,18 +484,25 @@ impl App {
 
         let sort_in_toolbar = self.browse_play_toolbar(ui);
         let short = ui.ctx().screen_rect().height() < VIEW_MENU_BELOW;
-        self.browse_play_scope_bar(ui, !short);
-        // A short window has no room for another row: the same choices are in a
-        // menu beside the systems.
-        if !short {
-            self.missing_games_bar(ui, &library);
+        if library_compact(ui.ctx()) {
+            self.batch_selection
+                .retain(|id| library.by_id.contains_key(&id));
+            self.browse_play_batch_controls(ui, &library);
+            self.library_filters_panel(ui, &library, sort_in_toolbar, short);
+        } else {
+            self.browse_play_scope_bar(ui, !short);
+            // A short window has no room for another row: the same choices are in a
+            // menu beside the systems.
+            if !short {
+                self.missing_games_bar(ui, &library);
+            }
+            self.edition_notices_bar(ui);
+            self.batch_selection
+                .retain(|id| library.by_id.contains_key(&id));
+            self.browse_play_batch_controls(ui, &library);
+            ui.add_space(theme::SPACE_XS);
+            self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
         }
-        self.edition_notices_bar(ui);
-        self.batch_selection
-            .retain(|id| library.by_id.contains_key(&id));
-        self.browse_play_batch_controls(ui, &library);
-        ui.add_space(theme::SPACE_XS);
-        self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
         let indices = self.browse_play_indices();
         let indices = self.one_per_game_rows(ui.ctx(), indices);
         self.library_selection_shortcuts(ui.ctx(), &indices);
@@ -539,6 +558,46 @@ impl App {
         self.surprise_me_window(ui.ctx());
         self.edition_counts_window(ui.ctx());
         self.systems_review_window(ui.ctx());
+    }
+
+    /// The compact layout: collections, systems and the view choices under one
+    /// panel (closed until asked for), headed by what is currently chosen, so
+    /// the search and readiness row and the covers keep the screen.
+    fn library_filters_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        library: &super::library::Library,
+        sort_in_toolbar: bool,
+        short: bool,
+    ) {
+        let mut chosen = Vec::new();
+        if !self.filter.platform.is_empty() {
+            chosen.push(self.filter.platform.clone());
+        }
+        if self.collections.scoped().is_some() {
+            chosen.push("collection".to_string());
+        }
+        let title = if chosen.is_empty() {
+            "Collections, systems and view".to_string()
+        } else {
+            format!("Collections, systems and view · {}", chosen.join(" · "))
+        };
+        let open = self.browse_play.filters_open;
+        let response = egui::CollapsingHeader::new(RichText::new(title).size(20.0).strong())
+            .id_salt("v2_library_filters")
+            .open(Some(open))
+            .show(ui, |ui| {
+                self.browse_play_scope_bar(ui, !short);
+                if !short {
+                    self.missing_games_bar(ui, library);
+                }
+                self.edition_notices_bar(ui);
+                ui.add_space(theme::SPACE_XS);
+                self.browse_play_systems(ui, library, !sort_in_toolbar, short);
+            });
+        if response.header_response.clicked() {
+            self.browse_play.filters_open = !open;
+        }
     }
 
     /// The view choices as one button, for a short window.

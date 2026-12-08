@@ -6,8 +6,7 @@ use archivefs_core::catalogue_health::{FolderFinding, FolderState};
 use archivefs_core::dat::model::DatGameEntry;
 use archivefs_core::editions::Catalogue;
 
-// Tall enough for the Library grid (larger cover cards) and the counts window.
-const SIZE: [f32; 2] = [1280.0, 1200.0];
+const SIZE: [f32; 2] = [1280.0, 800.0];
 const EUROPE: &str = "Zed (Europe)";
 const USA: &str = "Zed (USA)";
 const JAPAN: &str = "Biozed (Japan) (Ja)";
@@ -98,6 +97,10 @@ fn app_at(context: &egui::Context, settings: &std::path::Path, view: ViewPrefere
     app.library = Arc::new(library());
     app.loaded = true;
     app.router.current = Route::BrowsePlay;
+    // These tests are about the View choices themselves: a window this size
+    // keeps them under the collapsed filters panel, so open it (the panel's own
+    // behaviour is tested in blue_home_library).
+    app.browse_play.filters_open = true;
     app.one_per_game.settings = Some(Ok(settings.to_path_buf()));
     install(&mut app, view);
     app

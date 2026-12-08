@@ -1159,7 +1159,8 @@ impl App {
             // Library: selecting a card adds the trail, which used to push
             // the chips and cards down under the pointer. Keep the row's
             // height reserved so the layout is identical either way.
-            if matches!(route, Route::BrowsePlay) {
+            if matches!(route, Route::BrowsePlay) && !super::browse_play::library_compact(ui.ctx())
+            {
                 ui.horizontal(|ui| {
                     ui.label(" ");
                 });
@@ -1381,7 +1382,10 @@ impl App {
             self.router.current,
             Route::BrowsePlay | Route::BrowsePlayGame(_)
         ) {
-            ui.label("Find a game, check that it is ready, then play.");
+            // A compact window keeps its height for the covers.
+            if !super::browse_play::library_compact(ui.ctx()) {
+                ui.label("Find a game, check that it is ready, then play.");
+            }
         } else if let Route::Tool(tool) = &self.router.current {
             ui.label(tool.purpose());
         } else if matches!(self.router.current, Route::GameCheck(_)) {
