@@ -117,7 +117,7 @@ fn the_platform_check_route_carries_its_platform_and_stays_in_check_games() {
     assert_eq!(route.section(), Section::Check);
     assert_eq!(
         breadcrumb_labels(&route, None),
-        vec!["Check Games".to_string(), "BBC Micro".to_string()]
+        vec!["Identify Games".to_string(), "BBC Micro".to_string()]
     );
     let json = serde_json::to_string(&route).unwrap();
     assert_eq!(serde_json::from_str::<Route>(&json).unwrap(), route);
