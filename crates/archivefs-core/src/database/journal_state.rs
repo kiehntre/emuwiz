@@ -148,13 +148,42 @@ fn proc_locks_table() -> Result<String> {
     let path = test_seam::current_proc_locks_path();
     #[cfg(not(test))]
     let path = PathBuf::from("/proc/locks");
-    fs::read_to_string(&path).map_err(|error| {
+    union_of_lock_table_reads(|| fs::read_to_string(&path)).map_err(|error| {
         refuse(format!(
             "could not read {} to judge who holds the library database: {error}. \
              Nothing was changed.",
             path.display()
         ))
     })
+}
+
+/// How many times the kernel lock table is read for one question.
+const LOCK_TABLE_READS: usize = 5;
+
+/// `/proc/locks` is not a snapshot: the kernel serves it about a page at a time,
+/// so when other locks are taken and dropped while it is being read (a busy
+/// machine, or many database tests in one process) a lock that is held
+/// throughout can be skipped, in measurement about one read in twenty with a
+/// large, busy table. A skipped lock would read as "no writer", so the table is
+/// read several times and every lock seen in any read is kept (dropping the
+/// per-read sequence number, which shifts between reads). Over-reporting a lock
+/// that was released a moment ago only makes the callers refuse and retry; the
+/// other direction is the one that is unsafe.
+fn union_of_lock_table_reads(
+    mut read_once: impl FnMut() -> std::io::Result<String>,
+) -> std::io::Result<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut table = String::new();
+    for _ in 0..LOCK_TABLE_READS {
+        for line in read_once()?.lines() {
+            let without_index = line.split_once(':').map_or(line, |(_, rest)| rest.trim());
+            if seen.insert(without_index.to_owned()) {
+                table.push_str(line);
+                table.push('\n');
+            }
+        }
+    }
+    Ok(table)
 }
 
 #[cfg(test)]
@@ -538,6 +567,38 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         false
+    }
+
+    #[test]
+    fn a_lock_the_kernel_skips_on_some_reads_is_still_seen() {
+        // The kernel serves /proc/locks a page at a time, so a lock held
+        // throughout can be missing from one read (measured: about one read in
+        // twenty on a large, busy table). A single read would answer "no writer".
+        let ours = "7: POSIX  ADVISORY  WRITE 4242 08:01:777 1073741825 1073741825";
+        let others = "1: POSIX  ADVISORY  READ  100 08:01:11 0 EOF\n2: FLOCK  ADVISORY  WRITE 200 08:01:22 0 EOF";
+        let mut reads = 0;
+        let table = union_of_lock_table_reads(|| {
+            reads += 1;
+            // Skipped on the first four reads (a fixed number, so a reader that
+            // reads only once or twice cannot pass); the sequence number shifts.
+            Ok(if reads <= 4 {
+                format!("{others}\n")
+            } else {
+                format!("{others}\n{ours}\n")
+            })
+        })
+        .unwrap();
+        assert!(reads >= 5, "the table is read several times, not once");
+        let locks = parse_proc_locks(&table, 777);
+        assert_eq!(
+            locks.len(),
+            1,
+            "the lock missed four times is still reported"
+        );
+        assert!(locks[0].write);
+        // A lock listed in every read is kept once, however many reads there are.
+        let twice = union_of_lock_table_reads(|| Ok(format!("{ours}\n"))).unwrap();
+        assert_eq!(parse_proc_locks(&twice, 777).len(), 1);
     }
 
     #[test]
