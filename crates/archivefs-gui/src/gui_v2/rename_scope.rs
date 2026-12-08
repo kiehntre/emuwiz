@@ -8,7 +8,7 @@ use eframe::egui;
 
 use super::App;
 use super::library::Library;
-use super::routes::{Route, Section};
+use super::routes::Route;
 use crate::rom_organisation_page::scope::{OrganisationScope, ScopedGame};
 use crate::ui::{components as widgets, theme};
 
