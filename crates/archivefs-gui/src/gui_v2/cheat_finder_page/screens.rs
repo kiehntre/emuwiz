@@ -352,7 +352,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
             ui.strong("Play with your saved cheats");
             game_controls(ui, page, &mut click);
             ui.label(PLAY_NOTE);
-            ui.weak(GAME_FOCUS_HINT);
+            focus_hint(ui, page);
             stop_link(ui, page, &mut click);
         }
         Screen::Playing => {
@@ -362,7 +362,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
                 "When something happens (or doesn't), wait until the game is back to normal \
                  (for example, your new ship is on screen), then press the button.",
             );
-            ui.weak(GAME_FOCUS_HINT);
+            focus_hint(ui, page);
             if !page.waiting && primary(ui, "Pause and answer") {
                 click(Action::PauseAndAnswer);
             }
@@ -371,7 +371,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
         Screen::Answer => {
             ui.strong("What happened since the last check?");
             ui.label(page.game_line());
-            ui.weak(GAME_FOCUS_HINT);
+            focus_hint(ui, page);
             if !page.waiting {
                 ui.horizontal_wrapped(|ui| {
                     for (text, answer) in [
@@ -408,7 +408,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
                 // Pause and resume here, to look at a change.
                 game_controls(ui, page, &mut click);
             }
-            ui.weak(GAME_FOCUS_HINT);
+            focus_hint(ui, page);
             if !page.waiting && primary(ui, "Keep playing") {
                 click(Action::KeepPlaying);
             }
@@ -601,6 +601,14 @@ const KEPT_PROGRESS_NEXT: &str = "Saves that are waiting for your choice, Undo f
 pub(in crate::gui_v2) fn is_playstation_2(platform: &str) -> bool {
     let platform = platform.to_ascii_lowercase();
     platform == "ps2" || platform.contains("playstation 2") || platform.contains("playstation2")
+}
+
+/// The RetroArch Game Focus hint (Scroll Lock). xemu has no such thing, so a
+/// session on xemu does not show it.
+pub(super) fn focus_hint(ui: &mut egui::Ui, page: &FinderPage) {
+    if page.xemu.is_none() {
+        ui.weak(GAME_FOCUS_HINT);
+    }
 }
 
 /// The original Xbox (xemu). The Xbox 360 is a different console and
@@ -875,7 +883,7 @@ fn setup(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
     for step in SETUP_STEPS {
         ui.label(step);
     }
-    ui.weak(GAME_FOCUS_HINT);
+    focus_hint(ui, page);
     ui.label("What are you looking for?");
     let mut looking = page.looking_for;
     ui.radio_value(

@@ -2124,3 +2124,26 @@ fn the_look_at_xemu_runs_off_the_interface_thread_and_keeps_the_players_choices(
     assert!(xemu.fresh, "a fresh game stays chosen");
     assert!(page.act(Action::Start).is_some());
 }
+
+#[test]
+fn the_retroarch_game_focus_hint_is_not_shown_for_an_xbox_session() {
+    // Scroll Lock / Game Focus belong to RetroArch: xemu has neither.
+    let xbox = xbox_page(true);
+    let retroarch = FinderPage::new(7, Availability::NoProfile);
+    // What one frame draws: the hint is a line of text, so a page that shows
+    // it draws more than one that does not.
+    let drawn = |page: &FinderPage| {
+        let ctx = eframe::egui::Context::default();
+        let output = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                super::screens::focus_hint(ui, page);
+            });
+        });
+        output.shapes.len()
+    };
+    let (with_hint, without_hint) = (drawn(&retroarch), drawn(&xbox));
+    assert!(
+        with_hint > without_hint,
+        "a RetroArch session shows the hint, an xemu session does not ({with_hint} vs {without_hint})"
+    );
+}
