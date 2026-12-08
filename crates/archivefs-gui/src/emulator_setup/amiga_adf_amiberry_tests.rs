@@ -605,3 +605,48 @@ fn an_amiberry_installed_only_as_a_flatpak_is_listed_for_a_floppy_game() {
         );
     }
 }
+
+/// #773 review B1: drawing the card reads nothing of the ADF on the
+/// interface thread. While the disk's storage has not answered, the local
+/// route's "Try anyway" Amiberry offer is not worked out here (it reads the
+/// whole disk once per installation); on this computer's own disks it is.
+#[test]
+fn the_local_media_try_offer_never_reads_the_disk_on_the_drawing_thread() {
+    let mut lab = lab("amiga_model = A500", true);
+    with_amiberry(&mut lab, true, false);
+    let media = archivefs_core::launch::local_adf_media(&lab.adf).expect("plausible floppy");
+    let inputs = || {
+        local_inputs_for(
+            &media,
+            "Amiga",
+            &lab.roots,
+            lab.database.clone(),
+            lab.database.with_extension("toml"),
+        )
+    };
+    let drawn = crate::storage_gate::on_unanswered_remote_storage(inputs);
+    assert!(drawn.amiberry.is_empty(), "read on the drawing thread");
+    assert!(drawn.amiberry_refusals.is_empty());
+    assert!(!drawn.profiles.iter().any(|p| p.adapter_id == "amiberry"));
+    assert_eq!(inputs().amiberry.len(), 1, "local disks answer in place");
+}
+
+/// #773 review B2: the same for the unverified lane's "Try anyway" offer,
+/// on every look (a held answer is reused, a missing one is never worked
+/// out on the interface thread).
+#[test]
+fn the_try_anyway_offer_never_reads_the_disk_on_the_drawing_thread() {
+    let mut lab = lab("amiga_model = A500", true);
+    with_amiberry(&mut lab, true, false);
+    let key =
+        archivefs_core::launch::unverified_media::platform_media_identity_fresh(&lab.adf, "Amiga")
+            .expect("the unverified lane's own key");
+    let offers = || unverified_amiberry_inputs_in(&lab.adf, &key.game_key, &lab.roots);
+    for _ in 0..3 {
+        assert!(
+            crate::storage_gate::on_unanswered_remote_storage(offers).is_none(),
+            "read on the drawing thread"
+        );
+    }
+    assert!(offers().is_some_and(|(_, requests, _)| requests.len() == 1));
+}

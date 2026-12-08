@@ -232,7 +232,11 @@ fn seed_file_name(machine: Caprice32Machine) -> &'static str {
 pub fn ensure_isolated_seed(
     directory: &Path,
     machine: Caprice32Machine,
+    executable: &Path,
 ) -> Result<PathBuf, String> {
+    let rom_directory = super::caprice32::firmware_directory(executable).ok_or_else(|| {
+        "The Caprice32 ROM folder's path cannot be written into its configuration.".to_string()
+    })?;
     // Checked before anything is created: nothing is ever made through a
     // link. The nearest existing ancestor must already be a real path.
     let through_link =
@@ -250,7 +254,7 @@ pub fn ensure_isolated_seed(
         return Err(through_link().into());
     }
     let path = directory.join(seed_file_name(machine));
-    let expected = isolated_config_seed(machine);
+    let expected = isolated_config_seed(machine, &rom_directory);
     let current = match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() && metadata.len() == expected.len() as u64 => {
             read_bound_file(&path, expected.len() as u64)
@@ -822,8 +826,8 @@ pub fn profile_from_setup(
     if setup.accepted_roms.is_empty() || setup.accepted_roms != resolution.current_roms {
         return Err(incomplete());
     }
-    let isolated_seed =
-        ensure_isolated_seed(seed_directory, machine).map_err(Caprice32LaunchRefusal::Setup)?;
+    let isolated_seed = ensure_isolated_seed(seed_directory, machine, &executable)
+        .map_err(Caprice32LaunchRefusal::Setup)?;
     Ok(Caprice32Profile {
         id: resolution.profile_id().ok_or_else(incomplete)?,
         executable,

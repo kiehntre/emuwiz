@@ -291,7 +291,7 @@ fn validate_media(media: &Atari800Media, source: &SourceProvenance) -> Result<()
 /// Most sectors a floppy-scale ATR may declare: 1440 is a double-sided
 /// double-density (XF551) disk. Anything larger is a hard-disk image, which
 /// this floppy route does not attach.
-const MAX_ATR_FLOPPY_SECTORS: u64 = 1440;
+pub(super) const MAX_ATR_FLOPPY_SECTORS: u64 = 1440;
 
 /// The ATR envelope as upstream SIO mounts it: a 16-byte header (magic
 /// 0x0296, size in 16-byte paragraphs split low word / high word, sector size)

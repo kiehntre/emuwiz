@@ -5,38 +5,21 @@
 //! a container header or a folder name never creates it. With no verified
 //! match this module answers `None` and the game keeps whatever the other
 //! lanes resolve (RetroArch's cap32 route through its own labelled,
-//! launch-only content key). The answer is cached briefly because the check
-//! reads the catalogue; it is never launch authority: native Caprice32
-//! re-checks the catalogue at click time.
+//! launch-only content key). The check reads the catalogue and the file, so
+//! it is made off the interface thread (in place on this computer's own
+//! disks) and held while they are unchanged; it is never launch authority:
+//! native Caprice32 re-checks the catalogue at click time.
 use archivefs_core::dat::tosec_disk_identity::TosecDiskPlatform;
 use archivefs_core::launch::{
     CanonicalIdentityStatus, current_tosec_disk_launch_decision, default_tosec_identity_paths,
     tosec_disk_canonical_identity,
 };
-use std::cell::RefCell;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::path::Path;
+use std::time::Duration;
 
-/// How long a plan-time identity is reused for the same unchanged files.
+/// How long a plan-time identity stands on storage that cannot show a
+/// replaced file before it is checked again.
 const IDENTITY_REUSE: Duration = Duration::from_secs(10);
-
-type Stamp = Vec<Option<(u64, SystemTime)>>;
-type Cached = (PathBuf, Stamp, Instant, Option<CanonicalIdentityStatus>);
-
-thread_local! {
-    static IDENTITY: RefCell<Option<Cached>> = const { RefCell::new(None) };
-}
-
-fn stamp(paths: &[&Path]) -> Stamp {
-    paths
-        .iter()
-        .map(|path| {
-            std::fs::symlink_metadata(path)
-                .ok()
-                .and_then(|m| Some((m.len(), m.modified().ok()?)))
-        })
-        .collect()
-}
 
 /// Whether `path` is a file the CPC catalogue check can be asked about: a
 /// `.dsk`/`.cdt`, and a library platform that is unknown or Amstrad CPC.
@@ -48,7 +31,8 @@ fn is_candidate(path: &Path, platform: Option<&str>) -> bool {
 
 /// The catalogue-verified planner identity (`Resolved { "Amstrad CPC",
 /// "tosec-cpc-…" }`) for `focused`, or `None` when there is no current
-/// verified single-medium match or the catalogue cannot be read.
+/// verified single-medium match or the catalogue cannot be read, and while
+/// it is first being checked or the file's storage is not answering.
 pub(crate) fn launch_identity(
     focused: &Path,
     platform: Option<&str>,
@@ -57,31 +41,44 @@ pub(crate) fn launch_identity(
         return None;
     }
     let (database, config) = default_tosec_identity_paths()?;
-    let now = stamp(&[focused, &database, &config]);
-    IDENTITY.with(|cache| {
-        if let Some((cached, at_stamp, at, identity)) = cache.borrow().as_ref()
-            && cached == focused
-            && *at_stamp == now
-            && at.elapsed() < IDENTITY_REUSE
-        {
-            return identity.clone();
-        }
-        let identity =
-            match current_tosec_disk_launch_decision(focused, TosecDiskPlatform::AmstradCpc) {
-                Ok(Ok(identity)) if identity.platform == TosecDiskPlatform::AmstradCpc => {
-                    match tosec_disk_canonical_identity(focused, &identity).0 {
-                        resolved @ CanonicalIdentityStatus::Resolved(_) => Some(resolved),
-                        _ => None,
-                    }
-                }
+    let catalogue = crate::storage_gate::also(&[
+        crate::storage_gate::stamp(&database),
+        crate::storage_gate::stamp(&config),
+    ]);
+    (*crate::storage_gate::found_proving(
+        "amstrad-cpc-identity",
+        focused,
+        catalogue,
+        IDENTITY_REUSE,
+        decide,
+    )?)
+    .clone()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: catalogue checks worked out on this thread.
+    static DECIDED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The catalogue check itself: reads the catalogue and the file.
+fn decide(focused: &Path) -> Option<CanonicalIdentityStatus> {
+    #[cfg(test)]
+    DECIDED_HERE.set(DECIDED_HERE.get() + 1);
+    let identity = match current_tosec_disk_launch_decision(focused, TosecDiskPlatform::AmstradCpc)
+    {
+        Ok(Ok(identity)) if identity.platform == TosecDiskPlatform::AmstradCpc => {
+            match tosec_disk_canonical_identity(focused, &identity).0 {
+                resolved @ CanonicalIdentityStatus::Resolved(_) => Some(resolved),
                 _ => None,
-            };
-        if let Some(CanonicalIdentityStatus::Resolved(verified)) = &identity {
-            remember_previous_key(focused, verified);
+            }
         }
-        *cache.borrow_mut() = Some((focused.to_path_buf(), now, Instant::now(), identity.clone()));
-        identity
-    })
+        _ => None,
+    };
+    if let Some(CanonicalIdentityStatus::Resolved(verified)) = &identity {
+        remember_previous_key(focused, verified);
+    }
+    identity
 }
 
 /// Before the catalogue verified it, this file was planned under the
@@ -114,6 +111,23 @@ mod tests {
         assert!(!is_candidate(Path::new("/g/Game.dsk"), Some("ZX Spectrum")));
         assert!(!is_candidate(Path::new("/g/Game.sna"), None));
         assert!(!is_candidate(Path::new("/g/Game.zip"), Some("Amstrad CPC")));
+    }
+
+    /// #773 review B3: on storage that has not answered, drawing the card
+    /// neither stats the disk nor opens the catalogue on this thread.
+    #[test]
+    fn the_catalogue_check_never_runs_on_the_drawing_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("Game.dsk");
+        std::fs::write(&disk, b"MV - CPCEMU Disk-File registration").unwrap();
+        let before = DECIDED_HERE.get();
+        for _ in 0..3 {
+            let drawn = crate::storage_gate::on_unanswered_remote_storage(|| {
+                launch_identity(&disk, Some("Amstrad CPC"))
+            });
+            assert!(drawn.is_none());
+        }
+        assert_eq!(DECIDED_HERE.get(), before, "checked on the drawing thread");
     }
 
     #[test]

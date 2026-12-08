@@ -606,6 +606,19 @@ impl SourceProber {
         self.ledger.total()
     }
 
+    /// Readers not yet ended in each budget (a mount's, or a folder's
+    /// when the mount table cannot place it): for tests that hold every
+    /// budget to its own limit.
+    #[cfg(test)]
+    pub(crate) fn readers_per_budget(&self) -> Vec<usize> {
+        let mounts = self
+            .ledger
+            .mounts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        mounts.values().map(|count| count.alive).collect()
+    }
+
     /// Probes `path` unless the mount table says it is on this machine's own
     /// disks, where the ordinary file checks already answer at once. Reads
     /// the mount table only to decide; blocks no longer than the deadline
@@ -1984,12 +1997,13 @@ fn say_prefix(path: &Path, max: usize) -> Result<(), String> {
 ///   sent to an online service
 ///   ([`crate::scan_links::online_lookup_allowed`]: its link chain, the
 ///   game folders and the authorised links are read, never its bytes).
-pub const JOBS: [&str; 7] = [
+pub const JOBS: [&str; 8] = [
     "nkit",
     "ipf-zip",
     "zipped-disc",
     "hashes",
     "cheat-key",
+    "ps2-cheat-key",
     "adf-media",
     "online",
 ];
@@ -2025,6 +2039,17 @@ fn job(name: &str, arguments: &[&str], path: &Path) -> Option<Result<Vec<u8>, St
             answer.extend(key.size.to_le_bytes());
             answer
         }),
+        // A PlayStation 2 disc is keyed by its serial and executable CRC (a
+        // bounded read, never a whole-disc hash), as Cheat Finder saved its
+        // cheats; the answer has the same layout as `cheat-key`.
+        ("ps2-cheat-key", []) => crate::cheat_finder::disc_key::identify(path, "ps2")
+            .and_then(|disc| crate::cheat_finder::cheat_store::GameKey::of_disc(path, &disc))
+            .map(|key| {
+                let mut answer = key.sha256.to_vec();
+                answer.extend(key.crc32.to_le_bytes());
+                answer.extend(key.size.to_le_bytes());
+                answer
+            }),
         ("online", []) => crate::scan_links::online_lookup_allowed(path).map(|()| Vec::new()),
         _ => return None,
     })

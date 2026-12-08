@@ -144,6 +144,7 @@ pub mod mame_command;
 pub mod mame_execution;
 pub mod media_handoff;
 pub mod multidisc_launch;
+pub mod multidisc_saves;
 pub mod pc8801_disk_saves;
 pub mod save_disk;
 pub mod tosec_disk_launch;
@@ -550,7 +551,8 @@ pub use resource_grants::{
     LaunchResourceGrantError, LaunchResourceGrantSet, LaunchResourceLifetime, LaunchResourceRole,
 };
 pub use retroarch_command::{
-    RetroArchCommand, RetroArchCommandPlan, RetroArchCommandSelection, build_retroarch_command_plan,
+    RetroArchCommand, RetroArchCommandPlan, RetroArchCommandSelection,
+    build_retroarch_command_plan, build_retroarch_command_plan_with_grants,
 };
 pub use retroarch_resource_projection::{
     RetroArchBiosRequirement, RetroArchProjectionError, RetroArchProjectionReceipt,
@@ -704,6 +706,8 @@ pub mod dolphin_profile_composition;
 pub mod mesen_nes;
 /// Zipped NES cartridges for native Mesen: native or verified-header route.
 pub mod mesen_nes_zip;
+/// Which NES files the genuine Nestopia core can start (headerless dumps: none).
+pub mod nes_core_format;
 
 pub mod nkit_readiness;
 

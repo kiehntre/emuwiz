@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 
 use super::cheat_store::{CheatStore, GameKey, KIND_FREEZE, SavedCheat, real_dir};
 use super::native_export::{self, ExportRule};
+use super::{disc_key, pine, profiles};
 
 /// What Play will do with this game's cheats.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +189,110 @@ pub fn prepare(
     Ok(Some(play))
 }
 
+/// What PCSX2's Play will do with a PlayStation 2 disc's turned-on cheats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ps2PlayCheats {
+    /// `<store>/play/<SERIAL>_<CRC>.pnach`, holding exactly `included`: the
+    /// file the existing PCSX2 cheat launch takes, named as PCSX2 names
+    /// cheats for this disc, so the launch checks it against the game.
+    pub source: Option<PathBuf>,
+    pub included: Vec<SavedCheat>,
+    pub left_out: Vec<(SavedCheat, String)>,
+}
+
+impl Ps2PlayCheats {
+    pub fn summary(&self) -> String {
+        match (self.included.len(), self.left_out.len()) {
+            (0, 0) => "No cheats are on for this game.".into(),
+            (0, n) => format!("{n} cheat{} on, but none can be used in PCSX2.", s(n)),
+            (n, 0) => format!("Plays in PCSX2 with {n} cheat{} on.", s(n)),
+            (n, m) => format!(
+                "Plays in PCSX2 with {n} cheat{} on; {m} cannot be used.",
+                s(n)
+            ),
+        }
+    }
+}
+
+/// The cheat-store key of the PlayStation 2 disc `content`, only when some
+/// game with saved cheats has exactly its size: then the disc's identity
+/// is read (a bounded read, never a whole-disc hash). Any doubt is `None`.
+pub fn ps2_key_if_saved(store: &CheatStore, content: &Path) -> Option<GameKey> {
+    let size = fs::symlink_metadata(content)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.len())?;
+    if !store.game_sizes().is_ok_and(|sizes| sizes.contains(&size)) {
+        return None;
+    }
+    let disc = disc_key::identify(content, "ps2").ok()?;
+    GameKey::of_disc(content, &disc).ok()
+}
+
+/// The PlayStation 2 disc `content`'s turned-on cheats, as PCSX2 applies
+/// them in normal play: Cheat Finder keys a disc by its serial and
+/// executable CRC (never a whole-disc hash), and so does this. Writes the
+/// PNACH only when at least one cheat is used. `Ok(None)`: no cheat is on.
+pub fn prepare_ps2(
+    store: &CheatStore,
+    store_root: &Path,
+    content: &Path,
+) -> Result<Option<Ps2PlayCheats>, String> {
+    let disc = disc_key::identify(content, "ps2")?;
+    let key = GameKey::of_disc(content, &disc)?;
+    prepare_ps2_for(store, store_root, &key, &disc.canonical)
+}
+
+fn prepare_ps2_for(
+    store: &CheatStore,
+    store_root: &Path,
+    key: &GameKey,
+    canonical: &str,
+) -> Result<Option<Ps2PlayCheats>, String> {
+    let on: Vec<SavedCheat> = store.list(key)?.into_iter().filter(|c| c.enabled).collect();
+    if on.is_empty() {
+        return Ok(None);
+    }
+    let expected = pine::session::Expected::from_disc_key(canonical).ok_or(
+        "this disc has no PlayStation 2 serial and executable CRC, so PCSX2 cannot be told \
+         which game its cheats are for",
+    )?;
+    let mut play = Ps2PlayCheats {
+        source: None,
+        included: Vec::new(),
+        left_out: Vec::new(),
+    };
+    let mut lines = Vec::new();
+    for c in on {
+        if c.profile != profiles::PCSX2_PROFILE_ID {
+            play.left_out
+                .push((c, "it was made for another machine".into()));
+            continue;
+        }
+        match pine::pnach::to_pnach(&c) {
+            Ok(managed) => {
+                lines.extend(managed.patch_lines.iter().map(|l| l.as_str().to_owned()));
+                play.included.push(c);
+            }
+            Err(why) => play.left_out.push((c, why)),
+        }
+    }
+    if !play.included.is_empty() {
+        let mut text = String::from("gametitle=Cheats turned on in EmuWiz\n");
+        for line in lines {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        let name = format!(
+            "{}_{}.pnach",
+            expected.serial.to_ascii_uppercase(),
+            expected.crc.to_ascii_uppercase()
+        );
+        play.source = Some(write_play_file(store_root, &name, &text)?);
+    }
+    Ok(Some(play))
+}
+
 /// `<store>/play/<game sha256>.cht`, replaced whole (temp file, rename).
 fn write_source(
     store_root: &Path,
@@ -195,11 +300,16 @@ fn write_source(
     rule: &ExportRule,
     cheats: &[SavedCheat],
 ) -> Result<PathBuf, String> {
+    let text = native_export::render_cht_in(rule, cheats, native_export::Use::Play);
+    write_play_file(store_root, &format!("{}.cht", key.sha_hex()), &text)
+}
+
+/// `<store>/play/<name>`, replaced whole (temp file, rename).
+fn write_play_file(store_root: &Path, name: &str, text: &str) -> Result<PathBuf, String> {
     let dir = store_root.join("play");
     real_dir(&dir)?;
-    let target = dir.join(format!("{}.cht", key.sha_hex()));
-    let temp = dir.join(format!(".{}.cht.tmp-{}", key.sha_hex(), std::process::id()));
-    let text = native_export::render_cht_in(rule, cheats, native_export::Use::Play);
+    let target = dir.join(name);
+    let temp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
     let io = |e: std::io::Error| format!("the cheats for Play could not be written: {e}");
     let _ = fs::remove_file(&temp);
     let mut f = OpenOptions::new()

@@ -30,6 +30,7 @@ mod pokemon_gen1;
 mod pokemon_gen3;
 pub mod release;
 mod sonic3k;
+pub mod template;
 mod zelda_lttp;
 
 #[cfg(test)]
@@ -242,8 +243,15 @@ pub fn supported() -> Vec<FormatInfo> {
 pub enum OpenError {
     Unsupported,
     Blank,
-    Damaged { game: &'static str, reason: String },
+    Damaged {
+        game: &'static str,
+        reason: String,
+    },
     Ambiguous(Vec<&'static str>),
+    /// A built-in format recognises the save, so no user template is used.
+    BuiltIn(&'static str),
+    /// The user template cannot be used, or does not fit this save.
+    Template(String),
 }
 
 impl std::fmt::Display for OpenError {
@@ -269,6 +277,12 @@ impl std::fmt::Display for OpenError {
                  not guess.",
                 games.join("; ")
             ),
+            Self::BuiltIn(game) => write!(
+                f,
+                "EmuWiz has its own checked editor for {game}, which knows that game's checks, so \
+                 it is used instead of a user template."
+            ),
+            Self::Template(why) => write!(f, "The template cannot open this save: {why}."),
         }
     }
 }
@@ -378,10 +392,29 @@ fn seen_in(unseen: &[&str], id: &str) -> bool {
     })
 }
 
+/// What reads and writes an opened save.
+#[derive(Clone)]
+enum Format {
+    BuiltIn(&'static dyn SaveFormat),
+    /// A person's template, checked when the save was opened.
+    User(std::sync::Arc<template::Compiled>),
+}
+
+impl Format {
+    fn get(&self) -> &dyn SaveFormat {
+        match self {
+            Self::BuiltIn(format) => *format,
+            Self::User(template) => template.as_ref(),
+        }
+    }
+}
+
 /// An opened save: the original bytes, and the edited copy.
 #[derive(Clone)]
 pub struct SaveDocument {
-    format: &'static dyn SaveFormat,
+    format: Format,
+    /// A user template the person has accepted as it is now.
+    accepted: bool,
     original: Vec<u8>,
     working: Vec<u8>,
     /// Bytes were typed in directly, which no field's evidence covers.
@@ -395,7 +428,8 @@ pub struct SaveDocument {
 impl std::fmt::Debug for SaveDocument {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SaveDocument")
-            .field("format", &self.format.info().id)
+            .field("format", &self.format.get().info().id)
+            .field("template", &self.template_digest())
             .field("bytes", &self.original.len())
             .finish_non_exhaustive()
     }
@@ -440,7 +474,8 @@ impl SaveDocument {
             route: Route::Save,
         });
         Ok(Self {
-            format,
+            format: Format::BuiltIn(format),
+            accepted: false,
             working: bytes.clone(),
             raw: false,
             original: bytes,
@@ -449,13 +484,66 @@ impl SaveDocument {
         })
     }
 
+    /// Opens a save with a user template the person chose. Refused when a
+    /// built-in format recognises the save, or the template does not fit it.
+    /// `accepted`: the person accepted this template as it is now
+    /// ([`template::store::TemplateStore::accepted`]); until then the values
+    /// are shown, never edited.
+    pub fn open_with_template(
+        bytes: Vec<u8>,
+        template: &template::Template,
+        accepted: bool,
+    ) -> Result<Self, OpenError> {
+        match Self::open(bytes.clone()) {
+            Err(OpenError::Blank) => return Err(OpenError::Blank),
+            Ok(document) => return Err(OpenError::BuiltIn(document.info().game)),
+            Err(OpenError::Damaged { game, .. }) => return Err(OpenError::BuiltIn(game)),
+            Err(OpenError::Ambiguous(games)) => {
+                return Err(OpenError::BuiltIn(
+                    games.first().copied().unwrap_or("a game"),
+                ));
+            }
+            Err(OpenError::Unsupported | OpenError::BuiltIn(_) | OpenError::Template(_)) => {}
+        }
+        let compiled =
+            template::Compiled::new(template).map_err(|error| OpenError::Template(error.0))?;
+        compiled
+            .template
+            .fits(&bytes)
+            .map_err(OpenError::Template)?;
+        Ok(Self {
+            format: Format::User(std::sync::Arc::new(compiled)),
+            accepted,
+            working: bytes.clone(),
+            raw: false,
+            original: bytes,
+            needs_repair: None,
+            identified: None,
+        })
+    }
+
+    /// The user template this save was opened with, if any.
+    pub fn user_template(&self) -> Option<&template::Template> {
+        match &self.format {
+            Format::User(compiled) => Some(&compiled.template),
+            Format::BuiltIn(_) => None,
+        }
+    }
+
+    fn template_digest(&self) -> Option<&str> {
+        match &self.format {
+            Format::User(compiled) => Some(&compiled.digest),
+            Format::BuiltIn(_) => None,
+        }
+    }
+
     pub fn info(&self) -> FormatInfo {
-        self.format.info()
+        self.format.get().info()
     }
 
     /// The releases of this game EmuWiz knows of.
     pub fn releases(&self) -> &'static [Release] {
-        self.format.releases()
+        self.format.get().releases()
     }
 
     /// The save says itself which release wrote it, so there is no choice.
@@ -476,6 +564,11 @@ impl SaveDocument {
     /// Records which release wrote the save. Whether it may be edited is
     /// still decided by [`Self::standing`]. Not while there are changes.
     pub fn identify(&mut self, identified: Option<Identified>) -> Result<(), EditError> {
+        if self.user_template().is_some() {
+            return Err(EditError::NotEditable(
+                "a user template has no releases to choose from".into(),
+            ));
+        }
         if self.is_changed() {
             return Err(EditError::NotEditable(
                 "discard your changes before choosing another release".into(),
@@ -502,8 +595,49 @@ impl SaveDocument {
 
     /// Whether this save may be changed, and why.
     pub fn standing(&self) -> Standing {
+        if let Some(template) = self.user_template() {
+            let name = &template.name;
+            // The template's checksums are checked on this very save before
+            // it may write: one that does not match means the description,
+            // not the save, is probably wrong.
+            let wrong: Vec<String> = self
+                .format
+                .get()
+                .checksums(&self.original)
+                .into_iter()
+                .filter(|sum| !sum.ok())
+                .map(|sum| sum.name)
+                .collect();
+            if !wrong.is_empty() {
+                return Standing {
+                    can_edit: false,
+                    values_known: true,
+                    text: format!(
+                        "The checksum “{}” that “{name}” describes does not match this save, so \
+                         the description is probably wrong for it. EmuWiz will not write with \
+                         this template; check it against your copies in the editor creator.",
+                        wrong.join("”, “")
+                    ),
+                };
+            }
+            return Standing {
+                can_edit: self.accepted,
+                values_known: true,
+                text: if self.accepted {
+                    format!(
+                        "User-defined template “{name}”, accepted by you. EmuWiz has not \
+                         verified it: only the values it names can change."
+                    )
+                } else {
+                    format!(
+                        "User-defined template “{name}”: accept it before editing. EmuWiz has \
+                         not verified it."
+                    )
+                },
+            };
+        }
         release::standing(self.releases(), self.identified(), |release| {
-            self.format.fits(&self.original, release)
+            self.format.get().fits(&self.original, release)
         })
     }
 
@@ -514,6 +648,10 @@ impl SaveDocument {
     }
 
     pub fn release_untried(&self) -> bool {
+        // A user template has no release; it was accepted as a whole instead.
+        if self.user_template().is_some() {
+            return false;
+        }
         self.identified
             .as_ref()
             .is_none_or(|known| known.release.support != release::Support::Verified)
@@ -521,7 +659,7 @@ impl SaveDocument {
 
     /// What was not tested of edits of this field, if anything.
     pub fn gap(&self, id: &str) -> Option<Gap> {
-        gap(self.format, id)
+        gap(self.format.get(), id)
     }
 
     fn editable(&self) -> Result<(), EditError> {
@@ -546,7 +684,7 @@ impl SaveDocument {
 
     /// Exported as a copy only, never written back over the original.
     pub fn export_only(&self) -> bool {
-        self.format.shared_container()
+        self.format.get().shared_container()
     }
 
     /// Named values of the edited copy (none while a repair is needed).
@@ -554,11 +692,11 @@ impl SaveDocument {
         if self.needs_repair.is_some() {
             return Vec::new();
         }
-        self.format.fields(&self.working)
+        self.format.get().fields(&self.working)
     }
 
     pub fn checksums(&self) -> Vec<Checksum> {
-        self.format.checksums(&self.working)
+        self.format.get().checksums(&self.working)
     }
 
     pub fn is_changed(&self) -> bool {
@@ -568,7 +706,7 @@ impl SaveDocument {
     pub fn discard_changes(&mut self) {
         self.working.clone_from(&self.original);
         self.raw = false;
-        if let Probe::Damaged { reason, .. } = self.format.probe(&self.original) {
+        if let Probe::Damaged { reason, .. } = self.format.get().probe(&self.original) {
             self.needs_repair = Some(reason);
         }
     }
@@ -576,7 +714,7 @@ impl SaveDocument {
     /// Recomputes the documented checksums of the edited copy.
     pub fn repair_checksums(&mut self) -> Result<(), EditError> {
         let mut next = self.working.clone();
-        self.format.repair(&self.original, &mut next);
+        self.format.get().repair(&self.original, &mut next);
         self.accept(next)?;
         self.needs_repair = None;
         Ok(())
@@ -621,10 +759,11 @@ impl SaveDocument {
             return Ok(());
         }
         let mut next = self.working.clone();
-        self.format.write(&mut next, id, value)?;
-        self.format.repair(&self.original, &mut next);
+        self.format.get().write(&mut next, id, value)?;
+        self.format.get().repair(&self.original, &mut next);
         let stored = self
             .format
+            .get()
             .fields(&next)
             .into_iter()
             .find(|field| field.id == id)
@@ -638,7 +777,19 @@ impl SaveDocument {
     }
 
     /// Changes one byte, then recomputes checksums and re-checks the save.
+    ///
+    /// Refused for a save opened with a user template: a raw byte could flip
+    /// bits a value does not own, go past its limits or write an invalid
+    /// digit, and still pass the template's checks. Its values are changed
+    /// through [`Self::set`] only.
     pub fn set_byte(&mut self, offset: usize, value: u8) -> Result<(), EditError> {
+        if matches!(self.format, Format::User(_)) {
+            return Err(EditError::NotEditable(
+                "a save opened with your own template is changed through its named values \
+                 only, not byte by byte"
+                    .into(),
+            ));
+        }
         if self.needs_repair.is_some() {
             return Err(EditError::InvalidResult(
                 "repair the checksums first".into(),
@@ -646,7 +797,7 @@ impl SaveDocument {
         }
         let mut next = self.working.clone();
         *next.get_mut(offset).ok_or(EditError::OutsideEditableArea)? = value;
-        self.format.repair(&self.original, &mut next);
+        self.format.get().repair(&self.original, &mut next);
         self.accept(next)?;
         self.raw = true;
         Ok(())
@@ -664,7 +815,7 @@ impl SaveDocument {
         if next.len() != self.original.len() {
             return Err(EditError::InvalidResult("the size changed".into()));
         }
-        let editable = self.format.editable(&self.original);
+        let editable = self.format.get().editable(&self.original);
         let outside = diff::ranges(&self.original, next).iter().any(|changed| {
             !editable
                 .iter()
@@ -673,14 +824,29 @@ impl SaveDocument {
         if outside {
             return Err(EditError::OutsideEditableArea);
         }
-        match self.format.probe(next) {
+        if let Format::User(compiled) = &self.format {
+            let after = compiled.checksums(next);
+            if after.iter().any(|sum| !sum.ok()) {
+                return Err(EditError::InvalidResult(
+                    "a checksum the template describes would be wrong".into(),
+                ));
+            }
+            // An edit may not change which save slots are in use.
+            let names = |sums: Vec<Checksum>| sums.into_iter().map(|s| s.name).collect::<Vec<_>>();
+            if names(after) != names(compiled.checksums(&self.original)) {
+                return Err(EditError::InvalidResult(
+                    "the edit would change which save slots are in use".into(),
+                ));
+            }
+        }
+        match self.format.get().probe(next) {
             Probe::Valid => {
                 let names = |save: &[u8]| {
-                    let sums = self.format.checksums(save).into_iter();
+                    let sums = self.format.get().checksums(save).into_iter();
                     sums.map(|sum| sum.name).collect::<Vec<_>>()
                 };
                 if names(&self.original) != names(next)
-                    || !self.format.same_layout(&self.original, next)
+                    || !self.format.get().same_layout(&self.original, next)
                 {
                     return Err(EditError::InvalidResult(
                         "the game would load a different save file or slot".into(),
@@ -701,9 +867,19 @@ impl SaveDocument {
             return Err(EditError::InvalidResult("nothing has been changed".into()));
         }
         self.check(&self.working)?;
-        // No other supported game may claim the result either.
-        if let Err(error) = Self::open(self.working.clone()) {
-            return Err(EditError::InvalidResult(error.to_string()));
+        match (&self.format, Self::open(self.working.clone())) {
+            // No other supported game may claim the result either.
+            (Format::BuiltIn(_), Err(error)) => {
+                return Err(EditError::InvalidResult(error.to_string()));
+            }
+            (Format::BuiltIn(_), Ok(_)) => {}
+            // Nor may any built-in game claim what a template wrote.
+            (Format::User(_), Err(OpenError::Unsupported | OpenError::Blank)) => {}
+            (Format::User(_), _) => {
+                return Err(EditError::InvalidResult(
+                    "an EmuWiz built-in format would now recognise the save".into(),
+                ));
+            }
         }
         Ok(&self.working)
     }
@@ -715,15 +891,25 @@ impl SaveDocument {
         }
         // A damaged original is compared as it reads once repaired.
         let mut base = self.original.clone();
-        if !matches!(self.format.probe(&base), Probe::Valid) {
-            self.format.repair(&self.original, &mut base);
+        if !matches!(self.format.get().probe(&base), Probe::Valid) {
+            self.format.get().repair(&self.original, &mut base);
         }
-        let mut changes = match self.format.probe(&base) {
-            Probe::Valid => field_changes(self.format, &self.format.fields(&base), &self.fields()),
+        let mut changes = match self.format.get().probe(&base) {
+            Probe::Valid => field_changes(
+                self.format.get(),
+                &self.format.get().fields(&base),
+                &self.fields(),
+            ),
             _ => Vec::new(),
         };
-        let after = self.format.checksums(&self.working);
-        for (old, new) in self.format.checksums(&self.original).iter().zip(&after) {
+        let after = self.format.get().checksums(&self.working);
+        for (old, new) in self
+            .format
+            .get()
+            .checksums(&self.original)
+            .iter()
+            .zip(&after)
+        {
             if old.stored != new.stored {
                 changes.push(Change {
                     group: "Checksums".into(),
@@ -751,10 +937,10 @@ impl SaveDocument {
 
 /// One named value that differs between two saves of the same game.
 pub fn compare_fields(left: &SaveDocument, right: &SaveDocument) -> Option<Vec<Change>> {
-    if left.info().id != right.info().id {
+    if left.info().id != right.info().id || left.template_digest() != right.template_digest() {
         return None;
     }
-    let mut changes = field_changes(left.format, &left.fields(), &right.fields());
+    let mut changes = field_changes(left.format.get(), &left.fields(), &right.fields());
     // Nothing is edited here.
     changes.iter_mut().for_each(|change| change.gap = None);
     Some(changes)

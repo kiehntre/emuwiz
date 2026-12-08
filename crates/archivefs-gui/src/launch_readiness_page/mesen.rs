@@ -7,12 +7,15 @@
 //! FDS BIOS are read again, and Core's `preflight_mesen_launch` re-verifies
 //! the content and its identity immediately before spawning.
 //!
-//! Isolation, stated plainly: Mesen runs with the person's own Mesen profile
-//! (the one Mesen itself would pick), with `--doNotSaveSettings` and with
-//! overwriting the original ROM and automatic patches switched off. EmuWiz
-//! never writes that profile. Mesen itself can still write into it (it
-//! extracts its libraries there on start, and keeps save data and battery
-//! files there); that is not prevented or proven absent.
+//! Isolation: Mesen runs in a private, disposable session (Core's shared
+//! launch sandbox, as for Amiberry, Atari800, Caprice32 and Hatari): scratch
+//! `HOME`/`XDG_*`, a private copy of the game, a reviewed copy of the
+//! person's settings and Firmware folder as its home, a short private
+//! `TMPDIR`. The person's profile and the original game are only read. The
+//! session's settings point Mesen's save and save-state folders at a
+//! persistent folder per game (Core), so progress stays between launches;
+//! whatever else Mesen writes is discarded when it exits.
+//! Stop ends the Mesen EmuWiz started through its owned process handle.
 use super::*;
 use archivefs_core::launch::mesen_nes_zip::{
     MESEN_NES_NO_VERIFIED_DATA, MesenNesCatalogueEvidence, mesen_nes_catalogue_evidence,
@@ -29,10 +32,17 @@ use archivefs_core::patch_manager::{
     MesenProfileDiscoveryRoots, discover_mesen_profiles, resolve_mesen_native_launch_binding,
 };
 use std::sync::mpsc::{Receiver, TryRecvError};
+
+#[cfg(test)]
+thread_local! {
+    /// Tests start Mesen sessions under a private sandbox root of their own.
+    pub(super) static TEST_SANDBOX: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
 use std::sync::{Mutex, OnceLock};
 
 /// Shown wherever Mesen Play is offered.
-pub(crate) const LIMITATION: &str = "Mesen 2 starts with your own Mesen profile, without saving settings, with original-ROM overwriting and automatic patches off. EmuWiz never writes that profile, but Mesen itself keeps its libraries and save data there. Its version is the one the program file states about itself, not proof it is genuine. EmuWiz cannot confirm the game runs.";
+pub(crate) const LIMITATION: &str = "Mesen 2 plays a private copy of this game in a temporary session, with a copy of your Mesen settings and Firmware folder. The game's battery saves and save states are kept by EmuWiz for this game and come back next time; screenshots and other files are discarded when Mesen closes. Your original game file and your Mesen profile are never changed. Its version is the one the program file states about itself, not proof it is genuine. EmuWiz cannot confirm the game runs.";
 
 #[derive(Clone)]
 pub(crate) struct Request {
@@ -155,7 +165,22 @@ impl Request {
                 platform_id: "NES".into(),
                 game_key: request.expected_game_key.clone(),
             });
-        preflight_and_launch_mesen(&request, &roots, &identity, catalogue).map_err(|error| {
+        #[cfg(test)]
+        let sandbox = TEST_SANDBOX.with(|root| root.borrow().clone());
+        #[cfg(not(test))]
+        let sandbox: Option<PathBuf> = None;
+        let launched = match sandbox {
+            Some(root) => archivefs_core::launch::mesen_execution::launch_mesen_with(
+                &request,
+                &roots,
+                &identity,
+                catalogue,
+                || archivefs_core::launch::safe_launch_sandbox::SandboxManager::open(&root),
+                &root.join("mesen-saves"),
+            ),
+            None => preflight_and_launch_mesen(&request, &roots, &identity, catalogue),
+        };
+        launched.map_err(|error| {
             if error.detail == MESEN_NES_NO_VERIFIED_DATA {
                 error.detail
             } else {
@@ -394,25 +419,92 @@ pub(super) fn show_offer(
     }
 }
 
-pub(super) fn show_running(ui: &mut egui::Ui, process: &LaunchedMesenProcess) {
+pub(super) fn show_running(ui: &mut egui::Ui, process: &mut LaunchedMesenProcess) {
     ui.small(format!("Mesen running · PID {}", process.pid));
     ui.small("Starting the process does not prove the game ran.");
-}
-
-pub(super) fn show_exited(ui: &mut egui::Ui, process: &mut LaunchedMesenProcess) {
-    if let Some(report) = process.poll() {
-        ui.label(super::exit_line("Mesen", report));
+    match process.stop_outcome() {
+        None => {
+            if ui
+                .button("Stop Mesen")
+                .on_hover_text("Ends Mesen at once. Saves the game has already written are kept; anything since then, like an unsaved battery save, may be lost. Closing Mesen from its own window keeps everything.")
+                .clicked()
+            {
+                process.request_stop();
+                ui.ctx().request_repaint();
+            }
+        }
+        Some(outcome) => {
+            ui.small(stop_message(outcome));
+        }
     }
 }
 
-pub(super) fn exit_failure(
-    report: &archivefs_core::launch::process_spawn::ProcessExitReport,
-) -> Option<String> {
+impl StandaloneLaunchState {
+    /// Blue disables the launch panel while a launch is active, so a running
+    /// Mesen's Stop is drawn here too, independent of readiness or the
+    /// selected game (as Cemu's lifecycle is).
+    pub(crate) fn show_mesen_lifecycle(&mut self, ui: &mut egui::Ui) {
+        if let Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Mesen(process)))) =
+            self.tracked.as_mut()
+        {
+            show_running(ui, process);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn track_test_mesen(&mut self, path: PathBuf, process: LaunchedMesenProcess) {
+        self.tracked = Some((
+            path,
+            "mesen".into(),
+            StandaloneLaunchStage::Running(StandaloneProcess::Mesen(process)),
+        ));
+    }
+}
+
+fn stop_message(
+    outcome: archivefs_core::launch::process_spawn::GracefulStopOutcome,
+) -> &'static str {
+    use archivefs_core::launch::process_spawn::GracefulStopOutcome as Outcome;
+    match outcome {
+        Outcome::AlreadyExited | Outcome::ExitedAfterRequest => "Mesen stopped.",
+        Outcome::StillRunning { .. } => "Stop requested; waiting for Mesen to close.",
+        Outcome::Refused(_) => {
+            "Stop did not reach Mesen. Close Mesen from its own window; EmuWiz keeps watching."
+        }
+    }
+}
+
+/// Mesen ended because Stop was pressed (its exit is the termination
+/// signal), not because it failed.
+fn stopped_by_request(process: &LaunchedMesenProcess) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    process.stop_outcome().is_some()
+        && process.exit_report().is_some_and(
+            |report| matches!(&report.status, Ok(status) if status.signal() == Some(libc::SIGTERM)),
+        )
+}
+
+pub(super) fn show_exited(ui: &mut egui::Ui, process: &mut LaunchedMesenProcess) {
+    let stopped = stopped_by_request(process);
+    if let Some(report) = process.poll() {
+        if stopped {
+            ui.label(
+                "Mesen stopped (Stop was pressed). Your game and Mesen profile are unchanged.",
+            );
+        } else {
+            ui.label(super::exit_line("Mesen", report));
+        }
+    }
+}
+
+pub(super) fn exit_failure(process: &LaunchedMesenProcess) -> Option<String> {
+    let report = process.exit_report()?;
     match &report.status {
         Ok(status) if status.success() => None,
+        _ if stopped_by_request(process) => None,
         _ => Some(super::exit_line("Mesen", report)),
     }
 }
 
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;

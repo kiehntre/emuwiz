@@ -305,9 +305,17 @@ pub fn preflight_fsuae_launch(
             "selected media changed immediately before spawn",
         ));
     }
+    let mut arguments = command.arguments;
+    // APOLLO picture style: options after the configuration argument
+    // override it for this run only; the person's FS-UAE file is untouched.
+    arguments.extend(apollo_display_arguments(
+        &request.expected_platform_id,
+        &request.expected_game_key,
+        &command.executable,
+    ));
     Ok(PreparedProcessCommand {
         executable: command.executable,
-        arguments: command.arguments,
+        arguments,
         working_directory: command.working_directory,
     })
 }
@@ -346,6 +354,23 @@ fn protect_linked_media(
         .arguments
         .push(FSUAE_KEEP_FLOPPY_IMAGES_UNWRITTEN.into());
     Ok(())
+}
+
+/// The remembered APOLLO picture style for this game, if any. Unit tests
+/// never read the person's settings file.
+pub(crate) fn apollo_display_arguments(
+    platform_id: &str,
+    game_key: &str,
+    executable: &Path,
+) -> Vec<std::ffi::OsString> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    crate::apollo::fsuae::fsuae_default_launch_display_arguments(
+        platform_id,
+        Some(game_key).filter(|key| !key.is_empty()),
+        executable,
+    )
 }
 
 pub fn spawn_fsuae(command: &PreparedProcessCommand) -> std::io::Result<WatchedProcess> {

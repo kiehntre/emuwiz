@@ -1189,3 +1189,32 @@ fn a_game_below_a_folder_link_launches_and_its_real_file_is_unchanged() {
     let offered = CapturedFileIdentity::capture(&std::fs::symlink_metadata(&link).unwrap());
     assert!(verify_selected_atr(&link, &fixture.key, &offered).is_err());
 }
+
+#[test]
+fn a_double_sided_double_density_atr_that_planning_accepts_also_launches() {
+    // 1440 sectors of 256 bytes (XF551): the largest floppy planning accepts,
+    // 368,656 bytes with its header. Play must not refuse it at click time.
+    let mut bytes = vec![0x22; 1440 * 256 + 16];
+    bytes[..16].fill(0);
+    bytes[..2].copy_from_slice(&[0x96, 0x02]);
+    bytes[2..4].copy_from_slice(&((1440u32 * 256 / 16) as u16).to_le_bytes());
+    bytes[4..6].copy_from_slice(&256u16.to_le_bytes());
+    assert_eq!(bytes.len(), 368_656);
+    let mut fixture = Fixture::new();
+    std::fs::write(&fixture.game, &bytes).unwrap();
+    fixture.key = hex(&Sha256::digest(&bytes));
+    let before = fixture.originals();
+    let mut launched = fixture.launch().unwrap();
+    assert_eq!(wait(&mut launched), Some(0));
+    wait_for_outcome(&launched, |outcome| *outcome == CleanupOutcome::Removed);
+    assert_eq!(fixture.originals(), before);
+    // One byte more than that envelope is still refused before hashing.
+    let mut over = bytes;
+    over.push(0x22);
+    std::fs::write(&fixture.game, &over).unwrap();
+    fixture.key = hex(&Sha256::digest(&over));
+    assert!(matches!(
+        fixture.launch(),
+        Err(Atari800LaunchRefusal::Game(_))
+    ));
+}

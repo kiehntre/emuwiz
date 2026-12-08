@@ -257,8 +257,56 @@ fn is_adf(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("adf"))
 }
 
+/// Amiberry's own folder for profiles saved from its window
+/// (`~/Amiberry/Configurations`) and the ROMs folder beside it.
+const SAVED_PROFILES_FOLDER: &str = "Configurations";
+const SAVED_ROMS_FOLDER: &str = "ROMs";
+
+/// The Kickstart a profile names. A profile saved from Amiberry 8.5's own
+/// window names it by file name alone (`kickstart_rom_file=kick34005.A500`),
+/// which Amiberry looks up in its ROMs folder; that was refused as "not an
+/// absolute path" (#753 acceptance at 151ae17a, amiberry-3). Only such a
+/// profile, in `<folder>/Configurations`, has a bare name read as
+/// `<folder>/ROMs/<name>`; anything else still needs an absolute path.
+fn kickstart_path(
+    settings: &BTreeMap<String, String>,
+    profile: &Path,
+) -> Result<PathBuf, AmiberryAdfRefusal> {
+    let raw = settings
+        .get("kickstart_rom_file")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let bare = !raw.is_empty()
+        && !matches!(raw, "." | "..")
+        && !raw.contains(['/', '"', '\\', ',', '$', '%', '~', ':', '\0'])
+        && !raw.chars().any(char::is_control);
+    let roms = profile
+        .parent()
+        .filter(|folder| {
+            folder
+                .file_name()
+                .is_some_and(|name| name == SAVED_PROFILES_FOLDER)
+        })
+        .and_then(Path::parent)
+        .map(|root| root.join(SAVED_ROMS_FOLDER));
+    match roms {
+        Some(roms) if bare => {
+            let path = roms.join(raw);
+            // The path goes into the scratch configuration as a literal.
+            let mut literal = BTreeMap::new();
+            literal.insert(
+                "kickstart_rom_file".to_owned(),
+                path.to_string_lossy().into_owned(),
+            );
+            exact_path(&literal, "kickstart_rom_file").map_err(AmiberryAdfRefusal::Profile)
+        }
+        _ => exact_path(settings, "kickstart_rom_file").map_err(AmiberryAdfRefusal::Profile),
+    }
+}
+
 fn kickstart(
     settings: &BTreeMap<String, String>,
+    profile: &Path,
 ) -> Result<AmiberryKickstartEvidence, AmiberryAdfRefusal> {
     if settings
         .get("kickstart_rom_file")
@@ -268,7 +316,7 @@ fn kickstart(
             AmigaKickstartState::NotConfigured,
         ));
     }
-    let path = exact_path(settings, "kickstart_rom_file").map_err(AmiberryAdfRefusal::Profile)?;
+    let path = kickstart_path(settings, profile)?;
     let bound = match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(AmiberryAdfRefusal::KickstartNotReady(
@@ -402,8 +450,19 @@ fn review_for_key(
             "Your Amiberry profile already puts other media in {slot}. Choose a profile with no disks, or one whose floppy0 is this game; EmuWiz does not change media slots."
         )));
     }
-    let seed = carried_settings(&settings)?;
-    let kickstart = kickstart(&settings)?;
+    let mut seed = carried_settings(&settings)?;
+    let kickstart = kickstart(&settings, profile)?;
+    // The scratch session names the Kickstart by the path that was checked,
+    // not by a name only Amiberry's own ROMs folder resolves.
+    let named_by_file_name = settings
+        .get("kickstart_rom_file")
+        .is_some_and(|raw| !Path::new(raw).is_absolute());
+    if named_by_file_name && let Some(path) = &kickstart.path {
+        seed.insert(
+            "kickstart_rom_file".to_owned(),
+            path.to_string_lossy().into_owned(),
+        );
+    }
     let request = AmiberryLaunchRequest {
         executable: exe.path,
         profile: config.path,
@@ -1157,7 +1216,7 @@ pub(crate) fn launch_for_key(
             arguments,
             working_directory: None,
         },
-        environment,
+        &environment,
     )?;
     // The sandbox revalidates the seed source until spawn; only now is the
     // private seed folder no longer needed.

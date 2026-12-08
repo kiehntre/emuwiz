@@ -1351,19 +1351,26 @@ impl PreparedSandbox {
         self,
         command: PreparedProcessCommand,
     ) -> Result<SandboxedProcess, SafeLaunchSandboxError> {
-        self.spawn_with_environment(command, Vec::new())
+        self.spawn_with_environment(command, &[])
     }
 
-    /// [`Self::spawn`] with variables the launcher program itself needs
-    /// beside the private ones (a Flatpak's `FLATPAK_USER_DIR`, which
-    /// `flatpak` needs because `HOME` and `XDG_DATA_HOME` are the
-    /// workspace). A name the sandbox sets itself is refused: the private
-    /// home and folders can never be replaced this way.
+    /// [`Self::spawn`], with `extra` set on the child after the sandbox's own
+    /// environment (an adapter's private `TMPDIR`, a preloaded system
+    /// library). The private `HOME` and `XDG_*` folders cannot be replaced.
     pub fn spawn_with_environment(
         mut self,
         mut command: PreparedProcessCommand,
-        launcher_environment: Vec<(OsString, OsString)>,
+        extra: &[(OsString, OsString)],
     ) -> Result<SandboxedProcess, SafeLaunchSandboxError> {
+        if extra.iter().any(|(key, _)| {
+            ISOLATING_VARIABLES
+                .iter()
+                .any(|isolating| key.as_os_str() == OsStr::new(isolating))
+        }) {
+            return Err(SafeLaunchSandboxError::ConfigIsolationFailed {
+                reason: "the private HOME and XDG folders cannot be replaced",
+            });
+        }
         self.revalidate()?;
         let config = self.config_arguments();
         // The validated scratch config is the only way a config-referenced
@@ -1430,15 +1437,7 @@ impl PreparedSandbox {
         }
         command.working_directory = Some(self.workspace_path().to_owned());
         let mut environment = self.environment();
-        for (name, value) in launcher_environment {
-            if PRIVATE_ENVIRONMENT
-                .iter()
-                .any(|(private, _)| name.as_os_str() == OsStr::new(private))
-            {
-                return Err(policy("launcher environment replaces a private folder"));
-            }
-            environment.push((name, value));
-        }
+        environment.extend(extra.iter().cloned());
         let inherited_lease = self
             .workspace
             .as_ref()
@@ -1518,6 +1517,16 @@ impl Drop for PreparedSandbox {
         }
     }
 }
+
+/// What [`PreparedSandbox::spawn_with_environment`] never lets an adapter
+/// replace.
+const ISOLATING_VARIABLES: [&str; 5] = [
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanupOutcome {

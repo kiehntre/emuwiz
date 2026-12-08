@@ -335,14 +335,12 @@ impl IdentityUnknownReason {
                  warning; when nothing is listed, no installed emulator can try it. Your choice \
                  does not identify the game or count as catalogue (DAT) verification.", a_system = archivefs_core::platform::with_article(system)),
             Self::FolderOnlyNoRoute(system) => format!(
-                "EmuWiz only knows this is {a_system} game from the folder it is in: the file \
-                 matches no catalogue entry, and this file format is shared with other systems. \
-                 No emulator installed here can try {system} games that are not identified, so \
-                 no try is offered and nothing was started. An emulator that plays other \
-                 {system} games here may start only files a catalogue confirms; a RetroArch \
-                 core for {system} can try this one. If the file is damaged or is not \
-                 {a_system} game, no emulator will start it. This is not caused by missing DAT \
-                 verification of a working game: EmuWiz cannot tell what this file is.",
+                "EmuWiz only knows this is {a_system} game from the folder it is in: no \
+                 catalogue confirms this file, and files of this type are also used by other \
+                 systems. The emulators installed here start only {system} games a catalogue \
+                 confirms, so nothing was started. A RetroArch core for {system} can try games \
+                 that are not confirmed. If the file is damaged or is not {a_system} game, no \
+                 emulator will start it. If you know which game this is, use Review identity.",
                 a_system = archivefs_core::platform::with_article(system)
             ),
             Self::ChangedSinceVerified(system) => format!(
@@ -1457,6 +1455,31 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
             "More than one safe emulator choice is available; choose one explicitly.",
         ));
     }
+    // A RetroArch route that is ready but whose launch request was refused:
+    // the player is told RetroArch's own reason, never that some other
+    // emulator is not installed.
+    if let Some(refusal) = plan
+        .candidates
+        .iter()
+        .filter(preferred)
+        .filter(|candidate| {
+            matches!(candidate.target, LaunchTarget::RetroArchCore { .. })
+                && candidate.retroarch_play_eligible()
+        })
+        .find_map(|candidate| {
+            retroarch_launch_request_checked(plan, candidate, retroarch.as_ref()).err()
+        })
+    {
+        return GamerPlayAction::BlockedTyped(if refusal.installation_problem() {
+            GamerBlocker::for_emulator(
+                GamerBlockerKind::EmulatorSetupIncomplete,
+                "RetroArch",
+                refusal.message(),
+            )
+        } else {
+            GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, refusal.message())
+        });
+    }
     let mut blocker = gamer_blocker_for_plan(plan, *retroarch_scanned, *standalone_scans_complete);
     // The generic plan blocker only says "ineligible". When the shared
     // resolver refused DuckStation, Gamer shows the resolver's own reason and
@@ -2100,7 +2123,7 @@ impl StandaloneLaunchState {
                 process.exit_report().and_then(snes9x::exit_failure)
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Mesen(process)))) => {
-                process.exit_report().and_then(mesen::exit_failure)
+                mesen::exit_failure(process)
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::SameBoy(process)))) => {
                 process.exit_report().and_then(sameboy::exit_failure)
@@ -2897,10 +2920,107 @@ pub(crate) struct RetroArchLaunchState {
     /// dialog result.
     #[cfg(test)]
     pub(crate) pending_cheat_file: Option<PathBuf>,
+    /// The game key and start time of the run being tracked, so the save
+    /// states it writes can be recorded when it ends.
+    run_note: Option<(String, u64)>,
+    /// Records an ended run's save states; `None` is EmuWiz's own record
+    /// folder (and, in tests, nothing).
+    state_recorder: Option<StateRecorder>,
+}
+
+/// Hands an ended run to the one worker that records its save states
+/// (review of #780: never a new thread per run). Runs are recorded one at a
+/// time, in order; at most [`MAX_WAITING_RUNS`] wait, and a run that does not
+/// fit is left unrecorded (its states are then simply Unknown, as when
+/// nothing was recorded). The worker ends with the program.
+#[cfg(not(test))]
+fn record_states_of(
+    run: archivefs_core::save_library::state_origin::RetroArchRun,
+    profile: archivefs_core::emulator_environment::retroarch::ProfileRef,
+) {
+    use archivefs_core::emulator_environment::retroarch::ProfileRef;
+    use archivefs_core::save_library::state_origin::{self, RetroArchRun};
+    use std::sync::{OnceLock, mpsc};
+    const MAX_WAITING_RUNS: usize = 8;
+    static WORKER: OnceLock<Option<mpsc::SyncSender<(RetroArchRun, ProfileRef)>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (send, receive) = mpsc::sync_channel::<(RetroArchRun, ProfileRef)>(MAX_WAITING_RUNS);
+        std::thread::Builder::new()
+            .name("state-origin-recorder".into())
+            .spawn(move || {
+                for (run, profile) in receive {
+                    if let (Ok(root), Ok(folder)) = (
+                        state_origin::default_record_root(),
+                        state_origin::retroarch_state_folder(profile),
+                    ) {
+                        let _ =
+                            state_origin::record_retroarch_run(&root, &run, &folder, unix_now());
+                    }
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    if let Some(worker) = worker {
+        let _ = worker.try_send((run, profile));
+    }
+}
+
+/// Called once with each ended RetroArch run EmuWiz launched.
+pub(crate) type StateRecorder =
+    std::sync::Arc<dyn Fn(archivefs_core::save_library::state_origin::RetroArchRun) + Send + Sync>;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl RetroArchLaunchState {
+    /// The run that just ended: the build, core and game that made any save
+    /// state it wrote are recorded (off this thread), so those states can be
+    /// restored as Verified later. Never fails the launch; with nothing
+    /// recorded a state is simply Unknown.
+    fn record_run(
+        &mut self,
+        facts: &archivefs_core::launch::execution::LaunchCommandFacts,
+        cheats: bool,
+    ) {
+        let Some((game_key, launched)) = self.run_note.take() else {
+            return;
+        };
+        // For a Flatpak launch the program EmuWiz started is `flatpak`, not
+        // RetroArch, so there is no RetroArch build to fingerprint: nothing
+        // is recorded and the states it wrote stay Unknown, never Verified
+        // against the wrong program.
+        if facts.profile.profile_kind == ProfileKind::Flatpak {
+            return;
+        }
+        let run = archivefs_core::save_library::state_origin::RetroArchRun {
+            executable: facts.executable.clone(),
+            arguments: facts.arguments.clone(),
+            content: facts.content_path.clone(),
+            game_key: Some(game_key),
+            made_with_cheats: cheats,
+            launched_unix_seconds: launched,
+        };
+        match &self.state_recorder {
+            Some(record) => record(run),
+            #[cfg(not(test))]
+            None => record_states_of(run, facts.profile),
+            #[cfg(test)]
+            None => {}
+        }
+    }
 }
 
 #[cfg(test)]
 impl RetroArchLaunchState {
+    /// Hands each ended run to `recorder` instead of recording nothing.
+    pub(crate) fn record_states_with(&mut self, recorder: StateRecorder) {
+        self.state_recorder = Some(recorder);
+    }
+
     /// Run the core-name probe through `probe` instead of re-executing the
     /// current binary (a test binary cannot serve the production probe).
     /// Read cheat sets from `root` instead of EmuWiz's default cheat cache.
@@ -2982,6 +3102,7 @@ impl RetroArchLaunchState {
             },
             RetroArchLaunchStage::Running { mut process, stop } => {
                 if process.poll().is_some() {
+                    self.record_run(&process.command_facts, false);
                     self.tracked = Some((key, RetroArchLaunchStage::exited(process, stop)));
                     true
                 } else {
@@ -3035,6 +3156,10 @@ impl RetroArchLaunchState {
                     let report = session.process_mut().and_then(|p| p.poll());
                     let saves = SaveCheck::of_exit(report);
                     let failure = failure_notice::FailureNotice::of_exit(report);
+                    if let Some(facts) = session.process_mut().map(|p| p.command_facts.clone()) {
+                        // Only a launch that started with cheats gets here.
+                        self.record_run(&facts, true);
+                    }
                     self.tracked = Some((
                         key,
                         RetroArchLaunchStage::ExitedCheats {
@@ -3116,6 +3241,7 @@ impl RetroArchLaunchState {
         }
         self.cheats_left_out = None;
         let key = RetroArchLaunchKey::from_request(&request);
+        self.run_note = Some((request.expected_game_key.clone(), unix_now()));
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let filesystem = HostReadOnlyFilesystem;
@@ -3140,6 +3266,20 @@ impl RetroArchLaunchState {
             let _ = sender.send(result);
         });
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
+    }
+
+    /// Says, where a Play with cheats says which cheats it left out, why the
+    /// launch just started for `request` did not apply the game's cheats at
+    /// all. Call after [`Self::start`]; nothing is said for another launch.
+    pub(crate) fn note_cheats_not_applied(&mut self, request: &RetroArchLaunchRequest, note: &str) {
+        let key = RetroArchLaunchKey::from_request(request);
+        if self
+            .tracked
+            .as_ref()
+            .is_some_and(|(tracked, _)| *tracked == key)
+        {
+            self.cheats_left_out = Some((key, CheatsLeftOut::Known(note.to_string())));
+        }
     }
 
     /// Stage B: Play with the cheats turned on for this game in EmuWiz's
@@ -3193,6 +3333,7 @@ impl RetroArchLaunchState {
             return;
         };
         let key = RetroArchLaunchKey::from_request(&request);
+        self.run_note = Some((request.expected_game_key.clone(), unix_now()));
         let probe = self
             .probe
             .clone()
@@ -3221,6 +3362,7 @@ impl RetroArchLaunchState {
         }
         self.cheats_left_out = None;
         let key = RetroArchLaunchKey::from_request(&request);
+        self.run_note = Some((request.expected_game_key.clone(), unix_now()));
         let probe = self
             .probe
             .clone()
@@ -3801,6 +3943,21 @@ impl Pcsx2LaunchState {
         }
     }
 
+    /// Play with the cheats turned on for this disc in Game Details.
+    pub(crate) fn start_library_cheats(
+        &mut self,
+        request: &Pcsx2LaunchRequest,
+        evidence: &[FirmwareIdentityRecord],
+    ) {
+        if self.is_active() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        self.cheats.start_library(request, evidence);
+        #[cfg(not(target_os = "linux"))]
+        let _ = (request, evidence);
+    }
+
     /// Re-derives the PCSX2 discovery roots fresh from the environment
     /// inside the background thread (never the roots captured at button-
     /// render time) - the same "never trust cached readiness as execution
@@ -4294,6 +4451,20 @@ fn retroarch_launch_request(
     retroarch_launch_request_unexplained(plan, candidate, retroarch).ok()
 }
 
+thread_local! {
+    /// Whether this thread may open a game file while building a launch
+    /// request. Off everywhere by default: the UI thread never blocks on a
+    /// game or archive that may sit on a remote mount.
+    static FILE_READS_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as a background worker, which may open game files
+/// while building a launch request (see `nes_core_format`). Called by
+/// `backend::spawn_worker`, the one launcher of GUI background threads.
+pub(crate) fn allow_file_reads_on_this_thread() {
+    FILE_READS_ALLOWED.with(|allowed| allowed.set(true));
+}
+
 /// Why a candidate has no plain RetroArch launch request, from the same
 /// checks that build one, so Play, the launch page and the bezel panel
 /// explain the refusal that actually applied.
@@ -4312,7 +4483,14 @@ pub(crate) enum RetroArchRequestRefusal {
     MultiDisc,
     NeedsMount,
     NotPlainFile,
-    FlatpakProfile,
+    /// A headerless NES dump with the genuine Nestopia core, which cannot
+    /// start it (see `archivefs_core::launch::nes_core_format`). A game-level
+    /// refusal: the installation is not the problem.
+    NesHeaderRequired,
+    /// The Flatpak RetroArch cannot start this game: the reason the command
+    /// planner gave (no `flatpak` program, or a file or folder its sandbox
+    /// cannot be shown safely). Preflight refuses the same launch.
+    FlatpakRefused(String),
     Unconfirmed,
 }
 
@@ -4324,7 +4502,7 @@ impl RetroArchRequestRefusal {
             Self::Installation(_)
                 | Self::ProgramChanged(_)
                 | Self::ProgramMissing
-                | Self::FlatpakProfile
+                | Self::FlatpakRefused(_)
         )
     }
 
@@ -4347,7 +4525,12 @@ impl RetroArchRequestRefusal {
             Self::NotPlainFile => {
                 "This game is not a single plain file RetroArch opens directly (for example it is inside an archive).".into()
             }
-            Self::FlatpakProfile => "The Flatpak RetroArch can't be used for Play or bezel Apply. Choose a native or verified AppImage installation in Emulator Setup.".into(),
+            Self::NesHeaderRequired => {
+                archivefs_core::launch::nes_core_format::NESTOPIA_NEEDS_HEADER.into()
+            }
+            Self::FlatpakRefused(detail) => format!(
+                "The Flatpak RetroArch can't start this game: {detail}. EmuWiz does not switch to another RetroArch by itself; to use a different one, choose it in Emulator Setup. Nothing was started or changed."
+            ),
             Self::Unconfirmed => {
                 "EmuWiz can't confirm the RetroArch settings this game launches with.".into()
             }
@@ -4369,7 +4552,7 @@ pub(crate) fn retroarch_launch_request_checked(
     retroarch_launch_request_unexplained(plan, candidate, retroarch).map_err(|refusal| {
         let game_format = matches!(
             refusal,
-            R::MultiDisc | R::NeedsMount | R::NotPlainFile | R::NotRetroArch
+            R::MultiDisc | R::NeedsMount | R::NotPlainFile | R::NotRetroArch | R::NesHeaderRequired
         );
         if game_format {
             return refusal;
@@ -4412,7 +4595,13 @@ fn retroarch_launch_request_unexplained(
     if candidate.content.requires_mount {
         return Err(R::NeedsMount);
     }
-    if candidate.content.container != Some(LaunchContainerKind::PlainFile) {
+    // One plain file, or a validated PlayStation CUE/BIN release, which is
+    // handed over as its sheet (owner 2026-12-05). Preflight inspects the
+    // sheet and its tracks again before anything starts.
+    if !matches!(
+        candidate.content.container,
+        Some(LaunchContainerKind::PlainFile | LaunchContainerKind::CueBin)
+    ) {
         return Err(R::NotPlainFile);
     }
     let content_path = candidate
@@ -4420,12 +4609,61 @@ fn retroarch_launch_request_unexplained(
         .resolved_path
         .clone()
         .ok_or(R::NotPlainFile)?;
+    // The genuine Nestopia cannot start a headerless NES dump: Play would open
+    // and close RetroArch without a game, so the game is not Ready. A core
+    // that is not found, or any file that cannot be read, is never refused.
+    if let Some(context) = retroarch
+        && platform_id == "NES"
+        && core_stem == "nestopia"
+        && context
+            .environment
+            .profiles
+            .iter()
+            .find(|p| p.profile_kind == profile.profile_kind && p.scope == profile.scope)
+            .and_then(|found| found.cores.iter().find(|core| core.core_stem == *core_stem))
+            .is_some_and(|core| {
+                let core_path = std::path::Path::new(&core.full_path.display);
+                // Only a background thread opens the game; everywhere else
+                // (the UI thread) reads what the background check found.
+                if FILE_READS_ALLOWED.with(std::cell::Cell::get) {
+                    archivefs_core::launch::nes_core_format::nestopia_cannot_start(
+                        core_path,
+                        platform_id,
+                        &content_path,
+                    )
+                } else {
+                    archivefs_core::launch::nes_core_format::nestopia_cannot_start_cached(
+                        core_path,
+                        platform_id,
+                        &content_path,
+                    )
+                }
+            })
+    {
+        return Err(R::NesHeaderRequired);
+    }
     let expected_appimage_executable = match profile.profile_kind {
         ProfileKind::Native => None,
         ProfileKind::AppImage => retroarch
             .ok_or(R::Unconfirmed)?
             .exact_appimage_executable(*profile),
-        ProfileKind::Flatpak => return Err(R::FlatpakProfile),
+        // Plain Play starts a Flatpak RetroArch with `flatpak run`, showing
+        // its sandbox only this game's folder. Whether that can be done is
+        // the command planner's decision, taken here from the same report
+        // preflight rebuilds, so Play is never offered for a press that
+        // would be refused.
+        ProfileKind::Flatpak => {
+            let context = retroarch.ok_or(R::Unconfirmed)?;
+            let planned = build_retroarch_command_plan(
+                &preview_identity(plan),
+                candidate,
+                &context.environment,
+            );
+            if let Some(blocker) = planned.blockers.first() {
+                return Err(R::FlatpakRefused(blocker.detail.clone()));
+            }
+            None
+        }
     };
     let no_verified_appimage = expected_appimage_executable.is_none();
     Ok(RetroArchLaunchRequest {
@@ -4481,14 +4719,16 @@ fn retroarch_launch_request_unexplained(
                 .iter()
                 .find(|p| p.profile_kind == profile.profile_kind && p.scope == profile.scope)
                 .ok_or(R::Unconfirmed)?;
-            let executable_paths: Vec<_> = if profile.profile_kind == ProfileKind::AppImage {
-                profile
+            let executable_paths: Vec<_> = match profile.profile_kind {
+                ProfileKind::AppImage => profile
                     .app_images
                     .iter()
                     .map(|candidate| &candidate.path)
-                    .collect()
-            } else {
-                profile.evidence.executables.iter().collect()
+                    .collect(),
+                // What is started is the `flatpak` program; a launcher
+                // script listed as evidence never is.
+                ProfileKind::Flatpak => profile.evidence.flatpak_program.iter().collect(),
+                ProfileKind::Native => profile.evidence.executables.iter().collect(),
             };
             match executable_paths.as_slice() {
                 [executable] if !executable.lossy => {
@@ -4566,7 +4806,7 @@ fn launch_error_message(error: &LaunchExecutionError) -> (&'static str, String) 
                     "This game's identity changed since it was last checked."
                 }
                 LaunchPreflightErrorKind::UnsupportedProfileKind => {
-                    "The selected RetroArch profile is not supported for launch."
+                    "The Flatpak RetroArch is supported for plain Play only; this kind of launch needs a native or AppImage RetroArch. Nothing was started."
                 }
                 LaunchPreflightErrorKind::AppImageMissing => {
                     "The selected RetroArch AppImage is no longer available."
@@ -5303,18 +5543,34 @@ fn launch_command_preview(
 ) -> Option<LaunchCommandSpec> {
     let identity = preview_identity(plan);
     match &candidate.target {
-        LaunchTarget::RetroArchCore { .. } => {
-            build_retroarch_command_plan(&identity, candidate, &retroarch?.environment)
-                .command
-                .map(|command| {
-                    let mut spec = command.command_spec();
-                    crate::multidisc_launch_view::preview_arguments(
-                        &mut spec.arguments,
-                        candidate.content.resolved_path.as_deref(),
-                        &multidisc_decision(candidate, retroarch, None),
-                    );
-                    spec
-                })
+        LaunchTarget::RetroArchCore { profile, .. } => {
+            let decision = multidisc_decision(candidate, retroarch, None);
+            // A Flatpak RetroArch handed a playlist is shown the playlist and
+            // every disc's folder: the preview lists exactly what Play grants.
+            let grants = match &decision {
+                archivefs_core::launch::MultiDiscLaunch::Playlist(playlist)
+                    if profile.profile_kind == ProfileKind::Flatpak =>
+                {
+                    archivefs_core::launch::multidisc_launch::flatpak_playlist_grants(playlist)
+                }
+                _ => Vec::new(),
+            };
+            archivefs_core::launch::build_retroarch_command_plan_with_grants(
+                &identity,
+                candidate,
+                &retroarch?.environment,
+                &grants,
+            )
+            .command
+            .map(|command| {
+                let mut spec = command.command_spec();
+                crate::multidisc_launch_view::preview_arguments(
+                    &mut spec.arguments,
+                    candidate.content.resolved_path.as_deref(),
+                    &decision,
+                );
+                spec
+            })
         }
         LaunchTarget::Standalone {
             adapter_id,
@@ -6429,7 +6685,7 @@ fn gamer_blocker_for_plan(
     }) {
         return GamerBlocker::new(
             GamerBlockerKind::NoSafeEmulator,
-            "The installed RetroArch PlayStation core may not be able to read CHD files, so Play is not offered. Install or set up the SwanStation RetroArch core or DuckStation to play this game.",
+            "The installed RetroArch PlayStation core may not be able to read CHD files, so Play is not offered. Install the PCSX ReARMed or SwanStation RetroArch core, or set up DuckStation, to play this game.",
         );
     }
 
@@ -7111,7 +7367,7 @@ pub(crate) fn show_standalone_launch_action(
                 }
             }
             Some(StandaloneLaunchStage::Exited(StandaloneProcess::Mesen(p))) => {
-                if p.exit_report().and_then(mesen::exit_failure).is_some() {
+                if mesen::exit_failure(p).is_some() {
                     "Failed"
                 } else {
                     "Exited"

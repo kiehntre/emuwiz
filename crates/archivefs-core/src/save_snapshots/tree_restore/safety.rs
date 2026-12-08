@@ -85,6 +85,13 @@ pub trait QuiescenceProvider {
         let _ = lease;
         self.observe(binding)
     }
+    /// Observe for a restore that creates a save which does not exist yet
+    /// and publishes it without replacing anything. A provider that cannot
+    /// prove closure without the file says `Unknown` (the default).
+    fn observe_missing_target(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+        let _ = binding;
+        EmulatorQuiescence::Unknown
+    }
 }
 
 /// Safe production default. Existing child tracking cannot prove external

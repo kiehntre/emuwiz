@@ -12,6 +12,13 @@ fn fake_program(layout: &Layout) {
     std::fs::set_permissions(&layout.exe, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// Mesen sessions in this test start under a sandbox root of its own.
+fn private_sandbox(layout: &Layout) {
+    let root = layout.root.join("sandbox");
+    std::fs::create_dir_all(&root).unwrap();
+    TEST_SANDBOX.with(|sandbox| *sandbox.borrow_mut() = Some(root));
+}
+
 fn ready(layout: &Layout, rom: &Path) -> (LaunchPlan, LaunchCandidate) {
     let selection = selection(rom);
     let plan = plan_for(
@@ -28,6 +35,23 @@ fn ready(layout: &Layout, rom: &Path) -> (LaunchPlan, LaunchCandidate) {
     (plan, candidate)
 }
 
+/// A Mesen session started through the real click-time preflight and
+/// sandbox, whose stand-in program keeps running until it is stopped.
+/// The layout must outlive the process.
+pub(crate) fn running_session() -> (Layout, PathBuf, LaunchedMesenProcess) {
+    let layout = layout(GOOD_SETTINGS);
+    std::fs::write(&layout.exe, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&layout.exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let rom = nes_rom(&layout.root);
+    let (plan, candidate) = ready(&layout, &rom);
+    let request = offer_for(&plan, &candidate).unwrap().unwrap();
+    private_sandbox(&layout);
+    let process = request
+        .execute_with(layout.roots(), &layout.evidence("2.1.1"))
+        .unwrap();
+    (layout, rom, process)
+}
+
 #[test]
 fn a_ready_nes_cartridge_is_offered_and_launches_through_core_preflight() {
     let layout = layout(GOOD_SETTINGS);
@@ -36,6 +60,7 @@ fn a_ready_nes_cartridge_is_offered_and_launches_through_core_preflight() {
     let (plan, candidate) = ready(&layout, &rom);
     let request = offer_for(&plan, &candidate).unwrap().unwrap();
     assert_eq!(request.key(), (rom.clone(), "mesen".to_string()));
+    private_sandbox(&layout);
     let mut process = request
         .execute_with(layout.roots(), &layout.evidence("2.1.1"))
         .unwrap();
@@ -294,6 +319,7 @@ fn a_zipped_headerless_dump_in_mesens_database_is_offered_and_starts_from_a_priv
         candidate.blockers
     );
     let zip_before = std::fs::read(&zip).unwrap();
+    private_sandbox(&layout);
     let mut process = offer_for(&plan, &candidate)
         .unwrap()
         .unwrap()
@@ -309,7 +335,8 @@ fn a_zipped_headerless_dump_in_mesens_database_is_offered_and_starts_from_a_priv
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
-    assert_eq!(given.file_name().unwrap(), "Game (USA).nes");
+    // Mesen gets the private session's copy of the extracted file.
+    assert_eq!(given.file_name().unwrap(), "primary-00.nes");
     assert_eq!(std::fs::read(&given).unwrap(), data);
     assert!(process.poll().is_none() && given.exists());
     std::fs::write(layout.root.join("release"), b"").unwrap();

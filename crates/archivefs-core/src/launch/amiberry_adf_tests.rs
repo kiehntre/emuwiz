@@ -310,6 +310,112 @@ fn a_profile_saved_from_amiberrys_own_window_is_chosen_beside_its_settings_file(
     );
 }
 
+/// Amiberry 8.5 saves a profile from its own window with the Kickstart
+/// named by file name alone, looked up in `~/Amiberry/ROMs` (measured
+/// 2026-12-05: `kickstart_rom_file=kick34005.A500`). #753 acceptance at
+/// 151ae17a refused it as "needs an absolute literal path".
+#[test]
+fn a_saved_profile_naming_its_kickstart_by_file_name_finds_it_in_amiberrys_roms_folder() {
+    let lab = lab();
+    let amiberry = lab.base.join("home/Amiberry");
+    let roms = amiberry.join("ROMs");
+    fs::create_dir_all(&roms).unwrap();
+    fs::copy(&lab.rom, roms.join("kick34005.A500")).unwrap();
+    let saved = amiberry.join("Configurations/MyA500.uae");
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    let body = "config_description=\nchipset_compatible=A500\nkickstart_rom_file=kick34005.A500\ngdb_port=2345\n";
+    fs::write(&saved, body).unwrap();
+
+    let reviewed = lab.review(&saved).unwrap();
+    let rom = roms.join("kick34005.A500");
+    assert_eq!(
+        reviewed.machine.kickstart_path.as_deref(),
+        Some(rom.as_path())
+    );
+    let config = reviewed.scratch_config();
+    assert!(
+        config.contains(&format!("kickstart_rom_file={}\n", rom.display())),
+        "{config}"
+    );
+    assert!(
+        !config.contains("kickstart_rom_file=kick34005.A500"),
+        "{config}"
+    );
+
+    // A missing ROM is a Kickstart step, as for an absolute path.
+    fs::remove_file(&rom).unwrap();
+    assert!(matches!(
+        lab.review(&saved),
+        Err(AmiberryAdfRefusal::KickstartNotReady(
+            AmigaKickstartState::Missing
+        ))
+    ));
+
+    // Outside Amiberry's Configurations folder, and for anything but a
+    // plain file name, an absolute path is still required.
+    let elsewhere = lab.profile("Other.uae", body);
+    for (profile, value) in [
+        (&elsewhere, "kick34005.A500"),
+        (&saved, "../ROMs/kick34005.A500"),
+        (&saved, "~/kick34005.A500"),
+        (&saved, "$HOME/kick34005.A500"),
+    ] {
+        fs::write(
+            profile,
+            format!("chipset_compatible=A500\nkickstart_rom_file={value}\n"),
+        )
+        .unwrap();
+        let refusal = lab.review(profile).unwrap_err();
+        assert!(
+            refusal.reason().contains("absolute literal path"),
+            "{value}: {}",
+            refusal.reason()
+        );
+    }
+}
+
+/// #773 review follow-up: a bare Kickstart name in a saved profile never
+/// leaves Amiberry's ROMs folder or binds anything but a plain file there:
+/// a symlink in ROMs/ is not followed, a bare ".." is not a file name, and a
+/// name with a tab in it is refused, each even when the target exists.
+#[test]
+fn a_saved_profiles_kickstart_name_cannot_leave_the_roms_folder() {
+    let lab = lab();
+    let amiberry = lab.base.join("home/Amiberry");
+    let roms = amiberry.join("ROMs");
+    fs::create_dir_all(&roms).unwrap();
+    let saved = amiberry.join("Configurations/MyA500.uae");
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    let review = |value: &str| {
+        fs::write(
+            &saved,
+            format!("chipset_compatible=A500\nkickstart_rom_file={value}\n"),
+        )
+        .unwrap();
+        lab.review(&saved)
+    };
+
+    std::os::unix::fs::symlink(&lab.rom, roms.join("linked.A500")).unwrap();
+    let linked = review("linked.A500");
+    assert!(linked.is_err(), "a symlink in ROMs/ was followed");
+
+    let parent = review("..").unwrap_err();
+    assert!(
+        parent.reason().contains("absolute literal path"),
+        "{}",
+        parent.reason()
+    );
+
+    fs::copy(&lab.rom, roms.join("kick\t34005.A500")).unwrap();
+    let tab = review("kick\t34005.A500");
+    assert!(tab.is_err(), "a name with a tab was bound");
+
+    // The same folder still binds a plain name (the refusals above are
+    // about the names, not the folder).
+    fs::copy(&lab.rom, roms.join("kick34005.A500")).unwrap();
+    assert!(review("kick34005.A500").is_ok());
+}
+
 #[test]
 fn a_kickstart_step_is_reported_when_no_profile_can_run() {
     let lab = lab();

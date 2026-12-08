@@ -12,8 +12,9 @@
 //! that is not a verified single-medium game (a numbered disk, a conflict,
 //! another system's catalogue, a stale catalogue) refuses both.
 //!
-//! The plan-time verdict is cached briefly per unchanged files; it is never
-//! launch authority: Play re-derives the identity at click time.
+//! The plan-time verdict is held per unchanged files (on the interface thread
+//! it is worked out off it, in place on this computer's own disks); it is
+//! never launch authority: Play re-derives the identity at click time.
 use archivefs_core::dat::tosec_disk_identity::{TosecDiskLaunchIdentity, TosecDiskPlatform};
 use archivefs_core::launch::input_projection::VerifiedIdentityFact;
 use archivefs_core::launch::{CanonicalIdentityStatus, StandaloneProfileInput};
@@ -81,8 +82,16 @@ fn stamp(paths: &[&Path]) -> Stamp {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests: verdicts worked out on this thread.
+    pub(crate) static VERDICTS_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Derives the verdict from an explicit catalogue database and DAT config.
 pub(crate) fn verdict_at(database: &Path, config: &Path, path: &Path) -> CatalogueVerdict {
+    #[cfg(test)]
+    VERDICTS_HERE.set(VERDICTS_HERE.get() + 1);
     if !TosecDiskPlatform::AtariSt.accepts_path(path) {
         return CatalogueVerdict::FallbackAllowed;
     }
@@ -121,6 +130,28 @@ pub(crate) fn verdict(path: &Path) -> CatalogueVerdict {
     let verdict = verdict_at(&database, &config, path);
     *cache = Some((path.to_path_buf(), now, Instant::now(), verdict.clone()));
     verdict
+}
+
+/// [`verdict`] for the interface thread: worked out off it unless the disk
+/// is on this computer's own disks, held while the disk and the catalogue
+/// are unchanged. `None` while it is first being worked out, and when the
+/// disk's storage is not answering.
+fn drawn_verdict(path: &Path) -> Option<CatalogueVerdict> {
+    let (database, config) = archivefs_core::launch::default_tosec_identity_paths()?;
+    let catalogue = crate::storage_gate::also(&[
+        crate::storage_gate::stamp(&database),
+        crate::storage_gate::stamp(&config),
+    ]);
+    Some(
+        (*crate::storage_gate::found_proving(
+            "hatari-dat-verdict",
+            path,
+            catalogue,
+            VERDICT_REUSE,
+            move |path| verdict_at(&database, &config, path),
+        )?)
+        .clone(),
+    )
 }
 
 /// The registered DAT files that may hold TOS images: TOSEC publishes them
@@ -283,7 +314,7 @@ pub(crate) fn launch_inputs(focused: &Path, platform: Option<&str>) -> Option<Ha
     {
         return None;
     }
-    let CatalogueVerdict::Verified(identity) = verdict(focused) else {
+    let CatalogueVerdict::Verified(identity) = drawn_verdict(focused)? else {
         return None;
     };
     let roots = HatariProfileDiscoveryRoots::from_environment().ok()?;

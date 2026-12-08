@@ -234,6 +234,392 @@ fn launch_and_changed_track(managed: bool) {
     assert!(!still_playlist);
 }
 
+/// Blue's own Multi-disc games page and Game details show the saved,
+/// catalogue-verified set after Blue's own library load. The local sheets are
+/// called `first` and `second`: nothing in their names groups or orders them,
+/// so only the saved set can. A changed track stops it being shown.
+#[test]
+fn blue_shows_the_saved_verified_set_on_the_multi_disc_page_and_in_game_details() {
+    let (fixture, games, database_path) = audited();
+    let first = games.join("first.cue");
+    let second = games.join("second.cue");
+    let shown = || crate::gui_v2::shown_after_library_load(&database_path, &catalogues(&fixture));
+    let page = shown();
+    // What Blue showed before it read saved sets: nothing for these files.
+    assert_eq!(page.from_names_alone, 0);
+    let (sets, details) = (page.sets, page.details);
+    assert_eq!(sets.len(), 1, "{sets:?}");
+    let (title, state, filename_only, paths) = &sets[0];
+    assert_eq!(title, "Orbit Quest (USA)");
+    assert_eq!(*state, "Complete set");
+    assert!(!filename_only);
+    assert_eq!(
+        paths,
+        &[second.display().to_string(), first.display().to_string()]
+    );
+    assert_eq!(details.len(), 2);
+    for (path, discs) in &details {
+        assert_eq!(
+            discs.as_deref(),
+            Some("2-disc game · order verified"),
+            "{}",
+            path.display()
+        );
+    }
+
+    let track = games.join("Orbit Quest (USA) (Disc 1) (Track 2).bin");
+    let mut bytes = std::fs::read(&track).unwrap();
+    bytes[0] ^= 0xff;
+    std::fs::write(&track, bytes).unwrap();
+    let page = shown();
+    let (sets, details) = (page.sets, page.details);
+    assert!(sets.is_empty(), "{sets:?}");
+    assert!(
+        details.iter().all(|(_, discs)| discs.is_none()),
+        "{details:?}"
+    );
+}
+
+/// The same two discs, scanned but with no catalogue: nothing verifies them
+/// and nothing in the names `first` and `second` groups them.
+fn scanned_only() -> (Fixture, PathBuf, PathBuf) {
+    let fixture = Fixture::new();
+    let games = fixture.dir("games/psx");
+    for ((entry, fill, ..), local) in DISCS.iter().zip(["second", "first"]) {
+        std::fs::write(games.join(format!("{local}.cue")), sheet(entry)).unwrap();
+        for (name, bytes) in tracks(entry, *fill) {
+            std::fs::write(games.join(name), bytes).unwrap();
+        }
+    }
+    // A third disc image of the same system that belongs to no set.
+    std::fs::write(games.join("other.chd"), vec![7u8; 4096]).unwrap();
+    let database_path = fixture.root.join("catalogue.sqlite3");
+    let mut database = archivefs_core::Database::open_or_create(&database_path).unwrap();
+    archivefs_core::scan_and_persist(
+        &mut database,
+        &archivefs_core::Config {
+            configured_source_roots: Some(vec![fixture.root.join("games")]),
+            source_folders: vec![fixture.root.join("games")],
+            mount_root: fixture.root.join("mount"),
+            ratarmount_bin: "ratarmount".into(),
+            master_rom_root: None,
+        },
+        "test",
+    )
+    .unwrap();
+    drop(database);
+    (fixture, games, database_path)
+}
+
+fn confirmations(database_path: &Path) -> Vec<Vec<PathBuf>> {
+    use archivefs_core::media_set::player_confirmed::PlayerConfirmedStore;
+    PlayerConfirmedStore::beside_database(database_path)
+        .load()
+        .unwrap()
+        .iter()
+        .map(|order| order.disc_paths())
+        .collect()
+}
+
+/// A game EmuWiz does not recognise as a set at all: the player picks its
+/// discs and orders them. It is then "Confirmed by you" on the Multi-disc
+/// page and in Game details, Play gets the playlist in the player's order,
+/// all of it again after a restart (every load here reads from disk only),
+/// a changed file withdraws it, and Remove confirmation undoes it.
+#[test]
+fn discs_grouped_by_hand_are_confirmed_by_you_get_a_playlist_and_can_be_removed() {
+    let (fixture, games, database_path) = scanned_only();
+    let catalogues = catalogues(&fixture);
+    let first = games.join("first.cue");
+    let second = games.join("second.cue");
+    let shown = || crate::gui_v2::shown_after_library_load(&database_path, &catalogues);
+    let playlist = |start: &Path| {
+        let loaded = load(&fixture, &database_path);
+        let sets = sets_from(&loaded.media_topology, &loaded.archives);
+        let context = MultiDiscLaunchContext::for_content(&sets, start, &loaded.archives)?
+            .with_disc_members(&loaded.disc_members);
+        let decision = context.decide(&duckstation_candidate(start), None, false);
+        let shown = guidance(context.sets.first()?, start, Some(&decision));
+        Some((decision, shown))
+    };
+
+    // Before: no set anywhere, so no playlist.
+    let before = shown();
+    assert!(before.sets.is_empty(), "{:?}", before.sets);
+    assert_eq!(before.confirmed_orders_problem, None);
+    assert!(playlist(&first).is_none());
+    // The picker offers every disc image of the system, none of them taken.
+    let rows = crate::gui_v2::picker_rows(&database_path, &catalogues, &first);
+    let mut offered: Vec<_> = rows.iter().map(|(path, _)| path.clone()).collect();
+    offered.sort();
+    assert_eq!(
+        offered,
+        [first.clone(), games.join("other.chd"), second.clone()]
+    );
+    assert!(rows.iter().all(|(_, taken)| taken.is_none()), "{rows:?}");
+
+    // The player says: `second` is disc 1, `first` is disc 2.
+    let order = [second.clone(), first.clone()];
+    let said =
+        crate::gui_v2::confirm_as_the_page_does(&database_path, &catalogues, &order).unwrap();
+    assert!(said.contains("confirmed by you"), "{said}");
+    assert!(said.contains("No file was changed"), "{said}");
+    assert_eq!(confirmations(&database_path), [order.to_vec()]);
+
+    let after = shown();
+    assert_eq!(after.sets.len(), 1, "{:?}", after.sets);
+    let (_, state, filename_only, paths) = &after.sets[0];
+    assert_eq!(*state, "Confirmed by you");
+    assert!(!filename_only);
+    assert_eq!(
+        paths,
+        &[second.display().to_string(), first.display().to_string()]
+    );
+    for (path, discs) in &after.details {
+        let expected = (path != &games.join("other.chd"))
+            .then(|| "2-disc game · order confirmed by you".to_string());
+        assert_eq!(discs, &expected, "{}", path.display());
+    }
+    // Its discs are now shown as taken in the picker.
+    let rows = crate::gui_v2::picker_rows(&database_path, &catalogues, &first);
+    for (path, taken) in &rows {
+        assert_eq!(
+            taken.is_some(),
+            path != &games.join("other.chd"),
+            "{}",
+            path.display()
+        );
+    }
+    let again = crate::gui_v2::confirm_as_the_page_does(
+        &database_path,
+        &catalogues,
+        &[first.clone(), games.join("other.chd")],
+    )
+    .unwrap_err();
+    assert!(again.contains("confirmed by you"), "{again}");
+    assert_eq!(confirmations(&database_path), [order.to_vec()]);
+
+    // Play, from either disc: the playlist in the player's order, never
+    // called verified.
+    for start in [&first, &second] {
+        let (decision, shown) = playlist(start).expect("a set for Play");
+        let MultiDiscLaunch::Playlist(playlist) = &decision else {
+            panic!("{decision:?}")
+        };
+        assert_eq!(playlist.discs, order);
+        assert!(playlist.player_confirmed);
+        assert!(shown.order_confirmed && !shown.order_verified, "{shown:?}");
+        assert_eq!(shown.headline, "2-disc game · order confirmed by you");
+        let note = shown.launch.unwrap();
+        assert!(note.contains("the order you confirmed"), "{note}");
+        assert!(!note.contains("in verified order"), "{note}");
+    }
+
+    // One track changes: the confirmation no longer counts anywhere.
+    let track = games.join("Orbit Quest (USA) (Disc 1) (Track 2).bin");
+    let original = std::fs::read(&track).unwrap();
+    let mut bytes = original.clone();
+    bytes.push(0);
+    std::fs::write(&track, bytes).unwrap();
+    assert!(shown().sets.is_empty());
+    let no_playlist = playlist(&first)
+        .is_none_or(|(decision, _)| !matches!(decision, MultiDiscLaunch::Playlist(_)));
+    assert!(no_playlist);
+    // It is kept, not deleted: the player confirms again or removes it.
+    assert_eq!(confirmations(&database_path), [order.to_vec()]);
+
+    // A disc whose track no longer fits its sheet cannot be confirmed.
+    let refused =
+        crate::gui_v2::confirm_as_the_page_does(&database_path, &catalogues, &order).unwrap_err();
+    assert!(refused.contains("incomplete or unsafe"), "{refused}");
+    assert_eq!(confirmations(&database_path), [order.to_vec()]);
+    // The track is put back with its right content.
+    std::fs::write(&track, &original).unwrap();
+    // Confirm again with the file as it is now, then Remove confirmation.
+    crate::gui_v2::confirm_as_the_page_does(&database_path, &catalogues, &order).unwrap();
+    assert_eq!(shown().sets.len(), 1);
+    let said = crate::gui_v2::remove_as_the_page_does(&database_path, &order).unwrap();
+    assert!(said.contains("removed"), "{said}");
+    assert!(confirmations(&database_path).is_empty());
+    assert!(shown().sets.is_empty());
+    assert!(playlist(&first).is_none());
+}
+
+/// After a restart Blue has loaded only its own library: no scan, no
+/// confirmation and so no library snapshot on the launch side. Play must
+/// still be given the whole game, from whichever disc's page it is pressed
+/// (the card, Game Details, or the page "Go to Disc 2" opens), so EmuWiz
+/// never starts one disc alone and RetroArch never gets a second save name.
+#[test]
+fn after_a_restart_play_still_gets_the_playlist_of_a_verified_and_of_a_confirmed_set() {
+    // Catalogue-verified CUE/BIN set, local and managed catalogue.
+    for managed in [false, true] {
+        let (fixture, games, database_path) = audited_from(managed);
+        let catalogues = catalogues(&fixture);
+        let first = games.join("first.cue");
+        let second = games.join("second.cue");
+        let mut playlist_paths = Vec::new();
+        for start in [&first, &second] {
+            let context =
+                crate::gui_v2::launch_context_after_blue_start(&database_path, &catalogues, start)
+                    .expect("the verified set is known without a library snapshot");
+            let decision = context.decide(&duckstation_candidate(start), None, false);
+            let MultiDiscLaunch::Playlist(playlist) = &decision else {
+                panic!("{decision:?}")
+            };
+            assert_eq!(playlist.discs, [second.clone(), first.clone()]);
+            assert!(!playlist.player_confirmed);
+            playlist_paths.push(playlist.playlist_path.clone());
+            // The verified files of each CUE disc came along: Launch rechecks them.
+            assert!(!playlist.audited_members.is_empty());
+            // The same answer a loaded snapshot gives.
+            let loaded = load(&fixture, &database_path);
+            let sets = sets_from(&loaded.media_topology, &loaded.archives);
+            let with_snapshot = MultiDiscLaunchContext::for_content(&sets, start, &loaded.archives)
+                .unwrap()
+                .with_disc_members(&loaded.disc_members)
+                .decide(&duckstation_candidate(start), None, false);
+            assert_eq!(decision, with_snapshot);
+        }
+        // One playlist, so one save name, whichever disc Play is pressed on.
+        assert_eq!(playlist_paths[0], playlist_paths[1]);
+    }
+
+    // Discs grouped by hand, confirmed in an earlier session.
+    let (fixture, games, database_path) = scanned_only();
+    let catalogues = catalogues(&fixture);
+    let first = games.join("first.cue");
+    let second = games.join("second.cue");
+    let other = games.join("other.chd");
+    assert!(
+        crate::gui_v2::launch_context_after_blue_start(&database_path, &catalogues, &first)
+            .is_none()
+    );
+    let order = [second.clone(), first.clone()];
+    crate::gui_v2::confirm_as_the_page_does(&database_path, &catalogues, &order).unwrap();
+    let mut playlist_paths = Vec::new();
+    for start in [&first, &second] {
+        let context =
+            crate::gui_v2::launch_context_after_blue_start(&database_path, &catalogues, start)
+                .expect("the confirmed set is known without a library snapshot");
+        let decision = context.decide(&duckstation_candidate(start), None, false);
+        let MultiDiscLaunch::Playlist(playlist) = &decision else {
+            panic!("{decision:?}")
+        };
+        assert_eq!(playlist.discs, order);
+        assert!(playlist.player_confirmed);
+        playlist_paths.push(playlist.playlist_path.clone());
+    }
+    assert_eq!(playlist_paths[0], playlist_paths[1]);
+    // A game outside every set stays a plain single-file launch.
+    assert!(
+        crate::gui_v2::launch_context_after_blue_start(&database_path, &catalogues, &other)
+            .is_none()
+    );
+    // Removing the confirmation is seen by the next library load.
+    crate::gui_v2::remove_as_the_page_does(&database_path, &order).unwrap();
+    assert!(
+        crate::gui_v2::launch_context_after_blue_start(&database_path, &catalogues, &first)
+            .is_none()
+    );
+}
+
+/// A reload shows the previous snapshot under the new generation until it
+/// finishes. The sets worked out from it must not be kept for the snapshot
+/// that replaces it, or a confirmation just made stays unknown to Play.
+#[test]
+fn the_sets_of_a_replaced_snapshot_are_not_kept_for_the_new_one_of_the_same_generation() {
+    use archivefs_core::media_set::player_confirmed::is_player_confirmed_set;
+    let (fixture, games, database_path) = scanned_only();
+    let catalogues = catalogues(&fixture);
+    let before = load(&fixture, &database_path);
+    let old = crate::multidisc_launch_view::library_sets(&before, 7);
+    assert!(!old.iter().any(is_player_confirmed_set));
+    crate::gui_v2::confirm_as_the_page_does(
+        &database_path,
+        &catalogues,
+        &[games.join("second.cue"), games.join("first.cue")],
+    )
+    .unwrap();
+    let after = load(&fixture, &database_path);
+    let new = crate::multidisc_launch_view::library_sets(&after, 7);
+    assert!(new.iter().any(is_player_confirmed_set), "{new:?}");
+    // The same snapshot is still answered from the cache.
+    let again = crate::multidisc_launch_view::library_sets(&after, 7);
+    assert!(std::sync::Arc::ptr_eq(&new, &again));
+}
+
+/// A catalogue-verified set always wins: a confirmation for the same files
+/// is refused by the page, and one that already exists is kept but unused.
+#[test]
+fn a_verified_set_wins_over_a_confirmation_which_is_kept_unused() {
+    let (fixture, games, database_path) = audited();
+    let catalogues = catalogues(&fixture);
+    let first = games.join("first.cue");
+    let second = games.join("second.cue");
+    // The page offers no Add for a verified disc.
+    let refused = crate::gui_v2::confirm_as_the_page_does(
+        &database_path,
+        &catalogues,
+        &[first.clone(), second.clone()],
+    )
+    .unwrap_err();
+    assert!(refused.contains("catalogue-verified"), "{refused}");
+    assert!(confirmations(&database_path).is_empty());
+
+    // A confirmation made before the catalogue verified the discs, in the
+    // opposite order to the catalogue's.
+    use archivefs_core::media_set::player_confirmed::{PlayerConfirmedOrder, PlayerConfirmedStore};
+    let mine = [first.clone(), second.clone()];
+    PlayerConfirmedStore::beside_database(&database_path)
+        .confirm(PlayerConfirmedOrder::capture(&mine).unwrap())
+        .unwrap();
+    let page = crate::gui_v2::shown_after_library_load(&database_path, &catalogues);
+    assert_eq!(page.sets.len(), 1, "{:?}", page.sets);
+    assert_eq!(page.sets[0].1, "Complete set");
+    assert_eq!(
+        page.sets[0].3,
+        [second.display().to_string(), first.display().to_string()],
+        "the catalogue's order"
+    );
+    let loaded = load(&fixture, &database_path);
+    assert_eq!(loaded.media_topology.len(), 1);
+    assert!(loaded.media_topology[0].identity.verified);
+    assert_eq!(confirmations(&database_path), [mine.to_vec()]);
+}
+
+/// A confirmations file EmuWiz cannot read: said plainly, nothing shown as
+/// confirmed, Confirm refused, and the file left exactly as it is.
+#[test]
+fn an_unreadable_confirmations_file_is_reported_and_left_alone() {
+    let (fixture, games, database_path) = scanned_only();
+    let catalogues = catalogues(&fixture);
+    let order = [games.join("second.cue"), games.join("first.cue")];
+    crate::gui_v2::confirm_as_the_page_does(&database_path, &catalogues, &order).unwrap();
+    let store = archivefs_core::media_set::player_confirmed::PlayerConfirmedStore::beside_database(
+        &database_path,
+    );
+    std::fs::write(store.path(), "not what EmuWiz wrote").unwrap();
+
+    let page = crate::gui_v2::shown_after_library_load(&database_path, &catalogues);
+    assert!(page.sets.is_empty(), "{:?}", page.sets);
+    let problem = page.confirmed_orders_problem.expect("the reason is shown");
+    assert!(problem.contains("unavailable"), "{problem}");
+    assert!(problem.contains("has not changed that file"), "{problem}");
+    let refused =
+        crate::gui_v2::confirm_as_the_page_does(&database_path, &catalogues, &order).unwrap_err();
+    assert_eq!(refused, problem);
+    assert!(crate::gui_v2::remove_as_the_page_does(&database_path, &order).is_err());
+    assert_eq!(
+        std::fs::read_to_string(store.path()).unwrap(),
+        "not what EmuWiz wrote"
+    );
+    // The library itself still loads, and Play is the ordinary single disc.
+    let loaded = load(&fixture, &database_path);
+    assert_eq!(loaded.archives.len(), 3);
+    assert!(loaded.media_topology.is_empty());
+}
+
 /// What a remount looks like to EmuWiz: the same bytes and modification time
 /// under a new inode.
 fn simulate_remount(path: &Path) {

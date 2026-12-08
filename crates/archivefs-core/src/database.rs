@@ -159,8 +159,11 @@ mod journal_recovery;
 mod journal_recovery_tests;
 mod journal_state;
 pub use journal_recovery::{
-    JournalRecoveryReceipt, JournalRecoveryState, PreservedFile, apply_journal_recovery,
-    prepare_journal_recovery, read_journal_recovery_receipt,
+    InterruptedWrite, JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo,
+    PreservedFile, UNDO_REFUSED_CHANGED_SINCE_REPAIR, apply_journal_recovery,
+    changed_since_journal_recovery, interrupted_write, journal_recoveries,
+    library_database_open_by, prepare_journal_recovery, read_journal_recovery_receipt,
+    undo_journal_recovery,
 };
 #[cfg(test)]
 #[path = "database/migration_protection_tests.rs"]
@@ -2302,6 +2305,12 @@ fn upgrade_library_database_with_migrations(
              database was not changed: {error}"
         )));
     }
+    // The player's confirmed disc orders travel with the finished backup.
+    if let Err(reason) =
+        crate::media_set::player_confirmed::back_up_confirmations(path, &backup_path)
+    {
+        log::warn!("pre-upgrade backup {}: {reason}", backup_path.display());
+    }
 
     let migration_result = (|| {
         upgrade_stage("after-backup", path)?;
@@ -2501,6 +2510,13 @@ pub fn create_verified_library_backup(
         .map_err(|error| give_up(format!("could not flush the backup to disk: {error}")))?;
     if let Ok(directory) = fs::File::open(parent) {
         let _ = directory.sync_all();
+    }
+    // The player's confirmed disc orders live beside the database, so a copy
+    // travels with its backup. The database backup is complete without it.
+    if let Err(reason) =
+        crate::media_set::player_confirmed::back_up_confirmations(path, &backup_path)
+    {
+        log::warn!("library backup {}: {reason}", backup_path.display());
     }
     Ok(VerifiedLibraryBackup {
         backup_path,
@@ -4142,6 +4158,49 @@ pub struct PlatformAssignmentChange {
     pub old_source: Option<String>,
     pub new_platform: Option<String>,
     pub new_source: Option<String>,
+}
+
+/// One system choice a person made, from the assignment history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualPlatformChoice {
+    pub archive_id: i64,
+    pub path: PathBuf,
+    /// The system chosen.
+    pub platform: String,
+    pub assigned_at: String,
+    /// Still the game's current assignment (a later choice or a cleared
+    /// choice makes this false).
+    pub is_current: bool,
+    /// The assignment this choice replaced: (system, how it was made).
+    /// Only meaningful when `previous_recorded` is true.
+    pub previous: Option<(String, String)>,
+    /// Whether what this choice replaced was written down when it was made.
+    /// A choice from before that was recorded, and one that was not the
+    /// game's first assignment, cannot say what it replaced (a choice, a
+    /// cleared choice and another choice leave rows that look the same as
+    /// a direct replacement), so it offers no Undo rather than a wrong one.
+    pub previous_recorded: bool,
+}
+
+/// What a manual choice replaced, written into the new row's `confidence`
+/// (unused for manual rows) at the moment it is made: `was:none`, or
+/// `was:<source>\t<system>`.
+fn encode_previous_assignment(old: &(Option<String>, Option<String>)) -> String {
+    match old {
+        (Some(platform), Some(source)) => format!("was:{source}\t{platform}"),
+        _ => "was:none".to_string(),
+    }
+}
+
+/// The reverse of [`encode_previous_assignment`]: `None` when nothing was
+/// recorded, `Some(None)` when it replaced nothing.
+fn decode_previous_assignment(recorded: Option<&str>) -> Option<Option<(String, String)>> {
+    let recorded = recorded?.strip_prefix("was:")?;
+    if recorded == "none" {
+        return Some(None);
+    }
+    let (source, platform) = recorded.split_once('\t')?;
+    Some(Some((platform.to_string(), source.to_string())))
 }
 
 /// The result of one [`Database::set_manual_platform_for_archives`] or
@@ -6766,6 +6825,64 @@ impl Database {
         Ok(out)
     }
 
+    /// The system choices a person made themselves, newest first, each with
+    /// the assignment it replaced. Read-only: this is the existing platform
+    /// assignment history, listed for History; nothing is added to it.
+    pub fn manual_platform_choice_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ManualPlatformChoice>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT p.archive_id, a.absolute_path_cached, p.platform, p.assigned_at, p.is_current, \
+                 p.confidence, \
+                 EXISTS (SELECT 1 FROM platform_assignments q WHERE q.archive_id = p.archive_id \
+                  AND q.id < p.id) \
+                 FROM platform_assignments p JOIN archives a ON a.id = p.archive_id \
+                 WHERE p.source = ?1 AND a.absolute_path_cached IS NOT NULL \
+                 ORDER BY p.id DESC LIMIT ?2",
+            )
+            .map_err(|error| db_error("failed to prepare system-choice history", error))?;
+        let rows = statement
+            .query_map(params![MANUAL_PLATFORM_SOURCE, limit], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, bool>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, bool>(6)?,
+                ))
+            })
+            .map_err(|error| db_error("failed to read system-choice history", error))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (archive_id, path, platform, assigned_at, is_current, recorded, had_earlier_row) =
+                row.map_err(|error| db_error("failed to read a system choice", error))?;
+            // Written down when the choice was made; otherwise only a
+            // game's first assignment is known to have replaced nothing.
+            let (previous, previous_recorded) =
+                match decode_previous_assignment(recorded.as_deref()) {
+                    Some(previous) => (previous, true),
+                    None if !had_earlier_row => (None, true),
+                    None => (None, false),
+                };
+            out.push(ManualPlatformChoice {
+                archive_id,
+                path: PathBuf::from(std::ffi::OsString::from_vec(path)),
+                platform,
+                assigned_at,
+                is_current,
+                previous,
+                previous_recorded,
+            });
+        }
+        Ok(out)
+    }
+
     /// Present library files whose name starts with `<stem>.`: games whose
     /// RetroArch save names could be confused with this stem's (the same
     /// stem, or a longer one such as `Bros. 3` for `Bros`). Read-only.
@@ -6941,9 +7058,15 @@ impl Database {
         )
         .map_err(|error| db_error("failed to retire previous platform assignment", error))?;
         tx.execute(
-            "INSERT INTO platform_assignments (archive_id, platform, source, is_current, assigned_at) \
-             VALUES (?1, ?2, ?3, 1, ?4)",
-            params![archive_id, platform, MANUAL_PLATFORM_SOURCE, now_utc_string()],
+            "INSERT INTO platform_assignments (archive_id, platform, source, confidence, is_current, assigned_at) \
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            params![
+                archive_id,
+                platform,
+                MANUAL_PLATFORM_SOURCE,
+                encode_previous_assignment(&(old_platform.clone(), old_source.clone())),
+                now_utc_string()
+            ],
         )
         .map_err(|error| db_error("failed to insert manual platform assignment", error))?;
         tx.commit()
@@ -7293,9 +7416,18 @@ impl Database {
             )
             .map_err(|error| db_error("failed to retire previous platform assignment", error))?;
             tx.execute(
-                "INSERT INTO platform_assignments (archive_id, platform, source, is_current, assigned_at) \
-                 VALUES (?1, ?2, ?3, 1, ?4)",
-                params![archive_id, platform, MANUAL_PLATFORM_SOURCE, now],
+                "INSERT INTO platform_assignments (archive_id, platform, source, confidence, is_current, assigned_at) \
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![
+                    archive_id,
+                    platform,
+                    MANUAL_PLATFORM_SOURCE,
+                    encode_previous_assignment(&(
+                        current.as_ref().map(|(platform, _)| platform.clone()),
+                        current.as_ref().map(|(_, source)| source.clone())
+                    )),
+                    now
+                ],
             )
             .map_err(|error| db_error("failed to insert manual platform assignment", error))?;
             result.changed += 1;
@@ -10908,6 +11040,30 @@ pub(crate) fn scan_and_persist_folders_with_skipped(
     skipped: &[PathBuf],
     mount_root: &Path,
 ) -> Result<ScanPersistSummary> {
+    crate::ScanControl::run_unwatched(|control| {
+        scan_and_persist_folders_controlled(
+            database,
+            folders,
+            triggered_by,
+            skipped,
+            mount_root,
+            control,
+        )
+    })
+}
+
+/// [`scan_and_persist_folders_with_skipped`] that reports each source as it
+/// starts and stops before the next source once `control` asks: the sources
+/// already scanned are saved, the ones not reached are left exactly as they
+/// were (not attempted, so nothing of theirs is marked missing).
+pub(crate) fn scan_and_persist_folders_controlled(
+    database: &mut Database,
+    folders: &[RegisteredSourceFolder],
+    triggered_by: &str,
+    skipped: &[PathBuf],
+    mount_root: &Path,
+    control: &mut crate::ScanControl<'_>,
+) -> Result<ScanPersistSummary> {
     // An Advanced Protection rename whose library step is unfinished is
     // finished first, or the scan is refused (it would otherwise mark the
     // game missing and add it again unverified).
@@ -10920,8 +11076,20 @@ pub(crate) fn scan_and_persist_folders_with_skipped(
     // not end the process once this transaction has written into the
     // library file (see `exit_hold`).
     let _unfinished = crate::exit_hold::unfinished_write(database.path());
-    let result =
-        scan_and_persist_folders_transaction(database, folders, triggered_by, skipped, mount_root);
+    let result = scan_and_persist_folders_transaction(
+        database,
+        folders,
+        triggered_by,
+        skipped,
+        mount_root,
+        control,
+    );
+    if result.is_ok() {
+        control.report(crate::job_progress::JobProgress::new(
+            "Saving the library",
+            "steps",
+        ));
+    }
     match result {
         Ok(summary) => {
             if let Err(error) = database.validate_scan_source_commit(summary.scan_run_id) {
@@ -10964,6 +11132,7 @@ fn scan_and_persist_folders_transaction(
     triggered_by: &str,
     skipped: &[PathBuf],
     mount_root: &Path,
+    control: &mut crate::ScanControl<'_>,
 ) -> Result<ScanPersistSummary> {
     database.mark_interrupted_scan_runs()?;
     let scan_run_id = database.start_scan_run(triggered_by, None)?;
@@ -10998,7 +11167,22 @@ fn scan_and_persist_folders_transaction(
     let mut arcade_ingestion = crate::ingestion::ArcadeIngestionDiagnostics::default();
     let mut whdload_catalogues = crate::ingestion::whdload_dat::ScanCatalogues::default();
 
-    for folder in folders {
+    let mut stopped = false;
+    for (index, folder) in folders.iter().enumerate() {
+        if control.stopped() {
+            // Between sources only: what is finished is kept.
+            stopped = true;
+            control.stopped_at = Some(crate::ScanStoppedAt::Sources(
+                folders[index..].iter().map(|f| f.path.clone()).collect(),
+            ));
+            break;
+        }
+        control.report(
+            crate::job_progress::JobProgress::new("Scanning game folders", "folders")
+                .with_total(folders.len() as u64)
+                .at(index as u64)
+                .with_message(folder.path.display().to_string()),
+        );
         let covered = coverage
             .iter_mut()
             .find(|c| c.source_id == folder.id)
@@ -11107,6 +11291,7 @@ fn scan_and_persist_folders_transaction(
         let discovery = match ArchiveScanner::new(&folder_config)
             .with_trusted_nested_areas(nested_scan::trusted_paths(&area_plans))
             .with_listed_discs(database.listed_disc_paths(folder)?)
+            .with_stop(control.cancel)
             .scan_archives_with_cache_excluding(&fingerprint_refs, &excluded_roots)
         {
             Ok(discovery) => discovery,
@@ -11172,6 +11357,10 @@ fn scan_and_persist_folders_transaction(
             .extend(settled_areas.excluded.iter().cloned());
         covered.excluded_roots.sort();
         covered.excluded_roots.dedup();
+        // Paused part-way: what was reached is saved below like any partial
+        // walk (nothing unreached is called missing), then the scan stops.
+        let paused_here = discovery.stopped;
+        let discovery_entries_seen = discovery.entries_seen;
         let discovery_complete = discovery.is_complete() && arcade_complete;
         covered.state = if discovery_complete {
             ScanCoverageState::Complete
@@ -11186,7 +11375,14 @@ fn scan_and_persist_folders_transaction(
                     .into(),
             ));
         }
-        if !discovery.is_complete() {
+        if paused_here {
+            covered.diagnostic = Some(
+                "the scan was paused part-way through this source; what it reached is saved, \
+                 the rest is kept as it was"
+                    .into(),
+            );
+        }
+        if discovery.scan_errors_total > 0 {
             counts.errors_count += discovery.scan_errors_total as i64;
             let detail = discovery
                 .scan_errors
@@ -11248,6 +11444,7 @@ fn scan_and_persist_folders_transaction(
         let mut ingestion_evidence = Vec::new();
         let ingestion_started = std::time::Instant::now();
         if !arcade_specialist
+            && !paused_here
             && let Ok(report) = crate::ingestion::whdload_dat::discover(
                 &folder.path,
                 &fingerprint_refs,
@@ -11368,7 +11565,10 @@ fn scan_and_persist_folders_transaction(
         // reconciled.
         let mut scummvm_incomplete = false;
         let scummvm_executable = crate::scummvm_detection::resolve_scummvm_executable();
-        if scummvm_executable.is_some()
+        if paused_here {
+            // Not searched: its rows are kept as they were.
+            scummvm_incomplete = true;
+        } else if scummvm_executable.is_some()
             && !folder
                 .path
                 .canonicalize()
@@ -11748,7 +11948,9 @@ fn scan_and_persist_folders_transaction(
                 counts.archives_unchanged += folder_counts.archives_unchanged;
                 counts.archives_updated += folder_counts.archives_updated;
                 counts.archives_missing += folder_counts.archives_missing;
-                if discovery_complete {
+                if paused_here {
+                    // Not a result: the source keeps its last scan status.
+                } else if discovery_complete {
                     database.record_source_scan_result(
                         folder.id,
                         SourceScanStatus::Success,
@@ -11796,12 +11998,28 @@ fn scan_and_persist_folders_transaction(
                 folder_errors.push((folder.path.clone(), message));
             }
         }
+        if paused_here {
+            stopped = true;
+            control.stopped_at = Some(crate::ScanStoppedAt::WithinSource {
+                source: folder.path.clone(),
+                entries_checked: discovery_entries_seen as u64,
+                later: folders[index + 1..]
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .collect(),
+            });
+            break;
+        }
     }
 
     for covered in &mut coverage {
         if covered.state == ScanCoverageState::NotAttempted && skipped.contains(&covered.root) {
             covered.state = ScanCoverageState::Skipped;
             covered.diagnostic = Some("source intentionally disabled in configuration".into());
+        } else if covered.state == ScanCoverageState::NotAttempted && stopped {
+            covered.diagnostic = Some(
+                "the scan was stopped before this source; its games are kept as they were".into(),
+            );
         } else if covered.state == ScanCoverageState::NotAttempted {
             covered.diagnostic = Some("source was not attempted by this run".into());
         } else if covered.state == ScanCoverageState::Partial && covered.diagnostic.is_none() {
@@ -16041,6 +16259,78 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // Codex P2 on #779: the history derived "what this choice replaced" from
+    // the previous row, so choose, clear, choose again named the first choice
+    // as the one replaced, when the game had gone back to EmuWiz's own result
+    // in between. Now written down when the choice is made.
+    #[test]
+    fn a_choice_after_a_cleared_choice_records_what_it_really_replaced() {
+        let root = temp_dir("manual-previous-recorded");
+        let source = root.join("source");
+        let mount = root.join("mount");
+        write_archive_file(&source, "msx2/game.zip", b"contents");
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "test").unwrap();
+        let archive_id = find_archive(&database.load_archives().unwrap(), "msx2/game.zip").id;
+
+        database
+            .set_manual_platform(archive_id, "GameCube")
+            .unwrap();
+        database.clear_manual_platform(archive_id).unwrap();
+        database.set_manual_platform(archive_id, "Wii").unwrap();
+
+        let history = database.manual_platform_choice_history(10).unwrap();
+        let newest = &history[0];
+        assert_eq!(newest.platform, "Wii");
+        assert!(newest.previous_recorded);
+        assert_eq!(
+            newest.previous,
+            Some(("MSX2".to_string(), "folder_alias".to_string())),
+            "it replaced EmuWiz's own result, not the cleared choice"
+        );
+        let first = &history[1];
+        assert_eq!(first.platform, "GameCube");
+        assert_eq!(
+            first.previous,
+            Some(("MSX2".to_string(), "folder_alias".to_string()))
+        );
+
+        // A direct replacement of one choice by another is recorded as such.
+        database
+            .set_manual_platform(archive_id, "Dreamcast")
+            .unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert_eq!(
+            history[0].previous,
+            Some(("Wii".to_string(), MANUAL_PLATFORM_SOURCE.to_string()))
+        );
+
+        // A choice written before this was recorded (no record in the row)
+        // and not the game's first assignment: nothing is claimed.
+        database
+            .connection
+            .execute(
+                "UPDATE platform_assignments SET confidence = NULL WHERE source = ?1",
+                params![MANUAL_PLATFORM_SOURCE],
+            )
+            .unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert!(history.iter().all(|choice| !choice.previous_recorded));
+        // Older libraries hold other text there (for example "exact"): not a
+        // record either, and never read as one.
+        database
+            .connection
+            .execute(
+                "UPDATE platform_assignments SET confidence = 'exact' WHERE source = ?1",
+                params![MANUAL_PLATFORM_SOURCE],
+            )
+            .unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert!(history.iter().all(|choice| !choice.previous_recorded));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn clearing_manual_immediately_restores_the_latest_automatic_result_without_a_rescan() {
         let root = temp_dir("clear-manual-immediate-restore");
@@ -19029,6 +19319,48 @@ echo "$out"
         assert_eq!(find_archive(&after, "b.zip"), &before_b);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// History lists the system choices a person made, newest first, each
+    /// with what it replaced; a later choice or a cleared choice is no longer
+    /// current.
+    #[test]
+    fn manual_platform_choice_history_lists_choices_with_what_they_replaced() {
+        let root = temp_dir("manual-choice-history");
+        let source = root.join("source");
+        let mount = root.join("mount");
+        write_archive_file(&source, "a.zip", b"a");
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "test").unwrap();
+        let archive_id = find_archive(&database.load_archives().unwrap(), "a.zip").id;
+        assert!(
+            database
+                .manual_platform_choice_history(10)
+                .unwrap()
+                .is_empty()
+        );
+
+        database
+            .set_manual_platform(archive_id, "GameCube")
+            .unwrap();
+        database.set_manual_platform(archive_id, "Wii").unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].archive_id, archive_id);
+        assert_eq!(history[0].platform, "Wii");
+        assert!(history[0].is_current);
+        assert_eq!(
+            history[0].previous,
+            Some(("GameCube".to_string(), MANUAL_PLATFORM_SOURCE.to_string()))
+        );
+        assert_eq!(history[1].platform, "GameCube");
+        assert!(!history[1].is_current);
+        assert!(history[0].path.ends_with("a.zip"));
+
+        database.clear_manual_platform(archive_id).unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert!(history.iter().all(|choice| !choice.is_current));
     }
 
     #[test]

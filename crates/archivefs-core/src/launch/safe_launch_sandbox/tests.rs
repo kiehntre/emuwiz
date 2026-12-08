@@ -132,6 +132,55 @@ fn real_watched_spawn_attaches_only_scratch_and_cleans_on_exit() {
     assert_eq!(process.original_plan.sources().next(), Some(&source));
 }
 
+/// An adapter may add to the child's environment (Mesen: a short private
+/// TMPDIR, SDL told not to swallow SIGTERM), never replace its private HOME
+/// or XDG folders.
+#[test]
+fn extra_environment_reaches_the_child_but_never_replaces_the_private_folders() {
+    let f = Fixture::new();
+    for key in ISOLATING_VARIABLES {
+        let prepared = f.manager.prepare(&f.plan()).unwrap();
+        let workspace = prepared.workspace_path().to_owned();
+        let command = f.command(&prepared, "exit 0");
+        let refused = prepared
+            .spawn_with_environment(command, &[(key.into(), f.temp.path().into())])
+            .err()
+            .unwrap_or_else(|| panic!("{key} replaced"));
+        assert!(
+            matches!(
+                refused,
+                SafeLaunchSandboxError::ConfigIsolationFailed { .. }
+            ),
+            "{key}: {refused}"
+        );
+        assert!(!workspace.exists(), "{key}: refused workspace kept");
+    }
+    let prepared = f.manager.prepare(&f.plan()).unwrap();
+    let workspace = prepared.workspace_path().to_owned();
+    let private_tmp = f.temp.path().join("t");
+    host_fs::create_dir(&private_tmp).unwrap();
+    let command = f.command(
+        &prepared,
+        "printf '%s\\n%s\\n%s' \"$TMPDIR\" \"$EXTRA_FLAG\" \"$HOME\" >&2",
+    );
+    let mut process = prepared
+        .spawn_with_environment(
+            command,
+            &[
+                ("TMPDIR".into(), private_tmp.clone().into()),
+                ("EXTRA_FLAG".into(), "1".into()),
+            ],
+        )
+        .unwrap();
+    let report = wait(&mut process.process);
+    assert!(report.status.as_ref().unwrap().success());
+    let stderr = String::from_utf8_lossy(&report.stderr);
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines[0], private_tmp.to_str().unwrap());
+    assert_eq!(lines[1], "1");
+    assert_eq!(lines[2].trim_end_matches('/'), workspace.to_str().unwrap());
+}
+
 #[test]
 fn modification_between_planning_preparation_and_spawn_fails_closed() {
     let f = Fixture::new();
@@ -1431,7 +1480,7 @@ fn a_launcher_variable_is_added_but_never_replaces_a_private_folder() {
     let mut process = prepared
         .spawn_with_environment(
             command,
-            vec![("FLATPAK_USER_DIR".into(), "/person/flatpak".into())],
+            &[("FLATPAK_USER_DIR".into(), "/person/flatpak".into())],
         )
         .unwrap();
     let report = wait(&mut process.process);
@@ -1448,8 +1497,8 @@ fn a_launcher_variable_is_added_but_never_replaces_a_private_folder() {
         let marker = f.temp.path().join("started");
         let command = f.command(&prepared, &format!("printf x > '{}'", marker.display()));
         assert!(matches!(
-            prepared.spawn_with_environment(command, vec![(name.into(), "/person".into())]),
-            Err(SafeLaunchSandboxError::UnsafeMediaPolicy { .. })
+            prepared.spawn_with_environment(command, &[(name.into(), "/person".into())]),
+            Err(SafeLaunchSandboxError::ConfigIsolationFailed { .. })
         ));
         assert!(!marker.exists(), "{name}: nothing may start");
         assert!(!workspace.exists(), "{name}: the workspace is removed");

@@ -1,11 +1,13 @@
 //! Whole-card restore. Every card, backup and journal is a synthetic file in
 //! a temporary folder.
 
-use super::backup::{CardBackup, SourceStorage, backup_card, list_backups};
+use super::backup::{
+    CardBackup, SourceStorage, backup_card, discard_unused_repair, list_backups, repaired_backup,
+};
 use super::restore::{
     Places, RestorePreview, preview, recover, restore_hooked, restore_with, undo_with,
 };
-use super::tests::{add_ecc, ps1_card, ps1_save};
+use super::tests::{add_ecc, ps1_card, ps1_save, ps2_card_with_misplaced_records, psu};
 use super::*;
 use crate::memory_card_inventory::restore_guard::{
     Ps2RecoveryOutcome, Ps2RestoreStep, SIMULATED_CRASH, load_ps2_restore_journal, undo_with_hook,
@@ -217,7 +219,7 @@ fn every_emulator_that_may_hold_a_card_refuses_restore_and_undo() {
     for emulator in [
         "pcsx2",
         "duckstation",
-        "retroarch",
+        "retroarch playstation",
         "rpcs3",
         "other playstation",
     ] {
@@ -247,7 +249,7 @@ fn every_emulator_that_may_hold_a_card_refuses_restore_and_undo() {
         undo_with(
             &done.journal,
             &Guard::default(),
-            &Only("retroarch", EmulatorQuiescence::Running),
+            &Only("retroarch playstation", EmulatorQuiescence::Running),
         ),
         "RetroArch is running",
     );
@@ -770,7 +772,7 @@ fn every_emulator_refuses_a_missing_card_and_its_undo() {
     for emulator in [
         "pcsx2",
         "duckstation",
-        "retroarch",
+        "retroarch playstation",
         "rpcs3",
         "other playstation",
     ] {
@@ -1293,4 +1295,242 @@ fn a_drive_that_cannot_be_told_needs_a_chosen_place() {
     fs::write(&world.card, &world.before).unwrap();
     let storage = backup_card(&world.card, &world.dir.path().join("more")).unwrap();
     assert_eq!(storage.source_storage.unwrap().filesystem_id, None);
+}
+
+type Contents = Vec<(String, Vec<(String, Vec<u8>)>)>;
+
+/// Every save on a card: name and its files' names and bytes, as the second
+/// reader sees them.
+fn ps2_contents(bytes: &[u8]) -> Contents {
+    let mut saves: Vec<_> = ps2_memcard::MemoryCard::parse(bytes)
+        .and_then(|card| card.saves())
+        .unwrap()
+        .iter()
+        .map(|save| {
+            let mut files: Vec<_> = save
+                .files
+                .iter()
+                .map(|file| (file.name.clone(), file.data.clone()))
+                .collect();
+            files.sort();
+            (save.name.clone(), files)
+        })
+        .collect();
+    saves.sort();
+    saves
+}
+
+fn repairable(card: &Path) -> Vec<String> {
+    read_card(card)
+        .unwrap()
+        .saves
+        .into_iter()
+        .filter(|save| save.repairable)
+        .map(|save| save.name)
+        .collect()
+}
+
+/// A save an older EmuWiz wrote (games cannot find it) is offered for
+/// repair, repaired through the ordinary restore with a verified backup, and
+/// Undo puts the card back exactly; the saves keep exactly their files.
+#[test]
+fn a_ps2_save_games_cannot_find_is_repaired_with_a_verified_backup_and_undo() {
+    const SAVE: &str = "BESLES-50009GAME";
+    let faulty = ps2_card_with_misplaced_records(SAVE);
+    for (label, bytes) in [("plain", faulty.clone()), ("ecc", add_ecc(&faulty))] {
+        let world = World::new(bytes.clone(), bytes.clone());
+        assert_eq!(repairable(&world.card), vec![SAVE.to_string()], "{label}");
+
+        let repaired = repaired_backup(&world.card, SAVE, &world.places.backups).unwrap();
+        let repair = repaired.repair.clone().unwrap();
+        assert_eq!(repair.save_name, SAVE);
+        assert_eq!(repair.card_sha256, sha256_hex(&bytes));
+        assert_eq!(fs::read(&world.card).unwrap(), bytes, "{label}: only read");
+
+        let shown = preview(&repaired.record_file(), None, &Guard::default()).unwrap();
+        assert!(shown.saves_lost.is_empty(), "{label}");
+        let done = world.restore(&shown).unwrap();
+        let now = fs::read(&world.card).unwrap();
+        assert!(repairable(&world.card).is_empty(), "{label}: repaired");
+        assert_eq!(
+            ps2_contents(&now),
+            ps2_contents(&bytes),
+            "{label}: same files"
+        );
+        assert!(
+            read_card(&world.card).unwrap().health == CardHealth::Healthy,
+            "{label}"
+        );
+        // Records only: a handful of pages, never the files' data.
+        let page = if label == "ecc" { 528 } else { 512 };
+        let changed = now
+            .chunks(page)
+            .zip(bytes.chunks(page))
+            .filter(|(new, old)| new != old)
+            .count();
+        assert!(
+            changed >= 1 && changed <= repair.changed_pages + 1,
+            "{label}: {changed}"
+        );
+
+        undo_with(&done.journal, &Guard::default(), &CLOSED).unwrap();
+        assert_eq!(
+            fs::read(&world.card).unwrap(),
+            bytes,
+            "{label}: Undo restores"
+        );
+    }
+}
+
+/// A repaired copy never goes over a card that changed after it was made:
+/// the progress saved meanwhile would be lost.
+#[test]
+fn a_repaired_copy_is_refused_once_the_card_has_changed() {
+    const SAVE: &str = "BESLES-50009GAME";
+    let faulty = ps2_card_with_misplaced_records(SAVE);
+    let world = World::new(faulty.clone(), faulty.clone());
+    let repaired = repaired_backup(&world.card, SAVE, &world.places.backups).unwrap();
+    // The game saves meanwhile: a second save lands on the card.
+    let dir = tempfile::tempdir().unwrap();
+    let save_file = dir.path().join("other.psu");
+    fs::write(&save_file, psu("BASLUS-00001NEW", "New", &[3u8; 900])).unwrap();
+    let played = dir.path().join("played.ps2");
+    import_save_into_copy(&world.card, &save_file, &played).unwrap();
+    let played = fs::read(&played).unwrap();
+    fs::write(&world.card, &played).unwrap();
+
+    let refused = preview(&repaired.record_file(), None, &Guard::default()).unwrap_err();
+    assert!(
+        refused.to_string().contains("changed since this repair"),
+        "{refused}"
+    );
+    // Nor anywhere else.
+    let elsewhere = world.dir.path().join("cards/other.ps2");
+    fs::write(&elsewhere, &faulty).unwrap();
+    assert!(preview(&repaired.record_file(), Some(&elsewhere), &Guard::default()).is_err());
+    assert_eq!(fs::read(&world.card).unwrap(), played);
+}
+
+/// A save written as the console writes it is neither flagged nor changed.
+#[test]
+fn a_ps2_save_with_console_records_is_not_offered_for_repair() {
+    let world = World::new(
+        crate::memory_card_inventory::tests::ps2_inventory_fixture(),
+        crate::memory_card_inventory::tests::ps2_inventory_fixture(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let save_file = dir.path().join("save.psu");
+    fs::write(
+        &save_file,
+        psu("BESLES-50009GAME", "Imported", &[1u8; 3000]),
+    )
+    .unwrap();
+    let added = dir.path().join("added.ps2");
+    import_save_into_copy(&world.card, &save_file, &added).unwrap();
+    fs::copy(&added, &world.card).unwrap();
+    assert!(repairable(&world.card).is_empty());
+    let before = fs::read(&world.card).unwrap();
+    let refused = repaired_backup(&world.card, "BESLES-50009GAME", &world.places.backups);
+    assert!(refused.is_err());
+    assert_eq!(fs::read(&world.card).unwrap(), before);
+}
+
+/// A repair that is refused (an emulator is running) leaves no repaired copy
+/// among the backups, however often it is tried; the ordinary backup stays, and
+/// a repair that was applied keeps its copy, which its journal names.
+#[test]
+fn refused_repairs_leave_no_stray_backups_and_an_applied_one_keeps_its_copy() {
+    const SAVE: &str = "BESLES-50009GAME";
+    let faulty = ps2_card_with_misplaced_records(SAVE);
+    let world = World::new(faulty.clone(), faulty.clone());
+    let names = |world: &World| -> Vec<String> {
+        let mut found: Vec<String> = fs::read_dir(&world.places.backups)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+        found
+    };
+    let genuine = names(&world);
+    assert_eq!(genuine.len(), 2, "the backup and its record: {genuine:?}");
+
+    for _ in 0..3 {
+        let repaired = repaired_backup(&world.card, SAVE, &world.places.backups).unwrap();
+        let shown = preview(&repaired.record_file(), None, &Guard::default()).unwrap();
+        refused(
+            restore_with(
+                &shown,
+                &world.places,
+                &Guard::default(),
+                &Only("duckstation", EmulatorQuiescence::Running),
+            ),
+            "DuckStation is running",
+        );
+        let removed =
+            discard_unused_repair(&repaired, &world.places.backups, &world.places.journals);
+        assert!(removed.unwrap());
+        assert_eq!(names(&world), genuine, "no stray copy");
+    }
+    assert_eq!(
+        fs::read(&world.card).unwrap(),
+        faulty,
+        "the card never changed"
+    );
+    assert_eq!(list_backups(&world.places.backups).len(), 1);
+
+    // An ordinary backup is never removed by it.
+    let ordinary = list_backups(&world.places.backups).remove(0);
+    assert!(
+        !discard_unused_repair(&ordinary, &world.places.backups, &world.places.journals).unwrap()
+    );
+    assert_eq!(names(&world), genuine);
+
+    // A repair that was applied is evidence: its journal names the copy.
+    let repaired = repaired_backup(&world.card, SAVE, &world.places.backups).unwrap();
+    let shown = preview(&repaired.record_file(), None, &Guard::default()).unwrap();
+    world.restore(&shown).unwrap();
+    assert!(
+        !discard_unused_repair(&repaired, &world.places.backups, &world.places.journals).unwrap()
+    );
+    assert!(repaired.backup_file.exists() && repaired.record_file().exists());
+}
+
+/// A journal names the repaired copy even when the path has a quote, a
+/// backslash or a newline in it (JSON escapes them, so a byte search for the
+/// raw path misses it), and a journal that cannot be read as JSON leaves the
+/// copy where it is: neither can be shown not to name it.
+#[test]
+fn a_journal_naming_an_oddly_named_repair_or_unreadable_keeps_the_copy() {
+    const SAVE: &str = "BESLES-50009GAME";
+    let faulty = ps2_card_with_misplaced_records(SAVE);
+    let world = World::new(faulty.clone(), faulty);
+    let repaired = repaired_backup(&world.card, SAVE, &world.places.backups).unwrap();
+    fs::create_dir_all(&world.places.journals).unwrap();
+
+    let odd = world
+        .places
+        .backups
+        .join("odd-repaired-\"quote\\back\nline.mcd");
+    fs::copy(&repaired.backup_file, &odd).unwrap();
+    let odd_backup = CardBackup {
+        backup_file: odd.clone(),
+        ..repaired.clone()
+    };
+    let journal = world.places.journals.join("names-the-odd-copy.json");
+    fs::write(
+        &journal,
+        serde_json::to_vec(&serde_json::json!({ "steps": [{ "from": odd }] })).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !discard_unused_repair(&odd_backup, &world.places.backups, &world.places.journals).unwrap()
+    );
+    assert!(odd.exists());
+    fs::remove_file(&journal).unwrap();
+
+    fs::write(world.places.journals.join("broken.json"), b"{ not json").unwrap();
+    assert!(
+        !discard_unused_repair(&repaired, &world.places.backups, &world.places.journals).unwrap()
+    );
+    assert!(repaired.backup_file.exists() && repaired.record_file().exists());
 }

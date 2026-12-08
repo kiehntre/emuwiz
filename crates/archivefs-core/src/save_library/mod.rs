@@ -37,6 +37,8 @@ pub mod disc_check;
 pub(crate) mod path_text;
 pub mod pre_cheat;
 pub mod preserve;
+pub mod state_names;
+pub mod state_origin;
 pub mod states;
 pub mod storage;
 #[cfg(test)]
@@ -343,6 +345,9 @@ pub enum EntryKind {
         card_format: CardFormat,
         /// `mcs` / `psu`, when this save can be exported on its own.
         export_format: Option<&'static str>,
+        /// Games cannot find it, and EmuWiz can repair its folder records
+        /// (`memory_card_manager::backup::repaired_backup`).
+        repairable: bool,
     },
     State {
         slot: states::Slot,
@@ -734,6 +739,7 @@ fn read_card(card: &FoundCard, library: &mut SaveLibrary) {
                 name: save.name.clone(),
                 card_format: report.format,
                 export_format: report.export_format,
+                repairable: save.repairable,
             },
             platform,
             emulator: emulator.clone(),
