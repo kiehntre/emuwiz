@@ -89,6 +89,8 @@ pub(super) enum NavTarget {
     Route(Route),
     Tools,
     /// Not wired yet: shown, disabled, with the reason as its tooltip.
+    /// No entry is pending now that every page exists; kept for the next one.
+    #[allow(dead_code)]
     Pending(&'static str),
 }
 
