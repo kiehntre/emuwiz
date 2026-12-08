@@ -575,6 +575,39 @@ mod retroarch {
     }
 
     #[test]
+    fn a_history_folder_the_person_named_is_left_as_written() {
+        // A `~` (or absolute) history folder resolves the same way for the copy
+        // as for their own file, whatever HOME RetroArch runs with (for example
+        // an AppImage's `.home`), so it is not rewritten with EmuWiz's HOME.
+        let temp = tempfile::tempdir().unwrap();
+        let play = Play::new(
+            temp.path(),
+            "true",
+            "content_history_directory = \"~/history\"\ncontent_favorites_directory = \"/abs/favs\"\n",
+        );
+        play.choose(VisualPreset::ClassicCrt);
+        let (applied, arguments) = play.run("dizzy");
+        let pending = applied.unwrap().writeback.unwrap();
+        let copy = std::path::PathBuf::from(&arguments[2]);
+        let text = std::fs::read_to_string(&copy).unwrap();
+        assert_eq!(
+            config_value(&text, "content_history_directory"),
+            Some("~/history")
+        );
+        assert_eq!(
+            config_value(&text, "content_favorites_directory"),
+            Some("/abs/favs")
+        );
+        // The ones left at RetroArch's default are still pinned to their folder.
+        let real_dir = play.config.parent().unwrap();
+        assert_eq!(
+            config_value(&text, "content_image_history_directory"),
+            Some(real_dir.to_str().unwrap())
+        );
+        pending.discard();
+    }
+
+    #[test]
     fn after_play_the_persons_menu_changes_are_kept_and_the_style_never_is() {
         use crate::launch::cheat_runtime_retroarch::settings_writeback::write_back;
         let temp = tempfile::tempdir().unwrap();

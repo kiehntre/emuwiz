@@ -314,18 +314,6 @@ const HISTORY_DIRECTORIES: &[&str] = &[
     "content_video_history_directory",
 ];
 
-/// A leading `~` spelled out, so the path means the same wherever the
-/// settings are read from.
-fn home_expanded(value: &str, home: Option<&Path>) -> String {
-    match (home, value.strip_prefix('~')) {
-        (Some(h), Some("")) => h.to_string_lossy().into_owned(),
-        (Some(h), Some(rest)) if rest.starts_with('/') => {
-            format!("{}{rest}", h.to_string_lossy().trim_end_matches('/'))
-        }
-        _ => value.to_string(),
-    }
-}
-
 fn directive_lines(seed: &str) -> bool {
     seed.lines().any(|line| {
         let t = line.trim_start();
@@ -374,20 +362,25 @@ fn styled_copy(seed: &str, real: &Path) -> (String, Vec<String>) {
     // was given, which here is the launch's copy: pointed back at the
     // person's own files so a styled game is recorded in their history as
     // any other game is, and nothing is left behind in the copy's folder.
-    let home = std::env::var_os("HOME").map(PathBuf::from);
     for key in HISTORY_DIRECTORIES {
+        // A folder the person named (a `~` path, an absolute path) is left
+        // exactly as written: RetroArch reads this copy with the same HOME it
+        // would use for their own file, so it resolves the same way. Only
+        // "default" (beside the settings file) would otherwise land in the
+        // copy's folder, so it is pinned to the real settings folder.
         let named = seed
             .lines()
             .rfind(|l| key_of(l) == Some(key))
             .and_then(|l| l.split_once('='))
             .map(|(_, v)| v.trim().trim_matches('"').to_string())
-            .filter(|v| !v.is_empty() && v != "default");
-        let value = match (named, real.parent()) {
-            (Some(v), _) => home_expanded(&v, home.as_deref()),
-            (None, Some(folder)) => folder.to_string_lossy().into_owned(),
-            (None, None) => continue,
+            .is_some_and(|v| !v.is_empty() && v != "default");
+        if named {
+            continue;
+        }
+        let Some(folder) = real.parent() else {
+            continue;
         };
-        generated.push((key.to_string(), value));
+        generated.push((key.to_string(), folder.to_string_lossy().into_owned()));
     }
     let owned: Vec<String> = generated.iter().map(|(k, _)| k.clone()).collect();
     let mut text = String::new();
