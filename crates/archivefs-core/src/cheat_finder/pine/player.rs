@@ -241,12 +241,48 @@ pub fn readiness() -> Readiness {
     }
 }
 
+/// What happened to a session folder that was keeping progress and never
+/// reached its close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeftoverOffer {
+    /// Its saves are now with those waiting for the player's decision (or
+    /// nothing was left to keep); what was done, in words.
+    Offered(String),
+    /// A card in it could not be read in full, so nothing could be compared
+    /// or kept. The folder, with the session's card in it, is kept as it is
+    /// (never removed by itself); `why` is the reason in words.
+    Preserved { folder: PathBuf, why: String },
+}
+
+impl LeftoverOffer {
+    /// The words the player sees.
+    pub fn words(&self) -> String {
+        match self {
+            Self::Offered(said) => said.clone(),
+            Self::Preserved { folder, why } => format!(
+                "Saves of a Cheat Finder session that did not end normally could not be \
+                 offered yet ({why}). They stay in {}.",
+                folder.display()
+            ),
+        }
+    }
+}
+
 /// Puts the saves of sessions that were keeping progress and never reached
 /// their close (leftover folders in `parent`) with the saves waiting for the
 /// player's decision ([`keep::offer_leftover`]). Says what it did, or why it
 /// could not. The player's cards are not touched. Reads files and the
 /// process list: never call it on an interface thread.
 pub fn offer_leftover_progress(parent: &Path, places: &Places, records: &Path) -> Vec<String> {
+    offer_leftovers(parent, places, records)
+        .iter()
+        .map(LeftoverOffer::words)
+        .collect()
+}
+
+/// As [`offer_leftover_progress`], but says which folders were preserved
+/// because their card could not be read, so they can be listed and opened.
+pub fn offer_leftovers(parent: &Path, places: &Places, records: &Path) -> Vec<LeftoverOffer> {
     let Ok(listing) = crate::cheat_finder::leftovers::list_leftovers(parent) else {
         return Vec::new();
     };
@@ -275,13 +311,39 @@ pub fn offer_leftover_progress(parent: &Path, places: &Places, records: &Path) -
                 )
             });
             match offered {
-                Ok(said) => said,
-                Err(why) => Some(format!(
-                    "Saves of a Cheat Finder session that did not end normally could not be \
-                     offered yet ({why}). They stay in {}.",
-                    leftover.folder.display()
-                )),
+                Ok(said) => said.map(LeftoverOffer::Offered),
+                Err(why) => Some(LeftoverOffer::Preserved {
+                    folder: leftover.folder.clone(),
+                    why,
+                }),
             }
+        })
+        .collect()
+}
+
+/// Session folders in `parent` whose card could not be read in full, with
+/// why: kept as they are, never removed by EmuWiz. Read-only, and it needs
+/// no proof that a folder is unused, so a folder that cannot be proven
+/// unused is listed too. Reads files and the process list: never call it on
+/// an interface thread.
+pub fn preserved_session_cards(parent: &Path) -> Vec<(PathBuf, String)> {
+    use crate::cheat_finder::leftovers::{Status, list_leftovers};
+    let Ok(listing) = list_leftovers(parent) else {
+        return Vec::new();
+    };
+    let names = listing.leftovers.iter().map(|l| l.name.clone()).chain(
+        listing
+            .kept
+            .iter()
+            .filter(|kept| kept.status == Status::NotEstablished)
+            .map(|kept| kept.name.clone()),
+    );
+    names
+        .flat_map(|name| {
+            let folder = parent.join(name);
+            keep::unreadable_session_cards(&folder)
+                .into_iter()
+                .map(move |why| (folder.clone(), why))
         })
         .collect()
 }
