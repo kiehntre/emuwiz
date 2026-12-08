@@ -28,6 +28,7 @@ use archivefs_core::cheat_finder::scratch_cleanup::Discard;
 use archivefs_core::cheat_finder::script::{Command, parse_line, parse_script};
 use archivefs_core::cheat_finder::standalone::SaveChoice;
 use archivefs_core::cheat_finder::standalone::run::{PlayerStart, StandaloneRun};
+use archivefs_core::cheat_finder::xemu_session;
 use archivefs_core::memory_card_inventory::restore_guard::{ProcScanQuiescence, unix_now};
 use archivefs_core::memory_card_manager::restore::Places;
 use archivefs_core::save_library::storage::Guard;
@@ -90,6 +91,13 @@ emuwiz-cli cheat-finder keep-saves [--record <file>] [choice]
   --check-version        with probe: after a PCSX2 update, check that Cheat Finder works
                          with the installed version, in a fresh session that reads none
                          of your saves; a pass is remembered for that exact version
+
+Xbox (--profile xbox-xemu) runs your own xemu (the Flatpak when installed) on
+a session folder of its own, with copies of your firmware; your hard disk is
+only read, and what the session saves can be kept afterwards only if you say so:
+  --fresh                start on the xemu project's blank hard disk instead
+  --xemu-config <file>   your xemu settings (default: the ones EmuWiz finds)
+  --test-display         controller 1 is the keyboard; no devices; software rendering
 
 The game file is only read: the finder runs a copy. It never freezes values,
 or loads or saves states. On a Spectrum 48K (Fuse), an original Game Boy
@@ -158,8 +166,11 @@ pub(crate) struct Standalone {
     /// Hide every device from the emulator and render in software, for a
     /// session on a test display.
     test_display: bool,
+    /// The player's xemu settings file (default: the one EmuWiz finds).
+    xemu_config: Option<PathBuf>,
     /// Run the compatibility check for the installed emulator build, in a
-    /// fresh session, and remember a pass.
+    /// fresh session, and remember a pass. (xemu needs no option: an
+    /// unchecked xemu build is checked as its session starts.)
     check_version: bool,
     /// Keep the session's progress: at quit, this game's saves on the
     /// session's card copies go onto the player's cards (backed up first,
@@ -220,6 +231,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
                 keep_saves.replace_entire_card = Some(value("--replace-entire-card")?);
             }
             "--pcsx2-config" => standalone.pcsx2_config = Some(absolute(&value("--pcsx2-config")?)),
+            "--xemu-config" => standalone.xemu_config = Some(absolute(&value("--xemu-config")?)),
             "--profile" => {
                 let id = value("--profile")?;
                 profile = Some(profiles::by_id(&id).ok_or_else(|| {
@@ -537,6 +549,46 @@ pub fn run(args: Vec<String>) -> Outcome {
         }
         None => None,
     };
+    if profile.id == profiles::XEMU_PROFILE_ID {
+        if progress.is_some() || seed_config.is_some() || retroarch.is_some() || core.is_some() {
+            return Err("these options are for RetroArch sessions, not xemu".into());
+        }
+        if !firmware.is_empty() || standalone.pcsx2_config.is_some() {
+            return Err("xemu takes its firmware from your own xemu settings".into());
+        }
+        if standalone.keep_progress {
+            return Err("--keep-progress is not available for xemu yet".into());
+        }
+        let parent = scratch_parent(parent, default_scratch_parent)?;
+        catch_stop_signals();
+        let run = xemu_session::player::start_for_player(
+            content,
+            parent,
+            &xemu_session::player::XemuStart {
+                fresh: standalone.fresh,
+                blind,
+                test_display: standalone.test_display,
+                config: standalone.xemu_config.clone(),
+            },
+        );
+        return match run {
+            Ok(mut run) => {
+                if let Some(Ok(said) | Err(said)) = run.session().emulator().check_outcome.take() {
+                    say(&said);
+                }
+                drive(run, mode, commands, json)
+            }
+            Err(f) => {
+                if let Some(closing) = &f.closing {
+                    print(closing, json);
+                }
+                Err(f.reason.into())
+            }
+        };
+    }
+    if standalone.xemu_config.is_some() {
+        return Err("--xemu-config is for xemu sessions".into());
+    }
     if profile.id == profiles::PCSX2_PROFILE_ID {
         if progress.is_some() || seed_config.is_some() || retroarch.is_some() || core.is_some() {
             return Err("these options are for RetroArch sessions, not PCSX2".into());
@@ -556,7 +608,8 @@ pub fn run(args: Vec<String>) -> Outcome {
     }
     if standalone != Standalone::default() {
         return Err(
-            "--fresh, --pcsx2-config, --test-display and --check-version are for PCSX2 sessions"
+            "--fresh, --pcsx2-config, --test-display and --check-version are for PCSX2 and \
+             xemu sessions"
                 .into(),
         );
     }

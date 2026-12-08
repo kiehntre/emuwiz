@@ -234,7 +234,7 @@ impl ModsPageState {
     }
 
     /// A game searched on the player's own standalone emulator (PS2 on
-    /// PCSX2) is offered the finder whatever RetroArch can do with it: the
+    /// PCSX2, the original Xbox on xemu) is offered the finder whatever RetroArch can do with it: the
     /// page itself says what is installed and what is missing. Returns
     /// whether `platform` is such a game.
     pub(super) fn offer_finder_on_standalone(
@@ -243,7 +243,8 @@ impl ModsPageState {
         platform: &str,
         now: Instant,
     ) -> bool {
-        let standalone = super::cheat_finder_page::screens::is_playstation_2(platform);
+        let standalone = super::cheat_finder_page::screens::is_playstation_2(platform)
+            || super::cheat_finder_page::screens::is_xbox(platform);
         if standalone {
             self.set_finder_offer(game, Some(true), now);
         }
@@ -1349,6 +1350,11 @@ mod tests {
         assert!(state.offer_finder_on_standalone(7, "Sony PlayStation 2", now));
         assert!(state.finder_offered(Some(7)));
         assert!(!state.finder_offer_needed(7, now));
+        // So is an original Xbox game (xemu); an Xbox 360 game is not.
+        assert!(state.offer_finder_on_standalone(9, "Xbox", now));
+        assert!(state.finder_offered(Some(9)));
+        assert!(!state.offer_finder_on_standalone(10, "Xbox360", now));
+        assert!(!state.finder_offered(Some(10)));
         // Any other machine still waits for the RetroArch check.
         assert!(!state.offer_finder_on_standalone(8, "Game Boy", now));
         assert!(!state.finder_offered(Some(8)));

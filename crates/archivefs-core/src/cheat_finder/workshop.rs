@@ -2178,6 +2178,8 @@ impl Workshop {
             // within a small budget; anything else by its whole file.
             let disc = if self.profile_id == super::profiles::PCSX2_PROFILE_ID {
                 Some("ps2")
+            } else if self.profile_id == super::profiles::XEMU_PROFILE_ID {
+                Some("xbox")
             } else {
                 super::core_ram::binding(self.profile_id)
                     .map(|b| b.system)
