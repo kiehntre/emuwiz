@@ -28,6 +28,7 @@ pub(super) struct ToolPagesState {
     pub database: super::database_status_page::DatabaseStatusState,
     pub scan_history: super::scan_history::ScanHistoryState,
     pub save_continuity: super::save_continuity_page::State,
+    pub played_filter: super::played_page::Filter,
     pub alternative_provider_preview: super::alternative_provider_preview::State,
     pub netplay: super::netplay_preview::State,
     pub cheat_extras: super::cheat_extras_page::CheatExtrasState,
@@ -55,6 +56,7 @@ impl ToolPagesState {
             database: super::database_status_page::DatabaseStatusState::live(),
             scan_history: super::scan_history::ScanHistoryState::live(),
             save_continuity: super::save_continuity_page::State::live(),
+            played_filter: Default::default(),
             alternative_provider_preview: Default::default(),
             netplay: Default::default(),
             cheat_extras: Default::default(),
@@ -184,6 +186,12 @@ impl App {
                 }
             }
             ToolPage::SaveEditor => super::save_editor::show(ui, &mut self.tools.save_editor),
+            ToolPage::RecentlyPlayed => self.recently_played_page(ui),
+            ToolPage::WhatsNew => {
+                if let Some(route) = super::whats_new::show(ui) {
+                    self.go(route);
+                }
+            }
             ToolPage::HexWorkshop => super::hex_workshop::show(ui, &mut self.tools.hex_workshop),
             ToolPage::GameRecovery => {
                 use super::game_recovery::{Request, show};
