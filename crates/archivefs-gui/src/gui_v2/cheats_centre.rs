@@ -113,12 +113,7 @@ impl CheatsCentre {
 
 impl App {
     pub(super) fn cheats_centre(&mut self, ui: &mut egui::Ui) {
-        kit::page_header(
-            ui,
-            "Cheats Centre",
-            "Find, apply and keep cheats for your games.",
-            None,
-        );
+        kit::page_header(ui, "Cheats Centre", Section::CheatsMods.purpose(), None);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {

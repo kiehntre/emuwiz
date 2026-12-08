@@ -328,7 +328,7 @@ impl FeatureFamily {
             Self::DatsVerification => {
                 "Identify games, review evidence and make safe rename decisions."
             }
-            Self::CheatsMods => "Keep cheats, mods and their conflicts discoverable in one place.",
+            Self::CheatsMods => "Find, apply and keep cheats for your games.",
             Self::SavesStates => "Manage saves, snapshots, restores and memory-card workflows.",
             Self::Emulators => "Set up emulators and review the firmware they require.",
             Self::Mame => "Inspect MAME collections without hiding the existing MAME workflows.",
