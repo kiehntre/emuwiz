@@ -60,6 +60,9 @@ pub(super) struct SavesStatesState {
     pub(super) name_matches: NameMatches,
     /// When each listed save last changed, as the inventory worker read it.
     pub(super) modified: super::save_centre_rows::Modified,
+    /// The library game each listed save is verifiably tied to (the same
+    /// identity rule as the per-game page), for its name and cover.
+    pub(super) row_games: super::save_centre_rows::RowGames,
     /// Play with cheats sessions whose tracking could not be verified, from
     /// the last inventory.
     pub(super) cheat_failures: Vec<archivefs_core::sram_provenance::CheatTrackingFailure>,
@@ -657,7 +660,20 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         {
             for (record, card_location) in records.iter().zip(&card_locations) {
                 ui.push_id(&record.path, |ui| {
-                    record_card(ui, record, &mut app.imagery);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |after| i64::try_from(after.as_secs()).unwrap_or(0));
+                    record_card(
+                        ui,
+                        record,
+                        RowContext {
+                            game: app.saves_states.row_games.get(&record.path),
+                            modified: &app.saves_states.modified,
+                            now,
+                            imagery: &mut app.imagery,
+                            artwork: &mut app.artwork,
+                        },
+                    );
                     super::save_state_guidance::show(ui, record, state_target.as_ref());
                     let association = selected_game.as_ref().and_then(|game| {
                         game_association(
@@ -1343,98 +1359,194 @@ fn record_matches(record: &PersistentStateRecord, search: &str) -> bool {
         })
 }
 
-fn record_card(
-    ui: &mut egui::Ui,
-    record: &PersistentStateRecord,
-    imagery: &mut super::imagery::Imagery,
-) {
+/// A save, save state or memory card as a player reads it: the game's cover
+/// (or the emulator's icon), the game's name, who keeps it and when it last
+/// changed, with one plain line on what it is and its status. Paths, hashes
+/// and the long reasons are under Advanced. The actions that change anything
+/// (restore, back up, undo) are the existing ones drawn under the row.
+fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContext<'_>) {
+    use super::save_centre_rows::{SaveKind, date_label};
     let (restore_state, tone) = compatibility_label(record);
-    egui::Frame::new()
-        .fill(theme::card_fill(ui))
-        .stroke(theme::border(ui))
-        .corner_radius(8)
-        .inner_margin(egui::Margin::same(theme::SPACE_LG as i8))
-        .show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if let Some(platform) = emulator_platform_artwork(record.emulator) {
-                imagery.platform_icon(ui, platform, 38.0);
+    let kind = SaveKind::of(record);
+    let title = row.game.map_or_else(
+        || {
+            record
+                .path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .filter(|stem| !stem.is_empty())
+                .unwrap_or_else(|| kind.heading().to_string())
+        },
+        |game| game.title.clone(),
+    );
+    let mut subtitle = vec![
+        record.emulator.as_str().to_string(),
+        kind.heading().to_string(),
+    ];
+    if let Some(date) = date_label(row.modified, record, row.now) {
+        subtitle.push(date);
+    }
+    crate::ui::components::card(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            let side = 72.0;
+            match row.game {
+                Some(game) => {
+                    save_cover(ui, row.artwork, game.id, egui::vec2(side * 0.75, side));
+                }
+                None => {
+                    if let Some(platform) = emulator_platform_artwork(record.emulator) {
+                        row.imagery.platform_icon(ui, platform, side);
+                    }
+                }
             }
             ui.vertical(|ui| {
-                ui.strong(state_type_label(record.state_type));
-                ui.label(record.emulator.as_str());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(&title).size(22.0).strong());
+                    status_badge(ui, restore_state, tone);
+                });
+                ui.label(egui::RichText::new(subtitle.join("  ·  ")).color(theme::muted(ui)));
+                ui.label(kind.description());
+                if row.game.is_none() && matches!(kind, SaveKind::GameSave | SaveKind::SaveState) {
+                    ui.colored_label(
+                        theme::warning(ui),
+                        "Not matched to a game yet. EmuWiz never guesses from a file name.",
+                    );
+                }
+                if let Some(origin) = record.sram_origin.as_ref() {
+                    let (label, good) = match origin.state {
+                        _ if origin.adopted.is_some() => {
+                            ("You confirmed this save belongs to its game", true)
+                        }
+                        archivefs_core::sram_provenance::OriginState::Associated => {
+                            ("EmuWiz watched this game write it", true)
+                        }
+                        archivefs_core::sram_provenance::OriginState::NeedsReview => {
+                            ("Needs a look: what tied it to its game has changed", false)
+                        }
+                    };
+                    let colour = if good {
+                        theme::muted(ui)
+                    } else {
+                        theme::warning(ui)
+                    };
+                    ui.label(egui::RichText::new(label).color(colour));
+                    if let Some((label, hover)) = cheat_label(origin) {
+                        ui.colored_label(theme::warning(ui), label)
+                            .on_hover_text(hover);
+                    }
+                }
+                if matches!(
+                    record.portability_class,
+                    PortabilityClass::VersionBound | PortabilityClass::EmulatorBound
+                ) {
+                    ui.label("Check the emulator, version and profile before considering restore.");
+                }
             });
-            status_badge(ui, restore_state, tone);
         });
-        ui.label(match record.state_type {
-            PersistentStateType::NativeSave => "Usually contains your game progress.",
-            PersistentStateType::MemoryCard => "Contains saves for one or more games.",
-            PersistentStateType::SaveState => "Captures the running emulator and may stop working after a version or configuration change.",
-            PersistentStateType::NandOrVirtualDisk => "Contains more than one game's data and may include accounts, firmware or installed content.",
-            PersistentStateType::ConfigBoundState => "Emulator settings or state tied to a particular profile.",
-            PersistentStateType::CloudManaged => "Managed outside EmuWiz.",
-            PersistentStateType::Unknown => "EmuWiz could not safely classify this state.",
-        });
-        if let Some(origin)=record.sram_origin.as_ref(){
-            let confirmed = origin.adopted.is_some();
-            let label=match origin.state{
-                _ if confirmed=>"You confirmed · not observed by EmuWiz",
-                archivefs_core::sram_provenance::OriginState::Associated if origin.continues_adopted.is_some()=>"Associated · observed SRAM write, continuing a save you confirmed",
-                archivefs_core::sram_provenance::OriginState::Associated=>"Associated · observed SRAM write",
-                archivefs_core::sram_provenance::OriginState::NeedsReview=>"Needs review · origin evidence changed",
-            };
-            ui.strong(label);
-            if let Some((label, hover)) = cheat_label(origin) {
-                ui.colored_label(theme::warning(ui), label).on_hover_text(hover);
-            }
-            ui.label(&origin.explanation);
-            ui.small(format!("{}: {}",if confirmed{"Game you confirmed it for, SHA-256"}else{"Verified cartridge SHA-256"},origin.context.cartridge.sha256));
-        } else if !record.game_identity.is_empty() {
-            ui.add_space(theme::SPACE_XS);
-            ui.label(egui::RichText::new("Game identity").strong());
-            ui.label(
-                record
-                    .game_identity
-                    .iter()
-                    .filter_map(|i| i.value.as_deref())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
-        } else if matches!(record.state_type, PersistentStateType::NativeSave | PersistentStateType::SaveState) {
-            ui.label(egui::RichText::new("Unassigned · no trusted cartridge-to-save observation. Historical saves are never matched by filename.").color(theme::warning(ui)));
-        }
-        ui.label(match record.state_type {
-            PersistentStateType::SaveState => format!(
-                "Compatibility: {} · emulator {}{}",
-                restore_state,
-                record.emulator.as_str(),
-                record
-                    .emulator_version
-                    .as_deref()
-                    .map(|version| format!(" version {version}"))
-                    .unwrap_or_default()
-            ),
-            PersistentStateType::MemoryCard => "Container: restore the card through its supported workflow; it is not a single save file.".to_string(),
-            PersistentStateType::NativeSave if record.provenance.contains("PS2 card save directory") => "Card save set: this is a directory/set and must be handled as one unit.".to_string(),
-            _ => format!("Restore status: {restore_state}"),
-        });
-        if matches!(record.portability_class, PortabilityClass::VersionBound | PortabilityClass::EmulatorBound) {
-            ui.label("Check the emulator, version and profile before considering restore.");
-        }
-        ui.collapsing("Advanced details", |ui| {
-            ui.label(format!("Path: {}", record.path.display()));
-            ui.label(format!("State type: {}", state_type_label(record.state_type)));
-            ui.label(format!("Portability: {}", portability_label(record.portability_class)));
-            ui.label(format!("Size: {} bytes", record.size_bytes));
-            ui.label(&record.provenance);
-            if let Some(origin)=&record.sram_origin{
-                let seen=if origin.adopted.is_some(){"When you confirmed"}else{"Observed"};
-                ui.label(format!("{seen}, installation: {}",origin.context.executable.path.display()));
-                ui.label(format!("{seen}, core: {} · SHA-256 {}",origin.context.core.path.display(),origin.context.core.sha256));
-                ui.label(format!("Settings scope: {} · session {}",origin.context.scope.configuration.path.display(),origin.session));
-            }
-            for warning in &record.warnings { ui.label(warning); }
-        });
+        crate::ui::components::collapsible_section(
+            ui,
+            ("save-row-advanced", &record.path),
+            "Advanced details",
+            false,
+            |ui| {
+                ui.label(format!("Path: {}", record.path.display()));
+                ui.label(format!(
+                    "State type: {}",
+                    state_type_label(record.state_type)
+                ));
+                ui.label(format!(
+                    "Portability: {}",
+                    portability_label(record.portability_class)
+                ));
+                ui.label(format!("Size: {} bytes", record.size_bytes));
+                ui.label(&record.provenance);
+                if let Some(version) = &record.emulator_version {
+                    ui.label(format!("Emulator version: {version}"));
+                }
+                if let Some(origin) = &record.sram_origin {
+                    let seen = if origin.adopted.is_some() {
+                        "When you confirmed"
+                    } else {
+                        "Observed"
+                    };
+                    ui.label(&origin.explanation);
+                    ui.label(format!(
+                        "{}: {}",
+                        if origin.adopted.is_some() {
+                            "Game you confirmed it for, SHA-256"
+                        } else {
+                            "Verified cartridge SHA-256"
+                        },
+                        origin.context.cartridge.sha256
+                    ));
+                    ui.label(format!(
+                        "{seen}, installation: {}",
+                        origin.context.executable.path.display()
+                    ));
+                    ui.label(format!(
+                        "{seen}, core: {} · SHA-256 {}",
+                        origin.context.core.path.display(),
+                        origin.context.core.sha256
+                    ));
+                    ui.label(format!(
+                        "Settings scope: {} · session {}",
+                        origin.context.scope.configuration.path.display(),
+                        origin.session
+                    ));
+                } else if !record.game_identity.is_empty() {
+                    ui.label(format!(
+                        "Game identity: {}",
+                        record
+                            .game_identity
+                            .iter()
+                            .filter_map(|i| i.value.as_deref())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                for warning in &record.warnings {
+                    ui.label(warning);
+                }
+            },
+        );
     });
+}
+
+/// What a row needs besides the record: the game it was matched to, when it
+/// last changed, "now", and the picture caches.
+pub(super) struct RowContext<'a> {
+    pub game: Option<&'a super::save_centre_rows::RowGame>,
+    pub modified: &'a super::save_centre_rows::Modified,
+    pub now: i64,
+    pub imagery: &'a mut super::imagery::Imagery,
+    pub artwork: &'a mut super::artwork::Artwork,
+}
+
+/// The game's cover from local artwork only (never a provider request), or
+/// a plain panel when there is none. Off-screen covers are not requested.
+fn save_cover(
+    ui: &mut egui::Ui,
+    artwork: &mut super::artwork::Artwork,
+    game: i64,
+    size: egui::Vec2,
+) {
+    use super::artwork::Picture;
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.painter().rect_filled(rect, 6.0, theme::deep_fill(ui));
+    let key = artwork.request_local(game, super::media_sources::Kind::Cover);
+    if let Some(Picture::Ready { texture, .. }) = artwork.pictures.get(&key) {
+        let natural = texture.size_vec2();
+        let factor = (size.x / natural.x).min(size.y / natural.y);
+        ui.painter().image(
+            texture.id(),
+            egui::Rect::from_center_size(rect.center(), natural * factor),
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
 }
 
 fn emulator_platform_artwork(emulator: StateEmulator) -> Option<&'static str> {

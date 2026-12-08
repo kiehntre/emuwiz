@@ -142,7 +142,9 @@ pub(crate) use r2_rename::validate_selection_for_test;
 mod computer_play;
 mod keep_progress_view;
 mod kept_copies;
+mod nav_groups;
 mod play_history_settings;
+mod quick_actions;
 mod recently_played;
 mod recording_integrity;
 #[cfg(test)]
@@ -168,8 +170,6 @@ mod setup_portability;
 #[path = "tests/shared_scroll.rs"]
 mod shared_scroll_tests;
 mod shortcuts;
-mod nav_groups;
-mod quick_actions;
 mod simple_shell;
 mod single_file_restore;
 mod source_impact;
@@ -2533,6 +2533,17 @@ impl App {
                                         self.saves_states.state_names = state_names;
                                         self.saves_states.name_matches = name_matches;
                                         self.saves_states.modified = modified;
+                                        self.saves_states.row_games = self
+                                            .saves_states
+                                            .inventory
+                                            .as_ref()
+                                            .map(|inventory| {
+                                                save_centre_rows::confirmed_games(
+                                                    &inventory.records,
+                                                    &self.library.games,
+                                                )
+                                            })
+                                            .unwrap_or_default();
                                         self.saves_states.cheat_failures = cheat_failures;
                                         self.saves_states.tracking.offers = adoption_offers;
                                         self.saves_states.tracking.adopted = adopted;

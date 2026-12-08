@@ -35,6 +35,93 @@ pub(super) fn modified_times(records: &[PersistentStateRecord]) -> Modified {
         .collect()
 }
 
+/// The library game a save is verifiably tied to, for its name and cover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RowGame {
+    pub id: i64,
+    pub title: String,
+    pub platform: String,
+}
+
+pub(super) type RowGames = BTreeMap<PathBuf, RowGame>;
+
+/// Ties each record to its game by the existing identity rule
+/// (`saves_states::record_belongs_to_game`) and nothing weaker: a file name
+/// never names a game here. Candidate games come from an index of the
+/// library's own verified identities and cartridge paths, so this is one
+/// pass over the library, not one per save.
+pub(super) fn confirmed_games(
+    records: &[PersistentStateRecord],
+    library: &[super::library::Game],
+) -> RowGames {
+    use archivefs_core::game_identity::IdentityStatus;
+    use std::collections::HashMap;
+    let mut by_path: HashMap<&std::path::Path, Vec<&super::library::Game>> = HashMap::new();
+    let mut by_identity: HashMap<
+        (archivefs_core::game_identity::IdentityKind, &str),
+        Vec<&super::library::Game>,
+    > = HashMap::new();
+    for game in library {
+        by_path
+            .entry(game.archive.absolute_path.as_path())
+            .or_default()
+            .push(game);
+        if let Some(report) = game.archive.identity_report.as_ref() {
+            for evidence in &report.evidence {
+                if evidence.status == IdentityStatus::Verified
+                    && let Some(value) = evidence.value.as_deref()
+                {
+                    by_identity
+                        .entry((evidence.kind, value))
+                        .or_default()
+                        .push(game);
+                }
+            }
+        }
+    }
+    let mut found = RowGames::new();
+    for record in records {
+        let mut candidates: Vec<&super::library::Game> = Vec::new();
+        if let Some(origin) = record.sram_origin.as_ref() {
+            candidates.extend(
+                by_path
+                    .get(origin.context.cartridge.path.as_path())
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        for identity in &record.game_identity {
+            if identity.status == IdentityStatus::Verified
+                && let Some(value) = identity.value.as_deref()
+            {
+                candidates.extend(
+                    by_identity
+                        .get(&(identity.kind, value))
+                        .into_iter()
+                        .flatten(),
+                );
+            }
+        }
+        // Exactly one game, and the full existing rule agrees: otherwise the
+        // row stays unmatched (two games for one save are never guessed between).
+        candidates.sort_by_key(|game| game.archive.id);
+        candidates.dedup_by_key(|game| game.archive.id);
+        if let [game] = candidates.as_slice()
+            && super::saves_states::record_belongs_to_game(record, game)
+        {
+            found.insert(
+                record.path.clone(),
+                RowGame {
+                    id: game.archive.id,
+                    title: game.title.clone(),
+                    platform: game.platform.clone(),
+                },
+            );
+        }
+    }
+    found
+}
+
 /// The kind of thing a row is, for its icon, heading and plain description.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SaveKind {
