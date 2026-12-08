@@ -395,7 +395,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     page_kit::page_header(
         ui,
         "Memory Cards",
-        "Your PlayStation memory cards: look inside, back them up and copy single saves.",
+        INTRO,
         None,
     );
     ui.horizontal_wrapped(|ui| {
