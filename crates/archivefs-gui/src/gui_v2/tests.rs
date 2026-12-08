@@ -455,6 +455,26 @@ fn gui_v2_quick_rename_is_a_native_dat_child_route() {
 }
 
 #[test]
+fn gui_v2_rename_games_has_its_own_title_and_no_generic_games_header() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.router.current = Route::RenameGames;
+    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings.iter().any(|value| value == "Rename Games"),
+        "{strings:?}"
+    );
+    // The shared section header ("Games" and its tip) would repeat the title.
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains("The full catalogue list")),
+        "{strings:?}"
+    );
+}
+
+#[test]
 fn gui_v2_dat_page_offers_the_same_quick_rename_route() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
