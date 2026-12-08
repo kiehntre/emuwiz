@@ -669,10 +669,7 @@ impl KeptCopyUse<'_> {
     /// Whether the kept folder is free, and when it is not: the emulator in
     /// the way (`None` when a lease or the folder itself is), and whether
     /// that emulator was looked for because every disk is of its kind.
-    fn check(
-        &self,
-        binding: &DirectorySaveBinding,
-    ) -> (EmulatorQuiescence, Option<String>, bool) {
+    fn check(&self, binding: &DirectorySaveBinding) -> (EmulatorQuiescence, Option<String>, bool) {
         let state = |state| (state, None, false);
         let folder = Path::new(&binding.profile);
         let mut paths: Vec<PathBuf> = if folder.exists() {
