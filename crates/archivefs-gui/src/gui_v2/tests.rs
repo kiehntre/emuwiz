@@ -3694,6 +3694,8 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             collection_sort: Default::default(),
             one_per_game: Default::default(),
             cheat_tracking_dismissed: Default::default(),
+            nav_pinned: Vec::new(),
+            nav_collapsed: Default::default(),
         },
     )
     .unwrap();
