@@ -2112,6 +2112,66 @@ fn a_later_receipt_is_read_and_a_save_continuing_a_withdrawn_confirmation_is_not
     assert_eq!(shown.explanation, CONFIRMATION_WITHDRAWN);
 }
 
+/// Codex P2 on #780: a save continuing a confirmation the player has since
+/// taken back is still recorded for its game, but is not tracked, so it can
+/// be confirmed again. Before, "already tracked" refused it for good.
+#[test]
+fn a_save_continuing_a_withdrawn_confirmation_can_be_confirmed_again() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let ctx = context(t.path());
+    let save = ctx.scope.saves.join("game.srm");
+    fs::write(&save, b"continued").unwrap();
+    let store = store::Store::open(&t.path().join("origins"), true).unwrap();
+    let receipt = |continues: Option<&str>| Receipt {
+        version: 1,
+        session: "later".into(),
+        context: ctx.clone(),
+        origins: vec![SramOrigin {
+            state: OriginState::Associated,
+            session: "later".into(),
+            context: ctx.clone(),
+            artifact: object(&save).unwrap().0,
+            explanation: "witness".into(),
+            made_with_cheats: false,
+            adopted: None,
+            continues_adopted: continues.map(Into::into),
+        }],
+        reason: None,
+    };
+    let sha = ctx.cartridge.sha256.clone();
+    // Control: a standing record of the same bytes does track it.
+    store
+        .publish(&format!("plain.{}", store::LATER), &receipt(None))
+        .unwrap();
+    let claims = adopt::Claims::read(&store, Some(&ctx.scope)).unwrap();
+    assert_eq!(
+        claims.refuses(&save, &sha),
+        Some("This save is already tracked")
+    );
+    // The only record continues a confirmation that no longer stands.
+    let t2 = tempfile::tempdir().unwrap();
+    let store = store::Store::open(&t2.path().join("origins"), true).unwrap();
+    store
+        .publish(
+            &format!("later.{}", store::LATER),
+            &receipt(Some("withdrawn-confirmation")),
+        )
+        .unwrap();
+    let claims = adopt::Claims::read(&store, Some(&ctx.scope)).unwrap();
+    assert_eq!(
+        claims.refuses(&save, &sha),
+        None,
+        "not tracked: confirmable again"
+    );
+    assert_eq!(
+        claims.refuses(&save, "another-game"),
+        Some("This save is recorded for another game"),
+        "still recorded for its own game"
+    );
+}
+
 /// S6: a game kept as the one ROM inside a ZIP is recorded by the ROM's own
 /// verified bytes, and stays current only while that ZIP is unchanged.
 #[test]
