@@ -111,19 +111,15 @@ impl BoundFile {
             ));
         }
         let identity = CapturedFileIdentity::capture(&metadata);
-        let mut hash = Sha256::new();
-        let mut remaining = identity.size;
-        let mut buffer = [0; 65536];
-        while remaining > 0 {
-            let size = remaining.min(buffer.len() as u64) as usize;
-            file.read_exact(&mut buffer[..size]).map_err(config_io)?;
-            hash.update(&buffer[..size]);
-            remaining -= size as u64;
-        }
+        // Read in full, unless this run already read this very file (same
+        // device, inode, length and both times, from the open descriptor)
+        // and nothing can have written to it since.
+        let sha256 =
+            super::hash_evidence::sha256_of_open_file(&mut file, identity).map_err(config_io)?;
         let result = Self {
             path: path.into(),
             identity,
-            sha256: hash.finalize().into(),
+            sha256,
         };
         if !result.metadata_matches()
             || CapturedFileIdentity::capture(&file.metadata().map_err(config_io)?) != identity

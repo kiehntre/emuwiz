@@ -7,13 +7,18 @@
 //! * `--set-shader <preset>`: a shader preset the person's RetroArch already
 //!   has, for this run only (RetroArch keeps shaders in preset files and
 //!   saves one only when the person asks it to in its menu);
-//! * `--appendconfig <file>`: an EmuWiz-owned file with the Amiga's correct
-//!   picture shape (`aspect_ratio_index`, "Core provided") and
-//!   `config_save_on_exit = "false"`. RetroArch otherwise writes appended
-//!   values back into the person's `retroarch.cfg`
-//!   (`docs/research/RETROARCH_APPENDCONFIG_PERSISTENCE_TEST.md`, test 2:
-//!   the base file stayed byte-identical with this guard; APOLLO repeated the
-//!   check against a copy of a real configuration that saves on exit).
+//! * the Amiga's correct picture shape (`aspect_ratio_index`, "Core
+//!   provided"), which RetroArch would otherwise save into the person's
+//!   `retroarch.cfg` on exit when they keep "save configuration on exit" on
+//!   (`docs/research/RETROARCH_APPENDCONFIG_PERSISTENCE_TEST.md`; APOLLO
+//!   repeated the check). Two ways keep it out of their file:
+//!   * they save on exit: RetroArch runs on a private copy of their settings
+//!     (`--config`), and once it exits the settings they changed during play
+//!     are written back with the Play-with-cheats write-back
+//!     (`settings_writeback`: only keys they already have, never this
+//!     launch's own keys, backup first, only if their file is unchanged);
+//!   * they do not: an EmuWiz-owned `--appendconfig` with
+//!     `config_save_on_exit = "false"` (nothing would have been saved anyway).
 //!
 //! A style is offered only when the shader preset it needs exists in this
 //! installation, in the shader language its video driver uses. The shader
@@ -25,6 +30,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::presets::VisualPreset;
+use crate::launch::cheat_runtime_retroarch::settings_writeback::{self, SettingsWriteback};
 
 /// RetroArch's "Core provided" aspect ratio (`ASPECT_RATIO_CORE` in
 /// `gfx/video_defines.h`, RetroArch 1.22): the shape the core reports, which
@@ -273,19 +279,258 @@ pub fn write_appended_settings(dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// The style that was added to a launch, and the settings write-back to run
+/// once RetroArch exits (only when RetroArch runs on a copy of the person's
+/// settings).
+#[derive(Debug)]
+pub struct AppliedStyle {
+    pub preset: VisualPreset,
+    pub writeback: Option<PendingStyleWriteback>,
+}
+
+/// Settings changed during a styled session, to be kept after it ends.
+#[derive(Debug)]
+pub struct PendingStyleWriteback {
+    pub(crate) writeback: SettingsWriteback,
+    scratch_dir: PathBuf,
+}
+
+/// Keys the style sets itself: never written back to the person's file.
+const STYLE_OWNED_KEYS: &[&str] = &[
+    "aspect_ratio_index",
+    "core_options_path",
+    "rgui_config_directory",
+    "video_shader",
+    "video_shader_enable",
+];
+
+/// RetroArch's playlist and history folder settings. `default` (RetroArch's
+/// own default, and what most people have) means "beside the settings file".
+const HISTORY_DIRECTORIES: &[&str] = &[
+    "content_favorites_directory",
+    "content_history_directory",
+    "content_image_history_directory",
+    "content_music_history_directory",
+    "content_video_history_directory",
+];
+
+fn directive_lines(seed: &str) -> bool {
+    seed.lines().any(|line| {
+        let t = line.trim_start();
+        t.starts_with("#include") || t.starts_with("#reference")
+    })
+}
+
+fn key_of(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    if t.starts_with('#') {
+        return None;
+    }
+    t.split_once('=').map(|(k, _)| k.trim())
+}
+
+/// The person's settings with the style's keys replaced: every other line is
+/// kept exactly, so controls, video, folders and saves are as in normal Play.
+/// Also points RetroArch back at the person's own configuration folder (core
+/// options and per-game overrides), which it would otherwise look for beside
+/// the copy.
+fn styled_copy(seed: &str, real: &Path) -> (String, Vec<String>) {
+    let mut generated = vec![(
+        "aspect_ratio_index".to_string(),
+        CORE_PROVIDED_ASPECT_INDEX.to_string(),
+    )];
+    for (key, value) in
+        crate::launch::cheat_runtime_retroarch::beside_the_settings(Some(seed), real)
+    {
+        generated.push((key.to_string(), value));
+    }
+    let names = |key: &str| {
+        seed.lines()
+            .rfind(|l| key_of(l) == Some(key))
+            .and_then(|l| l.split_once('='))
+            .is_some_and(|(_, v)| !v.trim().trim_matches('"').is_empty())
+    };
+    if !names("rgui_config_directory")
+        && let Some(folder) = real.parent()
+    {
+        generated.push((
+            "rgui_config_directory".to_string(),
+            folder.to_string_lossy().into_owned(),
+        ));
+    }
+    // RetroArch keeps its playlists and history beside the settings file it
+    // was given, which here is the launch's copy: pointed back at the
+    // person's own files so a styled game is recorded in their history as
+    // any other game is, and nothing is left behind in the copy's folder.
+    for key in HISTORY_DIRECTORIES {
+        // A folder the person named (a `~` path, an absolute path) is left
+        // exactly as written: RetroArch reads this copy with the same HOME it
+        // would use for their own file, so it resolves the same way. Only
+        // "default" (beside the settings file) would otherwise land in the
+        // copy's folder, so it is pinned to the real settings folder.
+        let named = seed
+            .lines()
+            .rfind(|l| key_of(l) == Some(key))
+            .and_then(|l| l.split_once('='))
+            .map(|(_, v)| v.trim().trim_matches('"').to_string())
+            .is_some_and(|v| !v.is_empty() && v != "default");
+        if named {
+            continue;
+        }
+        let Some(folder) = real.parent() else {
+            continue;
+        };
+        generated.push((key.to_string(), folder.to_string_lossy().into_owned()));
+    }
+    let owned: Vec<String> = generated.iter().map(|(k, _)| k.clone()).collect();
+    let mut text = String::new();
+    for line in seed.lines() {
+        if key_of(line).is_some_and(|k| owned.iter().any(|o| o == k)) {
+            continue;
+        }
+        text.push_str(line.trim_end());
+        text.push('\n');
+    }
+    text.push_str("# --- picture style for this launch only (EmuWiz) ---\n");
+    for (key, value) in &generated {
+        text.push_str(&format!("{key} = \"{value}\"\n"));
+    }
+    (text, owned)
+}
+
+/// Replaces (or adds) the `--config` argument.
+fn set_config_argument(arguments: &mut Vec<OsString>, config: &Path) {
+    match arguments.iter().position(|a| a == "--config") {
+        Some(i) if i + 1 < arguments.len() => arguments[i + 1] = config.as_os_str().to_owned(),
+        _ => {
+            arguments.push("--config".into());
+            arguments.push(config.as_os_str().to_owned());
+        }
+    }
+}
+
+/// Runs RetroArch on a private copy of the person's settings and prepares
+/// keeping what they change during play.
+fn prepare_copy(
+    seed: &str,
+    real: &Path,
+    shader_preset: &Path,
+    output_dir: &Path,
+    backup_dir: &Path,
+    arguments: &mut Vec<OsString>,
+) -> Result<PendingStyleWriteback, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let scratch_dir = output_dir.join(format!("session-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch_dir)
+        .map_err(|e| e.to_string())?;
+    let (text, mut owned) = styled_copy(seed, real);
+    // The shader the style turns on is as temporary as its shape.
+    for key in STYLE_OWNED_KEYS {
+        if !owned.iter().any(|o| o == key) {
+            owned.push((*key).to_string());
+        }
+    }
+    let copy = scratch_dir.join("retroarch.cfg");
+    let written = crate::atomic_write_text(&copy, &text).map_err(|e| e.to_string());
+    if let Err(error) = written {
+        let _ = std::fs::remove_dir(&scratch_dir);
+        return Err(error);
+    }
+    set_config_argument(arguments, &copy);
+    arguments.push("--set-shader".into());
+    arguments.push(shader_preset.as_os_str().to_owned());
+    Ok(PendingStyleWriteback {
+        writeback: SettingsWriteback {
+            copy,
+            real: real.to_path_buf(),
+            launched: text,
+            real_sha256: settings_writeback::sha256(seed.as_bytes()),
+            owned,
+            launch_root: scratch_dir.clone(),
+            backup_dir: backup_dir.to_path_buf(),
+            home: std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute()),
+        },
+        scratch_dir,
+    })
+}
+
+/// A process's start time from `/proc` (so a reused pid is never mistaken
+/// for the launched one), or `None` once it is gone.
+fn process_start_time(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_name = stat.rsplit_once(')')?.1;
+    // Fields after the command name; start time is field 22 overall.
+    after_name.split_whitespace().nth(19).map(str::to_string)
+}
+
+impl PendingStyleWriteback {
+    /// Removes the launch's private copy (also when the launch never started).
+    pub fn discard(self) {
+        self.cleanup();
+    }
+
+    /// Removes the launch's own private folder: the copy and anything
+    /// RetroArch kept beside it (for example an empty video history). Only a
+    /// real folder this launch created (never a link, never a path outside
+    /// EmuWiz's `apollo` folder) is removed.
+    fn cleanup(&self) {
+        let _ = std::fs::remove_file(&self.writeback.copy);
+        let dir = &self.scratch_dir;
+        let ours = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("session-"))
+            && std::fs::symlink_metadata(dir)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+        if ours {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Waits (on its own thread, so the interface is never held) for the
+    /// launched RetroArch to exit, then keeps what the person changed.
+    pub fn watch(self, pid: u32) {
+        let started = process_start_time(pid);
+        let spawned = std::thread::Builder::new()
+            .name("apollo-retroarch-writeback".into())
+            .spawn(move || {
+                while started.is_some() && process_start_time(pid) == started {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                let result = settings_writeback::write_back(&self.writeback);
+                log::info!("APOLLO: {}", result.words());
+                self.cleanup();
+            });
+        if let Err(error) = spawned {
+            // The copy is left in place: RetroArch is using it.
+            log::warn!("APOLLO: settings changed during play will not be kept: {error}");
+        }
+    }
+}
+
 /// Adds the remembered style for this game (else the system default) to a
 /// plain RetroArch Play command. Never blocks a launch: anything that cannot
 /// be read, shown or written is logged and the launch uses RetroArch's own
 /// settings.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_remembered_retroarch_style(
     store: &Path,
     output_dir: &Path,
+    backup_dir: &Path,
     platform_id: &str,
     game_key: Option<&str>,
     real_config: &Path,
     configured_shader_dir: Option<&Path>,
     arguments: &mut Vec<OsString>,
-) -> Option<VisualPreset> {
+) -> Option<AppliedStyle> {
     let file = match super::store::load_display_presets_at(store) {
         Ok(file) => file,
         Err(error) => {
@@ -311,6 +556,36 @@ pub fn apply_remembered_retroarch_style(
             return None;
         }
     };
+    let (seed, _) = crate::launch::cheat_runtime_retroarch::read_seed_config(real_config);
+    // Their settings are saved on exit: run on a copy and keep what they
+    // change. A settings file with `#include`/`#reference` lines cannot be
+    // copied faithfully, so it takes the guarded route below.
+    if let Some(seed) = seed.as_deref()
+        && crate::launch::cheat_runtime_retroarch::saves_settings_on_exit(Some(seed))
+        && !directive_lines(seed)
+    {
+        let mut with_copy = arguments.clone();
+        match prepare_copy(
+            seed,
+            real_config,
+            &shader,
+            output_dir,
+            backup_dir,
+            &mut with_copy,
+        ) {
+            Ok(writeback) => {
+                *arguments = with_copy;
+                return Some(AppliedStyle {
+                    preset,
+                    writeback: Some(writeback),
+                });
+            }
+            Err(error) => {
+                log::warn!("APOLLO: picture style not applied: {error}");
+                return None;
+            }
+        }
+    }
     let appended = match write_appended_settings(output_dir) {
         Ok(path) => path,
         Err(error) => {
@@ -319,7 +594,10 @@ pub fn apply_remembered_retroarch_style(
         }
     };
     add_retroarch_display_arguments(arguments, &shader, &appended);
-    Some(preset)
+    Some(AppliedStyle {
+        preset,
+        writeback: None,
+    })
 }
 
 /// One discovered RetroArch installation and what it can show.

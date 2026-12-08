@@ -76,6 +76,7 @@ mod collections_tests;
 mod collections_upgrade_tests;
 pub mod confirmed_folders;
 mod discovery_import;
+mod installed_games;
 mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]
@@ -94,6 +95,10 @@ pub use discovery_import::{
 };
 mod catalogue_health;
 mod nested_scan;
+pub use installed_games::{
+    INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
+    InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
+};
 pub use nested_scan::{NestedMountOutcome, NestedMountState};
 mod cue_revalidation;
 pub(crate) mod organisation_paths;
@@ -491,6 +496,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 30,
         description: "exact skipped-file totals per scan run, source and reason",
         sql: include_str!("migrations/0030_scan_run_skip_counts.sql"),
+    },
+    Migration {
+        version: 31,
+        description: "installed games as Library entries [min reader schema 31]",
+        sql: include_str!("migrations/0031_installed_games.sql"),
     },
 ];
 
@@ -4295,6 +4305,52 @@ fn system_time_to_unix_seconds(time: SystemTime) -> Option<i64> {
         .map(|duration| duration.as_secs() as i64)
 }
 
+/// The id for a new `archives` row: one no row has now and no kept record
+/// of a removed game still names. Every insert of a Library row uses it.
+fn reserve_new_archive_id(tx: &Connection) -> Result<i64> {
+    // Discovery ownership rows retain deleted IDs permanently. This
+    // keeps delayed verification/metadata workers from targeting a
+    // different record after selective Undo. Kept DAT evidence and
+    // re-check notes (schema 27) also outlive their game and are
+    // keyed by its id, so those ids are never handed out again
+    // either: a new game must not inherit another game's records
+    // (which would, among other things, refuse its import's Undo
+    // for good). Favourites and collection memberships (schema 28)
+    // outlive their game in the same way. Legacy schemas without
+    // these tables keep their former allocation.
+    let mut sources = vec!["SELECT coalesce(max(id),0) AS value FROM archives".to_string()];
+    for table in [
+        "discovery_import_records",
+        "library_dat_identity_history",
+        "dat_recheck_attempts",
+        "game_collection_items",
+        "dat_catalogue_set_no_matches",
+    ] {
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .map_err(|e| db_error("check retained archive identities", e))?;
+        if exists {
+            sources.push(format!(
+                "SELECT coalesce(max(archive_id),0) AS value FROM {table}"
+            ));
+        }
+    }
+    let max_id: i64 = tx
+        .query_row(
+            &format!("SELECT max(value) FROM ({})", sources.join(" UNION ALL ")),
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| db_error("reserve new archive identity", e))?;
+    max_id.checked_add(1).ok_or_else(|| {
+        ArchiveFsError::Database("Archive identity space exhausted; insertion refused".into())
+    })
+}
+
 fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {
     // A write through a read-only connection (plain SQLITE_READONLY; the
     // extended codes mean other things, such as a database replaced).
@@ -5605,50 +5661,7 @@ impl Database {
 
         let outcome = match existing {
             None => {
-                // Discovery ownership rows retain deleted IDs permanently. This
-                // keeps delayed verification/metadata workers from targeting a
-                // different record after selective Undo. Kept DAT evidence and
-                // re-check notes (schema 27) also outlive their game and are
-                // keyed by its id, so those ids are never handed out again
-                // either: a new game must not inherit another game's records
-                // (which would, among other things, refuse its import's Undo
-                // for good). Favourites and collection memberships (schema 28)
-                // outlive their game in the same way. Legacy schemas without
-                // these tables keep their former allocation.
-                let mut sources =
-                    vec!["SELECT coalesce(max(id),0) AS value FROM archives".to_string()];
-                for table in [
-                    "discovery_import_records",
-                    "library_dat_identity_history",
-                    "dat_recheck_attempts",
-                    "game_collection_items",
-                    "dat_catalogue_set_no_matches",
-                ] {
-                    let exists: bool = tx
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
-                            [table],
-                            |r| r.get(0),
-                        )
-                        .map_err(|e| db_error("check retained archive identities", e))?;
-                    if exists {
-                        sources.push(format!(
-                            "SELECT coalesce(max(archive_id),0) AS value FROM {table}"
-                        ));
-                    }
-                }
-                let max_id: i64 = tx
-                    .query_row(
-                        &format!("SELECT max(value) FROM ({})", sources.join(" UNION ALL ")),
-                        [],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| db_error("reserve new archive identity", e))?;
-                let new_id = max_id.checked_add(1).ok_or_else(|| {
-                    ArchiveFsError::Database(
-                        "Archive identity space exhausted; insertion refused".into(),
-                    )
-                })?;
+                let new_id = reserve_new_archive_id(&tx)?;
                 tx.execute(
                     "INSERT INTO archives (\
                          id, source_folder_id, relative_path, absolute_path_cached, file_name_cached, \
@@ -8261,10 +8274,18 @@ impl Database {
     /// assignment if any, with exact path bytes reconstructed into
     /// `PathBuf`s. For tests and future callers (CLI/GUI integration is a
     /// later stage).
+    ///
+    /// Installed games (rows of kind `installed_game`, whose files belong to
+    /// an emulator's installation) are never returned: every planner that
+    /// reads rows here is blind to them by construction. The Library asks
+    /// for them with [`Self::load_library_archives`].
     pub fn load_archives(&self) -> Result<Vec<PersistedArchive>> {
         let mut stmt = self
             .connection
-            .prepare(&format!("{ARCHIVE_SELECT} ORDER BY a.id"))
+            .prepare(&format!(
+                "{ARCHIVE_SELECT} WHERE a.archive_kind <> '{}' ORDER BY a.id",
+                installed_games::INSTALLED_GAME_ARCHIVE_KIND
+            ))
             .map_err(|error| db_error("failed to prepare load_archives", error))?;
 
         let rows = stmt
@@ -13069,21 +13090,21 @@ mod tests {
 
         let report = upgrade_library_database(&database_path).unwrap();
         assert_eq!(report.from_version, 16);
-        assert_eq!(report.to_version, 30);
+        assert_eq!(report.to_version, 31);
         assert_eq!(
             report.applied_versions,
-            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 30);
+        assert_eq!(upgraded.schema_version().unwrap(), 31);
         let source = upgraded.list_source_folders().unwrap();
         assert_eq!(source.len(), 1);
         assert_eq!(source[0].role, SourceRole::Games);
         assert_eq!(upgraded.load_archives().unwrap().len(), 1);
         assert_eq!(
             pending_schema_migration_versions(19).unwrap(),
-            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
         );
 
         let quick_check: String = upgraded
@@ -13103,14 +13124,14 @@ mod tests {
 
         let report = upgrade_library_database(&database_path).unwrap();
         assert_eq!(report.from_version, 20);
-        assert_eq!(report.to_version, 30);
+        assert_eq!(report.to_version, 31);
         assert_eq!(
             report.applied_versions,
-            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 30);
+        assert_eq!(upgraded.schema_version().unwrap(), 31);
         assert_eq!(upgraded.list_source_folders().unwrap().len(), 1);
         assert_eq!(upgraded.load_archives().unwrap().len(), 1);
         let table_count: i64 = upgraded
@@ -13125,7 +13146,7 @@ mod tests {
         upgraded.close().unwrap();
 
         let reopened = Database::open_read_only(&database_path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 30);
+        assert_eq!(reopened.schema_version().unwrap(), 31);
         reopened.close().unwrap();
         let _ = fs::remove_dir_all(root);
     }
@@ -13995,6 +14016,8 @@ mod tests {
                 "discovery_import_records",
                 "game_collection_items",
                 "game_collections",
+                "installed_game_hidden",
+                "installed_games",
                 "library_dat_identities",
                 "library_dat_identity_history",
                 "mame_member_evidence",
@@ -25729,7 +25752,7 @@ echo "$out"
 
         #[test]
         fn migrations_0011_and_0012_are_registered() {
-            assert_eq!(latest_known_version(MIGRATIONS), 30);
+            assert_eq!(latest_known_version(MIGRATIONS), 31);
             assert!(MIGRATIONS.iter().any(|migration| {
                 migration.version == 11
                     && migration.sql.contains("CREATE TABLE dat_expected_entries")

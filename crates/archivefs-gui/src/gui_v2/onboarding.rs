@@ -20,6 +20,7 @@ pub(super) enum Action {
     Open(Section),
     OpenPlatform(String),
     OpenGame(i64),
+    OpenTool(super::routes::ToolPage),
     /// Ask to create something; nothing is written until it is confirmed.
     RequestCreate(SetupConfirm),
     /// Copy the read-only Doctor report as text.
@@ -492,6 +493,11 @@ fn lifecycle_emulator_card(
             });
             if emulator.stale_selected {
                 ui.label("Your selected installation can no longer be found.");
+            }
+            if emulator.emulator_id == "RPCS3" && ui.button("Games installed in RPCS3").clicked() {
+                *action = Some(Action::OpenTool(
+                    super::routes::ToolPage::Rpcs3Installed,
+                ));
             }
             if emulator.installations.is_empty() {
                 ui.label(lifecycle_empty_explanation(emulator.state));

@@ -1174,11 +1174,19 @@ pub struct LinkedRow {
 }
 
 /// Decides which linked rows stay. A link whose target lies inside a
-/// configured source folder is folded (the game is listed from there), and of
+/// configured source folder is folded only when that target really became a
+/// library row (`listed`: the real paths of the rows this scan found in the
+/// source folders); a target the scan did not list (an extensionless object,
+/// a file of a kind the scan skips) keeps its link's own row, so the game is
+/// never lost from the library. Of
 /// several links to one target only one stays: every link that already had a
 /// row stays (state beats the tie-break), otherwise the smallest link path.
 /// Returns the folded links with why.
-pub fn fold_linked_rows(rows: &[LinkedRow], resolved_sources: &[PathBuf]) -> Vec<LinkDiagnostic> {
+pub fn fold_linked_rows(
+    rows: &[LinkedRow],
+    resolved_sources: &[PathBuf],
+    listed: &std::collections::HashSet<PathBuf>,
+) -> Vec<LinkDiagnostic> {
     let mut folded = Vec::new();
     let mut by_target: HashMap<&Path, Vec<&LinkedRow>> = HashMap::new();
     for row in rows {
@@ -1186,6 +1194,7 @@ pub fn fold_linked_rows(rows: &[LinkedRow], resolved_sources: &[PathBuf]) -> Vec
             && resolved_sources
                 .iter()
                 .any(|source| row.target.starts_with(source))
+            && listed.contains(&row.target)
         {
             folded.push(LinkDiagnostic {
                 link: row.link.clone(),
@@ -1409,8 +1418,10 @@ mod tests {
                 row("/s/z_existing", "/x/two", true),
                 row("/s/a_new", "/x/two", false),
                 row("/s/solo", "/x/solo", false),
+                row("/s/unlisted", "/lib/not-a-row", false),
             ],
             &[PathBuf::from("/lib")],
+            &["/lib/game", "/lib/other"].map(PathBuf::from).into(),
         );
         let summary: Vec<(String, String)> = folded
             .iter()

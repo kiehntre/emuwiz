@@ -15,6 +15,17 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
+- PlayStation 3 games that RPCS3 already has installed appear in the main
+  Library, whoever installed them, and are started from their Game details;
+  EmuWiz never moves, renames, checks or deletes anything in RPCS3's folders,
+  and "Remove from EmuWiz" only stops showing the entry. **Library schema 31
+  (two new tables, additive). Older EmuWiz versions cannot open the library
+  after this update**: they refuse it and change nothing. Before the update
+  changes anything it makes and verifies a backup of the library as it was
+  (`library.sqlite3.schema-30-before-31.backup`, beside the library). Going
+  back to an older version means restoring that backup with the installer's
+  rollback; the updated library is kept aside, not deleted.
+
 - Play history: EmuWiz's record of the games it started (when, on which emulator, how long, how it ended) is now
   yours to control. It stays on this computer, is on by default, and Settings has a switch to stop recording and a
   "Clear play history" button that asks first and says how many entries go. It is kept to the newest 1,000 entries.
