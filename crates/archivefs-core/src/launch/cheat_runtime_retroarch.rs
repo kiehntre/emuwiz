@@ -493,6 +493,8 @@ pub struct RealRetroArchFolders {
     pub saves: PathBuf,
     pub states: PathBuf,
     pub system: Option<PathBuf>,
+    /// `video_shader_dir`, when set and resolved (APOLLO picture styles).
+    pub shaders: Option<PathBuf>,
     /// Each installed core's file stem and the name its `.info` gives
     /// (`corename`): RetroArch's folder name when saves are sorted by core.
     pub core_names: Vec<(String, String)>,
@@ -509,11 +511,20 @@ impl RealRetroArchFolders {
     }
 }
 
-pub fn real_retroarch_folders(
+/// The RetroArch profile the canonical preflight selected, freshly
+/// discovered, and its real settings file. Fails when the profile is gone or
+/// its settings scope changed after preflight.
+fn selected_profile(
     command: &RetroArchCommand,
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
-) -> Result<RealRetroArchFolders, String> {
+) -> Result<
+    (
+        crate::emulator_environment::retroarch::RetroArchProfile,
+        PathBuf,
+    ),
+    String,
+> {
     let report = discover_retroarch_environment(filesystem, environment)
         .map_err(|e: DiscoveryError| format!("environment discovery failed: {e:?}"))?;
     let profile = report
@@ -537,6 +548,32 @@ pub fn real_retroarch_folders(
                 .into(),
         );
     }
+    Ok((profile.clone(), config))
+}
+
+/// Only what APOLLO picture styles need: the real settings file and the
+/// shader folder. Unlike [`real_retroarch_folders`] it does not require the
+/// save and save-state folders to be set, which a style never touches.
+pub fn real_retroarch_display_folders(
+    command: &RetroArchCommand,
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    environment: &DiscoveryEnvironment,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let (profile, config) = selected_profile(command, filesystem, environment)?;
+    let shaders = profile
+        .paths
+        .iter()
+        .find(|p| p.purpose == PathPurpose::Shaders)
+        .and_then(|p| real_path(&p.resolved_path));
+    Ok((config, shaders))
+}
+
+pub fn real_retroarch_folders(
+    command: &RetroArchCommand,
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    environment: &DiscoveryEnvironment,
+) -> Result<RealRetroArchFolders, String> {
+    let (profile, config) = selected_profile(command, filesystem, environment)?;
     let find = |purpose: PathPurpose| {
         profile
             .paths
@@ -564,6 +601,7 @@ pub fn real_retroarch_folders(
         saves,
         states,
         system: find(PathPurpose::System),
+        shaders: find(PathPurpose::Shaders),
         core_names,
     })
 }

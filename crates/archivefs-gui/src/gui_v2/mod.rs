@@ -113,6 +113,7 @@ mod osk;
 mod pad_mouse;
 mod pad_play;
 mod pad_shell;
+mod picture_style;
 #[cfg(target_os = "linux")]
 mod relocation_page;
 mod romm_title;
@@ -592,6 +593,7 @@ pub(super) struct App {
     archive_inspector: archive_inspector::ArchiveInspectorPageState,
     converter: OpticalConversionPageState,
     bezel: bezel::BezelPanelState,
+    picture_style: picture_style::PictureStyleState,
     hackhash: hackhash::HackHashPageState,
     romm_library: romm_library::RommBrowserState,
     romm_library_job: Option<u64>,
@@ -752,6 +754,7 @@ impl App {
             archive_inspector: archive_inspector::ArchiveInspectorPageState::default(),
             converter: OpticalConversionPageState::default(),
             bezel: bezel::BezelPanelState::default(),
+            picture_style: picture_style::PictureStyleState::default(),
             hackhash: hackhash::HackHashPageState::new(),
             romm_library: romm_library::RommBrowserState::default(),
             romm_library_job: None,
