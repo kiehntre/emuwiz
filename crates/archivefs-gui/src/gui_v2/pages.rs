@@ -1327,6 +1327,7 @@ impl App {
                 self.router.current,
                 Route::Section(Section::Saves)
                     | Route::Tool(super::routes::ToolPage::MemoryCards)
+                    | Route::Tool(super::routes::ToolPage::SaveEditor)
                     | Route::RenameGames
             )
         {
