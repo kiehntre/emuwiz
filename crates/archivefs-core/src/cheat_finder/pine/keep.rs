@@ -816,6 +816,53 @@ pub fn offer_leftover(folder: &Path, keeping: &Keeping<'_>) -> Result<Option<Str
     )))
 }
 
+/// Read-only: the cards of a session folder (one with the
+/// [`UNKEPT_PROGRESS`] note) that cannot be read in full and are not exactly
+/// as the session began them, so their progress can be neither compared nor
+/// kept. Each is a line saying which card and why. Writes nothing, so it is
+/// safe on a folder that cannot be proven unused. Empty: no such card, or
+/// no note, or the note cannot be read.
+pub fn unreadable_session_cards(folder: &Path) -> Vec<String> {
+    let note = folder.join(UNKEPT_PROGRESS);
+    if !std::fs::symlink_metadata(&note).is_ok_and(|m| m.is_file()) {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read(&note) else {
+        return Vec::new();
+    };
+    let Ok(intent) = serde_json::from_slice::<Intent>(&text) else {
+        return Vec::new();
+    };
+    let Ok(inside) = std::fs::canonicalize(folder) else {
+        return Vec::new();
+    };
+    intent
+        .cards
+        .iter()
+        .filter(|card| {
+            std::fs::symlink_metadata(&card.session_file).is_ok_and(|m| m.is_file())
+                && std::fs::canonicalize(&card.session_file)
+                    .is_ok_and(|real| real.starts_with(&inside))
+        })
+        .filter_map(|card| {
+            let unchanged =
+                card.baseline.sha256.as_deref().is_some_and(|began| {
+                    card_sha256(&card.session_file).is_ok_and(|now| now == began)
+                });
+            match compare(&card.baseline, &card.session_file, &intent.serial) {
+                Ok(comparison) if comparison.trusted || unchanged => None,
+                Ok(comparison) if !comparison.changed.is_empty() => None,
+                _ => Some(format!(
+                    "{}: the session's card was not read in full, so what it holds could not \
+                     be compared or kept. Nothing was written to your card; the session \
+                     folder is kept with the session's card in it.",
+                    card.label
+                )),
+            }
+        })
+        .collect()
+}
+
 /// Where recovery records are kept: beside the saved cheats.
 pub fn default_records_dir() -> Result<PathBuf, String> {
     crate::cheat_finder::cheat_store::CheatStore::default_root().map(|root| root.join(RECORDS))

@@ -1334,26 +1334,18 @@ fn kept_in(folders: &Folders, guard: &Guard, skipped: &mut Vec<saves::SkippedFol
     } else {
         Ps2RestoreDiscovery::default()
     };
-    let mut preserved_cards = Vec::new();
     let recoveries = if local(&folders.recoveries) {
         // A session that was keeping progress and never reached its close:
         // its saves join those waiting. No card is written.
         if let Some(sessions) = &folders.finder_sessions
             && local(&folders.card_backups)
         {
-            for offer in archivefs_core::cheat_finder::pine::player::offer_leftovers(
+            for said in archivefs_core::cheat_finder::pine::player::offer_leftover_progress(
                 sessions,
                 &folders.places(),
                 &folders.recoveries,
             ) {
-                log::info!("save manager: {}", offer.words());
-                if let archivefs_core::cheat_finder::pine::player::LeftoverOffer::Preserved {
-                    folder,
-                    why,
-                } = offer
-                {
-                    preserved_cards.push((folder, why));
-                }
+                log::info!("save manager: {said}");
             }
         }
         keep::waiting_recoveries(&folders.recoveries)
@@ -1373,6 +1365,14 @@ fn kept_in(folders: &Folders, guard: &Guard, skipped: &mut Vec<saves::SkippedFol
             .collect()
     } else {
         Vec::new()
+    };
+    // Session cards kept because they could not be read in full: read-only,
+    // so listed whether or not EmuWiz's own folders exist yet.
+    let preserved_cards = match &folders.finder_sessions {
+        Some(sessions) if local(sessions) => {
+            archivefs_core::cheat_finder::pine::player::preserved_session_cards(sessions)
+        }
+        _ => Vec::new(),
     };
     let (holds, undo_ok, kept_saves) = if local(&folders.card_backups) && local(&folders.recoveries)
     {

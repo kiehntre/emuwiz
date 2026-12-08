@@ -321,6 +321,33 @@ pub fn offer_leftovers(parent: &Path, places: &Places, records: &Path) -> Vec<Le
         .collect()
 }
 
+/// Session folders in `parent` whose card could not be read in full, with
+/// why: kept as they are, never removed by EmuWiz. Read-only, and it needs
+/// no proof that a folder is unused, so a folder that cannot be proven
+/// unused is listed too. Reads files and the process list: never call it on
+/// an interface thread.
+pub fn preserved_session_cards(parent: &Path) -> Vec<(PathBuf, String)> {
+    use crate::cheat_finder::leftovers::{Status, list_leftovers};
+    let Ok(listing) = list_leftovers(parent) else {
+        return Vec::new();
+    };
+    let names = listing.leftovers.iter().map(|l| l.name.clone()).chain(
+        listing
+            .kept
+            .iter()
+            .filter(|kept| kept.status == Status::NotEstablished)
+            .map(|kept| kept.name.clone()),
+    );
+    names
+        .flat_map(|name| {
+            let folder = parent.join(name);
+            keep::unreadable_session_cards(&folder)
+                .into_iter()
+                .map(move |why| (folder.clone(), why))
+        })
+        .collect()
+}
+
 /// PCSX2 saves on a new card of the session's own when slot 1 has none of
 /// the player's: nothing would track it, and closing would remove it with
 /// the progress the player asked to keep. Refused before the game starts.

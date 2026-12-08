@@ -717,18 +717,13 @@ fn recovery_record(records: &Path, given: &Path) -> Result<PathBuf, String> {
 /// Session folders kept because their card could not be read in full, as
 /// lines for the recovery list. Read-only except for offering readable
 /// leftovers, as `leftovers` does.
-fn preserved_session_cards(records: &Path) -> Vec<String> {
-    let (Ok(Some(parent)), Ok(places)) = (leftovers_parent(None), Places::standard()) else {
+fn preserved_session_cards() -> Vec<String> {
+    let Ok(Some(parent)) = leftovers_parent(None) else {
         return Vec::new();
     };
-    pcsx2_player::offer_leftovers(&parent, &places, records)
+    pcsx2_player::preserved_session_cards(&parent)
         .into_iter()
-        .filter_map(|offer| match offer {
-            pcsx2_player::LeftoverOffer::Preserved { folder, why } => {
-                Some(format!("  {}: {why}", folder.display()))
-            }
-            pcsx2_player::LeftoverOffer::Offered(_) => None,
-        })
+        .map(|(folder, why)| format!("  {}: {why}", folder.display()))
         .collect()
 }
 
@@ -754,7 +749,7 @@ fn keep_saves_out(choice: KeepSaves) -> Outcome {
             }
         }
         found.sort();
-        let preserved = preserved_session_cards(&records);
+        let preserved = preserved_session_cards();
         say(&if found.is_empty() && preserved.is_empty() {
             "No Keep Progress saves are waiting.".to_string()
         } else {

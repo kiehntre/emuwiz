@@ -847,6 +847,10 @@ fn a_session_that_never_closed_has_its_saves_offered_and_is_not_removed_before()
         offer_leftover(&folder, &rig.keeping(&CLOSED, 1_001)),
         Ok(None)
     );
+    assert!(
+        unreadable_session_cards(&folder).is_empty(),
+        "a readable session card is not listed"
+    );
     assert_eq!(waiting_recoveries(&rig.root.join("records")).len(), 1);
 }
 
@@ -875,6 +879,11 @@ fn a_damaged_session_card_left_behind_is_reported_with_its_folder_and_reason_and
     )
     .unwrap();
     let before = rig.players();
+    // Read-only listing, which needs no proof the folder is unused.
+    let listed = unreadable_session_cards(&folder);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].starts_with("Memory card 1: the session's card was not read in full"));
+    assert_eq!(fs::read(&rig.progress.session_file).unwrap(), damaged);
     let why = offer_leftover(&folder, &rig.keeping(&CLOSED, 1_000)).expect_err("not offered");
     assert!(
         why.starts_with("Memory card 1: the session's card was not read in full"),
