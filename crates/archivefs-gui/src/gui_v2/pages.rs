@@ -1318,6 +1318,13 @@ impl App {
         {
             return;
         }
+        // Save Centre paints its own header (page kit), so the generic title
+        // and tip would only repeat it.
+        if self.simple.simple_navigation()
+            && self.router.current == Route::Section(Section::Saves)
+        {
+            return;
+        }
         if self.simple.simple_navigation()
             && self.router.current == Route::Section(Section::OrganisationFamily)
         {

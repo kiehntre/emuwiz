@@ -469,7 +469,9 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             })
         })
         .collect();
-    summary(ui, &records);
+    if selected_game.is_some() {
+        summary(ui, &records);
+    }
     if let Some(game) = &selected_game {
         let targets = records
             .iter()
