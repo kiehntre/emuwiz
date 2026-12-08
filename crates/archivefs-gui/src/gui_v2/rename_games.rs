@@ -516,12 +516,13 @@ impl App {
     /// when it is part of one.
     pub(super) fn rename_from_game(&mut self, game: i64) {
         let library = self.library.clone();
-        let ids: Vec<i64> =
-            if self.library_selection.contains(game) && self.library_selection.len() > 1 {
-                self.library_selection.ids().collect()
-            } else {
-                vec![game]
-            };
+        let ids: Vec<i64> = if self.library_selection.contains(game)
+            && self.library_selection.ids().nth(1).is_some()
+        {
+            self.library_selection.ids().collect()
+        } else {
+            vec![game]
+        };
         let picked = ids.iter().filter_map(|id| library.game(*id));
         let games = super::rename_scope::scoped_games(picked);
         if games.is_empty() {
