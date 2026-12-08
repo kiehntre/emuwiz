@@ -9,7 +9,7 @@ mod archive_inspector;
 mod artwork;
 mod artwork_fallback;
 mod auto_identify;
-mod backend;
+pub(crate) mod backend;
 mod bezel;
 mod bezel_history;
 mod bg_readiness;

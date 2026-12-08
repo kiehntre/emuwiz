@@ -577,6 +577,7 @@ impl SpawnWorkerThread for std::thread::Builder {
         self.spawn(move || {
             #[cfg(test)]
             archivefs_core::test_environment::enter_test_data_scope(data_scope);
+            crate::launch_readiness_page::allow_file_reads_on_this_thread();
             work()
         })
     }
@@ -597,6 +598,7 @@ where
     std::thread::spawn(move || {
         #[cfg(test)]
         archivefs_core::test_environment::enter_test_data_scope(data_scope);
+        crate::launch_readiness_page::allow_file_reads_on_this_thread();
         work()
     })
 }
