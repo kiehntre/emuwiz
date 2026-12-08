@@ -1386,9 +1386,10 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
     if let Some(date) = date_label(row.modified, record, row.now) {
         subtitle.push(date);
     }
-    crate::ui::components::card(ui, |ui| {
+    use crate::ui::page_kit::{self, Chip};
+    page_kit::card_frame(ui, |ui| {
         ui.horizontal_top(|ui| {
-            let side = 72.0;
+            let side = 84.0;
             match row.game {
                 Some(game) => {
                     save_cover(ui, row.artwork, game.id, egui::vec2(side * 0.75, side));
@@ -1401,11 +1402,29 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
             }
             ui.vertical(|ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(&title).size(22.0).strong());
-                    status_badge(ui, restore_state, tone);
+                    ui.label(
+                        egui::RichText::new(&title)
+                            .size(page_kit::H3)
+                            .strong()
+                            .color(crate::ui::theme::blue::PRIMARY_TEXT),
+                    );
+                    page_kit::status_chip(
+                        ui,
+                        restore_state,
+                        match tone {
+                            StatusTone::Success => Chip::Good,
+                            StatusTone::Warning => Chip::Attention,
+                            StatusTone::Blocked => Chip::Problem,
+                            _ => Chip::Neutral,
+                        },
+                    );
                 });
-                ui.label(egui::RichText::new(subtitle.join("  ·  ")).color(theme::muted(ui)));
-                ui.label(kind.description());
+                ui.label(
+                    egui::RichText::new(subtitle.join("  ·  "))
+                        .size(page_kit::SMALL)
+                        .color(crate::ui::theme::blue::SECONDARY_TEXT),
+                );
+                ui.label(egui::RichText::new(kind.description()).size(page_kit::BODY));
                 if row.game.is_none() && matches!(kind, SaveKind::GameSave | SaveKind::SaveState) {
                     ui.colored_label(
                         theme::warning(ui),
@@ -1443,72 +1462,66 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                 }
             });
         });
-        crate::ui::components::collapsible_section(
-            ui,
-            ("save-row-advanced", &record.path),
-            "Advanced details",
-            false,
-            |ui| {
-                ui.label(format!("Path: {}", record.path.display()));
+        page_kit::advanced_section(ui, ("save-row-advanced", &record.path), |ui| {
+            ui.label(format!("Path: {}", record.path.display()));
+            ui.label(format!(
+                "State type: {}",
+                state_type_label(record.state_type)
+            ));
+            ui.label(format!(
+                "Portability: {}",
+                portability_label(record.portability_class)
+            ));
+            ui.label(format!("Size: {} bytes", record.size_bytes));
+            ui.label(&record.provenance);
+            if let Some(version) = &record.emulator_version {
+                ui.label(format!("Emulator version: {version}"));
+            }
+            if let Some(origin) = &record.sram_origin {
+                let seen = if origin.adopted.is_some() {
+                    "When you confirmed"
+                } else {
+                    "Observed"
+                };
+                ui.label(&origin.explanation);
                 ui.label(format!(
-                    "State type: {}",
-                    state_type_label(record.state_type)
-                ));
-                ui.label(format!(
-                    "Portability: {}",
-                    portability_label(record.portability_class)
-                ));
-                ui.label(format!("Size: {} bytes", record.size_bytes));
-                ui.label(&record.provenance);
-                if let Some(version) = &record.emulator_version {
-                    ui.label(format!("Emulator version: {version}"));
-                }
-                if let Some(origin) = &record.sram_origin {
-                    let seen = if origin.adopted.is_some() {
-                        "When you confirmed"
+                    "{}: {}",
+                    if origin.adopted.is_some() {
+                        "Game you confirmed it for, SHA-256"
                     } else {
-                        "Observed"
-                    };
-                    ui.label(&origin.explanation);
-                    ui.label(format!(
-                        "{}: {}",
-                        if origin.adopted.is_some() {
-                            "Game you confirmed it for, SHA-256"
-                        } else {
-                            "Verified cartridge SHA-256"
-                        },
-                        origin.context.cartridge.sha256
-                    ));
-                    ui.label(format!(
-                        "{seen}, installation: {}",
-                        origin.context.executable.path.display()
-                    ));
-                    ui.label(format!(
-                        "{seen}, core: {} · SHA-256 {}",
-                        origin.context.core.path.display(),
-                        origin.context.core.sha256
-                    ));
-                    ui.label(format!(
-                        "Settings scope: {} · session {}",
-                        origin.context.scope.configuration.path.display(),
-                        origin.session
-                    ));
-                } else if !record.game_identity.is_empty() {
-                    ui.label(format!(
-                        "Game identity: {}",
-                        record
-                            .game_identity
-                            .iter()
-                            .filter_map(|i| i.value.as_deref())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
-                }
-                for warning in &record.warnings {
-                    ui.label(warning);
-                }
-            },
-        );
+                        "Verified cartridge SHA-256"
+                    },
+                    origin.context.cartridge.sha256
+                ));
+                ui.label(format!(
+                    "{seen}, installation: {}",
+                    origin.context.executable.path.display()
+                ));
+                ui.label(format!(
+                    "{seen}, core: {} · SHA-256 {}",
+                    origin.context.core.path.display(),
+                    origin.context.core.sha256
+                ));
+                ui.label(format!(
+                    "Settings scope: {} · session {}",
+                    origin.context.scope.configuration.path.display(),
+                    origin.session
+                ));
+            } else if !record.game_identity.is_empty() {
+                ui.label(format!(
+                    "Game identity: {}",
+                    record
+                        .game_identity
+                        .iter()
+                        .filter_map(|i| i.value.as_deref())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            for warning in &record.warnings {
+                ui.label(warning);
+            }
+        });
     });
 }
 
