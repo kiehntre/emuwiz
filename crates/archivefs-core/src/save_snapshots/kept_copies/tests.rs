@@ -1426,7 +1426,7 @@ fn a_kept_disk_is_in_use_while_any_emulator_that_played_it_runs_even_with_the_di
     );
     assert_eq!(
         *quiet.asked.borrow(),
-        ["RetroArch", "VICE", "Atari800", "Amiberry"]
+        ["RetroArch", "VICE", "fs-uae", "Atari800", "Amiberry"]
     );
     // An answer of "cannot tell" for one of them is never "closed".
     struct CannotTellAmiberry;
