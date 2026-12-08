@@ -35,6 +35,9 @@ pub mod amiga_game_readiness;
 /// Bounded WHDLoad `.slave` discovery inside LHA/LZH archives, reusing the
 /// existing archive-member reader and WHDLoad slave parser.
 pub mod amiga_whdload_archive;
+/// APOLLO: friendly picture presets mapped to settings each installed
+/// emulator really supports, remembered per game or per system.
+pub mod apollo;
 /// App-directory resolution with legacy ArchiveFS compatibility. See the
 /// module for the reuse-not-migrate strategy that keeps existing user data
 /// reachable during the EmuWiz rename.
