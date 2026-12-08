@@ -131,7 +131,7 @@ type FilterKey = (
     String,
     String,
     (ReadinessFilter, bool),
-    (bool, SortOrder, bool),
+    (bool, SortOrder, bool, bool),
     usize,
     CollectionKey,
     // The one-card join the list was made with.
@@ -755,6 +755,7 @@ impl App {
                 self.filter.unverified_only,
                 self.filter.sort,
                 self.filter.show_missing,
+                self.filter.installed_only,
             ),
             Arc::as_ptr(&self.library) as usize,
             self.collections

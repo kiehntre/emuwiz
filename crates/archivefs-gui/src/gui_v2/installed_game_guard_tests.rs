@@ -355,3 +355,27 @@ fn a_package_and_its_installation_are_one_card_and_the_package_is_never_lost() {
         "file tools",
     );
 }
+
+#[test]
+fn toggling_installed_in_browse_play_refreshes_the_list_at_once() {
+    let context = eframe::egui::Context::default();
+    let mut app = super::tests::fixture(&context);
+    app.library = std::sync::Arc::new(library(Some("PS3")));
+    app.loaded = true;
+    assert_eq!(app.browse_play_indices().len(), 2);
+    // The short-window View menu only flips the flag, then resets scroll.
+    app.filter.installed_only = true;
+    app.browse_play_reset_scroll();
+    let shown: Vec<i64> = app
+        .browse_play_indices()
+        .iter()
+        .map(|at| app.library.games[*at].archive.id)
+        .collect();
+    assert_eq!(
+        shown,
+        [INSTALLED],
+        "Installed view keeps only installed games"
+    );
+    app.filter.installed_only = false;
+    assert_eq!(app.browse_play_indices().len(), 2);
+}

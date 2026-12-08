@@ -745,3 +745,21 @@ fn an_installed_game_and_its_library_package_are_one_entry() {
     ids.dedup();
     assert_eq!(ids.len(), entries.len());
 }
+
+#[test]
+fn an_io_error_part_way_through_the_listing_makes_the_inventory_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let hdd = dir.path().join("dev_hdd0");
+    fs::create_dir_all(hdd.join("game").join("FOLDER00001")).unwrap();
+    let listing = fs::read_dir(hdd.join("game"))
+        .unwrap()
+        .chain(std::iter::once(Err(std::io::Error::other("read failed"))));
+    let inventory = installed_ps3_titles_from(&hdd, listing);
+    assert!(inventory.listed);
+    assert!(inventory.capped, "a partial listing is not a complete one");
+    let report = inventory.library_report(&hdd);
+    assert!(report.listed && !report.complete);
+    // A complete listing is still complete.
+    let whole = installed_ps3_titles(&hdd);
+    assert!(whole.library_report(&hdd).complete);
+}

@@ -7,8 +7,10 @@
 //! result is read back from the profile when RPCS3 closes.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 use archivefs_core::launch::process_spawn::{WatchedProcess, spawn_watched_process};
+use archivefs_core::launch::rpcs3_installed::{Rpcs3HddLocation, rpcs3_dev_hdd0_location};
 use archivefs_core::launch::rpcs3_packages::{
     Ps3InstallPreview, Ps3PackageStatus, installed_ps3_title_play_command, ps3_package_status,
     rpcs3_install_package_command, wording,
@@ -31,22 +33,34 @@ struct Emulator {
     dev_hdd0: PathBuf,
 }
 
+/// Where RPCS3 keeps `dev_hdd0` for this profile: the folder its own
+/// `vfs.yml` names, not necessarily `<profile>/dev_hdd0`.
+fn dev_hdd0_of(configuration_path: &Path) -> Result<PathBuf, String> {
+    match rpcs3_dev_hdd0_location(configuration_path) {
+        Rpcs3HddLocation::Default(path) | Rpcs3HddLocation::Custom(path) => Ok(path),
+        Rpcs3HddLocation::Unresolved(reason) => Err(reason),
+    }
+}
+
 fn find_emulator() -> Result<Emulator, String> {
     let roots = Rpcs3ProfileDiscoveryRoots::from_environment()
         .map_err(|_| "RPCS3 could not be looked for: the home folder is not known.".to_string())?;
-    discover_rpcs3_profiles(&roots)
+    let mut unresolved = None;
+    for profile in discover_rpcs3_profiles(&roots)
         .profiles
         .into_iter()
         .filter(|profile| profile.eligible)
-        .find_map(|profile| {
-            resolve_rpcs3_native_launch_binding(&profile)
-                .ok()
-                .map(|binding| Emulator {
-                    binding,
-                    dev_hdd0: profile.dev_hdd0_path.clone(),
-                })
-        })
-        .ok_or_else(|| "RPCS3 was not found. Set it up in Emulator Setup first.".to_string())
+    {
+        let Ok(binding) = resolve_rpcs3_native_launch_binding(&profile) else {
+            continue;
+        };
+        match dev_hdd0_of(&profile.configuration_path) {
+            Ok(dev_hdd0) => return Ok(Emulator { binding, dev_hdd0 }),
+            Err(reason) => unresolved = Some(reason),
+        }
+    }
+    Err(unresolved
+        .unwrap_or_else(|| "RPCS3 was not found. Set it up in Emulator Setup first.".into()))
 }
 
 /// The package as it is on disk: a row reached through a library link is
@@ -83,8 +97,24 @@ struct Checked {
     fact: Result<(PackageFact, PathBuf), String>,
     emulator: Result<Emulator, String>,
     status: Ps3PackageStatus,
+    /// Measured with the check (free space is a filesystem call), so the
+    /// window never measures anything itself.
+    preview: Option<Ps3InstallPreview>,
 }
 
+impl Checked {
+    fn failed(reason: &str) -> Self {
+        Self {
+            fact: Err(reason.to_string()),
+            emulator: Err(reason.to_string()),
+            status: Ps3PackageStatus::CouldNotBeChecked(reason.to_string()),
+            preview: None,
+        }
+    }
+}
+
+/// Everything that touches the package or the profile. Runs on a worker
+/// thread only: the package may sit on slow or remote storage.
 fn check(row: &Path) -> Checked {
     let fact = observe(row);
     let emulator = find_emulator();
@@ -93,10 +123,17 @@ fn check(row: &Path) -> Checked {
         (Ok(_), Err(reason)) => Ps3PackageStatus::CouldNotBeChecked(reason.clone()),
         (Ok((fact, _)), Ok(emulator)) => ps3_package_status(&Ok(fact.clone()), &emulator.dev_hdd0),
     };
+    let preview = match (&fact, &emulator) {
+        (Ok((fact, _)), Ok(emulator)) if status.can_install() => {
+            Some(Ps3InstallPreview::measure(&emulator.dev_hdd0, fact))
+        }
+        _ => None,
+    };
     Checked {
         fact,
         emulator,
         status,
+        preview,
     }
 }
 
@@ -113,22 +150,89 @@ enum Flow {
     Result(String),
 }
 
-#[derive(Default)]
 pub(crate) struct Controller {
     path: Option<PathBuf>,
+    /// The latest finished check of `path`; `None` while one is wanted or
+    /// running.
     checked: Option<Checked>,
     flow: Flow,
     /// RPCS3 started by Play for the installed game; only watched.
     playing: Option<Box<WatchedProcess>>,
+    /// The one check worker in flight, with the package it reads.
+    running: Option<(PathBuf, mpsc::Receiver<Checked>)>,
+    /// A fresh check is wanted; it starts once no worker is in flight.
+    queued: bool,
+    /// Play was pressed: it starts when the fresh check says it still can.
+    play_wanted: bool,
+    checker: fn(&Path) -> Checked,
+}
+
+impl Default for Controller {
+    fn default() -> Self {
+        Self {
+            path: None,
+            checked: None,
+            flow: Flow::Idle,
+            playing: None,
+            running: None,
+            queued: false,
+            play_wanted: false,
+            checker: check,
+        }
+    }
 }
 
 fn megabytes(bytes: u64) -> String {
     format!("{:.0} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
+const CHECKING_PACKAGE: &str = "Checking the package…";
+const POLL: std::time::Duration = std::time::Duration::from_millis(150);
+
 impl Controller {
-    fn recheck(&mut self) {
-        self.checked = self.path.as_deref().map(check);
+    /// Wants a fresh check. Nothing is read here; a worker does it.
+    fn request_check(&mut self) {
+        self.checked = None;
+        self.queued = true;
+    }
+
+    /// Collects a finished check and starts a wanted one: never more than
+    /// one worker at a time, so a stalled package cannot pile up threads.
+    fn poll_check(&mut self, context: &egui::Context) {
+        if let Some((from, receiver)) = self.running.take() {
+            match receiver.try_recv() {
+                Ok(done) => {
+                    // A result that is not for the current package, or that
+                    // a newer request has overtaken, is dropped.
+                    if !self.queued && self.path.as_deref() == Some(from.as_path()) {
+                        self.checked = Some(done);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if !self.queued {
+                        self.checked = Some(Checked::failed("the package check stopped"));
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.running = Some((from, receiver));
+                    context.request_repaint_after(POLL);
+                }
+            }
+        }
+        if self.running.is_none()
+            && self.queued
+            && let Some(path) = self.path.clone()
+        {
+            self.queued = false;
+            let (sender, receiver) = mpsc::channel();
+            let (checker, repaint, row) = (self.checker, context.clone(), path.clone());
+            crate::gui_v2::backend::spawn_worker(move || {
+                let _ = sender.send(checker(&row));
+                repaint.request_repaint();
+            });
+            self.running = Some((path, receiver));
+            context.request_repaint_after(POLL);
+        }
     }
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, path: Option<&Path>) {
@@ -138,16 +242,17 @@ impl Controller {
             // watch on it ends.
             self.path = path.map(Path::to_path_buf);
             self.flow = Flow::Idle;
-            self.recheck();
+            self.play_wanted = false;
+            self.request_check();
         }
         if self.path.is_none() {
             return;
         }
-        // A step that only announces itself for one frame.
+        self.poll_check(ui.ctx());
+        // A step that waits for a fresh check, then goes on.
         match std::mem::take(&mut self.flow) {
-            Flow::Starting => self.flow = self.start(),
-            Flow::Checking => {
-                self.recheck();
+            Flow::Starting if self.checked.is_some() => self.flow = self.start(),
+            Flow::Checking if self.checked.is_some() => {
                 let installed = self
                     .checked
                     .as_ref()
@@ -164,6 +269,7 @@ impl Controller {
             Flow::Open(mut process) => {
                 if process.poll().is_some() {
                     self.flow = Flow::Checking;
+                    self.request_check();
                     ui.ctx().request_repaint();
                 } else {
                     self.flow = Flow::Open(process);
@@ -173,12 +279,38 @@ impl Controller {
             }
             other => self.flow = other,
         }
+        if self.play_wanted && self.checked.is_some() {
+            self.play_wanted = false;
+            match self.play() {
+                Ok(process) => self.playing = Some(Box::new(process)),
+                Err(reason) => {
+                    self.flow =
+                        Flow::Result(format!("{}{reason}", wording::RESULT_COULD_NOT_START));
+                }
+            }
+        }
+        self.poll_check(ui.ctx());
+        let mut next: Option<Flow> = None;
         let Some(checked) = &self.checked else {
+            // The check is running on a worker; the window stays usable.
+            ui.group(|ui| {
+                ui.strong("PS3 package game");
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(CHECKING_PACKAGE);
+                    if matches!(self.flow, Flow::Starting) && ui.button(wording::CANCEL).clicked() {
+                        next = Some(Flow::Idle);
+                    }
+                });
+            });
+            if let Some(flow) = next {
+                self.flow = flow;
+            }
             return;
         };
-        let mut next: Option<Flow> = None;
         let mut again = false;
         let mut play = false;
+        let mut install_now = false;
         if self
             .playing
             .as_mut()
@@ -219,13 +351,9 @@ impl Controller {
                         }
                         if checked.status.can_install()
                             && ui.button(wording::INSTALL_GAME).clicked()
-                            && let (Ok((fact, _)), Ok(emulator)) =
-                                (&checked.fact, &checked.emulator)
+                            && let Some(preview) = &checked.preview
                         {
-                            next = Some(Flow::Preview(Ps3InstallPreview::measure(
-                                &emulator.dev_hdd0,
-                                fact,
-                            )));
+                            next = Some(Flow::Preview(preview.clone()));
                         }
                         if ui.button(wording::CHECK_AGAIN).clicked() {
                             again = true;
@@ -276,6 +404,7 @@ impl Controller {
                             .clicked()
                         {
                             next = Some(Flow::Starting);
+                            install_now = true;
                         }
                         if ui.button(wording::CANCEL).clicked() {
                             next = Some(Flow::Idle);
@@ -319,25 +448,22 @@ impl Controller {
         if let Some(flow) = next {
             self.flow = flow;
         }
+        if install_now {
+            self.request_check();
+        }
         if play {
-            match self.play() {
-                Ok(process) => self.playing = Some(Box::new(process)),
-                Err(reason) => {
-                    self.flow =
-                        Flow::Result(format!("{}{reason}", wording::RESULT_COULD_NOT_START));
-                }
-            }
+            self.play_wanted = true;
+            self.request_check();
         }
         if again {
             self.flow = Flow::Idle;
-            self.recheck();
+            self.request_check();
         }
     }
 
-    /// Starts the installed game in RPCS3. Everything is checked again
-    /// first; the title must be the one this package installs.
+    /// Starts the installed game in RPCS3, from the fresh check Play asked
+    /// for; the title must be the one this package installs.
     fn play(&mut self) -> Result<WatchedProcess, String> {
-        self.recheck();
         let Some(Checked {
             fact: Ok((fact, _)),
             emulator: Ok(emulator),
@@ -355,24 +481,24 @@ impl Controller {
         spawn_watched_process(&command).map_err(|error| error.to_string())
     }
 
-    /// Starts RPCS3's own installer for the checked package. Everything is
-    /// checked again first: the package, the emulator and the space.
+    /// Starts RPCS3's own installer for the package, from the fresh check
+    /// Install now asked for: the package, the emulator and the space.
     fn start(&mut self) -> Flow {
-        self.recheck();
         let Some(checked) = &self.checked else {
             return Flow::Idle;
         };
         let could_not =
             |reason: String| Flow::Result(format!("{}{reason}", wording::RESULT_COULD_NOT_START));
-        let (Ok((fact, real)), Ok(emulator)) = (&checked.fact, &checked.emulator) else {
+        let (Ok((_, real)), Ok(emulator)) = (&checked.fact, &checked.emulator) else {
             return could_not(checked.status.sentence());
         };
         if !checked.status.can_install() {
             return could_not(checked.status.sentence());
         }
-        if Ps3InstallPreview::measure(&emulator.dev_hdd0, fact)
-            .shortfall()
-            .is_some()
+        if !checked
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.shortfall().is_none())
         {
             return could_not("there is no longer enough free space".into());
         }
@@ -384,5 +510,77 @@ impl Controller {
             Ok(process) => Flow::Open(Box::new(process)),
             Err(error) => could_not(error.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+
+    /// A package on a stalled mount: answers only when the test lets it.
+    fn stalled(_: &Path) -> Checked {
+        let started = Instant::now();
+        while !RELEASE.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Checked::failed("stalled package answered")
+    }
+
+    fn frame(context: &egui::Context, controller: &mut Controller, path: &Path) {
+        let _ = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| controller.show(ui, Some(path)));
+        });
+    }
+
+    #[test]
+    fn a_stalled_package_check_never_blocks_the_window_and_the_result_arrives_later() {
+        let context = egui::Context::default();
+        let mut controller = Controller {
+            checker: stalled,
+            ..Controller::default()
+        };
+        let path = Path::new("/never/read/game.pkg");
+        let started = Instant::now();
+        for _ in 0..3 {
+            frame(&context, &mut controller, path);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "frames waited for the package"
+        );
+        assert!(controller.checked.is_none(), "still checking");
+        assert!(controller.running.is_some());
+        RELEASE.store(true, Ordering::SeqCst);
+        let waited = Instant::now();
+        while controller.checked.is_none() && waited.elapsed() < Duration::from_secs(10) {
+            frame(&context, &mut controller, path);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let checked = controller.checked.as_ref().expect("the check finished");
+        assert!(matches!(
+            checked.status,
+            Ps3PackageStatus::CouldNotBeChecked(_)
+        ));
+    }
+
+    #[test]
+    fn the_game_folder_is_the_one_rpcs3s_own_vfs_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("rpcs3");
+        std::fs::create_dir_all(&profile).unwrap();
+        assert_eq!(dev_hdd0_of(&profile), Ok(profile.join("dev_hdd0")));
+        let elsewhere = dir.path().join("bigdisk").join("hdd");
+        std::fs::write(
+            profile.join("vfs.yml"),
+            format!("/dev_hdd0/: {}/\n", elsewhere.display()),
+        )
+        .unwrap();
+        assert_eq!(dev_hdd0_of(&profile), Ok(elsewhere));
+        std::fs::write(profile.join("vfs.yml"), "/dev_hdd0/: relative/place\n").unwrap();
+        assert!(dev_hdd0_of(&profile).is_err());
     }
 }

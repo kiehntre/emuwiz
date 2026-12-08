@@ -158,7 +158,9 @@ pub struct Ps3InstalledInventory {
     pub titles: Vec<InstalledPs3Title>,
     /// Folders that are not listed, each with why (`name: reason`).
     pub skipped: Vec<String>,
-    /// The listing stopped at [`MAX_INSTALLED_PS3_FOLDERS`].
+    /// The listing is not the whole folder: it stopped at
+    /// [`MAX_INSTALLED_PS3_FOLDERS`], or reading the folder failed part way.
+    /// Games missing from an incomplete listing are never judged removed.
     pub capped: bool,
     /// The install folder itself was there and could be listed. When it is
     /// false nothing is known about what is installed: an empty inventory
@@ -318,18 +320,34 @@ pub fn inspect_installed_ps3_folder(
 /// install folder gives an empty inventory. Files in the install folder are
 /// ignored; folders that are not titles are named in `skipped`.
 pub fn installed_ps3_titles(dev_hdd0: &Path) -> Ps3InstalledInventory {
-    let mut inventory = Ps3InstalledInventory::default();
     let Ok(listing) = fs::read_dir(dev_hdd0.join("game")) else {
-        return inventory;
+        return Ps3InstalledInventory::default();
     };
-    inventory.listed = true;
+    installed_ps3_titles_from(dev_hdd0, listing)
+}
+
+fn installed_ps3_titles_from(
+    dev_hdd0: &Path,
+    listing: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
+) -> Ps3InstalledInventory {
+    let mut inventory = Ps3InstalledInventory {
+        listed: true,
+        ..Ps3InstalledInventory::default()
+    };
     let mut names = Vec::new();
-    for entry in listing.flatten() {
+    for entry in listing {
         if names.len() >= MAX_INSTALLED_PS3_FOLDERS {
             inventory.capped = true;
             break;
         }
-        names.push(entry.file_name());
+        match entry {
+            Ok(entry) => names.push(entry.file_name()),
+            Err(_) => {
+                // An I/O error part way: what was read is a partial view.
+                inventory.capped = true;
+                break;
+            }
+        }
     }
     names.sort();
     for name in names {
