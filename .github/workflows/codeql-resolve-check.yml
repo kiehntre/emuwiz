@@ -1,0 +1,52 @@
+name: CodeQL resolve check
+
+# Cheap proof (minutes, no analysis) of what a CodeQL suite actually selects. Runs only on pushes to
+# ci/resolve-check-* branches. Fails unless the lean Rust suite drops the statistics queries and keeps
+# every other query of the default code-scanning suite.
+
+on:
+  push:
+    branches: ["ci/resolve-check-**"]
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - id: init
+        uses: github/codeql-action/init@v4
+        with:
+          languages: rust
+          build-mode: none
+      - name: Resolve both suites
+        run: |
+          set -euo pipefail
+          codeql="${{ steps.init.outputs.codeql-path }}"
+          "$codeql" resolve queries codeql/rust-queries:codeql-suites/rust-code-scanning.qls > default.txt
+          "$codeql" resolve queries .github/codeql/rust-lean.qls > lean.txt
+          wc -l default.txt lean.txt
+      - name: Selection is exactly what was intended
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import os, sys
+          def names(f):
+              return sorted({os.path.relpath(l.strip(), os.path.commonpath([x.strip() for x in open(f) if x.strip()])) for l in open(f) if l.strip()})
+          d, l = names("default.txt"), names("lean.txt")
+          removed = sorted(set(d) - set(l)); added = sorted(set(l) - set(d))
+          sec = [q for q in d if "/security/" in q or q.startswith("security/")]
+          print(f"default {len(d)} queries, lean {len(l)}; security queries in default {len(sec)}")
+          print("removed:", *removed, sep="\n  ")
+          print("added (must be none):", added)
+          problems = []
+          if added: problems.append("lean adds queries")
+          if any(q in removed for q in sec): problems.append("a security query was removed")
+          if not any(q.endswith("TypeInferenceConsistencyCounts.ql") for q in removed): problems.append("TypeInferenceConsistencyCounts.ql still selected")
+          if len(l) >= len(d): problems.append("lean is not smaller")
+          print("PROBLEMS:", problems or "none")
+          sys.exit(1 if problems else 0)
+          PY
