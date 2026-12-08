@@ -1,8 +1,8 @@
 //! Controller input on ordinary Blue pages, through real frames of the App.
 //! Input enters at the same `PadEvent` level the evdev reader produces.
 use super::big_picture::nav::{Button, Control, Direction, PadEvent};
-use super::pad_shell::neighbour_destination;
-use super::simple_shell::{DESTINATIONS, Destination};
+use super::nav_groups::{self, neighbour_entry};
+use super::simple_shell::Destination;
 use super::*;
 
 const SIZE: [f32; 2] = [1400.0, 900.0];
@@ -26,20 +26,16 @@ fn press(context: &egui::Context, app: &mut App, control: Control) {
 }
 
 #[test]
-fn destinations_step_and_wrap() {
-    assert_eq!(
-        neighbour_destination(Some(Destination::Home), 1),
-        Destination::Library
+fn entries_step_in_sidebar_order_and_wrap() {
+    // What's New is not wired yet (disabled), so Home is followed by Recently Played.
+    assert_eq!(neighbour_entry(Some("home"), 1).id, "recently-played");
+    let first = neighbour_entry(None, 1);
+    let last = neighbour_entry(Some(first.id), -1);
+    assert_eq!(neighbour_entry(Some(last.id), 1).id, first.id, "wraps");
+    assert!(
+        !matches!((last.target)(), nav_groups::NavTarget::Pending(_)),
+        "disabled entries are skipped"
     );
-    assert_eq!(
-        neighbour_destination(Some(Destination::Home), -1),
-        Destination::Settings
-    );
-    assert_eq!(
-        neighbour_destination(Some(Destination::Settings), 1),
-        Destination::Home
-    );
-    assert_eq!(neighbour_destination(None, 1), DESTINATIONS[0]);
 }
 
 #[test]
@@ -59,13 +55,14 @@ fn directions_move_focus_and_select_acts_only_on_the_focused_control() {
 }
 
 #[test]
-fn y_button_moves_to_the_next_section_and_start_opens_big_picture() {
+fn y_button_moves_to_the_next_entry_and_start_opens_big_picture() {
     let context = egui::Context::default();
     let mut app = app(&context);
+    let expected = neighbour_entry(nav_groups::entry_for(&app.router.current).map(|e| e.id), 1);
     press(&context, &mut app, Control::Button(Button::North));
     assert_eq!(
-        super::simple_shell::destination_for(&app.router.current),
-        Some(Destination::Library)
+        nav_groups::entry_for(&app.router.current).map(|e| e.id),
+        Some(expected.id)
     );
     press(&context, &mut app, Control::Button(Button::Start));
     assert!(app.big_picture.is_some());
@@ -73,36 +70,59 @@ fn y_button_moves_to_the_next_section_and_start_opens_big_picture() {
 }
 
 #[test]
-fn x_and_y_walk_every_destination_both_ways_including_tools() {
+fn x_and_y_walk_every_sidebar_entry_both_ways_including_all_tools() {
     let context = egui::Context::default();
     let mut app = app(&context);
     app.simple.enabled = true;
     let _ = frame(&context, &mut app, SIZE);
+    let enabled: Vec<&str> = nav_groups::ENTRIES
+        .iter()
+        .filter(|e| !matches!((e.target)(), nav_groups::NavTarget::Pending(_)))
+        .map(|e| e.id)
+        .collect();
     let mut seen = Vec::new();
-    for _ in 0..DESTINATIONS.len() {
+    for _ in 0..enabled.len() {
         press(&context, &mut app, Control::Button(Button::North));
         seen.push(if app.simple.all_tools_open() {
-            Some(Destination::Tools)
+            "all-tools"
         } else {
-            super::simple_shell::destination_for(&app.router.current)
+            nav_groups::entry_for(&app.router.current)
+                .map(|e| e.id)
+                .unwrap()
         });
     }
-    let expected: Vec<_> = DESTINATIONS[1..]
-        .iter()
-        .chain(&DESTINATIONS[..1])
-        .map(|d| Some(*d))
-        .collect();
+    let mut sorted_seen = seen.clone();
+    sorted_seen.sort_unstable();
+    sorted_seen.dedup();
     assert_eq!(
-        seen, expected,
-        "Y visits all eight, Tools included, and wraps"
+        sorted_seen.len(),
+        enabled.len(),
+        "Y visits every enabled entry once, All Tools included: {seen:?}"
     );
+    let before = seen.last().copied();
     press(&context, &mut app, Control::Button(Button::West));
-    assert_eq!(
-        super::simple_shell::destination_for(&app.router.current),
-        Some(Destination::Settings),
-        "X goes back"
+    let after = if app.simple.all_tools_open() {
+        Some("all-tools")
+    } else {
+        nav_groups::entry_for(&app.router.current).map(|e| e.id)
+    };
+    assert_eq!(after, Some(neighbour_entry(before, -1).id), "X goes back");
+}
+
+#[test]
+fn a_step_opens_the_collapsed_group_it_lands_in() {
+    let context = egui::Context::default();
+    let mut app = app(&context);
+    let next = neighbour_entry(nav_groups::entry_for(&app.router.current).map(|e| e.id), 1);
+    for group in ["home", "collection", "play", "manage"] {
+        app.simple.nav.collapsed.insert(group.into());
+    }
+    press(&context, &mut app, Control::Button(Button::North));
+    assert!(
+        !app.simple.nav.collapsed.contains(next.group.key()),
+        "the group of {} is open",
+        next.id
     );
-    assert!(!app.simple.all_tools_open());
 }
 
 #[test]
@@ -211,8 +231,9 @@ mod card_double_x {
         tap(&context, &mut app, X, 10.0);
         at(&context, &mut app, 10.5, true);
         assert_eq!(
-            super::simple_shell::destination_for(&app.router.current),
-            Some(Destination::Home)
+            super::nav_groups::entry_for(&app.router.current).map(|e| e.id),
+            Some(neighbour_entry(Some("game-library"), -1).id),
+            "one X is the previous sidebar entry"
         );
         assert_eq!(pending(&app), None);
     }
@@ -1227,6 +1248,20 @@ mod journey {
                 self.seen
             );
         }
+        /// Press `button` (Y or X) until the sidebar entry `id` is current.
+        fn step_to(&mut self, id: &str, button: Control) {
+            for _ in 0..40 {
+                if self.app.simple.all_tools_open() {
+                    // All Tools has no page entry; keep stepping.
+                } else if super::super::nav_groups::entry_for(&self.app.router.current)
+                    .is_some_and(|e| e.id == id)
+                {
+                    return;
+                }
+                self.tap(button);
+            }
+            panic!("never reached the {id} entry");
+        }
         fn destination(&self) -> Option<super::super::simple_shell::Destination> {
             super::super::simple_shell::destination_for(&self.app.router.current)
         }
@@ -1248,7 +1283,7 @@ mod journey {
         let south = Control::Button(Button::South);
         let east = Control::Button(Button::East);
 
-        pad.tap(north); // Home → Library
+        pad.step_to("game-library", north); // Home → Library
         assert_eq!(pad.destination(), Some(Destination::Library));
 
         // Open a game's details from the list.
@@ -1277,17 +1312,13 @@ mod journey {
         pad.tap(east);
 
         // Setup, then Enhance (cheats, mods, saves), with the section buttons.
-        pad.tap(north);
+        pad.step_to("emulators", north);
         assert_eq!(pad.destination(), Some(Destination::Setup));
-        for _ in 0..3 {
-            pad.tap(north);
-        }
+        pad.step_to("mods", north);
         assert_eq!(pad.destination(), Some(Destination::Enhance));
 
         // Back to the Library by section buttons, then into Big Picture.
-        for _ in 0..4 {
-            pad.tap(Control::Button(Button::West));
-        }
+        pad.step_to("game-library", Control::Button(Button::West));
         assert_eq!(pad.destination(), Some(Destination::Library));
         pad.focus(|l| l == "Big Picture", "Big Picture");
         pad.tap(south);
@@ -1435,6 +1466,25 @@ mod spatial {
         );
         lib.tap(UP);
         assert_eq!(lib.focused(), Some(right_id), "Up returns to the same card");
+    }
+
+    #[test]
+    fn x_on_a_focused_sidebar_row_pins_and_unpins_it_instead_of_stepping() {
+        let mut lib = Lib::new(3);
+        lib.focus_sidebar();
+        let route = lib.app.router.current.clone();
+        lib.tap(Control::Button(Button::West));
+        assert!(
+            lib.app.simple.nav.is_pinned("game-library"),
+            "X pins the row"
+        );
+        assert_eq!(lib.app.router.current, route, "and does not change page");
+        lib.focus_sidebar();
+        lib.tap(Control::Button(Button::West));
+        assert!(
+            !lib.app.simple.nav.is_pinned("game-library"),
+            "X again unpins"
+        );
     }
 
     #[test]

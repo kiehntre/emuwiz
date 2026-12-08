@@ -45,7 +45,16 @@ def main():
     ap.add_argument("--size", default="1920x1080")
     ap.add_argument("--pages", default=",".join(PAGES))
     ap.add_argument("--settle", type=float, default=6.0)
+    ap.add_argument("--library", help="synthetic or disposable-copy game folder under /tmp, scanned into the scratch profile first (needs --cli)")
+    ap.add_argument("--cli", help="existing emuwiz-cli binary, used only for --library")
     args = ap.parse_args()
+    library = None
+    if args.library:
+        if not args.cli:
+            sys.exit("--library needs --cli")
+        library = Path(args.library).resolve()
+        if str(library) != os.path.abspath(args.library) or not str(library).startswith("/tmp/") or not library.is_dir():
+            sys.exit("--library must be an existing real directory under /tmp (synthetic or disposable copy); refusing")
     out = Path(args.outdir)
     out.mkdir(parents=True, exist_ok=True)
     base = first_start()
@@ -56,6 +65,15 @@ def main():
         cfg, data, cache = (box.home / n for n in ("cfg", "data", "cache"))
         for p in (cfg, data, cache):
             p.mkdir(parents=True, exist_ok=True)
+        if library:
+            mount = box.home / "mount"
+            mount.mkdir(exist_ok=True)
+            (cfg / "config.toml").write_text(f'source_folders = ["{library}"]\nmount_root = "{mount}"\nratarmount_bin = "ratarmount"\n')
+            scan_env = box.environment({"EMUWIZ_CONFIG_HOME": str(cfg), "EMUWIZ_DATA_HOME": str(data), "EMUWIZ_CACHE_HOME": str(cache)})
+            done = subprocess.run([args.cli, "library-scan", "--json"], env=scan_env, capture_output=True, text=True)
+            if done.returncode != 0:
+                sys.exit(f"library scan failed (exit {done.returncode}); stopping: {done.stderr.strip()[:300]}")
+            print("library scanned into the scratch profile")
         for scale in args.scales.split(","):
             for page in args.pages.split(","):
                 prefs = dict(base, route=PAGES[page], ui_scale=float(scale), simple_shell=True)

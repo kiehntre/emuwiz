@@ -226,6 +226,7 @@ pub(super) enum Destination {
     Settings,
 }
 
+#[cfg(test)]
 pub(super) const DESTINATIONS: [Destination; 8] = [
     Destination::Home,
     Destination::Library,
@@ -253,6 +254,7 @@ impl Destination {
 
     /// The existing route this destination opens. `None` for Tools, which
     /// opens the All Tools browser over the current location.
+    #[cfg(test)]
     pub fn route(self) -> Option<Route> {
         Some(match self {
             Self::Home => Route::Home,

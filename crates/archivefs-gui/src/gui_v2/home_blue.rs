@@ -39,9 +39,9 @@ pub(super) struct HomeTile {
     tint: egui::Color32,
 }
 
-/// The five approved tiles. Titles and explanations are the app's own
+/// The six home tiles (Cheats Centre and Mods & Patches are separate). Titles and explanations are the app's own
 /// (`home_page.rs` HomeCard); tints are the Manage hub's tile colours.
-pub(super) const HOME_TILES: [HomeTile; 5] = [
+pub(super) const HOME_TILES: [HomeTile; 6] = [
     HomeTile {
         title: "Verify your games",
         explanation: "Check game names, versions, and known-good file matches using trusted game catalogues.",
@@ -55,10 +55,16 @@ pub(super) const HOME_TILES: [HomeTile; 5] = [
         tint: egui::Color32::from_rgb(0x5b, 0x4b, 0xc4),
     },
     HomeTile {
-        title: "Cheats & Mods",
-        explanation: "Find cheats and game enhancements for a selected game.",
-        section: Section::Mods,
+        title: "Cheats Centre",
+        explanation: "Find and apply cheat codes for a game, and keep the ones you saved.",
+        section: Section::CheatsMods,
         tint: egui::Color32::from_rgb(0xa8, 0x3a, 0x6a),
+    },
+    HomeTile {
+        title: "Mods & Patches",
+        explanation: "Add game modifications, patches and translations, with Undo.",
+        section: Section::Mods,
+        tint: egui::Color32::from_rgb(0x8a, 0x3a, 0xa8),
     },
     HomeTile {
         title: "Find duplicate games",
@@ -80,7 +86,7 @@ pub(super) const WELCOME_PURPOSE: &str = "Your games, and the things you can do 
 const RIGHT_COLUMN_WIDE: f32 = 440.0;
 const RIGHT_COLUMN: f32 = 360.0;
 const COLUMN_GAP: f32 = 24.0;
-const TILE_MIN_WIDTH: f32 = 148.0;
+const TILE_MIN_WIDTH: f32 = 210.0;
 const TILE_GAP: f32 = 14.0;
 
 /// The tone of a Setup status row: colour plus a painted mark and words.
@@ -112,7 +118,7 @@ pub(super) struct SetupRow {
 
 /// Columns for the tiles that fit `available` points (5 at most, 2 at least).
 pub(super) fn tile_columns(available: f32) -> usize {
-    (((available + TILE_GAP) / (TILE_MIN_WIDTH + TILE_GAP)).floor() as usize).clamp(2, 5)
+    (((available + TILE_GAP) / (TILE_MIN_WIDTH + TILE_GAP)).floor() as usize).clamp(2, 6)
 }
 
 /// "just now", "4 min ago", "2 h ago": no invented precision.
@@ -910,7 +916,8 @@ mod tests {
             [
                 "Verify your games",
                 "Set up emulators",
-                "Cheats & Mods",
+                "Cheats Centre",
+                "Mods & Patches",
                 "Find duplicate games",
                 "Convert discs"
             ]
@@ -921,11 +928,11 @@ mod tests {
     }
 
     #[test]
-    fn tiles_reflow_between_five_and_two_across() {
-        assert_eq!(tile_columns(1200.0), 5);
-        // The 1440 left column fits all five.
-        assert_eq!(tile_columns(816.0), 5);
-        assert_eq!(tile_columns(600.0), 3);
+    fn tiles_reflow_between_six_and_two_across() {
+        assert_eq!(tile_columns(1400.0), 6);
+        // The 1440 left column gives three roomy tiles a row, not six cramped ones.
+        assert_eq!(tile_columns(816.0), 3);
+        assert_eq!(tile_columns(600.0), 2);
         assert_eq!(tile_columns(300.0), 2);
     }
 
