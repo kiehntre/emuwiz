@@ -696,6 +696,8 @@ pub mod dolphin_profile_composition;
 pub mod mesen_nes;
 /// Zipped NES cartridges for native Mesen: native or verified-header route.
 pub mod mesen_nes_zip;
+/// Which NES files the genuine Nestopia core can start (headerless dumps: none).
+pub mod nes_core_format;
 
 pub mod nkit_readiness;
 

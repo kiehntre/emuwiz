@@ -4399,6 +4399,10 @@ pub(crate) enum RetroArchRequestRefusal {
     MultiDisc,
     NeedsMount,
     NotPlainFile,
+    /// A headerless NES dump with the genuine Nestopia core, which cannot
+    /// start it (see `archivefs_core::launch::nes_core_format`). A game-level
+    /// refusal: the installation is not the problem.
+    NesHeaderRequired,
     /// The Flatpak RetroArch cannot start this game: the reason the command
     /// planner gave (no `flatpak` program, or a file or folder its sandbox
     /// cannot be shown safely). Preflight refuses the same launch.
@@ -4437,6 +4441,9 @@ impl RetroArchRequestRefusal {
             Self::NotPlainFile => {
                 "This game is not a single plain file RetroArch opens directly (for example it is inside an archive).".into()
             }
+            Self::NesHeaderRequired => {
+                archivefs_core::launch::nes_core_format::NESTOPIA_NEEDS_HEADER.into()
+            }
             Self::FlatpakRefused(detail) => format!(
                 "The Flatpak RetroArch can't start this game: {detail}. EmuWiz does not switch to another RetroArch by itself; to use a different one, choose it in Emulator Setup. Nothing was started or changed."
             ),
@@ -4461,7 +4468,7 @@ pub(crate) fn retroarch_launch_request_checked(
     retroarch_launch_request_unexplained(plan, candidate, retroarch).map_err(|refusal| {
         let game_format = matches!(
             refusal,
-            R::MultiDisc | R::NeedsMount | R::NotPlainFile | R::NotRetroArch
+            R::MultiDisc | R::NeedsMount | R::NotPlainFile | R::NotRetroArch | R::NesHeaderRequired
         );
         if game_format {
             return refusal;
@@ -4518,6 +4525,28 @@ fn retroarch_launch_request_unexplained(
         .resolved_path
         .clone()
         .ok_or(R::NotPlainFile)?;
+    // The genuine Nestopia cannot start a headerless NES dump: Play would open
+    // and close RetroArch without a game, so the game is not Ready. A core
+    // that is not found, or any file that cannot be read, is never refused.
+    if let Some(context) = retroarch
+        && platform_id == "NES"
+        && core_stem == "nestopia"
+        && context
+            .environment
+            .profiles
+            .iter()
+            .find(|p| p.profile_kind == profile.profile_kind && p.scope == profile.scope)
+            .and_then(|found| found.cores.iter().find(|core| core.core_stem == *core_stem))
+            .is_some_and(|core| {
+                archivefs_core::launch::nes_core_format::nestopia_cannot_start(
+                    std::path::Path::new(&core.full_path.display),
+                    platform_id,
+                    &content_path,
+                )
+            })
+    {
+        return Err(R::NesHeaderRequired);
+    }
     let expected_appimage_executable = match profile.profile_kind {
         ProfileKind::Native => None,
         ProfileKind::AppImage => retroarch

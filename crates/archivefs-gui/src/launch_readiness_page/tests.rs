@@ -1477,6 +1477,66 @@ fn appimage_profile_candidate_needs_an_exact_executable_binding() {
     );
 }
 
+/// The genuine Nestopia opens a game and closes it again without showing it
+/// when the NES dump has no cartridge header, yet the card read Ready to play
+/// (owner decision 2026-12-06). The request is refused with the reason, Mesen
+/// is named, and a headered copy of the same game stays Ready.
+#[test]
+fn a_headerless_nes_dump_with_the_genuine_nestopia_is_not_ready_and_mesen_is_named() {
+    use archivefs_core::emulator_environment::EncodedPath;
+    let dir = tempfile::tempdir().unwrap();
+    let core = dir.path().join("nestopia_libretro.so");
+    std::fs::write(&core, b"stub").unwrap();
+    let mut header = b"NES\x1a\x02\x01\x02\x08".to_vec();
+    header.resize(16, 0);
+    header.extend_from_slice(&[0xa5; 64]);
+    let headered = dir.path().join("Game (headered).nes");
+    std::fs::write(&headered, &header).unwrap();
+    let headerless = dir.path().join("Game (headerless).unh");
+    std::fs::write(&headerless, [0x78u8; 80]).unwrap();
+
+    let context = RetroArchLaunchContext {
+        appimage_executables: Vec::new(),
+        environment: {
+            let mut environment = multidisc::environment(&[]);
+            environment.profiles[0].cores[0].core_stem = "nestopia".to_string();
+            environment.profiles[0].cores[0].full_path = EncodedPath::from_path(&core);
+            environment
+        },
+        multidisc: None,
+    };
+    let plan_for = |content: &Path| {
+        let mut candidate = ready_candidate();
+        candidate.target = LaunchTarget::RetroArchCore {
+            profile: ProfileRef {
+                profile_kind: ProfileKind::Native,
+                scope: ProfileScope::User,
+            },
+            core_stem: "nestopia".to_string(),
+            platform_id: "NES",
+        };
+        candidate.content = resolved_content(content.to_str().unwrap());
+        let mut plan = plan_with(vec![candidate]);
+        plan.platform_id = Some("NES".to_string());
+        plan.game_key = Some("NES-fixture".to_string());
+        plan
+    };
+
+    let plan = plan_for(&headered);
+    assert!(
+        retroarch_launch_request_checked(&plan, &plan.candidates[0], Some(&context)).is_ok(),
+        "a headered NES game is still Ready with the genuine Nestopia"
+    );
+    let plan = plan_for(&headerless);
+    let refusal = retroarch_launch_request_checked(&plan, &plan.candidates[0], Some(&context))
+        .expect_err("a headerless dump cannot start in the genuine Nestopia");
+    assert_eq!(refusal, RetroArchRequestRefusal::NesHeaderRequired);
+    assert!(!refusal.installation_problem());
+    let message = refusal.message();
+    assert!(message.contains("no cartridge header"), "{message}");
+    assert!(message.contains("Mesen"), "{message}");
+}
+
 #[test]
 fn standalone_candidate_has_no_launch_button() {
     let mut candidate = ready_candidate();
