@@ -196,6 +196,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         game_cheats: Default::default(),
         cheats_centre: Default::default(),
         environment: None,
+        settings_expand_all: false,
         environment_job: None,
         setup_actions: Default::default(),
         welcome_dismissed: false,
@@ -2932,6 +2933,7 @@ fn gui_v2_settings_explain_beginner_terms_without_removing_advanced_access() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Settings);
+    app.settings_expand_all = true;
 
     // Size controls and About lead Settings; guidance remains reachable by scrolling.
     for label in [
@@ -7258,6 +7260,7 @@ fn gui_v2_setup_portability_is_visible_in_settings() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Settings);
+    app.settings_expand_all = true;
     // Keep the actual Settings viewport; each export/preview control must be reachable.
     for expected in [
         "Move your setup to another device",
@@ -7274,6 +7277,7 @@ fn gui_v2_amiga_hdf_storage_is_visible_in_settings() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Settings);
+    app.settings_expand_all = true;
     // Rendering only reads the saved choice and free space; it writes nothing.
     for expected in [
         "Amiga hard-disk game copies",
