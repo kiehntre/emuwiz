@@ -586,6 +586,8 @@ pub(super) struct App {
     game_cheats: game_cheats::GameCheats,
     cheats_centre: cheats_centre::CheatsCentre,
     environment: Option<environment::EnvironmentSnapshot>,
+    /// Settings: open every collapsed section at once (not saved).
+    settings_expand_all: bool,
     environment_job: Option<u64>,
     /// Setup & Doctor's confirmed create actions and Copy summary.
     setup_actions: onboarding::SetupActions,
@@ -752,6 +754,7 @@ impl App {
             game_cheats: Default::default(),
             cheats_centre: Default::default(),
             environment: None,
+            settings_expand_all: false,
             environment_job: None,
             setup_actions: Default::default(),
             welcome_dismissed: false,
