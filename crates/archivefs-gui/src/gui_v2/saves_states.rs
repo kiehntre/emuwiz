@@ -10,10 +10,7 @@ use super::{
     library::Game,
     routes::{Route, Section},
 };
-use crate::ui::{
-    components::{StatusTone, page_hero, status_badge},
-    theme,
-};
+use crate::ui::{components::StatusTone, theme};
 use archivefs_core::persistent_state_inventory::StateEmulator;
 use archivefs_core::persistent_state_inventory::{
     PersistentStateInventory, PersistentStateRecord, PersistentStateRoot, PersistentStateType,
@@ -1544,44 +1541,6 @@ fn emulator_platform_artwork(emulator: StateEmulator) -> Option<&'static str> {
         | StateEmulator::Vita3k
         | StateEmulator::Snes9x
         | StateEmulator::Unknown => None,
-    }
-}
-
-fn checkpoint_motif(ui: &mut egui::Ui, size: egui::Vec2) {
-    let rect = egui::Rect::from_min_size(ui.min_rect().min, size).shrink(10.0);
-    let painter = ui.painter();
-    let card = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 5.0, rect.top()),
-        egui::pos2(rect.right() - 2.0, rect.bottom() - 4.0),
-    );
-    painter.rect_filled(card, 6.0, theme::raised_fill(ui));
-    painter.rect_stroke(
-        card,
-        6.0,
-        egui::Stroke::new(1.5_f32, theme::accent(ui).gamma_multiply(0.8)),
-        egui::StrokeKind::Inside,
-    );
-    painter.rect_filled(
-        egui::Rect::from_min_max(
-            egui::pos2(card.left() + 8.0, card.top() + 9.0),
-            egui::pos2(card.right() - 8.0, card.top() + 16.0),
-        ),
-        2.0,
-        theme::accent(ui).gamma_multiply(0.7),
-    );
-    for index in 0..3 {
-        painter.circle_filled(
-            egui::pos2(
-                card.left() + 13.0 + index as f32 * 12.0,
-                card.bottom() - 12.0,
-            ),
-            2.5,
-            if index == 1 {
-                theme::AMBER
-            } else {
-                theme::SECONDARY_TEXT
-            },
-        );
     }
 }
 

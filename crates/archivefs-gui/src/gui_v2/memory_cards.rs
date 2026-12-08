@@ -6,9 +6,7 @@
 //! an EmuWiz-owned folder. All reading and writing happens on a worker
 //! thread; this module owns only the page state and its drawing.
 
-use crate::ui::components::{
-    ActionStyle, StatusTone, action_button, banner, card, section_header, status_badge,
-};
+use crate::ui::components::{ActionStyle, StatusTone, action_button, banner, card, status_badge};
 use archivefs_core::memory_card_manager::{
     self as manager, CardFormat, CardHealth, CardReport, SaveExport, SaveImport,
     backup::{self, BackupCheck, CardBackup},
