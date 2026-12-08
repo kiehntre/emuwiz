@@ -15,6 +15,7 @@
 use eframe::egui::{self, RichText};
 
 use super::media_sources::Kind;
+use super::nav_groups::{NavIcon, paint_icon};
 use super::routes::{Route, Section, ToolPage};
 use super::save_continuity_page::{ShownSession, ran_for, when};
 use crate::ui::components::{self as widgets};
@@ -92,12 +93,6 @@ impl super::App {
         if let Some(loaded) = &loaded {
             let played = loaded.sessions.iter().filter(|s| !did_not_start(s)).count();
             let failed = loaded.sessions.len() - played;
-            page_kit::page_header(
-                ui,
-                "Recently Played",
-                "The games you played from EmuWiz, newest first.",
-                None,
-            );
             ui.horizontal_wrapped(|ui| {
                 for (option, count) in [
                     (Filter::All, loaded.sessions.len()),
@@ -144,7 +139,22 @@ impl super::App {
                             match shown_game {
                                 Some(game) => self.picture(ui, game, Kind::Cover, COVER),
                                 None => {
-                                    ui.allocate_space(COVER);
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(COVER, egui::Sense::hover());
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        10.0,
+                                        crate::ui::theme::blue::RAISED_SURFACE,
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        NavIcon::Controller,
+                                        egui::Rect::from_center_size(
+                                            rect.center(),
+                                            egui::vec2(44.0, 44.0),
+                                        ),
+                                        crate::ui::theme::blue::SECONDARY_TEXT,
+                                    );
                                 }
                             }
                             ui.vertical(|ui| {
@@ -171,7 +181,14 @@ impl super::App {
                                 let id = shown_game.map(|g| g.archive.id);
                                 let replay = ui
                                     .add_enabled_ui(id.is_some(), |ui| {
-                                        page_kit::primary_button(ui, "Replay")
+                                        page_kit::primary_button(
+                                            ui,
+                                            if did_not_start(session) {
+                                                "Try again"
+                                            } else {
+                                                "Replay"
+                                            },
+                                        )
                                     })
                                     .inner
                                     .on_disabled_hover_text(

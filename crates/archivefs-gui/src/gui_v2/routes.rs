@@ -862,7 +862,7 @@ impl ToolPage {
             Self::SaveEditor => "Save Editor",
             Self::GameRecovery => "Game recovery",
             Self::HexWorkshop => "Hex Workshop",
-            Self::WhatsNew => "What's new",
+            Self::WhatsNew => "What's New",
             Self::RecentlyPlayed => "Recently Played",
         }
     }
