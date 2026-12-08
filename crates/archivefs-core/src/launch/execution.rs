@@ -1500,12 +1500,12 @@ fn add_picture_style(
     if !store.exists() {
         return None;
     }
-    let folders = match super::cheat_runtime_retroarch::real_retroarch_folders(
+    let (config, shaders) = match super::cheat_runtime_retroarch::real_retroarch_display_folders(
         command,
         filesystem,
         environment,
     ) {
-        Ok(folders) => folders,
+        Ok(found) => found,
         Err(error) => {
             log::warn!("APOLLO: picture style not applied: {error}");
             return None;
@@ -1517,8 +1517,8 @@ fn add_picture_style(
         &backup_dir,
         &request.expected_platform_id,
         Some(&request.expected_game_key),
-        &folders.config,
-        folders.shaders.as_deref(),
+        &config,
+        shaders.as_deref(),
         &mut command.arguments,
     )
     .and_then(|applied| applied.writeback)

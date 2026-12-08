@@ -207,6 +207,11 @@ pub(super) struct PictureStyleState {
     file: Option<Result<DisplayPresetsFile, String>>,
     /// The game the panel was last drawn for; switching games resets choices.
     game: Option<i64>,
+    /// The emulator, system and game the choices on screen were made for.
+    /// When Play's emulator for the same game changes (or a launch plan
+    /// resolves after the panel first drew), the highlighted style and scope
+    /// are dropped so a stale pick is never saved for another emulator.
+    target: Option<(String, String, Option<String>)>,
 }
 
 /// Reads the installed FS-UAE profiles and their shaders. Local
@@ -238,6 +243,27 @@ fn discover_fsuae() -> Vec<FsUaeInstall> {
 }
 
 impl PictureStyleState {
+    /// Notes what the panel is now drawn for; returns true (and resets the
+    /// choices made for something else) when that changed.
+    fn retarget(&mut self, emulator: &str, platform: &str, game_key: Option<&str>) -> bool {
+        let now = (
+            emulator.to_string(),
+            platform.to_string(),
+            game_key.map(str::to_string),
+        );
+        if self.target.as_ref() == Some(&now) {
+            return false;
+        }
+        let first = self.target.is_none();
+        self.target = Some(now);
+        if !first {
+            self.selected = None;
+            self.all_games = false;
+            self.message = None;
+        }
+        !first
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         match &self.discovery {
             Discovery::NotStarted => {
@@ -401,6 +427,7 @@ pub(super) fn show(
     let own = route.own_settings_label();
     let platform_id = target.map_or(AMIGA, |t| t.platform_id.as_str()).to_string();
     let game_key = target.and_then(|t| t.game_key.clone());
+    state.retarget(emulator, &platform_id, game_key.as_deref());
     if game_key.is_none() {
         state.all_games = true;
     }
@@ -594,6 +621,25 @@ mod tests {
     fn the_retroarch_notice_says_menu_changes_are_kept_and_the_style_is_not() {
         assert!(SESSION_SETTINGS_NOTICE.contains("saved when you quit"));
         assert!(SESSION_SETTINGS_NOTICE.contains("never saved into RetroArch's settings"));
+    }
+
+    #[test]
+    fn a_pick_made_for_one_emulator_is_dropped_when_the_target_changes() {
+        let mut state = PictureStyleState::default();
+        assert!(!state.retarget("fs-uae", "Amiga", Some("k")));
+        state.selected = Some(Some(VisualPreset::ClassicCrt));
+        state.all_games = true;
+        // Same target again: nothing is reset.
+        assert!(!state.retarget("fs-uae", "Amiga", Some("k")));
+        assert_eq!(state.selected, Some(Some(VisualPreset::ClassicCrt)));
+        // Play's emulator for the same game changes: the stale pick goes.
+        assert!(state.retarget("retroarch", "Amiga", Some("k")));
+        assert_eq!(state.selected, None);
+        assert!(!state.all_games);
+        // A launch plan resolving later (no game key -> a key) also resets.
+        state.selected = Some(Some(VisualPreset::Balanced));
+        assert!(state.retarget("retroarch", "Amiga", None));
+        assert_eq!(state.selected, None);
     }
 
     #[test]
