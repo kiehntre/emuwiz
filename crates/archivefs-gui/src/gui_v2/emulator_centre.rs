@@ -9,10 +9,7 @@ use eframe::egui;
 
 use super::App;
 use super::routes::{FeatureFamily, Route, Section, family_children};
-use crate::ui::components::{
-    ActionStyle, StatusTone, action_button, card, collapsible_section, status_badge,
-};
-use crate::ui::theme;
+use crate::ui::page_kit::{self, Chip, status_chip};
 
 /// What a person needs to know at a glance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,21 +72,13 @@ pub(super) struct EmulatorTile {
 /// which keeps every per-emulator control and safeguard.
 const DETAIL: Route = Route::Section(Section::Emulators);
 
-fn tone(status: TileStatus) -> StatusTone {
+fn chip(status: TileStatus) -> Chip {
     match status {
-        TileStatus::Ready => StatusTone::Success,
-        TileStatus::UpdateAvailable | TileStatus::ChooseInstall => StatusTone::Info,
-        TileStatus::NeedsSetup => StatusTone::Warning,
-        TileStatus::NotInstalled => StatusTone::Pending,
+        TileStatus::Ready => Chip::Good,
+        TileStatus::UpdateAvailable | TileStatus::ChooseInstall => Chip::Neutral,
+        TileStatus::NeedsSetup => Chip::Attention,
+        TileStatus::NotInstalled => Chip::Neutral,
     }
-}
-
-/// How many tiles fit across `width` at a comfortable minimum tile width.
-pub(super) fn columns_for(width: f32, min_tile: f32, gap: f32) -> usize {
-    if width <= min_tile {
-        return 1;
-    }
-    (((width + gap) / (min_tile + gap)).floor() as usize).max(1)
 }
 
 /// "Dolphin, GameCube, Wii" style summary; long lists are cut with a count.
@@ -106,53 +95,48 @@ fn systems_text(systems: &[String]) -> Option<String> {
     })
 }
 
-enum Intent {
-    Open(Route),
-}
-
-fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile, intent: &mut Option<Intent>) {
-    card(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(&tile.name);
-            status_badge(ui, tile.status.label(), tone(tile.status));
-        });
-        if let Some(version) = &tile.version {
-            ui.label(egui::RichText::new(format!("Version {version}")).weak());
+fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile) -> Option<Route> {
+    let mut route = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(&tile.name).size(page_kit::H3).strong());
+        status_chip(ui, tile.status.label(), chip(tile.status));
+    });
+    if let Some(version) = &tile.version {
+        ui.label(egui::RichText::new(format!("Version {version}")).size(page_kit::SMALL));
+    }
+    let plays = match systems_text(&tile.systems) {
+        Some(text) => format!("Plays: {text}"),
+        None => "Plays games through its own settings".to_string(),
+    };
+    ui.label(egui::RichText::new(plays).size(page_kit::BODY));
+    if tile.installs > 1 {
+        ui.label(
+            egui::RichText::new(format!("{} installations found", tile.installs))
+                .size(page_kit::SMALL),
+        );
+    }
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        if page_kit::primary_button(ui, tile.primary.label())
+            .on_hover_text(
+                "Opens this emulator's setup and checks. Nothing changes until you confirm.",
+            )
+            .clicked()
+        {
+            route = Some(DETAIL);
         }
-        match systems_text(&tile.systems) {
-            Some(text) => ui.label(format!("Plays: {text}")),
-            None => ui.label(egui::RichText::new("Plays games through its own settings").weak()),
-        };
-        ui.add_space(theme::SPACE_SM);
-        ui.horizontal_wrapped(|ui| {
-            if action_button(ui, tile.primary.label(), ActionStyle::Primary, true)
-                .on_hover_text(
-                    "Opens this emulator's setup and checks. Nothing changes until you confirm.",
-                )
+        if tile.status.is_installed() && page_kit::secondary_button(ui, "Settings").clicked() {
+            route = Some(DETAIL);
+        }
+        if tile.has_presets
+            && page_kit::secondary_button(ui, "Presets")
+                .on_hover_text("Picture styles and graphics options for this emulator.")
                 .clicked()
-            {
-                *intent = Some(Intent::Open(DETAIL));
-            }
-            if tile.status.is_installed()
-                && action_button(ui, "Settings", ActionStyle::Secondary, true).clicked()
-            {
-                *intent = Some(Intent::Open(DETAIL));
-            }
-            if tile.has_presets
-                && action_button(ui, "Presets", ActionStyle::Secondary, true)
-                    .on_hover_text("Picture styles and graphics options for this emulator.")
-                    .clicked()
-            {
-                *intent = Some(Intent::Open(Route::Tool(
-                    super::routes::ToolPage::ProfileSettings,
-                )));
-            }
-        });
-        if tile.installs > 1 {
-            ui.label(egui::RichText::new(format!("{} installations found", tile.installs)).small());
+        {
+            route = Some(Route::Tool(super::routes::ToolPage::ProfileSettings));
         }
     });
+    route
 }
 
 impl App {
@@ -160,90 +144,59 @@ impl App {
     /// version and game systems, and one clear action each. The full
     /// per-emulator setup stays on the existing emulator page.
     pub(super) fn emulator_centre(&mut self, ui: &mut egui::Ui) {
-        let tiles = match &self.environment {
+        let all = match &self.environment {
             Some(environment) => tiles(&environment.lifecycle),
             None => Vec::new(),
         };
-        let mut intent = None;
-        if self.environment.is_none() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Checking which emulators are installed…");
-            });
-        }
-        let (installed, rest): (Vec<_>, Vec<_>) =
-            tiles.iter().partition(|t| t.status.is_installed());
+        let (installed, rest): (Vec<&EmulatorTile>, Vec<&EmulatorTile>) =
+            all.iter().partition(|t| t.status.is_installed());
         let attention = installed
             .iter()
             .filter(|t| !matches!(t.status, TileStatus::Ready))
             .count();
-        if !installed.is_empty() {
-            let text = if attention == 0 {
-                format!("{} emulators installed and ready.", installed.len())
-            } else {
-                format!(
-                    "{} emulators installed; {attention} need attention.",
-                    installed.len()
-                )
-            };
-            ui.label(egui::RichText::new(text).size(18.0));
-            ui.add_space(theme::SPACE_SM);
-        }
-        let gap = theme::SPACE_MD;
-        let columns = columns_for(ui.available_width(), 360.0, gap);
-        let width =
-            ((ui.available_width() - gap * (columns as f32 - 1.0)) / columns as f32).max(200.0);
-        for row in installed.chunks(columns) {
-            ui.horizontal_top(|ui| {
-                for tile in row {
-                    ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
-                        ui.set_width(width);
-                        show_tile(ui, tile, &mut intent);
-                    });
-                }
-            });
-            ui.add_space(gap);
-        }
-        if !rest.is_empty() {
-            collapsible_section(
-                ui,
-                "emulator_centre_not_installed",
-                &format!("Not installed ({})", rest.len()),
-                false,
-                |ui| {
-                    for row in rest.chunks(columns) {
-                        ui.horizontal_top(|ui| {
-                            for tile in row {
-                                ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
-                                    ui.set_width(width);
-                                    show_tile(ui, tile, &mut intent);
-                                });
-                            }
-                        });
-                        ui.add_space(gap);
-                    }
-                },
-            );
-        }
-        ui.add_space(theme::SPACE_SM);
-        // Every shortcut the old overview offered stays reachable.
-        collapsible_section(
+        let subtitle = if self.environment.is_none() {
+            "Checking which emulators are installed…".to_string()
+        } else if attention == 0 {
+            format!("{} installed and ready to play games.", installed.len())
+        } else {
+            format!("{} installed; {attention} need attention.", installed.len())
+        };
+        page_kit::page_header(ui, "Emulators", &subtitle, None);
+        let mut go = None;
+        page_kit::card_grid(
             ui,
-            "emulator_centre_more",
-            "More emulator tools",
-            false,
-            |ui| {
-                for action in family_children(FeatureFamily::Emulators) {
-                    ui.horizontal_wrapped(|ui| {
-                        if action_button(ui, action.label, ActionStyle::Secondary, true).clicked() {
-                            intent = Some(Intent::Open(action.route.clone()));
-                        }
-                        ui.label(egui::RichText::new(action.description).weak());
-                    });
+            "emulator_centre_installed",
+            380.0,
+            installed.len(),
+            |ui, i| {
+                if let Some(route) = show_tile(ui, installed[i]) {
+                    go = Some(route);
                 }
             },
         );
-        if let Some(Intent::Open(route)) = intent {
+        if !rest.is_empty() {
+            page_kit::section_title(ui, &format!("Not installed ({})", rest.len()));
+            page_kit::advanced_section(ui, "emulator_centre_not_installed", |ui| {
+                page_kit::card_grid(ui, "emulator_centre_rest", 380.0, rest.len(), |ui, i| {
+                    if let Some(route) = show_tile(ui, rest[i]) {
+                        go = Some(route);
+                    }
+                });
+            });
+        }
+        // Every shortcut the old overview offered stays reachable.
+        ui.add_space(page_kit::GAP);
+        page_kit::advanced_section(ui, "emulator_centre_more", |ui| {
+            for action in family_children(FeatureFamily::Emulators) {
+                ui.horizontal_wrapped(|ui| {
+                    if page_kit::secondary_button(ui, action.label).clicked() {
+                        go = Some(action.route.clone());
+                    }
+                    ui.label(egui::RichText::new(action.description).size(page_kit::SMALL));
+                });
+            }
+        });
+        if let Some(route) = go {
             self.go(route);
         }
     }
@@ -363,14 +316,6 @@ mod tests {
         assert_eq!(s(InstalledCurrent, 2, true, false), TileStatus::Ready);
         assert_eq!(s(InstalledCurrent, 1, true, true), TileStatus::NeedsSetup);
         assert_eq!(s(Broken, 1, true, false), TileStatus::NeedsSetup);
-    }
-
-    #[test]
-    fn tiles_fill_the_width_without_going_below_a_readable_size() {
-        assert_eq!(columns_for(300.0, 360.0, 12.0), 1);
-        assert_eq!(columns_for(1000.0, 360.0, 12.0), 2);
-        assert_eq!(columns_for(1700.0, 360.0, 12.0), 4);
-        assert_eq!(columns_for(0.0, 360.0, 12.0), 1);
     }
 
     #[test]
