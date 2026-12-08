@@ -28,11 +28,11 @@ use serde_json::Value as Json;
 pub(super) mod launch;
 #[path = "cheat_finder_page/screens.rs"]
 pub(super) mod screens;
-#[path = "cheat_finder_page/xemu.rs"]
-pub(super) mod xemu;
 #[cfg(test)]
 #[path = "cheat_finder_page/tests.rs"]
 mod tests;
+#[path = "cheat_finder_page/xemu.rs"]
+pub(super) mod xemu;
 
 /// The candidates screen opens at or below this many places.
 pub(super) const CANDIDATES_AT: u64 = 20;

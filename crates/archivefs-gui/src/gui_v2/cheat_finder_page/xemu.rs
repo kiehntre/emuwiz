@@ -276,7 +276,11 @@ mod tests {
             label: format!("xemu {name}"),
             config: PathBuf::from(format!("/home/p/{name}/xemu.toml")),
             usable,
-            why_not: if usable { String::new() } else { "no settings".into() },
+            why_not: if usable {
+                String::new()
+            } else {
+                "no settings".into()
+            },
         }
     }
 
@@ -398,7 +402,11 @@ mod tests {
             || {},
         );
         waited(&mut page);
-        assert!(page.problem.as_deref().is_some_and(|p| p.contains("settings")));
+        assert!(
+            page.problem
+                .as_deref()
+                .is_some_and(|p| p.contains("settings"))
+        );
         assert!(!page.any_usable());
         assert!(!page.may_start());
     }
@@ -412,7 +420,10 @@ mod tests {
             || {},
         );
         waited(&mut page);
-        assert_eq!(page.install, None, "two usable ones and the old choice is gone");
+        assert_eq!(
+            page.install, None,
+            "two usable ones and the old choice is gone"
+        );
     }
 
     #[test]

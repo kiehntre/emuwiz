@@ -1992,13 +1992,25 @@ fn xbox_page(fresh_available: bool) -> FinderPage {
         label: label.into(),
         config: PathBuf::from(config),
         usable,
-        why_not: if usable { String::new() } else { "no settings".into() },
+        why_not: if usable {
+            String::new()
+        } else {
+            "no settings".into()
+        },
     };
     let mut xemu = XemuStandalone::new(
         PathBuf::from("/games/halo.iso"),
         vec![
-            install("xemu on this computer", true, "/home/p/.local/share/xemu/xemu/xemu.toml"),
-            install("xemu (Flatpak)", true, "/home/p/.var/app/app.xemu.xemu/data/xemu/xemu/xemu.toml"),
+            install(
+                "xemu on this computer",
+                true,
+                "/home/p/.local/share/xemu/xemu/xemu.toml",
+            ),
+            install(
+                "xemu (Flatpak)",
+                true,
+                "/home/p/.var/app/app.xemu.xemu/data/xemu/xemu/xemu.toml",
+            ),
             install("xemu (portable folder)", false, "/opt/xemu/xemu.toml"),
         ],
     );
@@ -2013,7 +2025,10 @@ fn an_xbox_game_can_search_on_xemu_with_its_limits_noted() {
     // The profile says "partly usable": the page offers the search and says so.
     assert!(matches!(
         page.availability,
-        Availability::Search { limits: Some(_), .. }
+        Availability::Search {
+            limits: Some(_),
+            ..
+        }
     ));
 }
 
@@ -2038,7 +2053,10 @@ fn an_xbox_session_starts_only_on_an_installation_the_player_chose() {
     );
     assert!(matches!(
         page.act(Action::Start),
-        Some(Effect::Start { mode: Mode::Find, .. })
+        Some(Effect::Start {
+            mode: Mode::Find,
+            ..
+        })
     ));
 }
 
@@ -2048,7 +2066,10 @@ fn play_with_saved_cheats_starts_the_same_xbox_session() {
     assert_eq!(page.act(Action::ChooseInstall(0)), None);
     assert!(matches!(
         page.act(Action::PlayWithCheats),
-        Some(Effect::Start { mode: Mode::Find, .. })
+        Some(Effect::Start {
+            mode: Mode::Find,
+            ..
+        })
     ));
     assert!(page.play, "the page plays with the saved cheats");
 }
