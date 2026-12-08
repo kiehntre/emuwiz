@@ -58,6 +58,8 @@ pub(super) struct SavesStatesState {
     pub(super) state_names: archivefs_core::save_library::state_names::Associations,
     /// Each listed state's file-name match, as the inventory worker found it.
     pub(super) name_matches: NameMatches,
+    /// When each listed save last changed, as the inventory worker read it.
+    pub(super) modified: super::save_centre_rows::Modified,
     /// Play with cheats sessions whose tracking could not be verified, from
     /// the last inventory.
     pub(super) cheat_failures: Vec<archivefs_core::sram_provenance::CheatTrackingFailure>,
