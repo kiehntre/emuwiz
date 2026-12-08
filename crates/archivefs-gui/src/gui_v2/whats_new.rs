@@ -159,7 +159,7 @@ mod tests {
     #[test]
     fn every_card_is_plain_and_distinct() {
         let cards = cards();
-        for card in &cards {
+        for item in &cards {
             assert!(!item.title.is_empty() && !item.button.is_empty());
             assert!(item.line.ends_with('.'), "{}: one sentence", item.title);
             assert!(item.line.len() <= 170, "{}: keep it short", item.title);
