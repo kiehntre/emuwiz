@@ -106,12 +106,6 @@ const ACTIONS: [Action; 6] = [
 
 impl App {
     pub(super) fn cheats_centre(&mut self, ui: &mut egui::Ui) {
-        widgets::page_header_with_icon(
-            ui,
-            "✨",
-            "Cheats Centre",
-            "Find, apply and keep cheats for your games.",
-        );
         ui.add_space(theme::SPACE_MD);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
