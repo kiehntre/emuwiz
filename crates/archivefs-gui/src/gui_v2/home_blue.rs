@@ -110,18 +110,6 @@ pub(super) struct SetupRow {
     pub tone: SetupTone,
 }
 
-/// The welcome title: 58 / 42 / 34 px at the large, medium and compact
-/// windows (design handoff, page title scale).
-pub(super) fn welcome_title_size(window_width: f32, compact: bool) -> f32 {
-    if compact {
-        34.0
-    } else if window_width >= 1680.0 {
-        58.0
-    } else {
-        42.0
-    }
-}
-
 /// Columns for the tiles that fit `available` points (5 at most, 2 at least).
 pub(super) fn tile_columns(available: f32) -> usize {
     (((available + TILE_GAP) / (TILE_MIN_WIDTH + TILE_GAP)).floor() as usize).clamp(2, 5)
@@ -218,20 +206,15 @@ impl App {
         }
         let first_run = self.loaded && self.library.games.is_empty();
         let compact = crate::ui::components::blue_compact(ui);
-        let window = ui.ctx().content_rect().width();
-        ui.label(
-            RichText::new(if first_run {
+        crate::ui::page_kit::page_header(
+            ui,
+            if first_run {
                 FIRST_RUN_TITLE
             } else {
                 WELCOME_TITLE
-            })
-            .size(welcome_title_size(window, compact))
-            .strong(),
-        );
-        ui.label(
-            RichText::new(WELCOME_PURPOSE)
-                .size(if compact { 15.0 } else { 18.0 })
-                .color(palette::SECONDARY_TEXT),
+            },
+            WELCOME_PURPOSE,
+            None,
         );
         ui.add_space(if compact { 8.0 } else { 14.0 });
         if let Some(route) = super::quick_actions::quick_action_panel(ui) {
