@@ -1490,7 +1490,7 @@ fn a_launcher_variable_is_added_but_never_replaces_a_private_folder() {
     assert_eq!(launcher, "/person/flatpak");
     assert_eq!(Path::new(home), workspace.as_path());
 
-    for name in ["HOME", "XDG_DATA_HOME", "TMPDIR"] {
+    for name in ["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
         let plan = f.plan();
         let prepared = f.manager.prepare(&plan).unwrap();
         let workspace = prepared.workspace_path().to_owned();
