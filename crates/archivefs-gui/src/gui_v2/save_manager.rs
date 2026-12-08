@@ -148,6 +148,9 @@ struct Kept {
     backups: Vec<SaveBackup>,
     changes: Ps2RestoreDiscovery,
     recoveries: Vec<RecoveryRow>,
+    /// Session folders kept because their card could not be read in full:
+    /// the folder and why. Never removed by EmuWiz.
+    preserved_cards: Vec<(PathBuf, String)>,
     /// What keeps each card backup (by its file); none: it may be deleted.
     holds: HashMap<PathBuf, Vec<retention::Hold>>,
     /// Card changes whose Undo can succeed now.
@@ -1363,6 +1366,14 @@ fn kept_in(folders: &Folders, guard: &Guard, skipped: &mut Vec<saves::SkippedFol
     } else {
         Vec::new()
     };
+    // Session cards kept because they could not be read in full: read-only,
+    // so listed whether or not EmuWiz's own folders exist yet.
+    let preserved_cards = match &folders.finder_sessions {
+        Some(sessions) if local(sessions) => {
+            archivefs_core::cheat_finder::pine::player::preserved_session_cards(sessions)
+        }
+        _ => Vec::new(),
+    };
     let (holds, undo_ok, kept_saves) = if local(&folders.card_backups) && local(&folders.recoveries)
     {
         let places = folders.places();
@@ -1389,6 +1400,7 @@ fn kept_in(folders: &Folders, guard: &Guard, skipped: &mut Vec<saves::SkippedFol
         backups,
         changes,
         recoveries,
+        preserved_cards,
         holds,
         undo_ok,
         kept_saves,
