@@ -146,3 +146,120 @@ fn broken_firmware_directory_is_unknown_instead_of_proven_missing() {
         FirmwareReadiness::Unknown
     );
 }
+
+/// Shaped like a settings.json Mesen 2 saves itself (sections and value
+/// types from its typed configuration), trimmed. Synthetic: no real profile.
+const REAL_SHAPED_SETTINGS: &str = r#"{
+  "Version": "2.1.1",
+  "Audio": { "AudioDevice": "", "EnableAudio": true, "MasterVolume": 100 },
+  "Input": { "ControllerDeadzoneSize": 2 },
+  "Video": { "VideoFilter": "None", "UseBilinearInterpolation": false },
+  "Preferences": {
+    "Theme": "Light",
+    "SingleInstance": false,
+    "AutoLoadPatches": true,
+    "OverrideGameFolder": false,
+    "OverrideSaveDataFolder": true,
+    "GameFolder": "",
+    "SaveDataFolder": "/home/someone/MesenSaves",
+    "ShowFps": false
+  },
+  "Emulation": { "EmulationSpeed": 100, "RunAheadFrames": 0 },
+  "Nes": { "OverwriteOriginalRom": false, "Port1": { "Type": "NesController" } },
+  "Snes": {}, "Gameboy": {}, "Gba": {}, "PcEngine": {}, "Sms": {}, "Ws": {}, "Cv": {},
+  "Debug": { "Debugger": {} },
+  "RecentFiles": { "Items": [] },
+  "DefaultKeyMappings": ["Key1", "Key2"],
+  "ConfigUpgrade": 3,
+  "Netplay": {}, "HdPackBuilder": {},
+  "MainWindow": { "WindowLocation": null },
+  "SomeFutureSection": [1, 2, 3]
+}"#;
+
+fn settings(text: &str) -> std::result::Result<(), String> {
+    validate_mesen_settings(&serde_json::from_str(text).unwrap())
+}
+
+#[test]
+fn a_real_shaped_settings_file_is_accepted_and_unrelated_keys_are_ignored() {
+    assert_eq!(settings(REAL_SHAPED_SETTINGS), Ok(()));
+    let d = tempdir().unwrap();
+    let p = profile(d.path());
+    std::fs::write(&p.config_path, REAL_SHAPED_SETTINGS).unwrap();
+    let roots = MesenProfileDiscoveryRoots {
+        home: d.path().into(),
+        xdg_config_home: d.path().join("unused"),
+        explicit_configuration_roots: vec![],
+        explicit_executables: vec![],
+        known_version_outputs: BTreeMap::new(),
+    };
+    // A portable profile beside the executable.
+    assert!(validate_mesen_profile_binding(&p, &roots, &d.path().join("Mesen")).is_ok());
+    assert_eq!(mesen_firmware_directory(&p), d.path().join("Firmware"));
+}
+
+/// A complete settings.json written by Mesen 2.1.1's own first-run wizard
+/// (Mesen aborts on a partial one). Run only when
+/// `EMUWIZ_REAL_MESEN_SETTINGS` names such a file; it is read, never written.
+#[test]
+#[ignore = "needs a wizard-written Mesen settings.json in EMUWIZ_REAL_MESEN_SETTINGS"]
+fn a_wizard_written_settings_file_passes_the_contract_once_single_instance_is_off() {
+    let Some(path) = std::env::var_os("EMUWIZ_REAL_MESEN_SETTINGS") else {
+        return;
+    };
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut value: serde_json::Value =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+    value["Preferences"]["SingleInstance"] = serde_json::Value::Bool(false);
+    assert_eq!(validate_mesen_settings(&value), Ok(()));
+    value["Preferences"]["SingleInstance"] = serde_json::Value::Bool(true);
+    assert!(validate_mesen_settings(&value).is_err());
+}
+
+#[test]
+fn forwarding_wrong_types_and_firmware_overrides_are_refused() {
+    let single =
+        REAL_SHAPED_SETTINGS.replace("\"SingleInstance\": false", "\"SingleInstance\": true");
+    assert!(settings(&single).unwrap_err().contains("Single instance"));
+    let missing = REAL_SHAPED_SETTINGS.replace("\"SingleInstance\": false,", "");
+    assert!(settings(&missing).unwrap_err().contains("Single instance"));
+    let override_text = REAL_SHAPED_SETTINGS.replace(
+        "\"OverrideGameFolder\": false",
+        "\"OverrideGameFolder\": \"no\"",
+    );
+    assert!(
+        settings(&override_text)
+            .unwrap_err()
+            .contains("typed settings schema")
+    );
+    let folder = REAL_SHAPED_SETTINGS.replace("\"GameFolder\": \"\"", "\"GameFolder\": 7");
+    assert!(
+        settings(&folder)
+            .unwrap_err()
+            .contains("typed settings schema")
+    );
+    let section = REAL_SHAPED_SETTINGS.replace("\"Snes\": {}", "\"Snes\": []");
+    assert!(
+        settings(&section)
+            .unwrap_err()
+            .contains("typed settings schema")
+    );
+    let version = REAL_SHAPED_SETTINGS.replace("\"Version\": \"2.1.1\"", "\"Version\": 2");
+    assert!(
+        settings(&version)
+            .unwrap_err()
+            .contains("typed settings schema")
+    );
+    for firmware in [
+        "\"OverrideFirmwareFolder\": true, \"FirmwareFolder\": \"/elsewhere\",",
+        "\"FirmwareFolder\": \"/elsewhere\",",
+    ] {
+        let moved = REAL_SHAPED_SETTINGS.replace("\"Theme\": \"Light\",", firmware);
+        assert!(
+            settings(&moved).unwrap_err().contains("firmware folder"),
+            "{firmware}"
+        );
+    }
+    assert!(settings("{\"Preferences\": 1}").is_err());
+    assert!(settings("[]").is_err());
+}

@@ -196,6 +196,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         setup_actions: Default::default(),
         welcome_dismissed: false,
         beginner_hints_enabled: true,
+        amiga_display: Default::default(),
         doctor_platform: None,
         doctor_picker: Default::default(),
         guidance: super::guidance::GuidanceState::default(),
@@ -1047,7 +1048,7 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
     ]));
     app.router.current = Route::Section(Section::Saves);
 
-    let strings = text(&saves_frame(&context, &mut app, [1280.0, 720.0]));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 2400.0]));
     for expected in [
         "Game save",
         "Savestate",
@@ -1056,12 +1057,22 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
         "SLUS-20312",
         "Read-only inspection",
         "Open Emulator Setup",
-        // The disabled Restore buttons are explained, not left to imply a feature.
-        "Restore is not available on this page",
+        // Owner 2026-12-06: no Restore here, and the page says why and where.
+        super::saves_states::RESTORE_FROM_GAME,
     ] {
         assert!(
             strings.iter().any(|value| value.contains(expected)),
             "missing {expected}"
+        );
+    }
+    // The old wording told players Restore did not exist even where it does.
+    for misleading in [
+        "Restore is not available on this page",
+        "restoring is not offered here",
+    ] {
+        assert!(
+            !strings.iter().any(|value| value.contains(misleading)),
+            "still shows {misleading}"
         );
     }
 }
@@ -3672,6 +3683,7 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             },
             welcome_dismissed: false,
             beginner_hints_enabled: true,
+            amiga_display: Default::default(),
             auto_identify: true,
             document_roots: Vec::new(),
             document_associations: std::collections::BTreeMap::new(),
@@ -7638,6 +7650,7 @@ fn multidisc_review_buckets_follow_the_engine_and_never_overclaim() {
             (8, "Delta (Disc 2 of 2)"),
             (9, "Solo Game"),
         ]),
+        &[],
         7,
     );
     let by = |t: &str| {
@@ -7686,6 +7699,7 @@ fn multidisc_swap_order_lists_discs_in_order() {
     use super::media_sets::analyse_rows;
     let review = analyse_rows(
         &multidisc_rows(&[(1, "Alpha (Disc 2)"), (2, "Alpha (Disc 1)")]),
+        &[],
         1,
     );
     let swap = &review.sets[0].swap;
@@ -7714,9 +7728,9 @@ fn multidisc_page_renders_navigates_and_discards_stale_results() {
     app.library = Arc::new(Library::new(rows.iter().map(|r| r.2.clone()).collect()));
     let key = Arc::as_ptr(&app.library) as usize;
     // A result computed for some other library is dropped, never shown.
-    app.media_sets_done(analyse_rows(&rows, key.wrapping_add(8)));
+    app.media_sets_done(analyse_rows(&rows, &[], key.wrapping_add(8)));
     assert!(app.multi.review.is_none());
-    app.media_sets_done(analyse_rows(&rows, key));
+    app.media_sets_done(analyse_rows(&rows, &[], key));
     for size in [[1280.0, 800.0], [700.0, 520.0]] {
         let strings = text(&frame(&context, &mut app, size));
         assert!(
@@ -7743,6 +7757,58 @@ fn multidisc_page_renders_navigates_and_discards_stale_results() {
         vec![key_event(egui::Key::Escape)],
     );
     assert_eq!(app.router.current, Route::Section(Section::Games));
+}
+
+/// GAME ID (#774): with three discs chosen, the "Add a disc" list kept
+/// shrinking to about one row. It keeps at least six rows now.
+#[test]
+fn the_add_a_disc_list_keeps_six_rows_with_three_discs_chosen() {
+    use super::media_sets::{ConfirmDraft, PICKER_MIN_ROWS};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let titles: Vec<(i64, String)> = (1..=20)
+        .map(|i| (i, format!("Pick {i:02} (Disc 1)")))
+        .collect();
+    let borrowed: Vec<(i64, &str)> = titles.iter().map(|(i, t)| (*i, t.as_str())).collect();
+    let rows = multidisc_rows(&borrowed);
+    app.library = Arc::new(Library::new(rows.iter().map(|r| r.2.clone()).collect()));
+    let chosen: Vec<std::path::PathBuf> = rows.iter().take(3).map(|r| r.0.clone()).collect();
+    app.multi.draft = Some(ConfirmDraft::of_paths(&app.library, &chosen));
+    let mut row = 0.0;
+    let output = context.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                // Tall enough that the whole panel is on screen: the list's
+                // own height is measured (before the fix: at most 220px).
+                egui::vec2(900.0, 2400.0),
+            )),
+            ..Default::default()
+        },
+        |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                app.confirm_draft_panel(ui);
+            });
+        },
+    );
+    // The list's viewport is the clip of the titles only it shows (the
+    // three chosen discs are also listed above it, unclipped).
+    let picker_only: Vec<String> = (4..=20).map(|i| format!("Pick {i:02} (Disc 1)")).collect();
+    let viewport = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if picker_only.iter().any(|t| t == text.galley.text()) => {
+                Some(clipped.clip_rect.height())
+            }
+            _ => None,
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(
+        viewport >= (PICKER_MIN_ROWS - 0.5) * row,
+        "list shows {viewport}px, a row is {row}px"
+    );
 }
 
 const SCHEMA_ERROR: &str = "database error: library database schema version 21 is not the required current version 24; refusing to migrate or repair it during a read-only operation";
@@ -12750,6 +12816,36 @@ fn restoring_a_games_first_cheats_shows_them_on_its_card() {
     );
 }
 
+#[test]
+fn amiga_display_choices_are_saved_in_blues_settings_and_read_back_by_the_launch() {
+    use archivefs_core::launch::{AmigaBorders, AmigaDisplaySettings, AmigaScaling};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("gui-v2.json");
+    let display = AmigaDisplaySettings {
+        aspect_correction: Some(false),
+        scaling: Some(AmigaScaling::WholeMultiples),
+        borders: Some(AmigaBorders::Cropped),
+        fullscreen: Some(true),
+    };
+    let preferences = Preferences {
+        amiga_display: display,
+        ..Default::default()
+    };
+    assert_eq!(save_and_reload(&path, &preferences).amiga_display, display);
+    assert_eq!(
+        archivefs_core::launch::amiga_display::load_amiga_display_from(&path),
+        display
+    );
+    // No choice: nothing is written, so a first-start save is unchanged.
+    let untouched = serde_json::to_value(Preferences::default()).unwrap();
+    assert!(untouched.get("amiga_display").is_none());
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = Backend::disconnected();
+    app.restore_preferences(preferences);
+    assert_eq!(app.saved_preferences().amiga_display, display);
+}
+
 /// A restore that worked, followed by a card that could not be read again
 /// (here: the game file became unreadable), must show both: the restore
 /// result and the card's error. The error used to be cleared.
@@ -13040,4 +13136,138 @@ fn gui_v2_history_undoes_an_rvz_conversion_after_a_restart() {
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].summary, "Converted Game.iso to RVZ");
     assert_eq!(after[0].undo, UndoStatus::AlreadyUndone);
+}
+
+/// The real page at 1280x720: Blue (the production default) adds the
+/// breadcrumb, the page heading and the Mr Wiz strip above the Museum grid,
+/// about 100 px more than the classic view the other Museum tests draw. The
+/// classic fixture passed at b767193a while the application still had
+/// Details and Play below the grid's edge (#753 acceptance at 3e641d7c,
+/// mesen-1/steps/07). A long title is used, as real catalogue titles are.
+#[test]
+fn museum_card_buttons_are_on_screen_at_1280x720_in_blue() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.library = Arc::new(Library::new(vec![
+        archive(
+            41,
+            "Ninja JaJaMaru - The Legend of the Golden Castle (USA, Europe) (Switch)",
+            Some("SNES"),
+        ),
+        archive(42, "thwaite", Some("SNES")),
+    ]));
+    app.filter.select_platform("SNES".into());
+    app.router.current = Route::Section(Section::Museum);
+    let mut output = frame(&context, &mut app, [1280.0, 720.0]);
+    for _ in 0..3 {
+        output = frame(&context, &mut app, [1280.0, 720.0]);
+    }
+    // Drawn and not cut off: each button's text lies wholly inside the clip
+    // rectangle it was drawn with (the grid's visible area) and the window.
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+    let mut visible: Vec<(String, egui::Rect, egui::Rect)> = Vec::new();
+    fn gather(
+        shape: &egui::Shape,
+        clip: egui::Rect,
+        output: &mut Vec<(String, egui::Rect, egui::Rect)>,
+    ) {
+        match shape {
+            egui::Shape::Text(text) => output.push((
+                text.galley.text().to_owned(),
+                egui::Rect::from_min_size(text.pos, text.galley.size()),
+                clip,
+            )),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| gather(s, clip, output)),
+            _ => {}
+        }
+    }
+    for clipped in &output.shapes {
+        gather(&clipped.shape, clipped.clip_rect, &mut visible);
+    }
+    for wanted in ["Details", "Play"] {
+        let drawn: Vec<_> = visible
+            .iter()
+            .filter(|(text, _, _)| text == wanted)
+            .collect();
+        assert_eq!(drawn.len(), 2, "{wanted} on both cards: {drawn:?}");
+        for (_, rect, clip) in drawn {
+            assert!(
+                clip.intersect(screen).contains_rect(*rect),
+                "{wanted} at {rect:?} is cut off by {clip:?}"
+            );
+        }
+    }
+}
+
+/// "Set up emulator" for a game whose native emulator has no program yet
+/// opens Emulator Setup at that emulator's card. The request is one-shot;
+/// in the application the page stayed at its top (#753 acceptance at
+/// 3e641d7c, atari800-1/steps/03 and caprice32-1/steps/16).
+#[test]
+fn emulator_setup_opens_at_the_requested_native_card_in_blue() {
+    for card in ["Atari800", "Caprice32"] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.simple.enabled = true;
+        // Draw another page first, as the Library is before the click.
+        app.router.current = Route::Section(Section::Museum);
+        frame(&context, &mut app, [1280.0, 720.0]);
+        let workflows = app.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ))
+        });
+        workflows.app.emulator_readiness.emulator_setup_focus =
+            Some(crate::EmulatorSetupFocus::Emulator(card.to_lowercase()));
+        app.go(Route::Section(Section::Emulators));
+        let mut output = frame(&context, &mut app, [1280.0, 720.0]);
+        for _ in 0..4 {
+            output = frame(&context, &mut app, [1280.0, 720.0]);
+        }
+        let names = text_bounds(&output, card);
+        assert!(
+            names
+                .iter()
+                .any(|rect| rect.min.y > 60.0 && rect.max.y < 660.0),
+            "{card}'s card is not in view: {names:?}"
+        );
+    }
+}
+
+/// At 1280x720 a Museum title's Details and Play buttons are on screen
+/// without scrolling (CI run 47481600700: "Details" was not drawn at all).
+#[test]
+fn museum_card_buttons_are_on_screen_at_1280x720() {
+    let mut seen = Vec::new();
+    for height in [720.0, 800.0, 900.0, 1000.0] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.library = Arc::new(Library::new(vec![archive(
+            41,
+            "Play From Museum",
+            Some("SNES"),
+        )]));
+        app.filter.select_platform("SNES".into());
+        app.router.current = Route::Section(Section::Museum);
+        let output = frame(&context, &mut app, [1280.0, height]);
+        for wanted in [
+            "Details",
+            "Play",
+            "Play From Museum",
+            "Open this platform in Games",
+        ] {
+            seen.push((height, wanted, text_bounds(&output, wanted)));
+        }
+    }
+    for wanted in ["Details", "Play"] {
+        let (_, _, bounds) = seen
+            .iter()
+            .find(|(height, text, _)| *height == 720.0 && *text == wanted)
+            .unwrap();
+        assert!(
+            bounds.iter().any(|rect| rect.max.y <= 720.0),
+            "{wanted} is not on screen at 1280x720: {seen:?}"
+        );
+    }
 }

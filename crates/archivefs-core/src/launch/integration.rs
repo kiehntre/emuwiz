@@ -250,15 +250,6 @@ pub enum DiscoveredStandaloneProfile<'a> {
         executable: Option<&'a Path>,
         set: Option<&'a FbneoSetEvidence>,
     },
-    /// The user's native Atari800 setup, already resolved by
-    /// `crate::launch::atari800_setup::resolve_setup` (see its
-    /// `Atari800Resolution::standalone_input`). The projection borrows that
-    /// result unchanged: an unbound or changed OS ROM arrives here as
-    /// `FirmwareReadiness::Missing` and becomes a blocker, and bound ROMs are
-    /// only ever `PresentUnverified`.
-    Atari800 {
-        profile: &'a StandaloneProfileInput,
-    },
 }
 
 impl<'a> DiscoveredStandaloneProfile<'a> {
@@ -474,19 +465,6 @@ fn project_standalone_profiles(input: &LaunchPlanResults<'_>) -> Vec<StandaloneP
         .standalone_profiles
         .iter()
         .filter_map(|source| match source {
-            // ATR only: other Atari 8-bit formats are not a native candidate.
-            DiscoveredStandaloneProfile::Atari800 { profile }
-                if profile.adapter_id == "atari800"
-                    && matches!(input.identity, CanonicalIdentityStatus::Resolved(identity)
-                        if identity.platform_id == "Atari 8-bit")
-                    && input.content.resolved_path.as_deref().is_some_and(|path| {
-                        path.extension()
-                            .is_some_and(|extension| extension.eq_ignore_ascii_case("atr"))
-                    }) =>
-            {
-                Some((*profile).clone())
-            }
-            DiscoveredStandaloneProfile::Atari800 { .. } => None,
             DiscoveredStandaloneProfile::DuckStation { profile, bios }
                 if authorized(project_duckstation_launch_input(
                     input.verified_identity_facts,
@@ -1045,6 +1023,7 @@ mod tests {
                 evidence: Evidence {
                     executables: Vec::new(),
                     flatpak_metadata_found: false,
+                    flatpak_program: None,
                     config_directory_found: true,
                     config_file_found: true,
                 },
@@ -1100,6 +1079,7 @@ mod tests {
                 evidence: Evidence {
                     executables: Vec::new(),
                     flatpak_metadata_found: false,
+                    flatpak_program: None,
                     config_directory_found: true,
                     config_file_found: true,
                 },
@@ -2732,6 +2712,7 @@ mod tests {
                     evidence: Evidence {
                         executables: Vec::new(),
                         flatpak_metadata_found: false,
+                        flatpak_program: None,
                         config_directory_found: true,
                         config_file_found: true,
                     },
@@ -2841,6 +2822,18 @@ mod tests {
     }
 
     // --- Atari800 (Atari 8-bit) ---
+    //
+    // Blue hands the resolved setup's `StandaloneProfileInput` straight to
+    // `build_launch_plan`; the ATR-only rule lives once, in `planning.rs`.
+
+    fn native_plan(
+        identity: &CanonicalIdentityStatus,
+        content: &LaunchContentRef,
+        profiles: &[StandaloneProfileInput],
+        retroarch: &RetroArchEnvironmentReport,
+    ) -> LaunchPlan {
+        build_launch_plan(identity, content, profiles, retroarch, &[])
+    }
 
     fn atari800_input(eligible: bool, firmware: FirmwareReadiness) -> StandaloneProfileInput {
         StandaloneProfileInput {
@@ -2865,14 +2858,7 @@ mod tests {
             (false, FirmwareReadiness::Unknown, LaunchReadiness::Blocked),
         ] {
             let input = atari800_input(eligible, firmware);
-            let profiles = [DiscoveredStandaloneProfile::Atari800 { profile: &input }];
-            let plan = plan(
-                &identity,
-                &[],
-                &atr_content(),
-                &profiles,
-                &empty_retroarch(),
-            );
+            let plan = native_plan(&identity, &atr_content(), &[input], &empty_retroarch());
             assert_eq!(plan.candidates.len(), 1);
             assert!(matches!(
                 plan.candidates[0].target,
@@ -2889,18 +2875,16 @@ mod tests {
     #[test]
     fn atari800_is_never_a_candidate_for_the_5200_or_an_unresolved_game() {
         let input = atari800_input(true, FirmwareReadiness::PresentUnverified);
-        let profiles = [DiscoveredStandaloneProfile::Atari800 { profile: &input }];
         for identity in [
             resolved("Atari5200", "a52sha"),
             resolved("Atari2600", "a26sha"),
             CanonicalIdentityStatus::Unknown,
             CanonicalIdentityStatus::Conflicting,
         ] {
-            let plan = plan(
+            let plan = native_plan(
                 &identity,
-                &[],
                 &atr_content(),
-                &profiles,
+                std::slice::from_ref(&input),
                 &empty_retroarch(),
             );
             assert!(
@@ -2966,18 +2950,16 @@ mod tests {
         native: Option<FirmwareReadiness>,
         retroarch: &RetroArchEnvironmentReport,
     ) -> LaunchPlan {
-        let input = native.map(|firmware| {
-            atari800_input(firmware == FirmwareReadiness::PresentUnverified, firmware)
-        });
-        let profiles: Vec<_> = input
-            .iter()
-            .map(|profile| DiscoveredStandaloneProfile::Atari800 { profile })
+        let input: Vec<_> = native
+            .map(|firmware| {
+                atari800_input(firmware == FirmwareReadiness::PresentUnverified, firmware)
+            })
+            .into_iter()
             .collect();
-        plan(
+        native_plan(
             &resolved("Atari 8-bit", "atrsha"),
-            &[],
             &atr_content(),
-            &profiles,
+            &input,
             retroarch,
         )
     }
@@ -2986,6 +2968,8 @@ mod tests {
     fn a_flatpak_core_keeps_its_existing_place_and_native_atari800_stays_choosable() {
         let mut retroarch = retroarch_with_atari800_core(false);
         retroarch.profiles[0].profile_kind = ProfileKind::Flatpak;
+        // An installed Flatpak: an uninstalled scope offers no candidate.
+        retroarch.profiles[0].evidence.flatpak_metadata_found = true;
         let before = atari_plan(None, &retroarch);
         let after = atari_plan(Some(FirmwareReadiness::PresentUnverified), &retroarch);
         // Whatever Play did with the Flatpak core before, it still does.
@@ -3169,8 +3153,6 @@ mod tests {
 
     #[test]
     fn native_atari800_is_not_a_candidate_for_other_atari_8bit_formats() {
-        let input = atari800_input(true, FirmwareReadiness::PresentUnverified);
-        let profiles = [DiscoveredStandaloneProfile::Atari800 { profile: &input }];
         for name in [
             "/library/a.xex",
             "/library/a.xfd",
@@ -3179,16 +3161,8 @@ mod tests {
         ] {
             let mut content = atr_content();
             content.resolved_path = Some(PathBuf::from(name));
-            let plan = plan(
-                &resolved("Atari 8-bit", "sha"),
-                &[],
-                &content,
-                &profiles,
-                &empty_retroarch(),
-            );
-            assert!(!plan.candidates.iter().any(is_native_atari800), "{name}");
-            // The same holds for callers that hand the planner the profile
-            // directly, as Blue's own scan does, ready or not.
+            // Blue hands the planner the profile directly; ready or not, a
+            // non-ATR file never gets a native candidate.
             for eligible in [true, false] {
                 let direct = build_launch_plan(
                     &resolved("Atari 8-bit", "sha"),
@@ -3467,6 +3441,7 @@ mod tests {
                     evidence: Evidence {
                         executables: Vec::new(),
                         flatpak_metadata_found: false,
+                        flatpak_program: None,
                         config_directory_found: true,
                         config_file_found: true,
                     },
@@ -3686,6 +3661,7 @@ mod tests {
                     evidence: Evidence {
                         executables: Vec::new(),
                         flatpak_metadata_found: false,
+                        flatpak_program: None,
                         config_directory_found: true,
                         config_file_found: true,
                     },
@@ -3938,6 +3914,170 @@ mod tests {
         );
     }
 
+    fn psx_report_with_only(core_stem: &str) -> RetroArchEnvironmentReport {
+        let mut report = retroarch_with_psx_core();
+        let core = &mut report.profiles[0].cores[0];
+        core.core_stem = core_stem.to_string();
+        core.file_name = EncodedPath::from_path(&PathBuf::from(format!("{core_stem}_libretro.so")));
+        core.full_path = EncodedPath::from_path(&PathBuf::from(format!(
+            "/retroarch/cores/{core_stem}_libretro.so"
+        )));
+        report
+    }
+
+    /// Beetle PSX with these regional BIOS files installed (the rest missing).
+    fn beetle_with_bios(installed: &[&str]) -> RetroArchEnvironmentReport {
+        let mut report = psx_report_with_only("mednafen_psx");
+        let CoreInfoFinding::Found { firmware, .. } = &mut report.profiles[0].cores[0].info else {
+            unreachable!()
+        };
+        *firmware = ["scph5500.bin", "scph5501.bin", "scph5502.bin"]
+            .iter()
+            .zip(0u32..)
+            .map(|(file, index)| FirmwareRequirement {
+                index,
+                path: Some((*file).to_string()),
+                description: None,
+                optional: false,
+                presence: if installed.contains(file) {
+                    FirmwarePresence::PresentUnverified
+                } else {
+                    FirmwarePresence::Missing
+                },
+            })
+            .collect();
+        report
+    }
+
+    fn psx_cue(name: &str) -> LaunchContentRef {
+        LaunchContentRef {
+            kind: Some(LaunchContentKind::OpticalDisc),
+            container: Some(LaunchContainerKind::PlainFile),
+            resolved_path: Some(PathBuf::from(format!("/library/{name}.cue"))),
+            requires_mount: false,
+            provenance: "existing resolved game content".to_string(),
+        }
+    }
+
+    #[test]
+    fn beetle_psx_is_ready_only_with_the_bios_of_the_games_own_region() {
+        let blockers = |game_key: &str, name: &str, installed: &[&str]| {
+            let plan = build_launch_plan(
+                &resolved("PSX", game_key),
+                &psx_cue(name),
+                &[],
+                &beetle_with_bios(installed),
+                &[],
+            );
+            let core = &plan.candidates[0];
+            // A blocked core is never offered for Play.
+            assert!(core.blockers.is_empty() || !core.retroarch_play_eligible());
+            core.blockers
+                .iter()
+                .map(|blocker| {
+                    assert_eq!(blocker.kind, LaunchBlockerKind::RequiredFirmwareMissing);
+                    blocker.detail.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        // The right region's BIOS: ready, by serial or by the file's own name.
+        assert!(blockers("SLES-01234", "game", &["scph5502.bin"]).is_empty());
+        assert!(blockers("a title", "Quest (USA) (Disc 1)", &["scph5501.bin"]).is_empty());
+        assert!(blockers("SLPS-00001", "game", &["scph5500.bin"]).is_empty());
+        // Another region's BIOS is not enough, and the file needed is named.
+        let wrong = blockers("SLES-01234", "game", &["scph5501.bin"]);
+        assert_eq!(wrong.len(), 1, "{wrong:?}");
+        assert!(wrong[0].contains("scph5502.bin is missing"), "{wrong:?}");
+        assert!(wrong[0].contains("Europe"), "{wrong:?}");
+        assert!(wrong[0].contains("scph5501.bin (USA)"), "{wrong:?}");
+        let wrong = blockers(
+            "a title",
+            "Quest (Japan)",
+            &["scph5501.bin", "scph5502.bin"],
+        );
+        assert!(wrong[0].contains("scph5500.bin is missing"), "{wrong:?}");
+        // The serial outranks a misleading file name.
+        let wrong = blockers("SLUS-00001", "Quest (Europe)", &["scph5502.bin"]);
+        assert!(wrong[0].contains("scph5501.bin is missing"), "{wrong:?}");
+        // Region unknown: said plainly, never ready on one BIOS.
+        let unknown = blockers("a title", "first", &["scph5501.bin"]);
+        assert_eq!(unknown.len(), 1, "{unknown:?}");
+        assert!(
+            unknown[0].contains("cannot tell which region"),
+            "{unknown:?}"
+        );
+        // Every regional BIOS installed: any game, known region or not.
+        let all = ["scph5500.bin", "scph5501.bin", "scph5502.bin"];
+        assert!(blockers("a title", "first", &all).is_empty());
+        // No BIOS at all keeps the existing refusal, naming the files.
+        let none = blockers("SLES-01234", "game", &[]);
+        assert_eq!(none.len(), 1, "{none:?}");
+        assert!(
+            none[0].contains("required firmware/BIOS is missing"),
+            "{none:?}"
+        );
+        assert!(none[0].contains("scph5502.bin"), "{none:?}");
+    }
+
+    #[test]
+    fn other_psx_cores_are_not_held_to_a_regional_bios() {
+        for core in ["pcsx_rearmed", "swanstation"] {
+            let mut report = beetle_with_bios(&["scph5501.bin"]);
+            report.profiles[0].cores[0].core_stem = core.to_string();
+            let plan = build_launch_plan(
+                &resolved("PSX", "SLES-01234"),
+                &psx_cue("game"),
+                &[],
+                &report,
+                &[],
+            );
+            assert!(plan.candidates[0].blockers.is_empty(), "{core}");
+        }
+    }
+
+    #[test]
+    fn psx_chd_through_pcsx_rearmed_is_ready_and_never_displaces_duckstation() {
+        let identity = resolved("PSX", "SLUS-12345");
+        // PCSX ReARMed booted a CHD disc, so Play is offered with no warning.
+        let alone = build_launch_plan(
+            &identity,
+            &resolved_content(),
+            &[],
+            &psx_report_with_only("pcsx_rearmed"),
+            &[],
+        );
+        let core = &alone.candidates[0];
+        assert!(core.warnings.is_empty() && core.blockers.is_empty());
+        assert_eq!(core.readiness, LaunchReadiness::Ready);
+        assert_eq!(core.preference, CandidatePreference::SoleEligible);
+        assert!(core.retroarch_play_eligible());
+        // A ready DuckStation keeps its place: its route is unchanged.
+        let both = build_launch_plan(
+            &identity,
+            &resolved_content(),
+            &[psx_duckstation_input()],
+            &psx_report_with_only("pcsx_rearmed"),
+            &[],
+        );
+        assert_eq!(
+            preference_of(&both, false),
+            [CandidatePreference::SoleEligible]
+        );
+        assert_eq!(
+            preference_of(&both, true),
+            [CandidatePreference::Undetermined]
+        );
+        // Beetle PSX was not seen to boot a CHD: it keeps the warning.
+        let beetle = build_launch_plan(
+            &identity,
+            &resolved_content(),
+            &[],
+            &psx_report_with_only("mednafen_psx_hw"),
+            &[],
+        );
+        assert!(!beetle.candidates[0].retroarch_play_eligible());
+    }
+
     #[test]
     fn psx_chd_through_retroarch_alone_is_still_offered_but_flagged_unconfirmed() {
         let identity = resolved("PSX", "SLUS-12345");
@@ -4012,6 +4152,8 @@ mod tests {
         swan.core_stem = "swanstation".to_string();
         report.profiles[0].cores.push(swan);
         report.profiles[0].profile_kind = kind;
+        // An installed Flatpak: an uninstalled scope offers no candidate.
+        report.profiles[0].evidence.flatpak_metadata_found = kind == ProfileKind::Flatpak;
         report
     }
 
@@ -4266,5 +4408,334 @@ mod tests {
             });
             assert_eq!(profiles[0].firmware, expected);
         }
+    }
+
+    // --- Caprice32 (Amstrad CPC), native route beside RetroArch's cap32 ---
+
+    fn retroarch_with_cap32_core() -> RetroArchEnvironmentReport {
+        let mut report = retroarch_with_snes9x_core();
+        let core = &mut report.profiles[0].cores[0];
+        core.core_stem = "cap32".to_string();
+        if let CoreInfoFinding::Found {
+            system_name,
+            database,
+            core_name,
+            ..
+        } = &mut core.info
+        {
+            *system_name = Some("CPC/GX4000".to_string());
+            *database = Some("Amstrad - CPC|Amstrad - GX4000".to_string());
+            *core_name = Some("Caprice32".to_string());
+        }
+        report
+    }
+
+    fn caprice32_input(eligible: bool, firmware: FirmwareReadiness) -> StandaloneProfileInput {
+        StandaloneProfileInput {
+            adapter_id: "caprice32",
+            profile_id: "caprice32:0011223344556677".into(),
+            profile_path: Some("/opt/caprice32/cap32".into()),
+            eligible,
+            firmware,
+        }
+    }
+
+    fn cpc_content(name: &str) -> LaunchContentRef {
+        LaunchContentRef {
+            kind: None,
+            container: Some(LaunchContainerKind::PlainFile),
+            resolved_path: Some(PathBuf::from(format!("/library/cpc/{name}"))),
+            requires_mount: false,
+            provenance: "loose disk image".to_string(),
+        }
+    }
+
+    fn is_native_caprice32(candidate: &crate::launch::LaunchCandidate) -> bool {
+        matches!(
+            candidate.target,
+            LaunchTarget::Standalone {
+                adapter_id: "caprice32",
+                ..
+            }
+        )
+    }
+
+    fn cpc_plan(
+        name: &str,
+        native: Option<StandaloneProfileInput>,
+        retroarch: &RetroArchEnvironmentReport,
+    ) -> LaunchPlan {
+        let profiles: Vec<_> = native.into_iter().collect();
+        build_launch_plan(
+            &resolved("Amstrad CPC", "tosec-cpc-fixture"),
+            &cpc_content(name),
+            &profiles,
+            retroarch,
+            &[],
+        )
+    }
+
+    /// The working RetroArch cap32 route keeps one-click Play when native
+    /// Caprice32 also becomes ready: native is opt-in, never automatic.
+    #[test]
+    fn a_ready_cap32_route_keeps_play_when_native_caprice32_becomes_ready() {
+        let retroarch = retroarch_with_cap32_core();
+        let before = cpc_plan("Game.dsk", None, &retroarch);
+        let after = cpc_plan(
+            "Game.dsk",
+            Some(caprice32_input(true, FirmwareReadiness::PresentUnverified)),
+            &retroarch,
+        );
+        let automatic = |plan: &LaunchPlan| -> Vec<LaunchTarget> {
+            plan.candidates
+                .iter()
+                .filter(|candidate| candidate.preference == CandidatePreference::SoleEligible)
+                .map(|candidate| candidate.target.clone())
+                .collect()
+        };
+        assert_eq!(automatic(&before).len(), 1, "{:?}", before.candidates);
+        assert!(matches!(
+            &automatic(&before)[0],
+            LaunchTarget::RetroArchCore { core_stem, .. } if core_stem == "cap32"
+        ));
+        assert_eq!(
+            automatic(&after),
+            automatic(&before),
+            "Play must not change"
+        );
+        let native = after
+            .candidates
+            .iter()
+            .find(|candidate| is_native_caprice32(candidate))
+            .expect("native Caprice32 is offered beside cap32");
+        assert_eq!(native.preference, CandidatePreference::Undetermined);
+        assert_ne!(native.readiness, LaunchReadiness::Blocked);
+        assert!(after.candidates.iter().all(|candidate| {
+            candidate
+                .warnings
+                .iter()
+                .all(|warning| warning.kind != LaunchWarningKind::MultipleEligibleProfiles)
+        }));
+        assert!(crate::launch::launch_choice::is_choosable(&after, native));
+    }
+
+    /// #753 review S3(b): native Hatari was the only Play route for a loose
+    /// Atari ST disk before catalogue verification. Once a verified disk also
+    /// lists RetroArch's hatari core, native Hatari stays the automatic Play
+    /// and the core is an explicit choice, not a question.
+    #[test]
+    fn a_verified_atari_st_disk_keeps_native_hatari_play_beside_the_retroarch_core() {
+        let mut retroarch = retroarch_with_snes9x_core();
+        let core = &mut retroarch.profiles[0].cores[0];
+        core.core_stem = "hatari".to_string();
+        if let CoreInfoFinding::Found {
+            system_name,
+            database,
+            core_name,
+            ..
+        } = &mut core.info
+        {
+            *system_name = Some("Atari ST/STE/TT/Falcon".to_string());
+            *database = Some("Atari - ST".to_string());
+            *core_name = Some("Hatari".to_string());
+        }
+        let native = StandaloneProfileInput {
+            adapter_id: "hatari",
+            profile_id: "hatari:0011223344556677".into(),
+            profile_path: Some("/home/u/.config/hatari/hatari.cfg".into()),
+            eligible: true,
+            firmware: FirmwareReadiness::PresentUnverified,
+        };
+        let content = LaunchContentRef {
+            kind: None,
+            container: Some(LaunchContainerKind::PlainFile),
+            resolved_path: Some(PathBuf::from("/library/atarist/Xenon.st")),
+            requires_mount: false,
+            provenance: "loose disk image".to_string(),
+        };
+        let plan = build_launch_plan(
+            &resolved("AtariST", "tosec-st-sha1:fixture"),
+            &content,
+            &[native],
+            &retroarch,
+            &[],
+        );
+        let is_native = |candidate: &&crate::launch::LaunchCandidate| {
+            matches!(
+                candidate.target,
+                LaunchTarget::Standalone {
+                    adapter_id: "hatari",
+                    ..
+                }
+            )
+        };
+        let native = plan
+            .candidates
+            .iter()
+            .find(is_native)
+            .expect("native Hatari candidate");
+        assert_eq!(
+            native.preference,
+            CandidatePreference::SoleEligible,
+            "{plan:?}"
+        );
+        assert_ne!(native.readiness, LaunchReadiness::Blocked);
+        for other in plan.candidates.iter().filter(|c| !is_native(c)) {
+            assert_ne!(
+                other.preference,
+                CandidatePreference::SoleEligible,
+                "{other:?}"
+            );
+        }
+        assert!(plan.candidates.iter().all(|candidate| {
+            candidate
+                .warnings
+                .iter()
+                .all(|warning| warning.kind != LaunchWarningKind::MultipleEligibleProfiles)
+        }));
+    }
+
+    #[test]
+    fn native_caprice32_alone_is_automatic_only_when_ready() {
+        let ready = cpc_plan(
+            "Game.cdt",
+            Some(caprice32_input(true, FirmwareReadiness::PresentUnverified)),
+            &empty_retroarch(),
+        );
+        assert_eq!(ready.candidates.len(), 1);
+        assert!(is_native_caprice32(&ready.candidates[0]));
+        assert_eq!(
+            ready.candidates[0].preference,
+            CandidatePreference::SoleEligible
+        );
+        // A missing ROM is a visible blocker, never an automatic route.
+        let missing = cpc_plan(
+            "Game.dsk",
+            Some(caprice32_input(false, FirmwareReadiness::Missing)),
+            &empty_retroarch(),
+        );
+        assert_eq!(missing.candidates.len(), 1);
+        assert_eq!(missing.candidates[0].readiness, LaunchReadiness::Blocked);
+        assert_eq!(
+            missing.candidates[0].preference,
+            CandidatePreference::Undetermined
+        );
+        assert!(!missing.candidates[0].blockers.is_empty());
+    }
+
+    #[test]
+    fn native_caprice32_is_not_a_candidate_for_other_cpc_formats_or_other_systems() {
+        for name in ["Game.ipf", "Game.sna", "Game.cpr", "Game.zip", "Game"] {
+            let plan = cpc_plan(
+                name,
+                Some(caprice32_input(true, FirmwareReadiness::PresentUnverified)),
+                &empty_retroarch(),
+            );
+            assert!(!plan.candidates.iter().any(is_native_caprice32), "{name}");
+        }
+        // A ZX Spectrum game (same CDT/TZX container family) never gets it.
+        let spectrum = build_launch_plan(
+            &resolved("ZX Spectrum", "tzx"),
+            &cpc_content("Game.cdt"),
+            &[caprice32_input(true, FirmwareReadiness::PresentUnverified)],
+            &empty_retroarch(),
+            &[],
+        );
+        assert!(!spectrum.candidates.iter().any(is_native_caprice32));
+    }
+
+    fn amiga_input(adapter_id: &'static str) -> StandaloneProfileInput {
+        StandaloneProfileInput {
+            adapter_id,
+            profile_id: format!("{adapter_id}:fixture"),
+            profile_path: Some(PathBuf::from(format!("/home/user/{adapter_id}"))),
+            eligible: true,
+            firmware: FirmwareReadiness::NotRequired,
+        }
+    }
+
+    fn amiga_plan(platform: &str, name: &str, adapters: &[&'static str]) -> LaunchPlan {
+        let profiles: Vec<_> = adapters.iter().copied().map(amiga_input).collect();
+        build_launch_plan(
+            &resolved(platform, "amiga-fixture"),
+            &cpc_content(name),
+            &profiles,
+            &empty_retroarch(),
+            &[],
+        )
+    }
+
+    fn adapter_preference_of(plan: &LaunchPlan, adapter: &str) -> CandidatePreference {
+        plan.candidates
+            .iter()
+            .find(|candidate| {
+                matches!(candidate.target, LaunchTarget::Standalone { adapter_id, .. } if adapter_id == adapter)
+            })
+            .map(|candidate| candidate.preference)
+            .expect("candidate planned")
+    }
+
+    /// Native Amiberry for a verified ADF (#753) is opt-in beside FS-UAE:
+    /// FS-UAE keeps the automatic Play it had, Amiberry stays a choice and is
+    /// automatic only alone. Scoped to `.adf`: the shared `amiberry` adapter
+    /// id keeps its WHDLoad and CD32 behaviour.
+    #[test]
+    fn native_amiberry_is_opt_in_only_for_adf_content() {
+        let both = amiga_plan("Amiga", "Game.adf", &["fsuae", "amiberry"]);
+        assert_eq!(
+            adapter_preference_of(&both, "fsuae"),
+            CandidatePreference::SoleEligible
+        );
+        assert_eq!(
+            adapter_preference_of(&both, "amiberry"),
+            CandidatePreference::Undetermined
+        );
+        assert!(both.candidates.iter().all(|candidate| {
+            candidate
+                .warnings
+                .iter()
+                .all(|warning| warning.kind != LaunchWarningKind::MultipleEligibleProfiles)
+        }));
+        let alone = amiga_plan("Amiga", "Game.ADF", &["amiberry"]);
+        assert_eq!(
+            adapter_preference_of(&alone, "amiberry"),
+            CandidatePreference::SoleEligible
+        );
+        let remembered = build_launch_plan(
+            &resolved("Amiga", "amiga-fixture"),
+            &cpc_content("Game.adf"),
+            &[amiga_input("fsuae"), amiga_input("amiberry")],
+            &empty_retroarch(),
+            &[RememberedPreference {
+                adapter_id: "amiberry".into(),
+                profile_id: "amiberry:fixture".into(),
+            }],
+        );
+        assert_eq!(
+            adapter_preference_of(&remembered, "amiberry"),
+            CandidatePreference::Remembered
+        );
+        // Not ADF content (a WHDLoad archive): unchanged, the two routes
+        // still tie for the person to choose, as before #753.
+        let whdload = amiga_plan("Amiga", "Game.lha", &["fsuae", "amiberry"]);
+        assert_eq!(
+            adapter_preference_of(&whdload, "amiberry"),
+            CandidatePreference::Undetermined
+        );
+        assert_eq!(
+            adapter_preference_of(&whdload, "fsuae"),
+            CandidatePreference::Undetermined
+        );
+        let whdload_alone = amiga_plan("Amiga", "Game.lha", &["amiberry"]);
+        assert_eq!(
+            adapter_preference_of(&whdload_alone, "amiberry"),
+            CandidatePreference::SoleEligible
+        );
+        // CD32 media through Amiberry: still automatic.
+        let cd32 = amiga_plan("AmigaCD32", "Game.cue", &["amiberry"]);
+        assert_eq!(
+            adapter_preference_of(&cd32, "amiberry"),
+            CandidatePreference::SoleEligible
+        );
     }
 }

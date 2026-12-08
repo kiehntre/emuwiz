@@ -444,6 +444,19 @@ impl SavedCheat {
                         && address.saturating_add(width) <= span.end
                         && address.is_multiple_of(width)
                 }
+                // A standalone emulator whose machine is larger than 16
+                // bits (PCSX2, xemu): the cheat lies where that machine may
+                // be written, one aligned run. Machines with 16-bit
+                // addresses keep the rule their saved cheats were made under.
+                None if super::write::write_allowlist(&profile)
+                    .iter()
+                    .any(|span| span.end > 0x1_0000) =>
+                {
+                    super::write::write_allowlist(&profile).iter().any(|span| {
+                        address >= u64::from(span.start)
+                            && address.saturating_add(width) <= span.end
+                    }) && address.is_multiple_of(width)
+                }
                 None => address.saturating_add(width) <= 0x1_0000,
             }
         };
@@ -1142,6 +1155,9 @@ impl CheatStore {
         if cheat.stage != Stage::BehaviourVerified {
             return Err("only a cheat you saw change the game can be saved".into());
         }
+        // What is saved must read back: the same check as loading.
+        SavedCheat::from_json(&cheat.to_json())
+            .map_err(|why| format!("this cheat was not saved: {why}"))?;
         self.modify(key, "add", |cheats| {
             if cheats.len() >= MAX_CHEATS {
                 return Err(format!("this game already has {MAX_CHEATS} saved cheats"));

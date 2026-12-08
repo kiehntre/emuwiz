@@ -104,7 +104,11 @@ fn fixture(root: &Path, kind: &str) -> VerifiedGameFixture {
     } else {
         "retroarch"
     });
-    fs::write(&executable, format!("#!/bin/sh\nrec=\"{root}/launch-record\"\n/bin/mkdir -p \"$rec\"\nprintf '%s\\n' \"$@\" > \"$rec/args.txt\"\nprintf '%s\\n' \"$$\" > \"$rec/pid\"\n/bin/sleep 1\ncode=0\nif [ -f \"{root}/exit-code\" ]; then read code < \"{root}/exit-code\"; fi\nif [ \"$code\" != 0 ]; then printf 'synthetic emulator failure\\n' >&2; fi\nexit \"$code\"\n", root=root.display())).unwrap();
+    // The record is of the game's own launch. Save tracking also starts
+    // RetroArch once, without a game, to measure its default folders
+    // (`--config <probe> --max-frames=3`); that run is not a launch and is
+    // not recorded, so it can never stand in for one or overwrite one.
+    fs::write(&executable, format!("#!/bin/sh\nif [ \"$1\" = --config ] && [ \"$3\" = --max-frames=3 ] && [ \"$#\" = 3 ]; then exit 0; fi\nrec=\"{root}/launch-record\"\n/bin/mkdir -p \"$rec\"\nprintf '%s\\n' \"$@\" > \"$rec/args.txt\"\nprintf '%s\\n' \"$$\" > \"$rec/pid\"\n/bin/sleep 1\ncode=0\nif [ -f \"{root}/exit-code\" ]; then read code < \"{root}/exit-code\"; fi\nif [ \"$code\" != 0 ]; then printf 'synthetic emulator failure\\n' >&2; fi\nexit \"$code\"\n", root=root.display())).unwrap();
     archivefs_core::verified_game_fixture::compile_native_test_executable(
         &executable,
         &fs::read_to_string(&executable).unwrap(),

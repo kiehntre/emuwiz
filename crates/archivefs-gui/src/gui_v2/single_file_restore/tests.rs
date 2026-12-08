@@ -62,6 +62,7 @@ fn dirs(w: &World) -> Dirs {
     Dirs {
         backup_root: w.dir.path().join("backups"),
         receipt_root: w.dir.path().join("receipts"),
+        record_root: w.dir.path().join("records"),
     }
 }
 
@@ -70,6 +71,7 @@ fn prepared(w: &World, state: EmulatorQuiescence) -> Result<Box<Preview>, String
         Job::Prepare {
             snapshot: Box::new(w.snapshot.clone()),
             target: Box::new(w.target.clone()),
+            records: dirs(w).record_root,
         },
         &Observed(state),
     ) {
@@ -276,6 +278,165 @@ fn an_orphan_receipt_does_not_hide_the_real_undo_and_a_forged_one_is_ignored() {
     );
 }
 
+/// A pre-cheat save state; `recorded` when EmuWiz saw its RetroArch build
+/// and core make it.
+const GAME_KEY: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+fn state_world(recorded: bool) -> (World, PathBuf, PathBuf) {
+    use archivefs_core::save_library::state_origin::{self, StateOrigin};
+    let mut w = world();
+    let exe = w.dir.path().join("retroarch");
+    let core = w.dir.path().join("gambatte_libretro.so");
+    fs::write(&exe, b"retroarch 1.21.0").unwrap();
+    fs::write(&core, b"gambatte").unwrap();
+    let state = w.dir.path().join("states/game.state1");
+    fs::create_dir_all(state.parent().unwrap()).unwrap();
+    fs::write(&state, b"state before cheats").unwrap();
+    if recorded {
+        let made = state_origin::as_installed_now(&StateOrigin {
+            emulator: StateEmulator::RetroArch,
+            emulator_version: Some("1.21.0".into()),
+            emulator_executable: Some(exe.clone()),
+            emulator_build_sha256: None,
+            core_path: Some(core.clone()),
+            core_sha256: None,
+            core_library_name: Some("Gambatte".into()),
+            core_version: None,
+        })
+        .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let n = state_origin::record_after_run(
+            &dirs(&w).record_root,
+            std::slice::from_ref(&state),
+            &made,
+            Some(GAME_KEY),
+            false,
+            now - 60,
+            now + 1,
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        state_origin::record_last_launch(&dirs(&w).record_root, GAME_KEY, &made, now).unwrap();
+    }
+    let location = SaveLocation {
+        path: state.clone(),
+        emulator: Some("RetroArch".into()),
+        profile: Some("p".into()),
+        artifact_type: SaveArtifactType::SaveState,
+        provenance: SaveProvenance::EmulatorProfile,
+    };
+    w.snapshot = create_snapshot(&SaveSnapshotRequest {
+        location: location.clone(),
+        game_identity: Some(format!("LooseRomSha256:{GAME_KEY}")),
+        platform: Some("Game Boy".into()),
+        storage_root: w.dir.path().join("snapshots"),
+        available_space_bytes: Some(1 << 20),
+        snapshot_id: Some("pre-cheat-1-0".into()),
+        now_unix_seconds: Some(100),
+        emulator_use: EmulatorUseStatus::NotDetected,
+    })
+    .unwrap();
+    fs::write(&state, b"state after cheats").unwrap();
+    w.target.location = location;
+    w.target.game_identity = format!("LooseRomSha256:{GAME_KEY}");
+    (w, exe, core)
+}
+
+fn apply_and_undo(w: &World, preview: Box<Preview>) {
+    let Outcome::Applied { result, .. } = run_with(
+        Job::Apply {
+            preview,
+            dirs: dirs(w),
+        },
+        &Observed(EmulatorQuiescence::Closed),
+    ) else {
+        unreachable!()
+    };
+    result.unwrap();
+    let state = &w.target.location.path;
+    assert_eq!(fs::read(state).unwrap(), b"state before cheats");
+    let found = undoable_receipt(&dirs(w).receipt_root, &dirs(w).backup_root, state).unwrap();
+    let Outcome::Undone { result, .. } = run_with(
+        Job::Undo {
+            receipt: found,
+            target: Box::new(w.target.clone()),
+        },
+        &Observed(EmulatorQuiescence::Closed),
+    ) else {
+        unreachable!()
+    };
+    result.unwrap();
+    assert_eq!(fs::read(state).unwrap(), b"state after cheats");
+}
+
+#[test]
+fn a_state_made_by_the_installed_build_is_restored_and_undone_from_the_page() {
+    let (w, _, _) = state_world(true);
+    assert!(restorable(&w.target));
+    let preview = prepared(&w, EmulatorQuiescence::Closed).unwrap();
+    assert!(
+        preview.preflight.ready(),
+        "{:?}",
+        preview.preflight.refusals
+    );
+    assert_eq!(preview.state, Some(StateCompatibility::Verified));
+    assert_eq!(confirm_text(preview.state.as_ref()), "Confirm restore");
+    apply_and_undo(&w, preview);
+}
+
+#[test]
+fn a_state_emuwiz_did_not_see_made_is_offered_as_try_restore_and_undone() {
+    let (w, _, _) = state_world(false);
+    let preview = prepared(&w, EmulatorQuiescence::Closed).unwrap();
+    assert!(
+        matches!(&preview.state, Some(StateCompatibility::Unknown(why)) if why.contains("did not see")),
+        "{:?}",
+        preview.state
+    );
+    assert!(
+        preview.preflight.ready(),
+        "{:?}",
+        preview.preflight.refusals
+    );
+    assert_eq!(confirm_text(preview.state.as_ref()), "Try restore");
+    apply_and_undo(&w, preview);
+}
+
+#[test]
+fn a_verified_preview_is_not_applied_once_retroarch_or_its_core_changed() {
+    for change_core in [false, true] {
+        let (w, exe, core) = state_world(true);
+        // A preview made while the build was the same...
+        let good = prepared(&w, EmulatorQuiescence::Closed).unwrap();
+        assert_eq!(good.state, Some(StateCompatibility::Verified));
+        fs::write(if change_core { &core } else { &exe }, b"updated").unwrap();
+        // ...is refused at the write, since Try restore was never chosen.
+        let Outcome::Applied { result, .. } = run_with(
+            Job::Apply {
+                preview: good,
+                dirs: dirs(&w),
+            },
+            &Observed(EmulatorQuiescence::Closed),
+        ) else {
+            unreachable!()
+        };
+        let refused = result.unwrap_err();
+        assert!(refused.contains("Try restore"), "{refused}");
+        assert_eq!(
+            fs::read(&w.target.location.path).unwrap(),
+            b"state after cheats"
+        );
+        assert!(!dirs(&w).backup_root.exists());
+        // A new preview says why, and offers Try restore.
+        let again = prepared(&w, EmulatorQuiescence::Closed).unwrap();
+        assert!(matches!(again.state, Some(StateCompatibility::Unknown(_))));
+        assert_eq!(confirm_text(again.state.as_ref()), "Try restore");
+    }
+}
+
 #[test]
 fn a_backup_taken_before_cheats_is_listed_by_its_game_restored_and_undone() {
     let mut w = world();
@@ -367,5 +528,97 @@ fn a_backup_taken_before_cheats_is_listed_by_its_game_restored_and_undone() {
             Some((receipts.as_path(), backups.as_path()))
         )
         .is_empty()
+    );
+}
+
+#[test]
+fn a_state_matched_by_file_name_never_becomes_verified() {
+    // Owner 2026-12-03: a file-name match is kept apart from identity, in the
+    // backup too. Here EmuWiz even recorded these exact bytes for the game,
+    // so a backup bound to its verified key would be Verified: one made from
+    // a file-name match records no identity and stays Try restore through
+    // backup, restore, Undo, a manual choice and a reload.
+    use archivefs_core::save_library::state_names::{Associations, FilenameMatch};
+    let (mut w, _, _) = state_world(true);
+    let state = w.target.location.path.clone();
+    fs::write(&state, b"state before cheats").unwrap();
+    w.target.game_identity = String::new();
+    w.target.owner_unproven = true;
+    assert_eq!(
+        super::super::save_snapshots::recorded_identity(&w.target),
+        None
+    );
+    w.snapshot = create_snapshot(&SaveSnapshotRequest {
+        location: w.target.location.clone(),
+        game_identity: super::super::save_snapshots::recorded_identity(&w.target),
+        platform: Some("Game Boy".into()),
+        storage_root: w.dir.path().join("snapshots"),
+        available_space_bytes: Some(1 << 20),
+        snapshot_id: Some("names-1".into()),
+        now_unix_seconds: Some(300),
+        emulator_use: EmulatorUseStatus::NotDetected,
+    })
+    .unwrap();
+    assert_eq!(w.snapshot.manifest.game_identity, None);
+    fs::write(&state, b"state after cheats").unwrap();
+    let unknown = |w: &World| {
+        let preview = prepared(w, EmulatorQuiescence::Closed).unwrap();
+        assert!(
+            matches!(&preview.state, Some(StateCompatibility::Unknown(why)) if why.contains("verified key")),
+            "{:?}",
+            preview.state
+        );
+        assert_eq!(confirm_text(preview.state.as_ref()), "Try restore");
+        preview
+    };
+    // Listed for the file-name target, never for a game's verified key.
+    let listing =
+        archivefs_core::save_snapshots::history::list_snapshots(&w.dir.path().join("snapshots"));
+    let named = archivefs_core::save_snapshots::history::history_for_location(
+        &listing,
+        &w.target.location,
+        "",
+    );
+    assert!(
+        named
+            .iter()
+            .any(|e| e.snapshot.manifest.snapshot_id == "names-1")
+    );
+    let keyed = archivefs_core::save_snapshots::history::history_for_location(
+        &listing,
+        &w.target.location,
+        &format!("LooseRomSha256:{GAME_KEY}"),
+    );
+    assert!(
+        keyed
+            .iter()
+            .all(|e| e.snapshot.manifest.snapshot_id != "names-1")
+    );
+    // Restore and Undo work, and the backup is still unverified after both.
+    apply_and_undo(&w, unknown(&w));
+    unknown(&w);
+    // A remembered manual choice, reloaded, changes the listing only.
+    let path = w.dir.path().join("state-associations.json");
+    let mut names = Associations::default();
+    names.choose(&state, 7);
+    names.save(&path).unwrap();
+    let games = [archivefs_core::save_library::state_names::Candidate {
+        id: 7,
+        content: w.dir.path().join("roms/other.gb"),
+    }];
+    assert_eq!(
+        Associations::load(&path).game_for(&state, &games),
+        FilenameMatch::Unique(7)
+    );
+    unknown(&w);
+    // A reloaded snapshot listing still records no identity.
+    let reloaded =
+        archivefs_core::save_snapshots::history::list_snapshots(&w.dir.path().join("snapshots"));
+    assert!(
+        reloaded
+            .snapshots
+            .iter()
+            .filter(|s| s.manifest.snapshot_id == "names-1")
+            .all(|s| s.manifest.game_identity.is_none())
     );
 }

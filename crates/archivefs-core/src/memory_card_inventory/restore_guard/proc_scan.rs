@@ -1,7 +1,7 @@
 //! Process observations never waive an unresolved live holder.
 //!
-//! The scan answers "is a PS2 emulator running, or visibly holding the
-//! card?" from the processes it can read: executable, command line,
+//! The scan answers "is this binding's emulator running, or is anything
+//! visibly holding the file?" from the processes it can read: executable, command line,
 //! Flatpak/AppImage launch routes, Flatpak app scope, and descriptor tables.
 //! Any such evidence reports `Running`. Names are only ever used to refuse,
 //! never to clear a process.
@@ -42,17 +42,51 @@ pub struct ProcScanReport {
 
 pub struct ProcScanQuiescence {
     proc_root: PathBuf,
+    /// The emulator executables the person configured (a chosen AppImage
+    /// under any file name). Matched only by the scan for a save that does
+    /// not exist yet, so every present-save scan is exactly as before.
+    executables: Vec<PathBuf>,
 }
 impl ProcScanQuiescence {
     pub fn new() -> Self {
         Self::with_root(PathBuf::from("/proc"))
     }
     pub fn with_root(proc_root: PathBuf) -> Self {
-        Self { proc_root }
+        Self {
+            proc_root,
+            executables: Vec::new(),
+        }
+    }
+    /// Also count a process running one of `executables` (as given and as
+    /// resolved) as the emulator, in [`Self::report_for_missing_target`].
+    pub fn with_executables(mut self, executables: impl IntoIterator<Item = PathBuf>) -> Self {
+        for executable in executables {
+            if let Ok(real) = fs::canonicalize(&executable)
+                && !self.executables.contains(&real)
+            {
+                self.executables.push(real);
+            }
+            if !self.executables.contains(&executable) {
+                self.executables.push(executable);
+            }
+        }
+        self
+    }
+    fn configured_executable(&self, value: &str) -> bool {
+        let value = Path::new(value.trim().trim_end_matches(" (deleted)"));
+        !value.as_os_str().is_empty() && self.executables.iter().any(|known| known == value)
     }
     /// Strict scan: every uninspectable process is `Unknown`.
     pub fn report(&self, binding: &DirectorySaveBinding) -> ProcScanReport {
-        self.scan(binding, None)
+        self.scan(binding, None, false)
+    }
+    /// [`Self::report`] for a save that may not exist yet: if the file
+    /// itself is absent ("not found", in a real folder reached without
+    /// following a link), the same strict scan runs with no file to check
+    /// for holders. Used only by a restore that publishes without replacing
+    /// (#774); every other caller keeps "missing" as `Unknown`.
+    pub fn report_for_missing_target(&self, binding: &DirectorySaveBinding) -> ProcScanReport {
+        self.scan(binding, None, true)
     }
     /// Scan while the caller holds `lease` on the card (see module docs).
     pub fn report_under_card_lease(
@@ -60,12 +94,13 @@ impl ProcScanQuiescence {
         binding: &DirectorySaveBinding,
         lease: &CardWriteLease,
     ) -> ProcScanReport {
-        self.scan(binding, Some(lease))
+        self.scan(binding, Some(lease), false)
     }
     fn scan(
         &self,
         binding: &DirectorySaveBinding,
         lease: Option<&CardWriteLease>,
+        missing_ok: bool,
     ) -> ProcScanReport {
         let known = EmulatorIdentity::for_binding(binding);
         let mut report = ProcScanReport {
@@ -85,12 +120,30 @@ impl ProcScanQuiescence {
             report.listing_unavailable = true;
             return report;
         };
-        let Ok(card) = fs::metadata(&binding.profile) else {
-            report.listing_unavailable = true;
-            return report;
+        // A save that does not exist yet (only when the caller asked, see
+        // `report_for_missing_target`) still gets the full process scan:
+        // only the check for programs holding it open has nothing to look
+        // at. Only "not found" for the file itself, in a real folder reached
+        // without following a link; any other error stays Unknown.
+        let card = match fs::metadata(&binding.profile) {
+            Ok(card) => Some(card),
+            Err(error)
+                if missing_ok
+                    && error.kind() == std::io::ErrorKind::NotFound
+                    && missing_in_real_folder(Path::new(&binding.profile)) =>
+            {
+                None
+            }
+            Err(_) => {
+                report.listing_unavailable = true;
+                return report;
+            }
         };
         // A lease on some other inode proves nothing about this card.
-        let lease = lease.filter(|lease| lease.inode() == Some((card.dev(), card.ino())));
+        let lease = lease.filter(|lease| {
+            card.as_ref()
+                .is_some_and(|card| lease.inode() == Some((card.dev(), card.ino())))
+        });
         let Ok(entries) = fs::read_dir(&self.proc_root) else {
             report.listing_unavailable = true;
             return report;
@@ -122,6 +175,7 @@ impl ProcScanQuiescence {
             }) {
                 continue;
             }
+            let seen_before = report.emulator_processes.len();
             let mut identity_unreadable = false;
             let mut cgroup_unreadable = false;
             let mut descriptors_unreadable = false;
@@ -152,6 +206,14 @@ impl ProcScanQuiescence {
                         // Structured launch forms, read from where they sit in
                         // the command line, never from a word somewhere in it.
                         if leaf == "cmdline" && who.launch_arguments(&tokens) {
+                            report.emulator_processes.push(pid);
+                        }
+                        // The configured executable, by path (missing-save
+                        // scan only, see `executables`).
+                        if card.is_none()
+                            && leaf == "cmdline"
+                            && self.configured_executable(executable)
+                        {
                             report.emulator_processes.push(pid);
                         }
                         tokens_seen.extend(tokens.iter().map(|token| token.to_string()));
@@ -202,6 +264,13 @@ impl ProcScanQuiescence {
             }
             // After an update or a replaced AppImage the kernel shows the
             // running file as "<path> (deleted)": still the same program.
+            if card.is_none()
+                && executable.as_ref().is_ok_and(|executable| {
+                    self.configured_executable(&executable.to_string_lossy())
+                })
+            {
+                report.emulator_processes.push(pid);
+            }
             if let Ok(executable) = executable
                 && who.name(executable.to_string_lossy().trim_end_matches(" (deleted)"))
             {
@@ -212,7 +281,9 @@ impl ProcScanQuiescence {
                     for fd in fds {
                         match fd.and_then(|fd| fs::metadata(fd.path())) {
                             Ok(metadata)
-                                if metadata.dev() == card.dev() && metadata.ino() == card.ino() =>
+                                if card.as_ref().is_some_and(|card| {
+                                    metadata.dev() == card.dev() && metadata.ino() == card.ino()
+                                }) =>
                             {
                                 report.card_holders.push(pid)
                             }
@@ -227,6 +298,20 @@ impl ProcScanQuiescence {
             }
             if !dir.exists() {
                 continue;
+            }
+            // For a PlayStation card: a RetroArch seen in full (identity,
+            // program file, cgroup, descriptors, memory map) that has only
+            // cores loaded which cannot open such a card is not counted.
+            // Anything less than that proof leaves it counted.
+            if who.playstation_cores_only
+                && report.emulator_processes.len() > seen_before
+                && !identity_unreadable
+                && !cgroup_unreadable
+                && !descriptors_unreadable
+                && fs::read_link(dir.join("exe")).is_ok()
+                && loaded_cores_cannot_use_playstation_cards(&dir)
+            {
+                report.emulator_processes.truncate(seen_before);
             }
             if identity_unreadable || (descriptors_unreadable && cgroup_unreadable) {
                 report.unreadable_processes.push(pid);
@@ -299,12 +384,26 @@ impl QuiescenceProvider for ProcScanQuiescence {
     ) -> EmulatorQuiescence {
         self.report_under_card_lease(binding, lease).state
     }
+    fn observe_missing_target(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+        self.report_for_missing_target(binding).state
+    }
+}
+
+/// `path` itself is absent (not even a dangling link) and its folder is a
+/// real directory reached from `/` without following any link.
+fn missing_in_real_folder(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        && path.is_absolute()
+        && path
+            .parent()
+            .is_some_and(|parent| crate::safe_read::open_directory_no_symlinks(parent).is_ok())
 }
 
 /// What counts as "the emulator is running" for one binding. Names are only
-/// ever used to refuse. A binding that names RetroArch, DuckStation, Dolphin,
-/// RPCS3 or PPSSPP gets that emulator's identity; every other binding keeps
-/// the PS2 identity the card restore was reviewed with.
+/// ever used to refuse. A binding gets the identity of the emulator it names
+/// (RetroArch, PCSX2 and those in [`EmulatorIdentity::other_emulator`]); a
+/// binding naming any other emulator has none, and its scan answers
+/// `Unknown`.
 struct EmulatorIdentity {
     names: &'static [&'static str],
     flatpak_id: &'static str,
@@ -328,7 +427,139 @@ struct EmulatorIdentity {
     /// A program started with `-L <something>_libretro.so` is a libretro
     /// front end running a core, whatever the program is called.
     libretro_core_argument: bool,
+    /// Asked for a PlayStation memory card: a RetroArch that provably has
+    /// only cores loaded that cannot open such a card is not this emulator.
+    /// See [`loaded_cores_cannot_use_playstation_cards`].
+    playstation_cores_only: bool,
 }
+
+/// Whether the libretro cores this process has loaded now (its memory map,
+/// not how it was started: a core can be changed from the menu) are known
+/// and none of them can open a PlayStation memory card. `false` whenever
+/// that is not proven: the map cannot be read, no core is loaded, or a
+/// loaded core is not one of the cores known to be for other machines (a
+/// PlayStation core, or any core this list does not name).
+///
+/// This is the state at one moment: the person can load another core from
+/// the menu afterwards. That is no different from an emulator started
+/// after any "closed" answer, and is covered the same way: the card lease
+/// and the open-card check hold for the whole write.
+fn loaded_cores_cannot_use_playstation_cards(process: &Path) -> bool {
+    let Ok(maps) = fs::read_to_string(process.join("maps")) else {
+        return false;
+    };
+    let mut cores = 0usize;
+    for line in maps.lines() {
+        // The mapped file is the last field; a path may hold spaces.
+        let Some(path) = line.splitn(6, char::is_whitespace).nth(5) else {
+            continue;
+        };
+        let path = path.trim().trim_end_matches(" (deleted)");
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let Some(core) = name.strip_suffix("_libretro.so") else {
+            continue;
+        };
+        cores += 1;
+        if !CORES_FOR_OTHER_MACHINES.contains(&core) {
+            return false;
+        }
+    }
+    cores > 0
+}
+
+/// Libretro cores (the file name before `_libretro.so`) that emulate
+/// machines without PlayStation memory cards. Only a core named here can
+/// clear a RetroArch for a PlayStation card; a PlayStation core, a new core
+/// or a renamed one is not here and keeps refusing.
+const CORES_FOR_OTHER_MACHINES: &[&str] = &[
+    "gambatte",
+    "sameboy",
+    "tgbdual",
+    "gearboy",
+    "mgba",
+    "gpsp",
+    "vba_next",
+    "vbam",
+    "snes9x",
+    "snes9x2002",
+    "snes9x2005",
+    "snes9x2010",
+    "bsnes",
+    "bsnes_hd_beta",
+    "bsnes_mercury_accuracy",
+    "bsnes_mercury_balanced",
+    "bsnes_mercury_performance",
+    "mesen",
+    "mesen-s",
+    "nestopia",
+    "fceumm",
+    "quicknes",
+    "genesis_plus_gx",
+    "genesis_plus_gx_wide",
+    "picodrive",
+    "blastem",
+    "mupen64plus_next",
+    "parallel_n64",
+    "melonds",
+    "melondsds",
+    "desmume",
+    "desmume2015",
+    "stella",
+    "stella2014",
+    "atari800",
+    "a5200",
+    "prosystem",
+    "handy",
+    "virtualjaguar",
+    "hatari",
+    "fuse",
+    "cap32",
+    "crocods",
+    "puae",
+    "puae2021",
+    "vice_x64",
+    "vice_x64sc",
+    "vice_x128",
+    "vice_xvic",
+    "vice_xplus4",
+    "vice_xpet",
+    "bluemsx",
+    "fmsx",
+    "o2em",
+    "vecx",
+    "mednafen_pce",
+    "mednafen_pce_fast",
+    "mednafen_supergrafx",
+    "mednafen_lynx",
+    "mednafen_ngp",
+    "mednafen_wswan",
+    "mednafen_vb",
+    "mednafen_saturn",
+    "mednafen_snes",
+    "mednafen_gba",
+    "yabause",
+    "yabasanshiro",
+    "kronos",
+    "flycast",
+    "dolphin",
+    "citra",
+    "ppsspp",
+    "opera",
+    "fbneo",
+    "fbalpha2012",
+    "mame",
+    "mame2000",
+    "mame2003",
+    "mame2003_plus",
+    "mame2010",
+    "dosbox_pure",
+    "dosbox_core",
+    "scummvm",
+];
 
 /// Programs that run a script named in their first argument.
 const SCRIPT_RUNNERS: &[&str] = &[
@@ -337,11 +568,19 @@ const SCRIPT_RUNNERS: &[&str] = &[
 
 const RETROARCH_PROCESS_NAMES: &[&str] = &["retroarch"];
 
+/// The binding name for "RetroArch, as far as it could have a PlayStation
+/// memory card": asked for card changes in place of plain `retroarch`, so a
+/// RetroArch playing something else does not stop them.
+pub const RETROARCH_FOR_PLAYSTATION_CARDS: &str = "retroarch playstation";
+
 impl EmulatorIdentity {
     /// The identity to look for, or `None` for an emulator this scan does
     /// not know: never another emulator's identity in its place.
     fn for_binding(binding: &DirectorySaveBinding) -> Option<Self> {
-        if binding.emulator.eq_ignore_ascii_case("retroarch") {
+        let playstation_cores_only = binding
+            .emulator
+            .eq_ignore_ascii_case(RETROARCH_FOR_PLAYSTATION_CARDS);
+        if binding.emulator.eq_ignore_ascii_case("retroarch") || playstation_cores_only {
             Some(Self {
                 names: RETROARCH_PROCESS_NAMES,
                 flatpak_id: "org.libretro.RetroArch",
@@ -349,6 +588,7 @@ impl EmulatorIdentity {
                 loose_suffix: true,
                 libretro_core_argument: true,
                 markers: &["retroarch", "libretro", "retrodeck"],
+                playstation_cores_only,
             })
         } else if let Some(identity) = Self::other_emulator(&binding.emulator) {
             Some(identity)
@@ -360,6 +600,7 @@ impl EmulatorIdentity {
                 loose_suffix: false,
                 libretro_core_argument: false,
                 markers: &[],
+                playstation_cores_only: false,
             })
         } else {
             None
@@ -395,6 +636,13 @@ impl EmulatorIdentity {
                     &["dolphin-emu", "dolphinemu", "dolphin_emu"],
                 ),
                 "rpcs3" => (&["rpcs3"], "net.rpcs3.RPCS3", &["rpcs3"]),
+                // FS-UAE writes its save states itself while it runs; the
+                // launcher only starts it, but is refused as well.
+                "fs-uae" => (
+                    &["fs-uae", "fs-uae-launcher"],
+                    "net.fsuae.FS-UAE",
+                    &["fs-uae", "fsuae"],
+                ),
                 // PlayStation emulators EmuWiz does not configure, but which
                 // can keep a PS1 card in memory and write it back later.
                 "other playstation" => (
@@ -422,6 +670,7 @@ impl EmulatorIdentity {
             loose_suffix: true,
             libretro_core_argument: false,
             markers,
+            playstation_cores_only: false,
         })
     }
 

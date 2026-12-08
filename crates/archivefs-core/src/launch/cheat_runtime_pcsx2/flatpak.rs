@@ -73,13 +73,32 @@ pub(super) fn capability(
         &binding.executable,
         &["info", install_scope, "--show-commit", APP_ID],
     )?;
-    if commit.trim() != TESTED_DEPLOYMENT {
-        return Err(format!(
-            "This PCSX2 deployment has not been verified for temporary cheats ({}). Ordinary launch remains available.",
-            commit.trim()
+    let commit = commit.trim();
+    // PCSX2 updates by itself and is never held back: a build is used when
+    // EmuWiz shipped tested on it or this machine's compatibility check
+    // (`emuwiz-cli cheat-finder probe ... --check-version`, a disposable
+    // isolated session) passed on exactly it (owner 2026-12-04).
+    if !build_verified(commit) {
+        return Err(crate::cheat_finder::verified_builds::unchecked_message(
+            "PCSX2",
+            commit,
+            "run: emuwiz-cli cheat-finder probe --profile playstation-2-pcsx2 --content <game> \
+             --check-version",
         ));
     }
-    Ok(commit.trim().into())
+    Ok(commit.into())
+}
+
+fn build_verified(commit: &str) -> bool {
+    use crate::cheat_finder::{cheat_store::CheatStore, profiles, verified_builds};
+    commit == TESTED_DEPLOYMENT
+        || CheatStore::default_root().is_ok_and(|root| {
+            verified_builds::VerifiedBuilds::at(&root).is_verified(
+                profiles::PCSX2_PROFILE_ID,
+                commit,
+                &[TESTED_DEPLOYMENT],
+            )
+        })
 }
 
 fn instance(workspace: &Path) -> Result<String, String> {
@@ -130,9 +149,11 @@ fn stop_probe(binary: &Path, id: &str) -> bool {
     false
 }
 
-pub(super) fn verify_deployment(ini: &config::Ini) -> Result<(), String> {
+/// The running sandbox is PCSX2 at exactly the deployment this launch
+/// checked and planned for.
+pub(super) fn verify_deployment(ini: &config::Ini, deployment: &str) -> Result<(), String> {
     if ini.get("Application", "name") != Some(APP_ID)
-        || ini.get("Instance", "app-commit") != Some(TESTED_DEPLOYMENT)
+        || ini.get("Instance", "app-commit") != Some(deployment)
     {
         return Err(
             "The running sandbox is not the approved PCSX2 application and deployment".into(),
@@ -141,11 +162,15 @@ pub(super) fn verify_deployment(ini: &config::Ini) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn verify_context(id: &str, expected: &[OsString]) -> Result<(), String> {
+pub(super) fn verify_context(
+    id: &str,
+    expected: &[OsString],
+    deployment: &str,
+) -> Result<(), String> {
     let bytes = config::read_source(&instance_info(id), 64 * 1024)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "Invalid Flatpak context")?;
     let ini = config::Ini::parse(text)?;
-    verify_deployment(&ini)?;
+    verify_deployment(&ini, deployment)?;
     let actual: std::collections::BTreeSet<_> = ini
         .get("Context", "filesystems")
         .ok_or("Sandbox did not report filesystem grants")?
@@ -177,7 +202,7 @@ fn command(
     let mut args = vec![
         "run".into(),
         scope(prepared.profile.installation_type)?.into(),
-        format!("--commit={TESTED_DEPLOYMENT}").into(),
+        format!("--commit={}", prepared.preview.deployment).into(),
         "--nofilesystem=host:reset".into(),
         format!("--instance-id-fd={descriptor}").into(),
     ];
@@ -394,6 +419,7 @@ pub(super) fn probe_and_spawn(
                     .visibility
                     .flatpak_options()
                     .map_err(|e| e.to_string())?,
+                &prepared.preview.deployment,
             )?;
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -457,6 +483,7 @@ pub(super) fn probe_and_spawn(
                     .visibility
                     .flatpak_options()
                     .map_err(|e| e.to_string())?,
+                &prepared.preview.deployment,
             )?;
             loop {
                 if let Ok(bytes) =

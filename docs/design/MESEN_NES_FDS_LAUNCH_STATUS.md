@@ -5,8 +5,10 @@ The historical NES/FDS investigation was not repeated.
 
 Blue connects the existing NES platform/content identity and launch planner to
 read-only Mesen profile and FDS BIOS inspection. Inspection is asynchronous,
-selection-bound and bounded. Every Mesen candidate remains blocked; the native
-launch action is disabled and explains the unresolved executable/settings contract.
+selection-bound and bounded. Since NATIVE-753 (2026-12-04, section "Blue Play
+enabled for NES" below) a candidate whose version evidence, settings contract
+and firmware are satisfied is launchable; any other candidate stays blocked with
+its reason. The sections before that one are the historical record.
 Recognized BIOS bytes do not authorize a launch or establish game runnability.
 
 ## Established upstream contract
@@ -34,7 +36,7 @@ Primary source inspected at SourMesen/Mesen2 commit
   forwarding before generic CLI overrides. There is no safe early version probe
   in this contract. A probe can create/extract configuration/dependency files.
 
-## Precise remaining blocker
+## Precise remaining blocker (historical, superseded by NATIVE-753 below)
 
 Automatic discovery establishes a regular executable named `Mesen`, not its
 supported Mesen 2 generation. It supplies no trusted version evidence.
@@ -69,7 +71,8 @@ database, ROM, BIOS, save, profile or running Blue installation was changed.
 ## Native dispatch follow-up: pinned release 2.1.1
 
 Continued from `a258afb2852b357b88ad0663d866c1ce42958a05`, without reopening
-historical identity work. Native dispatch remains disabled. This follow-up
+historical identity work. Native dispatch remained disabled at that point (now
+enabled; see "Blue Play enabled for NES"). This follow-up
 establishes source contracts, but does **not** certify an installed executable
 or supply the complete executable/profile binding needed to enable dispatch.
 
@@ -137,3 +140,101 @@ Focused existing-binary regressions were rerun with private HOME/XDG/TMP/PATH:
 not a new native build or runtime emulator certification. Fresh source,
 release metadata, binary hashes, logs and independent review are retained in
 `/home/davedap/emuwiz-audit-ledger/2026-10-18-mesen-native-contract/`.
+
+## Blue Play enabled for NES (issue #365, NATIVE-753, 2026-12-04)
+
+Native Mesen 2 NES/FDS launch is now wired as an opt-in Blue route
+(`launch_readiness_page/mesen.rs`, `StandaloneLaunchRequest::Mesen`). It never
+takes over a working route: like Atari800 it is in the planner's
+`OPT_IN_STANDALONE_ADAPTERS`, so Play uses it only when chosen or when it is
+the sole ready route.
+
+**Version evidence without running Mesen.** Running the official Linux x64
+2.1.1 executable with `--version` in a scratch profile with no display was
+measured: it extracted `MesenCore.so`, `libSkiaSharp.so`,
+`libHarfBuzzSharp.so`, `MesenNesDB.txt` and Satellaview data into the profile
+and then aborted with `XOpenDisplay failed`. A version probe is therefore not
+safe. `launch::mesen_version::read_embedded_mesen_version` instead reads the
+NativeAOT build's embedded assembly attributes (copyright naming Mesen's
+author, `2.1.1`, `2.1.1+<commit>`) through the same descriptor pin as the
+shared probe (`launch::version_probe`), in one hashing pass. Nothing is
+executed or written. The result is labelled self-reported, bound to the
+file's SHA-256 and metadata stamp, and kept in EmuWiz's own
+`mesen_version_evidence.json` (config folder), never in Mesen's profile. It
+is read automatically (never by running Mesen) for a discovered program with
+no current entry, at readiness and at Play; the "Check Mesen version" button
+is the manual retry. A read is remembered in memory per file identity, so an
+unwritable record or a failed read never re-hashes the file on every refresh.
+Readiness uses an entry only while the stamp matches, and the click-time
+preflight requires the bytes to hash to the recorded SHA-256.
+
+**Typed settings contract.** The one-key allowlist is replaced by
+`mesen_nes::validate_mesen_settings`: a JSON object; `Preferences.SingleInstance`
+exactly `false`; known sections with the types Mesen deserializes (sections
+objects, `Version` text, `Preferences.Override*` booleans, `*Folder` text);
+any firmware-folder key refused, because Mesen 2 reads firmware only from
+`<profile>/Firmware` (`mesen_firmware_directory`), the folder the FDS BIOS
+check inspects. Unrelated keys are ignored. Residual risk: EmuWiz does not
+recreate Mesen's complete typed schema, so a nested value of the wrong type
+could still make Mesen fall back to defaults, where Single instance is on. A
+`--Preferences.SingleInstance=false` switch does not close that gap: Mesen
+decides forwarding from its configuration before generic command-line
+overrides apply (SingleInstance.cs at the 2.1.1 tag). The smallest robust
+guard would be a private, per-launch `TMPDIR` (forwarding uses a pipe there,
+so a defaulted instance could not reach another running Mesen); built in the
+#773 review fix (below), where the session also sets Single instance off.
+
+**Isolation, stated plainly (#773 review fix).** Play runs Mesen in a private,
+disposable session made by Core's shared launch sandbox, as for Amiberry,
+Atari800, Caprice32 and Hatari: scratch `HOME` and `XDG_*`, a private copy of
+the game (`primary-00.nes`/`.fds`), and as Mesen's home
+(`$XDG_CONFIG_HOME/Mesen2`) a reviewed copy of the person's `settings.json`
+(folder overrides off, recent files dropped, Single instance off) plus a
+bounded copy of the regular files in their Firmware folder; the FDS BIOS copy
+is re-checked against the verified digest. `TMPDIR` is a short private folder
+(at most 48 bytes, for .NET's socket path). Mesen never gets the original
+game path or the person's profile. The configuration is temporary; the
+game's progress is not: the session's settings turn on Mesen's own save-data
+and save-state folder overrides and point them at one persistent folder per
+game under EmuWiz's data folder (`mesen-saves/<SHA-256 of the game key>/Saves`
+and `/SaveStates`, the same per-game model as Snes9x's `snes9x-saves`), so
+Mesen writes battery saves and save states there directly and they stay
+between launches (also after Stop or a crash, for whatever Mesen had written).
+The first time a game is played, the person's own saves for it in their Mesen
+profile (named after the game's file: `<stem>.sav`, `<stem>_<n>.mss`) are
+copied in, read-only; a file already in EmuWiz's folder is never replaced.
+Everything else Mesen writes (extracted libraries, screenshots) is discarded
+with the session. Stop ends Mesen at once, so a battery save the game has not
+written yet is lost; closing Mesen from its window keeps it. A
+portable Mesen
+(`settings.json` beside the program) ignores `HOME`/`XDG_*`, so it is refused
+with a plain reason. Stop sends one SIGTERM through the owned process handle;
+Mesen is started with `SDL_NO_SIGNAL_HANDLERS=1`, without which SDL turns
+SIGTERM into a quit event Mesen 2.1.1 ignores (measured: exits in about a
+second with it, still running after ten without). Limit: Mesen no longer sees
+the game's original file name (the session copy is `primary-00.nes`), so
+anything Mesen derives from the name (window title, any name-based region
+guess) sees that name; its own game database still applies. FDS without a
+verified BIOS stays a visible blocker.
+
+**Real-binary status (2026-12-04): boots with EmuWiz's launch environment.**
+Official Mesen 2.1.1 on this host (Ubuntu 24.04) aborts with `std::bad_cast`
+as it loads its emulation core, in a scratch profile, with or without EmuWiz,
+in the window and in the headless `--testrunner` alike. The backtrace (gdb,
+scratch sandbox) is in a static initializer of `MesenCore.so`
+(`_GLOBAL__sub_I_Base6502Assembler.cpp` compiling a `std::regex`, failing in
+`use_facet<collate<char>>`) during `dlopen`. `MesenCore.so` links its own copy
+of libstdc++ and exports those symbols; the system `libstdc++.so.6` is loaded
+earlier only by ICU (`LD_DEBUG=files`: needed by `libicuuc.so.74`; Skia and
+HarfBuzz do not need it), also with `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1`.
+With the root-owned system `libstdc++.so.6` preloaded (`LD_PRELOAD`, no
+profile file involved) the same build runs: the headless test runner emulated
+300 frames of a No-Intro-verified NES cartridge and exited with the script's
+code 42, and the windowed build showed the game's title screen under a
+private Xvfb. `mesen_execution::mesen_launch_environment` therefore sets that
+preload (only a root-owned, not group/world-writable system file; an existing
+`LD_PRELOAD` is kept after it) and a short `TMPDIR` (.NET's single-instance
+socket path is limited to 108 bytes) on the Mesen child only. Mesen's settings
+contract accepts the complete wizard-written `settings.json` (with Single
+instance off); EmuWiz never writes a partial one. Evidence:
+`~/emuwiz-audit-ledger/2026-12-04-native753/acceptance/evidence/mesen-c-*`.
