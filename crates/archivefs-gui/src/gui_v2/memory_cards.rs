@@ -392,12 +392,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     }
     let idle = state.job.is_none();
     use crate::ui::page_kit;
-    page_kit::page_header(
-        ui,
-        "Memory Cards",
-        INTRO,
-        None,
-    );
+    page_kit::page_header(ui, "Memory Cards", INTRO, None);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
         if page_kit::secondary_button(ui, "Look again").clicked() && idle {
