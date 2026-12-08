@@ -442,19 +442,19 @@ impl App {
                 .resizable(false)
                 .frame(super::simple_shell::sidebar_frame(metrics.rail))
                 .show(context, |ui| {
-                    chosen = super::simple_shell::show_sidebar(
+                    chosen = super::nav_groups::show_grouped_sidebar(
                         ui,
                         &self.router.current,
                         mascot.as_ref(),
                         self.simple.all_tools_open(),
                         metrics.rail,
+                        &mut self.simple.nav,
                     );
                 });
             self.app_chrome(context);
-            match chosen.map(|destination| destination.route()) {
-                Some(Some(route)) => self.go(route),
-                // Tools: the All Tools browser over the current location.
-                Some(None) => self.open_all_tools(),
+            match chosen {
+                Some(super::nav_groups::NavChoice::Open(route)) => self.go(route),
+                Some(super::nav_groups::NavChoice::OpenTools) => self.open_all_tools(),
                 None => {}
             }
         } else {
