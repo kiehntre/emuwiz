@@ -773,11 +773,11 @@ impl App {
                                 self.go(Route::Section(section));
                             }
                         }
+                        Route::Section(Section::EmulatorsFamily) => self.emulator_centre(ui),
                         Route::Section(Section::CheatsMods) => self.cheats_centre(ui),
                         Route::Section(
                             section @ (Section::DatVerification
                             | Section::SavesStates
-                            | Section::EmulatorsFamily
                             | Section::Mame
                             | Section::ArtworkExtras
                             | Section::Conversion
