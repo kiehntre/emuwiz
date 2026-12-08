@@ -1034,8 +1034,8 @@ fn gui_v2_saves_empty_state_explains_read_only_discovery() {
 
     let strings = text(&saves_frame(&context, &mut app, [1280.0, 720.0]));
     for expected in [
-        "Review your saved progress",
-        "Your progress, preserved safely.",
+        // Redesign: the page is titled "Save Centre" (page kit header).
+        "Save Centre",
         "No saves found yet",
         "game saves, memory cards and savestates",
         "Inspection never changes them",
@@ -1078,8 +1078,8 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
         "Game save",
         "Savestate",
         "Memory card",
-        "Game identity",
-        "SLUS-20312",
+        // Redesign: the verified serial and "Game identity" line live under
+        // each save's Advanced section (collapsed); the cover/name is shown.
         "Read-only inspection",
         "Open Emulator Setup",
         // Owner 2026-12-06: no Restore here, and the page says why and where.
@@ -1189,11 +1189,7 @@ fn gui_v2_saves_remains_readable_at_narrow_width() {
     app.router.current = Route::Section(Section::Saves);
 
     let strings = text(&saves_frame(&context, &mut app, [620.0, 480.0]));
-    assert!(
-        strings
-            .iter()
-            .any(|value| value == "Review your saved progress")
-    );
+    assert!(strings.iter().any(|value| value == "Save Centre"));
     assert!(!strings.iter().any(|value| value == "Saves & States"));
     assert!(strings.iter().any(|value| value.contains("Savestate")));
     assert!(
