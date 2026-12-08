@@ -184,8 +184,8 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         &[S::Check, S::DatVerification, S::Dat],
     );
     verification.tools.push(Tool {
-        route: Route::QuickRename,
-        title: "Rename verified games",
+        route: Route::RenameGames,
+        title: "Rename Games",
         purpose: "Rename files to their verified catalogue names after a preview; Undo available.",
         safety: ToolSafety::AsksFirst,
     });
@@ -655,7 +655,7 @@ mod tests {
         assert_eq!(routes.len(), total, "a location is listed twice");
         // Browse & Play and Quick Rename are locations without a section.
         assert!(routes.contains(&format!("{:?}", Route::BrowsePlay)));
-        assert!(routes.contains(&format!("{:?}", Route::QuickRename)));
+        assert!(routes.contains(&format!("{:?}", Route::RenameGames)));
     }
 
     #[test]

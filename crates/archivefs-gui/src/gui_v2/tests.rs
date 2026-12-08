@@ -103,6 +103,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         filter: Filter::default(),
         collections: Default::default(),
         game_rename: Default::default(),
+        rename_games: Default::default(),
         one_per_game: Default::default(),
         filter_generation: 0,
         filter_inflight: false,
@@ -451,6 +452,26 @@ fn gui_v2_quick_rename_is_a_native_dat_child_route() {
         );
     }
     assert!(!strings.iter().any(|value| value == "Organisation mode"));
+}
+
+#[test]
+fn gui_v2_rename_games_has_its_own_title_and_no_generic_games_header() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.router.current = Route::RenameGames;
+    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings.iter().any(|value| value == "Rename Games"),
+        "{strings:?}"
+    );
+    // The shared section header ("Games" and its tip) would repeat the title.
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains("The full catalogue list")),
+        "{strings:?}"
+    );
 }
 
 #[test]
@@ -1981,6 +2002,11 @@ fn gui_v2_organisation_each_target_card_routes_to_its_own_destination() {
                 },
                 |context| app.show(context),
             );
+        }
+        if title == "Rename verified games" {
+            // Renaming has its own page now, not a view of Organise & Export.
+            assert_eq!(app.router.current, Route::RenameGames, "{title}");
+            continue;
         }
         assert_eq!(
             app.router.current,

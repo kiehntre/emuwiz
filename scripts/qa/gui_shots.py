@@ -18,6 +18,7 @@ from gui_sandbox import Sandbox  # noqa: E402
 PAGES = {
     "Home": "Home",
     "Library": "BrowsePlay",
+    "RenameGames": "RenameGames",
     "AllTools": {"Section": "Advanced"},
     "Settings": {"Section": "Settings"},
     "Saves": {"Section": "SavesStates"},

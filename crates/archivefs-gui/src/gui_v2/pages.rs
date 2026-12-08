@@ -738,6 +738,7 @@ impl App {
                         Route::CheatFinder(game) => self.cheat_finder(ui, game),
                         Route::Section(Section::Check) => self.check_games(ui, None),
                         Route::QuickRename => self.quick_rename(ui),
+                        Route::RenameGames => self.rename_games(ui),
                         Route::PlatformCheck(platform) => self.platform_check(ui, &platform),
                         Route::GameCheck(id) => self.game_dat_check(ui, id),
                         Route::LibraryFiles => self.library_files_page(ui),
@@ -772,11 +773,11 @@ impl App {
                                 self.go(Route::Section(section));
                             }
                         }
+                        Route::Section(Section::EmulatorsFamily) => self.emulator_centre(ui),
                         Route::Section(Section::CheatsMods) => self.cheats_centre(ui),
                         Route::Section(
                             section @ (Section::DatVerification
                             | Section::SavesStates
-                            | Section::EmulatorsFamily
                             | Section::Mame
                             | Section::ArtworkExtras
                             | Section::Conversion
@@ -896,6 +897,7 @@ impl App {
             }
             Route::LibraryFiles => GuidancePage::ProblemsRepair,
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
+            Route::RenameGames => return None,
             Route::Section(Section::Firmware) => GuidancePage::BiosFirmware,
             Route::Section(Section::Emulators) => GuidancePage::EmulatorSetup,
             Route::CheatFinder(_) => GuidancePage::CheatFinder,
@@ -1318,12 +1320,14 @@ impl App {
         {
             return;
         }
-        // Save Centre paints its own header (page kit), so the generic title
-        // and tip would only repeat it.
+        // Save Centre and Rename Games paint their own header (page kit), so
+        // the generic title and tip would only repeat it.
         if self.simple.simple_navigation()
             && matches!(
                 self.router.current,
-                Route::Section(Section::Saves) | Route::Tool(super::routes::ToolPage::MemoryCards)
+                Route::Section(Section::Saves)
+                    | Route::Tool(super::routes::ToolPage::MemoryCards)
+                    | Route::RenameGames
             )
         {
             return;
@@ -3959,7 +3963,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.label("Need to rename verified files to their trusted DAT names?");
             if ui.button("Quick Rename").clicked() {
-                self.go(Route::QuickRename);
+                self.go(Route::RenameGames);
             }
             if ui.button("Check Games").clicked() {
                 if self.review.dat_context.is_some() {

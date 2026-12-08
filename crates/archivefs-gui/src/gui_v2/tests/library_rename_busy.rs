@@ -8,8 +8,7 @@ use super::*;
 use crate::rom_organisation_page::scope::{OrganisationScope, ScopedGame};
 use archivefs_core::dat::rom_organisation::OrganisationMode;
 
-const BUSY: &str =
-    "Organise & Export is busy. Rename the selection when the current job has finished.";
+const BUSY: &str = "Rename Games is busy. Rename the selection when the current job has finished.";
 
 /// What Rename selected (`hidden_by_filter: 0`) and Rename all selected
 /// (`hidden_by_filter > 0`) hand to the shared entry point.
