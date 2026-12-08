@@ -24,15 +24,44 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: github/codeql-action/init@v4
+        id: init
         with:
           languages: rust
           build-mode: none
-          queries: ${{ matrix.variant == 'lean' && './.github/codeql/rust-lean.qls' || '' }}
+      # Why the first attempt was invalid: the Action's analyze step runs the extractor's own
+      # statistics/telemetry queries (diagnostics, summary, telemetry: 20 of the 38) whatever suite
+      # `queries:` names, so a suite file can only change what is INTERPRETED. The lean variant
+      # therefore builds the database with skip-queries and runs the lean suite itself.
       - uses: github/codeql-action/analyze@v4
+        if: matrix.variant == 'default'
         with:
           category: /language:rust
           upload: never
-          output: sarif-${{ matrix.variant }}
+          output: sarif-default
+      - uses: github/codeql-action/analyze@v4
+        if: matrix.variant == 'lean'
+        with:
+          skip-queries: true
+          upload: never
+      - name: Lean suite - prove the selection, then analyse
+        if: matrix.variant == 'lean'
+        run: |
+          set -euo pipefail
+          CODEQL="${{ steps.init.outputs.codeql-path }}"
+          DB="$RUNNER_TEMP/codeql_databases/rust"
+          "$CODEQL" resolve queries .github/codeql/rust-lean.qls > "$RUNNER_TEMP/lean-queries.txt"
+          n=$(wc -l < "$RUNNER_TEMP/lean-queries.txt")
+          bad=$(grep -vc '/queries/security/' "$RUNNER_TEMP/lean-queries.txt" || true)
+          echo "lean suite resolves to $n queries, $bad outside queries/security/"
+          if [ "$n" -ne 18 ] || [ "$bad" -ne 0 ]; then
+            echo "::error::lean selection is not the 18 security queries; stopping before the analysis"
+            cat "$RUNNER_TEMP/lean-queries.txt"; exit 1
+          fi
+          mkdir -p sarif-lean
+          time "$CODEQL" database analyze "$DB" .github/codeql/rust-lean.qls \
+            --format=sarif-latest --output=sarif-lean/rust.sarif --sarif-category=/language:rust \
+            --threads=4 --ram=14000 2>&1 | tee "$RUNNER_TEMP/lean-analyze.log"
+          echo "queries loaded: $(grep -c 'Loaded ' "$RUNNER_TEMP/lean-analyze.log")"
       - uses: actions/upload-artifact@v4
         with:
           name: sarif-${{ matrix.variant }}
