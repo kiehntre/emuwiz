@@ -18,6 +18,7 @@ mod browse_play;
 mod card_restore;
 mod cheat_extras_page;
 mod cheat_finder_page;
+mod cheats_centre;
 pub(crate) mod classic_trainers;
 mod collection_reconcile;
 mod collections;
@@ -576,6 +577,7 @@ pub(super) struct App {
     native_workflows: Option<Box<native_workflows::NativeWorkflows>>,
     /// Stage B: the cheats card on Game Details.
     game_cheats: game_cheats::GameCheats,
+    cheats_centre: cheats_centre::CheatsCentre,
     environment: Option<environment::EnvironmentSnapshot>,
     environment_job: Option<u64>,
     /// Setup & Doctor's confirmed create actions and Copy summary.
@@ -740,6 +742,7 @@ impl App {
             finder_leave: None,
             native_workflows: None,
             game_cheats: Default::default(),
+            cheats_centre: Default::default(),
             environment: None,
             environment_job: None,
             setup_actions: Default::default(),
