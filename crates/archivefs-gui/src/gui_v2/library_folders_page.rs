@@ -195,10 +195,8 @@ impl App {
             ui.add_space(page_kit::GAP);
         }
         let mut choice = None;
-        if let Some(index) = page_kit::action_bar(ui, "Add New Folder", &[]) {
-            if index == 0 && !busy {
-                choice = Some(None);
-            }
+        if page_kit::action_bar(ui, "Add New Folder", &[]) == Some(0) && !busy {
+            choice = Some(None);
         }
         ui.add_space(page_kit::GAP);
         page_kit::section_title(ui, "Your folders");
