@@ -466,10 +466,10 @@ impl App {
         // view switch never sit flush against the window edge.
         let page_width = ui.available_width() - theme::SPACE_MD;
 
-        if let Some(route) = super::quick_actions::quick_action_panel(ui) {
+        // One compact row, and only when it fits on a single line.
+        if let Some(route) = super::quick_actions::quick_action_row(ui) {
             self.go(route);
         }
-        ui.add_space(theme::SPACE_SM);
         let sort_in_toolbar = self.browse_play_toolbar(ui);
         self.browse_play_scope_bar(ui);
         // A short window has no room for another row: the same choices are in a
