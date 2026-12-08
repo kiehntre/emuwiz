@@ -137,7 +137,7 @@ impl App {
         };
         let job =
             self.activity
-                .queue_with(label, Route::LibraryFolders, CancelPolicy::NotCancellable);
+                .queue_with(&label, Route::LibraryFolders, CancelPolicy::NotCancellable);
         self.library_folders.job = Some(job);
         self.library_folders.error = None;
         self.send(job, Command::LibraryFolders { action });
@@ -169,6 +169,7 @@ impl App {
         }
         crate::ui::components::page_header_with_icon(
             ui,
+            crate::ui::icons::SOURCES,
             "Your game folders",
             "EmuWiz looks for games in these folders. Add a folder, rescan one, or rescan them all.",
         );
