@@ -418,7 +418,31 @@ pub fn plan_sandbox(
                 "reference-bearing manifests require a separate audited rebase contract",
             ));
         }
-        let source = capture(&member.source, MAX_MEMBER_BYTES)?;
+        // Game media reached through a library link (a file link, or a
+        // followed folder link above it) is copied from the real file the
+        // shared link gate resolves it to. Config and state inputs stay
+        // strict. The emulator only ever sees the scratch copy.
+        let resolved;
+        let member_source = if matches!(
+            member.role,
+            MediaRole::PrimaryMedia | MediaRole::SecondaryMedia
+        ) {
+            match crate::launch::linked_content::linked_real_file(&member.source) {
+                Some(Ok(real)) => {
+                    resolved = real;
+                    resolved.as_path()
+                }
+                Some(Err(_)) => {
+                    return Err(policy(
+                        "linked game file cannot be used (the link is broken or leads somewhere refused)",
+                    ));
+                }
+                None => member.source.as_path(),
+            }
+        } else {
+            member.source.as_path()
+        };
+        let source = capture(member_source, MAX_MEMBER_BYTES)?;
         if plan.members.iter().any(|m| {
             m.source.original_identity.device == source.original_identity.device
                 && m.source.original_identity.inode == source.original_identity.inode
@@ -1116,9 +1140,29 @@ impl PreparedSandbox {
     /// member is attached as a separate scratch argv token, refuses source argv,
     /// sets private cwd/config env and owns cleanup until the watched child exits.
     pub fn spawn(
+        self,
+        command: PreparedProcessCommand,
+    ) -> Result<SandboxedProcess, SafeLaunchSandboxError> {
+        self.spawn_with_environment(command, &[])
+    }
+
+    /// [`Self::spawn`], with `extra` set on the child after the sandbox's own
+    /// environment (an adapter's private `TMPDIR`, a preloaded system
+    /// library). The private `HOME` and `XDG_*` folders cannot be replaced.
+    pub fn spawn_with_environment(
         mut self,
         mut command: PreparedProcessCommand,
+        extra: &[(OsString, OsString)],
     ) -> Result<SandboxedProcess, SafeLaunchSandboxError> {
+        if extra.iter().any(|(key, _)| {
+            ISOLATING_VARIABLES
+                .iter()
+                .any(|isolating| key.as_os_str() == OsStr::new(isolating))
+        }) {
+            return Err(SafeLaunchSandboxError::ConfigIsolationFailed {
+                reason: "the private HOME and XDG folders cannot be replaced",
+            });
+        }
         self.revalidate()?;
         let config = self.config_arguments();
         // The validated scratch config is the only way a config-referenced
@@ -1184,7 +1228,8 @@ impl PreparedSandbox {
             });
         }
         command.working_directory = Some(self.workspace_path().to_owned());
-        let environment = self.environment();
+        let mut environment = self.environment();
+        environment.extend(extra.iter().cloned());
         let inherited_lease = self
             .workspace
             .as_ref()
@@ -1264,6 +1309,16 @@ impl Drop for PreparedSandbox {
         }
     }
 }
+
+/// What [`PreparedSandbox::spawn_with_environment`] never lets an adapter
+/// replace.
+const ISOLATING_VARIABLES: [&str; 5] = [
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanupOutcome {

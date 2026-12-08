@@ -243,6 +243,11 @@ impl EnvSnapshot {
             &mut hasher,
             &crate::launch_readiness_page::atari800::plan_signature(),
         );
+        #[cfg(target_os = "linux")]
+        hash_debug(
+            &mut hasher,
+            &crate::launch_readiness_page::caprice32::plan_signature(),
+        );
         hasher.finish()
     }
 
@@ -522,6 +527,12 @@ pub(super) fn build_input(
             .filter(|_| p == archive.absolute_path)
             .and_then(|system| system.current_for(p))
     };
+    let verified_then_changed = |p: &Path| {
+        job.verified_system
+            .as_ref()
+            .filter(|_| p == archive.absolute_path)
+            .and_then(|system| system.changed_since_verified(p))
+    };
     let cheat_workflow = None;
     let is_arcade_set_directory =
         |p: &Path| archive.archive_kind == "arcade_set_directory" && p == archive.absolute_path;
@@ -543,6 +554,7 @@ pub(super) fn build_input(
             platform_hint: &platform_hint,
             platform_source: &platform_source,
             verified_system: &verified_system,
+            verified_then_changed: &verified_then_changed,
             system_trial: &|_| None,
             // A saved "Remember this launch choice" is the person's lasting
             // answer for this unchanged file, so the list shows it too.
@@ -676,9 +688,7 @@ impl Scheduler {
     ) -> Vec<Job> {
         visible
             .take(MAX_CANDIDATES)
-            .filter(|game| {
-                !game.is_preservation_only() && !self.settled.contains_key(&game.archive.id)
-            })
+            .filter(|game| !game.no_file_launch() && !self.settled.contains_key(&game.archive.id))
             .filter(|game| !is_cached(game))
             .map(Job::for_game)
             .collect()
@@ -859,6 +869,72 @@ mod tests {
             archivefs_core::launch::unverified_media::is_unverified_key(&key),
             "key {key:?}"
         );
+    }
+
+    /// #753 acceptance at 3e641d7c (A-a, C-a): "Set up emulator" on an Atari
+    /// disk with no Atari800 program found or chosen opened Emulator Setup at
+    /// its top. The card to open at is decided from the plan the real
+    /// readiness check builds, not from a hand-made one.
+    #[test]
+    fn set_up_emulator_finds_the_atari800_card_from_the_real_plan() {
+        use crate::launch_readiness_page::LaunchReadinessInput as I;
+        let dir = tempfile::tempdir().unwrap();
+        let job = on_disk(
+            &dir,
+            "Boulder Dash (1984).atr",
+            "Atari 8-bit",
+            &[0u8; 92176],
+        );
+        let mut scanned = env();
+        scanned.retroarch = Some(crate::tests::cheat_discovery(vec![
+            crate::tests::cheat_profile("native-user", true),
+        ]));
+        let (input, _) = build_input(&scanned, &job, &AtomicBool::new(false)).unwrap();
+        let shape = match &input {
+            I::Plan { plan, .. } => format!(
+                "plan for {:?} with {} option(s): {:?}",
+                plan.platform_id,
+                plan.candidates.len(),
+                plan.candidates
+                    .iter()
+                    .map(|c| (
+                        &c.target,
+                        c.blockers.iter().map(|b| b.kind).collect::<Vec<_>>()
+                    ))
+                    .collect::<Vec<_>>()
+            ),
+            _ => "no plan".to_string(),
+        };
+        assert_eq!(
+            crate::gui_v2::launch_readiness_summary::setup_card_for(&input),
+            Some("atari800"),
+            "{shape}"
+        );
+    }
+
+    /// #753 acceptance at 3e641d7c: an Amstrad CPC disk no catalogue knows,
+    /// with no RetroArch core for the system installed (Caprice32 starts
+    /// catalogue-verified disks only). The card said "Try anyway starts it
+    /// once" and the Launch page then listed nothing to try.
+    #[test]
+    fn a_folder_guess_is_not_offered_a_try_nothing_installed_can_give() {
+        use crate::launch_readiness_page::{IdentityUnknownReason as R, LaunchReadinessInput as I};
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = b"NOT A CPC DISK!!".to_vec();
+        bytes.resize(4096, 0);
+        let job = on_disk(&dir, "Changed Disk (Europe).dsk", "Amstrad CPC", &bytes);
+        let reason = |env: &EnvSnapshot| match build_input(env, &job, &AtomicBool::new(false)) {
+            Ok((I::IdentityUnknown(reason), _)) => Some(reason),
+            _ => None,
+        };
+        // RetroArch looked at: it has no Amstrad CPC core.
+        let mut scanned = env();
+        scanned.retroarch = Some(crate::tests::cheat_discovery(vec![
+            crate::tests::cheat_profile("native-user", true),
+        ]));
+        assert_eq!(reason(&scanned), Some(R::FolderOnlyNoRoute("Amstrad CPC")));
+        // Not yet looked at: undecided, the folder question as before.
+        assert_eq!(reason(&env()), Some(R::FolderOnly("Amstrad CPC")));
     }
 
     /// Owner decision 2026-11-10: a ticked "Remember this launch choice"

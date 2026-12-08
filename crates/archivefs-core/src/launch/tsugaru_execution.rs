@@ -68,6 +68,20 @@ fn error(
 fn direct_file(
     path: &Path,
 ) -> Result<(fs::Metadata, CapturedFileIdentity), TsugaruLaunchPreflightError> {
+    // A library link (the file, or a followed folder above it): bound to
+    // the opened target through the shared link gate; the emulator is still
+    // given the row path.
+    if let Some(linked) = crate::launch::linked_content::linked_file_identity(path) {
+        let identity = linked
+            .map_err(|detail| error(TsugaruLaunchPreflightErrorKind::ContentUnavailable, detail))?;
+        let metadata = fs::metadata(path).map_err(|_| {
+            error(
+                TsugaruLaunchPreflightErrorKind::ContentUnavailable,
+                "selected Tsugaru content is unavailable",
+            )
+        })?;
+        return Ok((metadata, identity));
+    }
     let (metadata, identity) = capture_file_identity(path).map_err(|_| {
         error(
             TsugaruLaunchPreflightErrorKind::ContentUnavailable,

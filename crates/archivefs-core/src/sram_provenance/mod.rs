@@ -27,10 +27,16 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod adopt;
 mod capture;
+mod defaults_probe;
 mod inventory;
 mod protocol;
 mod settings_check;
+pub use adopt::{
+    AdoptedSave, AdoptionOffer, adopt_existing_save, adopted_saves, adoption_offers,
+    withdraw_adoption,
+};
 mod store;
 pub(crate) use capture::prepare_attested;
 pub(crate) use capture::{not_observed, observation_supported};
@@ -120,6 +126,10 @@ pub const CHEAT_TRACKING_UNVERIFIED: &str = "Play with cheats: tracking could no
 /// failure; the save is never treated as this game's verified save.
 pub const SAVE_MADE_BEFORE_TRACKING: &str =
     "This game's save was made before EmuWiz tracked it, so this session is not linked to it";
+/// S4 (owner 2026-12-04): a session read this game's own recorded save, but
+/// its records are no longer current. Nothing is lost; the person confirms
+/// the save on the Saves page to track it again.
+pub const SAVE_TRACKING_LAPSED: &str = "This game's save was last tracked with different RetroArch save settings, core or RetroArch version, so this session is not linked to it. Confirm the save on the Saves page to track it again";
 /// The same for a Play with cheats session: said once per game on the Saves
 /// page (dismissable), never as a failure each session. Play, backups and
 /// Restore are unaffected; adopting existing saves is a follow-up.
@@ -214,7 +224,7 @@ pub struct DirectoryIdentity {
     pub device: u64,
     pub inode: u64,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Scope {
     pub configuration: Object,
     pub selected_executable: PathBuf,
@@ -222,10 +232,54 @@ pub struct Scope {
     pub saves: PathBuf,
     pub saves_identity: DirectoryIdentity,
     pub profile: String,
+    /// What the settings file says about everything that decides save
+    /// provenance (`settings_check::effective`), when it can be read with
+    /// certainty. Absent in records made before S4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_settings: Option<String>,
+    /// Only on the scope the Saves page compares records against, which has
+    /// no core of its own: every tracked core installed exactly once in the
+    /// profile (S6). Never recorded.
+    #[serde(skip)]
+    pub also_installed: Vec<PathBuf>,
 }
+/// S4 (owner 2026-12-04): two scopes are the same when everything but the
+/// settings file is equal and the settings file is the same file saying the
+/// same about save provenance. A change to an unrelated setting does not
+/// make another scope. Where either side has no effective value (an older
+/// record, or a file that cannot be read with certainty), only the exact
+/// same file counts.
+///
+/// S6: a record names the one core it was made with. The Saves page's own
+/// scope names every tracked core that is installed, and is the same scope
+/// as a record whose core is one of them.
+impl PartialEq for Scope {
+    fn eq(&self, other: &Self) -> bool {
+        self.selected_executable == other.selected_executable
+            && (self.selected_core == other.selected_core
+                || self.also_installed.contains(&other.selected_core)
+                || other.also_installed.contains(&self.selected_core))
+            && self.saves == other.saves
+            && self.saves_identity == other.saves_identity
+            && self.profile == other.profile
+            && self.configuration.path == other.configuration.path
+            && (self.configuration == other.configuration
+                || (self.effective_settings.is_some()
+                    && self.effective_settings == other.effective_settings))
+    }
+}
+impl Eq for Scope {}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Context {
+    /// The game file, with the SHA-256 of the verified game bytes: the
+    /// file's own, or its one ROM's when the file is a ZIP (`container`).
     pub cartridge: Object,
+    /// S6: when the game is the one ROM inside a ZIP, that ZIP file exactly
+    /// as it was (its own SHA-256). The game's bytes are what RetroArch
+    /// hands the core and what was observed loading; the ZIP is what must
+    /// still be unchanged on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<Object>,
     pub cartridge_identity: crate::game_identity::IdentityEvidence,
     pub executable: Object,
     pub core: Object,
@@ -248,6 +302,43 @@ pub struct SramOrigin {
     /// not change ownership).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub made_with_cheats: bool,
+    /// Set only on what the Saves page is shown for a save the person
+    /// confirmed as this game's (see `adopt`): never an observation, and
+    /// never stored in a session's receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted: Option<Adoption>,
+    /// An observed write that continues a save the person confirmed, with
+    /// that confirmation's id: what was observed starts at the confirmation,
+    /// not before it, and stands only while the confirmation does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues_adopted: Option<String>,
+}
+impl SramOrigin {
+    /// The confirmation this origin is, or rests on.
+    pub(crate) fn confirmation(&self) -> Option<&str> {
+        self.adopted
+            .as_ref()
+            .map(|a| a.id.as_str())
+            .or(self.continues_adopted.as_deref())
+    }
+}
+/// Shown for an observed save whose line goes back to a confirmation the
+/// person has since taken back.
+pub const CONFIRMATION_WITHDRAWN: &str = "This save continues one you confirmed as this game's, and you have since taken that confirmation back. It is not tracked. Confirm it again on the Saves page if it is this game's.";
+/// Whether two contexts are the same in every recorded detail, including
+/// the exact settings file. `==` also accepts a settings file that changed
+/// only in what does not concern saves (S4).
+fn strictly_same(a: &Context, b: &Context) -> bool {
+    a == b && a.scope.configuration == b.scope.configuration
+}
+/// The person's own confirmation that an existing save belongs to a game.
+/// Its earlier history was not observed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Adoption {
+    /// The confirmation's own id (what Undo withdraws).
+    pub id: String,
+    /// When the person confirmed, in seconds since the epoch.
+    pub confirmed_at: i64,
 }
 
 /// What a Play with cheats launch states about itself, so that its observed
@@ -305,6 +396,29 @@ fn check_components(path: &Path) -> Result<(), String> {
 // Walk each component through a retained directory descriptor. A parent path
 // replaced by a link cannot redirect a hash to a different tree.
 fn open_object(path: &Path) -> Result<File, String> {
+    open_object_with(path, false)
+}
+/// The game file, which may itself be a link (owner 2026-12-04: save tracking
+/// through valid links). Every folder on the way is still walked without
+/// following links; only the file's own name may be a link, and it is
+/// followed to read the bytes, which is all tracking is bound to (the game's
+/// content SHA-256). The recorded path stays the link's own path, never its
+/// target: a library row for a link names the link.
+fn game_object(path: &Path) -> Result<(Object, File), String> {
+    object_file(path, open_object_with(path, true)?)
+}
+/// [`current`] for the game file (see [`game_object`]).
+fn current_game(object_expected: &Object) -> Result<(), String> {
+    let (now, _) = game_object(&object_expected.path)?;
+    if &now != object_expected {
+        return Err(format!(
+            "Evidence changed: {}",
+            object_expected.path.display()
+        ));
+    }
+    Ok(())
+}
+fn open_object_with(path: &Path, follow_last: bool) -> Result<File, String> {
     use std::os::{
         fd::{AsRawFd, FromRawFd},
         unix::ffi::OsStrExt,
@@ -323,14 +437,15 @@ fn open_object(path: &Path) -> Result<File, String> {
             return Err("Non-normal evidence path refused".into());
         };
         let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+        let last = i + 1 == parts.len();
         let flags = libc::O_RDONLY
-            | libc::O_NOFOLLOW
             | libc::O_CLOEXEC
             | libc::O_NONBLOCK
-            | if i + 1 < parts.len() {
-                libc::O_DIRECTORY
-            } else {
+            | if last { 0 } else { libc::O_DIRECTORY }
+            | if last && follow_last {
                 0
+            } else {
+                libc::O_NOFOLLOW
             };
         let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
@@ -410,6 +525,138 @@ fn object_file(path: &Path, mut file: File) -> Result<(Object, File), String> {
         file,
     ))
 }
+/// Saves EmuWiz itself put back at a path, from the restore receipts the
+/// Saves page, the save editor and pre-cheat restores keep: the bytes a
+/// Restore published there, and the bytes its Undo puts back (the backup
+/// taken of them first). Owner 2026-12-05: identical contents alone never
+/// establish save ownership; only such a record does.
+#[derive(Debug, Default)]
+pub(super) struct PutBack(std::collections::BTreeSet<(PathBuf, String)>);
+impl PutBack {
+    /// From EmuWiz's own restore receipts. None in unit tests, which never
+    /// read the person's data folder.
+    pub(super) fn recorded() -> Self {
+        if cfg!(test) {
+            return Self::default();
+        }
+        crate::save_snapshots::default_single_file_restore_roots()
+            .map(|(backups, receipts)| {
+                Self::from_receipts(&crate::save_snapshots::list_single_file_restore_receipts(
+                    &receipts, &backups,
+                ))
+            })
+            .unwrap_or_default()
+    }
+    /// Only the newest restore at each path counts (an older one was
+    /// replaced): while it stands, the bytes it published; once an Undo of
+    /// it started, only the bytes the Undo puts back (review of #780, C2).
+    pub(super) fn from_receipts(receipts: &[crate::save_snapshots::SaveRestoreReceipt]) -> Self {
+        let mut newest: std::collections::BTreeMap<
+            &Path,
+            &crate::save_snapshots::SaveRestoreReceipt,
+        > = std::collections::BTreeMap::new();
+        for receipt in receipts {
+            let path = receipt.target_binding.target_path.as_path();
+            let later = |kept: &crate::save_snapshots::SaveRestoreReceipt| {
+                (receipt.applied_unix_seconds, &receipt.receipt_path)
+                    > (kept.applied_unix_seconds, &kept.receipt_path)
+            };
+            if newest.get(path).is_none_or(|kept| later(kept)) {
+                newest.insert(path, receipt);
+            }
+        }
+        let mut put = std::collections::BTreeSet::new();
+        for (path, receipt) in newest {
+            let bytes = if crate::save_snapshots::single_file_restore_undone(receipt) {
+                receipt
+                    .pre_restore_target_sha256
+                    .clone()
+                    .filter(|_| !receipt.target_was_missing)
+            } else {
+                Some(receipt.post_restore_actual_sha256.clone())
+            };
+            if let Some(bytes) = bytes {
+                put.insert((path.to_path_buf(), bytes));
+            }
+        }
+        Self(put)
+    }
+    #[cfg(test)]
+    pub(super) fn of(path: &Path, sha256: &str) -> Self {
+        Self([(path.to_path_buf(), sha256.to_string())].into())
+    }
+    fn names(&self, path: &Path, sha256: &str) -> bool {
+        self.0.contains(&(path.to_path_buf(), sha256.to_string()))
+    }
+}
+
+/// For the restore engine's own test with real receipts: whether these
+/// receipts let save tracking trust `sha256` at `path`.
+#[cfg(test)]
+pub(crate) fn restore_put_back(
+    receipts: &[crate::save_snapshots::SaveRestoreReceipt],
+    path: &Path,
+    sha256: &str,
+) -> bool {
+    PutBack::from_receipts(receipts).names(path, sha256)
+}
+
+/// The core file a RetroArch core path really is. A core installed under
+/// another core's name as a link (on the test machine `nestopia_libretro.so`
+/// links to `mesen_libretro.so`) is tracked as the file it points to: that
+/// file's bytes are what RetroArch runs (owner 2026-12-06: recognise Mesen
+/// by its actual identity). Must end at a regular file.
+pub(super) fn real_core(path: &Path) -> Result<PathBuf, String> {
+    let real = fs::canonicalize(path).map_err(|e| format!("Core unavailable: {e}"))?;
+    if !fs::metadata(&real).is_ok_and(|m| m.is_file()) || real.to_str().is_none() {
+        return Err("The selected core is not a regular file with a usable name".into());
+    }
+    Ok(real)
+}
+
+/// The core's identity for [`capture::TRACKED`]: its real file's name
+/// without `_libretro.so` (a file not named like a core keeps its whole
+/// name, so it matches no row); the launch's own name only when the real
+/// file cannot be found at all.
+pub(super) fn core_identity(library: &Path, launch_stem: &str) -> String {
+    match real_core(library) {
+        Ok(real) => {
+            let name = real
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            name.strip_suffix("_libretro.so")
+                .unwrap_or(name)
+                .to_string()
+        }
+        Err(_) => launch_stem.to_string(),
+    }
+}
+
+/// A recorded save as it applies to the file now: unchanged, or exactly the
+/// recorded bytes again in a new file where an EmuWiz Restore or Undo
+/// record proves they were put back at that path ([`PutBack`]). Restore and
+/// Undo write a new file (new inode and times); without this the save left
+/// tracking (C2 acceptance 2026-12-05). Different bytes, bytes no restore
+/// record names there, a hard link or anything but a plain file are not
+/// the recorded save.
+pub(super) fn as_now(object_expected: &Object, put_back: &PutBack) -> Result<Object, String> {
+    match current(object_expected) {
+        Ok(()) => Ok(object_expected.clone()),
+        Err(changed) => match object(&object_expected.path) {
+            Ok((now, _))
+                if now.sha256 == object_expected.sha256
+                    && now.stamp.size == object_expected.stamp.size
+                    && now.stamp.links == 1
+                    && now.stamp.mode & libc::S_IFMT == libc::S_IFREG
+                    && put_back.names(&now.path, &now.sha256) =>
+            {
+                Ok(now)
+            }
+            _ => Err(changed),
+        },
+    }
+}
 fn current(object_expected: &Object) -> Result<(), String> {
     let (now, _) = object(&object_expected.path)?;
     if &now != object_expected {
@@ -419,6 +666,12 @@ fn current(object_expected: &Object) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+impl Context {
+    /// The file on disk that must still be exactly as recorded.
+    fn game_file(&self) -> &Object {
+        self.container.as_ref().unwrap_or(&self.cartridge)
+    }
 }
 fn catalogue_root() -> Result<PathBuf, String> {
     crate::app_dirs::data_dir()
@@ -434,6 +687,57 @@ pub(crate) fn discover_save_root(
     use crate::emulator_environment::retroarch::DiscoveryEnvironment;
     discover_save_root_in(&DiscoveryEnvironment::from_process_environment(), profile)
 }
+/// The folder RetroArch keeps `core_stem`'s battery saves in for the
+/// selected profile: its explicit save folder, or the core's own folder in it
+/// when "sort saves by core" is on. Reads two settings by name and the
+/// core's `.info`; writes nothing. Refuses when saves are kept beside the
+/// game, where the folder depends on the game.
+pub fn discover_core_save_folder(
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+    core_stem: &str,
+) -> Result<PathBuf, String> {
+    use crate::emulator_environment::retroarch::{CoreInfoFinding, DiscoveryEnvironment};
+    let env = DiscoveryEnvironment::from_process_environment();
+    let p = selected_profile(&env, profile)?;
+    let saves = explicit_saves(&p)?;
+    let settings = (!p.config_file.path.lossy)
+        .then(|| fs::read(&p.config_file.path.display).ok())
+        .flatten()
+        .filter(|bytes| bytes.len() <= 4 * 1024 * 1024)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    if setting_is_true(&settings, "savefiles_in_content_dir") {
+        return Err("RetroArch keeps saves beside each game".into());
+    }
+    let folder = if setting_is_true(&settings, "sort_savefiles_enable") {
+        let core_name = p
+            .cores
+            .iter()
+            .find(|core| core.core_stem == core_stem)
+            .and_then(|core| match &core.info {
+                CoreInfoFinding::Found { core_name, .. } => core_name.clone(),
+                _ => None,
+            })
+            .filter(|name| !name.is_empty() && !name.contains('/') && name != "." && name != "..")
+            .ok_or("the core's name is not known, so its save folder is not either")?;
+        saves.join(core_name)
+    } else {
+        saves
+    };
+    open_directory(&folder, false)?;
+    check_components(&folder)?;
+    Ok(folder)
+}
+
+/// Whether `key` is set to true in RetroArch settings text (last one wins).
+fn setting_is_true(settings: &str, key: &str) -> bool {
+    settings
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .rfind(|(name, _)| name.trim() == key)
+        .is_some_and(|(_, value)| value.trim().trim_matches('"') == "true")
+}
+
 fn discover_save_root_in(
     env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
     profile: crate::emulator_environment::retroarch::ProfileRef,
@@ -470,16 +774,64 @@ fn explicit_saves(
         .ok_or_else(|| "Explicit RetroArch save directory is unavailable".into())
 }
 /// Everything SRAM observation is bound to: the save folder, the settings
-/// file, exactly one native executable and exactly one Gambatte core.
+/// file, exactly one native executable and, for a launch, exactly one core
+/// of the launch's own kind (`core`). Without `core` (the Saves page) it has
+/// no core of its own and names every tracked core installed exactly once.
+/// `measure`: whether the selected installation's own settings values
+/// (`defaults_probe`) may be measured now if none are sealed yet. A launch
+/// measures; the Saves page and the end of a session read only what is
+/// sealed. Also returns those values, if known.
 fn discover_scope(
     profile: crate::emulator_environment::retroarch::ProfileRef,
-) -> Result<Scope, String> {
+    core: Option<&str>,
+    measure: bool,
+) -> Result<(Scope, Option<settings_check::Defaults>), String> {
     use crate::emulator_environment::retroarch::DiscoveryEnvironment;
-    discover_scope_in(&DiscoveryEnvironment::from_process_environment(), profile)
+    let mut found = None;
+    let scope = discover_scope_in(
+        &DiscoveryEnvironment::from_process_environment(),
+        profile,
+        core,
+        |executable| {
+            found = native_defaults(executable, measure);
+            found.clone()
+        },
+    )?;
+    Ok((scope, found))
 }
+/// The sealed (or, with `measure`, newly measured) own settings values of
+/// the native RetroArch program at `executable`, with its folder defaults
+/// placed where this launch's RetroArch keeps its own folder
+/// (`XDG_CONFIG_HOME`, when that is set).
+fn native_defaults(executable: &Path, measure: bool) -> Option<settings_check::Defaults> {
+    let (program, _) = object(executable).ok()?;
+    let store = store::Store::open(&catalogue_root().ok()?, measure).ok()?;
+    let installation = defaults_probe::Installation::Native { executable };
+    let defaults = defaults_probe::installation_defaults(
+        &store,
+        &defaults_probe::native_installation(&program.sha256),
+        measure.then_some(&installation),
+    )?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    Some(
+        match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            None => defaults,
+            Some(config) if home.is_some_and(|home| Path::new(&config) == home.join(".config")) => {
+                defaults
+            }
+            // RetroArch keeps its folder, and so every default folder,
+            // under XDG_CONFIG_HOME when that is set.
+            Some(config) => defaults.in_config_folder(&Path::new(&config).join("retroarch")),
+        },
+    )
+}
+/// `defaults` gives the selected installation's own settings values for its
+/// program path, if known.
 fn discover_scope_in(
     env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
     profile: crate::emulator_environment::retroarch::ProfileRef,
+    core: Option<&str>,
+    defaults: impl FnOnce(&Path) -> Option<settings_check::Defaults>,
 ) -> Result<Scope, String> {
     let p = selected_profile(env, profile)?;
     let configuration = &p.config_file.path;
@@ -492,21 +844,49 @@ fn discover_scope_in(
     let [exe] = p.evidence.executables.as_slice() else {
         return Err("Selected native executable is unavailable or ambiguous".into());
     };
-    let cores: Vec<_> = p
-        .cores
-        .iter()
-        .filter(|c| c.core_stem == "gambatte")
-        .collect();
-    let [core] = cores.as_slice() else {
-        return Err("Selected Gambatte core is unavailable or ambiguous".into());
+    // Exactly one installed core of a kind, with a path that can be named,
+    // as the file it really is (see [`real_core`]).
+    let only = |stem: &str| -> Option<PathBuf> {
+        let mut found = p.cores.iter().filter(|c| c.core_stem == stem);
+        match (found.next(), found.next()) {
+            (Some(core), None) if !core.full_path.lossy => {
+                real_core(Path::new(&core.full_path.display)).ok()
+            }
+            _ => None,
+        }
     };
-    if exe.lossy || core.full_path.lossy {
+    if exe.lossy {
         return Err("Lossy selected installation path refused".into());
     }
+    let (selected_core, also_installed) = match core {
+        Some(stem) => (
+            only(stem).ok_or("Selected RetroArch core is unavailable or ambiguous")?,
+            Vec::new(),
+        ),
+        None => (
+            PathBuf::new(),
+            capture::TRACKED
+                .iter()
+                .filter_map(|(stem, _)| only(stem))
+                .collect(),
+        ),
+    };
+    let (configuration_object, configuration_file) = object(Path::new(&configuration.display))?;
+    let defaults = defaults(Path::new(&exe.display));
+    // RetroArch reads `~/` against the HOME it is started with: this one.
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute());
+    let effective_settings = capture::read_up_to(&configuration_file, MAX_FILE)
+        .ok()
+        .filter(|bytes| sha(bytes) == configuration_object.sha256)
+        .and_then(|bytes| settings_check::effective(&bytes, home.as_deref(), defaults.as_ref()));
     let scope = Scope {
         selected_executable: exe.display.clone().into(),
-        selected_core: core.full_path.display.clone().into(),
-        configuration: object(Path::new(&configuration.display))?.0,
+        selected_core,
+        also_installed,
+        configuration: configuration_object.clone(),
+        effective_settings,
         saves: save_path,
         saves_identity: DirectoryIdentity {
             device: stamp.device,

@@ -160,7 +160,9 @@ impl SnapshotHistoryEntry {
 }
 
 /// Snapshots of exactly `location.path` recorded for exactly `game_identity`,
-/// newest first, each re-verified and compared with the live save.
+/// newest first, each re-verified and compared with the live save. An empty
+/// `game_identity` means snapshots that record no identity (a save listed
+/// only by its file name), never snapshots recorded for some game.
 pub fn history_for_location(
     listing: &SnapshotListing,
     location: &SaveLocation,
@@ -171,7 +173,7 @@ pub fn history_for_location(
         .iter()
         .filter(|snapshot| {
             snapshot.manifest.original_save_path == location.path
-                && snapshot.manifest.game_identity.as_deref() == Some(game_identity)
+                && snapshot.manifest.game_identity.as_deref().unwrap_or("") == game_identity
         })
         .map(|snapshot| {
             let integrity = match verify_snapshot(snapshot) {
@@ -224,7 +226,7 @@ pub fn history_for_location(
 }
 
 /// Emulators whose closure can be established by an existing, reviewed
-/// process observer: PCSX2 and RetroArch
+/// process observer: PCSX2, RetroArch and FS-UAE
 /// ([`ProcScanQuiescence`]: emulator executables plus open descriptors on the
 /// save). Other emulators always report `Unknown`, so snapshot creation is
 /// refused for them; neither names alone nor the absence of an EmuWiz-tracked
@@ -232,7 +234,10 @@ pub fn history_for_location(
 pub fn snapshot_closure_supported(emulator: StateEmulator) -> bool {
     matches!(
         emulator,
-        StateEmulator::Pcsx2 | StateEmulator::RetroArch | StateEmulator::Snes9x
+        StateEmulator::Pcsx2
+            | StateEmulator::RetroArch
+            | StateEmulator::FsUae
+            | StateEmulator::Snes9x
     )
 }
 
@@ -251,6 +256,13 @@ pub fn closure_binding(emulator: StateEmulator, save_path: &Path) -> DirectorySa
             profile: save_path.to_string_lossy().into_owned(),
             artifact_type: SaveArtifactType::Sram,
         }
+    } else if emulator == StateEmulator::FsUae {
+        DirectorySaveBinding {
+            game: ResolvedSaveGame::Unique("save state".to_string()),
+            emulator: "fs-uae".to_string(),
+            profile: save_path.to_string_lossy().into_owned(),
+            artifact_type: SaveArtifactType::SaveState,
+        }
     } else {
         ps2_card_binding(save_path, "save snapshot")
     }
@@ -267,6 +279,34 @@ pub fn restore_quiescence(
         return SaveQuiescenceRequirement::Unknown;
     }
     match observe_card_now(observer, &closure_binding(emulator, save_path), save_path) {
+        EmulatorQuiescence::Closed => SaveQuiescenceRequirement::ConfirmedClosed,
+        EmulatorQuiescence::Running => SaveQuiescenceRequirement::Running,
+        EmulatorQuiescence::CardInUse => SaveQuiescenceRequirement::InUse,
+        EmulatorQuiescence::Unknown => SaveQuiescenceRequirement::Unknown,
+    }
+}
+
+/// [`restore_quiescence`] for a restore that may create `save_path` (#774
+/// carry-over): when the save itself is absent, closure is proved by the
+/// provider's strict missing-save scan
+/// ([`QuiescenceProvider::observe_missing_target`], `Unknown` unless the
+/// provider can prove it), as the guarded restore itself does.
+pub fn restore_quiescence_creating(
+    emulator: StateEmulator,
+    save_path: &Path,
+    observer: &dyn QuiescenceProvider,
+) -> SaveQuiescenceRequirement {
+    let missing = matches!(
+        std::fs::symlink_metadata(save_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    if !missing {
+        return restore_quiescence(emulator, save_path, observer);
+    }
+    if !snapshot_closure_supported(emulator) {
+        return SaveQuiescenceRequirement::Unknown;
+    }
+    match observer.observe_missing_target(&closure_binding(emulator, save_path)) {
         EmulatorQuiescence::Closed => SaveQuiescenceRequirement::ConfirmedClosed,
         EmulatorQuiescence::Running => SaveQuiescenceRequirement::Running,
         EmulatorQuiescence::CardInUse => SaveQuiescenceRequirement::InUse,

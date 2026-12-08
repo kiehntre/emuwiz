@@ -2465,3 +2465,89 @@ impl FinderSession {
         }
     }
 }
+
+/// The workshop's view of a RetroArch session: every method is the session's
+/// own method of the same meaning, unchanged.
+impl crate::cheat_finder::work_session::WorkSession for FinderSession {
+    fn memory(&mut self) -> &mut dyn archivefs_memscan::MemoryBackend {
+        FinderSession::backend(self)
+    }
+
+    fn running_identity(&self) -> Option<String> {
+        FinderSession::core_identity(self).ok().map(|c| {
+            c.core_sha256()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        })
+    }
+
+    fn write_binding(&mut self, finder_session: &str, profile_id: &str) -> Result<(), String> {
+        FinderSession::write_binding(self, finder_session, profile_id)
+    }
+
+    fn write_once(
+        &mut self,
+        request: &WriteRequest,
+        state: SessionState,
+        byte_order: Option<Order>,
+        active: &[ActiveEntry],
+        pause_confirmed: bool,
+        timeout: Duration,
+    ) -> WriteOutcome {
+        FinderSession::write_once(
+            self,
+            request,
+            state,
+            byte_order,
+            active,
+            pause_confirmed,
+            timeout,
+        )
+    }
+
+    fn needs_first_write(&self) -> bool {
+        FinderSession::needs_first_write(self)
+    }
+
+    fn hold(&mut self, address: u32, value: Value) -> Result<(), Refusal> {
+        FinderSession::hold(self, address, value)
+    }
+
+    fn release(&mut self, address: u32) -> Option<Held> {
+        FinderSession::release(self, address)
+    }
+
+    fn release_all(&mut self) -> usize {
+        FinderSession::release_all(self)
+    }
+
+    fn freeze_tick(
+        &mut self,
+        timeout: Duration,
+        byte_order: Option<Order>,
+    ) -> Vec<(Held, WriteOutcome)> {
+        FinderSession::freeze_tick(self, timeout, byte_order)
+    }
+
+    fn save_state(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<crate::cheat_finder::state_op::SlotFile, crate::cheat_finder::state_op::StateFailure>
+    {
+        FinderSession::save_state(self, timeout)
+    }
+
+    fn load_state(
+        &mut self,
+        set: &[(u32, u8)],
+        retry: bool,
+        timeout: Duration,
+    ) -> Result<(), crate::cheat_finder::state_op::StateFailure> {
+        FinderSession::load_state(self, set, retry, timeout)
+    }
+
+    fn close_writes(&mut self, reason: &str) {
+        FinderSession::close_writes(self, reason);
+    }
+}

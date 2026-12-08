@@ -21,6 +21,7 @@
 //! `main.rs`, so Part 2 does not need to move it.
 
 pub(crate) mod amiga_adf;
+pub(crate) mod amstrad_cpc;
 pub(crate) mod answers;
 pub(crate) mod archive_member;
 pub(crate) mod azahar_homebrew;
@@ -31,8 +32,10 @@ pub(crate) mod dosbox_folder;
 pub(crate) mod firmware_answers;
 pub(crate) mod flycast_gdi;
 pub(crate) mod hatari;
+pub(crate) mod hatari_dat;
 pub(crate) mod media_checks;
 pub(crate) mod mesen;
+pub(crate) mod native_program;
 pub(crate) mod prepared_media;
 pub(crate) mod profile_resolution;
 pub(crate) mod readiness_input;
@@ -56,7 +59,11 @@ pub(crate) fn catalogued_content_shape_ok(
     matches!(
         media_checks::facts(path),
         media_checks::Checked::Known(Some(facts)) if facts.is_file
-            || (kind == archivefs_core::ArchiveKind::ArcadeSetDirectory && facts.is_dir)
+            || (matches!(
+                kind,
+                archivefs_core::ArchiveKind::ArcadeSetDirectory
+                    | archivefs_core::ArchiveKind::GameDirectory
+            ) && facts.is_dir)
     )
 }
 

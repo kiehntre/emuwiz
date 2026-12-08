@@ -74,6 +74,21 @@ fn error(
     }
 }
 
+/// The game file: bound through the shared link gate when the row involves a
+/// library link (the emulator is still given the row path), otherwise the
+/// strict check. Only the game file goes through here.
+fn linked_or(
+    path: &Path,
+    strict: fn(&Path) -> Result<CapturedFileIdentity, FsUaeLaunchPreflightError>,
+) -> Result<CapturedFileIdentity, FsUaeLaunchPreflightError> {
+    match crate::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => {
+            linked.map_err(|detail| error(FsUaeLaunchPreflightErrorKind::ContentIsSymlink, detail))
+        }
+        None => strict(path),
+    }
+}
+
 fn file_identity(path: &Path) -> Result<CapturedFileIdentity, FsUaeLaunchPreflightError> {
     let metadata = fs::symlink_metadata(path).map_err(|e| {
         error(
@@ -120,7 +135,7 @@ pub fn preflight_fsuae_launch(
             "selected media path must be absolute",
         ));
     }
-    let current_content = file_identity(&request.selected_content_path)?;
+    let current_content = linked_or(&request.selected_content_path, file_identity)?;
     if current_content != request.content_identity {
         return Err(error(
             FsUaeLaunchPreflightErrorKind::ContentChanged,
@@ -280,17 +295,42 @@ pub fn preflight_fsuae_launch(
         ));
     }
     let command: FsUaeCommand = plan.command.expect("unblocked plan has a command");
-    if file_identity(&request.selected_content_path)? != request.content_identity {
+    if linked_or(&request.selected_content_path, file_identity)? != request.content_identity {
         return Err(error(
             FsUaeLaunchPreflightErrorKind::ContentChanged,
             "selected media changed immediately before spawn",
         ));
     }
+    let mut arguments = command.arguments;
+    // APOLLO picture style: options after the configuration argument
+    // override it for this run only; the person's FS-UAE file is untouched.
+    arguments.extend(apollo_display_arguments(
+        &request.expected_platform_id,
+        &request.expected_game_key,
+        &command.executable,
+    ));
     Ok(PreparedProcessCommand {
         executable: command.executable,
-        arguments: command.arguments,
+        arguments,
         working_directory: command.working_directory,
     })
+}
+
+/// The remembered APOLLO picture style for this game, if any. Unit tests
+/// never read the person's settings file.
+pub(crate) fn apollo_display_arguments(
+    platform_id: &str,
+    game_key: &str,
+    executable: &Path,
+) -> Vec<std::ffi::OsString> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    crate::apollo::fsuae::fsuae_default_launch_display_arguments(
+        platform_id,
+        Some(game_key).filter(|key| !key.is_empty()),
+        executable,
+    )
 }
 
 pub fn spawn_fsuae(command: &PreparedProcessCommand) -> std::io::Result<WatchedProcess> {

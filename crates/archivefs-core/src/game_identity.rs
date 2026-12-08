@@ -304,6 +304,13 @@ pub enum IdentityKind {
     ThreeDsEncryption,
     ThreeDsClassification,
     ThreeDsPartition,
+    /// An exact whole-file SHA-256/SHA-1/MD5 match in a current, complete
+    /// TOSEC catalogue of exactly this platform's system that also proves a
+    /// single-medium release (`crate::dat::tosec_disk_identity`). The value
+    /// is the platform-scoped hash key (for example `tosec-st-sha1:<hex>`),
+    /// never a filename or title. Produced only by
+    /// [`GameIdentityReport::apply_tosec_disk_identity`].
+    TosecWholeFileMatch,
 }
 
 impl fmt::Display for IdentityKind {
@@ -350,6 +357,7 @@ impl fmt::Display for IdentityKind {
             Self::ThreeDsEncryption => "Nintendo 3DS encryption state",
             Self::ThreeDsClassification => "Nintendo 3DS title classification",
             Self::ThreeDsPartition => "Nintendo 3DS partition metadata",
+            Self::TosecWholeFileMatch => "TOSEC whole-file match",
         };
         f.write_str(value)
     }
@@ -415,6 +423,10 @@ pub enum IdentityPlatform {
     AtariLynx,
     AtariJaguar,
     AtariST,
+    /// Amstrad CPC disks and tapes. No structural identity exists for this
+    /// platform; a resolved identity comes only from an exact TOSEC
+    /// whole-file match ([`IdentityKind::TosecWholeFileMatch`]).
+    AmstradCpc,
     Arcade,
     Enterprise,
     Other,
@@ -523,6 +535,10 @@ impl IdentityPlatform {
             }
             "atari st" | "atarist" | "atari ste" | "atariste" | "atari tt" | "atarittu"
             | "atari falcon" | "atarifalcon" => Self::AtariST,
+            "amstrad cpc" | "amstradcpc" | "amstrad" | "cpc" | "amstrad cpc 464"
+            | "amstrad cpc 6128" | "amstradcpc464" | "amstradcpc6128" | "cpc464" | "cpc6128" => {
+                Self::AmstradCpc
+            }
             "arcade" | "mame" | "mame arcade" => Self::Arcade,
             "enterprise" | "enterprise 64" | "enterprise64" | "ep64" | "enterprise 128"
             | "enterprise128" | "ep128" => Self::Enterprise,
@@ -579,6 +595,7 @@ impl IdentityPlatform {
             Self::AtariLynx => "Atari Lynx",
             Self::AtariJaguar => "Atari Jaguar",
             Self::AtariST => "Atari ST",
+            Self::AmstradCpc => "Amstrad CPC",
             Self::Arcade => "Arcade",
             Self::Enterprise => "Enterprise 64/128",
             Self::Other => "Unsupported platform",
@@ -739,6 +756,48 @@ mod path_bytes_serde {
 }
 
 impl GameIdentityReport {
+    /// Records a DAT-verified Atari ST / Amstrad CPC identity on this report.
+    /// The only producer of [`IdentityKind::TosecWholeFileMatch`]: the value is
+    /// the identity's platform-scoped hash key, never a filename or title.
+    /// Refused (returns `false`, report unchanged) when the identity belongs
+    /// to another path or the report already names another platform.
+    pub fn apply_tosec_disk_identity(
+        &mut self,
+        path: &Path,
+        identity: &crate::dat::tosec_disk_identity::TosecDiskLaunchIdentity,
+    ) -> bool {
+        let platform = identity.platform.identity_platform();
+        if self.archive_path != path
+            || !(self.platform == platform || self.platform == IdentityPlatform::Other)
+        {
+            return false;
+        }
+        self.platform = platform;
+        self.evidence
+            .retain(|evidence| evidence.kind != IdentityKind::TosecWholeFileMatch);
+        self.evidence.push(IdentityEvidence {
+            kind: IdentityKind::TosecWholeFileMatch,
+            status: IdentityStatus::Verified,
+            value: Some(identity.game_key.clone()),
+            confidence: IdentityConfidence::ExactBytes,
+            provenance: IdentityProvenance {
+                archive_path: self.archive_path.clone(),
+                member_path: None,
+                member_index: None,
+                method: format!(
+                    "exact {} whole-file match in TOSEC catalogue {} ({})",
+                    identity.matched_algorithm, identity.source_id, identity.source_revision
+                ),
+            },
+            diagnostic: format!(
+                "TOSEC entry \"{}\" (display only): {}",
+                identity.entry_name,
+                identity.standalone.describe()
+            ),
+        });
+        true
+    }
+
     pub fn verified_value(&self, kind: IdentityKind) -> Option<&str> {
         self.evidence.iter().find_map(|evidence| {
             (evidence.kind == kind && evidence.status == IdentityStatus::Verified)
@@ -1245,6 +1304,14 @@ fn inspect_game_identity_with_platform_trust_and_budget(
         return report;
     }
 
+    // An Xbox 360 Arcade / Games on Demand title: its content folder (named
+    // by title ID) or the package file inside it. The title ID comes from
+    // the package's own header through the shared recogniser, never from a
+    // folder or file name.
+    if platform == IdentityPlatform::Xbox360 && inspect_xbox360_content_identity(&mut report) {
+        return report;
+    }
+
     if platform == IdentityPlatform::PlayStation4
         && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
     {
@@ -1327,6 +1394,9 @@ fn inspect_game_identity_with_platform_trust_and_budget(
             inspect_pbp(&mut report, trusted)
         }
         "xex" if platform == IdentityPlatform::Xbox360 => inspect_direct_xex(&mut report, trusted),
+        "iso" if platform == IdentityPlatform::Xbox360 => {
+            inspect_direct_xbox360_disc(&mut report, trusted);
+        }
         "zip" if platform == IdentityPlatform::Xbox360 => inspect_zip_xex(&mut report, trusted),
         "xbe" if platform == IdentityPlatform::Xbox => inspect_direct_xbe(&mut report, trusted),
         "zip" if platform == IdentityPlatform::Xbox => inspect_zip_xbe(&mut report, trusted),
@@ -3474,6 +3544,167 @@ fn inspect_zip_xbe(report: &mut GameIdentityReport, trusted: &TrustedRoots) {
     inspect_xbe_header(report, &mut source, Some(member_path), Some(index));
 }
 
+/// Upper bound on what is read of a disc's `default.xex`: its header and
+/// optional-header data, never the program.
+const XBOX360_DISC_XEX_PREFIX_BYTES: usize = 1024 * 1024;
+
+/// Xbox 360 identity from a whole disc image (`.iso`): locates
+/// `/default.xex` in the disc's XDVDFS filesystem with the same bounded,
+/// file-backed reader the original-Xbox path uses (it already tries the XGD
+/// offsets), then reuses [`inspect_xex_header`] unchanged on a bounded
+/// prefix. Nothing is extracted and the file name is never consulted.
+fn inspect_direct_xbox360_disc(report: &mut GameIdentityReport, trusted: &TrustedRoots) {
+    let mut file = match open_read_only_regular(&report.archive_path, trusted) {
+        Ok(file) => file,
+        Err(message) => {
+            add_unavailable(report, IdentityStatus::Invalid, &message);
+            return;
+        }
+    };
+    report.metadata_paths_inspected += 1;
+    let entry = match crate::xdvdfs_traversal::find_path_in_disc_image(&mut file, "default.xex") {
+        Ok(Some(entry)) if !entry.is_directory => entry,
+        Ok(_) => {
+            add_unavailable(
+                report,
+                IdentityStatus::Missing,
+                "no default.xex file was found at the Xbox 360 disc image root",
+            );
+            return;
+        }
+        Err(error) => {
+            add_unavailable(
+                report,
+                IdentityStatus::Invalid,
+                &format!("XDVDFS traversal failed: {error}"),
+            );
+            return;
+        }
+    };
+    // Only now is this known to be an Xbox 360 disc image: a foreign image
+    // that merely carries the `.iso` name stays `Unsupported`.
+    report.format = IdentityImageFormat::XboxDiscImage;
+    let prefix = match crate::xdvdfs_traversal::read_file_prefix_in_disc_image(
+        &mut file,
+        "default.xex",
+        XBOX360_DISC_XEX_PREFIX_BYTES,
+    ) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            add_unavailable(
+                report,
+                IdentityStatus::Invalid,
+                "default.xex could not be read after being located",
+            );
+            return;
+        }
+        Err(error) => {
+            add_unavailable(
+                report,
+                IdentityStatus::Invalid,
+                &format!("XDVDFS traversal failed: {error}"),
+            );
+            return;
+        }
+    };
+    report.bytes_read = prefix.len() as u64;
+    let declared_len = u64::from(entry.size);
+    let mut source = SliceSource {
+        data: &prefix,
+        declared_len,
+        truncated: declared_len > prefix.len() as u64,
+    };
+    inspect_xex_header(report, &mut source, None, None);
+}
+
+/// Identity of an Xbox 360 Arcade / Games on Demand title from its content
+/// package. `report.archive_path` is either the content folder (named by
+/// title ID) or the package file inside it; both go through
+/// [`crate::recognise_xbox360_content_folder`], which reads the package's
+/// own header and verifies the title ID and content type there. Returns
+/// `false` when the path is neither, so other formats are tried.
+fn inspect_xbox360_content_identity(report: &mut GameIdentityReport) -> bool {
+    let path = report.archive_path.clone();
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    let folder = if metadata.is_dir() {
+        path.clone()
+    } else if metadata.is_file() && path.extension().is_none() {
+        match path.parent().and_then(Path::parent) {
+            Some(folder) => folder.to_path_buf(),
+            None => return false,
+        }
+    } else {
+        return false;
+    };
+    // The recogniser's contract is a REAL folder, after the link gate: the
+    // library reading hands this function the resolved real path. In the
+    // strict reading a path that runs through a link, or a place reading
+    // is refused, has no header read at all (as for a PS3 or PS4 folder).
+    if !path_has_no_link_component(&folder) || crate::scan_links::read_refused(&folder).is_some() {
+        if metadata.is_dir() {
+            add_unavailable(
+                report,
+                IdentityStatus::Invalid,
+                "Xbox 360 content folder is reached through a link or lies where reading is refused",
+            );
+            return true;
+        }
+        return false;
+    }
+    let recognised = crate::recognise_xbox360_content_folder(&folder)
+        .filter(|(_, package)| metadata.is_dir() || *package == path);
+    report.metadata_paths_inspected += 1;
+    match recognised {
+        Some((game, _)) => {
+            push_with_source(
+                report,
+                IdentityKind::XexTitleId,
+                IdentityStatus::Verified,
+                Some(game.title_id.to_ascii_uppercase()),
+                IdentityConfidence::ExactBytes,
+                None,
+                None,
+                "Xbox 360 content package header (title_id)",
+                "verified directly from the content package's own header",
+            );
+            report.complete = true;
+            true
+        }
+        // A folder that is not a verified content folder: say so. A plain
+        // file without the header is left to the ordinary handling.
+        None if metadata.is_dir() => {
+            add_unavailable(
+                report,
+                IdentityStatus::Missing,
+                "no verified Xbox 360 content package was found in this folder",
+            );
+            true
+        }
+        None => false,
+    }
+}
+
+/// An absolute, normal path none of whose components is a symbolic link.
+fn path_has_no_link_component(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return false;
+    }
+    let mut prefix = PathBuf::new();
+    path.components().all(|component| {
+        prefix.push(component);
+        std::fs::symlink_metadata(&prefix).is_ok_and(|metadata| !metadata.file_type().is_symlink())
+    })
+}
+
 /// Authoritative original-Xbox identity from a whole disc image
 /// (`.iso`/`.xiso`): locates `/default.xbe` in the XDVDFS filesystem via
 /// [`crate::xdvdfs_traversal`]'s bounded, random-access, file-backed reader
@@ -4514,6 +4745,7 @@ fn inspect_iso_source(
         | IdentityPlatform::AtariLynx
         | IdentityPlatform::AtariJaguar
         | IdentityPlatform::AtariST
+        | IdentityPlatform::AmstradCpc
         | IdentityPlatform::Arcade
         | IdentityPlatform::Enterprise
         | IdentityPlatform::Amiga
@@ -6394,6 +6626,42 @@ fn inspect_ps1_iso(
     report.complete = true;
 }
 
+/// PlayStation 2 identity for a `.chd` read from its file rather than held
+/// whole in memory (CD or DVD media), through the existing CHD logical-media
+/// reader and the same [`inspect_ps2_iso`] a plain ISO uses: `SYSTEM.CNF`
+/// `BOOT2`, the referenced ELF, and the reviewed PCSX2 executable CRC.
+/// A multi-track GD-ROM CHD, a CHD needing a parent, or one whose data is not
+/// ISO 9660 is refused exactly as before; nothing comes from the file name.
+fn inspect_ps2_chd_file(report: &mut GameIdentityReport, aggregate_budget: Option<u64>) {
+    let observation = match crate::chd_identity::observe_chd_identity_file(&report.archive_path) {
+        Ok(observation) => observation,
+        Err(error) => {
+            push_disc_chd_refusal(
+                report,
+                &DiscCollectionRefusal::ChdHeaderDidNotParse(error.to_string()),
+            );
+            return;
+        }
+    };
+    if let crate::chd_identity::ChdMetadataOutcome::Observed(metadata) = &observation.metadata
+        && crate::chd_identity::needs_specialist_optical_backend(metadata)
+    {
+        push_disc_chd_refusal(report, &DiscCollectionRefusal::NoLogicalReaderAvailable);
+        return;
+    }
+    let media =
+        match crate::chd_logical_media::open_chd_track_logical_media_file(&report.archive_path) {
+            Ok(media) => media,
+            Err(_) => {
+                push_disc_chd_refusal(report, &DiscCollectionRefusal::NoLogicalReaderAvailable);
+                return;
+            }
+        };
+    let mut source = MediaSource::with_limit(media, aggregate_budget.unwrap_or(MAX_BYTES_READ));
+    inspect_ps2_iso(report, &mut source, None, None);
+    report.bytes_read = report.bytes_read.max(source.bytes_read());
+}
+
 /// Authoritative PS1 identity for a `.chd` - the exact same standard as
 /// [`inspect_ps1_iso`] (valid `BOOT=` serial, a supported PS1 product-code
 /// family, the referenced executable present, and a valid PS-X EXE header),
@@ -6428,6 +6696,16 @@ fn inspect_disc_chd(
         && crate::chd_identity::needs_specialist_optical_backend(metadata)
     {
         inspect_dreamcast_gdrom_chd(report);
+        return;
+    }
+    // A PlayStation 2 disc is often a DVD CHD of hundreds of megabytes or
+    // more, which the whole-file read below refuses (and must keep refusing
+    // for the platforms that still need it). It is read the way its serial
+    // and executable CRC need: hunk by hunk from the file, the decoded bytes
+    // counted against the same read budget, by the same `inspect_ps2_iso`
+    // an ISO or CUE goes through.
+    if report.platform == IdentityPlatform::PlayStation2 {
+        inspect_ps2_chd_file(report, aggregate_budget);
         return;
     }
     let bytes = match aggregate_budget.map_or_else(
@@ -7526,7 +7804,9 @@ fn add_unavailable(report: &mut GameIdentityReport, status: IdentityStatus, diag
         | IdentityPlatform::Atari8Bit
         | IdentityPlatform::AtariLynx
         | IdentityPlatform::AtariJaguar => &[IdentityKind::LooseRomSha256],
-        IdentityPlatform::AtariST => &[],
+        IdentityPlatform::AtariST | IdentityPlatform::AmstradCpc => {
+            &[IdentityKind::TosecWholeFileMatch]
+        }
         IdentityPlatform::Arcade => &[IdentityKind::MameMachineName],
         IdentityPlatform::Enterprise => &[],
         IdentityPlatform::GameCube | IdentityPlatform::Wii => {
@@ -7768,6 +8048,7 @@ fn add_filename_candidate(report: &mut GameIdentityReport) {
         | IdentityPlatform::AtariLynx
         | IdentityPlatform::AtariJaguar
         | IdentityPlatform::AtariST
+        | IdentityPlatform::AmstradCpc
         | IdentityPlatform::Arcade
         | IdentityPlatform::Enterprise
         | IdentityPlatform::Amiga
@@ -8922,6 +9203,42 @@ mod tests {
         uncompressed_mode1_raw_chd(image)
     }
 
+    /// An uncompressed CHD v5 of a DVD image (chdman's `DVD ` metadata,
+    /// 2048-byte units), the decoded blocks being `image` as it is, in one
+    /// hunk, completing the same PVD block-size field [`ps1_chd`] does.
+    fn ps2_dvd_chd(image: &[u8]) -> Vec<u8> {
+        use crate::dat::archive::chd::CHD_MAGIC;
+
+        let mut image = image.to_vec();
+        let pvd = 16 * ISO_SECTOR_SIZE as usize;
+        image[pvd + 128..pvd + 130].copy_from_slice(&2048u16.to_le_bytes());
+        image[pvd + 130..pvd + 132].copy_from_slice(&2048u16.to_be_bytes());
+        let blocks = (image.len() / 2048) as u32;
+        let hunk_bytes = 2048 * blocks;
+        let mut data = vec![0u8; 124];
+        data[0..8].copy_from_slice(CHD_MAGIC);
+        data[8..12].copy_from_slice(&124u32.to_be_bytes());
+        data[12..16].copy_from_slice(&5u32.to_be_bytes());
+        data[32..40].copy_from_slice(&(image.len() as u64).to_be_bytes());
+        data[56..60].copy_from_slice(&hunk_bytes.to_be_bytes());
+        data[60..64].copy_from_slice(&2048u32.to_be_bytes());
+        let meta_offset = data.len() as u64;
+        data.extend_from_slice(b"DVD ");
+        data.push(0);
+        data.extend_from_slice(&1u32.to_be_bytes()[1..]);
+        data.extend_from_slice(&0u64.to_be_bytes());
+        data.push(0);
+        let map_offset = data.len() as u64;
+        let hunk_data_start =
+            (map_offset + 4).div_ceil(hunk_bytes as u64).max(1) * hunk_bytes as u64;
+        data.extend_from_slice(&((hunk_data_start / hunk_bytes as u64) as u32).to_be_bytes());
+        data.resize(hunk_data_start as usize, 0);
+        data.extend_from_slice(&image);
+        data[40..48].copy_from_slice(&map_offset.to_be_bytes());
+        data[48..56].copy_from_slice(&meta_offset.to_be_bytes());
+        data
+    }
+
     fn ps1_raw_bin(image: &[u8]) -> Vec<u8> {
         use crate::raw_cd_sector::{
             LOGICAL_BLOCK_BYTES, MODE1_USER_DATA_OFFSET, RAW_SECTOR_BYTES, SYNC_PATTERN,
@@ -9639,6 +9956,87 @@ mod tests {
         );
         assert_eq!(report.verified_pcsx2_crc(), Some(expected.as_str()));
         assert!(report.complete);
+    }
+
+    /// A PlayStation 2 disc as a CHD gives exactly the serial and executable
+    /// CRC the same disc as an ISO does, for DVD and CD media alike.
+    #[test]
+    fn ps2_chd_gives_the_same_serial_and_executable_crc_as_its_iso() {
+        let directory = FixtureDir::new("ps2-chd");
+        let iso = ps2_iso(b"BOOT2 = cdrom0:\\SLUS_123.45;1\r\n", true, None);
+        let expected_crc = format!(
+            "{:08X}",
+            pcsx2_executable_crc(&iso[22 * 2048..22 * 2048 + 12])
+        );
+        for (label, chd) in [("dvd", ps2_dvd_chd(&iso)), ("cd", ps1_chd(&iso))] {
+            let path = write_fixture(&directory, &format!("unrelated-{label}.chd"), &chd);
+            let report = inspect_game_identity(&path, Some("PlayStation 2"));
+            assert_eq!(report.format, IdentityImageFormat::Chd, "{label}");
+            assert_eq!(
+                report.verified_value(IdentityKind::Ps2Serial),
+                Some("SLUS-12345"),
+                "{label}: {:?}",
+                report.evidence
+            );
+            assert_eq!(
+                report.verified_pcsx2_crc(),
+                Some(expected_crc.as_str()),
+                "{label}"
+            );
+            assert!(report.complete, "{label}");
+        }
+    }
+
+    /// The disc is read from the file by the blocks it needs: a CHD bigger
+    /// than the whole read budget is still identified, and a budget too small
+    /// for what is needed is refused, never guessed.
+    #[test]
+    fn ps2_chd_larger_than_the_read_budget_is_read_by_its_needed_blocks() {
+        let directory = FixtureDir::new("ps2-chd-budget");
+        let iso = ps2_iso(b"BOOT2 = cdrom0:\\SLUS_123.45;1\r\n", true, None);
+        let chd = ps2_dvd_chd(&iso);
+        let path = write_fixture(&directory, "big.chd", &chd);
+        let budget = 30_000;
+        assert!(chd.len() as u64 > budget);
+        let roots = TrustedRoots::none();
+        let report = inspect_catalogued_game_identity_in_roots_with_budget(
+            &path,
+            Some("PlayStation 2"),
+            &roots,
+            budget,
+        );
+        assert_eq!(
+            report.verified_value(IdentityKind::Ps2Serial),
+            Some("SLUS-12345"),
+            "{:?}",
+            report.evidence
+        );
+        assert!(report.bytes_read <= budget);
+        let starved = inspect_catalogued_game_identity_in_roots_with_budget(
+            &path,
+            Some("PlayStation 2"),
+            &roots,
+            2048,
+        );
+        assert_eq!(starved.verified_value(IdentityKind::Ps2Serial), None);
+        assert!(!starved.complete);
+    }
+
+    /// A PlayStation 2 CHD whose executable is missing gets no executable CRC
+    /// (the check is not weakened for CHD), and a CHD of something that is not
+    /// ISO 9660 is not guessed at.
+    #[test]
+    fn ps2_chd_keeps_the_serial_and_executable_checks() {
+        let directory = FixtureDir::new("ps2-chd-checks");
+        let iso = ps2_iso(b"BOOT2 = cdrom0:\\SLUS_123.45;1\r\n", false, None);
+        let path = write_fixture(&directory, "no-exe.chd", &ps2_dvd_chd(&iso));
+        let report = inspect_game_identity(&path, Some("PlayStation 2"));
+        assert_eq!(report.verified_pcsx2_crc(), None);
+        assert!(!report.complete);
+        let blank = write_fixture(&directory, "blank.chd", &ps2_dvd_chd(&vec![0u8; 24 * 2048]));
+        let report = inspect_game_identity(&blank, Some("PlayStation 2"));
+        assert_eq!(report.verified_value(IdentityKind::Ps2Serial), None);
+        assert!(!report.complete);
     }
 
     #[test]
@@ -13235,6 +13633,162 @@ mod tests {
         assert_eq!(as_xbox360.verified_xbox_title_id(), None);
         assert_eq!(as_xbox360.verified_xex_title_id(), None);
         assert_eq!(as_xbox360.format, IdentityImageFormat::Unsupported);
+    }
+
+    // Xbox 360 disc images and Arcade / Games on Demand content packages.
+    // Expected IDs are the ones Xenia itself printed for the owner's two
+    // real files (007 Legends 415608D8 / 5B1FDAF8; Double Dragon Neon
+    // 58411252).
+
+    fn xbox360_disc_image_fixture(xex: &[u8]) -> Vec<u8> {
+        crate::xdvdfs_traversal::test_support::synthetic_single_root_file_image("default.xex", xex)
+    }
+
+    #[test]
+    fn xbox360_disc_image_identity_comes_from_its_default_xex_header() {
+        let directory = FixtureDir::new("xbox360-disc");
+        // The name says something else: it is never consulted.
+        let path = write_fixture(
+            &directory,
+            "FFFFFFFF wrong name.iso",
+            &xbox360_disc_image_fixture(&xex_fixture(0x4156_08D8, 0x5B1F_DAF8)),
+        );
+        let report = inspect_catalogued_game_identity(&path, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), Some("415608D8"));
+        assert_eq!(report.verified_xex_media_id(), Some("5B1FDAF8"));
+        assert_eq!(report.format, IdentityImageFormat::XboxDiscImage);
+        assert!(report.bytes_read <= XBOX360_DISC_XEX_PREFIX_BYTES as u64);
+        // A full disc dump keeps its filesystem at an XGD offset.
+        const XGD2_OFFSET: u64 = 265_879_552;
+        let shifted = directory.0.join("shifted.iso");
+        let mut file = File::create(&shifted).unwrap();
+        file.seek(SeekFrom::Start(XGD2_OFFSET)).unwrap();
+        file.write_all(&xbox360_disc_image_fixture(&xex_fixture(
+            0x4156_08D8,
+            0x5B1F_DAF8,
+        )))
+        .unwrap();
+        drop(file);
+        let report = inspect_catalogued_game_identity(&shifted, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), Some("415608D8"));
+    }
+
+    #[test]
+    fn xbox360_disc_image_with_a_bad_or_missing_default_xex_is_not_verified() {
+        let directory = FixtureDir::new("xbox360-disc-bad");
+        let mut truncated = xex_fixture(0x4156_08D8, 0x5B1F_DAF8);
+        truncated.truncate(0x10);
+        for (name, image) in [
+            ("garbage.iso", b"not a disc image at all".to_vec()),
+            ("badxex.iso", xbox360_disc_image_fixture(b"MZ not an XEX")),
+            ("shortxex.iso", xbox360_disc_image_fixture(&truncated)),
+            ("415608D8.iso", xbox_disc_image_fixture(0x4D53_0058)),
+            ("empty.iso", Vec::new()),
+        ] {
+            let path = write_fixture(&directory, name, &image);
+            let report = inspect_catalogued_game_identity(&path, Some("Xbox 360"));
+            assert_eq!(report.verified_xex_title_id(), None, "{name}");
+            assert_eq!(report.verified_xex_media_id(), None, "{name}");
+        }
+    }
+
+    fn stfs_package_header(title_id: u32, content_type: u32) -> Vec<u8> {
+        let mut header = vec![0_u8; crate::xbox360_stfs_evidence::STFS_HEADER_PEEK_BYTES + 64];
+        header[..4].copy_from_slice(b"LIVE");
+        header[0x344..0x348].copy_from_slice(&content_type.to_be_bytes());
+        header[0x360..0x364].copy_from_slice(&title_id.to_be_bytes());
+        header
+    }
+
+    #[test]
+    fn xbox360_content_package_identity_comes_from_the_package_header() {
+        let directory = FixtureDir::new("xbox360-stfs");
+        let folder = directory.0.join("Some Game (XBLA)").join("58411252");
+        let content = folder.join("000D0000");
+        fs::create_dir_all(&content).unwrap();
+        let package = content.join("0A001968B55524572FCEA059F899615619E258CE58");
+        fs::write(&package, stfs_package_header(0x5841_1252, 0x000D_0000)).unwrap();
+        for path in [&folder, &package] {
+            let report = inspect_catalogued_game_identity(path, Some("Xbox 360"));
+            assert_eq!(report.verified_xex_title_id(), Some("58411252"), "{path:?}");
+        }
+        // Named like a title, without the header: no identity.
+        let named = directory.0.join("x").join("58411253");
+        fs::create_dir_all(named.join("000D0000")).unwrap();
+        let plain = named.join("000D0000").join("0A00AAAA");
+        fs::write(&plain, vec![0_u8; 4096]).unwrap();
+        for path in [&named, &plain] {
+            let report = inspect_catalogued_game_identity(path, Some("Xbox 360"));
+            assert_eq!(report.verified_xex_title_id(), None, "{path:?}");
+        }
+        // The header names a different title than the folder: refused.
+        fs::write(&plain, stfs_package_header(0x5841_1252, 0x000D_0000)).unwrap();
+        let report = inspect_catalogued_game_identity(&named, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), None);
+        // Another extension-less file beside the real package is not it.
+        let beside = content.join("0A00BBBB");
+        fs::write(&beside, vec![0x5A_u8; 4096]).unwrap();
+        let report = inspect_catalogued_game_identity(&beside, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), None);
+        fs::remove_file(&beside).unwrap();
+        // A truncated header is refused.
+        fs::write(
+            &package,
+            &stfs_package_header(0x5841_1252, 0x000D_0000)[..0x200],
+        )
+        .unwrap();
+        let report = inspect_catalogued_game_identity(&folder, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), None);
+    }
+
+    /// The owner's layout: the Xbox 360 system folder is a link. The strict
+    /// reading verifies nothing through it (no header is read); the library
+    /// reading, which resolves the link through the shared gate, identifies
+    /// the content folder, its package file and a disc image.
+    #[test]
+    #[cfg(unix)]
+    fn xbox360_games_below_a_linked_system_folder_need_the_library_reading() {
+        use std::os::unix::fs::symlink;
+        let drive = FixtureDir::new("linked-360-drive");
+        let library = FixtureDir::new("linked-360-library");
+        let real = drive.0.join("xbox360");
+        let content = real
+            .join("Some Game (XBLA)")
+            .join("58411252")
+            .join("000D0000");
+        fs::create_dir_all(&content).unwrap();
+        fs::write(
+            content.join("0A001968B55524572FCEA059F899615619E258CE58"),
+            stfs_package_header(0x5841_1252, 0x000D_0000),
+        )
+        .unwrap();
+        fs::write(
+            real.join("Disc Game.iso"),
+            xbox360_disc_image_fixture(&xex_fixture(0x4156_08D8, 0x5B1F_DAF8)),
+        )
+        .unwrap();
+        symlink(&real, library.0.join("xbox360")).unwrap();
+        let row = library.0.join("xbox360");
+        let folder_row = row.join("Some Game (XBLA)").join("58411252");
+        let package_row = folder_row
+            .join("000D0000")
+            .join("0A001968B55524572FCEA059F899615619E258CE58");
+        let iso_row = row.join("Disc Game.iso");
+        for path in [&folder_row, &package_row, &iso_row] {
+            for strict in [
+                inspect_game_identity(path, Some("Xbox 360")),
+                inspect_catalogued_game_identity(path, Some("Xbox 360")),
+            ] {
+                assert_eq!(strict.verified_xex_title_id(), None, "{path:?}");
+            }
+        }
+        for path in [&folder_row, &package_row] {
+            let report = inspect_library_game_identity(path, Some("Xbox 360"));
+            assert_eq!(report.verified_xex_title_id(), Some("58411252"), "{path:?}");
+        }
+        let report = inspect_library_game_identity(&iso_row, Some("Xbox 360"));
+        assert_eq!(report.verified_xex_title_id(), Some("415608D8"));
+        assert_eq!(report.verified_xex_media_id(), Some("5B1FDAF8"));
     }
 
     #[test]

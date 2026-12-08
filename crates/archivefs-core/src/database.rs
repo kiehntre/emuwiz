@@ -76,6 +76,7 @@ mod collections_tests;
 mod collections_upgrade_tests;
 pub mod confirmed_folders;
 mod discovery_import;
+mod installed_games;
 mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]
@@ -94,6 +95,10 @@ pub use discovery_import::{
 };
 mod catalogue_health;
 mod nested_scan;
+pub use installed_games::{
+    INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
+    InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
+};
 pub use nested_scan::{NestedMountOutcome, NestedMountState};
 mod cue_revalidation;
 pub(crate) mod organisation_paths;
@@ -118,6 +123,10 @@ mod editions;
 #[path = "database/gdi_disc_tests.rs"]
 mod gdi_disc_tests;
 mod preservation_fingerprint;
+mod tosec_disk_identity;
+#[cfg(test)]
+#[path = "database/tosec_disk_identity_tests.rs"]
+pub(crate) mod tosec_disk_identity_tests;
 pub use preservation_fingerprint::PreservationFreshness;
 mod disc_order;
 pub use dat_current::{
@@ -487,6 +496,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 30,
         description: "exact skipped-file totals per scan run, source and reason",
         sql: include_str!("migrations/0030_scan_run_skip_counts.sql"),
+    },
+    Migration {
+        version: 31,
+        description: "installed games as Library entries [min reader schema 31]",
+        sql: include_str!("migrations/0031_installed_games.sql"),
     },
 ];
 
@@ -2301,6 +2315,12 @@ fn upgrade_library_database_with_migrations(
              database was not changed: {error}"
         )));
     }
+    // The player's confirmed disc orders travel with the finished backup.
+    if let Err(reason) =
+        crate::media_set::player_confirmed::back_up_confirmations(path, &backup_path)
+    {
+        log::warn!("pre-upgrade backup {}: {reason}", backup_path.display());
+    }
 
     let migration_result = (|| {
         upgrade_stage("after-backup", path)?;
@@ -2500,6 +2520,13 @@ pub fn create_verified_library_backup(
         .map_err(|error| give_up(format!("could not flush the backup to disk: {error}")))?;
     if let Ok(directory) = fs::File::open(parent) {
         let _ = directory.sync_all();
+    }
+    // The player's confirmed disc orders live beside the database, so a copy
+    // travels with its backup. The database backup is complete without it.
+    if let Err(reason) =
+        crate::media_set::player_confirmed::back_up_confirmations(path, &backup_path)
+    {
+        log::warn!("library backup {}: {reason}", backup_path.display());
     }
     Ok(VerifiedLibraryBackup {
         backup_path,
@@ -4155,7 +4182,35 @@ pub struct ManualPlatformChoice {
     /// choice makes this false).
     pub is_current: bool,
     /// The assignment this choice replaced: (system, how it was made).
+    /// Only meaningful when `previous_recorded` is true.
     pub previous: Option<(String, String)>,
+    /// Whether what this choice replaced was written down when it was made.
+    /// A choice from before that was recorded, and one that was not the
+    /// game's first assignment, cannot say what it replaced (a choice, a
+    /// cleared choice and another choice leave rows that look the same as
+    /// a direct replacement), so it offers no Undo rather than a wrong one.
+    pub previous_recorded: bool,
+}
+
+/// What a manual choice replaced, written into the new row's `confidence`
+/// (unused for manual rows) at the moment it is made: `was:none`, or
+/// `was:<source>\t<system>`.
+fn encode_previous_assignment(old: &(Option<String>, Option<String>)) -> String {
+    match old {
+        (Some(platform), Some(source)) => format!("was:{source}\t{platform}"),
+        _ => "was:none".to_string(),
+    }
+}
+
+/// The reverse of [`encode_previous_assignment`]: `None` when nothing was
+/// recorded, `Some(None)` when it replaced nothing.
+fn decode_previous_assignment(recorded: Option<&str>) -> Option<Option<(String, String)>> {
+    let recorded = recorded?.strip_prefix("was:")?;
+    if recorded == "none" {
+        return Some(None);
+    }
+    let (source, platform) = recorded.split_once('\t')?;
+    Some(Some((platform.to_string(), source.to_string())))
 }
 
 /// The result of one [`Database::set_manual_platform_for_archives`] or
@@ -4248,6 +4303,52 @@ fn system_time_to_unix_seconds(time: SystemTime) -> Option<i64> {
     time.duration_since(UNIX_EPOCH)
         .ok()
         .map(|duration| duration.as_secs() as i64)
+}
+
+/// The id for a new `archives` row: one no row has now and no kept record
+/// of a removed game still names. Every insert of a Library row uses it.
+fn reserve_new_archive_id(tx: &Connection) -> Result<i64> {
+    // Discovery ownership rows retain deleted IDs permanently. This
+    // keeps delayed verification/metadata workers from targeting a
+    // different record after selective Undo. Kept DAT evidence and
+    // re-check notes (schema 27) also outlive their game and are
+    // keyed by its id, so those ids are never handed out again
+    // either: a new game must not inherit another game's records
+    // (which would, among other things, refuse its import's Undo
+    // for good). Favourites and collection memberships (schema 28)
+    // outlive their game in the same way. Legacy schemas without
+    // these tables keep their former allocation.
+    let mut sources = vec!["SELECT coalesce(max(id),0) AS value FROM archives".to_string()];
+    for table in [
+        "discovery_import_records",
+        "library_dat_identity_history",
+        "dat_recheck_attempts",
+        "game_collection_items",
+        "dat_catalogue_set_no_matches",
+    ] {
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .map_err(|e| db_error("check retained archive identities", e))?;
+        if exists {
+            sources.push(format!(
+                "SELECT coalesce(max(archive_id),0) AS value FROM {table}"
+            ));
+        }
+    }
+    let max_id: i64 = tx
+        .query_row(
+            &format!("SELECT max(value) FROM ({})", sources.join(" UNION ALL ")),
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| db_error("reserve new archive identity", e))?;
+    max_id.checked_add(1).ok_or_else(|| {
+        ArchiveFsError::Database("Archive identity space exhausted; insertion refused".into())
+    })
 }
 
 fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {
@@ -5560,50 +5661,7 @@ impl Database {
 
         let outcome = match existing {
             None => {
-                // Discovery ownership rows retain deleted IDs permanently. This
-                // keeps delayed verification/metadata workers from targeting a
-                // different record after selective Undo. Kept DAT evidence and
-                // re-check notes (schema 27) also outlive their game and are
-                // keyed by its id, so those ids are never handed out again
-                // either: a new game must not inherit another game's records
-                // (which would, among other things, refuse its import's Undo
-                // for good). Favourites and collection memberships (schema 28)
-                // outlive their game in the same way. Legacy schemas without
-                // these tables keep their former allocation.
-                let mut sources =
-                    vec!["SELECT coalesce(max(id),0) AS value FROM archives".to_string()];
-                for table in [
-                    "discovery_import_records",
-                    "library_dat_identity_history",
-                    "dat_recheck_attempts",
-                    "game_collection_items",
-                    "dat_catalogue_set_no_matches",
-                ] {
-                    let exists: bool = tx
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
-                            [table],
-                            |r| r.get(0),
-                        )
-                        .map_err(|e| db_error("check retained archive identities", e))?;
-                    if exists {
-                        sources.push(format!(
-                            "SELECT coalesce(max(archive_id),0) AS value FROM {table}"
-                        ));
-                    }
-                }
-                let max_id: i64 = tx
-                    .query_row(
-                        &format!("SELECT max(value) FROM ({})", sources.join(" UNION ALL ")),
-                        [],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| db_error("reserve new archive identity", e))?;
-                let new_id = max_id.checked_add(1).ok_or_else(|| {
-                    ArchiveFsError::Database(
-                        "Archive identity space exhausted; insertion refused".into(),
-                    )
-                })?;
+                let new_id = reserve_new_archive_id(&tx)?;
                 tx.execute(
                     "INSERT INTO archives (\
                          id, source_folder_id, relative_path, absolute_path_cached, file_name_cached, \
@@ -6792,10 +6850,9 @@ impl Database {
             .connection
             .prepare(
                 "SELECT p.archive_id, a.absolute_path_cached, p.platform, p.assigned_at, p.is_current, \
-                 (SELECT q.platform FROM platform_assignments q WHERE q.archive_id = p.archive_id \
-                  AND q.id < p.id ORDER BY q.id DESC LIMIT 1), \
-                 (SELECT q.source FROM platform_assignments q WHERE q.archive_id = p.archive_id \
-                  AND q.id < p.id ORDER BY q.id DESC LIMIT 1) \
+                 p.confidence, \
+                 EXISTS (SELECT 1 FROM platform_assignments q WHERE q.archive_id = p.archive_id \
+                  AND q.id < p.id) \
                  FROM platform_assignments p JOIN archives a ON a.id = p.archive_id \
                  WHERE p.source = ?1 AND a.absolute_path_cached IS NOT NULL \
                  ORDER BY p.id DESC LIMIT ?2",
@@ -6810,21 +6867,30 @@ impl Database {
                     row.get::<_, String>(3)?,
                     row.get::<_, bool>(4)?,
                     row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, bool>(6)?,
                 ))
             })
             .map_err(|error| db_error("failed to read system-choice history", error))?;
         let mut out = Vec::new();
         for row in rows {
-            let (archive_id, path, platform, assigned_at, is_current, old_platform, old_source) =
+            let (archive_id, path, platform, assigned_at, is_current, recorded, had_earlier_row) =
                 row.map_err(|error| db_error("failed to read a system choice", error))?;
+            // Written down when the choice was made; otherwise only a
+            // game's first assignment is known to have replaced nothing.
+            let (previous, previous_recorded) =
+                match decode_previous_assignment(recorded.as_deref()) {
+                    Some(previous) => (previous, true),
+                    None if !had_earlier_row => (None, true),
+                    None => (None, false),
+                };
             out.push(ManualPlatformChoice {
                 archive_id,
                 path: PathBuf::from(std::ffi::OsString::from_vec(path)),
                 platform,
                 assigned_at,
                 is_current,
-                previous: old_platform.zip(old_source),
+                previous,
+                previous_recorded,
             });
         }
         Ok(out)
@@ -7005,9 +7071,15 @@ impl Database {
         )
         .map_err(|error| db_error("failed to retire previous platform assignment", error))?;
         tx.execute(
-            "INSERT INTO platform_assignments (archive_id, platform, source, is_current, assigned_at) \
-             VALUES (?1, ?2, ?3, 1, ?4)",
-            params![archive_id, platform, MANUAL_PLATFORM_SOURCE, now_utc_string()],
+            "INSERT INTO platform_assignments (archive_id, platform, source, confidence, is_current, assigned_at) \
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            params![
+                archive_id,
+                platform,
+                MANUAL_PLATFORM_SOURCE,
+                encode_previous_assignment(&(old_platform.clone(), old_source.clone())),
+                now_utc_string()
+            ],
         )
         .map_err(|error| db_error("failed to insert manual platform assignment", error))?;
         tx.commit()
@@ -7357,9 +7429,18 @@ impl Database {
             )
             .map_err(|error| db_error("failed to retire previous platform assignment", error))?;
             tx.execute(
-                "INSERT INTO platform_assignments (archive_id, platform, source, is_current, assigned_at) \
-                 VALUES (?1, ?2, ?3, 1, ?4)",
-                params![archive_id, platform, MANUAL_PLATFORM_SOURCE, now],
+                "INSERT INTO platform_assignments (archive_id, platform, source, confidence, is_current, assigned_at) \
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![
+                    archive_id,
+                    platform,
+                    MANUAL_PLATFORM_SOURCE,
+                    encode_previous_assignment(&(
+                        current.as_ref().map(|(platform, _)| platform.clone()),
+                        current.as_ref().map(|(_, source)| source.clone())
+                    )),
+                    now
+                ],
             )
             .map_err(|error| db_error("failed to insert manual platform assignment", error))?;
             result.changed += 1;
@@ -8193,10 +8274,18 @@ impl Database {
     /// assignment if any, with exact path bytes reconstructed into
     /// `PathBuf`s. For tests and future callers (CLI/GUI integration is a
     /// later stage).
+    ///
+    /// Installed games (rows of kind `installed_game`, whose files belong to
+    /// an emulator's installation) are never returned: every planner that
+    /// reads rows here is blind to them by construction. The Library asks
+    /// for them with [`Self::load_library_archives`].
     pub fn load_archives(&self) -> Result<Vec<PersistedArchive>> {
         let mut stmt = self
             .connection
-            .prepare(&format!("{ARCHIVE_SELECT} ORDER BY a.id"))
+            .prepare(&format!(
+                "{ARCHIVE_SELECT} WHERE a.archive_kind <> '{}' ORDER BY a.id",
+                installed_games::INSTALLED_GAME_ARCHIVE_KIND
+            ))
             .map_err(|error| db_error("failed to prepare load_archives", error))?;
 
         let rows = stmt
@@ -13001,21 +13090,21 @@ mod tests {
 
         let report = upgrade_library_database(&database_path).unwrap();
         assert_eq!(report.from_version, 16);
-        assert_eq!(report.to_version, 30);
+        assert_eq!(report.to_version, 31);
         assert_eq!(
             report.applied_versions,
-            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 30);
+        assert_eq!(upgraded.schema_version().unwrap(), 31);
         let source = upgraded.list_source_folders().unwrap();
         assert_eq!(source.len(), 1);
         assert_eq!(source[0].role, SourceRole::Games);
         assert_eq!(upgraded.load_archives().unwrap().len(), 1);
         assert_eq!(
             pending_schema_migration_versions(19).unwrap(),
-            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
         );
 
         let quick_check: String = upgraded
@@ -13035,14 +13124,14 @@ mod tests {
 
         let report = upgrade_library_database(&database_path).unwrap();
         assert_eq!(report.from_version, 20);
-        assert_eq!(report.to_version, 30);
+        assert_eq!(report.to_version, 31);
         assert_eq!(
             report.applied_versions,
-            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 30);
+        assert_eq!(upgraded.schema_version().unwrap(), 31);
         assert_eq!(upgraded.list_source_folders().unwrap().len(), 1);
         assert_eq!(upgraded.load_archives().unwrap().len(), 1);
         let table_count: i64 = upgraded
@@ -13057,7 +13146,7 @@ mod tests {
         upgraded.close().unwrap();
 
         let reopened = Database::open_read_only(&database_path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 30);
+        assert_eq!(reopened.schema_version().unwrap(), 31);
         reopened.close().unwrap();
         let _ = fs::remove_dir_all(root);
     }
@@ -13927,6 +14016,8 @@ mod tests {
                 "discovery_import_records",
                 "game_collection_items",
                 "game_collections",
+                "installed_game_hidden",
+                "installed_games",
                 "library_dat_identities",
                 "library_dat_identity_history",
                 "mame_member_evidence",
@@ -16188,6 +16279,78 @@ mod tests {
             "clearing manual must leave no current assignment, not a sentinel"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Codex P2 on #779: the history derived "what this choice replaced" from
+    // the previous row, so choose, clear, choose again named the first choice
+    // as the one replaced, when the game had gone back to EmuWiz's own result
+    // in between. Now written down when the choice is made.
+    #[test]
+    fn a_choice_after_a_cleared_choice_records_what_it_really_replaced() {
+        let root = temp_dir("manual-previous-recorded");
+        let source = root.join("source");
+        let mount = root.join("mount");
+        write_archive_file(&source, "msx2/game.zip", b"contents");
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "test").unwrap();
+        let archive_id = find_archive(&database.load_archives().unwrap(), "msx2/game.zip").id;
+
+        database
+            .set_manual_platform(archive_id, "GameCube")
+            .unwrap();
+        database.clear_manual_platform(archive_id).unwrap();
+        database.set_manual_platform(archive_id, "Wii").unwrap();
+
+        let history = database.manual_platform_choice_history(10).unwrap();
+        let newest = &history[0];
+        assert_eq!(newest.platform, "Wii");
+        assert!(newest.previous_recorded);
+        assert_eq!(
+            newest.previous,
+            Some(("MSX2".to_string(), "folder_alias".to_string())),
+            "it replaced EmuWiz's own result, not the cleared choice"
+        );
+        let first = &history[1];
+        assert_eq!(first.platform, "GameCube");
+        assert_eq!(
+            first.previous,
+            Some(("MSX2".to_string(), "folder_alias".to_string()))
+        );
+
+        // A direct replacement of one choice by another is recorded as such.
+        database
+            .set_manual_platform(archive_id, "Dreamcast")
+            .unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert_eq!(
+            history[0].previous,
+            Some(("Wii".to_string(), MANUAL_PLATFORM_SOURCE.to_string()))
+        );
+
+        // A choice written before this was recorded (no record in the row)
+        // and not the game's first assignment: nothing is claimed.
+        database
+            .connection
+            .execute(
+                "UPDATE platform_assignments SET confidence = NULL WHERE source = ?1",
+                params![MANUAL_PLATFORM_SOURCE],
+            )
+            .unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert!(history.iter().all(|choice| !choice.previous_recorded));
+        // Older libraries hold other text there (for example "exact"): not a
+        // record either, and never read as one.
+        database
+            .connection
+            .execute(
+                "UPDATE platform_assignments SET confidence = 'exact' WHERE source = ?1",
+                params![MANUAL_PLATFORM_SOURCE],
+            )
+            .unwrap();
+        let history = database.manual_platform_choice_history(10).unwrap();
+        assert!(history.iter().all(|choice| !choice.previous_recorded));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -25587,7 +25750,7 @@ echo "$out"
 
         #[test]
         fn migrations_0011_and_0012_are_registered() {
-            assert_eq!(latest_known_version(MIGRATIONS), 30);
+            assert_eq!(latest_known_version(MIGRATIONS), 31);
             assert!(MIGRATIONS.iter().any(|migration| {
                 migration.version == 11
                     && migration.sql.contains("CREATE TABLE dat_expected_entries")

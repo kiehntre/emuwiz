@@ -6,14 +6,18 @@
 use eframe::egui::{self, RichText};
 
 use super::launch::{finder_args, game_head, start_choices};
+use super::xemu::XemuStandalone;
 use super::{
-    Action, Answer, Availability, CANDIDATES_AT, CHT_NOTE, FREEZE_NOTE, FinderPage,
+    Action, Answer, Availability, CANDIDATES_AT, CHECK_VERSION, CHT_NOTE, FREEZE_NOTE, FinderPage,
     GAME_FOCUS_HINT, GameState, LEAVE_QUESTION, LIKELY_MATCH, LookingFor, NONE_LEFT, NumberOrder,
-    SETUP_STEPS, STATE_NOTE, Scratch, Screen, UNDO_NOTE, WORKSHOP_NOTE, thousands,
+    SETUP_STEPS, STATE_NOTE, Scratch, Screen, Standalone, UNDO_NOTE, WORKSHOP_NOTE, thousands,
 };
 use crate::gui_v2::App;
 use crate::gui_v2::pages::primary;
 use crate::gui_v2::routes::Route;
+use archivefs_core::cheat_finder::finder::{StartFailure, default_scratch_parent, scratch_parent};
+use archivefs_core::cheat_finder::lane::FinderLane;
+use archivefs_core::cheat_finder::profiles;
 use archivefs_core::cheat_finder::progress::{self, StartPick, StateTrust};
 use archivefs_core::cheat_finder::script::Seen;
 
@@ -76,7 +80,14 @@ impl App {
         // First, so a pending "Close the game window?" is always shown and
         // leaving can never be locked.
         self.finder_leave_dialog(ui);
-        let Some(title) = self.library.game(game_id).map(|g| g.title.clone()) else {
+        let game = self.library.game(game_id).map(|g| {
+            (
+                g.title.clone(),
+                g.platform.clone(),
+                g.archive.absolute_path.clone(),
+            )
+        });
+        let Some((title, platform, content)) = game else {
             ui.label("This game is no longer in the current library.");
             if self.mods.finder_game() == Some(game_id) && !self.mods.finder_stopping() {
                 ui.label("Its Cheat Finder game window is still open.");
@@ -107,9 +118,34 @@ impl App {
                 }
                 _ => None,
             };
+            // A PlayStation 2 game no RetroArch core profile covers runs on
+            // the player's own PCSX2 (read-only look at what is installed).
+            let standalone = (!matches!(availability, Availability::Search { .. })
+                && is_playstation_2(&platform))
+            .then(|| Standalone::look_at_players(content.clone(), None));
+            let availability = match (&standalone, profiles::by_id(profiles::PCSX2_PROFILE_ID)) {
+                (Some(_), Some(profile)) => Availability::for_standalone(profile),
+                _ => availability,
+            };
+            // An original Xbox game runs on the player's own xemu (read-only
+            // look at what is installed, on its own thread).
+            let xemu = (standalone.is_none()
+                && !matches!(availability, Availability::Search { .. })
+                && is_xbox(&platform))
+            .then(|| XemuStandalone::look_at_players(content.clone(), None));
+            let availability = match (&xemu, profiles::by_id(profiles::XEMU_PROFILE_ID)) {
+                (Some(_), Some(profile)) => Availability::for_standalone(profile),
+                _ => availability,
+            };
             if let Err(other) = self.mods.open_finder_page(game_id, || availability) {
                 self.finder_running_elsewhere(ui, other);
                 return;
+            }
+            if let (Some(standalone), Some(page)) = (standalone, self.mods.finder_page_mut()) {
+                page.standalone = Some(standalone);
+            }
+            if let (Some(xemu), Some(page)) = (xemu, self.mods.finder_page_mut()) {
+                page.xemu = Some(xemu);
             }
             if let (Some(start), Some(page)) = (start, self.mods.finder_page_mut()) {
                 page.pick = match (start.saves.is_empty(), start.states.is_empty()) {
@@ -120,6 +156,21 @@ impl App {
             }
         }
         ui.heading(format!("Find a value: {title}"));
+        // The look at the player's PCSX2 answers from its own thread.
+        if let Some(standalone) = self
+            .mods
+            .finder_page_mut()
+            .and_then(|page| page.standalone.as_mut())
+        {
+            standalone.poll();
+        }
+        if let Some(xemu) = self
+            .mods
+            .finder_page_mut()
+            .and_then(|page| page.xemu.as_mut())
+        {
+            xemu.poll();
+        }
         let Some(page) = self.mods.finder_page() else {
             return;
         };
@@ -141,6 +192,80 @@ impl App {
         if action == Action::StartAgain && !self.mods.finder_running() {
             // Check the launch again: the person may have fixed something.
             self.mods.forget_finder_page();
+            return;
+        }
+        // A session on the player's own xemu: its own start, on the lane's
+        // thread (it waits for the emulator; never on this one).
+        if let Some((content, xemu)) = self
+            .mods
+            .finder_page()
+            .and_then(|page| page.xemu.as_ref())
+            .map(|xemu| (xemu.content.clone(), xemu.clone()))
+        {
+            // A session on a test display (acceptance runs): keyboard
+            // controls, software rendering, no devices.
+            let options = xemu.start(
+                std::env::var_os("EMUWIZ_CHEAT_FINDER_TEST_DISPLAY").is_some_and(|v| v == "1"),
+            );
+            let repaint = ctx.clone();
+            self.mods.finder_act_standalone(action, move |session| {
+                FinderLane::start_with(
+                    session,
+                    move || {
+                        let parent =
+                            scratch_parent(None, default_scratch_parent).map_err(|reason| {
+                                StartFailure {
+                                    reason,
+                                    closing: None,
+                                    diagnostics: None,
+                                    kept_log: None,
+                                }
+                            })?;
+                        archivefs_core::cheat_finder::xemu_session::player::start_for_player(
+                            content, parent, &options,
+                        )
+                    },
+                    move || repaint.request_repaint(),
+                )
+            });
+            return;
+        }
+        // A standalone emulator's session: its own start, on the lane's
+        // thread (it waits for the emulator; never on this one).
+        if let Some(start) = self
+            .mods
+            .finder_page()
+            .and_then(|page| page.standalone.as_ref())
+            .map(|standalone| (standalone.content.clone(), standalone.clone()))
+        {
+            let (content, mut standalone) = start;
+            standalone.checking = action == Action::CheckVersion;
+            let mut options = standalone.start();
+            // A session on a test display (acceptance runs): keyboard
+            // controls, software rendering, no devices.
+            options.test_display =
+                std::env::var_os("EMUWIZ_CHEAT_FINDER_TEST_DISPLAY").is_some_and(|v| v == "1");
+            let repaint = ctx.clone();
+            self.mods.finder_act_standalone(action, move |session| {
+                FinderLane::start_with(
+                    session,
+                    move || {
+                        let parent =
+                            scratch_parent(None, default_scratch_parent).map_err(|reason| {
+                                StartFailure {
+                                    reason,
+                                    closing: None,
+                                    diagnostics: None,
+                                    kept_log: None,
+                                }
+                            })?;
+                        archivefs_core::cheat_finder::pine::player::start_for_player(
+                            content, parent, &options,
+                        )
+                    },
+                    move || repaint.request_repaint(),
+                )
+            });
             return;
         }
         // Only a start needs the launch paths; read them fresh then.
@@ -227,7 +352,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
             ui.strong("Play with your saved cheats");
             game_controls(ui, page, &mut click);
             ui.label(PLAY_NOTE);
-            ui.weak(GAME_FOCUS_HINT);
+            focus_hint(ui, page);
             stop_link(ui, page, &mut click);
         }
         Screen::Playing => {
@@ -237,7 +362,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
                 "When something happens (or doesn't), wait until the game is back to normal \
                  (for example, your new ship is on screen), then press the button.",
             );
-            ui.weak(GAME_FOCUS_HINT);
+            focus_hint(ui, page);
             if !page.waiting && primary(ui, "Pause and answer") {
                 click(Action::PauseAndAnswer);
             }
@@ -246,7 +371,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
         Screen::Answer => {
             ui.strong("What happened since the last check?");
             ui.label(page.game_line());
-            ui.weak(GAME_FOCUS_HINT);
+            focus_hint(ui, page);
             if !page.waiting {
                 ui.horizontal_wrapped(|ui| {
                     for (text, answer) in [
@@ -283,7 +408,7 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
                 // Pause and resume here, to look at a change.
                 game_controls(ui, page, &mut click);
             }
-            ui.weak(GAME_FOCUS_HINT);
+            focus_hint(ui, page);
             if !page.waiting && primary(ui, "Keep playing") {
                 click(Action::KeepPlaying);
             }
@@ -305,7 +430,17 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
                 ui.label(report);
             }
             // Only the engine's own words say whether the game stopped.
+            let kept_progress = page
+                .standalone
+                .as_ref()
+                .is_some_and(|s| s.keep_progress && !s.fresh && !s.checking);
             ui.strong(match scratch {
+                // What Keep Progress did with the session's saves is in the
+                // notice below (the engine's own words).
+                Scratch::Removed if kept_progress => {
+                    "The game is closed and the temporary copy was removed. What happened to \
+                     this session's saves is below."
+                }
                 // Whether the window was closed, or RetroArch crashed, is in
                 // the notice below (the engine's own words).
                 Scratch::Removed => {
@@ -315,6 +450,9 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
                 Scratch::NothingStarted => "The game did not start.",
             });
             ui.label(notice);
+            if kept_progress {
+                ui.label(KEPT_PROGRESS_NEXT);
+            }
             if primary(ui, "Start again") {
                 click(Action::StartAgain);
             }
@@ -323,7 +461,13 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
     if page.closing && !matches!(page.screen, Screen::Probed(_)) {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Closing the game…");
+            ui.label(if page.standalone.is_some() {
+                CLOSING_PCSX2
+            } else if page.xemu.is_some() {
+                CLOSING_XEMU
+            } else {
+                "Closing the game…"
+            });
         });
     } else if page.waiting && !matches!(page.screen, Screen::Starting | Screen::Probed(_)) {
         ui.horizontal(|ui| {
@@ -367,12 +511,30 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
             {
                 click(Action::UseOtherProfile);
             }
-            ui.label(
+            ui.label(if page.standalone.is_some() {
+                "A separate PCSX2 window will open, in a temporary folder of its own with \
+                 copies of your memory cards and this game's save states. Your own cards, \
+                 states and PCSX2 settings are only read. Searching only reads memory; a value \
+                 changes only when you choose Set value."
+            } else if page.xemu.is_some() {
+                "A separate xemu window will open with this game, in a temporary folder of its \
+                 own. Your own hard disk image and xemu settings are only read, never \
+                 changed. Searching only reads memory; a value changes only when you choose \
+                 Set value."
+            } else {
                 "A separate game window will open. It uses a temporary copy: your real saves \
                  and settings are not used or changed. Searching only reads memory; a value \
                  changes only when you choose Set value, on machines that allow it (the \
-                 line above says whether this one does).",
-            );
+                 line above says whether this one does)."
+            });
+            if let Some(standalone) = &page.standalone {
+                standalone_before(ui, page, standalone, click);
+                return;
+            }
+            if let Some(xemu) = &page.xemu {
+                xemu_before(ui, page, xemu, click);
+                return;
+            }
             start_from(ui, page, click);
             if !page.waiting && primary(ui, "Start the game") {
                 click(Action::Start);
@@ -425,6 +587,279 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
     }
 }
 
+/// Shown while PCSX2 is asked to shut down and given time to do it.
+const CLOSING_PCSX2: &str = "Asking PCSX2 to close and waiting for it to finish writing its \
+    saves… This can take up to half a minute. Please do not close EmuWiz.";
+
+/// Shown while xemu is asked to shut down and given time to do it.
+const CLOSING_XEMU: &str = "Asking xemu to close… Please do not close EmuWiz.";
+
+/// Said after a session that kept progress.
+const KEPT_PROGRESS_NEXT: &str = "Saves that are waiting for your choice, Undo for the saves \
+    that were merged, and the memory card backups are in Save Manager, under Keep Progress.";
+
+pub(in crate::gui_v2) fn is_playstation_2(platform: &str) -> bool {
+    let platform = platform.to_ascii_lowercase();
+    platform == "ps2" || platform.contains("playstation 2") || platform.contains("playstation2")
+}
+
+/// The RetroArch Game Focus hint (Scroll Lock). xemu has no such thing, so a
+/// session on xemu does not show it.
+pub(super) fn focus_hint(ui: &mut egui::Ui, page: &FinderPage) {
+    if page.xemu.is_none() {
+        ui.weak(GAME_FOCUS_HINT);
+    }
+}
+
+/// The original Xbox (xemu). The Xbox 360 is a different console and
+/// emulator and is not matched.
+pub(in crate::gui_v2) fn is_xbox(platform: &str) -> bool {
+    let platform: String = platform
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(platform.as_str(), "xbox" | "microsoftxbox" | "originalxbox")
+}
+
+/// "Before you start" for a session on the player's own xemu (original Xbox).
+fn xemu_before(
+    ui: &mut egui::Ui,
+    page: &FinderPage,
+    xemu: &XemuStandalone,
+    click: &mut impl FnMut(Action),
+) {
+    if xemu.looking.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Looking at your xemu…");
+        });
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+        return;
+    }
+    if let Some(why) = &xemu.problem {
+        ui.colored_label(ui.visuals().warn_fg_color, why);
+        if ui.button("Check again").clicked() {
+            click(Action::StartAgain);
+        }
+        return;
+    }
+    if !xemu.any_usable() {
+        ui.strong("xemu is needed for Xbox Cheat Finder");
+        ui.label(
+            "EmuWiz found no xemu it can use. Install xemu and start it once so that it makes \
+             its settings, then name its boot ROM (MCPX), BIOS, EEPROM and hard disk in xemu's \
+             own Settings, under System. EmuWiz never changes your xemu settings.",
+        );
+        for install in &xemu.installs {
+            ui.weak(format!("{}: {}.", install.label, install.why_not));
+        }
+        if ui.button("Check again").clicked() {
+            click(Action::StartAgain);
+        }
+        return;
+    }
+    let usable = xemu.installs.iter().filter(|i| i.usable).count();
+    for (index, install) in xemu.installs.iter().enumerate() {
+        if !install.usable {
+            ui.weak(format!(
+                "{} cannot be used: {}.",
+                install.label, install.why_not
+            ));
+        } else if usable == 1 {
+            ui.label(format!("Settings and hard disk: {}", install.label));
+        } else if ui
+            .radio(xemu.install == Some(index), install.label.clone())
+            .clicked()
+        {
+            click(Action::ChooseInstall(index));
+        }
+    }
+    if xemu.install.is_none() {
+        ui.weak(
+            "Choose one. The session uses that installation's settings and hard disk image. \
+             Saves are never moved between installations.",
+        );
+    }
+    ui.strong("Start from");
+    let mut fresh = xemu.fresh && xemu.fresh_available;
+    if ui
+        .radio_value(&mut fresh, false, "My Xbox hard disk (it is only read)")
+        .clicked()
+        || (xemu.fresh_available
+            && ui
+                .radio_value(&mut fresh, true, "A fresh game (a blank hard disk)")
+                .clicked())
+    {
+        click(Action::SetFresh(fresh));
+    }
+    ui.weak(
+        "Progress made in the session is discarded when the game closes; your own hard disk \
+         image is never changed. Keeping a session's progress is not available for Xbox yet.",
+    );
+    let may_start = !page.waiting && xemu.may_start();
+    if may_start && primary(ui, "Start the game") {
+        click(Action::Start);
+    }
+    ui.add_space(6.0);
+    ui.label("Or play with your saved cheats for this game (same separate window).");
+    if may_start && ui.button("Play with saved cheats").clicked() {
+        click(Action::PlayWithCheats);
+    }
+}
+
+/// "Before you start" for a session on the player's own PCSX2.
+fn standalone_before(
+    ui: &mut egui::Ui,
+    page: &FinderPage,
+    standalone: &Standalone,
+    click: &mut impl FnMut(Action),
+) {
+    use archivefs_core::cheat_finder::pine::player::Readiness;
+    if standalone.looking.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Looking at your PCSX2…");
+        });
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+        return;
+    }
+    if standalone.system_wide {
+        ui.weak(archivefs_core::cheat_finder::pine::player::SYSTEM_WIDE_NOTE);
+    }
+    match &standalone.readiness {
+        Readiness::NotInstalled(why) => {
+            ui.strong("PCSX2 (Flatpak) is needed for PS2 Cheat Finder");
+            ui.label(archivefs_core::cheat_finder::pine::player::WHY_FLATPAK);
+            if !standalone.installs.is_empty() {
+                ui.label(
+                    "You have PCSX2 installed, but Cheat Finder needs the Flatpak version as \
+                     well. Your existing PCSX2 and its saves are not changed by installing it.",
+                );
+            }
+            ui.weak(format!("What EmuWiz found: {why}."));
+            if ui.button("Check again").clicked() {
+                click(Action::StartAgain);
+            }
+            return;
+        }
+        Readiness::CheckRequired { build } => {
+            let short: String = build.chars().take(12).collect();
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "Cheat Finder has not been checked with this version of PCSX2 yet (build \
+                     {short}); PCSX2 was probably updated. Playing the game normally is not \
+                     affected. The check runs in a session of its own that reads none of your \
+                     saves, and a pass is remembered for this version."
+                ),
+            );
+            if !page.waiting && primary(ui, CHECK_VERSION) {
+                click(Action::CheckVersion);
+            }
+            return;
+        }
+        Readiness::Ready { .. } => {}
+    }
+    if standalone.installs.is_empty() {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "No PCSX2 settings were found. Start PCSX2 once and set it up (BIOS and a memory \
+             card), then press Check again.",
+        );
+        if ui.button("Check again").clicked() {
+            click(Action::StartAgain);
+        }
+        return;
+    }
+    if standalone.installs.len() > 1 {
+        ui.strong("Whose memory cards and settings");
+        ui.weak(archivefs_core::cheat_finder::pine::player::WHY_FLATPAK);
+    }
+    for (index, install) in standalone.installs.iter().enumerate() {
+        let cards = match &install.cards {
+            Ok(cards) if cards.is_empty() => "no memory card enabled".to_string(),
+            Ok(cards) => cards
+                .iter()
+                .map(|(slot, file)| {
+                    format!(
+                        "slot {slot}: {}",
+                        file.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            Err(why) => format!("cannot be used: {why}"),
+        };
+        let text = format!("{} ({cards})", install.label);
+        if standalone.installs.len() == 1 {
+            ui.label(format!("Memory cards and settings: {text}"));
+        } else if ui
+            .add_enabled(
+                install.cards.is_ok(),
+                egui::RadioButton::new(standalone.install == Some(index), text),
+            )
+            .clicked()
+        {
+            click(Action::ChooseInstall(index));
+        }
+    }
+    let chosen = standalone.install.is_some();
+    if !chosen {
+        ui.weak(
+            "Choose one. The session copies that installation's memory cards, and Keep \
+             Progress writes back only to those same cards. Saves are never moved between \
+             installations.",
+        );
+    }
+    ui.strong("Start from");
+    let mut fresh = standalone.fresh;
+    if ui
+        .radio_value(
+            &mut fresh,
+            false,
+            "Copies of my memory cards and save states",
+        )
+        .clicked()
+        || ui
+            .radio_value(&mut fresh, true, "A fresh game (none of my saves are read)")
+            .clicked()
+    {
+        click(Action::SetFresh(fresh));
+    }
+    let mut keep = standalone.keep_progress && !standalone.fresh;
+    if ui
+        .add_enabled(
+            !standalone.fresh,
+            egui::Checkbox::new(&mut keep, "Keep my progress when the game closes"),
+        )
+        .clicked()
+    {
+        click(Action::SetKeepProgress(keep));
+    }
+    ui.weak(if standalone.fresh {
+        "A fresh game's progress is discarded when the game closes."
+    } else if keep {
+        "When you close the game, the saves this game made in the session are merged into \
+         your own memory cards as they are then. Each card is backed up and checked first, and \
+         each merged save can be undone. Any other save that changed waits for your choice; \
+         nothing is thrown away."
+    } else {
+        "Without this, progress made in the session is discarded when the game closes."
+    });
+    let may_start = !page.waiting && (chosen || standalone.fresh);
+    if may_start && primary(ui, "Start the game") {
+        click(Action::Start);
+    }
+    ui.add_space(6.0);
+    ui.label("Or play with your saved cheats for this game (same separate window).");
+    if may_start && ui.button("Play with saved cheats").clicked() {
+        click(Action::PlayWithCheats);
+    }
+}
+
 /// The confirmed game state and, when nothing is on its way, Pause game /
 /// Resume game (both when the state is not known). Setup and Playing only.
 fn game_controls(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
@@ -448,7 +883,7 @@ fn setup(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
     for step in SETUP_STEPS {
         ui.label(step);
     }
-    ui.weak(GAME_FOCUS_HINT);
+    focus_hint(ui, page);
     ui.label("What are you looking for?");
     let mut looking = page.looking_for;
     ui.radio_value(

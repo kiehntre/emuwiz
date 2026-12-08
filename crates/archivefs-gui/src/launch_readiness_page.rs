@@ -73,9 +73,13 @@ pub(crate) use retroarch_stop::retroarch_test_request;
 pub(crate) mod atari800;
 pub(crate) mod azahar;
 pub(crate) mod beebjit;
+#[cfg(target_os = "linux")]
+pub(crate) mod caprice32;
 pub(crate) mod hatari;
 pub(crate) mod launch_choice;
+pub(crate) mod mesen;
 pub(crate) mod openrct2;
+pub(crate) mod ps3_package;
 mod rmg;
 mod sameboy;
 pub(crate) mod saturn_core;
@@ -162,6 +166,19 @@ pub(crate) enum IdentityUnknownReason {
     /// system's display name). The person must confirm the system first;
     /// a folder guess never becomes trusted platform identity by itself.
     FolderOnly(&'static str),
+    /// [`Self::FolderOnly`], and no emulator installed here can try a game
+    /// that is not identified as one for that system (payload: its display
+    /// name): a native emulator that starts catalogue-verified files only,
+    /// and no RetroArch core for the system. No try is offered, so none is
+    /// promised (#753 acceptance at 3e641d7c: an uncatalogued Amstrad CPC
+    /// disk with Caprice32 alone); changing the system stays open.
+    FolderOnlyNoRoute(&'static str),
+    /// The file was verified as a game for this system (payload: its display
+    /// name) and has been changed since, so it is no longer that verified
+    /// file and nothing else says what it is. Refused exactly as
+    /// [`Self::FolderOnly`] would be; this only says what happened. No try is
+    /// offered: the file is restored, or scanned again as what it now is.
+    ChangedSinceVerified(&'static str),
     /// No system is recorded for this game at all, but its format is one that
     /// at least one system with an installed launch route lists, and its own
     /// bytes rule none of those out. The person may try it once as one of
@@ -194,6 +211,7 @@ impl IdentityUnknownReason {
             Self::SystemNotChosen
                 | Self::NotConfirmed
                 | Self::FolderOnly(_)
+                | Self::FolderOnlyNoRoute(_)
                 | Self::SystemUnknown
                 | Self::MediaConflict { .. }
         )
@@ -233,14 +251,18 @@ impl IdentityUnknownReason {
             Self::AmigaHardDisk => format!("Amiga hard-disk image. {AMIGA_HDF_NOTE}"),
             Self::AmigaIpf => format!("Amiga IPF image. {AMIGA_IPF_NOTE}"),
             Self::FolderOnly(system) => format!(
-                "Only the folder name says this is a {system} game, and this file format is used by other systems too. Confirm the system on the identity screen to try launching it."
+                "Only the folder name says this is {a_system} game, and this file format is used by other systems too. Review identity shows what EmuWiz knows and lets you choose the system yourself.", a_system = archivefs_core::platform::with_article(system)),
+            Self::FolderOnlyNoRoute(system) => format!(
+                "Only the folder name says this is {a_system} game, and no emulator installed here can try a game it cannot identify. Review identity shows what EmuWiz knows and lets you choose the system yourself.",
+                a_system = archivefs_core::platform::with_article(system)
             ),
+            Self::ChangedSinceVerified(system) => format!(
+                "This file has changed since EmuWiz verified it as {a_system} game. It is no longer that verified file and may not be a valid {system} game file, so EmuWiz will not start it. Put the original file back, or rescan its folder so it is checked again.", a_system = archivefs_core::platform::with_article(system)),
             Self::SystemUnknown => {
                 "No system is recorded for this game. Try it once as a compatible system, or choose the system on the identity screen.".into()
             }
             Self::NoLaunchRoute(system) => format!(
-                "The file's own header says this is a {system} game. No emulator installed here starts {system} games, and EmuWiz will not start it as another system. Install one that does (for {system}, the PicoDrive core in RetroArch), then press Retry readiness check."
-            ),
+                "The file's own header says this is {a_system} game. No emulator installed here starts {system} games, and EmuWiz will not start it as another system. Install one that does (for {system}, the PicoDrive core in RetroArch), then press Retry readiness check.", a_system = archivefs_core::platform::with_article(system)),
             Self::MediaConflict { recorded, content } => format!(
                 "This game is recorded as {recorded}, but the file's own header says {content}. EmuWiz will not start it as {recorded}. Change the system on the identity screen."
             ),
@@ -260,6 +282,8 @@ impl IdentityUnknownReason {
             Self::AmigaHardDisk => "Amiga hard-disk image",
             Self::AmigaIpf => "Amiga IPF image",
             Self::FolderOnly(_) => "System taken from the folder name",
+            Self::FolderOnlyNoRoute(_) => "Nothing installed here can try this game",
+            Self::ChangedSinceVerified(_) => "This file has changed since it was verified",
             Self::SystemUnknown => "System not known",
             Self::NoLaunchRoute(_) => "No emulator installed for this system",
             Self::MediaConflict { .. } => "The file says it is for another system",
@@ -301,12 +325,28 @@ impl IdentityUnknownReason {
                  cannot start it from here. This is not caused by missing DAT verification."
             ),
             Self::FolderOnly(system) => format!(
-                "EmuWiz only knows this is a {system} game from the folder it is in, and this \
+                "EmuWiz only knows this is {a_system} game from the folder it is in, and this \
                  file format is shared with other systems, so it will not trust the folder on its \
-                 own. If it really is a {system} game, confirm the system and it can be started \
-                 with a \"game not identified\" warning. Your choice does not identify the game \
-                 or count as catalogue (DAT) verification."
+                 own. Where an emulator installed here can try it as {a_system} game, that \
+                 choice is listed below and starts it once with a \"game not identified\" \
+                 warning; when nothing is listed, no installed emulator can try it. Your choice \
+                 does not identify the game or count as catalogue (DAT) verification.", a_system = archivefs_core::platform::with_article(system)),
+            Self::FolderOnlyNoRoute(system) => format!(
+                "EmuWiz only knows this is {a_system} game from the folder it is in: no \
+                 catalogue confirms this file, and files of this type are also used by other \
+                 systems. The emulators installed here start only {system} games a catalogue \
+                 confirms, so nothing was started. A RetroArch core for {system} can try games \
+                 that are not confirmed. If the file is damaged or is not {a_system} game, no \
+                 emulator will start it. If you know which game this is, use Review identity.",
+                a_system = archivefs_core::platform::with_article(system)
             ),
+            Self::ChangedSinceVerified(system) => format!(
+                "EmuWiz verified this file as {a_system} game, and the file has been changed \
+                 since then. It is no longer that verified file, and it may not be a valid \
+                 {system} game file at all, so EmuWiz will not start it. If you did not mean \
+                 to change it, put the original file back. Otherwise rescan its folder so \
+                 EmuWiz checks the file as it is now. Nothing was started, and EmuWiz did \
+                 not change the file.", a_system = archivefs_core::platform::with_article(system)),
             Self::SystemUnknown => {
                 "EmuWiz has no system recorded for this game and the file does not say which \
                  system it is for. You can try it once as one of the compatible systems listed \
@@ -317,15 +357,16 @@ impl IdentityUnknownReason {
             }
             Self::FileNotChecked(_) => self.blocker_text(),
             Self::NoLaunchRoute(system) => format!(
-                "The file's own header says this is a {system} game. No installed emulator \
+                "The file's own header says this is {a_system} game. No installed emulator \
                  starts {system} games, and the header rules out every other system, so nothing \
                  is offered to try and nothing is remembered. Nothing is wrong with the file. \
-                 This is not caused by missing DAT verification."
-            ),
+                 This is not caused by missing DAT verification.", a_system = archivefs_core::platform::with_article(system)),
             Self::MediaConflict { recorded, content } => format!(
-                "This game is recorded as {recorded}, but the file's own header says it is a \
-                 {content} game. EmuWiz will not start it with a {recorded} emulator. Change the \
-                 system to match the file, or check whether the file was put in the wrong folder."
+                "This game is recorded as {recorded}, but the file's own header says it is \
+                 {a_content} game. EmuWiz will not start it with {a_recorded} emulator. Change the \
+                 system to match the file, or check whether the file was put in the wrong folder.",
+                a_content = archivefs_core::platform::with_article(content),
+                a_recorded = archivefs_core::platform::with_article(recorded)
             ),
         }
     }
@@ -641,14 +682,30 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Mgba(_)) => vec![mgba::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Rmg(_)) => vec![rmg::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Stella(_)) => vec![stella::LIMITATION],
-            Self::Standalone(StandaloneLaunchRequest::Hatari(_)) => vec![hatari::LIMITATION],
+            Self::Standalone(StandaloneLaunchRequest::Hatari(request)) => {
+                vec![request.limitation()]
+            }
             Self::Standalone(StandaloneLaunchRequest::Beebjit(_)) => vec![beebjit::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Snes9x(_)) => vec![snes9x::LIMITATION],
+            Self::Standalone(StandaloneLaunchRequest::Mesen(_)) => vec![mesen::LIMITATION],
             #[cfg(target_os = "linux")]
             Self::Standalone(StandaloneLaunchRequest::Atari800(_)) => vec![
                 atari800::LIMITATION,
                 atari800::FIRMWARE_CAVEAT,
                 archivefs_core::launch::atari800::DISPOSABLE_SESSION_WARNING,
+            ],
+            #[cfg(target_os = "linux")]
+            Self::Standalone(StandaloneLaunchRequest::AmiberryAdf(_)) => vec![
+                archivefs_core::launch::AMIBERRY_ADF_LIMITATION,
+                archivefs_core::launch::AMIBERRY_ADF_DISPOSABLE_WARNING,
+            ],
+            #[cfg(target_os = "linux")]
+            Self::Standalone(StandaloneLaunchRequest::Caprice32(_)) => vec![
+                caprice32::LIMITATION,
+                caprice32::FIRMWARE_CAVEAT,
+                caprice32::START_CAVEAT,
+                caprice32::SAVE_CAVEAT,
+                archivefs_core::launch::caprice32::DISPOSABLE_SESSION_WARNING,
             ],
             _ => Vec::new(),
         }
@@ -659,10 +716,9 @@ impl TypedLaunchRequest {
     /// compatibility warning.
     pub(crate) fn unverified_status_label(&self) -> &'static str {
         match self {
+            Self::Standalone(StandaloneLaunchRequest::Hatari(request)) => request.status_label(),
             Self::Standalone(
-                StandaloneLaunchRequest::Desmume(_)
-                | StandaloneLaunchRequest::SameBoy(_)
-                | StandaloneLaunchRequest::Hatari(_),
+                StandaloneLaunchRequest::Desmume(_) | StandaloneLaunchRequest::SameBoy(_),
             ) => "Ready, identity not DAT-verified",
             Self::Standalone(StandaloneLaunchRequest::Beebjit(request)) => request.status_label(),
             Self::Standalone(
@@ -675,6 +731,10 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Atari800(_)) => {
                 "Ready, temporary session, firmware unverified"
             }
+            #[cfg(target_os = "linux")]
+            Self::Standalone(
+                StandaloneLaunchRequest::AmiberryAdf(_) | StandaloneLaunchRequest::Caprice32(_),
+            ) => "Ready, temporary session, firmware unverified",
             _ => "Ready, compatibility unverified",
         }
     }
@@ -1142,6 +1202,14 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
                     StandaloneLaunchRequest::Stella(request),
                 ));
             }
+            // Hatari for a catalogue-verified Atari ST disk: click-time
+            // identity re-derivation, profile/TOS rediscovery, Core preflight
+            // and the isolated session (see `hatari`).
+            if let Some(Ok(request)) = hatari::offer_for(plan, candidate) {
+                return Some(TypedLaunchRequest::Standalone(
+                    StandaloneLaunchRequest::Hatari(request),
+                ));
+            }
             // Atari800: click-time setup, firmware and disk recheck, then
             // Core's sandboxed disposable session.
             // Play starts it only as the chosen route or the sole ready one.
@@ -1158,11 +1226,36 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
                     StandaloneLaunchRequest::Atari800(request),
                 ));
             }
+            // Native Caprice32: the same opt-in rule. RetroArch's cap32 route
+            // keeps Play; native starts only when chosen or the sole route.
+            #[cfg(target_os = "linux")]
+            if matches!(
+                candidate.preference,
+                CandidatePreference::Remembered | CandidatePreference::SoleEligible
+            ) && let Some(Ok(request)) = caprice32::offer_for(plan, candidate)
+            {
+                return Some(TypedLaunchRequest::Standalone(
+                    StandaloneLaunchRequest::Caprice32(request),
+                ));
+            }
             // Snes9x: the same click-time rediscovery, content and identity
             // recheck, Core preflight and spawn as the Gold panel's offer.
             if let Some(Ok(request)) = snes9x::offer_for(plan, candidate) {
                 return Some(TypedLaunchRequest::Standalone(
                     StandaloneLaunchRequest::Snes9x(request),
+                ));
+            }
+            // Native Mesen 2 (NES/FDS): opt-in like Atari800. Play starts it
+            // only as the chosen route or the sole ready one, never in place
+            // of another working route. Click time rediscovers the profile,
+            // re-reads the recorded version check and hashes the program.
+            if matches!(
+                candidate.preference,
+                CandidatePreference::Remembered | CandidatePreference::SoleEligible
+            ) && let Some(Ok(request)) = mesen::offer_for(plan, candidate)
+            {
+                return Some(TypedLaunchRequest::Standalone(
+                    StandaloneLaunchRequest::Mesen(request),
                 ));
             }
             if let Some(request) = azahar
@@ -1269,6 +1362,30 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
             GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, reason)
         });
     }
+    // Native Caprice32 is the only way to play this game and cannot start:
+    // say exactly why (setup, or no catalogue-verified identity).
+    #[cfg(target_os = "linux")]
+    if requests.is_empty()
+        && let mut preferred_candidates = plan.candidates.iter().filter(preferred)
+        && let (Some(only), None) = (preferred_candidates.next(), preferred_candidates.next())
+        && let Some(Err(reason)) = caprice32::offer_for(plan, only)
+    {
+        if caprice32::is_checking(&reason) {
+            return GamerPlayAction::BlockedTyped(GamerBlocker::new(
+                GamerBlockerKind::CheckingGame,
+                reason,
+            ));
+        }
+        return GamerPlayAction::BlockedTyped(if only.readiness == LaunchReadiness::Blocked {
+            GamerBlocker::for_emulator(
+                GamerBlockerKind::EmulatorSetupIncomplete,
+                "Caprice32",
+                reason,
+            )
+        } else {
+            GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, reason)
+        });
+    }
     if requests.len() == 1 {
         return GamerPlayAction::Launch(Box::new(
             requests.into_iter().next().expect("one request"),
@@ -1279,6 +1396,31 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
             GamerBlockerKind::MultipleChoices,
             "More than one safe emulator choice is available; choose one explicitly.",
         ));
+    }
+    // A RetroArch route that is ready but whose launch request was refused:
+    // the player is told RetroArch's own reason, never that some other
+    // emulator is not installed.
+    if let Some(refusal) = plan
+        .candidates
+        .iter()
+        .filter(preferred)
+        .filter(|candidate| {
+            matches!(candidate.target, LaunchTarget::RetroArchCore { .. })
+                && candidate.retroarch_play_eligible()
+        })
+        .find_map(|candidate| {
+            retroarch_launch_request_checked(plan, candidate, retroarch.as_ref()).err()
+        })
+    {
+        return GamerPlayAction::BlockedTyped(if refusal.installation_problem() {
+            GamerBlocker::for_emulator(
+                GamerBlockerKind::EmulatorSetupIncomplete,
+                "RetroArch",
+                refusal.message(),
+            )
+        } else {
+            GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, refusal.message())
+        });
     }
     let mut blocker = gamer_blocker_for_plan(plan, *retroarch_scanned, *standalone_scans_complete);
     // The generic plan blocker only says "ineligible". When the shared
@@ -1372,6 +1514,15 @@ pub(crate) struct AmigaWHDLoadLaunchContext {
         String,
         String,
         archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipLaunchRequest,
+    )>,
+    /// Native Amiberry requests for a DAT-verified single-disk ADF, keyed
+    /// like `requests` (adapter `amiberry`, which WHDLoad also uses: its
+    /// requests exist only for WHDLoad content).
+    #[cfg(target_os = "linux")]
+    pub(crate) amiberry_adf: Vec<(
+        String,
+        String,
+        archivefs_core::launch::AmiberryAdfLaunchRequest,
     )>,
 }
 
@@ -1497,12 +1648,21 @@ pub(crate) enum StandaloneProcess {
     /// Atari800 in its private scratch workspace; the sandbox owns cleanup.
     #[cfg(target_os = "linux")]
     Atari800(Box<archivefs_core::launch::atari800_setup::LaunchedAtari800>),
+    /// Native Caprice32 in its private scratch workspace; the sandbox owns
+    /// cleanup.
+    #[cfg(target_os = "linux")]
+    Caprice32(Box<archivefs_core::launch::caprice32_setup::LaunchedCaprice32>),
     Hatari(archivefs_core::launch::process_spawn::WatchedProcess),
     Beebjit(archivefs_core::launch::process_spawn::WatchedProcess),
     Snes9x(archivefs_core::launch::process_spawn::WatchedProcess),
+    /// Mesen, with a zipped NES game's private extracted copy, if any.
+    Mesen(archivefs_core::launch::LaunchedMesenProcess),
     SameBoy(archivefs_core::launch::LaunchedSameBoyProcess),
     Rmg(archivefs_core::launch::process_spawn::WatchedProcess),
     AmiberryCd(archivefs_core::launch::LaunchedAmiberryCdProcess),
+    /// Amiberry in its private scratch workspace; the sandbox owns cleanup.
+    #[cfg(target_os = "linux")]
+    AmiberryAdf(Box<archivefs_core::launch::LaunchedAmiberryAdf>),
     /// MAME started through the canonical per-launch cheat runtime; the session
     /// owns the temporary cheat workspace and removes it after MAME exits.
     MameCheats(
@@ -1592,6 +1752,8 @@ pub(crate) struct StandaloneLaunchState {
     vice_trainers: vice::trainers::Chooser,
     #[cfg(target_os = "linux")]
     atari800: atari800::Panel,
+    #[cfg(target_os = "linux")]
+    caprice32: caprice32::Panel,
 }
 
 impl StandaloneLaunchState {
@@ -1795,12 +1957,17 @@ impl StandaloneLaunchState {
                     StandaloneProcess::Stella(p) => p.poll().is_some(),
                     #[cfg(target_os = "linux")]
                     StandaloneProcess::Atari800(p) => p.process.process.poll().is_some(),
+                    #[cfg(target_os = "linux")]
+                    StandaloneProcess::Caprice32(p) => p.process.process.poll().is_some(),
                     StandaloneProcess::Hatari(p) => p.poll().is_some(),
                     StandaloneProcess::Beebjit(p) => p.poll().is_some(),
                     StandaloneProcess::Snes9x(p) => p.poll().is_some(),
+                    StandaloneProcess::Mesen(p) => p.poll().is_some(),
                     StandaloneProcess::SameBoy(p) => p.poll().is_some(),
                     StandaloneProcess::Rmg(p) => p.poll().is_some(),
                     StandaloneProcess::AmiberryCd(p) => p.poll().is_some(),
+                    #[cfg(target_os = "linux")]
+                    StandaloneProcess::AmiberryAdf(p) => p.process.process.poll().is_some(),
                     StandaloneProcess::MameCheats(session) => {
                         session.poll();
                         session.is_finished()
@@ -1883,8 +2050,15 @@ impl StandaloneLaunchState {
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Atari800(launched)))) => {
                 atari800::exit_failure(launched)
             }
+            #[cfg(target_os = "linux")]
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Caprice32(launched)))) => {
+                caprice32::exit_failure(launched)
+            }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Snes9x(process)))) => {
                 process.exit_report().and_then(snes9x::exit_failure)
+            }
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Mesen(process)))) => {
+                mesen::exit_failure(process)
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::SameBoy(process)))) => {
                 process.exit_report().and_then(sameboy::exit_failure)
@@ -2074,12 +2248,19 @@ pub(crate) enum StandaloneLaunchRequest {
     Stella(stella::Request),
     #[cfg(target_os = "linux")]
     Atari800(atari800::Request),
+    #[cfg(target_os = "linux")]
+    Caprice32(caprice32::Request),
     Hatari(hatari::Request),
     Beebjit(beebjit::Request),
     Snes9x(snes9x::Request),
+    Mesen(mesen::Request),
     SameBoy(sameboy::Request),
     Rmg(rmg::Request),
     AmiberryCd(amiberry_cd::Request),
+    /// One DAT-verified single-disk ADF in native Amiberry; core re-derives
+    /// the identity, re-reviews the profile and plays a private copy.
+    #[cfg(target_os = "linux")]
+    AmiberryAdf(Box<archivefs_core::launch::AmiberryAdfLaunchRequest>),
     DuckStation(
         DuckStationLaunchRequest,
         archivefs_core::patch_manager::DuckStationProfileDiscoveryRoots,
@@ -2136,12 +2317,17 @@ impl StandaloneLaunchRequest {
             Self::Stella(_) => "Stella",
             #[cfg(target_os = "linux")]
             Self::Atari800(_) => "Atari800",
+            #[cfg(target_os = "linux")]
+            Self::Caprice32(_) => "Caprice32",
             Self::Hatari(_) => "Hatari",
             Self::Beebjit(_) => "beebjit",
             Self::Snes9x(_) => "Snes9x",
+            Self::Mesen(_) => "Mesen",
             Self::SameBoy(_) => "SameBoy",
             Self::Rmg(_) => "RMG",
             Self::AmiberryCd(_) => "Amiberry CD",
+            #[cfg(target_os = "linux")]
+            Self::AmiberryAdf(_) => "Amiberry",
             Self::DuckStation(..) => "DuckStation",
             Self::Ppsspp(_, _) => "PPSSPP",
             Self::MelonDs(_, _) => "melonDS",
@@ -2173,12 +2359,20 @@ impl StandaloneLaunchRequest {
             Self::Stella(r) => r.key(),
             #[cfg(target_os = "linux")]
             Self::Atari800(r) => r.key(),
+            #[cfg(target_os = "linux")]
+            Self::Caprice32(r) => r.key(),
             Self::Hatari(r) => r.key(),
             Self::Beebjit(r) => r.key(),
             Self::Snes9x(r) => r.key(),
+            Self::Mesen(r) => r.key(),
             Self::SameBoy(r) => r.key(),
             Self::Rmg(r) => r.key(),
             Self::AmiberryCd(r) => r.key(),
+            #[cfg(target_os = "linux")]
+            Self::AmiberryAdf(r) => (
+                r.reviewed.request.selected_content.clone(),
+                "amiberry".into(),
+            ),
             Self::DuckStation(r, ..) => (r.selected_content_path.clone(), "duckstation".into()),
             Self::Ppsspp(r, _) => (r.selected_content_path.clone(), "ppsspp".into()),
             Self::MelonDs(r, _) => (r.selected_content_path.clone(), "melonds".into()),
@@ -2222,12 +2416,19 @@ impl StandaloneLaunchRequest {
             Self::Stella(r) => r.execute().map(StandaloneProcess::Stella),
             #[cfg(target_os = "linux")]
             Self::Atari800(r) => r.execute().map(StandaloneProcess::Atari800),
+            #[cfg(target_os = "linux")]
+            Self::Caprice32(r) => r.execute().map(StandaloneProcess::Caprice32),
             Self::Hatari(r) => r.execute().map(StandaloneProcess::Hatari),
             Self::Beebjit(r) => r.execute().map(StandaloneProcess::Beebjit),
             Self::Snes9x(r) => r.execute().map(StandaloneProcess::Snes9x),
+            Self::Mesen(r) => r.execute().map(StandaloneProcess::Mesen),
             Self::SameBoy(r) => r.execute().map(StandaloneProcess::SameBoy),
             Self::Rmg(r) => r.execute().map(StandaloneProcess::Rmg),
             Self::AmiberryCd(r) => r.execute().map(StandaloneProcess::AmiberryCd),
+            #[cfg(target_os = "linux")]
+            Self::AmiberryAdf(r) => archivefs_core::launch::preflight_and_launch_amiberry_adf(&r)
+                .map(|launched| StandaloneProcess::AmiberryAdf(Box::new(launched)))
+                .map_err(|error| error.reason()),
             Self::Mame(r) => archivefs_core::launch::preflight_and_launch_mame(&r)
                 .map(StandaloneProcess::Mame)
                 .map_err(|error| format!("{error:?}")),
@@ -2650,10 +2851,107 @@ pub(crate) struct RetroArchLaunchState {
     /// dialog result.
     #[cfg(test)]
     pub(crate) pending_cheat_file: Option<PathBuf>,
+    /// The game key and start time of the run being tracked, so the save
+    /// states it writes can be recorded when it ends.
+    run_note: Option<(String, u64)>,
+    /// Records an ended run's save states; `None` is EmuWiz's own record
+    /// folder (and, in tests, nothing).
+    state_recorder: Option<StateRecorder>,
+}
+
+/// Hands an ended run to the one worker that records its save states
+/// (review of #780: never a new thread per run). Runs are recorded one at a
+/// time, in order; at most [`MAX_WAITING_RUNS`] wait, and a run that does not
+/// fit is left unrecorded (its states are then simply Unknown, as when
+/// nothing was recorded). The worker ends with the program.
+#[cfg(not(test))]
+fn record_states_of(
+    run: archivefs_core::save_library::state_origin::RetroArchRun,
+    profile: archivefs_core::emulator_environment::retroarch::ProfileRef,
+) {
+    use archivefs_core::emulator_environment::retroarch::ProfileRef;
+    use archivefs_core::save_library::state_origin::{self, RetroArchRun};
+    use std::sync::{OnceLock, mpsc};
+    const MAX_WAITING_RUNS: usize = 8;
+    static WORKER: OnceLock<Option<mpsc::SyncSender<(RetroArchRun, ProfileRef)>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (send, receive) = mpsc::sync_channel::<(RetroArchRun, ProfileRef)>(MAX_WAITING_RUNS);
+        std::thread::Builder::new()
+            .name("state-origin-recorder".into())
+            .spawn(move || {
+                for (run, profile) in receive {
+                    if let (Ok(root), Ok(folder)) = (
+                        state_origin::default_record_root(),
+                        state_origin::retroarch_state_folder(profile),
+                    ) {
+                        let _ =
+                            state_origin::record_retroarch_run(&root, &run, &folder, unix_now());
+                    }
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    if let Some(worker) = worker {
+        let _ = worker.try_send((run, profile));
+    }
+}
+
+/// Called once with each ended RetroArch run EmuWiz launched.
+pub(crate) type StateRecorder =
+    std::sync::Arc<dyn Fn(archivefs_core::save_library::state_origin::RetroArchRun) + Send + Sync>;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl RetroArchLaunchState {
+    /// The run that just ended: the build, core and game that made any save
+    /// state it wrote are recorded (off this thread), so those states can be
+    /// restored as Verified later. Never fails the launch; with nothing
+    /// recorded a state is simply Unknown.
+    fn record_run(
+        &mut self,
+        facts: &archivefs_core::launch::execution::LaunchCommandFacts,
+        cheats: bool,
+    ) {
+        let Some((game_key, launched)) = self.run_note.take() else {
+            return;
+        };
+        // For a Flatpak launch the program EmuWiz started is `flatpak`, not
+        // RetroArch, so there is no RetroArch build to fingerprint: nothing
+        // is recorded and the states it wrote stay Unknown, never Verified
+        // against the wrong program.
+        if facts.profile.profile_kind == ProfileKind::Flatpak {
+            return;
+        }
+        let run = archivefs_core::save_library::state_origin::RetroArchRun {
+            executable: facts.executable.clone(),
+            arguments: facts.arguments.clone(),
+            content: facts.content_path.clone(),
+            game_key: Some(game_key),
+            made_with_cheats: cheats,
+            launched_unix_seconds: launched,
+        };
+        match &self.state_recorder {
+            Some(record) => record(run),
+            #[cfg(not(test))]
+            None => record_states_of(run, facts.profile),
+            #[cfg(test)]
+            None => {}
+        }
+    }
 }
 
 #[cfg(test)]
 impl RetroArchLaunchState {
+    /// Hands each ended run to `recorder` instead of recording nothing.
+    pub(crate) fn record_states_with(&mut self, recorder: StateRecorder) {
+        self.state_recorder = Some(recorder);
+    }
+
     /// Run the core-name probe through `probe` instead of re-executing the
     /// current binary (a test binary cannot serve the production probe).
     /// Read cheat sets from `root` instead of EmuWiz's default cheat cache.
@@ -2735,6 +3033,7 @@ impl RetroArchLaunchState {
             },
             RetroArchLaunchStage::Running { mut process, stop } => {
                 if process.poll().is_some() {
+                    self.record_run(&process.command_facts, false);
                     self.tracked = Some((key, RetroArchLaunchStage::exited(process, stop)));
                     true
                 } else {
@@ -2788,6 +3087,10 @@ impl RetroArchLaunchState {
                     let report = session.process_mut().and_then(|p| p.poll());
                     let saves = SaveCheck::of_exit(report);
                     let failure = failure_notice::FailureNotice::of_exit(report);
+                    if let Some(facts) = session.process_mut().map(|p| p.command_facts.clone()) {
+                        // Only a launch that started with cheats gets here.
+                        self.record_run(&facts, true);
+                    }
                     self.tracked = Some((
                         key,
                         RetroArchLaunchStage::ExitedCheats {
@@ -2869,6 +3172,7 @@ impl RetroArchLaunchState {
         }
         self.cheats_left_out = None;
         let key = RetroArchLaunchKey::from_request(&request);
+        self.run_note = Some((request.expected_game_key.clone(), unix_now()));
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let filesystem = HostReadOnlyFilesystem;
@@ -2893,6 +3197,20 @@ impl RetroArchLaunchState {
             let _ = sender.send(result);
         });
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
+    }
+
+    /// Says, where a Play with cheats says which cheats it left out, why the
+    /// launch just started for `request` did not apply the game's cheats at
+    /// all. Call after [`Self::start`]; nothing is said for another launch.
+    pub(crate) fn note_cheats_not_applied(&mut self, request: &RetroArchLaunchRequest, note: &str) {
+        let key = RetroArchLaunchKey::from_request(request);
+        if self
+            .tracked
+            .as_ref()
+            .is_some_and(|(tracked, _)| *tracked == key)
+        {
+            self.cheats_left_out = Some((key, CheatsLeftOut::Known(note.to_string())));
+        }
     }
 
     /// Stage B: Play with the cheats turned on for this game in EmuWiz's
@@ -2946,6 +3264,7 @@ impl RetroArchLaunchState {
             return;
         };
         let key = RetroArchLaunchKey::from_request(&request);
+        self.run_note = Some((request.expected_game_key.clone(), unix_now()));
         let probe = self
             .probe
             .clone()
@@ -2974,6 +3293,7 @@ impl RetroArchLaunchState {
         }
         self.cheats_left_out = None;
         let key = RetroArchLaunchKey::from_request(&request);
+        self.run_note = Some((request.expected_game_key.clone(), unix_now()));
         let probe = self
             .probe
             .clone()
@@ -3554,6 +3874,21 @@ impl Pcsx2LaunchState {
         }
     }
 
+    /// Play with the cheats turned on for this disc in Game Details.
+    pub(crate) fn start_library_cheats(
+        &mut self,
+        request: &Pcsx2LaunchRequest,
+        evidence: &[FirmwareIdentityRecord],
+    ) {
+        if self.is_active() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        self.cheats.start_library(request, evidence);
+        #[cfg(not(target_os = "linux"))]
+        let _ = (request, evidence);
+    }
+
     /// Re-derives the PCSX2 discovery roots fresh from the environment
     /// inside the background thread (never the roots captured at button-
     /// render time) - the same "never trust cached readiness as execution
@@ -4047,6 +4382,20 @@ fn retroarch_launch_request(
     retroarch_launch_request_unexplained(plan, candidate, retroarch).ok()
 }
 
+thread_local! {
+    /// Whether this thread may open a game file while building a launch
+    /// request. Off everywhere by default: the UI thread never blocks on a
+    /// game or archive that may sit on a remote mount.
+    static FILE_READS_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as a background worker, which may open game files
+/// while building a launch request (see `nes_core_format`). Called by
+/// `backend::spawn_worker`, the one launcher of GUI background threads.
+pub(crate) fn allow_file_reads_on_this_thread() {
+    FILE_READS_ALLOWED.with(|allowed| allowed.set(true));
+}
+
 /// Why a candidate has no plain RetroArch launch request, from the same
 /// checks that build one, so Play, the launch page and the bezel panel
 /// explain the refusal that actually applied.
@@ -4065,7 +4414,14 @@ pub(crate) enum RetroArchRequestRefusal {
     MultiDisc,
     NeedsMount,
     NotPlainFile,
-    FlatpakProfile,
+    /// A headerless NES dump with the genuine Nestopia core, which cannot
+    /// start it (see `archivefs_core::launch::nes_core_format`). A game-level
+    /// refusal: the installation is not the problem.
+    NesHeaderRequired,
+    /// The Flatpak RetroArch cannot start this game: the reason the command
+    /// planner gave (no `flatpak` program, or a file or folder its sandbox
+    /// cannot be shown safely). Preflight refuses the same launch.
+    FlatpakRefused(String),
     Unconfirmed,
 }
 
@@ -4077,7 +4433,7 @@ impl RetroArchRequestRefusal {
             Self::Installation(_)
                 | Self::ProgramChanged(_)
                 | Self::ProgramMissing
-                | Self::FlatpakProfile
+                | Self::FlatpakRefused(_)
         )
     }
 
@@ -4100,7 +4456,12 @@ impl RetroArchRequestRefusal {
             Self::NotPlainFile => {
                 "This game is not a single plain file RetroArch opens directly (for example it is inside an archive).".into()
             }
-            Self::FlatpakProfile => "The Flatpak RetroArch can't be used for Play or bezel Apply. Choose a native or verified AppImage installation in Emulator Setup.".into(),
+            Self::NesHeaderRequired => {
+                archivefs_core::launch::nes_core_format::NESTOPIA_NEEDS_HEADER.into()
+            }
+            Self::FlatpakRefused(detail) => format!(
+                "The Flatpak RetroArch can't start this game: {detail}. EmuWiz does not switch to another RetroArch by itself; to use a different one, choose it in Emulator Setup. Nothing was started or changed."
+            ),
             Self::Unconfirmed => {
                 "EmuWiz can't confirm the RetroArch settings this game launches with.".into()
             }
@@ -4122,7 +4483,7 @@ pub(crate) fn retroarch_launch_request_checked(
     retroarch_launch_request_unexplained(plan, candidate, retroarch).map_err(|refusal| {
         let game_format = matches!(
             refusal,
-            R::MultiDisc | R::NeedsMount | R::NotPlainFile | R::NotRetroArch
+            R::MultiDisc | R::NeedsMount | R::NotPlainFile | R::NotRetroArch | R::NesHeaderRequired
         );
         if game_format {
             return refusal;
@@ -4165,7 +4526,13 @@ fn retroarch_launch_request_unexplained(
     if candidate.content.requires_mount {
         return Err(R::NeedsMount);
     }
-    if candidate.content.container != Some(LaunchContainerKind::PlainFile) {
+    // One plain file, or a validated PlayStation CUE/BIN release, which is
+    // handed over as its sheet (owner 2026-12-05). Preflight inspects the
+    // sheet and its tracks again before anything starts.
+    if !matches!(
+        candidate.content.container,
+        Some(LaunchContainerKind::PlainFile | LaunchContainerKind::CueBin)
+    ) {
         return Err(R::NotPlainFile);
     }
     let content_path = candidate
@@ -4173,12 +4540,61 @@ fn retroarch_launch_request_unexplained(
         .resolved_path
         .clone()
         .ok_or(R::NotPlainFile)?;
+    // The genuine Nestopia cannot start a headerless NES dump: Play would open
+    // and close RetroArch without a game, so the game is not Ready. A core
+    // that is not found, or any file that cannot be read, is never refused.
+    if let Some(context) = retroarch
+        && platform_id == "NES"
+        && core_stem == "nestopia"
+        && context
+            .environment
+            .profiles
+            .iter()
+            .find(|p| p.profile_kind == profile.profile_kind && p.scope == profile.scope)
+            .and_then(|found| found.cores.iter().find(|core| core.core_stem == *core_stem))
+            .is_some_and(|core| {
+                let core_path = std::path::Path::new(&core.full_path.display);
+                // Only a background thread opens the game; everywhere else
+                // (the UI thread) reads what the background check found.
+                if FILE_READS_ALLOWED.with(std::cell::Cell::get) {
+                    archivefs_core::launch::nes_core_format::nestopia_cannot_start(
+                        core_path,
+                        platform_id,
+                        &content_path,
+                    )
+                } else {
+                    archivefs_core::launch::nes_core_format::nestopia_cannot_start_cached(
+                        core_path,
+                        platform_id,
+                        &content_path,
+                    )
+                }
+            })
+    {
+        return Err(R::NesHeaderRequired);
+    }
     let expected_appimage_executable = match profile.profile_kind {
         ProfileKind::Native => None,
         ProfileKind::AppImage => retroarch
             .ok_or(R::Unconfirmed)?
             .exact_appimage_executable(*profile),
-        ProfileKind::Flatpak => return Err(R::FlatpakProfile),
+        // Plain Play starts a Flatpak RetroArch with `flatpak run`, showing
+        // its sandbox only this game's folder. Whether that can be done is
+        // the command planner's decision, taken here from the same report
+        // preflight rebuilds, so Play is never offered for a press that
+        // would be refused.
+        ProfileKind::Flatpak => {
+            let context = retroarch.ok_or(R::Unconfirmed)?;
+            let planned = build_retroarch_command_plan(
+                &preview_identity(plan),
+                candidate,
+                &context.environment,
+            );
+            if let Some(blocker) = planned.blockers.first() {
+                return Err(R::FlatpakRefused(blocker.detail.clone()));
+            }
+            None
+        }
     };
     let no_verified_appimage = expected_appimage_executable.is_none();
     Ok(RetroArchLaunchRequest {
@@ -4234,14 +4650,16 @@ fn retroarch_launch_request_unexplained(
                 .iter()
                 .find(|p| p.profile_kind == profile.profile_kind && p.scope == profile.scope)
                 .ok_or(R::Unconfirmed)?;
-            let executable_paths: Vec<_> = if profile.profile_kind == ProfileKind::AppImage {
-                profile
+            let executable_paths: Vec<_> = match profile.profile_kind {
+                ProfileKind::AppImage => profile
                     .app_images
                     .iter()
                     .map(|candidate| &candidate.path)
-                    .collect()
-            } else {
-                profile.evidence.executables.iter().collect()
+                    .collect(),
+                // What is started is the `flatpak` program; a launcher
+                // script listed as evidence never is.
+                ProfileKind::Flatpak => profile.evidence.flatpak_program.iter().collect(),
+                ProfileKind::Native => profile.evidence.executables.iter().collect(),
             };
             match executable_paths.as_slice() {
                 [executable] if !executable.lossy => {
@@ -4319,7 +4737,7 @@ fn launch_error_message(error: &LaunchExecutionError) -> (&'static str, String) 
                     "This game's identity changed since it was last checked."
                 }
                 LaunchPreflightErrorKind::UnsupportedProfileKind => {
-                    "The selected RetroArch profile is not supported for launch."
+                    "The Flatpak RetroArch is supported for plain Play only; this kind of launch needs a native or AppImage RetroArch. Nothing was started."
                 }
                 LaunchPreflightErrorKind::AppImageMissing => {
                     "The selected RetroArch AppImage is no longer available."
@@ -5047,18 +5465,34 @@ fn launch_command_preview(
 ) -> Option<LaunchCommandSpec> {
     let identity = preview_identity(plan);
     match &candidate.target {
-        LaunchTarget::RetroArchCore { .. } => {
-            build_retroarch_command_plan(&identity, candidate, &retroarch?.environment)
-                .command
-                .map(|command| {
-                    let mut spec = command.command_spec();
-                    crate::multidisc_launch_view::preview_arguments(
-                        &mut spec.arguments,
-                        candidate.content.resolved_path.as_deref(),
-                        &multidisc_decision(candidate, retroarch, None),
-                    );
-                    spec
-                })
+        LaunchTarget::RetroArchCore { profile, .. } => {
+            let decision = multidisc_decision(candidate, retroarch, None);
+            // A Flatpak RetroArch handed a playlist is shown the playlist and
+            // every disc's folder: the preview lists exactly what Play grants.
+            let grants = match &decision {
+                archivefs_core::launch::MultiDiscLaunch::Playlist(playlist)
+                    if profile.profile_kind == ProfileKind::Flatpak =>
+                {
+                    archivefs_core::launch::multidisc_launch::flatpak_playlist_grants(playlist)
+                }
+                _ => Vec::new(),
+            };
+            archivefs_core::launch::build_retroarch_command_plan_with_grants(
+                &identity,
+                candidate,
+                &retroarch?.environment,
+                &grants,
+            )
+            .command
+            .map(|command| {
+                let mut spec = command.command_spec();
+                crate::multidisc_launch_view::preview_arguments(
+                    &mut spec.arguments,
+                    candidate.content.resolved_path.as_deref(),
+                    &decision,
+                );
+                spec
+            })
         }
         LaunchTarget::Standalone {
             adapter_id,
@@ -5350,6 +5784,24 @@ pub(crate) fn fsuae_ipf_zip_status_allows_request(candidate: &LaunchCandidate) -
         })
 }
 
+/// A catalogue-verified Amiberry ADF offer plays only when fully ready. A
+/// "Try anyway" offer (an unidentified disk the person confirmed as Amiga)
+/// keeps Play with its visible "game not identified" warning, exactly as
+/// RetroArch and the zipped-IPF FS-UAE route do; core re-derives the disk's
+/// key at the click and records nothing.
+#[cfg(target_os = "linux")]
+pub(crate) fn amiberry_adf_status_allows_request(
+    candidate: &LaunchCandidate,
+    request: &archivefs_core::launch::AmiberryAdfLaunchRequest,
+) -> bool {
+    if request.unverified {
+        return fsuae_ipf_zip_status_allows_request(candidate);
+    }
+    candidate.readiness == LaunchReadiness::Ready
+        && candidate.blockers.is_empty()
+        && candidate.warnings.is_empty()
+}
+
 pub(crate) fn standalone_status_allows_request(candidate: &LaunchCandidate) -> bool {
     if !candidate.blockers.is_empty() {
         return false;
@@ -5430,7 +5882,7 @@ fn standalone_launch_request(
             );
             let command = planned.command?;
             let executable = command.executable.clone();
-            let content_metadata = std::fs::symlink_metadata(&path).ok()?;
+            let content_identity = linked_or_plain_content_identity(&path)?;
             let executable_metadata = std::fs::symlink_metadata(&command.executable).ok()?;
             Some(StandaloneLaunchRequest::OpenMsx(
                 archivefs_core::launch::OpenMsxLaunchRequest {
@@ -5440,10 +5892,7 @@ fn standalone_launch_request(
                     profile_id: profile_id.clone(),
                     expected_executable: command.executable,
                     expected_machine: command.machine.into(),
-                    content_identity:
-                        archivefs_core::launch::process_spawn::CapturedFileIdentity::capture(
-                            &content_metadata,
-                        ),
+                    content_identity,
                     executable_identity:
                         archivefs_core::launch::process_spawn::CapturedFileIdentity::capture(
                             &executable_metadata,
@@ -5531,7 +5980,7 @@ fn standalone_launch_request(
             let config_identity = identity_of(profile.config_path.as_deref()?)?;
             Some(StandaloneLaunchRequest::MelonDs(
                 archivefs_core::launch::MelonDsLaunchRequest {
-                    content_identity: identity_of(&path)?,
+                    content_identity: linked_or_plain_content_identity(&path)?,
                     executable_identity: identity_of(&binding.executable)?,
                     config_identity,
                     selected_content_path: path,
@@ -5581,6 +6030,8 @@ fn standalone_launch_request(
                 archivefs_core::patch_manager::resolve_rpcs3_native_launch_binding(profile).ok()?;
             Some(StandaloneLaunchRequest::Rpcs3(
                 Rpcs3LaunchRequest {
+                    offered_content:
+                        archivefs_core::launch::linked_content::resolve_launch_content(&path).ok(),
                     selected_content_path: path,
                     expected_platform_id: platform,
                     expected_game_key: game_key,
@@ -5627,6 +6078,8 @@ fn standalone_launch_request(
                 archivefs_core::patch_manager::resolve_xenia_launch_binding(profile).ok()?;
             Some(StandaloneLaunchRequest::Xenia(
                 XeniaLaunchRequest {
+                    offered_content:
+                        archivefs_core::launch::linked_content::resolve_launch_content(&path).ok(),
                     selected_content_path: path,
                     expected_platform_id: platform,
                     expected_game_key: game_key,
@@ -5958,6 +6411,23 @@ fn typed_launch_request(
             StandaloneLaunchRequest::FsUaeIpfZip(Box::new(request.clone())),
         ));
     }
+    #[cfg(target_os = "linux")]
+    if let Some(context) = amiga_whdload
+        && let LaunchTarget::Standalone {
+            adapter_id,
+            profile_id,
+            ..
+        } = &candidate.target
+        && let Some((_, _, request)) = context
+            .amiberry_adf
+            .iter()
+            .find(|(adapter, profile, _)| adapter == adapter_id && profile == profile_id)
+        && amiberry_adf_status_allows_request(candidate, request)
+    {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::AmiberryAdf(Box::new(request.clone())),
+        ));
+    }
     standalone_launch_request(
         plan,
         candidate,
@@ -6097,7 +6567,7 @@ fn gamer_blocker_for_plan(
     }) {
         return GamerBlocker::new(
             GamerBlockerKind::NoSafeEmulator,
-            "The installed RetroArch PlayStation core may not be able to read CHD files, so Play is not offered. Install or set up the SwanStation RetroArch core or DuckStation to play this game.",
+            "The installed RetroArch PlayStation core may not be able to read CHD files, so Play is not offered. Install the PCSX ReARMed or SwanStation RetroArch core, or set up DuckStation, to play this game.",
         );
     }
 
@@ -6309,8 +6779,16 @@ fn show_candidate(
         let atari800_blocked = matches!(atari800_offer, Some(Err(_)));
         #[cfg(not(target_os = "linux"))]
         let atari800_blocked = false;
+        #[cfg(target_os = "linux")]
+        let caprice32_offer = caprice32::offer_for(plan, candidate);
+        #[cfg(target_os = "linux")]
+        let caprice32_blocked = matches!(caprice32_offer, Some(Err(_)));
+        #[cfg(not(target_os = "linux"))]
+        let caprice32_blocked = false;
         let snes9x_offer = snes9x::offer_for(plan, candidate);
         let snes9x_blocked = matches!(snes9x_offer, Some(Err(_)));
+        let mesen_offer = mesen::offer_for(plan, candidate);
+        let mesen_blocked = matches!(mesen_offer, Some(Err(_)));
         let sameboy_offer = sameboy::offer_for(plan, candidate);
         let sameboy_blocked = matches!(sameboy_offer, Some(Err(_)));
         let rmg_offer = rmg::offer_for(plan, candidate);
@@ -6321,7 +6799,9 @@ fn show_candidate(
             || desmume_blocked
             || stella_blocked
             || atari800_blocked
+            || caprice32_blocked
             || snes9x_blocked
+            || mesen_blocked
             || sameboy_blocked
             || rmg_blocked)
             .then_some(("Needs attention", widgets::StatusTone::Blocked));
@@ -6381,6 +6861,7 @@ fn show_candidate(
                             )
                             .is_some()
                                 || atari800_launchable(&chosen_plan, chosen)
+                                || caprice32_launchable(&chosen_plan, chosen)
                         })
                 });
             if let Some(choice) = launch_choice::show_controls(
@@ -6437,15 +6918,8 @@ fn show_candidate(
             detail_label(ui, "Content provenance", &candidate.content.provenance);
         });
 
-        if matches!(
-            candidate.target,
-            LaunchTarget::Standalone {
-                adapter_id: "mesen",
-                ..
-            }
-        ) {
-            ui.add_enabled(false, egui::Button::new("Launch Mesen"))
-                .on_hover_text(crate::emulator_setup::mesen::NATIVE_CONTRACT_BLOCKER);
+        if let Some(offer) = mesen_offer {
+            mesen::show_offer(ui, standalone_launch_state, offer);
         }
         match retroarch_request {
             Some(Ok(request)) => {
@@ -6523,6 +6997,10 @@ fn show_candidate(
         if let Some(offer) = atari800_offer {
             atari800::show_offer(ui, standalone_launch_state, offer);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(offer) = caprice32_offer {
+            caprice32::show_offer(ui, standalone_launch_state, offer);
+        }
         if let Some(offer) = snes9x_offer {
             snes9x::show_offer(ui, standalone_launch_state, offer);
         }
@@ -6572,10 +7050,7 @@ fn show_candidate(
             show_amiga_whdload_launch_action(ui, amiga_whdload_launch_state, request);
         }
         if let Some(context) = amiga_whdload
-            && let Some(TypedLaunchRequest::Standalone(
-                request @ (StandaloneLaunchRequest::FsUaeAdf(_)
-                | StandaloneLaunchRequest::FsUaeIpfZip(_)),
-            )) = typed_launch_request(
+            && let Some(TypedLaunchRequest::Standalone(request)) = typed_launch_request(
                 plan,
                 candidate,
                 None,
@@ -6589,6 +7064,7 @@ fn show_candidate(
                 None,
                 Some(context),
             )
+            && is_amiga_floppy_request(&request)
         {
             ui.add_space(6.0);
             show_standalone_launch_action(ui, standalone_launch_state, request);
@@ -6597,10 +7073,34 @@ fn show_candidate(
     open_doctor
 }
 
+/// The standalone Amiga floppy routes offered from the Amiga launch context.
+fn is_amiga_floppy_request(request: &StandaloneLaunchRequest) -> bool {
+    match request {
+        StandaloneLaunchRequest::FsUaeAdf(_) | StandaloneLaunchRequest::FsUaeIpfZip(_) => true,
+        #[cfg(target_os = "linux")]
+        StandaloneLaunchRequest::AmiberryAdf(_) => true,
+        _ => false,
+    }
+}
+
 /// What EmuWiz can honestly say once melonDS has exited: the process result,
 /// never whether the game booted or played.
 fn melonds_exit_line(report: &archivefs_core::launch::process_spawn::ProcessExitReport) -> String {
     exit_line("melonDS", report)
+}
+
+/// Whether choosing native Caprice32 would produce a real launch request,
+/// for the emulator chooser's own "can this be chosen" gate.
+fn caprice32_launchable(plan: &LaunchPlan, candidate: &LaunchCandidate) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        matches!(caprice32::offer_for(plan, candidate), Some(Ok(_)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (plan, candidate);
+        false
+    }
 }
 
 /// Whether choosing native Atari800 would produce a real launch request, for
@@ -6706,6 +7206,14 @@ pub(crate) fn show_standalone_launch_action(
                     "Exited"
                 }
             }
+            #[cfg(target_os = "linux")]
+            Some(StandaloneLaunchStage::Exited(StandaloneProcess::Caprice32(launched))) => {
+                if caprice32::exit_failure(launched).is_some() {
+                    "Failed"
+                } else {
+                    "Exited"
+                }
+            }
             Some(StandaloneLaunchStage::Exited(StandaloneProcess::Hatari(p))) => {
                 if p.exit_report().and_then(hatari::exit_failure).is_some() {
                     "Failed"
@@ -6722,6 +7230,13 @@ pub(crate) fn show_standalone_launch_action(
             }
             Some(StandaloneLaunchStage::Exited(StandaloneProcess::Snes9x(p))) => {
                 if p.exit_report().and_then(snes9x::exit_failure).is_some() {
+                    "Failed"
+                } else {
+                    "Exited"
+                }
+            }
+            Some(StandaloneLaunchStage::Exited(StandaloneProcess::Mesen(p))) => {
+                if mesen::exit_failure(p).is_some() {
                     "Failed"
                 } else {
                     "Exited"
@@ -6812,8 +7327,19 @@ pub(crate) fn show_standalone_launch_action(
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Atari800(launched)))) => {
                 atari800::show_running(ui, launched);
             }
+            #[cfg(target_os = "linux")]
+            Some((
+                _,
+                _,
+                StandaloneLaunchStage::Running(StandaloneProcess::Caprice32(launched)),
+            )) => {
+                caprice32::show_running(ui, launched);
+            }
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Snes9x(p)))) => {
                 snes9x::show_running(ui, p);
+            }
+            Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Mesen(p)))) => {
+                mesen::show_running(ui, p);
             }
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::SameBoy(p)))) => {
                 sameboy::show_running(ui, p);
@@ -6876,8 +7402,15 @@ pub(crate) fn show_standalone_launch_action(
                 if let StandaloneProcess::Atari800(launched) = process {
                     atari800::show_exited(ui, launched);
                 }
+                #[cfg(target_os = "linux")]
+                if let StandaloneProcess::Caprice32(launched) = process {
+                    caprice32::show_exited(ui, launched);
+                }
                 if let StandaloneProcess::Snes9x(p) = process {
                     snes9x::show_exited(ui, p);
+                }
+                if let StandaloneProcess::Mesen(p) = process {
+                    mesen::show_exited(ui, p);
                 }
                 if let StandaloneProcess::SameBoy(p) = process {
                     sameboy::show_exited(ui, p);
@@ -7011,9 +7544,24 @@ pub(crate) fn show_standalone_launch_action(
             state.start(request);
             return;
         }
+        #[cfg(target_os = "linux")]
+        if adapter == caprice32::ADAPTER_KEY
+            && !state.is_active()
+            && ui.button("Launch Caprice32 again (recheck)").clicked()
+        {
+            state.start(request);
+            return;
+        }
         if adapter == "snes9x"
             && !state.is_active()
             && ui.button("Launch Snes9x again (recheck)").clicked()
+        {
+            state.start(request);
+            return;
+        }
+        if adapter == "mesen"
+            && !state.is_active()
+            && ui.button("Launch Mesen again (recheck)").clicked()
         {
             state.start(request);
             return;
@@ -7742,6 +8290,24 @@ mod retroarch_cheats_tests;
 pub(crate) use retroarch_cheats_tests::TestProbe;
 #[cfg(test)]
 mod scummvm_tests;
+/// The game file's identity for a launch request: bound through the shared
+/// link gate when the row involves a library link (a file link, or a
+/// followed folder link above it), otherwise a regular file that is not a
+/// link. `None` when it cannot be offered.
+fn linked_or_plain_content_identity(
+    path: &std::path::Path,
+) -> Option<archivefs_core::launch::process_spawn::CapturedFileIdentity> {
+    match archivefs_core::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => linked.ok(),
+        None => std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|metadata| metadata.file_type().is_file())
+            .map(|metadata| {
+                archivefs_core::launch::process_spawn::CapturedFileIdentity::capture(&metadata)
+            }),
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

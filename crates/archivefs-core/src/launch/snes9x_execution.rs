@@ -70,11 +70,12 @@ fn file(path: &Path) -> Result<CapturedFileIdentity, Snes9xLaunchPreflightError>
             e.to_string(),
         )
     })?;
-    if meta.file_type().is_symlink() {
-        return Err(error(
-            Snes9xLaunchPreflightErrorKind::ContentIsSymlink,
-            "selected content is a symlink",
-        ));
+    // A library link (the file, or a followed folder above it): bound to
+    // the opened target through the shared link gate; the emulator is still
+    // given the row path.
+    if let Some(linked) = crate::launch::linked_content::linked_file_identity(path) {
+        return linked
+            .map_err(|detail| error(Snes9xLaunchPreflightErrorKind::ContentIsSymlink, detail));
     }
     if !meta.is_file() {
         return Err(error(

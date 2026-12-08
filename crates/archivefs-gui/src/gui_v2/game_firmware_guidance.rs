@@ -195,9 +195,11 @@ impl NativeWorkflows {
                     "pcsx2"=>pcsx2.as_ref().and_then(|c|unique_profile(&c.discovery.profiles,|p|&p.profile_id==profile_id && profile_path.as_ref()==Some(&p.configuration_path))).map(|p|Source::Pcsx2(p.clone(),pcsx2.as_ref().unwrap().firmware_evidence.clone())),
                     "duckstation"=>duckstation.as_ref().and_then(|c|unique_profile(&c.discovery.profiles,|p|&p.profile_id==profile_id && profile_path.as_ref()==Some(&p.configuration_path))).map(|p|Source::DuckStation(p.clone(),duckstation.as_ref().unwrap().firmware_evidence.clone(),duckstation.as_ref().unwrap().verified_ps1_serial.clone())),
                     "flycast"=>match &self.app.emulator_readiness.flycast_profiles{FlycastProfilesState::Ready(r)=>unique_profile(&r.discovery.profiles,|p|&p.profile_id==profile_id && profile_path.as_ref()==Some(&p.configuration_path)).map(|p|Source::Flycast(p.clone())),_=>None},
-                    // Hatari is not currently contributed by Blue's Launch
-                    // bridge. Never discover/select another profile to fill
-                    // that gap or turn this guidance into a selection policy.
+                    // Hatari's Play route (local media or a catalogue-verified
+                    // disk) re-checks TOS itself at click time; this panel has
+                    // no bound Hatari evidence. Never discover/select another
+                    // profile to fill that gap or turn this guidance into a
+                    // selection policy.
                     _=>None,
                 }.unwrap_or_else(||Source::Unavailable(format!("No current firmware evidence is bound to this selected {adapter_id} profile. {}",required_label(platform))))
             }
@@ -253,7 +255,7 @@ fn required_label(platform: &str) -> &'static str {
         "PSX" => "DuckStation requires a PS1 BIOS for the resolved slot.",
         "Dreamcast" => "Dreamcast firmware requires both BIOS and flash.",
         "AtariST" => {
-            "Hatari requires a TOS ROM; per-game machine/version compatibility is unknown."
+            "Hatari requires a TOS ROM. A TOS image counts as verified only when it exactly matches a registered TOSEC Atari ST firmware DAT; per-game machine/version compatibility is unknown."
         }
         "PC Engine CD" => {
             "The System Card requirement depends on the selected emulator and title. Current policy is unknown; a BIOS filename or global inventory does not prove that this profile uses suitable firmware."

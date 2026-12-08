@@ -124,6 +124,11 @@ pub enum LaunchBlockerKind {
     /// An environment-report path was rendered lossily and therefore cannot
     /// be reconstructed as the exact path required for an argv plan.
     RetroArchPathNotExact,
+    /// A Flatpak RetroArch launch needs a file or folder its sandbox cannot be
+    /// shown safely with a narrow, one-launch grant (a broad host location,
+    /// a path Flatpak would misparse, a private working copy, or a core kept
+    /// outside the Flatpak's own data folder). Nothing wider is ever granted.
+    RetroArchFlatpakVisibilityRefused,
     /// A Dolphin command-plan request was given a non-Dolphin-standalone
     /// launch candidate.
     DolphinCandidateRequired,

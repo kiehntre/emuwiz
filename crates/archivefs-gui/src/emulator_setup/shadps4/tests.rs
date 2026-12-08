@@ -161,6 +161,23 @@ impl Fixture {
     }
 }
 #[test]
+fn a_check_still_running_offers_no_candidate_instead_of_a_missing_emulator() {
+    let f = Fixture::new();
+    let mut snapshot = f.snapshot();
+    snapshot.inspection = None;
+    let plan = f.launch_plan(&snapshot);
+    assert!(plan.candidates.is_empty());
+    assert_eq!(plan.summary.candidates, 0);
+    // Once the check has failed for a reason, that reason is shown.
+    snapshot.error = Some("worker stopped".into());
+    let plan = f.launch_plan(&snapshot);
+    assert_eq!(plan.candidates.len(), 1);
+    assert_eq!(
+        plan.candidates[0].readiness,
+        launch::LaunchReadiness::Blocked
+    );
+}
+#[test]
 fn ready_ps4_uses_resolver_profile_and_retains_verified_ids_and_exact_argv() {
     let f = Fixture::new();
     let snapshot = f.snapshot();
