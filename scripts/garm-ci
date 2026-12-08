@@ -9,7 +9,9 @@
 #   options before the mode:           --dirty  include uncommitted TRACKED changes (untracked files are not sent)
 #                                      --ref REF (default HEAD)   --bg  return right after dispatch
 #   garm-ci status                     recent runs        garm-ci cancel RUN_ID
-# Results: the GitHub run page (live logs) and Pipedash. Exit 0 only if the run passed.
+#   garm-ci check RUN_ID               ONE status check: exit 0 passed, 1 failed, 3 still running
+# Results: the GitHub run page (live logs). The script returns after dispatch and never watches
+# (continuous polling is prohibited); `check` reports the outcome.
 # The mirror holds only what you push here. Never put secrets in the tree you send.
 # Job branches only READ the shared compiler cache; only main on the mirror writes it.
 set -uo pipefail
@@ -19,6 +21,12 @@ die() { echo "garm-ci: $*" >&2; exit 2; }
 case ${1:-} in
   status) exec gh run list -R "$DEV" --limit 10;;
   cancel) [[ ${2:-} =~ ^[0-9]+$ ]] || die "usage: garm-ci cancel RUN_ID"; exec gh run cancel "$2" -R "$DEV";;
+  check)
+    # One check, never a loop (AGENTS.md CI monitoring policy). Exit 0 passed, 1 failed/cancelled, 3 still running.
+    [[ ${2:-} =~ ^[0-9]+$ ]] || die "usage: garm-ci check RUN_ID"
+    state=$(gh run view "$2" -R "$DEV" --json status,conclusion -q '.status + " " + .conclusion') || die "cannot read run $2"
+    echo "garm-ci: run $2: $state"
+    case $state in "completed success") exit 0;; completed*) exit 1;; *) exit 3;; esac;;
 esac
 dirty=0 bg=0 ref=HEAD
 while [[ ${1:-} == --* ]]; do case $1 in --dirty) dirty=1;; --bg) bg=1;; --ref) ref=${2:?}; shift;; *) die "unknown option $1";; esac; shift; done
@@ -49,5 +57,7 @@ gh workflow run "$wf" -R "$DEV" --ref "job/$id" "${args[@]}" >/dev/null || die "
 sleep 6
 run=$(gh run list -R "$DEV" --workflow "$wf" --branch "job/$id" --limit 1 --json databaseId -q '.[0].databaseId')
 echo "garm-ci: $mode job/$id  https://github.com/$DEV/actions/runs/$run"
-((bg)) && exit 0
-exec gh run watch "$run" -R "$DEV" --exit-status
+# No watch mode: the repository forbids continuous polling. Return now; GitHub notifies on
+# completion, and `garm-ci check RUN_ID` makes one status check (exit 0 passed, 3 still running).
+echo "garm-ci: dispatched; the run is not waited for. Check once with: scripts/garm-ci check $run"
+exit 0
