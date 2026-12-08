@@ -514,7 +514,7 @@ fn nav_group(
                 egui::pos2(c.x + 4.5, c.y - 2.5),
             ]
         };
-        painter.add(egui::Shape::line(chevron, egui::Stroke::new(1.8, colour)));
+        painter.add(egui::Shape::line(chevron, egui::Stroke::new(1.8_f32, colour)));
         painter.text(
             egui::pos2(rect.left() + 26.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -603,21 +603,21 @@ fn nav_row(
                 egui::FontId::proportional(NAV_LABEL_SIZE),
                 colour,
             );
-            if let Some(star) = &star {
-                if pinned || response.hovered() || star.hovered() {
-                    let c = egui::pos2(rect.right() - 20.0, rect.center().y);
-                    paint_star(
-                        painter,
-                        c,
-                        8.0,
-                        if pinned {
-                            palette::ACCENT
-                        } else {
-                            palette::DIM_TEXT
-                        },
-                        pinned,
-                    );
-                }
+            if let Some(star) = &star
+                && (pinned || response.hovered() || star.hovered())
+            {
+                let c = egui::pos2(rect.right() - 20.0, rect.center().y);
+                paint_star(
+                    painter,
+                    c,
+                    8.0,
+                    if pinned {
+                        palette::ACCENT
+                    } else {
+                        palette::DIM_TEXT
+                    },
+                    pinned,
+                );
             }
         }
     }
@@ -662,7 +662,7 @@ fn paint_star(painter: &egui::Painter, c: egui::Pos2, r: f32, colour: egui::Colo
     } else {
         painter.add(egui::Shape::closed_line(
             points,
-            egui::Stroke::new(1.5, colour),
+            egui::Stroke::new(1.5_f32, colour),
         ));
     }
 }
@@ -726,7 +726,7 @@ pub(super) fn paint_icon(
         }
         NavIcon::Magnifier => {
             painter.circle_stroke(at(-2.0, -2.0), 6.0 * unit, stroke);
-            painter.line_segment([at(2.5, 2.5), at(8.5, 8.5)], egui::Stroke::new(2.4, color));
+            painter.line_segment([at(2.5, 2.5), at(8.5, 8.5)], egui::Stroke::new(2.4_f32, color));
         }
         NavIcon::Tag => {
             painter.add(Shape::closed_line(
@@ -767,7 +767,7 @@ pub(super) fn paint_icon(
         }
         NavIcon::Stack => {
             for dy in [-5.5, 0.0, 5.5] {
-                painter.line_segment([at(-8.0, dy), at(8.0, dy)], egui::Stroke::new(2.4, color));
+                painter.line_segment([at(-8.0, dy), at(8.0, dy)], egui::Stroke::new(2.4_f32, color));
             }
         }
         NavIcon::Picture => {
@@ -841,7 +841,7 @@ pub(super) fn paint_icon(
             ));
         }
         NavIcon::Wrench => {
-            painter.line_segment([at(-7.5, 7.5), at(2.0, -2.0)], egui::Stroke::new(2.4, color));
+            painter.line_segment([at(-7.5, 7.5), at(2.0, -2.0)], egui::Stroke::new(2.4_f32, color));
             painter.circle_stroke(at(4.5, -4.5), 4.2 * unit, stroke);
         }
         NavIcon::Undo => {
@@ -861,7 +861,7 @@ pub(super) fn paint_icon(
                 let (sin, cos) = angle.sin_cos();
                 painter.line_segment(
                     [at(cos * 6.5, sin * 6.5), at(cos * 9.0, sin * 9.0)],
-                    egui::Stroke::new(2.6, color),
+                    egui::Stroke::new(2.6_f32, color),
                 );
             }
             painter.circle_stroke(c, 6.5 * unit, stroke);
@@ -872,8 +872,8 @@ pub(super) fn paint_icon(
             }
         }
         NavIcon::Plus => {
-            painter.line_segment([at(-8.0, 0.0), at(8.0, 0.0)], egui::Stroke::new(2.4, color));
-            painter.line_segment([at(0.0, -8.0), at(0.0, 8.0)], egui::Stroke::new(2.4, color));
+            painter.line_segment([at(-8.0, 0.0), at(8.0, 0.0)], egui::Stroke::new(2.4_f32, color));
+            painter.line_segment([at(0.0, -8.0), at(0.0, 8.0)], egui::Stroke::new(2.4_f32, color));
         }
     }
 }
