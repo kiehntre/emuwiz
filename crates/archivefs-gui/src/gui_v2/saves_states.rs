@@ -312,118 +312,80 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         ]
     });
     let mut refresh = false;
-    page_hero(
-        ui,
-        checkpoint_motif,
-        if app.saves_states.vault_open {
+    {
+        use crate::ui::page_kit;
+        let title = if app.saves_states.vault_open {
             "PS2 Save Vault"
         } else if selected_game.is_some() {
-            "Review this game's saved progress"
+            "Saves for this game"
         } else {
-            "Review your saved progress"
-        },
-        if app.saves_states.vault_open {
+            "Save Centre"
+        };
+        let subtitle = if app.saves_states.vault_open {
             "Review card operations, verified backups and recovery records."
         } else if selected_game.is_some() {
-            "Review explicitly associated progress and restore evidence."
+            "Progress EmuWiz has tied to this game, with restore points and Undo."
         } else {
-            "Your progress, preserved safely."
-        },
-        Some((
-            if app.saves_states.vault_open {
-                "Explicit confirmation required"
-            } else if loading {
-                "Inspecting save locations"
-            } else {
-                "Read-only inspection"
-            },
-            if loading {
-                StatusTone::Active
-            } else {
-                StatusTone::Info
-            },
-        )),
-        Some(if app.saves_states.vault_open {
-            "Restore and Undo may change a card only after you review and confirm."
+            "Your saves, save states and memory cards in one place."
+        };
+        let primary = if app.saves_states.vault_open {
+            None
+        } else if has_inventory {
+            Some("Refresh")
         } else {
-            "Checkpoints stay yours. Inspection never changes them."
-        }),
-        |ui| {
-            let lines = if let Some([saves, cards, states]) = counts {
-                vec![
-                    "CHECKPOINT INDEX".to_string(),
-                    format!("SAVES   {saves:>3}"),
-                    format!("CARDS   {cards:>3}"),
-                    format!("STATES  {states:>3}"),
-                ]
-            } else {
-                vec![
-                    "CHECKPOINT INDEX".to_string(),
-                    "WAITING FOR INSPECTION".to_string(),
-                ]
-            };
-            let line_color = theme::accent(ui).gamma_multiply(0.35);
-            crate::ui::components::signal_panel(
-                ui,
-                egui::vec2(180.0, 86.0),
-                &lines,
-                |painter, rect| {
-                    painter.line_segment(
-                        [
-                            egui::pos2(rect.left(), rect.center().y),
-                            egui::pos2(rect.right(), rect.center().y),
-                        ],
-                        egui::Stroke::new(1.0_f32, line_color),
-                    );
-                },
-            );
-        },
-        |ui| {
-            if ui
-                .add_enabled(
-                    !loading,
-                    egui::Button::new(if has_inventory {
-                        "Refresh save locations"
-                    } else {
-                        "Inspect save locations"
-                    })
-                    .fill(theme::primary_action_fill(ui))
-                    .min_size(egui::vec2(190.0, 40.0)),
-                )
-                .clicked()
-            {
-                refresh = true;
-            }
-            if ui
-                .button("Open Emulator Setup")
-                .on_hover_text(
-                    "Opens Emulator Setup. Restoring saves is not available on this page.",
-                )
-                .clicked()
-            {
-                app.go(Route::Section(Section::Emulators));
-            }
-            // One row: the saves themselves must stay in view below.
-            ui.horizontal(|ui| {
-                if ui
-                    .button("Open Save Manager")
-                    .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
-                    .clicked()
-                {
-                    app.go(Route::Tool(super::routes::ToolPage::SaveManager));
+            Some("Find my saves")
+        };
+        if page_kit::page_header(ui, title, subtitle, primary) && !loading {
+            refresh = true;
+        }
+        if !app.saves_states.vault_open {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
+                if let Some([saves, cards, states]) = counts {
+                    for (n, what) in [
+                        (saves, "game saves"),
+                        (states, "save states"),
+                        (cards, "memory cards"),
+                    ] {
+                        page_kit::status_chip(ui, &format!("{n} {what}"), page_kit::Chip::Neutral);
+                    }
+                } else if loading {
+                    ui.spinner();
+                    ui.label("Looking for your saves…");
                 }
-                // Restoring happens in the established Save Vault, in its own
-                // window; this page stays read-only.
-                if ui
-                    .button("Open PS2 Save Vault")
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
+                if page_kit::secondary_button(ui, "Save Editor").clicked() {
+                    app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
+                }
+                if page_kit::secondary_button(ui, "Memory Cards").clicked() {
+                    app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
+                }
+                if page_kit::secondary_button(ui, "PS2 Save Vault")
                     .on_hover_text(SAVE_VAULT_PURPOSE)
                     .clicked()
                 {
                     app.saves_states.vault_open = true;
                 }
+                if page_kit::secondary_button(ui, "Save Manager")
+                    .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
+                    .clicked()
+                {
+                    app.go(Route::Tool(super::routes::ToolPage::SaveManager));
+                }
+                if page_kit::secondary_button(ui, "Emulator setup").clicked() {
+                    app.go(Route::Section(Section::Emulators));
+                }
             });
-        },
-    );
+            if !loading && !has_inventory && app.saves_states.error.is_none() {
+                // Read-only and off the page thread: looking costs nothing.
+                refresh = true;
+            }
+            ui.add_space(8.0);
+        }
+    }
     if !app.saves_states.vault_open {
         super::single_file_restore::show_carried(ui, app);
     }
