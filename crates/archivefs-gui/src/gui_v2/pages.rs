@@ -772,9 +772,9 @@ impl App {
                                 self.go(Route::Section(section));
                             }
                         }
+                        Route::Section(Section::CheatsMods) => self.cheats_centre(ui),
                         Route::Section(
                             section @ (Section::DatVerification
-                            | Section::CheatsMods
                             | Section::SavesStates
                             | Section::EmulatorsFamily
                             | Section::Mame
@@ -3186,7 +3186,7 @@ impl App {
     /// itself runs once on the Game recovery page's worker thread.
     /// Stage B: the person's own cheats for this game, beside the other
     /// game add-ons (after the facts, so Play and the facts come first).
-    fn detail_cheats(&mut self, ui: &mut egui::Ui, game: &Game) {
+    pub(super) fn detail_cheats(&mut self, ui: &mut egui::Ui, game: &Game) {
         let id = game.archive.id;
         match self.game_cheats.show(ui, &game.archive.absolute_path) {
             Some(super::game_cheats::CardAction::FindCheat) => self.go(Route::Task {
