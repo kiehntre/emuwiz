@@ -17,7 +17,8 @@ use eframe::egui::{self, RichText};
 use super::media_sources::Kind;
 use super::routes::{Route, Section, ToolPage};
 use super::save_continuity_page::{ShownSession, ran_for, when};
-use crate::ui::components::{self as widgets, ActionStyle, StatusTone};
+use crate::ui::components::{self as widgets};
+use crate::ui::page_kit::{self, Chip};
 use archivefs_core::save_continuity::session::SessionState;
 
 const COVER: egui::Vec2 = egui::vec2(96.0, 128.0);
@@ -91,21 +92,30 @@ impl super::App {
         if let Some(loaded) = &loaded {
             let played = loaded.sessions.iter().filter(|s| !did_not_start(s)).count();
             let failed = loaded.sessions.len() - played;
+            page_kit::page_header(
+                ui,
+                "Recently Played",
+                "The games you played from EmuWiz, newest first.",
+                None,
+            );
             ui.horizontal_wrapped(|ui| {
                 for (option, count) in [
                     (Filter::All, loaded.sessions.len()),
                     (Filter::Played, played),
                     (Filter::DidNotStart, failed),
                 ] {
-                    let text = RichText::new(format!("{} ({count})", option.label())).size(18.0);
-                    if ui.selectable_label(filter == option, text).clicked() {
+                    let label = format!("{} ({count})", option.label());
+                    let chosen = filter == option;
+                    let button = egui::Button::new(RichText::new(label).size(page_kit::BODY))
+                        .selected(chosen)
+                        .min_size(egui::vec2(120.0, page_kit::TARGET));
+                    if ui.add(button).clicked() {
                         filter = option;
                     }
                 }
                 ui.add_space(12.0);
-                refresh =
-                    widgets::action_button(ui, "Refresh", ActionStyle::Secondary, true).clicked();
-                if widgets::action_button(ui, "Save history", ActionStyle::Secondary, true)
+                refresh = page_kit::secondary_button(ui, "Refresh").clicked();
+                if page_kit::secondary_button(ui, "Save history")
                     .on_hover_text("Play sessions with their save snapshots")
                     .clicked()
                 {
@@ -129,7 +139,7 @@ impl super::App {
                 let name = display_name(session, game.map(|g| g.title.as_str()));
                 let shown_game = session.game_shown.then_some(game).flatten();
                 ui.push_id(&session.record.session_id, |ui| {
-                    widgets::card(ui, |ui| {
+                    page_kit::card_frame(ui, |ui| {
                         ui.horizontal_top(|ui| {
                             match shown_game {
                                 Some(game) => self.picture(ui, game, Kind::Cover, COVER),
@@ -138,36 +148,35 @@ impl super::App {
                                 }
                             }
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(&name).size(22.0).strong());
+                                ui.label(RichText::new(&name).size(page_kit::H3).strong());
                                 let emulator = if session.record.launch.emulator.is_empty() {
                                     "Emulator not recorded"
                                 } else {
                                     session.record.launch.emulator.as_str()
                                 };
-                                ui.label(RichText::new(emulator).size(16.0));
-                                ui.label(RichText::new(played_words(session)).size(16.0));
+                                ui.label(RichText::new(emulator).size(page_kit::BODY));
+                                ui.label(RichText::new(played_words(session)).size(page_kit::BODY));
                                 if did_not_start(session) {
-                                    widgets::status_badge(ui, "Did not start", StatusTone::Warning);
+                                    page_kit::status_chip(ui, "Did not start", Chip::Attention);
                                 } else if let Some(end) = session.record.end.as_ref()
                                     && end.abnormal()
                                 {
-                                    widgets::status_badge(
+                                    page_kit::status_chip(
                                         ui,
                                         "Ended unexpectedly",
-                                        StatusTone::Warning,
+                                        Chip::Attention,
                                     );
                                 }
                                 ui.add_space(6.0);
                                 let id = shown_game.map(|g| g.archive.id);
-                                let replay = widgets::action_button(
-                                    ui,
-                                    RichText::new("Replay").size(18.0),
-                                    ActionStyle::Primary,
-                                    id.is_some(),
-                                )
-                                .on_disabled_hover_text(
-                                    "This game is not in your Library, or its name is hidden.",
-                                );
+                                let replay = ui
+                                    .add_enabled_ui(id.is_some(), |ui| {
+                                        page_kit::primary_button(ui, "Replay")
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text(
+                                        "This game is not in your Library, or its name is hidden.",
+                                    );
                                 if replay.clicked()
                                     && let Some(game) = id
                                 {
@@ -230,7 +239,9 @@ mod tests {
                 .unwrap()
         };
         let broken = ask("Broken Game");
-        journal.mark_never_started(&broken.session_id, "test").unwrap();
+        journal
+            .mark_never_started(&broken.session_id, "test")
+            .unwrap();
         ask("Fine Game");
     }
 

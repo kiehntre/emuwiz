@@ -9,8 +9,7 @@
 use eframe::egui::{self, RichText};
 
 use super::routes::{Route, Section, ToolPage};
-use super::simple_shell::palette;
-use crate::ui::components::{ActionStyle, action_button, card};
+use crate::ui::page_kit;
 
 /// One new feature: what it is in a plain sentence, and where it opens.
 pub(super) struct Card {
@@ -104,84 +103,52 @@ pub(super) fn cards() -> Vec<Card> {
     ]
 }
 
-/// The columns that fit `available` points, at least one and at most three.
-pub(super) fn columns(available: f32) -> usize {
-    const MIN_CARD: f32 = 380.0;
-    ((available / MIN_CARD) as usize).clamp(1, 3)
-}
-
 /// The card on Home that leads to the page. True when its button is pressed.
 pub(super) fn home_card(ui: &mut egui::Ui) -> bool {
     let mut open = false;
-    card(ui, |ui| {
+    page_kit::card_frame(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new("New in this build").size(22.0).strong());
+                ui.label(
+                    RichText::new("New in this build")
+                        .size(page_kit::H2)
+                        .strong(),
+                );
                 ui.label(
                     RichText::new(format!(
                         "{} new things to try, from your own save editor to built-in emulators.",
                         cards().len()
                     ))
-                    .size(16.0),
+                    .size(page_kit::BODY),
                 );
             });
-            open = action_button(
-                ui,
-                RichText::new("See what's new").size(18.0),
-                ActionStyle::Primary,
-                true,
-            )
-            .clicked();
+            open = page_kit::primary_button(ui, "See what's new").clicked();
         });
     });
-    ui.add_space(14.0);
+    ui.add_space(page_kit::GAP);
     open
 }
 
 /// The page. Returns the route of the card button that was pressed.
 pub(super) fn show(ui: &mut egui::Ui) -> Option<Route> {
     let mut open = None;
-    ui.label(
-        RichText::new("What's new")
-            .size(30.0)
-            .strong()
-            .color(palette::ACCENT),
+    page_kit::page_header(
+        ui,
+        "What's New",
+        "Everything added since the last build you installed. Press a button to go straight to it.",
+        None,
     );
-    ui.label(RichText::new("Everything added since the last build you installed. Press a button to go straight to it.").size(17.0));
-    ui.add_space(14.0);
     let cards = cards();
-    let spacing = 14.0;
-    let count = columns(ui.available_width());
-    let width = (ui.available_width() - spacing * (count as f32 - 1.0)) / count as f32;
-    for row in cards.chunks(count) {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = spacing;
-            for item in row {
-                ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
-                    card(ui, |ui| {
-                        ui.set_width(width - 30.0);
-                        ui.set_min_height(150.0);
-                        ui.label(RichText::new(item.title).size(21.0).strong());
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(item.line).size(16.0));
-                        ui.add_space(10.0);
-                        if action_button(
-                            ui,
-                            RichText::new(item.button).size(17.0),
-                            ActionStyle::Secondary,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            open = Some(item.route.clone());
-                        }
-                    });
-                });
-            }
-        });
-        ui.add_space(spacing);
-    }
+    page_kit::card_grid(ui, "whats-new-cards", 380.0, cards.len(), |ui, index| {
+        let item = &cards[index];
+        ui.label(RichText::new(item.title).size(page_kit::H3).strong());
+        ui.label(RichText::new(item.line).size(page_kit::BODY));
+        ui.add_space(8.0);
+        if page_kit::secondary_button(ui, item.button).clicked() {
+            open = Some(item.route.clone());
+        }
+    });
     open
 }
 
@@ -208,13 +175,5 @@ mod tests {
         titles.sort_unstable();
         titles.dedup();
         assert_eq!(titles.len(), cards.len(), "no two cards share a title");
-    }
-
-    #[test]
-    fn columns_follow_the_width_and_never_clip() {
-        assert_eq!(columns(300.0), 1);
-        assert_eq!(columns(800.0), 2);
-        assert_eq!(columns(1700.0), 3);
-        assert_eq!(columns(5000.0), 3);
     }
 }
