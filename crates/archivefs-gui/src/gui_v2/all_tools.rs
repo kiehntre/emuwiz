@@ -155,6 +155,15 @@ pub(super) fn groups() -> Vec<ToolGroup> {
     games.tools.insert(
         1,
         Tool {
+            route: Route::Tool(ToolPage::RecentlyPlayed),
+            title: ToolPage::RecentlyPlayed.title(),
+            purpose: ToolPage::RecentlyPlayed.purpose(),
+            safety: ToolSafety::LookingOnly,
+        },
+    );
+    games.tools.insert(
+        2,
+        Tool {
             route: Route::BrowsePlay,
             title: "Browse & Play",
             purpose: "Browse your games. Select one to see what you can do next.",

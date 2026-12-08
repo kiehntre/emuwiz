@@ -795,10 +795,11 @@ pub(super) enum ToolPage {
     GameRecovery,
     HexWorkshop,
     WhatsNew,
+    RecentlyPlayed,
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -828,6 +829,7 @@ impl ToolPage {
         Self::GameRecovery,
         Self::HexWorkshop,
         Self::WhatsNew,
+        Self::RecentlyPlayed,
     ];
 
     pub fn title(self) -> &'static str {
@@ -861,6 +863,7 @@ impl ToolPage {
             Self::GameRecovery => "Game recovery",
             Self::HexWorkshop => "Hex Workshop",
             Self::WhatsNew => "What's new",
+            Self::RecentlyPlayed => "Recently Played",
         }
     }
 
@@ -938,6 +941,9 @@ impl ToolPage {
             Self::HexWorkshop => {
                 "Look at the bytes and checksums of any ROM, save or file, change bytes on a copy, compare two files, and export the changes as a new file or an IPS or BPS patch. The original is only read."
             }
+            Self::RecentlyPlayed => {
+                "The games you played from EmuWiz, newest first, with how long you played and a button to play again. Launches where no emulator started are kept apart."
+            }
             Self::WhatsNew => {
                 "The features added since the last build you installed, each with a button that opens it."
             }
@@ -972,7 +978,7 @@ impl ToolPage {
             Self::MemoryCards | Self::SaveEditor | Self::SaveManager => Section::Saves,
             Self::GameRecovery => Section::Problems,
             Self::HexWorkshop => Section::Mods,
-            Self::WhatsNew => Section::Home,
+            Self::WhatsNew | Self::RecentlyPlayed => Section::Home,
         }
     }
 
@@ -1003,7 +1009,7 @@ impl ToolPage {
             Self::MemoryCards | Self::SaveEditor | Self::SaveManager => "Saves & States",
             Self::GameRecovery => "Health & Recovery",
             Self::HexWorkshop => "Tools",
-            Self::WhatsNew => "Home",
+            Self::WhatsNew | Self::RecentlyPlayed => "Home",
         }
     }
 }

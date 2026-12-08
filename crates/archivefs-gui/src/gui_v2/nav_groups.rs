@@ -140,7 +140,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Your latest play sessions and save history.",
         group: NavGroup::Home,
         icon: NavIcon::Clock,
-        target: route!(Route::Tool(ToolPage::SaveContinuity)),
+        target: route!(Route::Tool(ToolPage::RecentlyPlayed)),
     },
     // ---- Your collection
     NavEntry {
