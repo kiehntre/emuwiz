@@ -167,6 +167,8 @@ mod setup_portability;
 #[path = "tests/shared_scroll.rs"]
 mod shared_scroll_tests;
 mod shortcuts;
+mod nav_groups;
+mod quick_actions;
 mod simple_shell;
 mod single_file_restore;
 mod source_impact;
@@ -1498,6 +1500,8 @@ impl App {
             simple_shell: self.simple.enabled,
             classic_view: !self.simple.enabled,
             ui_scale: self.simple.ui_scale,
+            nav_pinned: self.simple.nav.pinned.clone(),
+            nav_collapsed: self.simple.nav.collapsed.clone(),
             collection_sort: self.collections.sort,
             one_per_game: self.one_per_game.view,
         }
@@ -1511,6 +1515,8 @@ impl App {
         self.amiga_display = preferences.amiga_display;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
         self.simple.set_ui_scale(preferences.ui_scale);
+        self.simple.nav.pinned = preferences.nav_pinned.clone();
+        self.simple.nav.collapsed = preferences.nav_collapsed.clone();
         self.document_preferences.roots = preferences.document_roots.clone();
         self.document_preferences.associations = preferences.document_associations.clone();
         self.document_preferences.reading = preferences.document_reading.clone();
