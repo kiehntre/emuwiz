@@ -305,6 +305,29 @@ fn a_game_listed_from_a_source_or_through_another_link_is_listed_once() {
 }
 
 #[test]
+fn a_link_is_folded_only_into_a_target_the_scan_actually_listed() {
+    let f = Fixture::new();
+    // The target is inside a configured source but is a content-addressed
+    // object with no game extension, so the scan lists no row there: the link
+    // keeps its own row and the game is not lost from the library.
+    let unlisted = f.file("library/gb/object-3f9a", 5);
+    f.link("source/gb/Hidden.gb", &unlisted);
+
+    let discovery = scan(&f.config(&["source", "library"]));
+    assert_eq!(
+        names(&discovery),
+        vec![f.p("source/gb/Hidden.gb").display().to_string()]
+    );
+    assert!(
+        !discovery
+            .links
+            .iter()
+            .any(|d| matches!(d.outcome, LinkOutcome::TargetInSource { .. })),
+        "nothing was listed at the target, so nothing is folded"
+    );
+}
+
+#[test]
 fn a_link_into_an_unchecked_or_failing_remote_mount_is_not_followed() {
     // The resolver is exercised directly with a synthetic mount table in the
     // unit tests; here the scanner-level contract: with a probe that says
