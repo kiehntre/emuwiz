@@ -206,7 +206,9 @@ impl App {
         }
         let first_run = self.loaded && self.library.games.is_empty();
         let compact = crate::ui::components::blue_compact(ui);
-        crate::ui::page_kit::page_header(
+        let mut chosen = None;
+        let room = super::quick_actions::home_has_room(ui);
+        crate::ui::page_kit::page_header_with(
             ui,
             if first_run {
                 FIRST_RUN_TITLE
@@ -214,15 +216,18 @@ impl App {
                 WELCOME_TITLE
             },
             WELCOME_PURPOSE,
-            None,
+            |ui| {
+                if !room {
+                    chosen = super::quick_actions::quick_actions_menu(ui);
+                }
+            },
         );
-        ui.add_space(if compact { 8.0 } else { 14.0 });
-        // Short windows keep the welcome actions and setup in view instead.
-        if super::quick_actions::has_room(ui) {
-            if let Some(route) = super::quick_actions::quick_action_panel(ui) {
-                self.go(route);
-            }
+        if room {
+            chosen = super::quick_actions::quick_actions_section(ui);
             ui.add_space(14.0);
+        }
+        if let Some(route) = chosen {
+            self.go(route);
         }
         self.folder_check_cards(ui);
         let width = ui.available_width();
