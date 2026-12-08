@@ -96,7 +96,7 @@ impl Section {
             Self::MultiDisc => "Multi-disc games",
             Self::Storage => "Storage",
             Self::Platforms => "Platforms",
-            Self::Check => "Check Games",
+            Self::Check => "Identify Games",
             Self::Problems => "Problems & Repair",
             Self::Build => "Organisation",
             Self::Converter => "Converter",
@@ -1136,7 +1136,7 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return labels;
     }
     if matches!(route, Route::FolderSystems) {
-        return vec!["Check Games".into(), "Folder systems".into()];
+        return vec!["Detect Game Systems".into()];
     }
     if matches!(route, Route::LibraryFolders) {
         return vec!["Library".into(), "Manage Existing Folders".into()];
@@ -1148,7 +1148,7 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return vec![tool.parent_label().into(), tool.title().into()];
     }
     if let Route::PlatformCheck(platform) = route {
-        return vec!["Check Games".into(), platform.clone()];
+        return vec!["Identify Games".into(), platform.clone()];
     }
     if matches!(route, Route::ReviewIdentity(_) | Route::GameCheck(_)) {
         let mut labels = vec!["Games".to_string()];
@@ -1214,7 +1214,7 @@ mod tests {
         );
         assert_eq!(
             breadcrumb_labels(&Route::Section(Section::Check), None),
-            ["DATs & Verification", "Check Games"]
+            ["DATs & Verification", "Identify Games"]
         );
         assert_eq!(
             breadcrumb_labels(
