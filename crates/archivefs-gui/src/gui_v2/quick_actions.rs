@@ -5,7 +5,7 @@
 use eframe::egui;
 
 use super::nav_groups::{self, NavIcon};
-use super::routes::{Route, Section};
+use super::routes::Route;
 use super::simple_shell::palette;
 
 /// Minimum width of one button; the grid fits as many columns as the page
@@ -51,6 +51,10 @@ pub(super) const QUICK_ACTIONS: [QuickAction; 10] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum QuickTarget {
     Route(Route),
+    /// Scan every enabled game folder now.
+    Rescan,
+    /// Open the folder picker and add the chosen folder.
+    AddFolder,
     /// Shown disabled with the reason as its tooltip.
     Pending(&'static str),
 }
@@ -122,11 +126,9 @@ impl QuickAction {
             return QuickTarget::Route(route);
         }
         match self {
-            // Until the one-click scan and folder picker are wired, these
-            // open the existing game-folders page.
-            Self::RescanLibrary | Self::AddFolder | Self::ManageFolders => {
-                QuickTarget::Route(Route::Section(Section::Sources))
-            }
+            Self::RescanLibrary => QuickTarget::Rescan,
+            Self::AddFolder => QuickTarget::AddFolder,
+            Self::ManageFolders => QuickTarget::Route(Route::LibraryFolders),
             _ => QuickTarget::Pending(
                 "Adding single game files is coming soon: it needs a way to import one file safely.",
             ),
@@ -136,7 +138,7 @@ impl QuickAction {
 
 /// Lays the ten buttons out in `width`, as many columns as fit, and returns
 /// the route chosen. `full` is the large Home style with a hint line.
-fn button_grid(ui: &mut egui::Ui, width: f32, full: bool) -> Option<Route> {
+fn button_grid(ui: &mut egui::Ui, width: f32, full: bool) -> Option<QuickTarget> {
     let mut chosen = None;
     let (min_width, gap, max_columns) = if full {
         (BUTTON_MIN_WIDTH, GAP, 5)
@@ -162,7 +164,7 @@ fn button_grid(ui: &mut egui::Ui, width: f32, full: bool) -> Option<Route> {
 /// Home's open "Quick actions" section (large buttons with a hint line),
 /// collapsible, wrapping to fewer columns at large scale. Returns the route
 /// chosen. Windows without room use [`quick_actions_menu`] on the title row.
-pub(super) fn quick_actions_section(ui: &mut egui::Ui) -> Option<Route> {
+pub(super) fn quick_actions_section(ui: &mut egui::Ui) -> Option<QuickTarget> {
     let mut chosen = None;
     egui::CollapsingHeader::new(
         egui::RichText::new("Quick actions")
@@ -189,7 +191,7 @@ pub(super) fn home_has_room(ui: &egui::Ui) -> bool {
 /// The Library's title-row actions: Rescan Library, Add New Folder and
 /// Identify Games as visible labelled buttons, then the menu with all ten.
 /// Draws left to right and wraps with the title when the row is narrow.
-pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<Route> {
+pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
     let mut chosen = None;
     // A compact window (the narrow rail layout, very large scale) has no
     // height to spare for wrapped buttons: the menu alone carries all ten.
@@ -217,7 +219,7 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<Route> {
 
 /// A "Quick actions" menu button for a title row: costs no height, works at
 /// every scale. The popup is the same wrapped grid of ten buttons.
-pub(super) fn quick_actions_menu(ui: &mut egui::Ui) -> Option<Route> {
+pub(super) fn quick_actions_menu(ui: &mut egui::Ui) -> Option<QuickTarget> {
     let mut chosen = None;
     let width = (ui.ctx().content_rect().width() - 96.0).clamp(220.0, 960.0);
     let button = egui::Button::new(egui::RichText::new("Quick actions").size(18.0))
@@ -236,9 +238,9 @@ fn quick_button(
     action: QuickAction,
     width: f32,
     compact: bool,
-) -> Option<Route> {
+) -> Option<QuickTarget> {
     let target = action.target();
-    let enabled = matches!(target, QuickTarget::Route(_));
+    let enabled = !matches!(target, QuickTarget::Pending(_));
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(
             width,
@@ -338,7 +340,8 @@ fn quick_button(
         response.on_hover_text(*reason);
     }
     match target {
-        QuickTarget::Route(route) if clicked => Some(route),
+        QuickTarget::Pending(_) => None,
+        target if clicked => Some(target),
         _ => None,
     }
 }
@@ -362,6 +365,16 @@ mod tests {
                 action.label()
             );
         }
+    }
+
+    #[test]
+    fn the_folder_buttons_start_the_work_or_open_the_game_folders_page() {
+        assert_eq!(QuickAction::RescanLibrary.target(), QuickTarget::Rescan);
+        assert_eq!(QuickAction::AddFolder.target(), QuickTarget::AddFolder);
+        assert_eq!(
+            QuickAction::ManageFolders.target(),
+            QuickTarget::Route(Route::LibraryFolders)
+        );
     }
 
     #[test]

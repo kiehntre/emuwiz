@@ -146,6 +146,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         activity_attention_only: false,
         reconcile: Default::default(),
         folder_systems: Default::default(),
+        library_folders: Default::default(),
+        identify_games: Default::default(),
         verification: None,
         verification_job: None,
         duplicate_report: None,
@@ -194,6 +196,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         game_cheats: Default::default(),
         cheats_centre: Default::default(),
         environment: None,
+        settings_expand_all: false,
         environment_job: None,
         setup_actions: Default::default(),
         welcome_dismissed: false,
@@ -1031,8 +1034,8 @@ fn gui_v2_saves_empty_state_explains_read_only_discovery() {
 
     let strings = text(&saves_frame(&context, &mut app, [1280.0, 720.0]));
     for expected in [
-        "Review your saved progress",
-        "Your progress, preserved safely.",
+        // Redesign: the page is titled "Save Centre" (page kit header).
+        "Save Centre",
         "No saves found yet",
         "game saves, memory cards and savestates",
         "Inspection never changes them",
@@ -1075,8 +1078,8 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
         "Game save",
         "Savestate",
         "Memory card",
-        "Game identity",
-        "SLUS-20312",
+        // Redesign: the verified serial and "Game identity" line live under
+        // each save's Advanced section (collapsed); the cover/name is shown.
         "Read-only inspection",
         "Open Emulator Setup",
         // Owner 2026-12-06: no Restore here, and the page says why and where.
@@ -1186,11 +1189,7 @@ fn gui_v2_saves_remains_readable_at_narrow_width() {
     app.router.current = Route::Section(Section::Saves);
 
     let strings = text(&saves_frame(&context, &mut app, [620.0, 480.0]));
-    assert!(
-        strings
-            .iter()
-            .any(|value| value == "Review your saved progress")
-    );
+    assert!(strings.iter().any(|value| value == "Save Centre"));
     assert!(!strings.iter().any(|value| value == "Saves & States"));
     assert!(strings.iter().any(|value| value.contains("Savestate")));
     assert!(
@@ -2930,6 +2929,7 @@ fn gui_v2_settings_explain_beginner_terms_without_removing_advanced_access() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Settings);
+    app.settings_expand_all = true;
 
     // Size controls and About lead Settings; guidance remains reachable by scrolling.
     for label in [
@@ -2994,11 +2994,7 @@ fn gui_v2_check_games_is_native_and_marks_arcade_ready() {
     app.library = Arc::new(Library::new(vec![archive(1, "Pac-Man", Some("Arcade"))]));
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
-    assert!(
-        strings
-            .iter()
-            .any(|value| value.contains("Choose a platform"))
-    );
+    assert!(strings.iter().any(|value| value.contains("Identify Games")));
     // No MAME catalogue is registered in this fixture, so the page must not
     // claim the arcade verification data is ready; it says what to set up.
     assert!(
@@ -3010,7 +3006,7 @@ fn gui_v2_check_games_is_native_and_marks_arcade_ready() {
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("MAME Arcade verification data not set up yet"))
+            .any(|value| value.contains("Needs a MAME catalogue"))
     );
     assert!(
         !strings
@@ -4817,7 +4813,7 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     input_frame(&mut app, vec![key(egui::Key::End)]);
     let last = frame(&context, &mut app, [1024.0, 600.0]);
     assert_eq!(position(&last, "EmuWiz"), Some(sidebar));
-    let final_row = position(&last, "Check System 099").expect("last platform must be reachable");
+    let final_row = position(&last, "System 099").expect("last platform must be reachable");
     assert!(final_row.y < 580.0 && final_row.y > 100.0, "{final_row:?}");
     Arc::make_mut(&mut app.library)
         .platforms
@@ -4826,10 +4822,11 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     frame(&context, &mut app, [1024.0, 600.0]);
     app.router.current = Route::Section(Section::Check);
     let restored = frame(&context, &mut app, [1024.0, 600.0]);
-    assert_eq!(position(&restored, "Check System 099"), Some(final_row));
+    assert_eq!(position(&restored, "System 099"), Some(final_row));
     input_frame(&mut app, vec![key(egui::Key::Home)]);
     let home = frame(&context, &mut app, [1024.0, 600.0]);
-    assert!(position(&home, "System 000").unwrap().y < 400.0);
+    // After Home the first system card is on screen (below the page heading).
+    assert!(position(&home, "System 000").unwrap().y < 580.0);
     input_frame(&mut app, vec![key(egui::Key::PageDown)]);
     let paged = frame(&context, &mut app, [1024.0, 600.0]);
     assert_ne!(
@@ -4867,12 +4864,10 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     frame(&context, &mut app, [1280.0, 820.0]);
     input_frame(&mut app, vec![key(egui::Key::End)]);
     assert!(
-        position(
-            &frame(&context, &mut app, [1024.0, 600.0]),
-            "Check System 099"
-        )
-        .unwrap()
-        .y < 580.0
+        position(&frame(&context, &mut app, [1024.0, 600.0]), "System 099")
+            .unwrap()
+            .y
+            < 580.0
     );
 }
 
@@ -7261,6 +7256,7 @@ fn gui_v2_setup_portability_is_visible_in_settings() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Settings);
+    app.settings_expand_all = true;
     // Keep the actual Settings viewport; each export/preview control must be reachable.
     for expected in [
         "Move your setup to another device",
@@ -7277,6 +7273,7 @@ fn gui_v2_amiga_hdf_storage_is_visible_in_settings() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Settings);
+    app.settings_expand_all = true;
     // Rendering only reads the saved choice and free space; it writes nothing.
     for expected in [
         "Amiga hard-disk game copies",

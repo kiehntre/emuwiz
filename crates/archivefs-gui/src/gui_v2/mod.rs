@@ -68,6 +68,7 @@ mod history_view;
 mod home_blue;
 mod homebrew_browser;
 mod host_diagnostics;
+mod identify_games_page;
 mod identity_review;
 mod identity_review_page;
 mod imagery;
@@ -76,6 +77,7 @@ pub(crate) mod launch_readiness_summary;
 mod legacy;
 pub(crate) mod library;
 mod library_failure;
+mod library_folders_page;
 mod library_reconciliation;
 mod library_repair;
 mod library_selection;
@@ -586,6 +588,8 @@ pub(super) struct App {
     game_cheats: game_cheats::GameCheats,
     cheats_centre: cheats_centre::CheatsCentre,
     environment: Option<environment::EnvironmentSnapshot>,
+    /// Settings: open every collapsed section at once (not saved).
+    settings_expand_all: bool,
     environment_job: Option<u64>,
     /// Setup & Doctor's confirmed create actions and Copy summary.
     setup_actions: onboarding::SetupActions,
@@ -625,6 +629,8 @@ pub(super) struct App {
     storage: storage_review::StorageState,
     reconcile: library_reconciliation::ReconcileState,
     folder_systems: confirmed_folders_page::State,
+    library_folders: library_folders_page::State,
+    identify_games: identify_games_page::State,
     multi: media_sets::MultiDiscState,
     pbp_export: Box<ps1_pbp_export::State>,
     /// Simple v1 shell: presentation state only.
@@ -752,6 +758,7 @@ impl App {
             game_cheats: Default::default(),
             cheats_centre: Default::default(),
             environment: None,
+            settings_expand_all: false,
             environment_job: None,
             setup_actions: Default::default(),
             welcome_dismissed: false,
@@ -787,6 +794,8 @@ impl App {
             storage: Default::default(),
             reconcile: Default::default(),
             folder_systems: Default::default(),
+            library_folders: Default::default(),
+            identify_games: Default::default(),
             multi: Default::default(),
             pbp_export: Default::default(),
             simple: Default::default(),
@@ -2819,6 +2828,17 @@ impl App {
                                     self.activity.settle(id, note, activity::Settled::Done);
                                     self.finish_folder_systems(Ok(found));
                                 }
+                                Payload::LibraryFolders(found) => {
+                                    let note = found.report.as_ref().map_or_else(
+                                        || {
+                                            "Read your game folders. Nothing was changed."
+                                                .to_string()
+                                        },
+                                        |(_, report)| report.headline(),
+                                    );
+                                    self.activity.settle(id, note, activity::Settled::Done);
+                                    self.finish_library_folders(Ok(found));
+                                }
                                 Payload::SystemAssigned { archive_id } => {
                                     self.activity.settle(
                                         id,
@@ -2848,6 +2868,9 @@ impl App {
                             }
                             if self.folder_systems.job == Some(id) {
                                 self.finish_folder_systems(Err(error.clone()));
+                            }
+                            if self.library_folders.job == Some(id) {
+                                self.finish_library_folders(Err(error.clone()));
                             }
                             if was_load_job {
                                 self.scan_pause.scan_failed();

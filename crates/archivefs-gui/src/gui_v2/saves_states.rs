@@ -323,12 +323,12 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         } else if selected_game.is_some() {
             "Progress EmuWiz has tied to this game, with restore points and Undo."
         } else {
-            "Your saves, save states and memory cards in one place."
+            "Your game saves, memory cards and savestates in one place. Inspection never changes them."
         };
         let primary = if app.saves_states.vault_open {
             None
         } else if has_inventory {
-            Some("Refresh")
+            Some("Refresh save locations")
         } else {
             Some("Find my saves")
         };
@@ -396,7 +396,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 {
                     app.go(Route::Tool(super::routes::ToolPage::SaveManager));
                 }
-                if page_kit::secondary_button(ui, "Emulator setup").clicked() {
+                if page_kit::secondary_button(ui, "Open Emulator Setup").clicked() {
                     app.go(Route::Section(Section::Emulators));
                 }
             });
