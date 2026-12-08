@@ -156,6 +156,30 @@ fn the_copy_is_the_whole_game_folder_and_the_original_is_only_read() {
 }
 
 #[test]
+fn a_read_only_file_in_the_original_is_writable_in_the_kept_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world();
+    let original = w.real.path.join("KEEN.EXE");
+    fs::set_permissions(&original, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let copy = keep_copy(&w.overlay, &|_, _| {}, &never()).unwrap();
+
+    // The game must be able to update its own file in the copy...
+    let mode = fs::metadata(copy.join("KEEN.EXE"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_ne!(mode & 0o200, 0, "owner-write is missing: {mode:o}");
+    fs::write(copy.join("KEEN.EXE"), b"updated by the game").unwrap();
+    // ...and the original keeps its own mode and bytes.
+    assert_eq!(
+        fs::metadata(&original).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    assert_ne!(fs::read(&original).unwrap(), b"updated by the game");
+}
+
+#[test]
 fn a_cancelled_copy_keeps_nothing_and_is_not_played() {
     let w = world();
     let cancel = AtomicBool::new(false);

@@ -280,6 +280,14 @@ pub fn offer(overlay: &GameOverlay, cancel: &AtomicBool) -> Result<CopyOffer, St
     })
 }
 
+/// Adds owner-write to a file of the kept copy (never to an original).
+fn make_owner_writable(copy: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(copy)?.permissions();
+    permissions.set_mode(permissions.mode() | 0o200);
+    std::fs::set_permissions(copy, permissions)
+}
+
 /// Makes the kept copy of the game folder, after the player confirmed
 /// [`CopyOffer::sentence`]. `progress` is told (bytes copied, bytes in all)
 /// after every file; `cancel` stops it between files. Call it from a worker,
@@ -351,6 +359,15 @@ pub fn keep_copy(
                             )
                         })
                     })?;
+                // The kept copy is the game's own to write: a read-only file
+                // in the original (mode 0444) must not stay unwritable here.
+                // Only the copy's mode changes; the original is untouched.
+                make_owner_writable(&stage.join(inside)).map_err(|error| {
+                    give_up(format!(
+                        "{} could not be prepared: {error}. Nothing was kept",
+                        inside.display()
+                    ))
+                })?;
                 copied = copied.saturating_add(bytes);
                 progress(copied, offer.size.bytes);
             }
