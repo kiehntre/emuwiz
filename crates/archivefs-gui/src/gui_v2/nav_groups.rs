@@ -479,10 +479,8 @@ fn nav_group(
         ui.separator();
     } else {
         ui.add_space(8.0);
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 30.0),
-            egui::Sense::click(),
-        );
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
@@ -514,7 +512,10 @@ fn nav_group(
                 egui::pos2(c.x + 4.5, c.y - 2.5),
             ]
         };
-        painter.add(egui::Shape::line(chevron, egui::Stroke::new(1.8_f32, colour)));
+        painter.add(egui::Shape::line(
+            chevron,
+            egui::Stroke::new(1.8_f32, colour),
+        ));
         painter.text(
             egui::pos2(rect.left() + 26.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -559,12 +560,7 @@ fn nav_row(
         },
     );
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::Button,
-            enabled,
-            is_selected,
-            entry.label,
-        )
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, is_selected, entry.label)
     });
     let pinned = state.is_pinned(entry.id);
     let star = (!rail).then(|| {
@@ -589,7 +585,11 @@ fn nav_row(
         } else {
             palette::SECONDARY_TEXT
         };
-        let icon_x = if rail { rect.center().x } else { rect.left() + 24.0 };
+        let icon_x = if rail {
+            rect.center().x
+        } else {
+            rect.left() + 24.0
+        };
         let icon_rect = egui::Rect::from_center_size(
             egui::pos2(icon_x, rect.center().y),
             egui::vec2(ICON_SIDE, ICON_SIDE),
@@ -726,7 +726,10 @@ pub(super) fn paint_icon(
         }
         NavIcon::Magnifier => {
             painter.circle_stroke(at(-2.0, -2.0), 6.0 * unit, stroke);
-            painter.line_segment([at(2.5, 2.5), at(8.5, 8.5)], egui::Stroke::new(2.4_f32, color));
+            painter.line_segment(
+                [at(2.5, 2.5), at(8.5, 8.5)],
+                egui::Stroke::new(2.4_f32, color),
+            );
         }
         NavIcon::Tag => {
             painter.add(Shape::closed_line(
@@ -743,7 +746,13 @@ pub(super) fn paint_icon(
         }
         NavIcon::Pencil => {
             painter.add(Shape::closed_line(
-                vec![at(-7.0, 7.0), at(-6.0, 2.5), at(4.0, -7.5), at(7.5, -4.0), at(-2.5, 6.0)],
+                vec![
+                    at(-7.0, 7.0),
+                    at(-6.0, 2.5),
+                    at(4.0, -7.5),
+                    at(7.5, -4.0),
+                    at(-2.5, 6.0),
+                ],
                 stroke,
             ));
             painter.line_segment([at(1.5, -5.0), at(5.0, -1.5)], stroke);
@@ -767,13 +776,22 @@ pub(super) fn paint_icon(
         }
         NavIcon::Stack => {
             for dy in [-5.5, 0.0, 5.5] {
-                painter.line_segment([at(-8.0, dy), at(8.0, dy)], egui::Stroke::new(2.4_f32, color));
+                painter.line_segment(
+                    [at(-8.0, dy), at(8.0, dy)],
+                    egui::Stroke::new(2.4_f32, color),
+                );
             }
         }
         NavIcon::Picture => {
             boxed(0.0, 0.0, 18.0, 14.0, 2.5);
             painter.add(Shape::line(
-                vec![at(-8.0, 5.0), at(-3.0, -1.0), at(1.0, 3.0), at(4.0, 0.0), at(8.0, 5.0)],
+                vec![
+                    at(-8.0, 5.0),
+                    at(-3.0, -1.0),
+                    at(1.0, 3.0),
+                    at(4.0, 0.0),
+                    at(8.0, 5.0),
+                ],
                 stroke,
             ));
             painter.circle_filled(at(4.0, -3.5), 1.6 * unit, color);
@@ -789,7 +807,11 @@ pub(super) fn paint_icon(
             for index in 0..8 {
                 let angle = index as f32 * std::f32::consts::FRAC_PI_4;
                 let (sin, cos) = angle.sin_cos();
-                let (inner, outer) = if index % 2 == 0 { (3.0, 9.5) } else { (3.0, 6.0) };
+                let (inner, outer) = if index % 2 == 0 {
+                    (3.0, 9.5)
+                } else {
+                    (3.0, 6.0)
+                };
                 painter.line_segment(
                     [at(cos * inner, sin * inner), at(cos * outer, sin * outer)],
                     stroke,
@@ -841,7 +863,10 @@ pub(super) fn paint_icon(
             ));
         }
         NavIcon::Wrench => {
-            painter.line_segment([at(-7.5, 7.5), at(2.0, -2.0)], egui::Stroke::new(2.4_f32, color));
+            painter.line_segment(
+                [at(-7.5, 7.5), at(2.0, -2.0)],
+                egui::Stroke::new(2.4_f32, color),
+            );
             painter.circle_stroke(at(4.5, -4.5), 4.2 * unit, stroke);
         }
         NavIcon::Undo => {
@@ -850,7 +875,13 @@ pub(super) fn paint_icon(
                 stroke,
             ));
             painter.add(Shape::line(
-                vec![at(-7.5, -3.0), at(3.0, -3.0), at(8.0, 1.0), at(3.0, 6.0), at(-4.0, 6.0)],
+                vec![
+                    at(-7.5, -3.0),
+                    at(3.0, -3.0),
+                    at(8.0, 1.0),
+                    at(3.0, 6.0),
+                    at(-4.0, 6.0),
+                ],
                 stroke,
             ));
         }
@@ -872,8 +903,14 @@ pub(super) fn paint_icon(
             }
         }
         NavIcon::Plus => {
-            painter.line_segment([at(-8.0, 0.0), at(8.0, 0.0)], egui::Stroke::new(2.4_f32, color));
-            painter.line_segment([at(0.0, -8.0), at(0.0, 8.0)], egui::Stroke::new(2.4_f32, color));
+            painter.line_segment(
+                [at(-8.0, 0.0), at(8.0, 0.0)],
+                egui::Stroke::new(2.4_f32, color),
+            );
+            painter.line_segment(
+                [at(0.0, -8.0), at(0.0, 8.0)],
+                egui::Stroke::new(2.4_f32, color),
+            );
         }
     }
 }
