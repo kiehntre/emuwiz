@@ -1321,7 +1321,10 @@ impl App {
         // Save Centre paints its own header (page kit), so the generic title
         // and tip would only repeat it.
         if self.simple.simple_navigation()
-            && self.router.current == Route::Section(Section::Saves)
+            && matches!(
+                self.router.current,
+                Route::Section(Section::Saves) | Route::Tool(super::routes::ToolPage::MemoryCards)
+            )
         {
             return;
         }

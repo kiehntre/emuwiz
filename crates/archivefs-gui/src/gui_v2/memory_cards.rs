@@ -327,6 +327,22 @@ impl State {
     }
 }
 
+/// A small memory-card glyph for the list rows.
+fn paint_card_icon(painter: &egui::Painter, rect: egui::Rect, colour: egui::Color32) {
+    let body = rect.shrink(rect.width() * 0.16);
+    painter.rect_stroke(
+        body,
+        3.0,
+        egui::Stroke::new(2.0_f32, colour),
+        egui::StrokeKind::Inside,
+    );
+    let notch = egui::Rect::from_min_size(
+        egui::pos2(body.left() + body.width() * 0.2, body.top()),
+        egui::vec2(body.width() * 0.6, body.height() * 0.28),
+    );
+    painter.rect_filled(notch, 1.0, colour.gamma_multiply(0.6));
+}
+
 fn file_stem(path: &Path) -> String {
     path.file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -375,12 +391,20 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
         state.refresh(ui.ctx());
     }
     let idle = state.job.is_none();
-    section_header(ui, "PlayStation memory cards", Some(INTRO));
-    ui.horizontal(|ui| {
-        if action_button(ui, "Look again", ActionStyle::Secondary, idle).clicked() {
+    use crate::ui::page_kit;
+    page_kit::page_header(
+        ui,
+        "Memory Cards",
+        "Your PlayStation memory cards: look inside, back them up and copy single saves.",
+        None,
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
+        if page_kit::secondary_button(ui, "Look again").clicked() && idle {
             state.refresh(ui.ctx());
         }
-        if action_button(ui, "Open a card file…", ActionStyle::Secondary, idle).clicked()
+        if page_kit::secondary_button(ui, "Open a card file…").clicked()
+            && idle
             && let Some(path) = rfd::FileDialog::new()
                 .set_title("Choose a PS1 or PS2 memory card")
                 .pick_file()
@@ -402,53 +426,64 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     }
 
     let mut open = None;
-    card(ui, |ui| {
-        ui.strong(format!("Cards found ({})", state.cards.len()));
-        if state.cards.is_empty() && idle {
-            ui.label(
-                "No PS1 or PS2 memory cards were found in the save folders of PCSX2, \
-                 DuckStation, RetroArch or RPCS3. Use “Open a card file…” for a card kept \
-                 elsewhere.",
-            );
-        }
-        for found in &state.cards {
-            let name = found
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            // Two installs of one emulator often hold cards with the same
-            // file name, so the folder is part of the line.
-            let folder = found
-                .path
-                .parent()
-                .map(|parent| {
-                    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
-                    match home.and_then(|home| parent.strip_prefix(home).ok()) {
-                        Some(rest) => format!("~/{}", rest.display()),
-                        None => parent.display().to_string(),
-                    }
-                })
-                .unwrap_or_default();
-            let line = format!(
-                "{name}  ·  {}  ·  {}  ·  {folder}",
-                found.emulator.as_deref().unwrap_or("Folder"),
-                found.format.label()
-            );
-            let selected = state.selected.as_ref() == Some(&found.path);
-            if ui
-                .selectable_label(selected, line)
-                .on_hover_text(found.path.display().to_string())
-                .clicked()
+    page_kit::section_title(ui, &format!("Cards found ({})", state.cards.len()));
+    if state.cards.is_empty() && idle {
+        ui.label(
+            "No PS1 or PS2 memory cards were found in the save folders of PCSX2, \
+             DuckStation, RetroArch or RPCS3. Use “Open a card file…” for a card kept \
+             elsewhere.",
+        );
+    }
+    for found in &state.cards {
+        let name = found
+            .path
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // Two installs of one emulator often hold cards with the same file
+        // name, so the folder stays one click away under Advanced.
+        let folder = found
+            .path
+            .parent()
+            .map(|parent| {
+                let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+                match home.and_then(|home| parent.strip_prefix(home).ok()) {
+                    Some(rest) => format!("~/{}", rest.display()),
+                    None => parent.display().to_string(),
+                }
+            })
+            .unwrap_or_default();
+        let subtitle = format!(
+            "{}  ·  {}",
+            found.emulator.as_deref().unwrap_or("Folder"),
+            found.format.label()
+        );
+        let selected = state.selected.as_ref() == Some(&found.path);
+        let action = if selected { "Showing" } else { "Open" };
+        ui.push_id(&found.path, |ui| {
+            if page_kit::list_row(
+                ui,
+                &page_kit::ListRow {
+                    name: &name,
+                    subtitle: &subtitle,
+                    date: "",
+                    actions: &[action],
+                    icon: Some(&paint_card_icon),
+                },
+            ) == Some(0)
                 && idle
             {
                 open = Some(found.path.clone());
             }
-        }
-        for line in &state.unavailable {
-            ui.colored_label(ui.visuals().warn_fg_color, format!("Not readable: {line}"));
-        }
-    });
+            page_kit::advanced_section(ui, "card-where", |ui| {
+                ui.label(format!("Folder: {folder}"));
+                ui.label(found.path.display().to_string());
+            });
+        });
+    }
+    for line in &state.unavailable {
+        ui.colored_label(ui.visuals().warn_fg_color, format!("Not readable: {line}"));
+    }
     if let Some(path) = open {
         state.open(ui.ctx(), path);
     }
