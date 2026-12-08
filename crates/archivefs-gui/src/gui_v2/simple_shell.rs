@@ -251,19 +251,6 @@ impl Destination {
         }
     }
 
-    pub fn purpose(self) -> &'static str {
-        match self {
-            Self::Home => "Pick up where you left off.",
-            Self::Library => "Browse, check and open your games.",
-            Self::Setup => "Game folders, emulators and firmware.",
-            Self::OrganiseExport => "Organise, rename and export your collection.",
-            Self::Tools => "Every tool, grouped by what you want to get done.",
-            Self::Enhance => "Cheats, mods, saves and artwork for your games.",
-            Self::HealthRecovery => "Problems, repairs, history and undo.",
-            Self::Settings => "Appearance and everyday preferences.",
-        }
-    }
-
     /// The existing route this destination opens. `None` for Tools, which
     /// opens the All Tools browser over the current location.
     pub fn route(self) -> Option<Route> {
@@ -771,7 +758,6 @@ pub(super) const PAGE_TITLE_SIZE: f32 = 34.0;
 const CORNER_RADIUS: u8 = 12;
 const DIALOG_CORNER_RADIUS: u8 = 16;
 const WIDGET_CORNER_RADIUS: u8 = 6;
-const ICON_SIDE: f32 = 22.0;
 
 /// Turns a classic style into the blue profile. Works on a value, never on
 /// the live context, so the result is the same whatever happened in between.
@@ -880,116 +866,6 @@ pub(super) fn search_width(available: f32) -> f32 {
 
 // --------------------------------------------------------------------- icons
 
-/// Line icons drawn with the painter, so no icon font or new asset is needed.
-fn paint_icon(
-    painter: &egui::Painter,
-    destination: Destination,
-    rect: egui::Rect,
-    color: egui::Color32,
-) {
-    use egui::{Shape, pos2, vec2};
-    let stroke = egui::Stroke::new(1.7_f32, color);
-    let c = rect.center();
-    let unit = rect.width() / 22.0;
-    let at = |x: f32, y: f32| pos2(c.x + x * unit, c.y + y * unit);
-    match destination {
-        Destination::Home => {
-            painter.add(Shape::line(
-                vec![at(-9.0, 0.0), at(0.0, -8.5), at(9.0, 0.0)],
-                stroke,
-            ));
-            painter.add(Shape::line(
-                vec![at(-6.5, -1.5), at(-6.5, 8.0), at(6.5, 8.0), at(6.5, -1.5)],
-                stroke,
-            ));
-        }
-        Destination::Library => {
-            for (x, y) in [(-5.0, -5.0), (5.0, -5.0), (-5.0, 5.0), (5.0, 5.0)] {
-                painter.rect_stroke(
-                    egui::Rect::from_center_size(at(x, y), vec2(7.0, 7.0) * unit),
-                    2.0,
-                    stroke,
-                    egui::StrokeKind::Middle,
-                );
-            }
-        }
-        Destination::Setup => {
-            // A game controller.
-            painter.rect_stroke(
-                egui::Rect::from_center_size(c, vec2(20.0, 12.0) * unit),
-                5.0 * unit,
-                stroke,
-                egui::StrokeKind::Middle,
-            );
-            painter.line_segment([at(-7.0, 0.0), at(-3.0, 0.0)], stroke);
-            painter.line_segment([at(-5.0, -2.0), at(-5.0, 2.0)], stroke);
-            painter.circle_filled(at(4.0, 1.5), 1.2 * unit, color);
-            painter.circle_filled(at(6.5, -1.5), 1.2 * unit, color);
-        }
-        Destination::OrganiseExport => {
-            // A folder.
-            painter.add(Shape::closed_line(
-                vec![
-                    at(-9.0, -6.5),
-                    at(-3.0, -6.5),
-                    at(-1.0, -4.0),
-                    at(9.0, -4.0),
-                    at(9.0, 7.0),
-                    at(-9.0, 7.0),
-                ],
-                stroke,
-            ));
-        }
-        Destination::Tools => {
-            // A wrench.
-            painter.line_segment(
-                [at(-7.5, 7.5), at(2.0, -2.0)],
-                egui::Stroke::new(2.4, color),
-            );
-            painter.circle_stroke(at(4.5, -4.5), 4.2 * unit, stroke);
-        }
-        Destination::Enhance => {
-            // A sparkle: four long and four short rays.
-            for index in 0..8 {
-                let angle = index as f32 * std::f32::consts::FRAC_PI_4;
-                let (sin, cos) = angle.sin_cos();
-                let (inner, outer) = if index % 2 == 0 {
-                    (3.0, 9.5)
-                } else {
-                    (3.0, 6.0)
-                };
-                painter.line_segment(
-                    [at(inner * cos, inner * sin), at(outer * cos, outer * sin)],
-                    stroke,
-                );
-            }
-        }
-        Destination::HealthRecovery => {
-            // A shield with a cross.
-            painter.add(Shape::closed_line(
-                vec![
-                    at(0.0, -9.0),
-                    at(8.0, -6.0),
-                    at(7.0, 2.0),
-                    at(0.0, 9.0),
-                    at(-7.0, 2.0),
-                    at(-8.0, -6.0),
-                ],
-                stroke,
-            ));
-            painter.line_segment([at(0.0, -3.5), at(0.0, 3.5)], stroke);
-            painter.line_segment([at(-3.5, 0.0), at(3.5, 0.0)], stroke);
-        }
-        Destination::Settings => {
-            // Three sliders.
-            for (y, knob) in [(-5.5, 3.0), (0.0, -3.5), (5.5, 1.5)] {
-                painter.line_segment([at(-8.5, y), at(8.5, y)], stroke);
-                painter.circle_filled(at(knob, y), 2.2 * unit, color);
-            }
-        }
-    }
-}
-
 /// A magnifier, for the header search field.
 pub(super) fn paint_search_icon(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
     let stroke = egui::Stroke::new(1.7_f32, color);
@@ -1011,111 +887,19 @@ pub(super) fn paint_grid_icon(painter: &egui::Painter, center: egui::Pos2, color
     }
 }
 
-// ------------------------------------------------------------------- sidebar
-
-/// Paints the eight-destination sidebar and returns the destination chosen
-/// this frame. Navigation itself stays with the caller's router. `mascot` is
-/// the bundled EmuWiz badge when it has been decoded; the brand reads fine
-/// without it. With `rail` only the icons are shown (labels on hover and to
-/// assistive technology). `browser_open` highlights Tools while the All Tools
-/// browser is shown.
-pub(super) fn show_sidebar(
-    ui: &mut egui::Ui,
-    current: &Route,
-    mascot: Option<&egui::TextureHandle>,
-    browser_open: bool,
-    rail: bool,
-) -> Option<Destination> {
-    let selected = if browser_open {
-        Some(Destination::Tools)
-    } else {
-        destination_for(current)
-    };
-    let mut chosen = None;
-    if rail {
-        ui.vertical_centered(|ui| match mascot {
-            Some(texture) => {
-                ui.add(
-                    egui::Image::new((texture.id(), egui::vec2(36.0, 36.0)))
-                        .sense(egui::Sense::hover()),
-                )
-                .on_hover_text("EmuWiz");
-            }
-            None => {
-                ui.label(egui::RichText::new("EW").size(18.0).strong());
-            }
-        });
-        ui.add_space(14.0);
-    } else {
-        ui.horizontal(|ui| {
-            if let Some(texture) = mascot {
-                ui.add(
-                    egui::Image::new((texture.id(), egui::vec2(44.0, 44.0)))
-                        .sense(egui::Sense::hover()),
-                );
-            }
-            ui.label(egui::RichText::new("EmuWiz").size(26.0).strong());
-        });
-        ui.add_space(18.0);
-    }
-    // The destinations scroll when the window is short or the interface is
-    // enlarged; the footer keeps its place below them. Nothing is dropped: a
-    // row that does not fit is one wheel turn or Tab away.
-    let footer = if rail { 0.0 } else { FOOTER_HEIGHT };
-    let rows = (ui.available_height() - footer).max(NAV_TARGET_HEIGHT);
-    show_reveal_scroll(
-        ui,
-        "v2_simple_destinations",
-        rows,
-        &DESTINATIONS.map(nav_id),
-        selected.map(nav_id),
-        |ui| {
-            #[cfg(test)]
-            {
-                let clip = ui.clip_rect();
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(sidebar_list_clip_id(), clip));
-            }
-            ui.spacing_mut().item_spacing.y = 6.0;
-            for destination in DESTINATIONS {
-                let is_selected = selected == Some(destination);
-                if nav_item(ui, destination, is_selected, rail).clicked() {
-                    chosen = Some(destination);
-                }
-            }
-        },
-    );
-    if !rail {
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new("Local-first.\nRead-only by default.")
-                .size(13.0)
-                .color(palette::DIM_TEXT),
-        )
-        .on_hover_text(concat!("EmuWiz v", env!("CARGO_PKG_VERSION")));
-    }
-    chosen
-}
-
 /// Where tests find the visible part of the destination list.
 #[cfg(test)]
 pub(super) fn sidebar_list_clip_id() -> egui::Id {
     egui::Id::new("v2_simple_destinations_clip")
 }
 
-/// The stable identity of a destination's sidebar row (focus, tests).
-pub(super) fn nav_id(destination: Destination) -> egui::Id {
-    egui::Id::new(("v2_simple_destination", destination))
-}
-
-const FOOTER_HEIGHT: f32 = 44.0;
-const NAV_LABEL_SIZE: f32 = 17.0;
-const NAV_LABEL_MIN_SIZE: f32 = 12.5;
+pub(super) const NAV_LABEL_SIZE: f32 = 18.0;
+pub(super) const NAV_LABEL_MIN_SIZE: f32 = 12.5;
 
 /// Where a row's icon and label go, and how large the label is, for a row of
 /// `width`. The reference spacing when it fits; tighter, then smaller, when
 /// the sidebar is narrow or the interface is enlarged - never cut off.
-fn nav_metrics(width: f32, label_width_at_full_size: f32) -> (f32, f32, f32) {
+pub(super) fn nav_metrics(width: f32, label_width_at_full_size: f32) -> (f32, f32, f32) {
     const RIGHT_PAD: f32 = 10.0;
     for (icon_x, text_x) in [(28.0, 56.0), (22.0, 48.0)] {
         if label_width_at_full_size <= width - text_x - RIGHT_PAD {
@@ -1127,77 +911,6 @@ fn nav_metrics(width: f32, label_width_at_full_size: f32) -> (f32, f32, f32) {
         .clamp(NAV_LABEL_MIN_SIZE, NAV_LABEL_SIZE);
     // Whole-ish steps keep text crisp.
     (22.0, 48.0, (size * 2.0).floor() / 2.0)
-}
-
-/// One navigation row: transparent until hovered, the primary-blue pill when
-/// selected (as on the approved boards). A real focusable button for the
-/// keyboard and for assistive technology.
-fn nav_item(
-    ui: &mut egui::Ui,
-    destination: Destination,
-    selected: bool,
-    rail: bool,
-) -> egui::Response {
-    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), NAV_TARGET_HEIGHT));
-    let response = ui.interact(rect, nav_id(destination), egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::Button,
-            ui.is_enabled(),
-            selected,
-            destination.label(),
-        )
-    });
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        if selected {
-            painter.rect_filled(rect, 10.0, palette::PRIMARY_ACTION);
-        } else if response.hovered() {
-            painter.rect_filled(rect, 10.0, palette::HOVER);
-        }
-        let color = if selected || response.hovered() {
-            palette::PRIMARY_TEXT
-        } else {
-            palette::SECONDARY_TEXT
-        };
-        if rail {
-            let icon =
-                egui::Rect::from_center_size(rect.center(), egui::vec2(ICON_SIDE, ICON_SIDE));
-            paint_icon(painter, destination, icon, color);
-        } else {
-            let full_width = painter
-                .layout_no_wrap(
-                    destination.label().to_owned(),
-                    egui::FontId::proportional(NAV_LABEL_SIZE),
-                    color,
-                )
-                .size()
-                .x;
-            let (icon_x, text_x, size) = nav_metrics(rect.width(), full_width);
-            let icon = egui::Rect::from_center_size(
-                egui::pos2(rect.left() + icon_x, rect.center().y),
-                egui::vec2(ICON_SIDE, ICON_SIDE),
-            );
-            paint_icon(painter, destination, icon, color);
-            painter.text(
-                egui::pos2(rect.left() + text_x, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                destination.label(),
-                egui::FontId::proportional(size),
-                color,
-            );
-        }
-    }
-    crate::ui::theme::paint_focus_ring(ui, &response, rect, 10.0);
-    if rail {
-        response.on_hover_text(format!(
-            "{}\n{}",
-            destination.label(),
-            destination.purpose()
-        ))
-    } else {
-        response.on_hover_text(destination.purpose())
-    }
 }
 
 /// The All Tools button with its grid icon: the header's primary action.
@@ -1893,7 +1606,7 @@ fn reveal_offset(offset: f32, rect: egui::Rect, clip_start: f32, height: f32) ->
 
 /// Selection changes reveal once; new keyboard focus takes precedence. Pointer
 /// focus, wheel input and unchanged repaints never submit a reveal intent.
-fn show_reveal_scroll<R>(
+pub(super) fn show_reveal_scroll<R>(
     ui: &mut egui::Ui,
     salt: impl std::hash::Hash + Copy,
     height: f32,
