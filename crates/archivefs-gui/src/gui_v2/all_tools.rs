@@ -284,6 +284,12 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         purpose: ToolPage::ProfileSettings.purpose(),
         safety: ToolSafety::LookingOnly,
     });
+    games.tools.push(Tool {
+        route: Route::Tool(ToolPage::Graphics),
+        title: ToolPage::Graphics.title(),
+        purpose: ToolPage::Graphics.purpose(),
+        safety: ToolSafety::AsksFirst,
+    });
     storage.tools.push(Tool {
         route: Route::Tool(ToolPage::OpticalCompare),
         title: ToolPage::OpticalCompare.title(),

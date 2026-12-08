@@ -781,6 +781,7 @@ pub(super) enum ToolPage {
     HomebrewBrowser,
     PatchPackagePreview,
     ProfileSettings,
+    Graphics,
     WhdloadOptions,
     OpticalCompare,
     SourceImpact,
@@ -800,7 +801,7 @@ pub(super) enum ToolPage {
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -816,6 +817,7 @@ impl ToolPage {
         Self::HomebrewBrowser,
         Self::PatchPackagePreview,
         Self::ProfileSettings,
+        Self::Graphics,
         Self::WhdloadOptions,
         Self::OpticalCompare,
         Self::SourceImpact,
@@ -847,6 +849,7 @@ impl ToolPage {
             Self::DatabaseStatus => "Database status",
             Self::PatchPackagePreview => "Patch-package inspection",
             Self::ProfileSettings => "Per-game settings explanation",
+            Self::Graphics => "Graphics & Enhancements",
             Self::WhdloadOptions => "WHDLoad ToolType review",
             Self::OpticalCompare => "Compare optical layouts",
             Self::SourceImpact => "Source-location impact preview",
@@ -893,6 +896,7 @@ impl ToolPage {
                 "Inspect patches and untrusted package metadata without applying anything."
             }
             Self::ProfileSettings => "Classify pasted emulator settings without applying them.",
+            Self::Graphics => "Picture styles, shaders and display options for the games you play.",
             Self::WhdloadOptions => {
                 "Explain supplied ToolTypes and Config metadata without changing an installation."
             }
@@ -968,7 +972,7 @@ impl ToolPage {
             Self::PlatformAliases => Section::Settings,
             Self::DatabaseStatus => Section::Settings,
             Self::PatchPackagePreview => Section::Mods,
-            Self::ProfileSettings => Section::Emulators,
+            Self::ProfileSettings | Self::Graphics => Section::Emulators,
             Self::WhdloadOptions => Section::Mods,
             Self::OpticalCompare => Section::Converter,
             Self::SourceImpact => Section::Sources,
@@ -1000,7 +1004,7 @@ impl ToolPage {
             Self::ViewHistory | Self::LibraryViews => "Organise & Export",
             Self::PlatformAliases | Self::DatabaseStatus => "Settings",
             Self::PatchPackagePreview => "Tools",
-            Self::ProfileSettings => "Tools",
+            Self::ProfileSettings | Self::Graphics => "Tools",
             Self::WhdloadOptions => "Tools",
             Self::OpticalCompare => "Tools",
             Self::SourceImpact => "Tools",

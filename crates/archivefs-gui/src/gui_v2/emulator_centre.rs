@@ -134,7 +134,7 @@ fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile) -> Option<Route> {
                 .on_hover_text("Picture styles and graphics options for this emulator.")
                 .clicked()
         {
-            route = Some(Route::Tool(super::routes::ToolPage::ProfileSettings));
+            route = Some(Route::Tool(super::routes::ToolPage::Graphics));
         }
     });
     route
@@ -215,7 +215,9 @@ impl App {
     }
 }
 
-const PRESET_EMULATORS: &[&str] = &["retroarch", "fs-uae", "pcsx2"];
+/// Emulators with picture styles on main today. PCSX2 joins when its
+/// per-game picture-style slice is merged.
+pub(super) const PRESET_EMULATORS: &[&str] = &["retroarch", "fs-uae"];
 
 /// A person-facing name; unknown ids are shown capitalised, never raw.
 /// The game systems an emulator plays: the launch table where it names the
@@ -361,7 +363,7 @@ mod tests {
         assert_eq!(display_name("RetroArch"), "RetroArch");
         assert!(!systems_for("PCSX2").is_empty());
         assert!(systems_for("Unknown Thing").is_empty());
-        assert!(PRESET_EMULATORS.contains(&"PCSX2".to_lowercase().as_str()));
+        assert!(PRESET_EMULATORS.contains(&"RetroArch".to_lowercase().as_str()));
     }
 
     #[test]

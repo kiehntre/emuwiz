@@ -51,6 +51,7 @@ mod game_rename;
 mod game_verification_guidance;
 #[cfg(test)]
 mod glyph_coverage_tests;
+mod graphics_page;
 mod guidance;
 mod hackhash;
 mod hasheous_check;
