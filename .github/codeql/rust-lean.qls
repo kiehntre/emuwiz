@@ -1,0 +1,10 @@
+# EXPERIMENT (workflow reform, 2026-12-08): the default Rust code-scanning suite minus the
+# diagnostics, summary and telemetry queries. Those write extraction statistics, never alerts;
+# every security query stays. Used only by .github/workflows/codeql-rust-experiment.yml until the
+# comparison shows identical alerts and a shorter run.
+- description: Rust code scanning, security queries only (no statistics queries)
+- import: codeql-suites/rust-code-scanning.qls
+  from: codeql/rust-queries
+- exclude:
+    query path:
+      - /(^|\/)queries\/(diagnostics|summary|telemetry)\//

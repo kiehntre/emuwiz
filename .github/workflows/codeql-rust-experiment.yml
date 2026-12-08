@@ -1,0 +1,69 @@
+name: CodeQL Rust experiment
+
+# Workflow-reform measurement, not a required check and never run on pull requests or main.
+# Runs on pushes to ci/workflow-speed-* branches only. Both jobs analyse the same commit and
+# upload nothing to code scanning (upload: never); the compare job checks that the lean suite
+# reports exactly the alerts of the default suite and prints both wall times.
+
+on:
+  push:
+    branches: ["ci/workflow-speed-**"]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, lean]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: rust
+          build-mode: none
+          queries: ${{ matrix.variant == 'lean' && './.github/codeql/rust-lean.qls' || '' }}
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:rust
+          upload: never
+          output: sarif-${{ matrix.variant }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sarif-${{ matrix.variant }}
+          path: sarif-${{ matrix.variant }}/rust.sarif
+          retention-days: 7
+
+  compare:
+    name: Compare alerts
+    needs: rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: sarif
+      - name: Same alerts, fewer queries?
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json
+          def load(v):
+              d = json.load(open(f"sarif/sarif-{v}/rust.sarif"))
+              run = d["runs"][0]
+              rules = {r["id"] for r in run["tool"]["driver"].get("rules", [])}
+              alerts = sorted({(r["ruleId"], json.dumps(r["locations"][0]["physicalLocation"], sort_keys=True), r["message"]["text"])
+                               for r in run.get("results", [])})
+              return rules, alerts
+          rd, ad = load("default"); rl, al = load("lean")
+          print("| | rules in SARIF | alerts |"); print("|---|---|---|")
+          print(f"| default | {len(rd)} | {len(ad)} |"); print(f"| lean | {len(rl)} | {len(al)} |")
+          print("identical alerts:", ad == al)
+          print("rules only in default:", sorted(rd - rl))
+          print("rules only in lean:", sorted(rl - rd))
+          raise SystemExit(0 if ad == al else 1)
+          PY
