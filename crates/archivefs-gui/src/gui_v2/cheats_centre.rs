@@ -309,3 +309,63 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_action_opens_the_existing_page_for_the_picked_game() {
+        let routes: Vec<Route> = ACTIONS.iter().map(|a| (a.route)(Some(7))).collect();
+        assert_eq!(
+            routes[0],
+            Route::Task {
+                section: Section::Mods,
+                game: 7
+            }
+        );
+        assert_eq!(routes[1], Route::CheatFinder(7));
+        assert_eq!(
+            routes[2],
+            Route::Task {
+                section: Section::Launch,
+                game: 7
+            }
+        );
+        assert_eq!(routes[3], Route::Game(7));
+        // Save pages are the single existing implementations.
+        assert_eq!(routes[4], Route::Tool(ToolPage::SaveManager));
+        assert_eq!(routes[5], Route::Tool(ToolPage::SaveEditor));
+    }
+
+    #[test]
+    fn only_game_actions_need_a_game_and_none_opens_without_one_by_accident() {
+        let needs: Vec<bool> = ACTIONS.iter().map(|a| a.needs_game).collect();
+        assert_eq!(needs, [true, true, true, true, false, false]);
+        for action in ACTIONS.iter().filter(|a| a.needs_game) {
+            // Without a game the button is disabled; the fallback is a page, never a launch.
+            assert!(!matches!(
+                (action.route)(None),
+                Route::Task {
+                    section: Section::Launch,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn the_warnings_stay_at_their_actions() {
+        assert!(
+            ACTIONS[1]
+                .warning
+                .is_some_and(|w| w.contains("Keep Progress"))
+        );
+        assert!(ACTIONS[4].warning.is_some_and(|w| w.contains("Undo")));
+        assert!(
+            ACTIONS[5]
+                .warning
+                .is_some_and(|w| w.contains("proposed values"))
+        );
+    }
+}
