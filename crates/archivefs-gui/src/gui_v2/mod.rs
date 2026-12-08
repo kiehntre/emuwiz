@@ -35,6 +35,8 @@ mod duplicate_undo;
 mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
+#[allow(dead_code)] // wired to the page when the shared components land
+mod emulator_centre;
 mod environment;
 mod equivalent_duplicates;
 mod folder_check;
