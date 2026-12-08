@@ -84,17 +84,6 @@ pub(super) fn run(action: &FolderAction) -> Result<LibraryFolders, String> {
     Ok(LibraryFolders { folders, report })
 }
 
-fn reach_text(reach: &FolderReach) -> &'static str {
-    match reach {
-        FolderReach::Available => "Connected",
-        FolderReach::NotThere => {
-            "Not connected: plug in the drive or check the folder is still there"
-        }
-        FolderReach::NotAnswering => "Not answering: the drive or share is not responding",
-        FolderReach::NotChecked => "Not checked yet",
-    }
-}
-
 impl App {
     /// What the Home and Library quick buttons do beyond opening a page.
     pub(super) fn quick_target(&mut self, target: QuickTarget) {
@@ -164,78 +153,113 @@ impl App {
     }
 
     pub(super) fn library_folders_page(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::page_kit::{self, Chip};
         if !self.library_folders.loaded && self.library_folders.job.is_none() {
             self.start_library_folders(FolderAction::Load);
         }
-        crate::ui::components::page_header_with_icon(
-            ui,
-            crate::ui::icons::SOURCES,
-            "Your game folders",
-            "EmuWiz looks for games in these folders. Add a folder, rescan one, or rescan them all.",
-        );
-        ui.add_space(8.0);
         let busy = self.library_folders.job.is_some() || self.load_job.is_some();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!busy, egui::Button::new("Rescan Library"))
-                .on_hover_text("Look for new and changed games in all your folders")
-                .clicked()
-            {
-                self.quick_target(QuickTarget::Rescan);
-            }
-            if ui
-                .add_enabled(!busy, egui::Button::new("Add New Folder"))
-                .on_hover_text("Pick a folder; EmuWiz adds it and scans it")
-                .clicked()
-            {
-                self.quick_target(QuickTarget::AddFolder);
-            }
-        });
+        if page_kit::page_header(
+            ui,
+            "Manage Existing Folders",
+            "The folders EmuWiz looks in for your games.",
+            Some("Rescan Library"),
+        ) && !busy
+        {
+            self.quick_target(QuickTarget::Rescan);
+        }
+        if busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Working: progress and Cancel are in Activity.");
+            });
+        }
         if let Some(error) = &self.library_folders.error {
             ui.colored_label(ui.visuals().warn_fg_color, error);
         }
         if let Some((folder, report)) = &self.library_folders.report {
-            ui.add_space(8.0);
-            ui.strong(format!("{}: {}", folder, report.headline()));
-            for line in report.lines() {
-                ui.label(line);
+            page_kit::card_frame(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(report.headline())
+                        .size(page_kit::H3)
+                        .strong(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for line in report.lines() {
+                        page_kit::status_chip(ui, &line, Chip::Neutral);
+                    }
+                });
+                page_kit::advanced_section(ui, "folders-report-path", |ui| {
+                    ui.label(folder);
+                });
+            });
+            ui.add_space(page_kit::GAP);
+        }
+        let mut choice = None;
+        if let Some(index) = page_kit::action_bar(ui, "Add New Folder", &[]) {
+            if index == 0 && !busy {
+                choice = Some(None);
             }
         }
-        ui.add_space(12.0);
+        ui.add_space(page_kit::GAP);
+        page_kit::section_title(ui, "Your folders");
         if self.library_folders.folders.is_empty() && self.library_folders.loaded {
-            ui.label("No game folders yet. Use Add New Folder to choose where your games are.");
+            ui.label("No game folders yet. Choose Add New Folder to say where your games are.");
         }
-        let mut rescan = None;
-        for folder in &self.library_folders.folders {
-            ui.group(|ui| {
-                ui.strong(folder.path.display().to_string());
-                ui.label(match folder.games {
-                    Some(games) => format!("{games} games"),
-                    None => "Not scanned yet".to_string(),
-                });
-                ui.label(reach_text(&folder.reach));
-                ui.label(match &folder.last_scan_at {
-                    Some(when) => format!("Last scanned {when}"),
-                    None => "Never scanned".to_string(),
-                });
-                if let Some(problem) = &folder.last_scan_problem {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!("The last scan had a problem: {problem}"),
-                    );
-                }
-                let can = !busy && matches!(folder.reach, FolderReach::Available);
-                if ui
-                    .add_enabled(can, egui::Button::new("Rescan this folder"))
-                    .on_disabled_hover_text("This folder cannot be reached right now")
-                    .clicked()
-                {
-                    rescan = Some(folder.path.clone());
+        let folders = self.library_folders.folders.clone();
+        page_kit::card_grid(ui, "game-folders", 380.0, folders.len(), |ui, index| {
+            let folder = &folders[index];
+            let name = folder.path.file_name().map_or_else(
+                || folder.path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            ui.label(egui::RichText::new(name).size(page_kit::H3).strong());
+            ui.label(match folder.games {
+                Some(1) => "1 game".to_string(),
+                Some(games) => format!("{games} games"),
+                None => "Not scanned yet".to_string(),
+            });
+            ui.horizontal_wrapped(|ui| {
+                let (text, tone) = match folder.reach {
+                    FolderReach::Available => ("Connected", Chip::Good),
+                    FolderReach::NotThere => ("Not connected", Chip::Attention),
+                    FolderReach::NotAnswering => ("Not answering", Chip::Problem),
+                    FolderReach::NotChecked => ("Not checked", Chip::Neutral),
+                };
+                page_kit::status_chip(ui, text, tone);
+                if folder.last_scan_problem.is_some() {
+                    page_kit::status_chip(ui, "Last scan had a problem", Chip::Problem);
                 }
             });
-        }
-        if let Some(path) = rescan {
-            self.start_library_folders(FolderAction::Rescan(path));
+            ui.label(match &folder.last_scan_at {
+                Some(when) => format!("Last scanned {when}"),
+                None => "Never scanned".to_string(),
+            });
+            let can = !busy && matches!(folder.reach, FolderReach::Available);
+            if ui
+                .add_enabled(can, egui::Button::new("Rescan this folder"))
+                .on_disabled_hover_text(if busy {
+                    "Another scan is running"
+                } else {
+                    "This folder cannot be reached right now"
+                })
+                .clicked()
+            {
+                choice = Some(Some(folder.path.clone()));
+            }
+            page_kit::advanced_section(ui, ("folder-details", index), |ui| {
+                ui.label(folder.path.display().to_string());
+                if let Some(problem) = &folder.last_scan_problem {
+                    ui.label(format!("The last scan reported: {problem}"));
+                }
+                if let FolderReach::NotThere = folder.reach {
+                    ui.label("Plug in the drive or check that the folder is still there.");
+                }
+            });
+        });
+        match choice {
+            Some(None) => self.quick_target(QuickTarget::AddFolder),
+            Some(Some(path)) => self.start_library_folders(FolderAction::Rescan(path)),
+            None => {}
         }
     }
 }

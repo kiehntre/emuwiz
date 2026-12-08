@@ -1111,7 +1111,7 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return vec!["Check Games".into(), "Folder systems".into()];
     }
     if matches!(route, Route::LibraryFolders) {
-        return vec!["Library".into(), "Your game folders".into()];
+        return vec!["Library".into(), "Manage Existing Folders".into()];
     }
     if matches!(route, Route::LibraryFiles) {
         return vec!["Problems & Repair".into(), "Library files check".into()];

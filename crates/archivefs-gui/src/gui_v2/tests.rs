@@ -145,6 +145,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         activity_attention_only: false,
         reconcile: Default::default(),
         folder_systems: Default::default(),
+        library_folders: Default::default(),
         verification: None,
         verification_job: None,
         duplicate_report: None,
