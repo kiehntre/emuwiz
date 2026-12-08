@@ -41,7 +41,9 @@ impl RescanReport {
         Self {
             found: counts.archives_seen,
             new: counts.archives_added,
-            changed: counts.archives_changed + counts.archives_updated,
+            // `archives_updated` already includes the restored games; adding it
+            // would count a changed file twice and a restored one as changed.
+            changed: counts.archives_changed,
             restored: counts.archives_restored,
             missing: counts.archives_missing,
             skipped: counts.skipped_unsupported_extension + counts.skipped_ambiguous_platform,
@@ -193,6 +195,21 @@ mod tests {
             enabled: true,
             created_at: None,
         }
+    }
+
+    #[test]
+    fn changed_and_restored_games_are_each_counted_once() {
+        let summary = ScanPersistSummary {
+            counts: crate::database::ScanRunCounts {
+                archives_changed: 1,
+                archives_restored: 1,
+                archives_updated: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let report = RescanReport::from_summary(&summary, None);
+        assert_eq!((report.changed, report.restored), (1, 1));
     }
 
     #[test]
