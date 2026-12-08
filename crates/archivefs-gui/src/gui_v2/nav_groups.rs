@@ -89,6 +89,8 @@ pub(super) enum NavTarget {
     Route(Route),
     Tools,
     /// Not wired yet: shown, disabled, with the reason as its tooltip.
+    /// No entry is pending now that every page exists; kept for the next one.
+    #[allow(dead_code)]
     Pending(&'static str),
 }
 
@@ -145,7 +147,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "What changed, with a direct link to each new feature.",
         group: NavGroup::Home,
         icon: NavIcon::Bell,
-        target: || NavTarget::Pending("The What's New page arrives with this redesign."),
+        target: route!(Route::Tool(ToolPage::WhatsNew)),
     },
     NavEntry {
         id: "recently-played",
@@ -153,7 +155,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Your latest play sessions and save history.",
         group: NavGroup::Home,
         icon: NavIcon::Clock,
-        target: route!(Route::Tool(ToolPage::SaveContinuity)),
+        target: route!(Route::Tool(ToolPage::RecentlyPlayed)),
     },
     // ---- Your collection
     NavEntry {
@@ -243,7 +245,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Saves, save states and the Save Editor.",
         group: NavGroup::PlayCustomise,
         icon: NavIcon::Disk,
-        target: route!(Route::Section(Section::SavesStates)),
+        target: route!(Route::Section(Section::Saves)),
     },
     NavEntry {
         id: "memory-cards",
@@ -259,7 +261,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Game modifications, patches and translations, with Undo.",
         group: NavGroup::PlayCustomise,
         icon: NavIcon::Puzzle,
-        target: route!(Route::Section(Section::Mods)),
+        target: route!(Route::Tool(ToolPage::ModsPatches)),
     },
     NavEntry {
         id: "graphics",

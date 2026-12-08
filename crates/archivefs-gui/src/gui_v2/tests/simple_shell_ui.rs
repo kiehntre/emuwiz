@@ -241,9 +241,10 @@ fn blue_shows_exactly_the_approved_groups_and_entries_with_all_tools_last() {
             .collect();
         assert_eq!(in_group, labels, "{group:?}");
     }
-    // What's New is shown but not wired; All Tools opens the browser.
-    assert!(disabled(nav("whats-new")) && nav("whats-new").route().is_none());
-    assert_eq!(ENTRIES.iter().filter(|entry| disabled(entry)).count(), 1);
+    // What's New opens its page, so no entry is left disabled; All Tools
+    // opens the browser.
+    assert!(!disabled(nav("whats-new")) && nav("whats-new").route().is_some());
+    assert_eq!(ENTRIES.iter().filter(|entry| disabled(entry)).count(), 0);
     assert!(matches!((nav("all-tools").target)(), NavTarget::Tools));
     assert_eq!(ENTRIES.last().unwrap().label(), "All Tools");
 

@@ -202,7 +202,7 @@ fn page_shows_the_card_its_saves_and_the_actions() {
         text(&clipped.shape, &mut visible);
     }
     for expected in [
-        "PlayStation memory cards",
+        "Memory Cards",
         "EmuWiz never changes a card shown here",
         "Cards found (2)",
         "PS1 card (plain 128 KB image)",
