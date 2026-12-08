@@ -187,6 +187,11 @@ impl App {
             }
             ToolPage::SaveEditor => super::save_editor::show(ui, &mut self.tools.save_editor),
             ToolPage::RecentlyPlayed => self.recently_played_page(ui),
+            ToolPage::ModsPatches => {
+                if let Some(route) = super::mods_patches::show(ui) {
+                    self.go(route);
+                }
+            }
             ToolPage::WhatsNew => {
                 if let Some(route) = super::whats_new::show(ui) {
                     self.go(route);

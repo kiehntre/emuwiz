@@ -796,10 +796,11 @@ pub(super) enum ToolPage {
     HexWorkshop,
     WhatsNew,
     RecentlyPlayed,
+    ModsPatches,
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -830,6 +831,7 @@ impl ToolPage {
         Self::HexWorkshop,
         Self::WhatsNew,
         Self::RecentlyPlayed,
+        Self::ModsPatches,
     ];
 
     pub fn title(self) -> &'static str {
@@ -864,6 +866,7 @@ impl ToolPage {
             Self::HexWorkshop => "Hex Workshop",
             Self::WhatsNew => "What's New",
             Self::RecentlyPlayed => "Recently Played",
+            Self::ModsPatches => "Mods & Patches",
         }
     }
 
@@ -944,6 +947,9 @@ impl ToolPage {
             Self::RecentlyPlayed => {
                 "The games you played from EmuWiz, newest first, with how long you played and a button to play again. Launches where no emulator started are kept apart."
             }
+            Self::ModsPatches => {
+                "Patches, translations and other changes to a game, each previewed first and kept with an Undo."
+            }
             Self::WhatsNew => {
                 "The features added since the last build you installed, each with a button that opens it."
             }
@@ -979,6 +985,7 @@ impl ToolPage {
             Self::GameRecovery => Section::Problems,
             Self::HexWorkshop => Section::Mods,
             Self::WhatsNew | Self::RecentlyPlayed => Section::Home,
+            Self::ModsPatches => Section::Mods,
         }
     }
 
@@ -1010,6 +1017,7 @@ impl ToolPage {
             Self::GameRecovery => "Health & Recovery",
             Self::HexWorkshop => "Tools",
             Self::WhatsNew | Self::RecentlyPlayed => "Home",
+            Self::ModsPatches => "Mods & Cheats",
         }
     }
 }

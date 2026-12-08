@@ -261,7 +261,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Game modifications, patches and translations, with Undo.",
         group: NavGroup::PlayCustomise,
         icon: NavIcon::Puzzle,
-        target: route!(Route::Section(Section::Mods)),
+        target: route!(Route::Tool(ToolPage::ModsPatches)),
     },
     NavEntry {
         id: "graphics",
