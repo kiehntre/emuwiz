@@ -16,7 +16,7 @@ const GAP: f32 = 12.0;
 /// Window height (points) from which Home shows the open section: 1080p at
 /// 100% scale. Below that the title-row menu is used.
 const HOME_OPEN_HEIGHT: f32 = 1000.0;
-const ROW_BUTTON_HEIGHT: f32 = 52.0;
+const ROW_BUTTON_HEIGHT: f32 = 46.0;
 /// The one-row variant needs this much width per button.
 const ROW_BUTTON_MIN_WIDTH: f32 = 168.0;
 
@@ -183,6 +183,35 @@ pub(super) fn quick_actions_section(ui: &mut egui::Ui) -> Option<Route> {
 /// (1080p at 100% scale does).
 pub(super) fn home_has_room(ui: &egui::Ui) -> bool {
     ui.ctx().content_rect().height() >= HOME_OPEN_HEIGHT && !crate::ui::components::blue_compact(ui)
+}
+
+/// The Library's title-row actions: Rescan Library, Add New Folder and
+/// Identify Games as visible labelled buttons, then the menu with all ten.
+/// Draws left to right and wraps with the title when the row is narrow.
+pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<Route> {
+    let mut chosen = None;
+    // A compact window (the narrow rail layout, very large scale) has no
+    // height to spare for wrapped buttons: the menu alone carries all ten.
+    let visible: &[QuickAction] = if crate::ui::components::blue_compact(ui) {
+        &[]
+    } else {
+        &[
+            QuickAction::RescanLibrary,
+            QuickAction::AddFolder,
+            QuickAction::Identify,
+        ]
+    };
+    for &action in visible {
+        let label_width =
+            super::title_fit::text_width(ui, action.label(), &egui::FontId::proportional(16.0));
+        if let Some(route) = quick_button(ui, action, label_width + 64.0, true) {
+            chosen = Some(route);
+        }
+    }
+    if let Some(route) = quick_actions_menu(ui) {
+        chosen = Some(route);
+    }
+    chosen
 }
 
 /// A "Quick actions" menu button for a title row: costs no height, works at

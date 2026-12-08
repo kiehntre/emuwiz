@@ -1358,11 +1358,10 @@ impl App {
         if matches!(self.router.current, Route::BrowsePlay) && self.simple.simple_navigation() {
             // The Library's quick actions sit on the title row: no extra height.
             let mut chosen = None;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.heading(title);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    chosen = super::quick_actions::quick_actions_menu(ui);
-                });
+                ui.add_space(16.0);
+                chosen = super::quick_actions::title_row_actions(ui);
             });
             if let Some(route) = chosen {
                 self.go(route);
