@@ -146,6 +146,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         reconcile: Default::default(),
         folder_systems: Default::default(),
         library_folders: Default::default(),
+        identify_games: Default::default(),
         verification: None,
         verification_job: None,
         duplicate_report: None,
@@ -2971,7 +2972,7 @@ fn gui_v2_check_games_is_native_and_marks_arcade_ready() {
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("Choose a platform"))
+            .any(|value| value.contains("Identify Games"))
     );
     // No MAME catalogue is registered in this fixture, so the page must not
     // claim the arcade verification data is ready; it says what to set up.
@@ -2984,7 +2985,7 @@ fn gui_v2_check_games_is_native_and_marks_arcade_ready() {
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("MAME Arcade verification data not set up yet"))
+            .any(|value| value.contains("Needs a MAME catalogue"))
     );
     assert!(
         !strings
@@ -4791,7 +4792,7 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     input_frame(&mut app, vec![key(egui::Key::End)]);
     let last = frame(&context, &mut app, [1024.0, 600.0]);
     assert_eq!(position(&last, "EmuWiz"), Some(sidebar));
-    let final_row = position(&last, "Check System 099").expect("last platform must be reachable");
+    let final_row = position(&last, "System 099").expect("last platform must be reachable");
     assert!(final_row.y < 580.0 && final_row.y > 100.0, "{final_row:?}");
     Arc::make_mut(&mut app.library)
         .platforms
@@ -4800,10 +4801,11 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     frame(&context, &mut app, [1024.0, 600.0]);
     app.router.current = Route::Section(Section::Check);
     let restored = frame(&context, &mut app, [1024.0, 600.0]);
-    assert_eq!(position(&restored, "Check System 099"), Some(final_row));
+    assert_eq!(position(&restored, "System 099"), Some(final_row));
     input_frame(&mut app, vec![key(egui::Key::Home)]);
     let home = frame(&context, &mut app, [1024.0, 600.0]);
-    assert!(position(&home, "System 000").unwrap().y < 400.0);
+    // After Home the first system card is on screen (below the page heading).
+    assert!(position(&home, "System 000").unwrap().y < 580.0);
     input_frame(&mut app, vec![key(egui::Key::PageDown)]);
     let paged = frame(&context, &mut app, [1024.0, 600.0]);
     assert_ne!(
@@ -4843,7 +4845,7 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     assert!(
         position(
             &frame(&context, &mut app, [1024.0, 600.0]),
-            "Check System 099"
+            "System 099"
         )
         .unwrap()
         .y < 580.0

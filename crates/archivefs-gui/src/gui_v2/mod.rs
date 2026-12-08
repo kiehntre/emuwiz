@@ -75,6 +75,7 @@ mod legacy;
 pub(crate) mod library;
 mod library_failure;
 mod library_folders_page;
+mod identify_games_page;
 mod library_reconciliation;
 mod library_repair;
 mod library_selection;
@@ -618,6 +619,7 @@ pub(super) struct App {
     reconcile: library_reconciliation::ReconcileState,
     folder_systems: confirmed_folders_page::State,
     library_folders: library_folders_page::State,
+    identify_games: identify_games_page::State,
     multi: media_sets::MultiDiscState,
     pbp_export: Box<ps1_pbp_export::State>,
     /// Simple v1 shell: presentation state only.
@@ -779,6 +781,7 @@ impl App {
             reconcile: Default::default(),
             folder_systems: Default::default(),
             library_folders: Default::default(),
+            identify_games: Default::default(),
             multi: Default::default(),
             pbp_export: Default::default(),
             simple: Default::default(),
