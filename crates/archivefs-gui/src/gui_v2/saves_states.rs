@@ -335,6 +335,19 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         if page_kit::page_header(ui, title, subtitle, primary) && !loading {
             refresh = true;
         }
+        if app.saves_states.vault_open {
+            // Restoring changes a card: the cue stays where the person acts.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
+                page_kit::status_chip(
+                    ui,
+                    "Explicit confirmation required",
+                    page_kit::Chip::Attention,
+                );
+                ui.label("Restore and Undo may change a card only after you review and confirm.");
+            });
+            ui.add_space(8.0);
+        }
         if !app.saves_states.vault_open {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
@@ -350,6 +363,17 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     ui.spinner();
                     ui.label("Looking for your saves…");
                 }
+                // What this page does to your files, at the top where it is
+                // seen: it only looks until you confirm an action.
+                page_kit::status_chip(
+                    ui,
+                    if loading {
+                        "Inspecting save locations"
+                    } else {
+                        "Read-only inspection"
+                    },
+                    page_kit::Chip::Good,
+                );
             });
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -360,7 +384,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 if page_kit::secondary_button(ui, "Memory Cards").clicked() {
                     app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
                 }
-                if page_kit::secondary_button(ui, "PS2 Save Vault")
+                if page_kit::secondary_button(ui, "Open PS2 Save Vault")
                     .on_hover_text(SAVE_VAULT_PURPOSE)
                     .clicked()
                 {
