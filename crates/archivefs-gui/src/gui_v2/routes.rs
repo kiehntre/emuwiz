@@ -857,7 +857,7 @@ impl ToolPage {
             Self::ArcadeShelf => "Virtual Arcade Shelf",
             Self::Vita3kTitles => "PlayStation Vita (Vita3K) titles",
             Self::OpenRct2 => "RollerCoaster Tycoon 2 via OpenRCT2 (alternative)",
-            Self::FolderCheck => "Organise my games",
+            Self::FolderCheck => "Organise Library",
             Self::Relocation => "Move a game between library folders",
             Self::MemoryCards => "PlayStation memory cards",
             Self::SaveManager => "Save Manager",
