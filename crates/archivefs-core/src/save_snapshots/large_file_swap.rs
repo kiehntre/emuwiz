@@ -812,6 +812,7 @@ pub fn swap_in(
         return Err(refused(SaveRestoreRefusal::SaveInUse).into());
     }
 
+    let mut late_refusal: Option<SaveRestoreRefusal> = None;
     let placed = if move_staged {
         staged
             .file
@@ -824,6 +825,22 @@ pub fn swap_in(
         remove_owned_stale_stages(parent, &prefix);
         let stage = parent.join(unique_stage_name(&prefix));
         copy_and_verify(&request.staged_image, &stage, &request.staged_sha256).and_then(|()| {
+            // A copy of a multi-gigabyte image takes a while: the player's
+            // image may have changed, or the emulator may have started, since
+            // the checks above. Look again just before publishing.
+            if !player.stamp.still_at(target) {
+                let _ = fs::remove_file(&stage);
+                late_refusal = Some(SaveRestoreRefusal::DestinationChanged);
+                return Err(io_at(target, "the image changed while it was being copied"));
+            }
+            if !(options.still_safe)() {
+                let _ = fs::remove_file(&stage);
+                late_refusal = Some(SaveRestoreRefusal::SaveInUse);
+                return Err(io_at(
+                    target,
+                    "the emulator started while it was being copied",
+                ));
+            }
             fs::set_permissions(&stage, fs::Permissions::from_mode(player.mode))
                 .and_then(|()| fs::rename(&stage, target))
                 .map_err(|error| {
@@ -834,6 +851,9 @@ pub fn swap_in(
     };
     if let Err(error) = placed {
         discard_journal();
+        if let Some(refusal) = late_refusal {
+            return Err(refused(refusal).into());
+        }
         return Err(error.into());
     }
     sync_parent(parent).map_err(|detail| io_at(parent, detail))?;

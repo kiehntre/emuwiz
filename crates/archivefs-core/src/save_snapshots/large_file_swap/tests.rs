@@ -526,3 +526,46 @@ fn an_unproved_closed_emulator_or_a_late_not_safe_leaves_everything_as_it_was() 
     // No receipt is left for an exchange that did not happen.
     assert!(list_swaps(&fixture.receipts(), &fixture.backups()).is_empty());
 }
+
+#[test]
+fn an_emulator_that_starts_during_a_cross_filesystem_copy_stops_the_swap() {
+    // The copy of a large image takes time: the last safety look must be
+    // after it, immediately before the image is published.
+    OTHER_FILESYSTEM.set(true);
+    let calls = std::cell::Cell::new(0_u32);
+    let counting = Fixture::new(b"player image", b"merged image");
+    swap_in(
+        &counting.request,
+        &ReplaceDecision::player_confirmed(&counting.request),
+        &counting.options(&PLENTY, &|| {
+            calls.set(calls.get() + 1);
+            true
+        }),
+    )
+    .unwrap();
+    let total = calls.get();
+    assert!(total >= 2, "the swap looks more than once ({total})");
+
+    let fixture = Fixture::new(b"player image", b"merged image");
+    let seen = std::cell::Cell::new(0_u32);
+    let result = swap_in(
+        &fixture.request,
+        &ReplaceDecision::player_confirmed(&fixture.request),
+        &fixture.options(&PLENTY, &|| {
+            seen.set(seen.get() + 1);
+            // Safe until the very last look, which comes after the copy.
+            seen.get() < total
+        }),
+    );
+    OTHER_FILESYSTEM.set(false);
+    assert_eq!(refusal(result), SaveRestoreRefusal::SaveInUse);
+    assert_eq!(
+        fixture.player(),
+        b"player image",
+        "the player's image is untouched"
+    );
+    assert_eq!(
+        fs::read(&fixture.request.staged_image).unwrap(),
+        b"merged image"
+    );
+}
