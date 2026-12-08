@@ -73,7 +73,7 @@ use crate::launch::planning::{
 use crate::launch::process_spawn::{self, CapturedFileIdentity, ProcessExitReport, WatchedProcess};
 use crate::launch::readiness::LaunchReadiness;
 use crate::launch::xenia_command::{
-    XENIA_SUPPORTED_PLATFORM_ID, XeniaCommand, build_xenia_command_plan, direct_xex_extension,
+    XENIA_SUPPORTED_PLATFORM_ID, XeniaCommand, build_xenia_command_plan,
 };
 use crate::patch_manager::{
     XeniaProfileDiscoveryRoots, discover_xenia_profiles, resolve_xenia_launch_binding,
@@ -119,6 +119,11 @@ pub struct XeniaLaunchRequest {
     /// the binding must belong to.
     pub profile_id: String,
     pub expected_executable: PathBuf,
+    /// What the row led to when the game was offered (see
+    /// [`crate::launch::linked_content::resolve_launch_content`]). When set,
+    /// a row that leads anywhere else at the click is refused, even if the
+    /// game found there looks the same. `None`: not captured.
+    pub offered_content: Option<crate::launch::linked_content::LaunchContent>,
 }
 
 // ---------------------------------------------------------------------------
@@ -300,13 +305,35 @@ pub fn preflight_xenia_launch(
     roots: &XeniaProfileDiscoveryRoots,
 ) -> Result<XeniaCommand, XeniaLaunchPreflightError> {
     // --- 1-3: content path facts + identity capture ---
-    let content_path = &request.selected_content_path;
-    if !content_path.is_absolute() {
+    if !request.selected_content_path.is_absolute() {
         return Err(preflight_error(
             XeniaLaunchPreflightErrorKind::ContentPathNotAbsolute,
             "requested content path is not absolute",
         ));
     }
+    // A game reached through a library link (the file itself, or a linked
+    // folder above it) is resolved once through the shared link gate. Every
+    // check below and Xenia itself then use the real path, exactly as for an
+    // unlinked game: Xenia loads the game's other files from the folder of
+    // the path it is given, and keeps saves by title ID in its own profile,
+    // so the save identity does not depend on the path.
+    let launch_content = resolve_linked_content(&request.selected_content_path)?;
+    if request
+        .offered_content
+        .as_ref()
+        .is_some_and(|offered| *offered != launch_content)
+    {
+        return Err(preflight_error(
+            XeniaLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
+            "the linked game leads somewhere else than when it was offered; check it again",
+        ));
+    }
+    // An Arcade / Games on Demand row is the title's content folder; Xenia
+    // is given the package file inside it that the shared recogniser
+    // verified. Everything below checks and binds that one file.
+    let launch_file = crate::launch::xenia_command::xenia_launch_file(&launch_content.real)
+        .unwrap_or_else(|| launch_content.real.clone());
+    let content_path = &launch_file;
     let content_identity = inspect_and_capture_content_identity(content_path)?;
 
     // --- 4: fresh identity re-inspection + verified XEX title/media ID ---
@@ -438,8 +465,22 @@ pub fn preflight_xenia_launch(
             "content file changed during preflight",
         ));
     }
+    // The row must still lead to the game that was just checked.
+    if resolve_linked_content(&request.selected_content_path)? != launch_content {
+        return Err(preflight_error(
+            XeniaLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
+            "the linked game now leads somewhere else; try again",
+        ));
+    }
 
     Ok(command)
+}
+
+fn resolve_linked_content(
+    row: &Path,
+) -> Result<crate::launch::linked_content::LaunchContent, XeniaLaunchPreflightError> {
+    crate::launch::linked_content::resolve_launch_content(row)
+        .map_err(|detail| preflight_error(XeniaLaunchPreflightErrorKind::ContentIsSymlink, detail))
 }
 
 fn inspect_and_capture_content_identity(
@@ -469,11 +510,11 @@ fn inspect_and_capture_content_identity(
             "content path is an outer archive/mount-input path, not direct content",
         ));
     }
-    if !direct_xex_extension(path) {
+    if crate::launch::xenia_command::xenia_launch_file(path).as_deref() != Some(path) {
         return Err(preflight_error(
             XeniaLaunchPreflightErrorKind::ContentFormatUnsupported,
-            "only a direct .xex file is supported by this native Xenia launch slice - Xbox 360 \
-             ISO, GOD containers, STFS packages, and ZIP-contained games are all refused",
+            "Xenia is given a .xex file, a disc image (.iso) or an Arcade / Games on Demand \
+             content package; ZIP-contained games are refused",
         ));
     }
     Ok(CapturedFileIdentity::capture(&metadata))

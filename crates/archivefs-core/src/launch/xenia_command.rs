@@ -47,7 +47,32 @@ pub const XENIA_SUPPORTED_PLATFORM_ID: &str = "Xbox360";
 /// The only direct content extension this slice supports (lowercase, no
 /// dot) - a ZIP-contained XEX and any other archive/mount-input format are
 /// refused.
-const XENIA_SUPPORTED_EXTENSIONS: &[&str] = &["xex"];
+// Measured with the installed Xenia on the owner's own files: it opens a
+// disc image and an Arcade / Games on Demand content package directly,
+// read-only, with nothing extracted.
+const XENIA_SUPPORTED_EXTENSIONS: &[&str] = &["xex", "iso"];
+
+/// The one file Xenia is given for `real` (a real path, links already
+/// resolved): a loose `.xex`, a disc image, or the content package of an
+/// Arcade / Games on Demand title, named either by its content folder (the
+/// library row) or by the package file itself. The package is the one the
+/// shared recogniser verified by its own header. `None`: not a Xenia input.
+pub(crate) fn xenia_launch_file(real: &std::path::Path) -> Option<std::path::PathBuf> {
+    if direct_xex_extension(real) {
+        return Some(real.to_path_buf());
+    }
+    let metadata = std::fs::symlink_metadata(real).ok()?;
+    if metadata.is_dir() {
+        return crate::recognise_xbox360_content_folder(real).map(|(_, package)| package);
+    }
+    if !metadata.is_file() || real.extension().is_some() {
+        return None;
+    }
+    let folder = real.parent()?.parent()?;
+    crate::recognise_xbox360_content_folder(folder)
+        .map(|(_, package)| package)
+        .filter(|package| package == real)
+}
 
 /// The executable invocation data for a Xenia launch that has passed every
 /// fail-closed check. This is data only: no type in this module implements
@@ -210,7 +235,9 @@ pub fn build_xenia_command_plan(
         ));
     }
     let content_path = match &candidate.content.resolved_path {
-        Some(path) if !candidate.content.requires_mount => Some(path.clone()),
+        Some(path) if !candidate.content.requires_mount => {
+            Some(xenia_launch_file(path).unwrap_or_else(|| path.clone()))
+        }
         _ => {
             blockers.push(blocker(
                 LaunchBlockerKind::ContentNotResolved,
@@ -225,10 +252,11 @@ pub fn build_xenia_command_plan(
                 LaunchBlockerKind::XeniaContentFormatUnsupported,
                 "content path is an outer archive/mount-input path, not direct content",
             ));
-        } else if !direct_xex_extension(path) {
+        } else if xenia_launch_file(path).is_none() {
             blockers.push(blocker(
                 LaunchBlockerKind::XeniaContentFormatUnsupported,
-                "only a direct .xex file is supported by this native Xenia launch slice",
+                "Xenia is given a .xex file, a disc image (.iso) or an Arcade / Games on Demand \
+                 content package; this is none of those",
             ));
         }
     }

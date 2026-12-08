@@ -67,7 +67,7 @@ impl Request {
         Ok(Self {
             plan: plan.clone(),
             candidate: candidate.clone(),
-            content_identity: capture(path)?,
+            content_identity: content_capture(path)?,
         })
     }
 
@@ -141,6 +141,15 @@ impl Request {
     }
 }
 
+/// The game file's identity: through the shared link gate when the row
+/// involves a library link, otherwise a regular file that is not a link.
+fn content_capture(path: &Path) -> Result<CapturedFileIdentity, String> {
+    match archivefs_core::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => linked,
+        None => capture(path),
+    }
+}
+
 fn capture(path: &Path) -> Result<CapturedFileIdentity, String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -154,11 +163,9 @@ fn fresh_identity(
     expected_key: &str,
     authorized_file: &CapturedFileIdentity,
 ) -> Result<(), String> {
-    let file = archivefs_core::launch::process_spawn::open_regular_file_nonblocking(path)
+    let (file, opened) = archivefs_core::launch::linked_content::open_content_file(path)
         .map_err(|error| format!("SameBoy cartridge could not be opened safely: {error}"))?;
-    let opened =
-        CapturedFileIdentity::capture(&file.metadata().map_err(|error| error.to_string())?);
-    if opened != *authorized_file || capture(path)? != opened {
+    if opened != *authorized_file || content_capture(path)? != opened {
         return Err("SameBoy cartridge changed since launch was selected.".into());
     }
     let mut bytes = Vec::new();
@@ -166,7 +173,7 @@ fn fresh_identity(
         .read_to_end(&mut bytes)
         .map_err(|error| format!("SameBoy cartridge could not be read: {error}"))?;
     if bytes.len() as u64 > archivefs_core::game_identity::MAX_LOOSE_ROM_BYTES
-        || capture(path)? != opened
+        || content_capture(path)? != opened
     {
         return Err("SameBoy cartridge is too large or changed during identity inspection.".into());
     }

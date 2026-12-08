@@ -739,6 +739,8 @@ pub(super) fn chosen_games(games: &[super::library::Game]) -> Vec<ChosenGame> {
     games
         .iter()
         .filter(|g| g.archive.platform_source.as_deref() == Some("manual"))
+        // An installed game is never offered a move.
+        .filter(|g| !g.is_installed_game())
         .filter_map(|g| {
             let platform = archivefs_core::canonical_platform_for_alias(&g.platform)?;
             let folder = g

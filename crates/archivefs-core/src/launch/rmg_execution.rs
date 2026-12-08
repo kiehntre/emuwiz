@@ -63,11 +63,12 @@ fn error(kind: RmgLaunchPreflightErrorKind, detail: impl Into<String>) -> RmgLau
 fn file(path: &Path) -> Result<CapturedFileIdentity, RmgLaunchPreflightError> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| error(RmgLaunchPreflightErrorKind::ContentNotFound, e.to_string()))?;
-    if meta.file_type().is_symlink() {
-        return Err(error(
-            RmgLaunchPreflightErrorKind::ContentIsSymlink,
-            "selected content is a symlink",
-        ));
+    // A library link (the file, or a followed folder above it): bound to
+    // the opened target through the shared link gate; the emulator is still
+    // given the row path.
+    if let Some(linked) = crate::launch::linked_content::linked_file_identity(path) {
+        return linked
+            .map_err(|detail| error(RmgLaunchPreflightErrorKind::ContentIsSymlink, detail));
     }
     if !meta.is_file() {
         return Err(error(
@@ -282,6 +283,46 @@ mod tests {
                 &fs::symlink_metadata(&fixture.exe).unwrap(),
             ),
         }
+    }
+
+    #[test]
+    fn a_library_link_to_the_game_launches_through_the_link_path() {
+        let fx = fixture();
+        let library = fx._dir.path().join("library");
+        fs::create_dir(&library).unwrap();
+        let link = library
+            .join("Linked Game")
+            .with_extension(fx.rom.extension().unwrap());
+        std::os::unix::fs::symlink(&fx.rom, &link).unwrap();
+        let before = fs::read(&fx.rom).unwrap();
+        let mut req = request(&fx);
+        req.selected_content_path = link.clone();
+        req.content_identity = crate::launch::linked_content::linked_file_identity(&link)
+            .expect("the row is a link")
+            .expect("the link is usable");
+        let command = preflight_rmg_launch(&req, &fx.roots, &identity("N64", "z64sha")).unwrap();
+        // The emulator is given the row (link) path, so anything it names
+        // after the game keeps the library name; the original is untouched.
+        assert_eq!(
+            command.arguments.last(),
+            Some(&link.clone().into_os_string())
+        );
+        assert_eq!(fs::read(&fx.rom).unwrap(), before);
+        // The link now leads to another file: refused.
+        let other = fx
+            ._dir
+            .path()
+            .join("Other")
+            .with_extension(fx.rom.extension().unwrap());
+        fs::write(&other, b"other-bytes").unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert!(preflight_rmg_launch(&req, &fx.roots, &identity("N64", "z64sha")).is_err());
+        // The link leads nowhere: refused with the cause.
+        fs::remove_file(&other).unwrap();
+        let error = preflight_rmg_launch(&req, &fx.roots, &identity("N64", "z64sha")).unwrap_err();
+        assert_eq!(error.kind, RmgLaunchPreflightErrorKind::ContentIsSymlink);
+        assert!(error.detail.contains("not there"), "{}", error.detail);
     }
 
     #[test]

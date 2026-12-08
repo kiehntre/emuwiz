@@ -104,7 +104,7 @@ impl DirectRequest {
             );
         }
         Ok(Self {
-            file: capture(&path)?,
+            file: content_capture(&path)?,
             path,
             profile_id: profile_id.clone(),
             platform_id: "Dreamcast".into(),
@@ -115,7 +115,7 @@ impl DirectRequest {
     fn execute(self) -> Result<archivefs_core::launch::LaunchedFlycastProcess, String> {
         let roots = FlycastProfileDiscoveryRoots::from_environment()
             .map_err(|e| format!("Flycast profile roots are unavailable: {e}"))?;
-        if capture(&self.path)? != self.file {
+        if content_capture(&self.path)? != self.file {
             return Err("The disc file changed since Play was offered. Recheck this game.".into());
         }
         let profile = discover_flycast_profiles(&roots)
@@ -159,13 +159,22 @@ impl DirectRequest {
         };
         let command = archivefs_core::launch::preflight_flycast_launch(&request, &roots)
             .map_err(|e| format!("Flycast was not started: {}", e.detail))?;
-        if capture(&self.path)? != self.file {
+        if content_capture(&self.path)? != self.file {
             return Err(
                 "The disc file changed during the launch check. Nothing was started.".into(),
             );
         }
         archivefs_core::launch::spawn_flycast(command)
             .map_err(|e| format!("Flycast could not start: {e:?}"))
+    }
+}
+
+/// The disc file's identity: bound through the shared link gate when the row
+/// involves a library link, otherwise a regular file that is not a link.
+fn content_capture(path: &Path) -> Result<CapturedFileIdentity, String> {
+    match archivefs_core::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => linked,
+        None => capture(path),
     }
 }
 
@@ -575,7 +584,7 @@ mod tests {
         assert!(direct_offer_for(&plan, &plan.candidates[0]).is_none());
     }
     #[test]
-    fn direct_offer_refuses_warnings_archives_and_symlinks() {
+    fn direct_offer_refuses_warnings_archives_and_broken_links() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("game.chd");
         std::fs::write(&path, b"disc").unwrap();
@@ -588,7 +597,16 @@ mod tests {
         assert!(matches!(direct_offer_for(&plan, &archived), Some(Err(_))));
         let link = dir.path().join("link.chd");
         std::os::unix::fs::symlink(&path, &link).unwrap();
+        // A library link to the disc is offered like the disc itself, bound
+        // to the file it leads to; a link to nothing is refused.
         let plan = direct_plan(&link);
+        assert!(matches!(
+            direct_offer_for(&plan, &plan.candidates[0]),
+            Some(Ok(Request::Direct(_)))
+        ));
+        let broken = dir.path().join("broken.chd");
+        std::os::unix::fs::symlink(dir.path().join("gone.chd"), &broken).unwrap();
+        let plan = direct_plan(&broken);
         assert!(matches!(
             direct_offer_for(&plan, &plan.candidates[0]),
             Some(Err(_))

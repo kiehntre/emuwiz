@@ -112,7 +112,7 @@ impl App {
         let Some(game) = self.library.game(id) else {
             return;
         };
-        if game.is_preservation_only() {
+        if game.no_file_launch() {
             self.go(Route::BrowsePlayGame(id));
             return;
         }
@@ -134,7 +134,7 @@ impl App {
         if self
             .library
             .game(game)
-            .is_none_or(|game| game.is_preservation_only())
+            .is_none_or(|game| game.no_file_launch())
         {
             return;
         }

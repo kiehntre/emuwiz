@@ -111,7 +111,7 @@ impl Default for SurpriseFilter {
 pub(super) fn ready_to_try(game: &Game, cache: &ReadinessCache) -> bool {
     !game.attention
         && game.archive.last_verified_missing_at.is_none()
-        && !game.is_preservation_only()
+        && !game.no_file_launch()
         && game.platform != UNKNOWN_PLATFORM
         && !matches!(cache.get(game), Some(CheckedReadiness::NotReady(_)))
 }

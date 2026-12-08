@@ -216,6 +216,9 @@ pub(super) fn candidates_of(games: &[Game]) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = games
         .iter()
         .filter(|g| g.archive.platform_source.as_deref() != Some("manual"))
+        // An installed game's system comes from its installer and its
+        // folder is never read or moved by this check.
+        .filter(|g| !g.is_installed_game())
         .filter_map(|g| {
             let assigned = archivefs_core::canonical_platform_for_alias(&g.platform);
             let assigned = match assigned {

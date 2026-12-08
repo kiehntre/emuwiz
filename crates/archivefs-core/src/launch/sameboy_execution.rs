@@ -187,20 +187,14 @@ pub fn preflight_sameboy_launch(
     }
 
     // --- 4: fresh header read + parse ---
-    let handle =
-        process_spawn::open_regular_file_nonblocking(content_path).map_err(|io_error| {
+    let (handle, opened_identity) = crate::launch::linked_content::open_content_file(content_path)
+        .map_err(|detail| {
             preflight_error(
                 SameBoyLaunchPreflightErrorKind::ContentNotFound,
-                format!("{}: {io_error}", content_path.display()),
+                format!("{}: {detail}", content_path.display()),
             )
         })?;
-    if CapturedFileIdentity::capture(&handle.metadata().map_err(|error| {
-        preflight_error(
-            SameBoyLaunchPreflightErrorKind::ContentNotFound,
-            error.to_string(),
-        )
-    })?) != content_identity
-    {
+    if opened_identity != content_identity {
         return Err(preflight_error(
             SameBoyLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
             "content changed before header inspection",
@@ -296,11 +290,13 @@ fn inspect_and_capture_content_identity(
             format!("{}: {io_error}", path.display()),
         )
     })?;
-    if metadata.file_type().is_symlink() {
-        return Err(preflight_error(
-            SameBoyLaunchPreflightErrorKind::ContentIsSymlink,
-            "content path is a symlink",
-        ));
+    // A library link (the file, or a followed folder above it): bound to
+    // the opened target through the shared link gate; SameBoy is still
+    // given the row path, so its battery save keeps the library name.
+    if let Some(linked) = crate::launch::linked_content::linked_file_identity(path) {
+        return linked.map_err(|detail| {
+            preflight_error(SameBoyLaunchPreflightErrorKind::ContentIsSymlink, detail)
+        });
     }
     if !metadata.is_file() {
         return Err(preflight_error(
@@ -648,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn symlinked_content_is_refused() {
+    fn a_library_link_to_the_cartridge_launches_and_a_broken_one_is_refused() {
         let d = tempdir().unwrap();
         let exe = d.path().join("sameboy");
         write_exe(&exe);
@@ -670,11 +666,25 @@ mod tests {
                 expected_executable: exe,
                 expected_content_identity: None,
             };
+            // A library link to the cartridge launches through the link
+            // path (the battery save keeps the library name), bound to the
+            // file it leads to; the original is untouched.
+            let before = fs::read(&real).unwrap();
+            let command = preflight_sameboy_launch(&request, &roots).unwrap();
+            assert!(
+                command
+                    .arguments
+                    .contains(&request.selected_content_path.clone().into_os_string())
+            );
+            assert_eq!(fs::read(&real).unwrap(), before);
+            // The link leads nowhere: refused with the cause.
+            fs::remove_file(&real).unwrap();
             let error = preflight_sameboy_launch(&request, &roots).unwrap_err();
             assert_eq!(
                 error.kind,
                 SameBoyLaunchPreflightErrorKind::ContentIsSymlink
             );
+            assert!(error.detail.contains("not there"), "{}", error.detail);
         }
     }
 

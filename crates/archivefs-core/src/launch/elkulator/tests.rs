@@ -419,16 +419,37 @@ fn executable_drift_invalidates_preview() {
     assert!(!preview.is_fresh());
 }
 
+/// Owner instruction 2026-12-05 (linked launch, instruction 7): a linked
+/// game works like an ordinary one, bound to the real file; a link that
+/// cannot be used is still refused.
 #[test]
-fn symlinked_source_is_refused() {
+fn symlinked_source_is_previewed_from_the_real_file_and_an_unusable_link_is_refused() {
     let mut f = Fixture::new(ElkulatorMediaFormat::Uef);
-    let link = f.temp.path().join("linked.uef");
-    symlink(&f.media.path, &link).unwrap();
+    let real = f.media.path.canonicalize().unwrap();
+    let before = std::fs::read(&real).unwrap();
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("linked.uef");
+    symlink(&real, &link).unwrap();
     f.media.path = link;
-    assert!(matches!(
-        preview_elkulator(&f.profile, &f.media),
-        Err(PreviewError::Sandbox(_))
-    ));
+    let preview = preview_elkulator(&f.profile, &f.media).unwrap();
+    assert!(preview.is_fresh());
+    assert!(preview.bound_sources().any(|source| {
+        source.original_path == real && source.sha256 == f.media.verified_source_sha256
+    }));
+    assert_eq!(std::fs::read(&real).unwrap(), before);
+    // A link that leads nowhere, and two that lead to each other.
+    let broken = links.path().join("broken.uef");
+    symlink(links.path().join("gone.uef"), &broken).unwrap();
+    let (loop_a, loop_b) = (links.path().join("a.uef"), links.path().join("b.uef"));
+    symlink(&loop_b, &loop_a).unwrap();
+    symlink(&loop_a, &loop_b).unwrap();
+    for unusable in [broken, loop_a] {
+        f.media.path = unusable;
+        assert!(matches!(
+            preview_elkulator(&f.profile, &f.media),
+            Err(PreviewError::Sandbox(_))
+        ));
+    }
 }
 
 #[test]
