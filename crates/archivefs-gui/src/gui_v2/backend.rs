@@ -38,6 +38,14 @@ pub(super) struct Preferences {
     pub cheat_tracking_dismissed: std::collections::BTreeSet<String>,
     #[serde(default = "default_beginner_hints_enabled")]
     pub beginner_hints_enabled: bool,
+    /// Amiga display choices for Amiberry floppy games; read again by the
+    /// launch itself (`archivefs_core::launch::amiga_display`). The default
+    /// is not written, so a first-start save is unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "archivefs_core::launch::AmigaDisplaySettings::is_default"
+    )]
+    pub amiga_display: archivefs_core::launch::AmigaDisplaySettings,
     /// Automatic background identification against the installed
     /// catalogues (Check Games). On unless the person switched it off.
     /// The default is not written, so a first-start save is unchanged.
@@ -106,6 +114,7 @@ impl Default for Preferences {
             welcome_dismissed: false,
             cheat_tracking_dismissed: Default::default(),
             beginner_hints_enabled: true,
+            amiga_display: Default::default(),
             auto_identify: true,
             document_roots: Vec::new(),
             document_associations: BTreeMap::new(),
@@ -246,6 +255,15 @@ pub(super) enum Command {
         library: SharedLibrary,
         game: i64,
     },
+    /// Save "these files are discs 1..N of one game", as the player said.
+    ConfirmDiscOrder {
+        discs: Vec<PathBuf>,
+        records: Vec<archivefs_core::media_set::MediaRecord>,
+    },
+    /// Remove the player's confirmation naming these discs.
+    RemoveDiscOrder {
+        discs: Vec<PathBuf>,
+    },
     MissingPreview,
     MissingApply {
         token: String,
@@ -296,7 +314,14 @@ pub(super) enum Command {
         cancel: Arc<AtomicBool>,
     },
     PersistentStateInventory {
+        /// Roots a caller already has. The save locations on this computer
+        /// are found by the worker, never on the page's thread.
         roots: Vec<archivefs_core::persistent_state_inventory::PersistentStateRoot>,
+        /// The library's verified cartridge keys (EmuWiz's Snes9x folders
+        /// are named by them).
+        snes9x_keys: Vec<String>,
+        /// The library's games, for states matched by file name.
+        games: Vec<archivefs_core::save_library::state_names::Candidate>,
         generation: u64,
     },
     SaveSnapshotHistory {
@@ -312,6 +337,7 @@ pub(super) enum Command {
         target: super::save_snapshots::SnapshotTarget,
     },
     CardRestore(Box<super::card_restore::Job>),
+    SaveTracking(super::save_tracking::Job),
     SingleFileRestore(Box<super::single_file_restore::Job>),
     /// Test only: holds the worker until `gate` is released, so queue order
     /// can be observed deterministically.
@@ -401,6 +427,8 @@ pub(super) enum Payload {
     ReconciliationSupportCheck(Box<super::library_reconciliation::SupportCheckRun>),
     MediaSetReview(Box<super::media_sets::MediaSetReview>),
     DiscLookup(Option<Box<super::game_detail_facts::DiscLookup>>),
+    /// A player's disc order was saved or removed; what to say.
+    DiscOrderChanged(String),
     MissingPreview(Box<archivefs_core::catalogue_health::ForgetMissingPlan>),
     MissingApplied(Box<archivefs_core::catalogue_health::ForgetMissingResult>),
     MissingUndone(usize),
@@ -428,8 +456,15 @@ pub(super) enum Payload {
     PersistentStateInventory {
         inventory: archivefs_core::persistent_state_inventory::PersistentStateInventory,
         cheat_failures: Vec<archivefs_core::sram_provenance::CheatTrackingFailure>,
+        adoption_offers: Vec<archivefs_core::sram_provenance::AdoptionOffer>,
+        adopted: Vec<archivefs_core::sram_provenance::AdoptedSave>,
+        /// The person's remembered game choices for states, as read by the
+        /// worker, and each listed state's file-name match.
+        state_names: archivefs_core::save_library::state_names::Associations,
+        name_matches: super::saves_states::NameMatches,
         generation: u64,
     },
+    SaveTracking(Result<String, String>),
     SaveSnapshotHistory {
         report: super::save_snapshots::SnapshotReport,
         generation: u64,
@@ -542,6 +577,7 @@ impl SpawnWorkerThread for std::thread::Builder {
         self.spawn(move || {
             #[cfg(test)]
             archivefs_core::test_environment::enter_test_data_scope(data_scope);
+            crate::launch_readiness_page::allow_file_reads_on_this_thread();
             work()
         })
     }
@@ -562,6 +598,7 @@ where
     std::thread::spawn(move || {
         #[cfg(test)]
         archivefs_core::test_environment::enter_test_data_scope(data_scope);
+        crate::launch_readiness_page::allow_file_reads_on_this_thread();
         work()
     })
 }
@@ -763,6 +800,18 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::DiscLookup { library, game } => Ok(Payload::DiscLookup(
             super::game_detail_facts::look_up(&library, game).map(Box::new),
         )),
+        Command::ConfirmDiscOrder { discs, records } => {
+            let database = default_database_path().map_err(|error| error.to_string())?;
+            Ok(Payload::DiscOrderChanged(
+                super::media_sets::confirm_disc_order(&database, &discs, &records)?,
+            ))
+        }
+        Command::RemoveDiscOrder { discs } => {
+            let database = default_database_path().map_err(|error| error.to_string())?;
+            Ok(Payload::DiscOrderChanged(
+                super::media_sets::remove_disc_order(&database, &discs)?,
+            ))
+        }
         Command::ReconcileLibrary {
             library,
             hashes,
@@ -1265,13 +1314,41 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 kind,
             })
         }
-        Command::PersistentStateInventory { roots, generation } => {
+        Command::PersistentStateInventory {
+            mut roots,
+            snes9x_keys,
+            games,
+            generation,
+        } => {
+            roots.extend(super::saves_states::configured_roots());
+            roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
+            let state_names = archivefs_core::save_library::state_names::default_path()
+                .map(|path| archivefs_core::save_library::state_names::Associations::load(&path))
+                .unwrap_or_default();
+            #[allow(unused_mut)]
+            let mut inventory =
+                archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
+            // States EmuWiz saw written while it ran a game are tied to it.
+            #[cfg(not(test))]
+            if let Ok(records) = archivefs_core::save_library::state_origin::default_record_root() {
+                archivefs_core::save_library::state_origin::attach_recorded_games(
+                    &records,
+                    &mut inventory,
+                );
+            }
+            let name_matches =
+                super::saves_states::name_matches(&inventory.records, &state_names, &games);
             Ok(Payload::PersistentStateInventory {
-                inventory: archivefs_core::sram_provenance::inventory_with_sram_origins(&roots),
+                state_names,
+                name_matches,
+                inventory,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
+                adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
+                adopted: archivefs_core::sram_provenance::adopted_saves(),
                 generation,
             })
         }
+        Command::SaveTracking(job) => Ok(Payload::SaveTracking(super::save_tracking::run(job))),
         Command::SaveSnapshotHistory {
             root,
             targets,
@@ -1576,6 +1653,24 @@ pub(super) fn load_library_with_catalogues(
     // any other error (permission, I/O) keeps it listed.
     // Storage that does not answer is given up, never waited for.
     let gate = archivefs_core::bounded_paths::PathGate::new();
+    // Saved sets are shown only while they still count. Reading them is
+    // never a reason for the library not to load.
+    let (mut saved_media_sets, saved_disc_files) =
+        crate::multidisc_launch_view::saved_sets_and_disc_files_within(
+            &database, &archives, sources, &gate,
+        )
+        .unwrap_or_else(|error| {
+            log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
+            Default::default()
+        });
+    // The player's own confirmed orders follow; a verified set always wins.
+    let (confirmed, confirmed_orders_problem) = crate::multidisc_launch_view::player_confirmed_sets(
+        path,
+        &archives,
+        &saved_media_sets,
+        &gate,
+    );
+    saved_media_sets.extend(confirmed);
     let mut library =
         Library::with_history_retiring(archives, &renames, Some(&configured), |path| {
             let file = path.to_path_buf();
@@ -1594,6 +1689,9 @@ pub(super) fn load_library_with_catalogues(
             },
         ),
     );
+    library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
+    library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
+    library.confirmed_orders_problem = confirmed_orders_problem;
     library.identity_context = super::library::IdentityContext {
         inventory: crate::dat_catalogue_picker::reference_inventory(),
         matched,

@@ -230,7 +230,15 @@ impl Transcript {
                     {
                         return Err("Ambiguous SRAM artifact at close".into());
                     }
-                    if self.read_paths.contains(&path) && !self.read_verified.contains(&path) {
+                    // A save no record names, read and then written again
+                    // (RetroArch writes the save back when it closes): what
+                    // was written is kept as observed, for the person to
+                    // confirm. It is never an origin: the session stays
+                    // incomplete because of the unrecorded read.
+                    if self.read_paths.contains(&path)
+                        && !self.read_verified.contains(&path)
+                        && !self.unrecorded.contains(&path)
+                    {
                         return Err("Unattested or changed historical SRAM was opened/read".into());
                     }
                     self.artifacts.insert(
@@ -334,8 +342,16 @@ pub(super) fn read(
             let n = r.u32()? as usize;
             let sender = r.u32()?;
             let reserved = r.u32()?;
-            total += n + 16;
-            if n > 8 * 1024 * 1024 || total > 32 * 1024 * 1024 || reserved != 0 {
+            // The one game load may be as large as a file EmuWiz will hash
+            // (S6: Game Boy Advance games reach 32 MiB); it is counted apart
+            // from everything else the observer sends.
+            let limit = if kind == 3 && t.loads == 0 {
+                MAX_FILE as usize
+            } else {
+                total += n + 16;
+                8 * 1024 * 1024
+            };
+            if n > limit || total > 32 * 1024 * 1024 || reserved != 0 {
                 return Err("Observer bounds/protocol exceeded".into());
             }
             while pid.load(Ordering::Acquire) == 0 && !stop.load(Ordering::Acquire) {
@@ -364,8 +380,19 @@ pub(super) fn read(
                     }
                 }
                 11 if t.initialized && n == 80 => {
-                    let mut wire = Wire(&bytes);
-                    if wire.stamp()? != *config_stamp {
+                    let opened = Wire(&bytes).stamp()?;
+                    // RetroArch starts with exactly the settings proved at
+                    // launch. It may then rewrite that same file itself (a
+                    // first run fills it in as it starts) and read it again
+                    // as it closes: still the selected file, and what it
+                    // then says is judged against the launch settings when
+                    // the session ends. Another file in its place is not.
+                    let selected = if t.configured {
+                        opened.object(config_stamp)
+                    } else {
+                        opened == *config_stamp
+                    };
+                    if !selected {
                         return Err(
                             "Opened native configuration differs from selected scope".into()
                         );
@@ -405,7 +432,13 @@ pub(super) fn read(
                         };
                         return Err(why.into());
                     }
-                    if !t.read_paths.is_subset(&t.read_verified) {
+                    // A save no record names is not a failed read: the
+                    // session is "made before tracking" (see
+                    // `complete_but_unrecorded`), and says so later.
+                    if t.read_paths
+                        .iter()
+                        .any(|p| !t.read_verified.contains(p) && !t.unrecorded.contains(p))
+                    {
                         return Err("Historical SRAM lacked a complete verified read; probes alone establish no origin".into());
                     }
                     t.ended = true;
@@ -414,7 +447,7 @@ pub(super) fn read(
                 _ => return Err("Unexpected observer lifecycle event".into()),
             }
         }
-        if !t.complete() {
+        if !t.complete() && !t.complete_but_unrecorded() {
             return Err("Incomplete observed cartridge lifecycle".into());
         }
         Ok(())
@@ -503,6 +536,37 @@ pub(super) fn check_unrecorded_reads(ctx: &Context, origin: &SramOrigin) {
     assert!(t.reason.is_none());
     assert!(made_before_tracking(&t, &unclaimed));
     assert!(!made_before_tracking(&t, &claimed));
+    // Real RetroArch (C2 acceptance 2026-12-04): the save no record names is
+    // read at the start and written back at the end. Still made before
+    // tracking, never complete, and what was written is kept as observed.
+    let mut t = observed();
+    t.file(4, &event(&other), ctx, &none).unwrap();
+    t.file(10, &event(&other), ctx, &none).unwrap();
+    let written = b"what the game wrote";
+    let mut after = other.clone();
+    after.artifact.stamp.size = written.len() as u64;
+    after.artifact.stamp.links = 1;
+    after.artifact.stamp.mode = libc::S_IFREG | 0o600;
+    let with = |flags: u32, bytes: &[u8]| {
+        let mut out = event(&after);
+        out[4..8].copy_from_slice(&flags.to_le_bytes());
+        let end = out.len() - 4;
+        out.truncate(end);
+        out.extend((bytes.len() as u32).to_le_bytes());
+        out.extend(bytes);
+        out
+    };
+    t.active = true;
+    t.file(4, &with(0, b""), ctx, &none).unwrap();
+    t.file(8, &with(2, written), ctx, &none).unwrap();
+    t.file(10, &with(0, b""), ctx, &none).unwrap();
+    t.active = false;
+    assert!(t.reason.is_none() && !t.complete());
+    assert!(made_before_tracking(&t, &unclaimed));
+    assert_eq!(
+        t.artifacts.get(&other.artifact.path).map(|o| &o.sha256),
+        Some(&sha(written))
+    );
     // Codex on #728: a later problem in the same session is still seen. An
     // unrecorded read, then a recorded save opened after it changed: Failed.
     let mut stale = origin.clone();

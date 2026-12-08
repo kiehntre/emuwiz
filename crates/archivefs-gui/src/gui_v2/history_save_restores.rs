@@ -249,6 +249,7 @@ mod tests {
             quiescence: SaveQuiescenceRequirement::ConfirmedClosed,
             applied_unix_seconds: 1_796_376_000,
             target_was_missing: false,
+            post_restore_identity: None,
             rollback_eligible: eligible,
             receipt_path: dir.join("receipt.json"),
         }
@@ -278,6 +279,7 @@ mod tests {
         app.saves_states.single_file.dirs_for_tests(Some(Dirs {
             backup_root: dir.path().join("backups"),
             receipt_root: dir.path().join("receipts"),
+            record_root: dir.path().join("records"),
         }));
         app.saves_states
             .history_restores

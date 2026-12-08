@@ -5,7 +5,7 @@
 //! savestate, saved and restored only when confirmed (§7). Fuse 48K only.
 //!
 //! **Tier A, for the reviewer.** Nothing here builds write text or touches
-//! the link: every change is one [`FinderSession::write_once`] (session
+//! the link: every change is one [`WorkSession::write_once`] (session
 //! binding, gate, read-only identity pre-check, one atomic batch, read-back,
 //! fail closed). A refusal or a stopped write is an ordinary reply, never an
 //! error, so a refused write never ends the session. Saved cheats are only
@@ -15,7 +15,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use archivefs_memscan::MemoryBackend;
 use serde_json::json;
 
 use super::cheat_store::{
@@ -26,9 +25,9 @@ use super::kept_log;
 use super::native_export::{self, Existing, RetroArchTarget};
 use super::published;
 use super::retroarch_stdin::link::BATCH_TIMEOUT;
-use super::retroarch_stdin::session::FinderSession;
 use super::script::{ChtStep, Command, Name, Seen, Which, fingerprint_hex};
 use super::state_op::{self, MIN_DIFFERING, RamMap, SlotFile, StateFailure};
+use super::work_session::WorkSession;
 use super::write::{
     Order, SessionState, Value, ValueType, WriteKind, WriteRequest, profile_may_savestate,
     profile_may_write, write_allowlist,
@@ -162,13 +161,18 @@ trait StateSession {
     fn end_writes(&mut self, reason: &str);
 }
 
-impl StateSession for FinderSession {
+impl StateSession for dyn WorkSession + '_ {
     fn paused_now(&mut self) -> Result<bool, String> {
-        self.backend().is_paused().map_err(|e| e.to_string())
+        // A session that cannot pause its game changes values while it
+        // runs; each change is still checked and read back.
+        if self.holds_still_by_capture() {
+            return Ok(true);
+        }
+        self.memory().is_paused().map_err(|e| e.to_string())
     }
 
     fn read_at(&mut self, address: u32, n: usize) -> Result<Vec<u8>, String> {
-        self.backend()
+        self.memory()
             .read(u64::from(address), n)
             .map(|r| r.bytes)
             .map_err(|e| format!("memory could not be read ({e})"))
@@ -271,7 +275,7 @@ trait CheatSteps {
 /// writes, nothing else.
 struct Live<'a> {
     w: &'a mut Workshop,
-    s: &'a mut FinderSession,
+    s: &'a mut dyn WorkSession,
 }
 
 impl CheatSteps for Live<'_> {
@@ -279,16 +283,21 @@ impl CheatSteps for Live<'_> {
         self.w.ready(self.s)
     }
     fn paused(&mut self) -> Result<bool, String> {
-        self.s.backend().is_paused().map_err(|e| e.to_string())
+        // Nothing to pause or resume around a step where the game cannot
+        // be paused.
+        if self.s.holds_still_by_capture() {
+            return Ok(true);
+        }
+        self.s.memory().is_paused().map_err(|e| e.to_string())
     }
     fn pause(&mut self) -> Result<(), String> {
-        self.s.backend().pause().map_err(|e| e.to_string())
+        self.s.memory().pause().map_err(|e| e.to_string())
     }
     fn resume(&mut self) -> Result<(), String> {
-        self.s.backend().resume().map_err(|e| e.to_string())
+        self.s.memory().resume().map_err(|e| e.to_string())
     }
     fn read(&mut self, address: u32, width: usize) -> Option<Vec<u8>> {
-        match self.s.backend().read(u64::from(address), width) {
+        match self.s.memory().read(u64::from(address), width) {
             Ok(r) if r.bytes.len() == width => Some(r.bytes),
             _ => None,
         }
@@ -809,19 +818,14 @@ impl Workshop {
     /// Binds writing for this session when the profile may write (Fuse 48K
     /// only); any other profile gets a workshop that refuses every change.
     pub fn start(
-        session: &mut FinderSession,
+        session: &mut dyn WorkSession,
         profile_id: &'static str,
         session_id: String,
         content: PathBuf,
         kept_logs: Result<PathBuf, String>,
         store_root: Result<PathBuf, String>,
     ) -> Self {
-        let running_core = session.core_identity().ok().map(|c| {
-            c.core_sha256()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        });
+        let running_core = session.running_identity();
         let available = if profile_may_write(profile_id) {
             session.write_binding(&session_id, profile_id)
         } else {
@@ -912,7 +916,7 @@ impl Workshop {
         )
     }
 
-    pub fn run(&mut self, session: &mut FinderSession, cmd: &Command) -> Result<Reply, String> {
+    pub fn run(&mut self, session: &mut dyn WorkSession, cmd: &Command) -> Result<Reply, String> {
         // Published console addresses (8033B21D on the N64) become the
         // machine's own offsets here, at the edge; everything after works in
         // offsets, and replies name both.
@@ -1018,7 +1022,7 @@ impl Workshop {
 
     fn run_translated(
         &mut self,
-        session: &mut FinderSession,
+        session: &mut dyn WorkSession,
         cmd: &Command,
     ) -> Result<Reply, String> {
         match *cmd {
@@ -1074,7 +1078,7 @@ impl Workshop {
     }
 
     /// Before any change: bound, not stopped, and the game confirmed paused.
-    fn ready(&self, session: &mut impl StateSession) -> Result<(), String> {
+    fn ready(&self, session: &mut (impl StateSession + ?Sized)) -> Result<(), String> {
         if let Err(why) = &self.available {
             return Err(format!(
                 "changing values is not available in this session ({why})"
@@ -1105,7 +1109,7 @@ impl Workshop {
 
     fn write(
         &mut self,
-        session: &mut FinderSession,
+        session: &mut dyn WorkSession,
         address: u32,
         value: Value,
         kind: WriteKind,
@@ -1169,7 +1173,7 @@ impl Workshop {
 
     fn set(
         &mut self,
-        session: &mut FinderSession,
+        session: &mut dyn WorkSession,
         address: u32,
         value: Value,
         event: &str,
@@ -1234,12 +1238,12 @@ impl Workshop {
 
     fn read(
         &mut self,
-        session: &mut FinderSession,
+        session: &mut dyn WorkSession,
         address: u32,
         width: u8,
     ) -> Result<Reply, String> {
         let len = usize::from(width);
-        match session.backend().read(u64::from(address), len) {
+        match session.memory().read(u64::from(address), len) {
             Ok(r) if r.bytes.len() == len => {
                 let v = shown(self.order, &r.bytes);
                 ok(
@@ -1252,7 +1256,7 @@ impl Workshop {
         }
     }
 
-    fn restore(&mut self, session: &mut FinderSession, address: u32) -> Result<Reply, String> {
+    fn restore(&mut self, session: &mut dyn WorkSession, address: u32) -> Result<Reply, String> {
         let Some(original) = self.originals.get(&address).cloned() else {
             return refused(
                 "restore",
@@ -1301,7 +1305,7 @@ impl Workshop {
         }
     }
 
-    fn undo_write(&mut self, session: &mut FinderSession) -> Result<Reply, String> {
+    fn undo_write(&mut self, session: &mut dyn WorkSession) -> Result<Reply, String> {
         let Some(last) = self.undo.last().cloned() else {
             return refused("undo-write", "there is no change to take back");
         };
@@ -1392,7 +1396,7 @@ impl Workshop {
     /// tick; the original is recorded from it, as for a set.
     fn freeze(
         &mut self,
-        session: &mut FinderSession,
+        session: &mut dyn WorkSession,
         address: u32,
         value: Value,
         event: &str,
@@ -1448,7 +1452,7 @@ impl Workshop {
         // proving write found, or else read now.
         let before = proved.or_else(|| {
             session
-                .backend()
+                .memory()
                 .read(u64::from(address), value.width() as usize)
                 .ok()
                 .map(|r| r.bytes)
@@ -1505,7 +1509,7 @@ impl Workshop {
     /// W3: stop holding one place, or all. The value stays as it is now.
     fn unfreeze(
         &mut self,
-        session: &mut FinderSession,
+        session: &mut dyn WorkSession,
         address: Option<u32>,
     ) -> Result<Reply, String> {
         let Some(address) = address else {
@@ -1524,7 +1528,7 @@ impl Workshop {
         };
         session.release(address);
         let width = f.value.width() as usize;
-        let now = match session.backend().read(u64::from(address), width) {
+        let now = match session.memory().read(u64::from(address), width) {
             Ok(r) if r.bytes.len() == width => shown(self.order, &r.bytes),
             _ => "?".into(),
         };
@@ -1568,7 +1572,7 @@ impl Workshop {
 
     /// W3: one freeze tick if one is due. `None` while all is well (ticks
     /// are quiet); a reply when holding stopped (a failure or a refusal).
-    pub fn tick(&mut self, session: &mut FinderSession) -> Option<Reply> {
+    pub fn tick(&mut self, session: &mut dyn WorkSession) -> Option<Reply> {
         if self.sampling() && self.sample_due() == Duration::ZERO {
             self.sample_now(session);
         }
@@ -1586,7 +1590,7 @@ impl Workshop {
 
     /// One tick now: each held place in turn, one protected write each.
     /// Anything but a clean write releases every held place.
-    fn tick_now(&mut self, session: &mut FinderSession) -> Result<(), String> {
+    fn tick_now(&mut self, session: &mut dyn WorkSession) -> Result<(), String> {
         self.last_tick = Some(Instant::now());
         for (h, out) in session.freeze_tick(BATCH_TIMEOUT, Some(self.order)) {
             match self.outcome(h.address, h.value, WriteKind::FreezeTick, out) {
@@ -1739,19 +1743,22 @@ impl Workshop {
 
     /// Releases every freeze (§7: before any save or restore) and says so.
     /// What will be checked is settled, or refused, before this is called.
-    fn release_for_state(&mut self, session: &mut impl StateSession) -> Option<String> {
+    fn release_for_state(&mut self, session: &mut (impl StateSession + ?Sized)) -> Option<String> {
         let n = session.release_held();
         self.frozen.clear();
         (n > 0).then(|| format!("Stopped holding {n} values first."))
     }
 
-    fn save_state(&mut self, session: &mut impl StateSession) -> Result<Reply, String> {
+    fn save_state(&mut self, session: &mut (impl StateSession + ?Sized)) -> Result<Reply, String> {
         let held = self.frozen.len();
         let reply = self.save_state_steps(session)?;
         Ok(self.with_released(held, reply))
     }
 
-    fn restore_state(&mut self, session: &mut impl StateSession) -> Result<Reply, String> {
+    fn restore_state(
+        &mut self,
+        session: &mut (impl StateSession + ?Sized),
+    ) -> Result<Reply, String> {
         let held = self.frozen.len();
         let reply = self.restore_state_steps(session)?;
         Ok(self.with_released(held, reply))
@@ -1803,14 +1810,14 @@ impl Workshop {
     /// one status and one read of at most [`SAMPLE_CHUNK`] bytes, so Pause
     /// never waits for more than that (owner 2026-11-27: Pause stays
     /// responsive; a whole-RAM read before a pause measured 567 ms).
-    fn sample_now(&mut self, session: &mut FinderSession) {
+    fn sample_now(&mut self, session: &mut dyn WorkSession) {
         self.last_sample = Some(Instant::now());
-        if !matches!(session.backend().is_paused(), Ok(false)) {
+        if !session.holds_still_by_capture() && !matches!(session.memory().is_paused(), Ok(false)) {
             return;
         }
         self.sample_chunk(|address, n| {
             session
-                .backend()
+                .memory()
                 .read(u64::from(address), n)
                 .ok()
                 .map(|r| r.bytes)
@@ -1822,7 +1829,10 @@ impl Workshop {
     /// just before the pause; then, with no frame run, SAVE_STATE, the slot
     /// file confirmed and hashed, and the verification set read again.
     /// Never resumes or steps the game.
-    fn save_state_steps(&mut self, session: &mut impl StateSession) -> Result<Reply, String> {
+    fn save_state_steps(
+        &mut self,
+        session: &mut (impl StateSession + ?Sized),
+    ) -> Result<Reply, String> {
         const EV: &str = "save-state";
         if !profile_may_savestate(self.profile_id) {
             return refused(EV, "scratch states are not available for this machine yet");
@@ -1909,7 +1919,10 @@ impl Workshop {
     /// Confirmed: every recorded original is cleared (another timeline).
     /// Not confirmed: writing is off and the game state is not known; only
     /// Stop or one more restore remain.
-    fn restore_state_steps(&mut self, session: &mut impl StateSession) -> Result<Reply, String> {
+    fn restore_state_steps(
+        &mut self,
+        session: &mut (impl StateSession + ?Sized),
+    ) -> Result<Reply, String> {
         const EV: &str = "restore-state";
         let Some(saved) = self.state.clone() else {
             return refused(EV, "no scratch state was saved in this session");
@@ -2163,9 +2176,13 @@ impl Workshop {
         if self.key.is_none() {
             // A disc is keyed by its own identity (serial, game ID), read
             // within a small budget; anything else by its whole file.
-            let disc = super::core_ram::binding(self.profile_id)
-                .map(|b| b.system)
-                .filter(|s| super::disc_key::platform_hint(s).is_some());
+            let disc = if self.profile_id == super::profiles::PCSX2_PROFILE_ID {
+                Some("ps2")
+            } else {
+                super::core_ram::binding(self.profile_id)
+                    .map(|b| b.system)
+                    .filter(|s| super::disc_key::platform_hint(s).is_some())
+            };
             self.key = Some(match disc {
                 Some(system) => GameKey::of_disc(
                     &self.content,
@@ -2190,7 +2207,7 @@ impl Workshop {
 
     fn save(
         &mut self,
-        session: &mut FinderSession,
+        session: &mut dyn WorkSession,
         address: u32,
         name: Name,
     ) -> Result<Reply, String> {
@@ -2234,15 +2251,7 @@ impl Workshop {
                 &format!("{address:#06x}: the game never tried to change the frozen value"),
             );
         }
-        let core_sha256 = session
-            .core_identity()
-            .map(|c| {
-                c.core_sha256()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
-            })
-            .unwrap_or_default();
+        let core_sha256 = session.running_identity().unwrap_or_default();
         let (store, key) = match self.store() {
             Ok(s) => s,
             Err(why) => return refused("save", &why),
@@ -2368,7 +2377,7 @@ impl Workshop {
         ok(text, json)
     }
 
-    fn apply(&mut self, session: &mut FinderSession, which: Which) -> Result<Reply, String> {
+    fn apply(&mut self, session: &mut dyn WorkSession, which: Which) -> Result<Reply, String> {
         let (_, _, c) = match self.one_saved("apply", which) {
             Ok(x) => x,
             Err(r) => return r,
@@ -2412,7 +2421,7 @@ impl Workshop {
     }
 
     /// `release <n>`: stops holding every value of saved cheat n together.
-    fn release(&mut self, session: &mut FinderSession, which: Which) -> Result<Reply, String> {
+    fn release(&mut self, session: &mut dyn WorkSession, which: Which) -> Result<Reply, String> {
         let (_, _, c) = match self.one_saved("release", which) {
             Ok(x) => x,
             Err(r) => return r,
@@ -2427,7 +2436,7 @@ impl Workshop {
     /// default and writes nothing back).
     fn release_restore(
         &mut self,
-        session: &mut FinderSession,
+        session: &mut dyn WorkSession,
         which: Which,
         discard: bool,
     ) -> Result<Reply, String> {
@@ -2447,7 +2456,7 @@ impl Workshop {
     /// [`restore_cheat`] with the game paused for the moment.
     pub(crate) fn restore_cheat(
         &mut self,
-        session: &mut FinderSession,
+        session: &mut dyn WorkSession,
         c: &SavedCheat,
         discard: bool,
     ) -> Result<Reply, String> {
@@ -2564,7 +2573,7 @@ impl Workshop {
     /// value stays as it is now, and the game may change it again.
     pub(crate) fn release_cheat(
         &mut self,
-        session: &mut FinderSession,
+        session: &mut dyn WorkSession,
         c: &SavedCheat,
     ) -> Result<Reply, String> {
         let held: Vec<u32> = c
@@ -2648,7 +2657,7 @@ impl Workshop {
     /// and, if one fails, puts back what was changed, newest first.
     pub(crate) fn put_cheat(
         &mut self,
-        session: &mut FinderSession,
+        session: &mut dyn WorkSession,
         c: &SavedCheat,
         event: &str,
     ) -> Result<Reply, String> {
@@ -2808,7 +2817,7 @@ impl Workshop {
     /// W6: apply the chosen cheats now, in list order, each through the
     /// usual checked write (game paused). Freezes only with this session's
     /// consent. Stops at the first change that is not made.
-    fn apply_picked(&mut self, session: &mut FinderSession) -> Result<Reply, String> {
+    fn apply_picked(&mut self, session: &mut dyn WorkSession) -> Result<Reply, String> {
         if self.picked.is_empty() {
             return refused("apply-picked", "choose the cheats to use first");
         }
@@ -2874,7 +2883,7 @@ impl Workshop {
     /// W6 (F-w6-reverify): write verified cheat `n` on this (other) core
     /// build, through the usual checked write, and ask. Only a Yes under the
     /// usual rules records this core for THIS cheat (`verify_tried`).
-    fn reverify(&mut self, session: &mut FinderSession, which: Which) -> Result<Reply, String> {
+    fn reverify(&mut self, session: &mut dyn WorkSession, which: Which) -> Result<Reply, String> {
         let (_, _, c) = match self.one_saved("reverify", which) {
             Ok(x) => x,
             Err(r) => return r,
@@ -3669,7 +3678,7 @@ impl Workshop {
     /// game copy, saves and states live in its scratch folder, which is
     /// removed at close; the real game, saves and RetroArch config are never
     /// opened for writing. `None` when nothing was changed or held.
-    pub fn release_at_close(&mut self, session: &mut FinderSession) -> Option<String> {
+    pub fn release_at_close(&mut self, session: &mut dyn WorkSession) -> Option<String> {
         // R5 step 1 / §5.3: stop holding first. Ticks run only between
         // commands on this same thread, so none is in flight here: once
         // released, nothing more is written for a held value.

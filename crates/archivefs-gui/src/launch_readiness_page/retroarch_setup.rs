@@ -102,7 +102,7 @@ pub(super) fn show(
                 if !without_info.is_empty() {
                     ui.label(format!("Core metadata is missing or unusable for: {}. Install the matching .info files before retrying; EmuWiz will not guess from filenames.", without_info.join(", ")));
                 }
-                ui.label(format!("Install a {platform} core using RetroArch's Core Downloader where available or your distribution's libretro packages, or select a folder already containing one. Then check again."));
+                ui.label(format!("Install {a_platform} core using RetroArch's Core Downloader where available or your distribution's libretro packages, or select a folder already containing one. Then check again.", a_platform = archivefs_core::platform::with_article(platform)));
             }
             ui.small("No binaries are downloaded or settings changed by this recommendation.");
             open_setup = ui.button("Open Emulator Setup").clicked();

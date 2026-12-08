@@ -55,7 +55,9 @@ pub enum StatePathOrigin {
     Configured,
 }
 
-/// The warning every save state carries: compatibility is never claimed.
+/// The warning every save state carries: compatibility is never claimed. It
+/// says what a state is, not that something is wrong with this one: pages
+/// show it and still list the state.
 pub const SAVE_STATE_VERSION_WARNING: &str =
     "savestate is emulator/core/version bound; no cross-version portability is claimed";
 
@@ -596,7 +598,13 @@ fn classify_path(emulator: StateEmulator, path: &Path) -> PersistentStateType {
     {
         return PersistentStateType::NandOrVirtualDisk;
     }
-    if matches!(extension.as_str(), "state" | "savestate" | "sta" | "sst") {
+    if matches!(extension.as_str(), "state" | "savestate" | "sta" | "sst" | "uss")
+        // RetroArch slots `game.state1`..`game.state999` and `game.state.auto`.
+        || extension
+            .strip_prefix("state")
+            .is_some_and(|slot| !slot.is_empty() && slot.len() <= 3 && slot.bytes().all(|b| b.is_ascii_digit()))
+        || (extension == "auto" && name.ends_with(".state.auto"))
+    {
         return PersistentStateType::SaveState;
     }
     if matches!(extension.as_str(), "mcr" | "mcd" | "mc2" | "ps2" | "vmu") {
@@ -693,6 +701,37 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::tempdir;
+
+    #[test]
+    fn numbered_and_automatic_states_are_states_and_only_those() {
+        for name in [
+            "Game.state",
+            "Game.state1",
+            "Game.state42",
+            "Game.state999",
+            "Game.state.auto",
+            "Game_1.uss",
+        ] {
+            assert_eq!(
+                classify_path(StateEmulator::RetroArch, Path::new(name)),
+                PersistentStateType::SaveState,
+                "{name}"
+            );
+        }
+        for name in [
+            "Game.state1000",
+            "Game.statex",
+            "Game.auto",
+            "Game.srm.auto",
+            "Game.stated",
+        ] {
+            assert_ne!(
+                classify_path(StateEmulator::RetroArch, Path::new(name)),
+                PersistentStateType::SaveState,
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn inventory_is_read_only_and_classifies_state_types() {

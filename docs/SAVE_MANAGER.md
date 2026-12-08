@@ -122,7 +122,8 @@ restored; an emulator EmuWiz does not know is noticed only by its having the car
 `save_library::pre_cheat` keeps a game's saves before cheats are switched on. It is the one
 shared mechanism for this. The RetroArch cheat launch (Play with cheats) calls it through
 `cheat_finder::play_protect` before RetroArch starts: this game's saves and states in the
-launch's own save and state folders are kept first, and if that fails the game is not started
+launch's own save and state folders are kept first (and in the game's own folder when any
+RetroArch settings file keeps saves or states beside the game), and if that fails the game is not started
 with cheats (the page says why and offers Play without cheats). The Saves page shows and restores
 what it keeps. Cheat Finder's own search sessions run on a private copy and never touch real
 saves.
@@ -136,7 +137,49 @@ saves.
   the write is atomic and read back, and a receipt makes it undoable from the Saves page.
 - Nothing is restored automatically: progress made while playing, with or without cheats, stays
   saved. Pre-cheat snapshots are never pruned automatically.
-- Save states are kept, but their restore is still refused by the guard.
+- Save states are restored only through the compatibility levels below.
+- A RetroArch save the same game wrote again after the session EmuWiz watched (a cheat run does
+  this) stays tied to that game, so its pre-cheat snapshot stays listed and restorable. Its new
+  bytes are never treated as witnessed.
+
+## Save states
+
+A save state is restored by the same single-file guard as a save (preview, verified backup of
+the current state, atomic write, receipt, Undo), but first EmuWiz says how sure it is that the
+state will load. It never certifies a state it cannot check.
+
+| Level | When | What the page offers |
+|---|---|---|
+| Verified | EmuWiz recorded this exact state (by SHA-256) being written while it ran this same game, with the same RetroArch build and core file EmuWiz last started the game with, and neither has changed since | **Confirm restore** |
+| Unknown | No record (a state made before EmuWiz recorded runs, or outside EmuWiz), a record for another game, no record of how EmuWiz last started the game, or RetroArch or the core updated since | **Try restore**, with a warning; the current state is backed up first and Undo puts it back |
+| Known incompatible | Recorded with another emulator, or another core than the one EmuWiz last started the game with, or an FS-UAE state with files beside it that would also need restoring | Not written; the reason is shown and the state is kept |
+
+- **Recording.** When a RetroArch run EmuWiz launched ends (Play, or Play with cheats), the
+  build, the core file, the game's verified key and whether cheats were on are recorded for
+  each of that game's states written during the run, in `<data>/state-origins/<sha256>.json`,
+  and the build and core are kept as how EmuWiz last started that game
+  (`state-origins/launches/<game key>.json`). Only states last changed between the launch and
+  now are recorded; none if such states turn up in more than one folder, or if RetroArch or the
+  core changed during the run. A state copied into the folder during play cannot be told apart
+  from one RetroArch wrote. Hashing happens off the screen thread; a recording failure never
+  affects the launch.
+- **Discovery.** The Saves page also looks in RetroArch's own save-state folder as its settings
+  name it, including per-core folders, numbered slots (`.state1`…) and automatic states
+  (`.state.auto`).
+- **Game association.** A state is tied to a game only through such a record. A file name is
+  never evidence of identity.
+- **Matched by filename.** An unrecorded RetroArch state whose name (without `.state`, a slot
+  number or `.auto`) equals exactly one library game's file name (without its extension) is
+  listed under that game as **Matched by filename**. When the state's folder has the same name
+  as some matching games' folder (RetroArch's per-content-folder states), only those games
+  count; more than one match leaves the state unmatched. **Choose game…** on the full list
+  picks the game yourself, and **Forget my choice** undoes that; choices are kept in
+  `<data>/state-associations.json`, separately from every identity record. A filename match or a choice is never verified
+  identity: such a state is always **Unknown** (**Try restore**), and backups taken of it record
+  no game identity, so neither a backup, a restore, Undo, a choice nor a reload can make it
+  Verified.
+- Not covered yet: states RetroArch keeps beside the game, Snes9x and FS-UAE folder-level
+  restore.
 
 ## Licences
 

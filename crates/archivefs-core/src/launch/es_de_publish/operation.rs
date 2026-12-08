@@ -866,8 +866,14 @@ fn selective_metadata_undo(
     // same links, by an absolute path too; one that cannot be checked keeps
     // every link.
     let with_siblings = |mut references: super::removal::EsDeGamelistReferences| {
-        for sibling in super::removal::sibling_gamelists(path)? {
+        let (siblings, linked) = super::removal::sibling_gamelists(path)?;
+        for sibling in siblings {
             references.extend(es_de_gamelist_references(&sibling, None, reader)?);
+        }
+        // A sibling system folder that is a link: ES-DE follows it and
+        // EmuWiz does not, so its list is unchecked and every link is kept.
+        for sibling in linked {
+            references.extend(super::removal::EsDeGamelistReferences::unchecked(sibling));
         }
         Ok::<_, EsDePublicationError>(references)
     };

@@ -766,10 +766,6 @@ impl ArchiveFsApp {
             if let Some(headline) = readiness.headline {
                 ui.label(egui::RichText::new(headline).strong());
             }
-            self.emulator_readiness
-                .retroarch_installation_picker
-                .show(ui, context);
-            ui.add_space(theme::SECTION_GAP);
             ui.label(readiness.sentence.as_str());
             if scanning {
                 ui.horizontal(|ui| {
@@ -870,6 +866,14 @@ impl ArchiveFsApp {
                     widgets::StatusTone::Blocked,
                 );
             }
+            // After the card's own recovery actions and their results, so
+            // the installation choice and its explanation never push "Try
+            // again", "Choose folder" or a refused folder out of sight.
+            ui.add_space(theme::SECTION_GAP);
+            self.emulator_readiness
+                .retroarch_installation_picker
+                .show(ui, context);
+            ui.add_space(theme::SECTION_GAP);
             egui::CollapsingHeader::new("Technical details")
                 .id_salt("retroarch-core-folder-technical")
                 .default_open(false)
@@ -1058,6 +1062,21 @@ impl ArchiveFsApp {
                     )?
                 })
         };
+        let verified_then_changed = |path: &Path| {
+            self.catalogued_verified_system
+                .as_ref()
+                .filter(|(hinted, _)| hinted == path)
+                .and_then(|(path, system)| {
+                    // Compares the file's stamp, as above.
+                    let system = system.clone();
+                    *crate::storage_gate::looked(
+                        "verified-then-changed",
+                        path,
+                        crate::storage_gate::also(&system),
+                        move |path| system.changed_since_verified(path),
+                    )?
+                })
+        };
         let system_unknown = |path: &Path| {
             self.catalogued_row_health
                 .as_ref()
@@ -1095,6 +1114,7 @@ impl ArchiveFsApp {
             platform_hint: &platform_hint,
             platform_source: &platform_source,
             verified_system: &verified_system,
+            verified_then_changed: &verified_then_changed,
             system_trial: &system_trial,
             remembered_system: &remembered_system,
             system_unknown: &system_unknown,

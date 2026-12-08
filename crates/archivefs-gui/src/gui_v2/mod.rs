@@ -9,7 +9,7 @@ mod archive_inspector;
 mod artwork;
 mod artwork_fallback;
 mod auto_identify;
-mod backend;
+pub(crate) mod backend;
 mod bezel;
 mod bezel_history;
 mod bg_readiness;
@@ -84,6 +84,11 @@ mod mame_collection_health;
 mod mame_reconstruction;
 mod manual_viewer;
 mod media_sets;
+#[cfg(test)]
+pub(crate) use media_sets::{
+    confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
+    remove_as_the_page_does, shown_after_library_load,
+};
 mod media_sets_tool;
 mod media_sources;
 mod memory_cards;
@@ -92,6 +97,7 @@ mod mod_discovery;
 mod mods;
 mod mounts_page;
 mod multi_selection;
+mod museum_card;
 mod native_workflows;
 mod needs_attention_page;
 mod netplay_preview;
@@ -111,9 +117,11 @@ mod picture_style;
 mod relocation_page;
 mod romm_title;
 mod save_editor;
+mod save_editor_creator;
 mod saved_recheck;
 mod suggest;
 pub(crate) use pad_shell::mark_secret;
+mod amiga_display;
 mod amiga_hdf_storage;
 mod optical_patch_apply;
 mod pages;
@@ -132,6 +140,7 @@ mod rename_scope;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod computer_play;
+mod keep_progress_view;
 mod kept_copies;
 mod play_history_settings;
 mod recently_played;
@@ -146,6 +155,7 @@ mod save_continuity_page;
 mod save_manager;
 mod save_snapshots;
 mod save_state_guidance;
+mod save_tracking;
 mod saves_states;
 mod scan_history;
 mod scan_pause;
@@ -570,6 +580,8 @@ pub(super) struct App {
     setup_actions: onboarding::SetupActions,
     welcome_dismissed: bool,
     beginner_hints_enabled: bool,
+    /// Amiga display choices applied when Amiberry starts a floppy game.
+    amiga_display: archivefs_core::launch::AmigaDisplaySettings,
     doctor_platform: Option<String>,
     /// Setup & Doctor's chosen game for its launch check.
     doctor_picker: doctor_launch_check::Picker,
@@ -731,6 +743,7 @@ impl App {
             setup_actions: Default::default(),
             welcome_dismissed: false,
             beginner_hints_enabled: true,
+            amiga_display: Default::default(),
             doctor_platform: None,
             doctor_picker: Default::default(),
             guidance: guidance::GuidanceState::default(),
@@ -953,6 +966,9 @@ impl App {
             None => self.activity.finish(id, loaded, None),
         }
         self.library = library;
+        // Play asks this library which discs make one game: the launch side
+        // holds no library snapshot of its own until a scan loads one.
+        self.library.publish_launch_media();
         // Checked against what the library said before.
         self.forget_duplicate_results();
         // A move still waiting was judged against that library too.
@@ -1148,6 +1164,23 @@ impl App {
             self.saves_states.snapshots.create_job = None;
         }
     }
+    fn start_save_tracking(&mut self, job: save_tracking::Job) {
+        if self.saves_states.tracking.job.is_some() {
+            return;
+        }
+        let label = match job {
+            save_tracking::Job::Confirm { .. } => "Tracking an existing save",
+            save_tracking::Job::Withdraw { .. } => "Taking back a save confirmation",
+            save_tracking::Job::RememberStateChoices(_) => "Remembering your choice of game",
+        };
+        let id = self
+            .activity
+            .queue(label, Route::Section(Section::Saves), false);
+        self.saves_states.tracking.job = Some(id);
+        if !self.send(id, Command::SaveTracking(job)) {
+            self.saves_states.tracking.job = None;
+        }
+    }
     fn start_card_restore(&mut self, label: &'static str, job: card_restore::Job) {
         if self.saves_states.card_restore.job.is_some() {
             return;
@@ -1197,14 +1230,15 @@ impl App {
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
         self.saves_states.error = None;
+        // Finding the save locations, reading the person's remembered game
+        // choices and matching states by file name all happen in the worker
+        // (review of #780: no filesystem work on this thread).
         if !self.send(
             id,
             Command::PersistentStateInventory {
-                roots: {
-                    let mut roots = saves_states::configured_roots();
-                    roots.extend(saves_states::emuwiz_snes9x_roots(&self.library.games));
-                    roots
-                },
+                roots: Vec::new(),
+                snes9x_keys: saves_states::verified_cartridge_keys(&self.library.games),
+                games: saves_states::name_candidates(&self.library.games),
                 generation,
             },
         ) {
@@ -1456,6 +1490,7 @@ impl App {
             welcome_dismissed: self.welcome_dismissed,
             cheat_tracking_dismissed: self.saves_states.cheat_tracking_dismissed.clone(),
             beginner_hints_enabled: self.beginner_hints_enabled,
+            amiga_display: self.amiga_display,
             auto_identify: self.auto_identify.enabled,
             document_roots: self.document_preferences.roots.clone(),
             document_associations: self.document_preferences.associations.clone(),
@@ -1473,6 +1508,7 @@ impl App {
         self.saves_states.cheat_tracking_dismissed = preferences.cheat_tracking_dismissed.clone();
         self.beginner_hints_enabled = preferences.beginner_hints_enabled;
         self.auto_identify.enabled = preferences.auto_identify;
+        self.amiga_display = preferences.amiga_display;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
         self.simple.set_ui_scale(preferences.ui_scale);
         self.document_preferences.roots = preferences.document_roots.clone();
@@ -2388,6 +2424,7 @@ impl App {
 
     fn poll(&mut self, context: &egui::Context) {
         kept_copies::poll(self);
+        self.reload_after_disc_order_change(context);
         snes9x_settings_notices(
             &mut self.activity,
             archivefs_core::launch::snes9x_saves::take_settings_notices(),
@@ -2473,6 +2510,10 @@ impl App {
                                 Payload::PersistentStateInventory {
                                     inventory,
                                     cheat_failures,
+                                    adoption_offers,
+                                    adopted,
+                                    state_names,
+                                    name_matches,
                                     generation,
                                 } => {
                                     if self.saves_states.job == Some(id) {
@@ -2481,7 +2522,11 @@ impl App {
                                     }
                                     if generation == self.saves_states.generation {
                                         self.saves_states.inventory = Some(inventory);
+                                        self.saves_states.state_names = state_names;
+                                        self.saves_states.name_matches = name_matches;
                                         self.saves_states.cheat_failures = cheat_failures;
+                                        self.saves_states.tracking.offers = adoption_offers;
+                                        self.saves_states.tracking.adopted = adopted;
                                         self.activity.finish(
                                             id,
                                             "Save locations checked. No files were changed.".into(),
@@ -2510,6 +2555,16 @@ impl App {
                                 Payload::SingleFileRestore(outcome) => {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
+                                    self.settle_save_step(id, message, ok);
+                                }
+                                Payload::SaveTracking(result) => {
+                                    let tracking = &mut self.saves_states.tracking;
+                                    if tracking.job == Some(id) {
+                                        tracking.job = None;
+                                    }
+                                    tracking.message = Some(result.clone());
+                                    let ok = result.is_ok();
+                                    let message = result.unwrap_or_else(|why| why);
                                     self.settle_save_step(id, message, ok);
                                 }
                                 Payload::CardRestore(outcome) => {
@@ -2633,6 +2688,9 @@ impl App {
                                     self.equivalent_applied(*record)
                                 }
                                 Payload::MediaSetReview(review) => self.media_sets_done(*review),
+                                Payload::DiscOrderChanged(message) => {
+                                    self.disc_order_changed(id, message, context)
+                                }
                                 Payload::DiscLookup(found) => {
                                     if let Some(found) = found {
                                         self.game_detail_facts.finish(*found);
@@ -2837,6 +2895,7 @@ impl App {
                             if self.multi.job == Some(id) {
                                 self.media_sets_failed();
                             }
+                            self.disc_order_failed(id, &error);
                             self.settle_romm_library_load(id, Err(error.clone()));
                             if self
                                 .romm_library

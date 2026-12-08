@@ -46,8 +46,10 @@
 //! whose ids belong to a different discovery namespace; that file is never
 //! read, rewritten or migrated here.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -279,6 +281,70 @@ pub fn preference_game_key(game_key: &str) -> String {
     }
 }
 
+/// Most verified games remembered at once; past it the oldest half is
+/// dropped, so a long session never grows without bound.
+const PREVIOUS_KEY_LIMIT: usize = 1024;
+
+/// `(platform_id, verified game_key)` -> the stored key the SAME file's
+/// choice was kept under before EmuWiz could verify it. Only ever a verified
+/// key mapped to an unverified content key, never the reverse.
+type PreviousKeys = Mutex<(Vec<(String, String)>, HashMap<(String, String), String>)>;
+
+fn previous_keys() -> &'static PreviousKeys {
+    static KEYS: OnceLock<PreviousKeys> = OnceLock::new();
+    KEYS.get_or_init(|| Mutex::new((Vec::new(), HashMap::new())))
+}
+
+/// Records that the file now identified as `verified_key` had, unidentified,
+/// the content key `previous_key` (both derived from the same file by the
+/// caller). Until the person saves a choice under the verified key, a
+/// per-game choice saved under the previous key keeps applying, so
+/// catalogue verification never silently drops a working choice (owner
+/// rule 2026-12-04). The old entry is only read, never moved, so an older
+/// EmuWiz still finds it. Returns `false`, recording nothing, unless
+/// `previous_key` is an unverified content key and `verified_key` is not.
+pub fn remember_previous_game_key(
+    platform_id: &str,
+    verified_key: &str,
+    previous_key: &str,
+) -> bool {
+    use crate::launch::unverified_media::{UNVERIFIED_KEY_PREFIX, unverified_content_digest};
+    if platform_id.is_empty()
+        || verified_key.trim().is_empty()
+        || verified_key.starts_with(UNVERIFIED_KEY_PREFIX)
+        || unverified_content_digest(previous_key).is_none()
+    {
+        return false;
+    }
+    let Ok(mut guard) = previous_keys().lock() else {
+        return false;
+    };
+    let (order, keys) = &mut *guard;
+    let slot = (platform_id.to_owned(), verified_key.to_owned());
+    if keys
+        .insert(slot.clone(), preference_game_key(previous_key))
+        .is_none()
+    {
+        order.push(slot);
+    }
+    if order.len() > PREVIOUS_KEY_LIMIT {
+        for old in order.drain(..PREVIOUS_KEY_LIMIT / 2) {
+            keys.remove(&old);
+        }
+    }
+    true
+}
+
+/// The stored key of the same file's choice from before it was verified.
+fn previous_preference_key(platform_id: &str, game_key: &str) -> Option<String> {
+    previous_keys()
+        .lock()
+        .ok()?
+        .1
+        .get(&(platform_id.to_owned(), game_key.to_owned()))
+        .cloned()
+}
+
 /// The choice that applies to `(platform_id, game_key)` by precedence, or
 /// the reason saved preferences cannot be consulted.
 pub fn effective_choice<'a>(
@@ -305,6 +371,17 @@ pub fn effective_choice<'a>(
             LaunchPreferenceScope::Game,
             Some(preference_game_key(game_key).as_str()),
         )
+    {
+        return Ok(Some((
+            LaunchChoiceSource::Game,
+            preference.option_id.as_str(),
+        )));
+    }
+    // The same file's choice from before it was verified, while nothing is
+    // saved under the verified key (see `remember_previous_game_key`).
+    if let Some(game_key) = game_key
+        && let Some(previous) = previous_preference_key(platform_id, game_key)
+        && let Some(preference) = find(LaunchPreferenceScope::Game, Some(previous.as_str()))
     {
         return Ok(Some((
             LaunchChoiceSource::Game,
@@ -505,7 +582,9 @@ pub fn set_launch_preference_at(path: &Path, preference: &LaunchPreference) -> R
     write_preferences(path, preferences)
 }
 
-/// Forgets the saved choice for exactly this scope, system and game.
+/// Forgets the saved choice for exactly this scope, system and game. For a
+/// verified game that still uses its pre-verification choice, "forget" is
+/// the person's explicit wish for no game default, so that entry goes too.
 pub fn clear_launch_preference_at(
     path: &Path,
     scope: LaunchPreferenceScope,
@@ -514,11 +593,15 @@ pub fn clear_launch_preference_at(
 ) -> Result<(), String> {
     let mut preferences = load_launch_preferences_at(path)?;
     let before = preferences.len();
+    let previous = game_key
+        .filter(|_| scope == LaunchPreferenceScope::Game)
+        .and_then(|key| previous_preference_key(platform_id, key));
     let game_key = game_key.map(preference_game_key);
     preferences.retain(|existing| {
+        let key = existing.game_key.as_deref();
         !(existing.scope == scope
             && existing.platform_id == platform_id
-            && existing.game_key.as_deref() == game_key.as_deref())
+            && (key == game_key.as_deref() || (previous.is_some() && key == previous.as_deref())))
     });
     if preferences.len() == before {
         return Ok(());
