@@ -1477,24 +1477,20 @@ fn appimage_profile_candidate_needs_an_exact_executable_binding() {
     );
 }
 
-/// The genuine Nestopia opens a game and closes it again without showing it
-/// when the NES dump has no cartridge header, yet the card read Ready to play
-/// (owner decision 2026-12-06). The request is refused with the reason, Mesen
-/// is named, and a headered copy of the same game stays Ready.
-#[test]
-fn a_headerless_nes_dump_with_the_genuine_nestopia_is_not_ready_and_mesen_is_named() {
+/// A genuine-Nestopia launch plan for each of a headered and a headerless
+/// copy of one NES game, in `dir`, and the RetroArch context that finds the
+/// genuine core.
+fn nestopia_fixture(dir: &Path) -> (RetroArchLaunchContext, LaunchPlan, LaunchPlan) {
     use archivefs_core::emulator_environment::EncodedPath;
-    let dir = tempfile::tempdir().unwrap();
-    let core = dir.path().join("nestopia_libretro.so");
+    let core = dir.join("nestopia_libretro.so");
     std::fs::write(&core, b"stub").unwrap();
     let mut header = b"NES\x1a\x02\x01\x02\x08".to_vec();
     header.resize(16, 0);
     header.extend_from_slice(&[0xa5; 64]);
-    let headered = dir.path().join("Game (headered).nes");
+    let headered = dir.join("Game (headered).nes");
     std::fs::write(&headered, &header).unwrap();
-    let headerless = dir.path().join("Game (headerless).unh");
+    let headerless = dir.join("Game (headerless).unh");
     std::fs::write(&headerless, [0x78u8; 80]).unwrap();
-
     let context = RetroArchLaunchContext {
         appimage_executables: Vec::new(),
         environment: {
@@ -1521,20 +1517,67 @@ fn a_headerless_nes_dump_with_the_genuine_nestopia_is_not_ready_and_mesen_is_nam
         plan.game_key = Some("NES-fixture".to_string());
         plan
     };
+    (context, plan_for(&headered), plan_for(&headerless))
+}
 
-    let plan = plan_for(&headered);
+/// The genuine Nestopia opens a game and closes it again without showing it
+/// when the NES dump has no cartridge header, yet the card read Ready to play
+/// (owner decision 2026-12-06). On a background thread (the only kind that
+/// opens a game file) the request is refused with the reason, Mesen is named,
+/// and a headered copy of the same game stays Ready.
+#[test]
+fn a_headerless_nes_dump_with_the_genuine_nestopia_is_not_ready_and_mesen_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let (context, headered, headerless) = nestopia_fixture(dir.path());
+    allow_file_reads_on_this_thread();
     assert!(
-        retroarch_launch_request_checked(&plan, &plan.candidates[0], Some(&context)).is_ok(),
+        retroarch_launch_request_checked(&headered, &headered.candidates[0], Some(&context))
+            .is_ok(),
         "a headered NES game is still Ready with the genuine Nestopia"
     );
-    let plan = plan_for(&headerless);
-    let refusal = retroarch_launch_request_checked(&plan, &plan.candidates[0], Some(&context))
-        .expect_err("a headerless dump cannot start in the genuine Nestopia");
+    let refusal =
+        retroarch_launch_request_checked(&headerless, &headerless.candidates[0], Some(&context))
+            .expect_err("a headerless dump cannot start in the genuine Nestopia");
     assert_eq!(refusal, RetroArchRequestRefusal::NesHeaderRequired);
     assert!(!refusal.installation_problem());
     let message = refusal.message();
     assert!(message.contains("no cartridge header"), "{message}");
     assert!(message.contains("Mesen"), "{message}");
+}
+
+/// The UI thread builds launch requests every frame and must never open a
+/// game file or archive (it may sit on a remote mount): there the answer is
+/// only what the background check found, and a game nobody has checked is
+/// not refused. The background answer then reaches the UI thread's builds.
+#[test]
+fn the_ui_thread_builds_the_nes_request_without_opening_the_game() {
+    let dir = tempfile::tempdir().unwrap();
+    let (context, _headered, headerless) = nestopia_fixture(dir.path());
+    let ask = |plan: &LaunchPlan, context: &RetroArchLaunchContext| {
+        retroarch_launch_request_checked(plan, &plan.candidates[0], Some(context))
+    };
+    // This (test) thread is not a worker: the headerless file is not opened,
+    // so nothing is known and nothing is refused.
+    assert!(ask(&headerless, &context).is_ok());
+    // A background worker opens it and refuses it...
+    let worker = {
+        let (plan, context) = (headerless.clone(), context.clone());
+        crate::gui_v2::backend::spawn_worker(move || ask(&plan, &context))
+    };
+    assert_eq!(
+        worker
+            .join()
+            .unwrap()
+            .expect_err("the worker reads the game"),
+        RetroArchRequestRefusal::NesHeaderRequired
+    );
+    // ...and from then on the UI thread sees that answer, still without
+    // opening anything: the file can be gone and the answer stands.
+    std::fs::remove_file(dir.path().join("Game (headerless).unh")).unwrap();
+    assert_eq!(
+        ask(&headerless, &context).expect_err("the worker's answer is read"),
+        RetroArchRequestRefusal::NesHeaderRequired
+    );
 }
 
 #[test]

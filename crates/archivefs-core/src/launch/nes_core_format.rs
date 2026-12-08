@@ -17,14 +17,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
 
 /// The plain reason shown instead of Ready to play.
 pub const NESTOPIA_NEEDS_HEADER: &str = "This NES game file has no cartridge header, and RetroArch's Nestopia core can't start it: it would open and close again without showing the game. Mesen can start it, so if Mesen is installed choose it for this game on the Launch page. EmuWiz changes nothing by itself.";
 
 const NESTOPIA_CORE_FILE: &str = "nestopia_libretro.so";
 const HEAD_BYTES: usize = 16;
-const ANSWER_LIFETIME: Duration = Duration::from_secs(30);
 const ANSWER_LIMIT: usize = 256;
 
 /// Whether `head` (a cartridge file's first bytes) starts with a header
@@ -85,36 +83,47 @@ fn is_headerless_dump(content: &Path, platform_id: &str) -> bool {
     matches!(format, "nes" | "unh") && head.len() >= 4 && !has_cartridge_header(&head)
 }
 
+type Key = (PathBuf, PathBuf);
+type Answers = Mutex<HashMap<Key, bool>>;
+
+fn answers() -> &'static Answers {
+    static ANSWERS: OnceLock<Answers> = OnceLock::new();
+    ANSWERS.get_or_init(Default::default)
+}
+
+/// What an earlier [`nestopia_cannot_start`] found for this game and core,
+/// without touching any file: `false` when nothing was found yet. For code on
+/// the UI thread, which must never open a game file or a ZIP that may sit on
+/// a remote mount; the background check fills this in and the card is
+/// projected again when its answer arrives.
+pub fn nestopia_cannot_start_cached(
+    core_library: &Path,
+    platform_id: &str,
+    content: &Path,
+) -> bool {
+    platform_id == "NES"
+        && answers().lock().is_ok_and(|map| {
+            map.get(&(content.to_path_buf(), core_library.to_path_buf()))
+                .copied()
+                .unwrap_or(false)
+        })
+}
+
 /// Whether the NES game `content` cannot be started by the core at
 /// `core_library`: it is the genuine Nestopia and the game is a headerless
-/// dump. Answers are kept briefly per file and core (pages ask often).
+/// dump. This opens the core's links and the game file (or the ZIP's central
+/// directory), so it belongs on a background thread only; the answer is kept
+/// for [`nestopia_cannot_start_cached`].
 pub fn nestopia_cannot_start(core_library: &Path, platform_id: &str, content: &Path) -> bool {
-    if platform_id != "NES" || !is_genuine_nestopia(core_library) {
+    if platform_id != "NES" {
         return false;
     }
-    type Key = (PathBuf, PathBuf, u64, Option<SystemTime>);
-    static ANSWERS: OnceLock<Mutex<HashMap<Key, (bool, Instant)>>> = OnceLock::new();
-    let Ok(metadata) = std::fs::symlink_metadata(content) else {
-        return false;
-    };
-    let key = (
-        content.to_path_buf(),
-        core_library.to_path_buf(),
-        metadata.len(),
-        metadata.modified().ok(),
-    );
-    let answers = ANSWERS.get_or_init(Default::default);
-    if let Some((answer, at)) = answers.lock().ok().and_then(|map| map.get(&key).copied())
-        && at.elapsed() < ANSWER_LIFETIME
-    {
-        return answer;
-    }
-    let answer = is_headerless_dump(content, platform_id);
-    if let Ok(mut map) = answers.lock() {
+    let answer = is_genuine_nestopia(core_library) && is_headerless_dump(content, platform_id);
+    if let Ok(mut map) = answers().lock() {
         if map.len() >= ANSWER_LIMIT {
             map.clear();
         }
-        map.insert(key, (answer, Instant::now()));
+        map.insert((content.to_path_buf(), core_library.to_path_buf()), answer);
     }
     answer
 }

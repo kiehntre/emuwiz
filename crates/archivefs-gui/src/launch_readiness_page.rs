@@ -4381,6 +4381,20 @@ fn retroarch_launch_request(
     retroarch_launch_request_unexplained(plan, candidate, retroarch).ok()
 }
 
+thread_local! {
+    /// Whether this thread may open a game file while building a launch
+    /// request. Off everywhere by default: the UI thread never blocks on a
+    /// game or archive that may sit on a remote mount.
+    static FILE_READS_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as a background worker, which may open game files
+/// while building a launch request (see `nes_core_format`). Called by
+/// `backend::spawn_worker`, the one launcher of GUI background threads.
+pub(crate) fn allow_file_reads_on_this_thread() {
+    FILE_READS_ALLOWED.with(|allowed| allowed.set(true));
+}
+
 /// Why a candidate has no plain RetroArch launch request, from the same
 /// checks that build one, so Play, the launch page and the bezel panel
 /// explain the refusal that actually applied.
@@ -4538,11 +4552,22 @@ fn retroarch_launch_request_unexplained(
             .find(|p| p.profile_kind == profile.profile_kind && p.scope == profile.scope)
             .and_then(|found| found.cores.iter().find(|core| core.core_stem == *core_stem))
             .is_some_and(|core| {
-                archivefs_core::launch::nes_core_format::nestopia_cannot_start(
-                    std::path::Path::new(&core.full_path.display),
-                    platform_id,
-                    &content_path,
-                )
+                let core_path = std::path::Path::new(&core.full_path.display);
+                // Only a background thread opens the game; everywhere else
+                // (the UI thread) reads what the background check found.
+                if FILE_READS_ALLOWED.with(std::cell::Cell::get) {
+                    archivefs_core::launch::nes_core_format::nestopia_cannot_start(
+                        core_path,
+                        platform_id,
+                        &content_path,
+                    )
+                } else {
+                    archivefs_core::launch::nes_core_format::nestopia_cannot_start_cached(
+                        core_path,
+                        platform_id,
+                        &content_path,
+                    )
+                }
             })
     {
         return Err(R::NesHeaderRequired);

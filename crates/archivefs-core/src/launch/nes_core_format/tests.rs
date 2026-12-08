@@ -138,3 +138,28 @@ fn an_unreadable_or_unrecognised_file_is_left_as_it_was() {
     writer.finish().unwrap();
     assert!(!nestopia_cannot_start(&core, "NES", &path));
 }
+
+/// The UI thread's lookup opens nothing: a headerless dump nobody has checked
+/// yet reads as "not refused" even though reading it would refuse it, and the
+/// background check's answer is then found.
+#[test]
+fn the_cached_lookup_reads_no_file_and_finds_the_background_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = genuine_core(dir.path());
+    let zip = write_zip(dir.path(), "Game.unh", &headerless());
+    assert!(!nestopia_cannot_start_cached(&core, "NES", &zip));
+    assert!(nestopia_cannot_start(&core, "NES", &zip));
+    assert!(nestopia_cannot_start_cached(&core, "NES", &zip));
+    // A different game or core is not answered by it.
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let other = write_zip(&elsewhere, "Game.unh", &headerless());
+    assert!(!nestopia_cannot_start_cached(&core, "NES", &other));
+    assert!(!nestopia_cannot_start_cached(&core, "SNES", &zip));
+    // A fixed file is judged again by the next background check.
+    std::fs::remove_file(&zip).unwrap();
+    let fixed = write_zip(dir.path(), "Game.nes", &headered());
+    assert_eq!(fixed, zip);
+    assert!(!nestopia_cannot_start(&core, "NES", &zip));
+    assert!(!nestopia_cannot_start_cached(&core, "NES", &zip));
+}
