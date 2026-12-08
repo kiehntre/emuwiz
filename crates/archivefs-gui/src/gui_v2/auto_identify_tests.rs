@@ -201,6 +201,33 @@ fn a_closed_writer_gate_or_a_failure_waits_longer_and_says_why() {
 }
 
 #[test]
+fn a_process_it_cannot_inspect_is_said_plainly_with_the_raw_text_kept_for_advanced() {
+    let raw = "cannot inspect running process /proc/1873 ('python3'): Permission denied (os error 13); journal work is disabled. Nothing was changed";
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    run(&mut state, t0, |_, _, _| {
+        Ok(AutoPassReport {
+            held: Some(AutoPassHeld::Gate(raw.into())),
+            ..Default::default()
+        })
+    });
+    let line = state.status_line();
+    assert!(line.contains("cannot check whether another copy of it is running"));
+    assert!(!line.contains("/proc/1873") && !line.contains("os error"));
+    assert_eq!(state.problem_details.as_deref(), Some(raw));
+    // A reason already in plain words is shown as it is, with no details.
+    run(&mut state, t0, |_, _, _| {
+        Ok(AutoPassReport {
+            held: Some(AutoPassHeld::Gate("an older EmuWiz is running".into())),
+            ..Default::default()
+        })
+    });
+    assert!(state.status_line().contains("an older EmuWiz is running"));
+    assert!(state.problem_details.is_none());
+}
+
+#[test]
 fn progress_is_shown_while_a_pass_runs() {
     let mut state = State::default();
     let t0 = Instant::now();

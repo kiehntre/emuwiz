@@ -226,6 +226,7 @@ pub(super) enum Destination {
     Settings,
 }
 
+#[cfg(test)]
 pub(super) const DESTINATIONS: [Destination; 8] = [
     Destination::Home,
     Destination::Library,
@@ -253,6 +254,7 @@ impl Destination {
 
     /// The existing route this destination opens. `None` for Tools, which
     /// opens the All Tools browser over the current location.
+    #[cfg(test)]
     pub fn route(self) -> Option<Route> {
         Some(match self {
             Self::Home => Route::Home,
@@ -282,8 +284,11 @@ pub(super) fn destination_for(route: &Route) -> Option<Destination> {
         | Route::PlatformCheck(_)
         | Route::GameCheck(_)
         | Route::LibraryFiles
+        | Route::LibraryFolders
         | Route::FolderSystems => return Some(Destination::Library),
-        Route::QuickRename | Route::RenameGames | Route::MameWorkflow => return Some(Destination::OrganiseExport),
+        Route::QuickRename | Route::RenameGames | Route::MameWorkflow => {
+            return Some(Destination::OrganiseExport);
+        }
         // Tools opened from All Tools live there, whatever section owns them.
         Route::Tool(tool) if matches!(tool.parent_label(), "Tools" | "Games & collection") => {
             return Some(Destination::Tools);

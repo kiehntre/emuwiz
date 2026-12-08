@@ -208,6 +208,10 @@ pub(super) enum Command {
     FolderSystems {
         action: super::confirmed_folders_page::FolderAction,
     },
+    /// Read, add or rescan the game folders (Manage Folders).
+    LibraryFolders {
+        action: super::library_folders_page::FolderAction,
+    },
     /// Remove the person's own system choice for one game.
     ClearSystem {
         archive_id: i64,
@@ -390,6 +394,7 @@ pub(super) enum Payload {
         archive_id: i64,
     },
     FolderSystems(super::confirmed_folders_page::FolderSystems),
+    LibraryFolders(super::library_folders_page::LibraryFolders),
     Library(SharedLibrary),
     Environment(crate::gui_v2::environment::EnvironmentSnapshot),
     /// A confirmed setup action finished; the plain sentence to show.
@@ -1057,6 +1062,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::FolderSystems { action } => {
             let path = default_database_path().map_err(|error| error.to_string())?;
             super::confirmed_folders_page::run(&path, &action).map(Payload::FolderSystems)
+        }
+        Command::LibraryFolders { action } => {
+            super::library_folders_page::run(&action).map(Payload::LibraryFolders)
         }
         Command::ClearSystem {
             archive_id,

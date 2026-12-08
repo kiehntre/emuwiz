@@ -16,7 +16,6 @@ use super::big_picture::{
 };
 use super::osk::{self, Key as OskKey, Osk, Outcome};
 use super::pad_mouse;
-use super::simple_shell::{DESTINATIONS, destination_for};
 use super::suggest;
 use super::*;
 use std::sync::{Arc, Mutex};
@@ -216,19 +215,6 @@ fn show_mouse_hint(context: &egui::Context) {
                 ui.label("Mouse mode: right stick moves · A click · X right-click · B exit");
             });
         });
-}
-
-/// The destination `step` places away from `current` (wrapping), or the first
-/// when the page belongs to none.
-pub(super) fn neighbour_destination(
-    current: Option<simple_shell::Destination>,
-    step: isize,
-) -> simple_shell::Destination {
-    let len = DESTINATIONS.len() as isize;
-    let at = current
-        .and_then(|c| DESTINATIONS.iter().position(|d| *d == c))
-        .map_or(if step > 0 { -1 } else { 0 }, |i| i as isize);
-    DESTINATIONS[(at + step).rem_euclid(len) as usize]
 }
 
 impl App {
@@ -764,6 +750,17 @@ impl App {
     }
 
     fn pad_shell_command(&mut self, context: &egui::Context, command: Command) {
+        // X on a focused sidebar row pins or unpins it (the star is
+        // mouse-only), instead of stepping to the previous entry.
+        if command == Command::Search
+            && let Some(entry) = context
+                .memory(|m| m.focused())
+                .and_then(super::nav_groups::entry_for_row)
+        {
+            self.simple.nav.toggle_pin(entry.id);
+            context.request_repaint();
+            return;
+        }
         // A file picker is open: it is driven by focus like any page, and the
         // page behind it must not change.
         if crate::ui::picker::open(context)
@@ -868,18 +865,20 @@ impl App {
         }
     }
 
-    /// Previous or next Blue destination. Tools opens the All Tools browser,
-    /// which is where its tiles live.
+    /// Previous or next sidebar entry, in the order the sidebar shows them
+    /// (All Tools opens its browser). A collapsed group opens to show it.
     fn pad_shell_section(&mut self, step: isize) {
-        let at = if self.simple.all_tools_open() {
-            Some(simple_shell::Destination::Tools)
+        let current = if self.simple.all_tools_open() {
+            Some("all-tools")
         } else {
-            destination_for(&self.router.current)
+            super::nav_groups::entry_for(&self.router.current).map(|entry| entry.id)
         };
-        let next = neighbour_destination(at, step);
-        match next.route() {
-            Some(route) => self.go(route),
-            None => self.open_all_tools(),
+        let next = super::nav_groups::neighbour_entry(current, step);
+        self.simple.nav.reveal(next);
+        match (next.target)() {
+            super::nav_groups::NavTarget::Route(route) => self.go(route),
+            super::nav_groups::NavTarget::Tools => self.open_all_tools(),
+            super::nav_groups::NavTarget::Pending(_) => {}
         }
     }
 }

@@ -35,7 +35,7 @@ impl NavGroup {
         }
     }
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Pinned => "pinned",
             Self::Home => "home",
@@ -348,6 +348,33 @@ pub(super) fn entry_for(route: &Route) -> Option<&'static NavEntry> {
         })
 }
 
+/// Entries the controller steps through with Y and X: sidebar order (groups
+/// as drawn, not the pinned copies), skipping disabled ones.
+fn steppable() -> Vec<&'static NavEntry> {
+    GROUPS
+        .iter()
+        .flat_map(|group| ENTRIES.iter().filter(move |entry| entry.group == *group))
+        .filter(|entry| !matches!((entry.target)(), NavTarget::Pending(_)))
+        .collect()
+}
+
+/// The entry `step` places from `current` (an entry id), wrapping; the first
+/// (forward) or last (back) when the page belongs to none.
+pub(super) fn neighbour_entry(current: Option<&str>, step: isize) -> &'static NavEntry {
+    let list = steppable();
+    let at = current
+        .and_then(|id| list.iter().position(|entry| entry.id == id))
+        .map_or(if step > 0 { -1 } else { 0 }, |i| i as isize);
+    list[(at + step).rem_euclid(list.len() as isize) as usize]
+}
+
+/// The entry whose sidebar row (in its group or in Pinned) has this id.
+pub(super) fn entry_for_row(id: egui::Id) -> Option<&'static NavEntry> {
+    ENTRIES.iter().find(|entry| {
+        row_id(entry.group, entry.id) == id || row_id(NavGroup::Pinned, entry.id) == id
+    })
+}
+
 /// What the person chose in the sidebar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum NavChoice {
@@ -378,6 +405,12 @@ impl NavState {
     /// Pinned entries that still exist, in the order they were pinned.
     pub fn pinned_entries(&self) -> Vec<&'static NavEntry> {
         self.pinned.iter().filter_map(|id| entry(id)).collect()
+    }
+
+    /// Opens the group an entry lives in, so a controller step never lands
+    /// on a hidden row.
+    pub fn reveal(&mut self, entry: &NavEntry) {
+        self.collapsed.remove(entry.group.key());
     }
 
     fn toggle_group(&mut self, group: NavGroup) {
