@@ -4,6 +4,83 @@ use super::*;
 
 pub const EXECUTABLE_OVERRIDE_FILE: &str = "retroarch_executable_override.txt";
 
+/// The same one-path sidecar, for a chosen Flatpak RetroArch. It holds the
+/// installation's own folder (see [`flatpak_installation_path`]), which is
+/// not a program.
+///
+/// It is a file of its own, beside [`EXECUTABLE_OVERRIDE_FILE`], so that an
+/// EmuWiz from before this choice existed keeps working: that version reads
+/// only the program file, finds none, and uses automatic detection. Written
+/// into the program file, the folder would have been refused there as "not a
+/// runnable program" and nothing would have played. A saved program always
+/// wins over this file, because only the program file can have been written
+/// by either version.
+pub const FLATPAK_SELECTION_FILE: &str = "retroarch_flatpak_selection.txt";
+
+/// What names one scope's Flatpak RetroArch as the chosen installation: the
+/// folder Flatpak installs the application into, the same one discovery
+/// looks at to decide whether it is installed.
+pub fn flatpak_installation_path(flatpak_root: &Path) -> PathBuf {
+    flatpak_root.join("app").join(FLATPAK_APP_ID)
+}
+
+/// The Flatpak scope `path` chooses, if it is one of the two installation
+/// folders; `None` for a program path.
+pub fn selected_flatpak_scope(
+    path: &Path,
+    user_flatpak_root: &Path,
+    system_flatpak_root: &Path,
+) -> Option<ProfileScope> {
+    if path == flatpak_installation_path(user_flatpak_root) {
+        Some(ProfileScope::User)
+    } else if path == flatpak_installation_path(system_flatpak_root) {
+        Some(ProfileScope::System)
+    } else {
+        None
+    }
+}
+
+/// The saved installation choice from both sidecars: a program, else a
+/// Flatpak installation, else `None` (automatic). A Flatpak file that names
+/// anything but one of the two installation folders is an error, never a
+/// program to run.
+pub fn load_installation_selection_at(
+    executable_file: &Path,
+    flatpak_file: &Path,
+    user_flatpak_root: &Path,
+    system_flatpak_root: &Path,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(program) = load_executable_override_at(executable_file)? {
+        return Ok(Some(program));
+    }
+    match load_executable_override_at(flatpak_file)? {
+        None => Ok(None),
+        Some(path)
+            if selected_flatpak_scope(&path, user_flatpak_root, system_flatpak_root).is_some() =>
+        {
+            Ok(Some(path))
+        }
+        Some(_) => {
+            Err("RetroArch Flatpak selection does not name a Flatpak RetroArch installation".into())
+        }
+    }
+}
+
+/// [`selected_executable_problem`] for either kind of saved choice: a chosen
+/// Flatpak RetroArch only has to be installed still.
+pub fn selected_installation_problem(
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    path: &Path,
+    user_flatpak_root: &Path,
+    system_flatpak_root: &Path,
+) -> Option<SelectedExecutableProblem> {
+    if selected_flatpak_scope(path, user_flatpak_root, system_flatpak_root).is_some() {
+        return (filesystem.probe(path) != FsProbe::PresentDirectory)
+            .then_some(SelectedExecutableProblem::Missing);
+    }
+    selected_executable_problem(filesystem, path)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallationExecutable {
     Native,
@@ -155,6 +232,8 @@ pub(super) fn apply_selection(
     filesystem: &dyn ReadOnlyHostFilesystem,
     profiles: &mut Vec<(RetroArchProfile, PathBuf, Vec<RawDiagnostic>)>,
     selected: &[PathBuf],
+    user_flatpak_root: &Path,
+    system_flatpak_root: &Path,
 ) -> Result<(), DiscoveryError> {
     if selected.is_empty() {
         return Ok(());
@@ -162,6 +241,20 @@ pub(super) fn apply_selection(
     let [path] = selected else {
         return Err(DiscoveryError::ExecutableSelectionUnavailable);
     };
+    // A chosen Flatpak RetroArch: only that scope's installed Flatpak is
+    // left, exactly as a chosen program leaves only its own profile, so
+    // nothing can quietly play with another installation instead.
+    if let Some(scope) = selected_flatpak_scope(path, user_flatpak_root, system_flatpak_root) {
+        profiles.retain(|(profile, _, _)| {
+            profile.profile_kind == ProfileKind::Flatpak
+                && profile.scope == scope
+                && profile.evidence.flatpak_metadata_found
+        });
+        return match profiles.as_slice() {
+            [(profile, _, _)] if !profile.config_file.path.lossy => Ok(()),
+            _ => Err(DiscoveryError::ExecutableSelectionUnavailable),
+        };
+    }
     // Keep the exact saved path: canonicalizing a changed symlink would
     // silently authorize a different program.
     if selected_executable_problem(filesystem, path).is_some() {
@@ -401,6 +494,115 @@ mod tests {
         );
         fs::remove_file(&sidecar).unwrap();
         assert_eq!(load_executable_override_at(&sidecar).unwrap(), None);
+    }
+
+    #[test]
+    fn a_chosen_flatpak_leaves_only_that_installed_flatpak_and_never_another_installation() {
+        let root = tempfile::tempdir().unwrap();
+        let native = executable(root.path(), "one/retroarch", b"\x7fELFnative");
+        let user_root = root.path().join("flatpak-user");
+        let system_root = root.path().join("flatpak-system");
+        let user = flatpak_installation_path(&user_root);
+        let system = flatpak_installation_path(&system_root);
+        fs::create_dir_all(&user).unwrap();
+        let mut env = environment(root.path());
+
+        // Automatic: the native program and the installed Flatpak are both
+        // there, as before.
+        let automatic = discover_retroarch_environment(&HostReadOnlyFilesystem, &env).unwrap();
+        assert!(automatic.profiles.iter().any(|profile| {
+            profile.profile_kind == ProfileKind::Native && !profile.evidence.executables.is_empty()
+        }));
+        assert!(automatic.profiles.iter().any(|profile| {
+            profile.profile_kind == ProfileKind::Flatpak
+                && profile.scope == ProfileScope::User
+                && profile.evidence.flatpak_metadata_found
+        }));
+
+        // The Flatpak chosen: it is the only installation left.
+        assert_eq!(
+            selected_flatpak_scope(&user, &user_root, &system_root),
+            Some(ProfileScope::User)
+        );
+        assert_eq!(
+            selected_flatpak_scope(&system, &user_root, &system_root),
+            Some(ProfileScope::System)
+        );
+        assert_eq!(
+            selected_flatpak_scope(&native, &user_root, &system_root),
+            None
+        );
+        env.explicit_executables = vec![user.clone()];
+        let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &env).unwrap();
+        assert_eq!(report.profiles.len(), 1);
+        assert_eq!(report.profiles[0].profile_kind, ProfileKind::Flatpak);
+        assert_eq!(report.profiles[0].scope, ProfileScope::User);
+        assert_eq!(
+            selected_installation_problem(&HostReadOnlyFilesystem, &user, &user_root, &system_root),
+            None
+        );
+
+        // The other scope is not installed: refused, never swapped for the
+        // user's Flatpak or the native program.
+        env.explicit_executables = vec![system.clone()];
+        assert_eq!(
+            discover_retroarch_environment(&HostReadOnlyFilesystem, &env).unwrap_err(),
+            DiscoveryError::ExecutableSelectionUnavailable
+        );
+        assert_eq!(
+            selected_installation_problem(
+                &HostReadOnlyFilesystem,
+                &system,
+                &user_root,
+                &system_root
+            ),
+            Some(SelectedExecutableProblem::Missing)
+        );
+        // Uninstalled after it was chosen: the same.
+        fs::remove_dir_all(&user).unwrap();
+        env.explicit_executables = vec![user.clone()];
+        assert_eq!(
+            discover_retroarch_environment(&HostReadOnlyFilesystem, &env).unwrap_err(),
+            DiscoveryError::ExecutableSelectionUnavailable
+        );
+        // A chosen native program still leaves only the native profile.
+        fs::create_dir_all(&user).unwrap();
+        env.explicit_executables = vec![native.clone()];
+        let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &env).unwrap();
+        assert_eq!(report.profiles.len(), 1);
+        assert_eq!(report.profiles[0].profile_kind, ProfileKind::Native);
+    }
+
+    #[test]
+    fn the_flatpak_choice_is_a_file_an_older_emuwiz_never_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let user_root = root.path().join("flatpak-user");
+        let system_root = root.path().join("flatpak-system");
+        let user = flatpak_installation_path(&user_root);
+        let config = root.path().join("emuwiz");
+        fs::create_dir_all(&config).unwrap();
+        let programs = config.join(EXECUTABLE_OVERRIDE_FILE);
+        let flatpak = config.join(FLATPAK_SELECTION_FILE);
+        let load = || load_installation_selection_at(&programs, &flatpak, &user_root, &system_root);
+        assert_eq!(load().unwrap(), None);
+
+        fs::write(&flatpak, format!("{}\n", user.display())).unwrap();
+        assert_eq!(load().unwrap(), Some(user.clone()));
+        // What the older version reads: no saved program, so automatic.
+        assert_eq!(load_executable_override_at(&programs).unwrap(), None);
+
+        // A saved program wins: either version may have written it.
+        fs::write(&programs, "/usr/bin/retroarch\n").unwrap();
+        assert_eq!(load().unwrap(), Some(PathBuf::from("/usr/bin/retroarch")));
+        fs::remove_file(&programs).unwrap();
+
+        // The Flatpak file never names a program to run.
+        fs::write(&flatpak, "/usr/bin/retroarch\n").unwrap();
+        assert!(load().is_err());
+        fs::write(&flatpak, "not a path\n").unwrap();
+        assert!(load().is_err());
+        fs::write(&flatpak, "\n").unwrap();
+        assert_eq!(load().unwrap(), None);
     }
 
     #[test]

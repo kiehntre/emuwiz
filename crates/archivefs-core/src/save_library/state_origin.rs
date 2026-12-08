@@ -166,6 +166,12 @@ pub fn compatibility(recorded: &StateOrigin, now: &StateOrigin) -> StateCompatib
             now.emulator.as_str()
         ));
     }
+    // Another core is a known refusal, whatever is known about the builds.
+    if let (Some(a), Some(b)) = (&recorded.core_library_name, &now.core_library_name)
+        && a != b
+    {
+        return Incompatible(format!("it was made with the {a} core, not {b}"));
+    }
     let shown = |origin: &StateOrigin| {
         origin
             .emulator_version
@@ -191,11 +197,6 @@ pub fn compatibility(recorded: &StateOrigin, now: &StateOrigin) -> StateCompatib
                 "EmuWiz cannot tell which {name} build would load it now"
             ));
         }
-    }
-    if let (Some(a), Some(b)) = (&recorded.core_library_name, &now.core_library_name)
-        && a != b
-    {
-        return Incompatible(format!("it was made with the {a} core, not {b}"));
     }
     let core_used = recorded.emulator == StateEmulator::RetroArch
         || recorded.core_sha256.is_some()

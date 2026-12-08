@@ -182,22 +182,51 @@ fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
     roots
 }
 
-/// Adds RetroArch's save-state folder unless it and a root already listed
-/// contain one another (compared as real paths), so nothing is listed twice.
+/// Adds RetroArch's save-state folder unless a root already listed covers it
+/// (compared as real paths), so nothing is listed twice. When the new folder
+/// instead contains RetroArch roots already listed (a remembered per-core
+/// folder inside the discovered one), it replaces them, so states directly in
+/// it and in sibling core folders are still inventoried. A contained root of
+/// any other emulator is left alone and the new folder is not added.
 pub(super) fn add_state_folder(roots: &mut Vec<PersistentStateRoot>, folder: std::path::PathBuf) {
     let real = |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
     let new = real(&folder);
-    if roots.iter().any(|root| {
+    let mut inside_new = Vec::new();
+    for (index, root) in roots.iter().enumerate() {
         let old = real(&root.path);
-        new.starts_with(&old) || old.starts_with(&new)
-    }) {
+        if new.starts_with(&old) {
+            return;
+        }
+        if old.starts_with(&new) {
+            if root.emulator != StateEmulator::RetroArch {
+                return;
+            }
+            inside_new.push(index);
+        }
+    }
+    // A remembered root carries the profile its snapshots were made under
+    // (pre_cheat::location_for); the broader root keeps it, or the same files
+    // would turn up under no profile and their snapshots could no longer be
+    // restored. Roots of different profiles cannot share one: they stay.
+    let installation = inside_new
+        .first()
+        .and_then(|&index| roots[index].installation.clone());
+    if inside_new
+        .iter()
+        .any(|&index| roots[index].installation != installation)
+    {
         return;
     }
-    roots.push(PersistentStateRoot::configured(
+    for index in inside_new.into_iter().rev() {
+        roots.remove(index);
+    }
+    let mut root = PersistentStateRoot::configured(
         StateEmulator::RetroArch,
         folder,
         Some(PersistentStateType::SaveState),
-    ));
+    );
+    root.installation = installation;
+    roots.push(root);
 }
 
 /// What the embedded, explicitly confirmed restore workflow supports.
@@ -390,6 +419,9 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             });
         },
     );
+    if !app.saves_states.vault_open {
+        super::single_file_restore::show_carried(ui, app);
+    }
     if app.saves_states.vault_open {
         ui.horizontal(|ui| {
             ui.heading("Save Vault");
@@ -1693,7 +1725,19 @@ mod tests {
         // A listed root inside the state folder.
         let mut roots = vec![root(&inner)];
         add_state_folder(&mut roots, states.clone());
+        // The broader folder replaces the narrower one, so states directly in
+        // it and in sibling core folders are inventoried too.
         assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, states);
+        // A contained root of another emulator is left alone.
+        let mut roots = vec![PersistentStateRoot::configured(
+            StateEmulator::DuckStation,
+            &inner,
+            None,
+        )];
+        add_state_folder(&mut roots, states.clone());
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].emulator, StateEmulator::DuckStation);
         // The state folder inside a listed root, reached through a link.
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&states, &link).unwrap();
@@ -1704,6 +1748,44 @@ mod tests {
         let mut roots = vec![root(&dir.path().join("saves"))];
         add_state_folder(&mut roots, states);
         assert_eq!(roots.len(), 2);
+    }
+
+    /// Review of #791 (Codex P2): broadening to the discovered state folder
+    /// must not drop the remembered root's profile, which its snapshots are
+    /// bound to; roots of different profiles are not merged into one.
+    #[test]
+    fn broadening_the_state_folder_keeps_the_remembered_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let states = dir.path().join("states");
+        let (one, two) = (states.join("Gambatte"), states.join("Mesen"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        let installation =
+            |id: &str| archivefs_core::persistent_state_inventory::StateInstallation {
+                installation_id: id.into(),
+                executable: None,
+                version: None,
+                profile: Some(id.into()),
+                firmware_context: None,
+                selected: true,
+            };
+        let root = |path: &std::path::Path, id: &str| {
+            let mut root = PersistentStateRoot::configured(StateEmulator::RetroArch, path, None);
+            root.installation = Some(installation(id));
+            root
+        };
+        // One remembered profile: the broader root is that profile's too.
+        let mut roots = vec![root(&one, "profile-1")];
+        add_state_folder(&mut roots, states.clone());
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, states);
+        assert_eq!(roots[0].installation, Some(installation("profile-1")));
+        // Two profiles inside it: nothing is merged, each keeps its own.
+        let mut roots = vec![root(&one, "profile-1"), root(&two, "profile-2")];
+        add_state_folder(&mut roots, states);
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].installation, Some(installation("profile-1")));
+        assert_eq!(roots[1].installation, Some(installation("profile-2")));
     }
 
     #[test]

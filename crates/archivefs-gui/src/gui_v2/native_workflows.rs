@@ -7,6 +7,7 @@
 #[path = "native_romm.rs"]
 pub(super) mod native_romm;
 
+mod disc_save_choice;
 mod interrupted_installs;
 #[cfg(test)]
 mod interrupted_installs_tests;
@@ -143,6 +144,10 @@ pub(super) struct NativeWorkflows {
     save_check: Option<save_choice::SaveCheck>,
     /// A Play waiting for the person to choose a save.
     save_choice: Option<save_choice::SaveChoice>,
+    /// The disc-save check of the current Play press (see `disc_save_choice`).
+    disc_check: Option<disc_save_choice::DiscCheck>,
+    /// A multi-disc Play waiting for the person to choose a save.
+    disc_choice: Option<disc_save_choice::DiscChoice>,
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
     /// Stage B: the next Play is plain, without the cheats ("Play without
@@ -720,6 +725,8 @@ impl NativeWorkflows {
             waiting_for_bios: false,
             save_check: None,
             save_choice: None,
+            disc_check: None,
+            disc_choice: None,
             play_check_failed: None,
             plain_next: false,
             card_play_refused: None,
@@ -766,6 +773,7 @@ impl NativeWorkflows {
 
     pub(super) fn poll(&mut self, context: &egui::Context, activity: &mut Activity) {
         self.show_save_choice(context);
+        self.show_disc_choice(context);
         self.scummvm_trainer.poll();
         self.poll_texture_jobs(context);
         self.poll_cheat_catalogues(context);
@@ -1731,7 +1739,8 @@ impl NativeWorkflows {
                 PlayOutcome::Waiting
                     if self.play_waits_for_source()
                         || self.play_waits_for_bios()
-                        || self.play_waits_for_save() =>
+                        || self.play_waits_for_save()
+                        || self.play_waits_for_disc_saves() =>
                 {
                     self.pending_on_card = true;
                     context.request_repaint_after(PLAY_WAIT_REPAINT);
@@ -1824,6 +1833,11 @@ impl NativeWorkflows {
                 if !self.save_choice_clear(&context, game_id, asked, &request) {
                     return PlayOutcome::Waiting;
                 }
+                // A multi-disc game's saves under other names: the person
+                // chooses before its playlist starts.
+                if !self.disc_saves_clear(&context, game_id, asked, &request) {
+                    return PlayOutcome::Waiting;
+                }
                 self.play_asked = None;
                 // Stage B: cheats turned on for this game in Game Details:
                 // the canonical cheat launch with the person's own RetroArch
@@ -1837,6 +1851,26 @@ impl NativeWorkflows {
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
                 }
+                // The same for a PlayStation 2 disc: its turned-on cheats as
+                // this game's PNACH, through the checked PCSX2 cheat launch.
+                if !plain
+                    && let launch_readiness_page::TypedLaunchRequest::Pcsx2(r, evidence) = &*request
+                    && launch_readiness_page::library_cheats::has_ps2_cheats_on(r)
+                {
+                    self.app.launch_pcsx2.start_library_cheats(r, evidence);
+                    self.app.launch_system_trial = None;
+                    return PlayOutcome::Started;
+                }
+                // The Flatpak RetroArch cannot apply cheats yet. The game
+                // still starts, and Play says plainly that its turned-on
+                // cheats were left out; never after "Play without cheats".
+                let cheats_not_applied = match &*request {
+                    launch_readiness_page::TypedLaunchRequest::RetroArch(r, _) if !plain => {
+                        launch_readiness_page::library_cheats::flatpak_cheats_note(r)
+                            .map(|note| (r.clone(), note))
+                    }
+                    _ => None,
+                };
                 request.start(
                     &mut self.app.launch_retroarch,
                     &mut self.app.launch_dolphin,
@@ -1844,6 +1878,11 @@ impl NativeWorkflows {
                     &mut self.app.launch_standalone,
                     &mut self.app.launch_amiga_whdload,
                 );
+                if let Some((request, note)) = cheats_not_applied {
+                    self.app
+                        .launch_retroarch
+                        .note_cheats_not_applied(&request, note);
+                }
                 // A one-time "Try anyway" is consumed by this attempt.
                 self.app.launch_system_trial = None;
                 PlayOutcome::Started
@@ -2216,13 +2255,18 @@ impl NativeWorkflows {
         if launch_readiness_page::retroarch_playlist(candidate, retroarch.as_ref()).is_some() {
             return Err("This game launches as a multi-disc playlist, so a per-game bezel can't be named for one file.".into());
         }
-        launch_readiness_page::retroarch_launch_request_checked(&plan, candidate, retroarch.as_ref())
+        let request = launch_readiness_page::retroarch_launch_request_checked(&plan, candidate, retroarch.as_ref())
             .map_err(|refusal| {
                 format!(
                     "{} A per-game bezel can only be named for the exact file and core a normal launch uses.",
                     refusal.message()
                 )
-            })
+            })?;
+        // A Flatpak RetroArch gets bezels too: the bezel and the per-game
+        // override naming it go into its own data folder, which its sandbox
+        // sees (see `flatpak_overlay_root`). The Cheat Finder, which also
+        // starts from this request, still refuses a Flatpak at its own check.
+        Ok(request)
     }
 
     /// Multi-disc guidance for the focused game: its verified disc set, this
@@ -2232,15 +2276,11 @@ impl NativeWorkflows {
         &self,
         path: &Path,
     ) -> Option<crate::multidisc_launch_view::DiscGuidance> {
-        let snapshot = self.app.database_state.snapshot()?;
-        let sets =
-            crate::multidisc_launch_view::library_sets(snapshot, self.app.database_generation.0);
-        let context = crate::multidisc_launch_view::MultiDiscLaunchContext::for_content(
-            &sets,
+        let context = crate::multidisc_launch_view::launch_context(
+            self.app.database_state.snapshot(),
+            self.app.database_generation.0,
             path,
-            &snapshot.archives,
-        )?
-        .with_disc_members(&snapshot.disc_members);
+        )?;
         let set = context.sets.first()?;
         let input = self.shown_launch_input().input;
         let decision = match &*input {
@@ -2272,7 +2312,10 @@ impl NativeWorkflows {
         &self,
         path: &Path,
     ) -> Option<archivefs_core::media_set::MediaSet> {
-        let snapshot = self.app.database_state.snapshot()?;
+        let Some(snapshot) = self.app.database_state.snapshot() else {
+            // Until a library action loads the snapshot, Blue's own library answers.
+            return crate::multidisc_launch_view::blue_library_set_of(path);
+        };
         let sets =
             crate::multidisc_launch_view::library_sets(snapshot, self.app.database_generation.0);
         sets.iter()
@@ -5149,6 +5192,8 @@ impl NativeWorkflows {
             .snapshot()
             .map(std::ptr::from_ref)
             .hash(&mut hasher);
+        // Blue's own library, which answers multi-disc sets until then.
+        crate::multidisc_launch_view::blue_library_revision().hash(&mut hasher);
         match &self.app.state {
             LoadState::Ready(data) => Some(std::ptr::from_ref(data.as_ref())),
             LoadState::Loading { previous, .. } => previous.as_deref().map(std::ptr::from_ref),

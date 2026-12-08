@@ -259,7 +259,14 @@ pub fn write_allowlist(profile_id: &str) -> &'static [Span] {
         },
         GAME_BOY_WRAM1,
     ];
+    // Standalone PCSX2 (PINE): the game's part of main memory. The first
+    // megabyte is the console's kernel, which no game value lives in.
+    const PS2_GAME: [Span; 1] = [Span {
+        start: 0x0010_0000,
+        end: 0x0200_0000,
+    }];
     match profile_id {
+        "playstation-2-pcsx2" => &PS2_GAME,
         "spectrum-48k-fuse" => &FUSE_48K,
         "game-boy-gambatte" => &GAMBATTE_WRAM,
         #[cfg(test)]
@@ -308,6 +315,9 @@ pub fn profile_max_width(profile_id: &str) -> u32 {
         // (demo nds-wide-code). melonDS only; the other DS cores stay at a
         // byte until shown.
         "nintendo-ds-melonds" => MEASURED_NDS_WIDTH,
+        // Standalone PCSX2: a value's bytes are written and read back in
+        // one PINE message (measured 2026-12-04), up to 32 bits.
+        "playstation-2-pcsx2" => 4,
         id if super::core_ram::binding(id).is_some() => 1,
         _ => 2,
     }
@@ -318,8 +328,10 @@ pub fn profile_may_write(profile_id: &str) -> bool {
     if profile_id == TEST_PROFILE {
         return true;
     }
-    matches!(profile_id, "spectrum-48k-fuse" | "game-boy-gambatte")
-        || super::core_ram::binding(profile_id).is_some()
+    matches!(
+        profile_id,
+        "spectrum-48k-fuse" | "game-boy-gambatte" | "playstation-2-pcsx2"
+    ) || super::core_ram::binding(profile_id).is_some()
 }
 
 /// Read-only bytes whose values prove the memory mapping (R0). Recorded at

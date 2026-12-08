@@ -57,7 +57,7 @@ pub use discovery::{
     PS2_DISCOVERY_LIMIT, Ps2DiscoveryProblem, Ps2RecoveryRun, Ps2RestoreDiscovery,
     discover_ps2_restore_journals, recover_all_interrupted_ps2_restores,
 };
-pub use proc_scan::{ProcScanQuiescence, ProcScanReport};
+pub use proc_scan::{ProcScanQuiescence, ProcScanReport, RETROARCH_FOR_PLAYSTATION_CARDS};
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 

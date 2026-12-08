@@ -46,6 +46,58 @@ impl std::fmt::Display for RetroArchBezelApplyError {
 
 impl std::error::Error for RetroArchBezelApplyError {}
 
+/// Where a per-game bezel for a Flatpak RetroArch goes: the overlay folder
+/// its settings name, when that folder is inside the Flatpak's own data
+/// folder (which its sandbox always sees, at the same path); otherwise the
+/// `overlays` folder beside its `retroarch.cfg`, when its settings name a
+/// folder inside the read-only application (`/app/...`, RetroArch 1.22.2's
+/// first-run default), which nothing may be written into.
+///
+/// A folder the person set anywhere else is refused with the reason: the
+/// Flatpak could not see a bezel put there when it plays the game. The
+/// per-game override that names the bezel lives in the same data folder, and
+/// RetroArch is never given a host path its sandbox cannot see.
+pub fn flatpak_overlay_root(
+    profile: &crate::emulator_environment::retroarch::RetroArchProfile,
+) -> Result<PathBuf, String> {
+    use crate::emulator_environment::retroarch::{FLATPAK_APP_ID, PathPurpose};
+    if profile.config_directory.path.lossy {
+        return Err("the Flatpak RetroArch's settings folder path is not exact".into());
+    }
+    let config = PathBuf::from(&profile.config_directory.path.display);
+    let data_root = config
+        .ends_with(Path::new(".var/app").join(FLATPAK_APP_ID).join("config/retroarch"))
+        .then(|| config.parent().and_then(Path::parent))
+        .flatten()
+        .filter(|root| root.is_absolute())
+        .ok_or_else(|| {
+            format!(
+                "the Flatpak RetroArch's settings folder ({}) is not inside its own data folder, so a bezel there might not be visible to it",
+                config.display()
+            )
+        })?;
+    let configured = profile
+        .paths
+        .iter()
+        .find(|path| path.purpose == PathPurpose::Overlays)
+        .and_then(|path| path.resolved_path.as_ref());
+    match configured {
+        Some(path) if path.lossy => {
+            Err("the Flatpak RetroArch's overlay folder path is not exact".into())
+        }
+        Some(path) if Path::new(&path.display).starts_with(data_root) => {
+            Ok(PathBuf::from(&path.display))
+        }
+        Some(path) if !Path::new(&path.display).starts_with("/app") => Err(format!(
+            "the Flatpak RetroArch's overlay folder ({}) is outside its own data folder ({}), so the Flatpak could not see a bezel put there. Set the overlay folder back inside it in RetroArch (Settings > Directory > Overlay), or use a native RetroArch for bezels",
+            path.display,
+            data_root.display()
+        )),
+        // Inside the read-only application, or not named: the data folder.
+        _ => Ok(config.join("overlays")),
+    }
+}
+
 /// Convert the read-only planner result into an owned, apply-capable plan.
 /// No mutation occurs here.
 pub fn prepare_retroarch_bezel_plan(
@@ -720,6 +772,111 @@ mod tests {
                 home: None,
             }),
         }
+    }
+
+    /// The user-scope Flatpak RetroArch profile discovery reports for a home
+    /// at `home` whose Flatpak settings say `overlay`.
+    fn flatpak_profile(
+        home: &Path,
+        overlay: &str,
+    ) -> crate::emulator_environment::retroarch::RetroArchProfile {
+        use crate::emulator_environment::retroarch::{
+            DiscoveryEnvironment, ProfileKind, ProfileScope, discover_retroarch_environment,
+        };
+        let config = home.join(".var/app/org.libretro.RetroArch/config/retroarch");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("retroarch.cfg"),
+            format!("overlay_directory = \"{overlay}\"\n"),
+        )
+        .unwrap();
+        let env = DiscoveryEnvironment {
+            home: Some(home.as_os_str().into()),
+            xdg_config_home: None,
+            path: None,
+            explicit_executables: Vec::new(),
+            user_flatpak_root: home.join("flatpak-user"),
+            system_flatpak_root: home.join("flatpak-system"),
+            app_image_search_roots: Vec::new(),
+            desktop_file_roots: Vec::new(),
+        };
+        discover_retroarch_environment(&crate::emulator_environment::HostReadOnlyFilesystem, &env)
+            .unwrap()
+            .profiles
+            .into_iter()
+            .find(|p| p.profile_kind == ProfileKind::Flatpak && p.scope == ProfileScope::User)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_flatpak_bezel_goes_into_its_own_data_folder_and_never_into_the_application() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home
+            .path()
+            .join(".var/app/org.libretro.RetroArch/config/retroarch");
+        // RetroArch 1.22.2's first-run default: inside the read-only app.
+        let root = flatpak_overlay_root(&flatpak_profile(
+            home.path(),
+            "/app/share/libretro/overlays",
+        ))
+        .unwrap();
+        assert_eq!(root, config.join("overlays"));
+        // A folder the person set inside the data folder is used as it is.
+        assert_eq!(
+            flatpak_overlay_root(&flatpak_profile(
+                home.path(),
+                "~/.var/app/org.libretro.RetroArch/config/retroarch/my-overlays",
+            ))
+            .unwrap(),
+            config.join("my-overlays")
+        );
+        // Anywhere else the Flatpak could not see it: refused, with the
+        // reason and what works instead.
+        let refused =
+            flatpak_overlay_root(&flatpak_profile(home.path(), "/srv/overlays")).unwrap_err();
+        assert!(
+            refused.contains("outside its own data folder") && refused.contains("native RetroArch"),
+            "{refused}"
+        );
+
+        // The bezel plan for the default: every file inside the data folder,
+        // the game library untouched, and the override naming the bezel by
+        // a path the sandbox sees unchanged.
+        let library = tempfile::tempdir().unwrap();
+        let source = library.path().join("bezel.png");
+        fs::write(
+            &source,
+            [
+                0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE, 0x00, 0xC3,
+            ],
+        )
+        .unwrap();
+        let mut request = request(library.path(), &source);
+        request.config_path = Some(config.join("retroarch.cfg"));
+        request.overlay_root = Some(root.clone());
+        // The bezel catalogue (the source) and the Flatpak's settings folder.
+        request.approved_roots = vec![library.path().to_path_buf(), config.clone()];
+        request.retroarch_launch = Some(RetroArchContentIdentity {
+            content_path: library.path().join("roms/game-id.sfc"),
+            core_library_name: "snes9x".into(),
+            home: Some(home.path().to_path_buf()),
+        });
+        let plan = prepare_retroarch_bezel_plan(&request).unwrap();
+        assert_eq!(plan.status, BezelApplyStatus::Ready, "{:?}", plan.warnings);
+        assert!(!plan.files.is_empty());
+        assert!(
+            plan.files.iter().all(|file| file.path.starts_with(&config)),
+            "{:?}",
+            plan.files
+        );
+        assert!(
+            plan.config_entries
+                .iter()
+                .filter(|entry| entry.key == "input_overlay")
+                .all(|entry| Path::new(&entry.new_value).starts_with(&root)),
+            "{:?}",
+            plan.config_entries
+        );
     }
 
     fn options(root: &Path, id: &str) -> RetroArchBezelApplyOptions {

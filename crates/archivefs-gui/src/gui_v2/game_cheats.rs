@@ -108,7 +108,7 @@ impl GameCheats {
         };
         self.for_file = Some((content.to_path_buf(), size, time));
         let plain = meta.is_some_and(|m| m.is_file());
-        if !plain || size > MAX_GAME_BYTES {
+        if !plain {
             return;
         }
         let (_, store) = match open_store() {
@@ -126,9 +126,17 @@ impl GameCheats {
                 return;
             }
         }
-        // The key hashes the file: found once for an unchanged file, and by
-        // the child reader unless the file is on this computer's own disks.
-        let Some(key) = crate::storage_gate::job("cheat-key", &[], content) else {
+        // A cartridge is keyed by its whole file; a larger file only as a
+        // PlayStation 2 disc (serial and executable CRC, a bounded read),
+        // the way Cheat Finder saved its cheats. Either is found off this
+        // thread, and once for an unchanged file, and by the child reader
+        // unless the file is on this computer's own disks.
+        let job = if size <= MAX_GAME_BYTES {
+            "cheat-key"
+        } else {
+            "ps2-cheat-key"
+        };
+        let Some(key) = crate::storage_gate::job(job, &[], content) else {
             // Not known yet: looked at again on the next frame.
             self.for_file = None;
             return;
