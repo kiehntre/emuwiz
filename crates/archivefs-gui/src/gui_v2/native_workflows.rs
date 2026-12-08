@@ -999,6 +999,7 @@ impl NativeWorkflows {
         self.app.launch_standalone.focus_dosbox_game(Some(path));
         self.app.emulator_readiness.flycast_gdi.show(ui, Some(path));
         self.app.emulator_readiness.vice.show(ui, Some(path));
+        self.app.emulator_readiness.ps3_package.show(ui, Some(path));
         self.app
             .emulator_readiness
             .xroar_cassette
@@ -1434,6 +1435,7 @@ impl NativeWorkflows {
     ) -> Option<Route> {
         self.app.emulator_readiness.flycast_gdi.show(ui, Some(path));
         self.app.emulator_readiness.vice.show(ui, Some(path));
+        self.app.emulator_readiness.ps3_package.show(ui, Some(path));
         self.app
             .emulator_readiness
             .xroar_cassette
@@ -2197,6 +2199,28 @@ impl NativeWorkflows {
             duckstation.as_ref(),
             game,
         )
+    }
+
+    /// The emulator and identity Play would use for this game, for APOLLO
+    /// picture styles: the same current plan and candidate policy as
+    /// Launch. Never starts a readiness check itself.
+    pub(super) fn display_target(
+        &self,
+        game_id: i64,
+        path: &Path,
+    ) -> Option<super::picture_style::DisplayTarget> {
+        if self.selected_game != Some(game_id)
+            || self.selected.as_deref() != Some(path)
+            || self.readiness_error().is_some()
+        {
+            return None;
+        }
+        let input = self.shown_launch_input().input;
+        let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = &*input else {
+            return None;
+        };
+        let candidate = launch_readiness_summary::selected_candidate(plan)?;
+        super::picture_style::DisplayTarget::from_plan(plan, candidate)
     }
 
     /// The single-file RetroArch launch Play would start for this game, from

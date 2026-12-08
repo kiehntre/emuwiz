@@ -1,0 +1,459 @@
+//! The page's side of a Cheat Finder session on the player's own xemu
+//! (original Xbox): what the page found and what the player chose.
+//!
+//! Like the PCSX2 state beside it, the look at what is installed reads
+//! files, so it runs on a thread of its own and never on the interface
+//! thread. The session itself is started by
+//! `archivefs_core::cheat_finder::xemu_session::player::start_for_player`.
+
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+use archivefs_core::cheat_finder::xemu_session::player::XemuStart;
+use archivefs_core::patch_manager::{
+    XemuInstallationType, XemuProfile, XemuProfileDiscovery, XemuProfileDiscoveryRoots,
+    discover_xemu_profiles,
+};
+
+/// One xemu installation EmuWiz found, by its settings file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::gui_v2) struct XemuInstall {
+    pub label: String,
+    /// xemu's own settings file: the player's choice is kept by it.
+    pub config: PathBuf,
+    /// A session can start on it: xemu and its settings were found.
+    pub usable: bool,
+    /// For an installation that cannot be used: why, in EmuWiz's words.
+    pub why_not: String,
+}
+
+/// What a look found: the installations, and whether EmuWiz holds the blank
+/// hard disk a fresh game needs.
+type Looked = Result<(Vec<XemuInstall>, bool), String>;
+
+/// A look at the player's xemu running on its own thread, and the
+/// installation the player had chosen before it began.
+#[derive(Debug, Clone)]
+pub(in crate::gui_v2) struct Looking {
+    answer: Arc<OnceLock<Looked>>,
+    chosen: Option<PathBuf>,
+}
+
+impl PartialEq for Looking {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.answer, &other.answer)
+    }
+}
+
+impl Eq for Looking {}
+
+/// A session on the player's own xemu, not on a RetroArch core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::gui_v2) struct XemuStandalone {
+    /// The game disc image. Only read.
+    pub content: PathBuf,
+    /// Every xemu installation found, usable or not.
+    pub installs: Vec<XemuInstall>,
+    /// The installation the session uses. With several usable ones none is
+    /// chosen until the player chooses: one installation's hard disk is
+    /// never used for another by EmuWiz's own choice.
+    pub install: Option<usize>,
+    /// Start a fresh game (a blank hard disk): none of the player's saves
+    /// are read.
+    pub fresh: bool,
+    /// EmuWiz holds the verified blank hard disk a fresh game needs. Without
+    /// it a fresh game is not offered: the start would refuse.
+    pub fresh_available: bool,
+    /// Why the look could not be made, when it could not.
+    pub problem: Option<String>,
+    /// The look is still running on its own thread; until it answers
+    /// nothing can be started.
+    pub looking: Option<Looking>,
+}
+
+/// What an installation is called on the page.
+pub(super) fn install_label(kind: XemuInstallationType) -> &'static str {
+    match kind {
+        XemuInstallationType::Native => "xemu on this computer",
+        XemuInstallationType::FlatpakUser => "xemu (Flatpak)",
+        XemuInstallationType::Portable => "xemu (portable folder)",
+        XemuInstallationType::Explicit => "xemu (folder you chose)",
+    }
+}
+
+fn install_of(profile: &XemuProfile) -> XemuInstall {
+    let why_not = if profile.eligible {
+        String::new()
+    } else if profile.blockers.is_empty() {
+        "its settings cannot be used".to_string()
+    } else {
+        profile
+            .blockers
+            .iter()
+            .map(|b| b.detail.trim_end_matches('.').to_string())
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    XemuInstall {
+        label: install_label(profile.installation_type).to_string(),
+        config: profile.config_path.clone(),
+        usable: profile.eligible,
+        why_not,
+    }
+}
+
+/// The installations a discovery found, in the order it listed them.
+pub(super) fn installs_from(found: &XemuProfileDiscovery) -> Vec<XemuInstall> {
+    found.profiles.iter().map(install_of).collect()
+}
+
+/// The real look: reads the player's xemu settings (never changes them).
+fn look_at_disk() -> Looked {
+    let roots = XemuProfileDiscoveryRoots::from_environment().map_err(|_| {
+        "EmuWiz could not work out where xemu keeps its settings on this computer".to_string()
+    })?;
+    Ok((
+        installs_from(&discover_xemu_profiles(&roots)),
+        archivefs_core::xemu_blank_hdd::stored_default().is_some(),
+    ))
+}
+
+impl XemuStandalone {
+    /// Starts looking at the player's xemu with `look`, on its own thread.
+    /// `chosen`: the installation the player chose before, kept if it is
+    /// still there. `wake` is called when the answer is in.
+    pub(super) fn look(
+        content: PathBuf,
+        chosen: Option<PathBuf>,
+        look: impl FnOnce() -> Looked + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let answer = Arc::new(OnceLock::new());
+        let slot = Arc::clone(&answer);
+        let started = std::thread::Builder::new()
+            .name("cheat-finder-xemu-look".into())
+            .spawn(move || {
+                let _ = slot.set(look());
+                wake();
+            });
+        let mut page = Self::new(content, Vec::new());
+        match started {
+            Ok(_) => page.looking = Some(Looking { answer, chosen }),
+            // No thread: the page says so, and "Check again" asks once more.
+            Err(_) => page.problem = Some("EmuWiz could not look at what is installed".into()),
+        }
+        page
+    }
+
+    /// The look at the real xemu ([`Self::look`]).
+    pub(super) fn look_at_players(content: PathBuf, chosen: Option<PathBuf>) -> Self {
+        Self::look(content, chosen, look_at_disk, || {})
+    }
+
+    /// The same page after a new look with `look`: the player's choices
+    /// stay theirs. ("Check again".)
+    pub(super) fn looked_again(
+        self,
+        look: impl FnOnce() -> Looked + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let chosen = self.chosen_config();
+        let fresh = self.fresh;
+        let mut again = Self::look(self.content, chosen, look, wake);
+        again.fresh = fresh;
+        again
+    }
+
+    /// [`Self::looked_again`] with the real look at the player's xemu.
+    pub(super) fn look_again(self) -> Self {
+        self.looked_again(look_at_disk, || {})
+    }
+
+    pub(super) fn new(content: PathBuf, installs: Vec<XemuInstall>) -> Self {
+        let mut page = Self {
+            content,
+            installs,
+            install: None,
+            fresh: false,
+            fresh_available: false,
+            problem: None,
+            looking: None,
+        };
+        page.install = page.only_usable();
+        page
+    }
+
+    /// The one usable installation, when there is exactly one.
+    fn only_usable(&self) -> Option<usize> {
+        let mut usable = self
+            .installs
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.usable)
+            .map(|(index, _)| index);
+        match (usable.next(), usable.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    }
+
+    /// Takes the look's answer once it is in. Never waits.
+    pub(super) fn poll(&mut self) {
+        let Some(looking) = &self.looking else {
+            return;
+        };
+        let Some(looked) = looking.answer.get().cloned() else {
+            return;
+        };
+        let chosen = looking.chosen.clone();
+        let fresh = self.fresh;
+        let content = self.content.clone();
+        match looked {
+            Ok((installs, fresh_available)) => {
+                *self = Self::new(content, installs);
+                self.fresh_available = fresh_available;
+            }
+            Err(why) => {
+                *self = Self::new(content, Vec::new());
+                self.problem = Some(why);
+            }
+        }
+        // The player's choices stay theirs, as far as they can still be had.
+        self.fresh = fresh && self.fresh_available;
+        if let Some(chosen) = chosen
+            && let Some(index) = self
+                .installs
+                .iter()
+                .position(|i| i.usable && i.config == chosen)
+        {
+            self.install = Some(index);
+        }
+    }
+
+    /// Whether any installation can run a session.
+    pub(super) fn any_usable(&self) -> bool {
+        self.installs.iter().any(|i| i.usable)
+    }
+
+    /// The installation the player has chosen, by its settings file.
+    pub(super) fn chosen_config(&self) -> Option<PathBuf> {
+        self.install
+            .and_then(|i| self.installs.get(i))
+            .map(|i| i.config.clone())
+            .or_else(|| self.looking.as_ref().and_then(|l| l.chosen.clone()))
+    }
+
+    /// The player's choice of installation, when it can be used.
+    pub(super) fn choose(&mut self, index: usize) {
+        if self.installs.get(index).is_some_and(|i| i.usable) {
+            self.install = Some(index);
+        }
+    }
+
+    /// Whether the start may go ahead: a usable installation is chosen.
+    pub(super) fn may_start(&self) -> bool {
+        self.looking.is_none() && self.install.is_some()
+    }
+
+    /// The start the player chose, for xemu's own start.
+    pub(super) fn start(&self, test_display: bool) -> XemuStart {
+        XemuStart {
+            fresh: self.fresh && self.fresh_available,
+            blind: false,
+            test_display,
+            config: self.chosen_config(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archivefs_core::patch_manager::XemuProfileScope;
+
+    fn install(name: &str, usable: bool) -> XemuInstall {
+        XemuInstall {
+            label: format!("xemu {name}"),
+            config: PathBuf::from(format!("/home/p/{name}/xemu.toml")),
+            usable,
+            why_not: if usable {
+                String::new()
+            } else {
+                "no settings".into()
+            },
+        }
+    }
+
+    fn waited(page: &mut XemuStandalone) {
+        for _ in 0..200 {
+            page.poll();
+            if page.looking.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the look never answered");
+    }
+
+    #[test]
+    fn one_usable_installation_is_chosen_by_itself() {
+        let page = XemuStandalone::new(
+            "/g/a.iso".into(),
+            vec![install("a", false), install("b", true)],
+        );
+        assert_eq!(page.install, Some(1));
+        assert!(page.may_start());
+    }
+
+    #[test]
+    fn several_usable_installations_wait_for_the_player() {
+        let mut page = XemuStandalone::new(
+            "/g/a.iso".into(),
+            vec![install("a", true), install("b", true)],
+        );
+        assert_eq!(page.install, None);
+        assert!(!page.may_start());
+        page.choose(1);
+        assert_eq!(page.install, Some(1));
+        assert_eq!(
+            page.start(false).config,
+            Some(PathBuf::from("/home/p/b/xemu.toml"))
+        );
+    }
+
+    #[test]
+    fn an_unusable_installation_cannot_be_chosen() {
+        let mut page = XemuStandalone::new(
+            "/g/a.iso".into(),
+            vec![install("a", false), install("b", true), install("c", true)],
+        );
+        page.choose(0);
+        assert_eq!(page.install, None, "an unusable one is refused");
+        assert!(page.any_usable(), "the other two can still be chosen");
+        let none = XemuStandalone::new("/g/a.iso".into(), vec![install("a", false)]);
+        assert!(!none.any_usable());
+        assert!(!none.may_start());
+    }
+
+    #[test]
+    fn the_start_carries_the_players_choices() {
+        let mut page = XemuStandalone::new("/g/a.iso".into(), vec![install("a", true)]);
+        let saves = page.start(false);
+        assert!(!saves.fresh && !saves.blind && !saves.test_display);
+        page.fresh = true;
+        // Without EmuWiz's blank hard disk a fresh game cannot be started.
+        assert!(!page.start(true).fresh);
+        page.fresh_available = true;
+        let fresh = page.start(true);
+        assert!(fresh.fresh && fresh.test_display);
+        assert_eq!(fresh.config, Some(PathBuf::from("/home/p/a/xemu.toml")));
+    }
+
+    #[test]
+    fn the_look_answers_on_its_own_thread_and_keeps_the_players_choices() {
+        let chosen = PathBuf::from("/home/p/b/xemu.toml");
+        let mut page = XemuStandalone::look(
+            "/g/a.iso".into(),
+            Some(chosen.clone()),
+            || Ok((vec![install("a", true), install("b", true)], true)),
+            || {},
+        );
+        page.fresh = true;
+        // Until it answers nothing can start, and the earlier choice is not lost.
+        assert!(!page.may_start());
+        assert_eq!(page.chosen_config(), Some(chosen));
+        waited(&mut page);
+        assert!(page.fresh, "a fresh game stays chosen");
+        assert_eq!(page.install, Some(1), "the earlier installation is kept");
+        assert!(page.may_start());
+    }
+
+    #[test]
+    fn check_again_looks_again_and_keeps_the_players_choices() {
+        let mut page = XemuStandalone::new(
+            "/g/a.iso".into(),
+            vec![install("a", true), install("b", true)],
+        );
+        page.fresh_available = true;
+        page.choose(1);
+        page.fresh = true;
+        let mut again = page.looked_again(
+            || Ok((vec![install("a", true), install("b", true)], true)),
+            || {},
+        );
+        assert!(again.looking.is_some(), "a new look is running");
+        assert!(again.fresh);
+        assert_eq!(
+            again.chosen_config(),
+            Some(PathBuf::from("/home/p/b/xemu.toml"))
+        );
+        assert!(!again.may_start(), "nothing starts until it has answered");
+        waited(&mut again);
+        assert_eq!(again.install, Some(1));
+        assert!(again.fresh && again.may_start());
+    }
+
+    #[test]
+    fn a_failed_look_says_why_and_starts_nothing() {
+        let mut page = XemuStandalone::look(
+            "/g/a.iso".into(),
+            None,
+            || Err("EmuWiz could not work out where xemu keeps its settings".into()),
+            || {},
+        );
+        waited(&mut page);
+        assert!(
+            page.problem
+                .as_deref()
+                .is_some_and(|p| p.contains("settings"))
+        );
+        assert!(!page.any_usable());
+        assert!(!page.may_start());
+    }
+
+    #[test]
+    fn a_choice_that_is_gone_after_the_look_is_not_kept() {
+        let mut page = XemuStandalone::look(
+            "/g/a.iso".into(),
+            Some(PathBuf::from("/home/p/gone/xemu.toml")),
+            || Ok((vec![install("a", true), install("b", true)], true)),
+            || {},
+        );
+        waited(&mut page);
+        assert_eq!(
+            page.install, None,
+            "two usable ones and the old choice is gone"
+        );
+    }
+
+    #[test]
+    fn a_discovery_becomes_installations_with_their_reasons() {
+        let usable = XemuProfile {
+            profile_id: "p1".into(),
+            installation_type: XemuInstallationType::FlatpakUser,
+            scope: XemuProfileScope::User,
+            configuration_path: "/home/p/.var/app/app.xemu.xemu".into(),
+            config_path: "/home/p/.var/app/app.xemu.xemu/xemu.toml".into(),
+            provenance: "test",
+            eligible: true,
+            blockers: Vec::new(),
+            executable_candidates: Vec::new(),
+        };
+        let mut broken = usable.clone();
+        broken.profile_id = "p2".into();
+        broken.installation_type = XemuInstallationType::Native;
+        broken.eligible = false;
+        let found = XemuProfileDiscovery {
+            profiles: vec![usable, broken],
+            warnings: Vec::new(),
+            complete: true,
+        };
+        let installs = installs_from(&found);
+        assert_eq!(installs.len(), 2);
+        assert_eq!(installs[0].label, "xemu (Flatpak)");
+        assert!(installs[0].usable && installs[0].why_not.is_empty());
+        assert_eq!(installs[1].label, "xemu on this computer");
+        assert!(!installs[1].usable);
+        assert_eq!(installs[1].why_not, "its settings cannot be used");
+    }
+}

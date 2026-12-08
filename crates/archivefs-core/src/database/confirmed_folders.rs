@@ -84,6 +84,7 @@ impl Database {
              FROM archives a JOIN source_folders s ON s.id = a.source_folder_id \
              LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1 \
              WHERE (?2 OR a.last_verified_missing_at IS NULL) \
+             AND a.archive_kind <> 'installed_game' \
              AND (?1 IS NULL OR substr(a.absolute_path_cached, 1, length(?1)) = ?1) \
              ORDER BY a.id";
         let mut statement = self

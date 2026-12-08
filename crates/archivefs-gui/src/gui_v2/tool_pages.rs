@@ -8,6 +8,7 @@ use super::routes::ToolPage;
 
 mod arcade_shelf;
 mod openrct2;
+mod rpcs3_installed;
 mod vita3k_titles;
 
 #[derive(Default)]
@@ -33,6 +34,7 @@ pub(super) struct ToolPagesState {
     pub cheat_extras: super::cheat_extras_page::CheatExtrasState,
     pub arcade_shelf: arcade_shelf::State,
     pub vita3k_titles: vita3k_titles::State,
+    pub rpcs3_installed: rpcs3_installed::State,
     pub openrct2: openrct2::State,
     #[cfg(target_os = "linux")]
     pub relocation: super::relocation_page::State,
@@ -60,6 +62,7 @@ impl ToolPagesState {
             cheat_extras: Default::default(),
             arcade_shelf: Default::default(),
             vita3k_titles: Default::default(),
+            rpcs3_installed: Default::default(),
             openrct2: Default::default(),
             #[cfg(target_os = "linux")]
             relocation: Default::default(),
@@ -161,6 +164,7 @@ impl App {
             ToolPage::LibraryViews => self.library_views_page(ui),
             ToolPage::ArcadeShelf => self.arcade_shelf_page(ui),
             ToolPage::Vita3kTitles => self.vita3k_titles_page(ui),
+            ToolPage::Rpcs3Installed => self.rpcs3_installed_page(ui),
             ToolPage::FolderCheck => self.folder_check_page(ui),
             ToolPage::Relocation => {
                 #[cfg(target_os = "linux")]
