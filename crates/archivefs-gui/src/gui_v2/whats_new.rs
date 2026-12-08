@@ -147,9 +147,14 @@ pub(super) fn home_card(ui: &mut egui::Ui) -> bool {
 
 /// The page. Returns the route of the card button that was pressed.
 pub(super) fn show(ui: &mut egui::Ui) -> Option<Route> {
+    grid(ui, "whats-new-cards", &cards())
+}
+
+/// Large cards in a grid, each with an icon, one sentence and a button.
+/// Returns the route of the button pressed. Shared by pages made of cards.
+pub(super) fn grid(ui: &mut egui::Ui, id: &str, cards: &[Card]) -> Option<Route> {
     let mut open = None;
-    let cards = cards();
-    page_kit::card_grid(ui, "whats-new-cards", 380.0, cards.len(), |ui, index| {
+    page_kit::card_grid(ui, id, 380.0, cards.len(), |ui, index| {
         let item = &cards[index];
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());

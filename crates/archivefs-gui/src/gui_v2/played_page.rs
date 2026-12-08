@@ -17,7 +17,7 @@ use eframe::egui::{self, RichText};
 use super::media_sources::Kind;
 use super::nav_groups::{NavIcon, paint_icon};
 use super::routes::{Route, Section, ToolPage};
-use super::save_continuity_page::{ShownSession, ran_for, when};
+use super::save_continuity_page::{ShownSession, ran_for};
 use crate::ui::components::{self as widgets};
 use crate::ui::page_kit::{self, Chip};
 use archivefs_core::save_continuity::session::SessionState;
@@ -67,12 +67,43 @@ pub(super) fn display_name(session: &ShownSession, library_title: Option<&str>) 
         .unwrap_or_else(|| session.record.game.title.clone())
 }
 
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// "8 Dec 2026, 13:22" from broken-down local time parts.
+pub(super) fn clock_words(year: i32, month0: usize, day: u32, hour: u32, minute: u32) -> String {
+    let month = MONTHS.get(month0).copied().unwrap_or("?");
+    format!("{day} {month} {year}, {hour:02}:{minute:02}")
+}
+
+/// When, in the person's own timezone (the system's, with its daylight saving
+/// rules). Falls back to UTC, labelled, only if the system cannot say.
+pub(super) fn when_local(unix: i64) -> String {
+    let clock = unix as libc::time_t;
+    // SAFETY: `localtime_r` writes only into the `tm` it is given.
+    let local = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        (!libc::localtime_r(&clock, &mut tm).is_null()).then_some(tm)
+    };
+    match local {
+        Some(tm) => clock_words(
+            tm.tm_year + 1900,
+            tm.tm_mon as usize,
+            tm.tm_mday as u32,
+            tm.tm_hour as u32,
+            tm.tm_min as u32,
+        ),
+        None => super::save_continuity_page::when(unix),
+    }
+}
+
 fn played_words(session: &ShownSession) -> String {
     let at = session
         .record
         .started_unix
         .unwrap_or(session.record.requested_unix);
-    let mut words = when(at);
+    let mut words = when_local(at);
     if let Some(ran) = ran_for(&session.record) {
         words.push_str(&format!(" · played for {ran}"));
     } else if session.record.state == SessionState::Started {
@@ -298,6 +329,13 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn dates_read_as_day_month_year_and_a_24_hour_clock() {
+        assert_eq!(clock_words(2026, 11, 8, 13, 5), "8 Dec 2026, 13:05");
+        assert_eq!(clock_words(2026, 0, 31, 0, 0), "31 Jan 2026, 00:00");
+        assert!(!when_local(1_765_200_000).contains("UTC"));
     }
 
     #[test]
