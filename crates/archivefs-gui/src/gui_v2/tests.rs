@@ -2969,11 +2969,7 @@ fn gui_v2_check_games_is_native_and_marks_arcade_ready() {
     app.library = Arc::new(Library::new(vec![archive(1, "Pac-Man", Some("Arcade"))]));
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
-    assert!(
-        strings
-            .iter()
-            .any(|value| value.contains("Identify Games"))
-    );
+    assert!(strings.iter().any(|value| value.contains("Identify Games")));
     // No MAME catalogue is registered in this fixture, so the page must not
     // claim the arcade verification data is ready; it says what to set up.
     assert!(
@@ -4843,12 +4839,10 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     frame(&context, &mut app, [1280.0, 820.0]);
     input_frame(&mut app, vec![key(egui::Key::End)]);
     assert!(
-        position(
-            &frame(&context, &mut app, [1024.0, 600.0]),
-            "System 099"
-        )
-        .unwrap()
-        .y < 580.0
+        position(&frame(&context, &mut app, [1024.0, 600.0]), "System 099")
+            .unwrap()
+            .y
+            < 580.0
     );
 }
 
