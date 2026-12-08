@@ -43,6 +43,10 @@ pub(super) const SELECT_FOR_ARTWORK_NAME: &str = "Select for artwork (up to 25 g
 /// Shown while the artwork picker is open, so its purpose never depends on hover.
 /// Below this height the page keeps its rows for the games.
 const SHORT_WINDOW: f32 = 640.0;
+/// Below this height the view choices (All Games, One per Game, Options,
+/// Counts by system) are one "View" menu instead of a row of buttons, so the
+/// cover grid keeps the screen at large scale (1080p at 150% is 720 points).
+const VIEW_MENU_BELOW: f32 = 800.0;
 pub(super) const ARTWORK_PICKER_PURPOSE: &str = "Artwork selection: pick up to 25 games, then \
      Enrich metadata looks up their artwork and details on ScreenScraper. Separate from \
      Selected games.";
@@ -467,7 +471,7 @@ impl App {
         let page_width = ui.available_width() - theme::SPACE_MD;
 
         let sort_in_toolbar = self.browse_play_toolbar(ui);
-        let short = ui.ctx().screen_rect().height() < SHORT_WINDOW;
+        let short = ui.ctx().screen_rect().height() < VIEW_MENU_BELOW;
         self.browse_play_scope_bar(ui, !short);
         // A short window has no room for another row: the same choices are in a
         // menu beside the systems.
