@@ -176,7 +176,8 @@ pub(super) fn quick_actions_section(ui: &mut egui::Ui) -> Option<QuickTarget> {
     .default_open(true)
     .show(ui, |ui| {
         ui.add_space(4.0);
-        chosen = button_grid(ui, ui.available_width(), true);
+        // Leave room for the page's scroll bar so the last column is not cut off.
+        chosen = button_grid(ui, ui.available_width() - 20.0, true);
     });
     chosen
 }
@@ -221,7 +222,7 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
 pub(super) fn quick_actions_menu(ui: &mut egui::Ui) -> Option<QuickTarget> {
     let mut chosen = None;
     let width = (ui.ctx().content_rect().width() - 96.0).clamp(220.0, 960.0);
-    let button = egui::Button::new(egui::RichText::new("Quick actions  \u{25BE}").size(18.0))
+    let button = egui::Button::new(egui::RichText::new("Quick actions").size(18.0))
         .fill(palette::PRIMARY_ACTION)
         .corner_radius(10)
         .min_size(egui::vec2(170.0, 44.0));

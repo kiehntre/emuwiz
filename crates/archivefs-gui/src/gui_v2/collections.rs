@@ -727,12 +727,18 @@ impl App {
     }
 
     /// Which games the page lists, and the tools for that collection.
-    pub(super) fn browse_play_scope_bar(&mut self, ui: &mut egui::Ui) {
+    /// `with_view` puts the View choices (All Games, One per Game, ...) on this
+    /// row, so the grid keeps a line of height.
+    pub(super) fn browse_play_scope_bar(&mut self, ui: &mut egui::Ui, with_view: bool) {
         self.collection_message(ui);
         self.collection_journal_note(ui);
         if !self.collections.ready() {
+            if with_view {
+                self.one_per_game_bar(ui);
+            }
             return;
         }
+        let view_before = self.one_per_game.view;
         let mut chosen = None;
         let mut dialog = None;
         let scope = self.collections.scope;
@@ -826,7 +832,12 @@ impl App {
                 self.collections.sort = sort;
                 self.preferences_dirty = Some(std::time::Instant::now());
             }
+            if with_view {
+                ui.separator();
+                self.one_per_game_controls(ui);
+            }
         });
+        self.one_per_game_view_changed(view_before);
         if let Some(scope) = chosen {
             self.choose_scope(scope);
         }

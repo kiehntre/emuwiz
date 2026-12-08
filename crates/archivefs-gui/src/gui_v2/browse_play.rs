@@ -85,11 +85,11 @@ pub(super) fn artwork_label_for(
 const PLATFORM_ICON_SIZE: f32 = 22.0;
 /// Largest systems shown as chips; the rest live in the dropdown.
 const TOP_SYSTEMS: usize = 7;
-const CARD_WIDTH: f32 = 176.0;
-const CARD_MAX_WIDTH: f32 = 230.0;
+const CARD_WIDTH: f32 = 220.0;
+const CARD_MAX_WIDTH: f32 = 300.0;
 const CARD_PAD: f32 = 8.0;
-const COVER_HEIGHT: f32 = 150.0;
-const CARD_HEIGHT: f32 = 246.0;
+const COVER_HEIGHT: f32 = 196.0;
+const CARD_HEIGHT: f32 = 292.0;
 const LIST_ROW_HEIGHT: f32 = 84.0;
 const LIST_COVER_SIZE: egui::Vec2 = egui::vec2(52.0, 68.0);
 const SELECTED_COVER_SIZE: egui::Vec2 = egui::vec2(150.0, 196.0);
@@ -467,12 +467,11 @@ impl App {
         let page_width = ui.available_width() - theme::SPACE_MD;
 
         let sort_in_toolbar = self.browse_play_toolbar(ui);
-        self.browse_play_scope_bar(ui);
+        let short = ui.ctx().screen_rect().height() < SHORT_WINDOW;
+        self.browse_play_scope_bar(ui, !short);
         // A short window has no room for another row: the same choices are in a
         // menu beside the systems.
-        let short = ui.ctx().screen_rect().height() < SHORT_WINDOW;
         if !short {
-            self.one_per_game_bar(ui);
             self.missing_games_bar(ui, &library);
         }
         self.edition_notices_bar(ui);

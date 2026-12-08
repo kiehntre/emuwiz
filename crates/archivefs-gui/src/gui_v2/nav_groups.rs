@@ -424,7 +424,7 @@ impl NavState {
 const ICON_SIDE: f32 = 24.0;
 /// The pin-star strip at the right of a row (inside the sidebar, outside the
 /// row's own click area).
-const STAR_WIDTH: f32 = 40.0;
+const STAR_WIDTH: f32 = 28.0;
 const GROUP_LABEL_SIZE: f32 = 14.0;
 
 /// The sidebar row for the page being shown (focus, controller shell).

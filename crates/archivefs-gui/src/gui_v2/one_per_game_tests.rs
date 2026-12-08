@@ -6,7 +6,8 @@ use archivefs_core::catalogue_health::{FolderFinding, FolderState};
 use archivefs_core::dat::model::DatGameEntry;
 use archivefs_core::editions::Catalogue;
 
-const SIZE: [f32; 2] = [1280.0, 800.0];
+// Tall enough for the Library grid (larger cover cards) and the counts window.
+const SIZE: [f32; 2] = [1280.0, 1200.0];
 const EUROPE: &str = "Zed (Europe)";
 const USA: &str = "Zed (USA)";
 const JAPAN: &str = "Biozed (Japan) (Ja)";
