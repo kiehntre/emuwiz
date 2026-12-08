@@ -206,7 +206,9 @@ impl App {
         }
         let first_run = self.loaded && self.library.games.is_empty();
         let compact = crate::ui::components::blue_compact(ui);
-        crate::ui::page_kit::page_header(
+        let mut chosen = None;
+        let room = super::quick_actions::home_has_room(ui);
+        crate::ui::page_kit::page_header_with(
             ui,
             if first_run {
                 FIRST_RUN_TITLE
@@ -214,13 +216,19 @@ impl App {
                 WELCOME_TITLE
             },
             WELCOME_PURPOSE,
-            None,
+            |ui| {
+                if !room {
+                    chosen = super::quick_actions::quick_actions_menu(ui);
+                }
+            },
         );
-        ui.add_space(if compact { 8.0 } else { 14.0 });
-        if let Some(route) = super::quick_actions::quick_action_panel(ui) {
+        if room {
+            chosen = super::quick_actions::quick_actions_section(ui);
+            ui.add_space(14.0);
+        }
+        if let Some(route) = chosen {
             self.go(route);
         }
-        ui.add_space(if compact { 8.0 } else { 14.0 });
         self.folder_check_cards(ui);
         let width = ui.available_width();
         let right = if width >= 1500.0 {
@@ -238,6 +246,7 @@ impl App {
                     |ui| {
                         ui.set_width(left);
                         self.home_welcome_panel(ui, false);
+                        self.home_whats_new(ui);
                         self.home_tiles(ui);
                         self.home_collection(ui);
                     },
@@ -257,6 +266,7 @@ impl App {
             });
         } else {
             self.home_welcome_panel(ui, compact);
+            self.home_whats_new(ui);
             self.home_tiles(ui);
             if compact {
                 self.home_setup_strip(ui);
@@ -418,6 +428,13 @@ impl App {
         }
         if let Some(section) = chosen {
             self.go(Route::Section(section));
+        }
+    }
+
+    /// The prominent "what's new" card: opens the page of new features.
+    fn home_whats_new(&mut self, ui: &mut egui::Ui) {
+        if super::whats_new::home_card(ui) {
+            self.go(Route::Tool(super::routes::ToolPage::WhatsNew));
         }
     }
 

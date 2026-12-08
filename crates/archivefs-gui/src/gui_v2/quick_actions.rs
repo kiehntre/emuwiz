@@ -13,6 +13,12 @@ use super::simple_shell::palette;
 const BUTTON_MIN_WIDTH: f32 = 250.0;
 const BUTTON_HEIGHT: f32 = 64.0;
 const GAP: f32 = 12.0;
+/// Window height (points) from which Home shows the open section: 1080p at
+/// 100% scale. Below that the title-row menu is used.
+const HOME_OPEN_HEIGHT: f32 = 1000.0;
+const ROW_BUTTON_HEIGHT: f32 = 46.0;
+/// The one-row variant needs this much width per button.
+const ROW_BUTTON_MIN_WIDTH: f32 = 168.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum QuickAction {
@@ -128,38 +134,119 @@ impl QuickAction {
     }
 }
 
-/// Draws the panel and returns the route the person chose.
-pub(super) fn quick_action_panel(ui: &mut egui::Ui) -> Option<Route> {
+/// Lays the ten buttons out in `width`, as many columns as fit, and returns
+/// the route chosen. `full` is the large Home style with a hint line.
+fn button_grid(ui: &mut egui::Ui, width: f32, full: bool) -> Option<Route> {
     let mut chosen = None;
-    ui.label(
-        egui::RichText::new("Quick actions")
-            .size(22.0)
-            .strong()
-            .color(palette::PRIMARY_TEXT),
-    );
-    ui.add_space(8.0);
-    let width = ui.available_width();
-    let columns = (((width + GAP) / (BUTTON_MIN_WIDTH + GAP)).floor() as usize).clamp(1, 5);
-    let button_width = (width - GAP * (columns as f32 - 1.0)) / columns as f32;
+    let (min_width, gap, max_columns) = if full {
+        (BUTTON_MIN_WIDTH, GAP, 5)
+    } else {
+        (ROW_BUTTON_MIN_WIDTH, 8.0, QUICK_ACTIONS.len())
+    };
+    let columns = (((width + gap) / (min_width + gap)).floor() as usize).clamp(1, max_columns);
+    let button_width = (width - gap * (columns as f32 - 1.0)) / columns as f32;
     for row in QUICK_ACTIONS.chunks(columns) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
+            ui.spacing_mut().item_spacing.x = gap;
             for action in row {
-                if let Some(route) = quick_button(ui, *action, button_width) {
+                if let Some(route) = quick_button(ui, *action, button_width, !full) {
                     chosen = Some(route);
                 }
             }
         });
-        ui.add_space(GAP - 4.0);
+        ui.add_space(gap - 4.0);
     }
     chosen
 }
 
-fn quick_button(ui: &mut egui::Ui, action: QuickAction, width: f32) -> Option<Route> {
+/// Home's open "Quick actions" section (large buttons with a hint line),
+/// collapsible, wrapping to fewer columns at large scale. Returns the route
+/// chosen. Windows without room use [`quick_actions_menu`] on the title row.
+pub(super) fn quick_actions_section(ui: &mut egui::Ui) -> Option<Route> {
+    let mut chosen = None;
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Quick actions")
+            .size(22.0)
+            .strong()
+            .color(palette::PRIMARY_TEXT),
+    )
+    .id_salt("v2_quick_actions_home")
+    .default_open(true)
+    .show(ui, |ui| {
+        ui.add_space(4.0);
+        chosen = button_grid(ui, ui.available_width(), true);
+    });
+    chosen
+}
+
+/// Whether Home has the height for the open section beside its own content
+/// (1080p at 100% scale does).
+pub(super) fn home_has_room(ui: &egui::Ui) -> bool {
+    ui.ctx().content_rect().height() >= HOME_OPEN_HEIGHT && !crate::ui::components::blue_compact(ui)
+}
+
+/// The Library's title-row actions: Rescan Library, Add New Folder and
+/// Identify Games as visible labelled buttons, then the menu with all ten.
+/// Draws left to right and wraps with the title when the row is narrow.
+pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<Route> {
+    let mut chosen = None;
+    // A compact window (the narrow rail layout, very large scale) has no
+    // height to spare for wrapped buttons: the menu alone carries all ten.
+    let visible: &[QuickAction] = if crate::ui::components::blue_compact(ui) {
+        &[]
+    } else {
+        &[
+            QuickAction::RescanLibrary,
+            QuickAction::AddFolder,
+            QuickAction::Identify,
+        ]
+    };
+    for &action in visible {
+        let label_width =
+            super::title_fit::text_width(ui, action.label(), &egui::FontId::proportional(16.0));
+        if let Some(route) = quick_button(ui, action, label_width + 64.0, true) {
+            chosen = Some(route);
+        }
+    }
+    if let Some(route) = quick_actions_menu(ui) {
+        chosen = Some(route);
+    }
+    chosen
+}
+
+/// A "Quick actions" menu button for a title row: costs no height, works at
+/// every scale. The popup is the same wrapped grid of ten buttons.
+pub(super) fn quick_actions_menu(ui: &mut egui::Ui) -> Option<Route> {
+    let mut chosen = None;
+    let width = (ui.ctx().content_rect().width() - 96.0).clamp(220.0, 960.0);
+    let button = egui::Button::new(egui::RichText::new("Quick actions  \u{25BE}").size(18.0))
+        .fill(palette::PRIMARY_ACTION)
+        .corner_radius(10)
+        .min_size(egui::vec2(170.0, 44.0));
+    egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+        ui.set_width(width);
+        chosen = button_grid(ui, width, false);
+    });
+    chosen
+}
+
+fn quick_button(
+    ui: &mut egui::Ui,
+    action: QuickAction,
+    width: f32,
+    compact: bool,
+) -> Option<Route> {
     let target = action.target();
     let enabled = matches!(target, QuickTarget::Route(_));
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(width, BUTTON_HEIGHT),
+        egui::vec2(
+            width,
+            if compact {
+                ROW_BUTTON_HEIGHT
+            } else {
+                BUTTON_HEIGHT
+            },
+        ),
         if enabled {
             egui::Sense::click()
         } else {
@@ -201,34 +288,48 @@ fn quick_button(ui: &mut egui::Ui, action: QuickAction, width: f32) -> Option<Ro
             painter,
             action.icon(),
             egui::Rect::from_center_size(
-                egui::pos2(rect.left() + 32.0, rect.center().y),
+                egui::pos2(
+                    rect.left() + if compact { 24.0 } else { 32.0 },
+                    rect.center().y,
+                ),
                 egui::vec2(28.0, 28.0),
             ),
             if enabled { palette::ACCENT } else { colour },
         );
-        let text_x = rect.left() + 62.0;
-        let room = rect.right() - text_x - 8.0;
-        let title = painter.layout(
-            action.label().to_owned(),
-            egui::FontId::proportional(18.0),
-            colour,
-            room,
-        );
-        let hint = painter.layout(
-            action.hint().to_owned(),
-            egui::FontId::proportional(13.0),
-            palette::SECONDARY_TEXT,
-            room,
-        );
-        let total = title.size().y + hint.size().y + 2.0;
-        let top = rect.center().y - total / 2.0;
-        let title_height = title.size().y;
-        painter.galley(egui::pos2(text_x, top), title, colour);
-        painter.galley(
-            egui::pos2(text_x, top + title_height + 2.0),
-            hint,
-            palette::SECONDARY_TEXT,
-        );
+        if compact {
+            let label = painter.layout(
+                action.label().to_owned(),
+                egui::FontId::proportional(16.0),
+                colour,
+                width - 48.0,
+            );
+            let top = rect.center().y - label.size().y / 2.0;
+            painter.galley(egui::pos2(rect.left() + 42.0, top), label, colour);
+        } else {
+            let text_x = rect.left() + 62.0;
+            let room = rect.right() - text_x - 8.0;
+            let title = painter.layout(
+                action.label().to_owned(),
+                egui::FontId::proportional(18.0),
+                colour,
+                room,
+            );
+            let hint = painter.layout(
+                action.hint().to_owned(),
+                egui::FontId::proportional(13.0),
+                palette::SECONDARY_TEXT,
+                room,
+            );
+            let total = title.size().y + hint.size().y + 2.0;
+            let top = rect.center().y - total / 2.0;
+            let title_height = title.size().y;
+            painter.galley(egui::pos2(text_x, top), title, colour);
+            painter.galley(
+                egui::pos2(text_x, top + title_height + 2.0),
+                hint,
+                palette::SECONDARY_TEXT,
+            );
+        }
     }
     crate::ui::theme::paint_focus_ring(ui, &response, rect, 12.0);
     let clicked = response.clicked();

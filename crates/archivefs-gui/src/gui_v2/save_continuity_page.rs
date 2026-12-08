@@ -62,11 +62,16 @@ pub(super) struct State {
     /// The save-continuity folder. `None` keeps the page inert (tests).
     root: Option<PathBuf>,
     loading: Option<Receiver<Loaded>>,
-    loaded: Option<Loaded>,
+    pub(super) loaded: Option<Loaded>,
     error: Option<String>,
 }
 
 impl State {
+    /// There is no folder to read (tests, or no profile).
+    pub(super) fn is_inert(&self) -> bool {
+        self.root.is_none()
+    }
+
     pub(super) fn live() -> Self {
         Self {
             root: archivefs_core::save_continuity::default_root().ok(),
@@ -82,7 +87,7 @@ impl State {
         }
     }
 
-    fn reload(&mut self, context: &egui::Context) {
+    pub(super) fn reload(&mut self, context: &egui::Context) {
         let Some(root) = self.root.clone() else {
             return;
         };
@@ -102,7 +107,7 @@ impl State {
         }
     }
 
-    fn poll(&mut self, context: &egui::Context) {
+    pub(super) fn poll(&mut self, context: &egui::Context) {
         if let Some(receiver) = &self.loading {
             match receiver.try_recv() {
                 Ok(loaded) => {
@@ -174,7 +179,7 @@ fn emulator_words(record: &SessionRecord) -> String {
     }
 }
 
-fn when(unix: i64) -> String {
+pub(super) fn when(unix: i64) -> String {
     super::save_snapshots::format_unix_seconds(unix.max(0) as u64)
 }
 

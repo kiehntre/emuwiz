@@ -9,7 +9,9 @@ use std::collections::BTreeSet;
 use eframe::egui;
 
 use super::routes::{Route, Section, ToolPage};
-use super::simple_shell::{NAV_TARGET_HEIGHT, palette};
+use super::simple_shell::{
+    NAV_LABEL_SIZE, NAV_TARGET_HEIGHT, nav_metrics, palette, show_reveal_scroll,
+};
 
 /// The groups, in sidebar order. `Pinned` is built from the saved pins and is
 /// shown first, only when something is pinned.
@@ -87,6 +89,8 @@ pub(super) enum NavTarget {
     Route(Route),
     Tools,
     /// Not wired yet: shown, disabled, with the reason as its tooltip.
+    /// No entry is pending now that every page exists; kept for the next one.
+    #[allow(dead_code)]
     Pending(&'static str),
 }
 
@@ -101,6 +105,17 @@ pub(super) struct NavEntry {
 }
 
 impl NavEntry {
+    #[cfg(test)]
+    pub fn label(&self) -> &'static str {
+        self.label
+    }
+
+    /// The sidebar row of this entry in its own group (tests).
+    #[cfg(test)]
+    pub fn row_id(&self) -> egui::Id {
+        row_id(self.group, self.id)
+    }
+
     pub fn route(&self) -> Option<Route> {
         match (self.target)() {
             NavTarget::Route(route) => Some(route),
@@ -132,7 +147,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "What changed, with a direct link to each new feature.",
         group: NavGroup::Home,
         icon: NavIcon::Bell,
-        target: || NavTarget::Pending("The What's New page arrives with this redesign."),
+        target: route!(Route::Tool(ToolPage::WhatsNew)),
     },
     NavEntry {
         id: "recently-played",
@@ -140,7 +155,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Your latest play sessions and save history.",
         group: NavGroup::Home,
         icon: NavIcon::Clock,
-        target: route!(Route::Tool(ToolPage::SaveContinuity)),
+        target: route!(Route::Tool(ToolPage::RecentlyPlayed)),
     },
     // ---- Your collection
     NavEntry {
@@ -230,7 +245,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Saves, save states and the Save Editor.",
         group: NavGroup::PlayCustomise,
         icon: NavIcon::Disk,
-        target: route!(Route::Section(Section::SavesStates)),
+        target: route!(Route::Section(Section::Saves)),
     },
     NavEntry {
         id: "memory-cards",
@@ -374,8 +389,26 @@ impl NavState {
 }
 
 const ICON_SIDE: f32 = 24.0;
-const NAV_LABEL_SIZE: f32 = 19.0;
+/// The pin-star strip at the right of a row (inside the sidebar, outside the
+/// row's own click area).
+const STAR_WIDTH: f32 = 40.0;
 const GROUP_LABEL_SIZE: f32 = 14.0;
+
+/// The sidebar row for the page being shown (focus, controller shell).
+pub(super) fn current_row_id(route: &Route) -> Option<egui::Id> {
+    entry_for(route).map(|entry| row_id(entry.group, entry.id))
+}
+
+/// Where the sidebar column ends, read from last frame's rows. `None`
+/// before the first frame.
+pub(super) fn sidebar_edge(context: &egui::Context) -> Option<f32> {
+    let edge = ENTRIES
+        .iter()
+        .filter_map(|entry| context.read_response(row_id(entry.group, entry.id)))
+        .map(|response| response.rect.right() + STAR_WIDTH)
+        .fold(f32::NEG_INFINITY, f32::max);
+    edge.is_finite().then_some(edge)
+}
 
 fn row_id(group: NavGroup, id: &str) -> egui::Id {
     egui::Id::new(("v2_nav_entry", group.key(), id))
@@ -426,11 +459,24 @@ pub(super) fn show_grouped_sidebar(
     }
     let footer = if rail { 0.0 } else { 40.0 };
     let height = (ui.available_height() - footer).max(NAV_TARGET_HEIGHT);
-    egui::ScrollArea::vertical()
-        .id_salt("v2_nav_groups")
-        .max_height(height)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    let controls: Vec<egui::Id> = ENTRIES
+        .iter()
+        .map(|entry| row_id(entry.group, entry.id))
+        .collect();
+    show_reveal_scroll(
+        ui,
+        "v2_nav_groups",
+        height,
+        &controls,
+        selected.map(|entry| row_id(entry.group, entry.id)),
+        |ui| {
+            #[cfg(test)]
+            {
+                let clip = ui.clip_rect();
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(super::simple_shell::sidebar_list_clip_id(), clip)
+                });
+            }
             ui.spacing_mut().item_spacing.y = 4.0;
             let pinned = state.pinned_entries();
             if !pinned.is_empty() {
@@ -451,7 +497,8 @@ pub(super) fn show_grouped_sidebar(
                     .collect();
                 nav_group(ui, group, &entries, selected, rail, state, &mut chosen);
             }
-        });
+        },
+    );
     if !rail {
         ui.add_space(4.0);
         ui.label(
@@ -548,7 +595,7 @@ fn nav_row(
     let target = (entry.target)();
     let enabled = !matches!(target, NavTarget::Pending(_));
     let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), NAV_TARGET_HEIGHT));
-    let star_width = if rail { 0.0 } else { 40.0 };
+    let star_width = if rail { 0.0 } else { STAR_WIDTH };
     let main = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x - star_width, rect.max.y));
     let response = ui.interact(
         main,
@@ -568,7 +615,9 @@ fn nav_row(
         ui.interact(
             star_rect,
             row_id(group, entry.id).with("pin"),
-            egui::Sense::click(),
+            // Mouse and touch only: a focusable star next to every row would
+            // catch Right (and Tab) from the row before the page content.
+            egui::Sense::CLICK,
         )
     });
     if ui.is_rect_visible(rect) {
@@ -585,10 +634,19 @@ fn nav_row(
         } else {
             palette::SECONDARY_TEXT
         };
+        let full_width = painter
+            .layout_no_wrap(
+                entry.label.to_owned(),
+                egui::FontId::proportional(NAV_LABEL_SIZE),
+                colour,
+            )
+            .size()
+            .x;
+        let (icon_left, text_x, label_size) = nav_metrics(main.width(), full_width);
         let icon_x = if rail {
             rect.center().x
         } else {
-            rect.left() + 24.0
+            rect.left() + icon_left
         };
         let icon_rect = egui::Rect::from_center_size(
             egui::pos2(icon_x, rect.center().y),
@@ -597,10 +655,10 @@ fn nav_row(
         paint_icon(painter, entry.icon, icon_rect, colour);
         if !rail {
             painter.text(
-                egui::pos2(rect.left() + 48.0, rect.center().y),
+                egui::pos2(rect.left() + text_x, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 entry.label,
-                egui::FontId::proportional(NAV_LABEL_SIZE),
+                egui::FontId::proportional(label_size),
                 colour,
             );
             if let Some(star) = &star
