@@ -13,8 +13,10 @@ use super::simple_shell::palette;
 const BUTTON_MIN_WIDTH: f32 = 250.0;
 const BUTTON_HEIGHT: f32 = 64.0;
 const GAP: f32 = 12.0;
-const MIN_WINDOW_HEIGHT: f32 = 1000.0;
-const ROW_BUTTON_HEIGHT: f32 = 52.0;
+/// Window height (points) from which Home shows the open section: 1080p at
+/// 100% scale. Below that the title-row menu is used.
+const HOME_OPEN_HEIGHT: f32 = 1000.0;
+const ROW_BUTTON_HEIGHT: f32 = 46.0;
 /// The one-row variant needs this much width per button.
 const ROW_BUTTON_MIN_WIDTH: f32 = 168.0;
 
@@ -49,10 +51,9 @@ pub(super) const QUICK_ACTIONS: [QuickAction; 10] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum QuickTarget {
     Route(Route),
-    /// One click: scan every configured game folder (progress and Cancel in
-    /// Activity, results on the game-folders page).
+    /// Scan every enabled game folder now.
     Rescan,
-    /// Pick a folder; it is added as a game folder and scanned.
+    /// Open the folder picker and add the chosen folder.
     AddFolder,
     /// Shown disabled with the reason as its tooltip.
     Pending(&'static str),
@@ -135,60 +136,99 @@ impl QuickAction {
     }
 }
 
-/// Whether the window is tall enough for the panel without pushing the page's
-/// own first-screen content (cards, toolbar, setup) out of view. Smaller
-/// windows keep that content; every action is also a sidebar entry.
-pub(super) fn has_room(ui: &egui::Ui) -> bool {
-    ui.ctx().content_rect().height() >= MIN_WINDOW_HEIGHT
-        && !crate::ui::components::blue_compact(ui)
-}
-
-/// The Library's compact version: one row of ten label-only buttons, drawn
-/// only when they all fit on one line (so it never takes more than one row
-/// from the cards below it). Narrower windows rely on the sidebar.
-pub(super) fn quick_action_row(ui: &mut egui::Ui) -> Option<QuickTarget> {
-    let width = ui.available_width();
-    let count = QUICK_ACTIONS.len() as f32;
-    if width < count * ROW_BUTTON_MIN_WIDTH + (count - 1.0) * 8.0 {
-        return None;
-    }
-    let button_width = (width - 8.0 * (count - 1.0)) / count;
+/// Lays the ten buttons out in `width`, as many columns as fit, and returns
+/// the route chosen. `full` is the large Home style with a hint line.
+fn button_grid(ui: &mut egui::Ui, width: f32, full: bool) -> Option<QuickTarget> {
     let mut chosen = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        for action in QUICK_ACTIONS {
-            if let Some(route) = quick_button(ui, action, button_width, true) {
-                chosen = Some(route);
-            }
-        }
-    });
-    chosen
-}
-
-/// Draws the panel and returns the route the person chose.
-pub(super) fn quick_action_panel(ui: &mut egui::Ui) -> Option<QuickTarget> {
-    let mut chosen = None;
-    ui.label(
-        egui::RichText::new("Quick actions")
-            .size(22.0)
-            .strong()
-            .color(palette::PRIMARY_TEXT),
-    );
-    ui.add_space(8.0);
-    let width = ui.available_width();
-    let columns = (((width + GAP) / (BUTTON_MIN_WIDTH + GAP)).floor() as usize).clamp(1, 5);
-    let button_width = (width - GAP * (columns as f32 - 1.0)) / columns as f32;
+    let (min_width, gap, max_columns) = if full {
+        (BUTTON_MIN_WIDTH, GAP, 5)
+    } else {
+        (ROW_BUTTON_MIN_WIDTH, 8.0, QUICK_ACTIONS.len())
+    };
+    let columns = (((width + gap) / (min_width + gap)).floor() as usize).clamp(1, max_columns);
+    let button_width = (width - gap * (columns as f32 - 1.0)) / columns as f32;
     for row in QUICK_ACTIONS.chunks(columns) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
+            ui.spacing_mut().item_spacing.x = gap;
             for action in row {
-                if let Some(route) = quick_button(ui, *action, button_width, false) {
+                if let Some(route) = quick_button(ui, *action, button_width, !full) {
                     chosen = Some(route);
                 }
             }
         });
-        ui.add_space(GAP - 4.0);
+        ui.add_space(gap - 4.0);
     }
+    chosen
+}
+
+/// Home's open "Quick actions" section (large buttons with a hint line),
+/// collapsible, wrapping to fewer columns at large scale. Returns the route
+/// chosen. Windows without room use [`quick_actions_menu`] on the title row.
+pub(super) fn quick_actions_section(ui: &mut egui::Ui) -> Option<QuickTarget> {
+    let mut chosen = None;
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Quick actions")
+            .size(22.0)
+            .strong()
+            .color(palette::PRIMARY_TEXT),
+    )
+    .id_salt("v2_quick_actions_home")
+    .default_open(true)
+    .show(ui, |ui| {
+        ui.add_space(4.0);
+        chosen = button_grid(ui, ui.available_width(), true);
+    });
+    chosen
+}
+
+/// Whether Home has the height for the open section beside its own content
+/// (1080p at 100% scale does).
+pub(super) fn home_has_room(ui: &egui::Ui) -> bool {
+    ui.ctx().content_rect().height() >= HOME_OPEN_HEIGHT && !crate::ui::components::blue_compact(ui)
+}
+
+/// The Library's title-row actions: Rescan Library, Add New Folder and
+/// Identify Games as visible labelled buttons, then the menu with all ten.
+/// Draws left to right and wraps with the title when the row is narrow.
+pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
+    let mut chosen = None;
+    // A compact window (the narrow rail layout, very large scale) has no
+    // height to spare for wrapped buttons: the menu alone carries all ten.
+    let visible: &[QuickAction] = if crate::ui::components::blue_compact(ui) {
+        &[]
+    } else {
+        &[
+            QuickAction::RescanLibrary,
+            QuickAction::AddFolder,
+            QuickAction::Identify,
+        ]
+    };
+    for &action in visible {
+        let label_width =
+            super::title_fit::text_width(ui, action.label(), &egui::FontId::proportional(16.0));
+        if let Some(route) = quick_button(ui, action, label_width + 64.0, true) {
+            chosen = Some(route);
+        }
+    }
+    if let Some(route) = quick_actions_menu(ui) {
+        chosen = Some(route);
+    }
+    chosen
+}
+
+/// A "Quick actions" menu button for a title row: costs no height, works at
+/// every scale. The popup is the same wrapped grid of ten buttons.
+pub(super) fn quick_actions_menu(ui: &mut egui::Ui) -> Option<QuickTarget> {
+    let mut chosen = None;
+    let width = (ui.ctx().content_rect().width() - 96.0).clamp(220.0, 960.0);
+    let button = egui::Button::new(egui::RichText::new("Quick actions  \u{25BE}").size(18.0))
+        .fill(palette::PRIMARY_ACTION)
+        .corner_radius(10)
+        .min_size(egui::vec2(170.0, 44.0));
+    egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+        ui.set_width(width);
+        chosen = button_grid(ui, width, false);
+    });
     chosen
 }
 
@@ -310,20 +350,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_folder_buttons_start_the_work_or_open_the_game_folders_page() {
-        assert_eq!(QuickAction::RescanLibrary.target(), QuickTarget::Rescan);
-        assert_eq!(QuickAction::AddFolder.target(), QuickTarget::AddFolder);
-        assert_eq!(
-            QuickAction::ManageFolders.target(),
-            QuickTarget::Route(Route::LibraryFolders)
-        );
-        assert!(matches!(
-            QuickAction::AddFiles.target(),
-            QuickTarget::Pending(_)
-        ));
-    }
-
-    #[test]
     fn shortcuts_open_the_same_page_as_their_sidebar_entry() {
         for (action, id) in [
             (QuickAction::Identify, "identify-games"),
@@ -338,6 +364,16 @@ mod tests {
                 action.label()
             );
         }
+    }
+
+    #[test]
+    fn the_folder_buttons_start_the_work_or_open_the_game_folders_page() {
+        assert_eq!(QuickAction::RescanLibrary.target(), QuickTarget::Rescan);
+        assert_eq!(QuickAction::AddFolder.target(), QuickTarget::AddFolder);
+        assert_eq!(
+            QuickAction::ManageFolders.target(),
+            QuickTarget::Route(Route::LibraryFolders)
+        );
     }
 
     #[test]

@@ -466,10 +466,6 @@ impl App {
         // view switch never sit flush against the window edge.
         let page_width = ui.available_width() - theme::SPACE_MD;
 
-        // One compact row, and only when it fits on a single line.
-        if let Some(target) = super::quick_actions::quick_action_row(ui) {
-            self.quick_target(target);
-        }
         let sort_in_toolbar = self.browse_play_toolbar(ui);
         self.browse_play_scope_bar(ui);
         // A short window has no room for another row: the same choices are in a
@@ -1398,6 +1394,9 @@ impl App {
             egui::StrokeKind::Inside,
         );
         theme::paint_focus_ring(ui, &response, rect, 16.0);
+        if let Some(platform) = icon_for {
+            self.rename_platform_menu(&response, platform);
+        }
         let mut x = rect.left() + 12.0;
         if let Some(platform) = icon_for {
             let icon_rect = egui::Rect::from_min_size(
@@ -1886,6 +1885,7 @@ impl App {
             let response = response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.game_hover(game));
+            self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
                     "☑"
@@ -2009,6 +2009,7 @@ impl App {
             let response = response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.game_hover(game));
+            self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
                     "☑"

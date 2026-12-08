@@ -725,7 +725,7 @@ impl App {
     /// The running (or just-finished) organisation/rename job, drawn by the one
     /// shared job card. The job lives in Activity, so it is still here when the
     /// person leaves this page and comes back.
-    fn organisation_job_card(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn organisation_job_card(&mut self, ui: &mut egui::Ui) {
         let Some(job) = self
             .canonical_organisation_job
             .as_ref()

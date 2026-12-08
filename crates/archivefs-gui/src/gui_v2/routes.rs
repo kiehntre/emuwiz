@@ -420,7 +420,7 @@ pub(super) fn family_children(family: FeatureFamily) -> Vec<FamilyAction> {
                 "quick-rename",
                 "Quick Rename",
                 "Rename files to their verified catalogue names after a preview.",
-                Route::QuickRename,
+                Route::RenameGames,
                 Easy,
             ),
             action(
@@ -794,10 +794,13 @@ pub(super) enum ToolPage {
     SaveEditor,
     GameRecovery,
     HexWorkshop,
+    WhatsNew,
+    RecentlyPlayed,
+    ModsPatches,
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 31] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -826,6 +829,9 @@ impl ToolPage {
         Self::SaveEditor,
         Self::GameRecovery,
         Self::HexWorkshop,
+        Self::WhatsNew,
+        Self::RecentlyPlayed,
+        Self::ModsPatches,
     ];
 
     pub fn title(self) -> &'static str {
@@ -858,6 +864,9 @@ impl ToolPage {
             Self::SaveEditor => "Save Editor",
             Self::GameRecovery => "Game recovery",
             Self::HexWorkshop => "Hex Workshop",
+            Self::WhatsNew => "What's New",
+            Self::RecentlyPlayed => "Recently Played",
+            Self::ModsPatches => "Mods & Patches",
         }
     }
 
@@ -935,6 +944,15 @@ impl ToolPage {
             Self::HexWorkshop => {
                 "Look at the bytes and checksums of any ROM, save or file, change bytes on a copy, compare two files, and export the changes as a new file or an IPS or BPS patch. The original is only read."
             }
+            Self::RecentlyPlayed => {
+                "The games you played from EmuWiz, newest first, with how long you played and a button to play again. Launches where no emulator started are kept apart."
+            }
+            Self::ModsPatches => {
+                "Patches, translations and other changes to a game, each previewed first and kept with an Undo."
+            }
+            Self::WhatsNew => {
+                "The features added since the last build you installed, each with a button that opens it."
+            }
         }
     }
 
@@ -966,6 +984,8 @@ impl ToolPage {
             Self::MemoryCards | Self::SaveEditor | Self::SaveManager => Section::Saves,
             Self::GameRecovery => Section::Problems,
             Self::HexWorkshop => Section::Mods,
+            Self::WhatsNew | Self::RecentlyPlayed => Section::Home,
+            Self::ModsPatches => Section::Mods,
         }
     }
 
@@ -996,6 +1016,8 @@ impl ToolPage {
             Self::MemoryCards | Self::SaveEditor | Self::SaveManager => "Saves & States",
             Self::GameRecovery => "Health & Recovery",
             Self::HexWorkshop => "Tools",
+            Self::WhatsNew | Self::RecentlyPlayed => "Home",
+            Self::ModsPatches => "Mods & Cheats",
         }
     }
 }
@@ -1014,6 +1036,8 @@ pub(super) enum Route {
     /// verify automatically, finished.
     ReviewIdentity(i64),
     QuickRename,
+    /// The one simplified Rename Games page (every rename shortcut lands here).
+    RenameGames,
     /// The platform-first Check My Games flow for one canonical platform, so
     /// the destination already knows which platform the person came from.
     PlatformCheck(String),
@@ -1049,6 +1073,7 @@ impl Route {
             Self::Game(_) => Section::Games,
             Self::ReviewIdentity(_) => Section::Check,
             Self::QuickRename => Section::Dat,
+            Self::RenameGames => Section::Games,
             Self::PlatformCheck(_) => Section::Check,
             Self::GameCheck(_) => Section::Check,
             Self::LibraryFiles => Section::Problems,
@@ -1095,6 +1120,9 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
             labels.push(game_title.to_string());
         }
         return labels;
+    }
+    if matches!(route, Route::RenameGames) {
+        return vec!["Your Collection".into(), "Rename Games".into()];
     }
     if matches!(route, Route::QuickRename) {
         return vec!["DATs & Verification".into(), "Quick Rename".into()];

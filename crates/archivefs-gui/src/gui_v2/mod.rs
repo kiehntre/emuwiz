@@ -18,6 +18,7 @@ mod browse_play;
 mod card_restore;
 mod cheat_extras_page;
 mod cheat_finder_page;
+mod cheats_centre;
 pub(crate) mod classic_trainers;
 mod collection_reconcile;
 mod collections;
@@ -35,6 +36,7 @@ mod duplicate_undo;
 mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
+mod emulator_centre;
 mod environment;
 mod equivalent_duplicates;
 mod folder_check;
@@ -130,6 +132,7 @@ mod pages;
 mod patch_composition;
 mod patch_package_preview;
 mod platform_aliases_page;
+mod played_page;
 mod problem_actions;
 mod problems;
 mod profile_settings_preview;
@@ -138,6 +141,7 @@ mod psp_iso_analyser;
 mod quarantine_confirm;
 mod quarantine_outcome;
 mod r2_rename;
+mod rename_games;
 mod rename_scope;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
@@ -154,6 +158,7 @@ mod retroarch_journey_tests;
 mod romm_library;
 mod routes;
 mod saturn_manifest;
+mod save_centre_rows;
 mod save_compatibility;
 mod save_continuity_page;
 mod save_manager;
@@ -199,6 +204,8 @@ mod verify_journey_tests;
 pub(crate) mod vice_evidence;
 mod view_history_page;
 mod visual_pages;
+mod mods_patches;
+mod whats_new;
 mod whdload_option_preview;
 mod wiiu_disc;
 mod zip_loose_duplicates;
@@ -482,6 +489,7 @@ pub(super) struct App {
     browse_play: browse_play::BrowsePlayState,
     /// Ctrl/Shift multi-select over the Library list (read-only bulk actions).
     library_selection: library_selection::LibrarySelection,
+    rename_games: rename_games::RenameGamesUi,
     batch_selection: multi_selection::MultiSelection,
     batch_state: crate::screenscraper_batch_enrichment_page::ScreenScraperBatchState,
     batch_open: bool,
@@ -578,6 +586,7 @@ pub(super) struct App {
     native_workflows: Option<Box<native_workflows::NativeWorkflows>>,
     /// Stage B: the cheats card on Game Details.
     game_cheats: game_cheats::GameCheats,
+    cheats_centre: cheats_centre::CheatsCentre,
     environment: Option<environment::EnvironmentSnapshot>,
     environment_job: Option<u64>,
     /// Setup & Doctor's confirmed create actions and Copy summary.
@@ -665,6 +674,7 @@ impl App {
             index_job: None,
             browse_play: Default::default(),
             library_selection: Default::default(),
+            rename_games: Default::default(),
             batch_selection: multi_selection::MultiSelection::with_limit(
                 archivefs_core::screenscraper_enrichment::MAX_EXPLICIT_BATCH_SIZE,
             ),
@@ -744,6 +754,7 @@ impl App {
             finder_leave: None,
             native_workflows: None,
             game_cheats: Default::default(),
+            cheats_centre: Default::default(),
             environment: None,
             environment_job: None,
             setup_actions: Default::default(),
@@ -1742,7 +1753,12 @@ impl App {
                 CanonicalOrganisationJobKind::Rollback => "Undoing game organisation",
                 CanonicalOrganisationJobKind::Rescan => "Finding your game files",
             },
-            Route::Section(Section::Build),
+            // A verified rename's job card reopens Rename Games.
+            if self.canonical_organisation.uses_scope() {
+                Route::RenameGames
+            } else {
+                Route::Section(Section::Build)
+            },
             match kind {
                 // A preview only reads files, so it can stop between files.
                 CanonicalOrganisationJobKind::Preview => activity::CancelPolicy::SafeNow,
@@ -2526,6 +2542,7 @@ impl App {
                                     adopted,
                                     state_names,
                                     name_matches,
+                                    modified,
                                     generation,
                                 } => {
                                     if self.saves_states.job == Some(id) {
@@ -2536,6 +2553,18 @@ impl App {
                                         self.saves_states.inventory = Some(inventory);
                                         self.saves_states.state_names = state_names;
                                         self.saves_states.name_matches = name_matches;
+                                        self.saves_states.modified = modified;
+                                        self.saves_states.row_games = self
+                                            .saves_states
+                                            .inventory
+                                            .as_ref()
+                                            .map(|inventory| {
+                                                save_centre_rows::confirmed_games(
+                                                    &inventory.records,
+                                                    &self.library.games,
+                                                )
+                                            })
+                                            .unwrap_or_default();
                                         self.saves_states.cheat_failures = cheat_failures;
                                         self.saves_states.tracking.offers = adoption_offers;
                                         self.saves_states.tracking.adopted = adopted;

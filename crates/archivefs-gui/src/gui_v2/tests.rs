@@ -103,6 +103,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         filter: Filter::default(),
         collections: Default::default(),
         game_rename: Default::default(),
+        rename_games: Default::default(),
         one_per_game: Default::default(),
         filter_generation: 0,
         filter_inflight: false,
@@ -193,6 +194,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         finder_leave: None,
         native_workflows: None,
         game_cheats: Default::default(),
+        cheats_centre: Default::default(),
         environment: None,
         environment_job: None,
         setup_actions: Default::default(),
@@ -452,6 +454,26 @@ fn gui_v2_quick_rename_is_a_native_dat_child_route() {
         );
     }
     assert!(!strings.iter().any(|value| value == "Organisation mode"));
+}
+
+#[test]
+fn gui_v2_rename_games_has_its_own_title_and_no_generic_games_header() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.router.current = Route::RenameGames;
+    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings.iter().any(|value| value == "Rename Games"),
+        "{strings:?}"
+    );
+    // The shared section header ("Games" and its tip) would repeat the title.
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains("The full catalogue list")),
+        "{strings:?}"
+    );
 }
 
 #[test]
@@ -1982,6 +2004,11 @@ fn gui_v2_organisation_each_target_card_routes_to_its_own_destination() {
                 },
                 |context| app.show(context),
             );
+        }
+        if title == "Rename verified games" {
+            // Renaming has its own page now, not a view of Organise & Export.
+            assert_eq!(app.router.current, Route::RenameGames, "{title}");
+            continue;
         }
         assert_eq!(
             app.router.current,
@@ -13268,5 +13295,19 @@ fn museum_card_buttons_are_on_screen_at_1280x720() {
             bounds.iter().any(|rect| rect.max.y <= 720.0),
             "{wanted} is not on screen at 1280x720: {seen:?}"
         );
+    }
+}
+
+#[test]
+fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
+    for size in [[1920.0, 1080.0], [1024.0, 768.0], [620.0, 480.0]] {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let context = egui::Context::default();
+            context.set_zoom_factor(scale);
+            let mut app = fixture(&context);
+            app.router.current = Route::Section(Section::CheatsMods);
+            frame(&context, &mut app, size);
+            frame(&context, &mut app, size);
+        }
     }
 }
