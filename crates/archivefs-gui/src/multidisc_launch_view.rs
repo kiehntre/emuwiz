@@ -6,7 +6,7 @@
 use archivefs_core::launch::multidisc_launch::{
     MultiDiscLaunch, MultiDiscPlaylist, plan_multidisc_launch,
 };
-use archivefs_core::launch::{LaunchCandidate, LaunchTarget, project_media_set_for_launch};
+use archivefs_core::launch::{LaunchCandidate, project_media_set_for_launch};
 use archivefs_core::media_set::{MediaFamily, MediaRole, MediaSet, MediaSetState, OrdinalUnit};
 use eframe::egui;
 use std::collections::BTreeMap;
@@ -17,9 +17,151 @@ use std::sync::Arc;
 /// Catalogue size and modification time (seconds) of each disc, as last scanned.
 pub(crate) type CatalogueFingerprints = BTreeMap<PathBuf, (Option<u64>, Option<i64>)>;
 
+/// Which loaded snapshot a cached answer was worked out from: its generation
+/// and the snapshot itself. A reload keeps showing the previous snapshot
+/// under the new generation until it finishes, so the generation alone would
+/// keep the old sets for the new library.
+type LibrarySetsKey = (u64, usize);
+
 thread_local! {
-    static LIBRARY_SETS: std::cell::RefCell<Option<(u64, Arc<Vec<MediaSet>>)>> =
+    static LIBRARY_SETS: std::cell::RefCell<Option<(LibrarySetsKey, Arc<Vec<MediaSet>>)>> =
         const { std::cell::RefCell::new(None) };
+    /// What Blue's own loaded library knows about multi-disc games, for a
+    /// launch asked for while no library snapshot is loaded.
+    static BLUE_LIBRARY_MEDIA: std::cell::RefCell<Option<Arc<LibraryMedia>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Counts what Blue has handed over, so a remembered launch input can
+    /// tell that the library it was built from has been replaced.
+    static BLUE_LIBRARY_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The multi-disc facts of a loaded library that a launch needs: the sets
+/// that still count (verified, then confirmed by the player), what the last
+/// scan recorded of each of their discs, and the verified files of each CUE
+/// disc. Built where the library is loaded; nothing here reads a file.
+#[derive(Debug, Default)]
+pub(crate) struct LibraryMedia {
+    sets: Arc<Vec<MediaSet>>,
+    catalogue: CatalogueFingerprints,
+    disc_members: std::collections::HashMap<PathBuf, Vec<FileFingerprint>>,
+}
+
+impl LibraryMedia {
+    pub(crate) fn new<'a>(
+        sets: Arc<Vec<MediaSet>>,
+        archives: impl IntoIterator<Item = &'a archivefs_core::PersistedArchive>,
+        disc_members: &std::collections::HashMap<PathBuf, Vec<FileFingerprint>>,
+    ) -> Self {
+        let named = sets
+            .iter()
+            .flat_map(|set| &set.members)
+            .flat_map(|member| &member.representations)
+            .map(|representation| representation.record.source.path.as_path())
+            .collect::<std::collections::BTreeSet<_>>();
+        let catalogue = archives
+            .into_iter()
+            .filter(|archive| named.contains(archive.absolute_path.as_path()))
+            .map(|archive| {
+                (
+                    archive.absolute_path.clone(),
+                    (archive.size_bytes, archive.modified_time_unix_seconds),
+                )
+            })
+            .collect();
+        let disc_members = disc_members
+            .iter()
+            .filter(|(path, _)| named.contains(path.as_path()))
+            .map(|(path, members)| (path.clone(), members.clone()))
+            .collect();
+        Self {
+            sets,
+            catalogue,
+            disc_members,
+        }
+    }
+
+    /// The launch context of `content`, as a library snapshot would give it.
+    pub(crate) fn context_for(&self, content: &Path) -> Option<MultiDiscLaunchContext> {
+        let sets: Vec<MediaSet> = self
+            .sets
+            .iter()
+            .filter(|set| {
+                (set.members.len() > 1 || lone_member_of_larger_set(set)) && contains(set, content)
+            })
+            .cloned()
+            .collect();
+        if sets.is_empty() {
+            return None;
+        }
+        let catalogue = self
+            .catalogue
+            .iter()
+            .filter(|(path, _)| sets.iter().any(|set| contains(set, path)))
+            .map(|(path, recorded)| (path.clone(), *recorded))
+            .collect();
+        Some(
+            MultiDiscLaunchContext {
+                sets: Arc::new(sets),
+                playlist_root: playlist_root(),
+                catalogue: Arc::new(catalogue),
+                disc_members: Arc::default(),
+            }
+            .with_disc_members(&self.disc_members),
+        )
+    }
+}
+
+/// Blue hands over its loaded library's multi-disc facts each time that
+/// library changes (on the UI thread, which also builds every launch).
+pub(crate) fn publish_blue_library_media(media: LibraryMedia) {
+    BLUE_LIBRARY_MEDIA.with(|published| *published.borrow_mut() = Some(Arc::new(media)));
+    BLUE_LIBRARY_REVISION.with(|revision| revision.set(revision.get().wrapping_add(1)));
+}
+
+/// How many times Blue has handed over its library on this thread.
+pub(crate) fn blue_library_revision() -> u64 {
+    BLUE_LIBRARY_REVISION.with(std::cell::Cell::get)
+}
+
+fn blue_library_media() -> Option<Arc<LibraryMedia>> {
+    BLUE_LIBRARY_MEDIA.with(|published| published.borrow().clone())
+}
+
+/// The launch context of `content` from Blue's loaded library, when it has
+/// one. Only for a launch input that holds no library snapshot of its own.
+pub(crate) fn blue_library_context(content: &Path) -> Option<MultiDiscLaunchContext> {
+    blue_library_media().and_then(|media| media.context_for(content))
+}
+
+/// The set of several media `content` belongs to in Blue's loaded library.
+pub(crate) fn blue_library_set_of(content: &Path) -> Option<MediaSet> {
+    blue_library_media().and_then(|media| {
+        media
+            .sets
+            .iter()
+            .find(|set| contains(set, content))
+            .cloned()
+    })
+}
+
+/// The multi-disc launch context of `content`, for every launch route (the
+/// card, Game Details, the Launch page and disc guidance). Blue starts
+/// without loading the library snapshot, which only a scan or a library
+/// action loads; until then, and for a set the snapshot does not hold,
+/// Blue's own loaded library answers by the same rules. Without this, Play
+/// after a restart gave the emulator one disc instead of the playlist.
+pub(crate) fn launch_context(
+    snapshot: Option<&crate::database_load::CachedLibrarySnapshot>,
+    generation: u64,
+    content: &Path,
+) -> Option<MultiDiscLaunchContext> {
+    snapshot
+        .and_then(|snapshot| {
+            let sets = library_sets(snapshot, generation);
+            MultiDiscLaunchContext::for_content(&sets, content, &snapshot.archives)
+                .map(|context| context.with_disc_members(&snapshot.disc_members))
+        })
+        .or_else(|| blue_library_context(content))
 }
 
 /// Saved DAT identities per library item, as the snapshot loaded them.
@@ -98,6 +240,148 @@ pub(crate) fn dat_order_still_backed(
         })
 }
 
+/// The saved sets that still count, for a reader that holds no library
+/// snapshot (Blue's own library load), and with them the verified files of
+/// each CUE disc those sets name (a catalogue-ordered CUE disc gets no
+/// playlist without them). The rules are the snapshot load's own:
+/// [`dat_order_still_backed`] for the sets, a current verified identity for
+/// the files. Only the images saved sets name are examined, and each through
+/// `gate` first, so storage that does not answer drops its set for now
+/// instead of holding the load up.
+pub(crate) fn saved_sets_and_disc_files_within(
+    database: &archivefs_core::Database,
+    archives: &[archivefs_core::PersistedArchive],
+    catalogues: &std::collections::HashMap<
+        String,
+        archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
+    >,
+    gate: &archivefs_core::bounded_paths::PathGate,
+) -> archivefs_core::Result<(Vec<MediaSet>, DiscFiles)> {
+    use archivefs_core::dat::library_identity_summary::DatProvenanceFreshness;
+    let mut disc_files = DiscFiles::new();
+    let mut sets = database.load_media_topology_evidence(archives)?;
+    if sets.is_empty() {
+        return Ok((sets, disc_files));
+    }
+    let named = sets
+        .iter()
+        .flat_map(|set| &set.members)
+        .flat_map(|member| &member.representations)
+        .map(|representation| representation.record.source.path.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut archive_ids = std::collections::HashMap::new();
+    let mut identities = DatIdentities::new();
+    for archive in archives {
+        let path = &archive.absolute_path;
+        if !named.contains(path) {
+            continue;
+        }
+        archive_ids.insert(path.as_path(), archive.id);
+        let asked = path.clone();
+        if gate.ask(path, move || std::fs::symlink_metadata(asked).is_ok()) != Some(true) {
+            continue;
+        }
+        let mut summaries = Vec::new();
+        for item in archivefs_core::dat::current_dat_identity::current_dat_identities(
+            database, archive.id, path, catalogues,
+        )? {
+            let Some(summary) = item.summary else {
+                continue;
+            };
+            if summary.is_verified()
+                && summary.provenance_freshness == DatProvenanceFreshness::Current
+                && !item.persisted.disc_members.is_empty()
+            {
+                disc_files.insert(path.clone(), item.persisted.disc_members);
+            }
+            summaries.push(summary);
+        }
+        if !summaries.is_empty() {
+            identities.insert(archive.id, summaries);
+        }
+    }
+    let mut inventory_revisions = std::collections::HashMap::new();
+    for source_id in catalogues.keys() {
+        if let Some(meta) = database.expected_dat_inventory_meta(source_id)? {
+            let inventory_sha = database.expected_dat_inventory_sha256(source_id)?;
+            inventory_revisions.insert(source_id.clone(), (meta.source_revision, inventory_sha));
+        }
+    }
+    sets.retain(|set| dat_order_still_backed(set, &archive_ids, &identities, &inventory_revisions));
+    Ok((sets, disc_files))
+}
+
+/// The verified files of each CUE disc, by the disc's own path.
+pub(crate) type DiscFiles = std::collections::HashMap<PathBuf, Vec<FileFingerprint>>;
+
+/// The player's own confirmed disc orders that count right now, as sets, and
+/// the plain reason when the confirmations cannot be read at all. A
+/// confirmation counts while every file it names is in the library and is
+/// still the file that was confirmed, and no set in `taken` (the catalogue-
+/// verified ones) names one of its discs: a verified set always wins, and the
+/// confirmation is kept, unused. Reads the store and looks at files, each
+/// group through `gate`: call it from a background load only.
+pub(crate) fn player_confirmed_sets(
+    database_path: &Path,
+    archives: &[archivefs_core::PersistedArchive],
+    taken: &[MediaSet],
+    gate: &archivefs_core::bounded_paths::PathGate,
+) -> (Vec<MediaSet>, Option<String>) {
+    use archivefs_core::media_set::player_confirmed::{PlayerConfirmedStore, player_confirmed_set};
+    let orders = match PlayerConfirmedStore::beside_database(database_path).load() {
+        Ok(orders) => orders,
+        Err(reason) => return (Vec::new(), Some(reason)),
+    };
+    if orders.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut covered = taken
+        .iter()
+        .flat_map(|set| &set.members)
+        .flat_map(|member| &member.representations)
+        .map(|representation| representation.record.source.path.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let wanted = orders
+        .iter()
+        .flat_map(|order| &order.discs)
+        .map(|disc| disc.path.as_path())
+        .collect::<std::collections::BTreeSet<_>>();
+    let known = archives
+        .iter()
+        .filter(|archive| archive.last_verified_missing_at.is_none())
+        .filter(|archive| wanted.contains(archive.absolute_path.as_path()))
+        .map(|archive| (archive.absolute_path.as_path(), archive))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut sets = Vec::new();
+    for order in orders {
+        if order.discs.iter().any(|disc| covered.contains(&disc.path)) {
+            continue;
+        }
+        let Some(records) = order
+            .discs
+            .iter()
+            .map(|disc| {
+                known
+                    .get(disc.path.as_path())
+                    .and_then(|archive| crate::media_sets_page::record_from_catalogue(archive))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let Some(set) = player_confirmed_set(&order, &records) else {
+            continue;
+        };
+        let asked = order.clone();
+        if gate.ask(&order.discs[0].path, move || asked.changed_file().is_none()) != Some(true) {
+            continue;
+        }
+        covered.extend(order.discs.iter().map(|disc| disc.path.clone()));
+        sets.push(set);
+    }
+    (sets, None)
+}
+
 /// The library's media sets: saved topology evidence (already checked by
 /// [`dat_order_still_backed`] when the library loaded), plus sets derived
 /// from the catalogue for every other file. Catalogue-
@@ -131,14 +415,15 @@ pub(crate) fn library_sets(
     snapshot: &crate::database_load::CachedLibrarySnapshot,
     generation: u64,
 ) -> Arc<Vec<MediaSet>> {
+    let key = (generation, std::ptr::from_ref(snapshot) as usize);
     LIBRARY_SETS.with(|cache| {
         if let Some((cached, sets)) = cache.borrow().as_ref()
-            && *cached == generation
+            && *cached == key
         {
             return sets.clone();
         }
         let sets = Arc::new(sets_from(&snapshot.media_topology, &snapshot.archives));
-        *cache.borrow_mut() = Some((generation, sets.clone()));
+        *cache.borrow_mut() = Some((key, sets.clone()));
         sets
     })
 }
@@ -302,16 +587,10 @@ impl MultiDiscLaunchContext {
         let Some(content) = candidate.content.resolved_path.as_deref() else {
             return MultiDiscLaunch::NotMultiDisc;
         };
-        // A validated CUE/BIN release goes to DuckStation only; RetroArch is
-        // never given one, so it must never be shown a playlist either.
-        if candidate.content.container == Some(archivefs_core::launch::LaunchContainerKind::CueBin)
-            && matches!(candidate.target, LaunchTarget::RetroArchCore { .. })
-            && self.sets.iter().any(|set| set.members.len() > 1)
-        {
-            return MultiDiscLaunch::SingleDisc {
-                reason: "EmuWiz launches CUE/BIN discs with DuckStation only, so RetroArch gets no playlist".into(),
-            };
-        }
+        // A validated PlayStation CUE/BIN release is playlist content for a
+        // RetroArch core too (owner 2026-12-05): the composer below still
+        // requires the core to list `cue` and `m3u` and every sheet's tracks
+        // to be in place.
         let decision = plan_multidisc_launch(
             &self.sets,
             content,
@@ -388,9 +667,14 @@ pub(crate) fn launch_note(decision: &MultiDiscLaunch) -> Option<String> {
     match decision {
         MultiDiscLaunch::NotMultiDisc => None,
         MultiDiscLaunch::Playlist(playlist) => Some(format!(
-            "{} receives an EmuWiz playlist of all {} discs in verified order. Change discs with {}'s own disc controls; EmuWiz does not change discs while you play.",
+            "{} receives an EmuWiz playlist of all {} discs in {}. Change discs with {}'s own disc controls; EmuWiz does not change discs while you play.",
             playlist.emulator,
             playlist.discs.len(),
+            if playlist.player_confirmed {
+                "the order you confirmed (confirmed by you, not verified)"
+            } else {
+                "verified order"
+            },
             playlist.emulator
         )),
         MultiDiscLaunch::SingleDisc { reason } => Some(format!(
@@ -416,6 +700,9 @@ pub(crate) struct DiscRow {
 pub(crate) struct DiscGuidance {
     pub(crate) headline: String,
     pub(crate) order_verified: bool,
+    /// The order is the player's own confirmation: usable for a playlist,
+    /// never called verified.
+    pub(crate) order_confirmed: bool,
     pub(crate) discs: Vec<DiscRow>,
     pub(crate) next_discs: Vec<String>,
     pub(crate) missing_media: Vec<String>,
@@ -469,6 +756,12 @@ pub(crate) fn guidance(
         && projection.start_media.is_some()
         && trusted_ordinals
         && duplicate.is_none();
+    let order_confirmed = !order_verified
+        && archivefs_core::media_set::player_confirmed::player_confirmed_launchable(set)
+        && projection.conflicts.is_empty()
+        && projection.start_media.is_some()
+        && duplicate.is_none();
+    let order_usable = order_verified || order_confirmed;
     let unit = set
         .expected_count
         .as_ref()
@@ -488,7 +781,7 @@ pub(crate) fn guidance(
     let mut discs = Vec::new();
     let mut this_index = None;
     for (index, step) in projection.media_sequence.iter().enumerate() {
-        let label = match (&step.ordinal, order_verified) {
+        let label = match (&step.ordinal, order_usable) {
             (Some(ordinal), true) => format!("{noun} {}", ordinal.number),
             (Some(ordinal), false) => format!("{noun} {} (order not verified)", ordinal.number),
             (None, _) => format!("{noun} with unknown number"),
@@ -505,7 +798,7 @@ pub(crate) fn guidance(
         if this_entry {
             this_index = Some(index);
         }
-        let start = order_verified
+        let start = order_usable
             && projection
                 .start_media
                 .as_ref()
@@ -517,7 +810,7 @@ pub(crate) fn guidance(
             start,
         });
     }
-    let next_discs = match (order_verified, this_index) {
+    let next_discs = match (order_usable, this_index) {
         (true, Some(index)) => discs[index + 1..]
             .iter()
             .filter(|disc| disc.path.is_some())
@@ -564,7 +857,7 @@ pub(crate) fn guidance(
         gap[..1].make_ascii_uppercase();
         conflicts.insert(0, gap);
     }
-    if !order_verified && conflicts.is_empty() && projection.missing_media.is_empty() {
+    if !order_usable && conflicts.is_empty() && projection.missing_media.is_empty() {
         conflicts.push(projection.explanation.clone());
     }
     conflicts.sort();
@@ -585,6 +878,8 @@ pub(crate) fn guidance(
     let noun = noun.to_ascii_lowercase();
     let headline = if order_verified {
         format!("{count}-{noun} game · order verified")
+    } else if order_confirmed {
+        format!("{count}-{noun} game · order confirmed by you")
     } else {
         format!("{count}-{noun} game · order not verified")
     };
@@ -624,6 +919,7 @@ pub(crate) fn guidance(
     DiscGuidance {
         headline,
         order_verified,
+        order_confirmed,
         discs,
         next_discs,
         missing_media,
@@ -664,11 +960,11 @@ pub(crate) fn show_guidance(ui: &mut egui::Ui, guidance: &DiscGuidance) {
     for conflict in &guidance.conflicts {
         ui.colored_label(ui.visuals().warn_fg_color, format!("Conflict: {conflict}"));
     }
-    if !guidance.provenance.is_empty() {
-        ui.weak(format!(
-            "Order evidence: {}",
-            guidance.provenance.join("; ")
-        ));
+    // Players see what the order rests on, never internal evidence labels.
+    if guidance.order_confirmed {
+        ui.weak("Order: confirmed by you");
+    } else if guidance.order_verified {
+        ui.weak("Order: verified by a catalogue");
     }
     for problem in &guidance.problems {
         ui.colored_label(ui.visuals().warn_fg_color, problem);

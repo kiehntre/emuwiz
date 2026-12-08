@@ -93,6 +93,7 @@ fn headline_shows_machine_format_and_disk_count() {
     let guidance = DiscGuidance {
         headline: "3-disk game · order verified".into(),
         order_verified: true,
+        order_confirmed: false,
         discs: (1..=3)
             .map(|n| DiscRow {
                 label: format!("Disk {n}"),
@@ -436,6 +437,7 @@ fn a_verified_disk_set_never_promises_disk_swapping() {
     let guidance = DiscGuidance {
         headline: "2-disk game · order verified".into(),
         order_verified: true,
+        order_confirmed: false,
         discs: (1..=2)
             .map(|n| DiscRow {
                 label: format!("Disk {n}"),

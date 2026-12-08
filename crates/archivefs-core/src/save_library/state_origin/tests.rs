@@ -72,7 +72,18 @@ fn verified_needs_the_same_fingerprinted_build_and_core_and_nothing_else_is_cert
     // Another emulator, or another core: known incompatible.
     let mut other_core = made.clone();
     other_core.core_library_name = Some("Other".into());
-    for now in [fs_uae(Some(a.clone())), other_core] {
+    // Another core is refused even when the RetroArch build also changed or
+    // is unknown (review #774): the build check must not hide it as Unknown.
+    let mut other_core_and_build = retroarch(Some(&h('b')), Some(&h('d')));
+    other_core_and_build.core_library_name = Some("Other".into());
+    let mut other_core_no_build = retroarch(None, Some(&c));
+    other_core_no_build.core_library_name = Some("Other".into());
+    for now in [
+        fs_uae(Some(a.clone())),
+        other_core,
+        other_core_and_build,
+        other_core_no_build,
+    ] {
         assert!(
             matches!(
                 compatibility(&made, &now),

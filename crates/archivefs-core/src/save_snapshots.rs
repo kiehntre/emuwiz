@@ -371,6 +371,11 @@ pub struct SaveRestoreReceipt {
     pub target_was_missing: bool,
     pub rollback_eligible: bool,
     pub receipt_path: PathBuf,
+    /// For a restore that created the file (`target_was_missing`): the
+    /// (device, inode) of the file it published. Undo removes that file only
+    /// while both its bytes and this identity are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_restore_identity: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -529,6 +534,18 @@ pub fn create_snapshot_checked(
     still_consistent: &dyn Fn() -> bool,
 ) -> Result<SaveSnapshot, SaveSnapshotError> {
     create_snapshot_from(&request.location.path, request, still_consistent)
+}
+
+/// A snapshot recorded for `request.location` whose bytes are taken from
+/// another file, `source` (only read): the copy a carry-over restores to the
+/// location, such as a multi-disc game's save kept under one disc's name
+/// going to the game's playlist save name (#774). Every check of
+/// [`create_snapshot`] applies.
+pub fn create_snapshot_of_file_for(
+    source: &Path,
+    request: &SaveSnapshotRequest,
+) -> Result<SaveSnapshot, SaveSnapshotError> {
+    create_snapshot_from(source, request, &|| true)
 }
 
 /// [`create_snapshot_checked`] of `request.location`, with its files taken from
@@ -1099,6 +1116,7 @@ fn apply_single_file(
         target_was_missing: !preflight.target_exists,
         rollback_eligible: true,
         receipt_path,
+        post_restore_identity: None,
     };
     if let Err(error) = persist_receipt(&receipt) {
         let _ = fs::remove_file(&stage);
@@ -1113,9 +1131,22 @@ fn apply_single_file(
         discard_journal(&receipt);
         return Err(SaveRestoreError::Refused(SaveRestoreRefusal::SaveInUse));
     }
-    if let Err(error) = fs::rename(&stage, target) {
+    // A save that did not exist is published only if nothing appeared at
+    // its name meanwhile: whatever appeared is left alone, and only our own
+    // staged file is removed.
+    let published = if preflight.target_exists {
+        fs::rename(&stage, target)
+    } else {
+        rename_noreplace(&stage, target)
+    };
+    if let Err(error) = published {
         let _ = fs::remove_file(&stage);
         discard_journal(&receipt);
+        if !preflight.target_exists && error.kind() == io::ErrorKind::AlreadyExists {
+            return Err(SaveRestoreError::Refused(
+                SaveRestoreRefusal::DestinationChanged,
+            ));
+        }
         return Err(SaveRestoreError::Io {
             path: target.clone(),
             detail: format!("atomic publication failed: {error}"),
@@ -1125,12 +1156,25 @@ fn apply_single_file(
         path: parent.to_path_buf(),
         detail: error,
     })?;
+    if !preflight.target_exists {
+        receipt.post_restore_identity = fs::symlink_metadata(target)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.dev(), metadata.ino())
+            });
+    }
 
     let actual = match hash_and_metadata(target).map(|(_, hash, _)| hash) {
         Ok(actual) => actual,
         Err(error) => {
-            let rollback =
-                rollback_after_failed_restore(target, preflight, backup_snapshot.as_ref());
+            let rollback = rollback_after_failed_restore(
+                target,
+                preflight,
+                backup_snapshot.as_ref(),
+                receipt.post_restore_identity,
+            );
             return Err(if rollback.is_ok() {
                 discard_journal(&receipt);
                 SaveRestoreError::Snapshot(error)
@@ -1140,7 +1184,12 @@ fn apply_single_file(
         }
     };
     if actual != preflight.snapshot_sha256 {
-        let rollback = rollback_after_failed_restore(target, preflight, backup_snapshot.as_ref());
+        let rollback = rollback_after_failed_restore(
+            target,
+            preflight,
+            backup_snapshot.as_ref(),
+            receipt.post_restore_identity,
+        );
         return Err(if rollback.is_ok() {
             discard_journal(&receipt);
             SaveRestoreError::Refused(SaveRestoreRefusal::PostWriteVerificationFailed)
@@ -1150,7 +1199,12 @@ fn apply_single_file(
     }
     receipt.post_restore_actual_sha256 = actual;
     persist_receipt(&receipt).map_err(|error| {
-        let rollback = rollback_after_failed_restore(target, preflight, backup_snapshot.as_ref());
+        let rollback = rollback_after_failed_restore(
+            target,
+            preflight,
+            backup_snapshot.as_ref(),
+            receipt.post_restore_identity,
+        );
         if rollback.is_ok() {
             discard_journal(&receipt);
             error
@@ -1258,6 +1312,87 @@ pub fn undo_single_file_restore_gated(
     quiescence: SaveQuiescenceRequirement,
     still_safe: &dyn Fn() -> bool,
 ) -> Result<(), SaveRestoreError> {
+    undo_single_file_restore_inner(receipt, quiescence, still_safe, None).map(|_| ())
+}
+
+/// Where Undo keeps the save as it is now when it has been played since the
+/// restore (see [`undo_single_file_restore_keeping_newer`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewerProgressKeep {
+    pub backup_root: PathBuf,
+    pub now_unix_seconds: u64,
+}
+
+/// Undo after the game was played since the restore (owner decision
+/// 2026-12-06). The save no longer holds the bytes the restore published, so
+/// the plain Undo refuses. This one, asked for by name and never run by
+/// itself, first keeps a verified copy of the save as it is now in
+/// `keep.backup_root`, then puts back the save from before the restore under
+/// the same proof of closure. It returns where the newer progress was kept
+/// (`None` when the save still held the restore's bytes, in which case this
+/// is the plain Undo). The save is re-read just before it is replaced: bytes
+/// that are not the ones kept are never overwritten.
+pub fn undo_single_file_restore_keeping_newer(
+    receipt: &SaveRestoreReceipt,
+    quiescence: SaveQuiescenceRequirement,
+    still_safe: &dyn Fn() -> bool,
+    keep: &NewerProgressKeep,
+) -> Result<Option<PathBuf>, SaveRestoreError> {
+    undo_single_file_restore_inner(receipt, quiescence, still_safe, Some(keep))
+}
+
+/// A verified copy of the save as it is now, under `keep.backup_root`.
+fn keep_newer_progress(
+    receipt: &SaveRestoreReceipt,
+    keep: &NewerProgressKeep,
+    current: &str,
+) -> Result<PathBuf, SaveRestoreError> {
+    let binding = &receipt.target_binding;
+    ensure_directory_durable(&keep.backup_root)
+        .map_err(|_| SaveRestoreError::Refused(SaveRestoreRefusal::BackupFailed))?;
+    let request = SaveSnapshotRequest {
+        location: SaveLocation {
+            path: binding.target_path.clone(),
+            emulator: binding.emulator.clone(),
+            profile: binding.profile.clone(),
+            artifact_type: binding.artifact_type,
+            provenance: SaveProvenance::ConfiguredPath,
+        },
+        game_identity: binding.game_identity.clone(),
+        platform: None,
+        storage_root: keep.backup_root.clone(),
+        available_space_bytes: None,
+        snapshot_id: Some(format!(
+            "{}-newer-progress-{}",
+            receipt.transaction_id, keep.now_unix_seconds
+        )),
+        now_unix_seconds: Some(keep.now_unix_seconds),
+        emulator_use: EmulatorUseStatus::NotDetected,
+    };
+    let backup = create_snapshot(&request)
+        .map_err(|_| SaveRestoreError::Refused(SaveRestoreRefusal::BackupFailed))?;
+    verify_snapshot(&backup)
+        .map_err(|_| SaveRestoreError::Refused(SaveRestoreRefusal::BackupFailed))?;
+    sync_parent(&keep.backup_root)
+        .map_err(|_| SaveRestoreError::Refused(SaveRestoreRefusal::BackupFailed))?;
+    // What was kept must be exactly what is on disk now.
+    let kept = snapshot_file_path(&backup)
+        .and_then(|path| hash_and_metadata(&path).map_err(SaveRestoreError::Snapshot))
+        .map(|(_, hash, _)| hash)?;
+    if kept != current {
+        return Err(SaveRestoreError::Refused(
+            SaveRestoreRefusal::DestinationChanged,
+        ));
+    }
+    Ok(backup.storage_path)
+}
+
+fn undo_single_file_restore_inner(
+    receipt: &SaveRestoreReceipt,
+    quiescence: SaveQuiescenceRequirement,
+    still_safe: &dyn Fn() -> bool,
+    keep: Option<&NewerProgressKeep>,
+) -> Result<Option<PathBuf>, SaveRestoreError> {
     match quiescence {
         SaveQuiescenceRequirement::ConfirmedClosed => {}
         SaveQuiescenceRequirement::Running => {
@@ -1300,18 +1435,48 @@ pub fn undo_single_file_restore_gated(
     let current = hash_and_metadata(target)
         .map(|(_, hash, _)| hash)
         .map_err(SaveRestoreError::Snapshot)?;
-    if current != receipt.post_restore_actual_sha256 {
-        return Err(SaveRestoreError::Refused(
+    // Played since the restore: only the explicit variant goes on, and only
+    // after the save as it is now has been kept and verified.
+    let newer_kept = if current == receipt.post_restore_actual_sha256 {
+        None
+    } else {
+        let keep = keep.ok_or(SaveRestoreError::Refused(
             SaveRestoreRefusal::DestinationChanged,
-        ));
-    }
+        ))?;
+        Some(keep_newer_progress(receipt, keep, &current)?)
+    };
+    let live_is_what_was_kept = || {
+        newer_kept.is_none() || hash_and_metadata(target).is_ok_and(|(_, hash, _)| hash == current)
+    };
     // Recorded before the save is touched, so a restore that may have been
     // undone never again counts as having put its bytes there (save
     // tracking trusts identical bytes only from a restore that still
     // stands; review of #780, C2). If this Undo then fails, the save only
     // leaves tracking, the safe side.
+    if receipt.target_was_missing {
+        // The file the restore created is removed only while it is exactly
+        // the one it published (bytes checked above, identity here) and the
+        // emulator is still proved closed.
+        let identity = fs::symlink_metadata(target).ok().map(|metadata| {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        });
+        if receipt.post_restore_identity.is_none() || identity != receipt.post_restore_identity {
+            return Err(SaveRestoreError::Refused(
+                SaveRestoreRefusal::DestinationChanged,
+            ));
+        }
+        if !still_safe() {
+            return Err(SaveRestoreError::Refused(SaveRestoreRefusal::SaveInUse));
+        }
+    }
     mark_undone(receipt)?;
     if receipt.target_was_missing {
+        if !live_is_what_was_kept() {
+            return Err(SaveRestoreError::Refused(
+                SaveRestoreRefusal::DestinationChanged,
+            ));
+        }
         fs::remove_file(target).map_err(|error| SaveRestoreError::Io {
             path: target.clone(),
             detail: error.to_string(),
@@ -1325,7 +1490,7 @@ pub fn undo_single_file_restore_gated(
             path: target.clone(),
             detail: error,
         })?;
-        return Ok(());
+        return Ok(newer_kept);
     }
     let backup_root = receipt
         .backup_snapshot_path
@@ -1361,6 +1526,12 @@ pub fn undo_single_file_restore_gated(
         let _ = fs::remove_file(&stage);
         return Err(SaveRestoreError::Refused(SaveRestoreRefusal::SaveInUse));
     }
+    if !live_is_what_was_kept() {
+        let _ = fs::remove_file(&stage);
+        return Err(SaveRestoreError::Refused(
+            SaveRestoreRefusal::DestinationChanged,
+        ));
+    }
     if let Err(error) = fs::rename(&stage, target) {
         let _ = fs::remove_file(&stage);
         return Err(SaveRestoreError::Io {
@@ -1380,7 +1551,7 @@ pub fn undo_single_file_restore_gated(
             SaveRestoreRefusal::PostWriteVerificationFailed,
         ));
     }
-    Ok(())
+    Ok(newer_kept)
 }
 
 fn undone_marker(receipt: &SaveRestoreReceipt) -> PathBuf {
@@ -1436,6 +1607,31 @@ fn safe_target_path(path: &Path) -> bool {
         && !path
             .components()
             .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
+}
+
+/// Renames `from` to `to`, never over something already at `to` (EEXIST).
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = |path: &Path| {
+        std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in name"))
+    };
+    let (from, to) = (name(from)?, name(to)?);
+    // SAFETY: both are valid NUL-terminated paths; RENAME_NOREPLACE makes
+    // the kernel refuse rather than replace a file at `to`.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn safe_existing_parent(path: &Path) -> bool {
@@ -1639,6 +1835,7 @@ fn rollback_after_failed_restore(
     target: &Path,
     preflight: &SaveRestorePreflight,
     backup: Option<&SaveSnapshot>,
+    created: Option<(u64, u64)>,
 ) -> Result<(), SaveRestoreError> {
     let current = fs::symlink_metadata(target).map_err(|error| SaveRestoreError::Io {
         path: target.to_path_buf(),
@@ -1658,9 +1855,15 @@ fn rollback_after_failed_restore(
         ));
     }
     if !preflight.target_exists {
-        if hash_and_metadata(target)
-            .map(|(_, hash, _)| hash == preflight.snapshot_sha256)
-            .unwrap_or(false)
+        // Only the file this restore created: same bytes and same identity.
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            Some((current.dev(), current.ino()))
+        };
+        if created.is_some_and(|created| Some(created) == identity)
+            && hash_and_metadata(target)
+                .map(|(_, hash, _)| hash == preflight.snapshot_sha256)
+                .unwrap_or(false)
         {
             fs::remove_file(target).map_err(|error| SaveRestoreError::Io {
                 path: target.to_path_buf(),

@@ -124,6 +124,26 @@ pub fn read_mesen_nes_db(profile: &MesenProfile) -> Result<MesenNesDb, String> {
     Ok(MesenNesDb::parse(&text))
 }
 
+/// The bound profile's `MesenNesDB.txt` as it is now (bounded, no symlink),
+/// for the private session; `None` when the profile has none. Mesen reads
+/// the database in its own folder and leaves an existing one in place
+/// (measured with 2.1.1), so the session is given this very copy.
+pub(crate) fn mesen_nes_db_bytes(profile: &MesenProfile) -> Result<Option<Vec<u8>>, String> {
+    let path = profile.configuration_path.join(MESEN_NES_DB_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => {}
+    }
+    super::mesen_nes::read(&path, MAX_DB_BYTES)
+        .map(Some)
+        .map_err(|error| format!("{} could not be read: {error}", path.display()))
+}
+
+/// Whether `path` is a headerless NES file (bounded read).
+pub(crate) fn is_headerless_nes(path: &Path) -> Result<bool, String> {
+    super::mesen_nes::read(path, MAX_STAGED_NES_BYTES).map(|bytes| !bytes.starts_with(INES_MAGIC))
+}
+
 /// The `<header>` fields of a DAT that say what it is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct DatHeaderText {

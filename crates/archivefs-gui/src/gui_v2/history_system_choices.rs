@@ -20,6 +20,7 @@ pub(super) const SUPERSEDED: &str = "Undo is not offered: a later choice or chan
 pub(super) const REMOVED: &str =
     "This choice was removed (undone or cleared), so there is nothing left to reverse.";
 const NOT_LOADED: &str = "Undo is not offered right now: this game is not in the loaded game list. Scan your game folders, then try again.";
+const PREVIOUS_NOT_RECORDED: &str = "Undo is not offered: EmuWiz did not write down what this choice replaced, so it cannot put it back safely. Open the game and choose its system there.";
 const UNKNOWN_PREVIOUS: &str = "Undo is not offered: the earlier system is not one EmuWiz knows by that name any more. Open the game and choose its system there.";
 const SHOWN: usize = 50;
 
@@ -35,6 +36,9 @@ pub(super) enum Reversal {
 pub(super) fn reversal_of(choice: &ManualPlatformChoice) -> Result<Reversal, &'static str> {
     if !choice.is_current {
         return Err(SUPERSEDED);
+    }
+    if !choice.previous_recorded {
+        return Err(PREVIOUS_NOT_RECORDED);
     }
     match &choice.previous {
         Some((platform, source)) if source == MANUAL_PLATFORM_SOURCE => {
@@ -57,6 +61,9 @@ fn name_of(platform: &str) -> &str {
 }
 
 fn was(choice: &ManualPlatformChoice) -> String {
+    if !choice.previous_recorded {
+        return "Before: not recorded".into();
+    }
     match &choice.previous {
         Some((platform, source)) if source == MANUAL_PLATFORM_SOURCE => {
             format!("Before: {} (also your choice)", name_of(platform))
@@ -266,6 +273,7 @@ mod tests {
             assigned_at: "2026-12-04T09:00:00Z".into(),
             is_current: current,
             previous: previous.map(|(platform, source)| (platform.into(), source.into())),
+            previous_recorded: true,
         }
     }
 
@@ -306,6 +314,18 @@ mod tests {
             reversal_of(&choice(false, Some(("nes", "folder_alias")))),
             Err(SUPERSEDED)
         );
+    }
+
+    // Codex P2 on #779: a choice whose earlier assignment was not written down
+    // gets no Undo (a wrong "choose that again" or "remove" is worse).
+    #[test]
+    fn a_choice_that_did_not_record_what_it_replaced_offers_no_undo() {
+        let unrecorded = ManualPlatformChoice {
+            previous_recorded: false,
+            ..choice(true, Some(("nes", "folder_alias")))
+        };
+        assert_eq!(reversal_of(&unrecorded), Err(PREVIOUS_NOT_RECORDED));
+        assert_eq!(was(&unrecorded), "Before: not recorded");
     }
 
     #[test]

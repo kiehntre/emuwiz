@@ -251,6 +251,13 @@ impl Walk<'_> {
                 if crate::dat::rename_apply::is_private_recovery_path(&path) {
                     continue;
                 }
+                // A link set aside by a link repair (kept only so Undo can put
+                // it back) is not a library entry, and never a broken link.
+                if path.file_name().is_some_and(|name| {
+                    crate::repair::link_repair::is_held_link_name(&name.to_string_lossy())
+                }) {
+                    continue;
+                }
                 let metadata = match fs::symlink_metadata(&path) {
                     Ok(metadata) => metadata,
                     Err(error) => {

@@ -107,6 +107,42 @@ fn a_24_bit_cheat_is_read_again_and_only_where_its_machine_may_be_written() {
     assert!(SavedCheat::from_json(&c).is_err(), "a 16-bit machine");
 }
 
+/// Found live (Shadow of the Colossus, 2026-12-04): a PS2 grip cheat at
+/// 0x12de260 was saved, and every later read refused the game's cheats.
+#[test]
+fn a_ps2_cheat_is_read_again_and_only_in_the_games_memory() {
+    let at = |address: u64, ty: &str| {
+        let mut c = cheat("Grip").to_json();
+        c["profile"] = super::super::profiles::PCSX2_PROFILE_ID.into();
+        c["address"] = address.into();
+        c["type"] = ty.into();
+        c["value"] = 1_112_014_848u64.into();
+        c["kind"] = KIND_FREEZE.into();
+        SavedCheat::from_json(&c)
+    };
+    for (good, ty) in [
+        (0x12d_e260, "u32le"),
+        (0x10_0000, "u32le"),
+        (0x1ff_fffc, "u32le"),
+    ] {
+        assert_eq!(u64::from(at(good, ty).unwrap().address), good);
+    }
+    for (bad, ty) in [
+        (0xf_fffc, "u32le"),   // the kernel's part of memory
+        (0x200_0000, "u32le"), // past main memory
+        (0x1ff_fffe, "u32le"), // runs past the end
+        (0x12d_e262, "u32le"), // not aligned
+    ] {
+        assert!(at(bad, ty).is_err(), "{bad:#x}");
+    }
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("cheat-workshop");
+    let store = CheatStore::open(&root).unwrap();
+    store.add(&key(), at(0x12d_e260, "u32le").unwrap()).unwrap();
+    let again = CheatStore::open(&root).unwrap().list(&key()).unwrap();
+    assert_eq!(again[0].address, 0x12d_e260);
+}
+
 #[test]
 fn a_changed_file_is_never_used_or_repaired() {
     let d = tempfile::tempdir().unwrap();
@@ -1232,4 +1268,23 @@ fn an_import_wider_than_measured_is_refused_whole() {
         Err(e) => assert!(e.contains("nothing added") || e.contains("wider"), "{e}"),
     }
     assert!(store.list(&key()).unwrap().is_empty());
+}
+
+/// Found live (xemu, 2026-12-05): a cheat was saved that the store then
+/// refused to read, which hid every cheat of the game.
+#[test]
+fn a_cheat_that_would_not_read_back_is_not_saved() {
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(&d.path().join("cheat-workshop")).unwrap();
+    store.add(&key(), cheat("Lives")).unwrap();
+    let mut bad = cheat("Gold");
+    bad.id = "f".repeat(32);
+    bad.address = 0x34_d204;
+    let refused = store.add(&key(), bad).unwrap_err();
+    assert!(
+        refused.contains("not saved") && refused.contains("out of range"),
+        "{refused}"
+    );
+    let listed = store.list(&key()).unwrap();
+    assert_eq!(listed.len(), 1, "the game's other cheats are still read");
 }
