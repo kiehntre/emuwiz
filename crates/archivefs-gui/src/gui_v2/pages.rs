@@ -4503,7 +4503,6 @@ impl App {
             false,
             &mut |ui| {
                 self.amiga_hdf_storage.render(ui);
-                super::amiga_display::settings(self, ui);
                 super::kept_copies::settings(self, ui);
             },
         );

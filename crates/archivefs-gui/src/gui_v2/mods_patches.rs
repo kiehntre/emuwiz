@@ -52,7 +52,7 @@ pub(super) fn cards() -> Vec<Card> {
             icon: NavIcon::Palette,
             line: "Sharp pixels, a CRT look or widescreen live in Graphics & Enhancements.",
             button: "Open Graphics & Enhancements",
-            route: Route::Tool(ToolPage::ProfileSettings),
+            route: Route::Tool(ToolPage::Graphics),
         },
     ]
 }
