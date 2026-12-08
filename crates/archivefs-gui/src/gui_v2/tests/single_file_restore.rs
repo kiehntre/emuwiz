@@ -77,6 +77,7 @@ impl World {
             session: "session".into(),
             context: Context {
                 cartridge: object.clone(),
+                container: None,
                 cartridge_identity: identity,
                 core: object.clone(),
                 executable: object.clone(),
@@ -90,11 +91,15 @@ impl World {
                         inode: 3,
                     },
                     profile: "Native/User".into(),
+                    effective_settings: None,
+                    also_installed: Vec::new(),
                 },
             },
             artifact: object,
             explanation: "witness".into(),
             made_with_cheats: false,
+            adopted: None,
+            continues_adopted: None,
         });
         Self {
             dir,
@@ -114,6 +119,7 @@ impl World {
         Dirs {
             backup_root: self.dir.path().join("restore-backups"),
             receipt_root: self.dir.path().join("restore-receipts"),
+            record_root: self.dir.path().join("state-records"),
         }
     }
 
@@ -224,6 +230,7 @@ fn prepare(world: &World, app: &mut App, observer: &dyn QuiescenceProvider) {
         Job::Prepare {
             snapshot: Box::new(snapshot),
             target: Box::new(target),
+            records: world.dirs().record_root,
         },
         observer,
     );
@@ -655,4 +662,240 @@ fn nw2_b03_restore_or_undo_opened_during_the_write_is_recorded_as_needing_attent
         );
     }
     assert_eq!(app.activity.failed(), 2);
+}
+
+/// Undo after the game was played since the restore (owner decision
+/// 2026-12-06): the page offers it by name with an explanation, never as the
+/// plain Undo; Cancel writes nothing; Confirm keeps the newer progress in a
+/// verified backup and puts back the save from before the restore.
+#[test]
+fn undo_after_play_is_explained_cancellable_and_keeps_the_newer_progress() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO-LATER").unwrap();
+    let mut app = world.app(&context);
+    prepare(&world, &mut app, &CLOSED);
+    let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
+        panic!("preview expected")
+    };
+    let outcome = sfr::run_with(
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-ONE");
+
+    // The game is played: the plain Undo is no longer offered, the explained
+    // one is.
+    std::fs::write(&world.save, b"PLAYED-AFTER-THE-RESTORE").unwrap();
+    // The page is still open on the restore it just did: its plain Undo and
+    // "restored" message give way to the explained Undo once the history is
+    // read again.
+    world.reload_history(&mut app);
+    let strings = shown(&context, &mut app);
+    assert!(has(&strings, "Undo last restore\u{2026}"), "{strings:?}");
+    assert!(!has(&strings, "Undo this restore"), "{strings:?}");
+    assert!(!has(&strings, "Save restored and verified"), "{strings:?}");
+    // And the same after a restart.
+    let mut app = world.app(&context);
+    let strings = shown(&context, &mut app);
+    assert!(has(&strings, "Undo last restore\u{2026}"), "{strings:?}");
+    let record = &app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save];
+    assert!(record.undoable.is_none(), "the plain Undo would refuse");
+    let receipt = record.played_since.clone().expect("played-since receipt");
+
+    // Review step: what is replaced, and that the newer progress is kept first.
+    click(&context, &mut app, "Undo last restore\u{2026}");
+    let strings = shown(&context, &mut app);
+    for expected in [
+        "Undo this restore and replace the progress made since?",
+        "You have played this game since the restore",
+        "verified backup",
+        "Undo and keep my newer progress",
+        "Cancel",
+    ] {
+        assert!(has(&strings, expected), "missing {expected}: {strings:?}");
+    }
+    // Cancel writes nothing.
+    click(&context, &mut app, "Cancel");
+    assert!(matches!(app.saves_states.single_file.flow, Flow::Idle));
+    assert_eq!(
+        std::fs::read(&world.save).unwrap(),
+        b"PLAYED-AFTER-THE-RESTORE"
+    );
+
+    // A running emulator refuses, and nothing is changed or kept.
+    let backups_before = std::fs::read_dir(world.dirs().backup_root).unwrap().count();
+    let outcome = sfr::run_with(
+        Job::UndoKeepingNewer {
+            receipt: receipt.clone(),
+            target: Box::new(target.clone()),
+            dirs: world.dirs(),
+        },
+        &RUNNING,
+    );
+    let Outcome::UndoneKeepingNewer { result, .. } = outcome else {
+        unreachable!()
+    };
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read(&world.save).unwrap(),
+        b"PLAYED-AFTER-THE-RESTORE"
+    );
+    assert_eq!(
+        std::fs::read_dir(world.dirs().backup_root).unwrap().count(),
+        backups_before
+    );
+
+    // Confirmed with the emulator closed: the save from before the restore is
+    // back, and the newer progress is kept where the message says.
+    let outcome = sfr::run_with(
+        Job::UndoKeepingNewer {
+            receipt,
+            target: Box::new(target),
+            dirs: world.dirs(),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-TWO-LATER");
+    let strings = shown(&context, &mut app);
+    for expected in [
+        "Undo complete",
+        "progress you made since the restore is kept",
+    ] {
+        assert!(has(&strings, expected), "missing {expected}: {strings:?}");
+    }
+    fn files_named(dir: &std::path::Path, name: &str, found: &mut Vec<Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                files_named(&path, name, found);
+            } else if path.file_name().is_some_and(|n| n == name) {
+                found.push(std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut kept = Vec::new();
+    files_named(&world.dirs().backup_root, "Synthetic.srm", &mut kept);
+    assert!(
+        kept.iter()
+            .any(|bytes| bytes == b"PLAYED-AFTER-THE-RESTORE"),
+        "the newer progress is among the verified backups"
+    );
+    // Neither Undo is offered again for the undone restore.
+    world.reload_history(&mut app);
+    let record = &app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save];
+    assert!(record.undoable.is_none() && record.played_since.is_none());
+}
+
+/// Owner 2026-12-06: a multi-disc save carried over at Play shows its Undo
+/// on the Saves page, as after a restart (read from disk), and Undo there
+/// takes the copy away while the disc-named original stays.
+#[test]
+fn a_carried_multi_disc_save_has_its_undo_on_the_saves_page() {
+    use archivefs_core::launch::multidisc_saves::{CarryRoots, carry_over, check_disc_saves};
+    use archivefs_core::memory_card_inventory::restore_guard::CardWriteLease;
+    struct LeaseClosed;
+    impl QuiescenceProvider for LeaseClosed {
+        fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+            EmulatorQuiescence::Closed
+        }
+        fn observe_under_card_lease(
+            &self,
+            _: &DirectorySaveBinding,
+            _: &CardWriteLease,
+        ) -> EmulatorQuiescence {
+            EmulatorQuiescence::Closed
+        }
+        fn observe_missing_target(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+            EmulatorQuiescence::Closed
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let saves = dir.path().join("saves");
+    std::fs::create_dir_all(&saves).unwrap();
+    let original = saves.join("Quest (Disc 1).srm");
+    std::fs::write(&original, b"disc one progress").unwrap();
+    let discs = vec![
+        dir.path().join("Quest (Disc 1).cue"),
+        dir.path().join("Quest (Disc 2).cue"),
+    ];
+    let check = check_disc_saves(
+        &saves,
+        &dir.path().join("cache/feed.m3u"),
+        &discs,
+        &[],
+        &dir.path().join("answers.json"),
+    );
+    let dirs = Dirs {
+        backup_root: dir.path().join("restore-backups"),
+        receipt_root: dir.path().join("restore-receipts"),
+        record_root: dir.path().join("state-records"),
+    };
+    let roots = CarryRoots {
+        snapshots: dir.path().join("snapshots"),
+        backups: dirs.backup_root.clone(),
+        receipts: dirs.receipt_root.clone(),
+    };
+    carry_over(
+        &check,
+        &check.offered[0],
+        &roots,
+        "quest",
+        &LeaseClosed,
+        1_790_000_000,
+    )
+    .unwrap();
+
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.saves_states.single_file.dirs_for_tests(Some(dirs));
+    let page = |app: &mut App| {
+        text(&context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 2400.0),
+                )),
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    super::super::saves_states::show(app, ui, None);
+                });
+            },
+        ))
+    };
+    let strings = page(&mut app);
+    assert!(
+        has(&strings, "Multi-disc saves carried over"),
+        "{strings:?}"
+    );
+    assert!(has(&strings, "feed.srm"), "{strings:?}");
+    assert!(has(&strings, "Undo carry-over"), "{strings:?}");
+    // Undo, as the button's job runs it.
+    let receipt = sfr::carried_receipts(
+        &dir.path().join("restore-receipts"),
+        &dir.path().join("restore-backups"),
+    )
+    .remove(0);
+    let outcome = sfr::run_with(
+        Job::Undo {
+            target: Box::new(sfr::carried_target_for_tests(&receipt)),
+            receipt: Box::new(receipt),
+        },
+        &LeaseClosed,
+    );
+    assert!(
+        matches!(&outcome, Outcome::Undone { result: Ok(_), .. }),
+        "undone"
+    );
+    assert!(!check.target.exists(), "the copy is taken away");
+    assert_eq!(std::fs::read(&original).unwrap(), b"disc one progress");
 }

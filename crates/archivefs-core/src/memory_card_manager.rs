@@ -133,6 +133,10 @@ pub struct CardSave {
     /// PS2: last-modified time stored on the card.
     pub modified: Option<String>,
     pub notes: Vec<String>,
+    /// PS2: games cannot find this save because its folder records were
+    /// written wrongly (by EmuWiz before the fix), and EmuWiz can rewrite
+    /// them in a repaired copy of the card.
+    pub repairable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

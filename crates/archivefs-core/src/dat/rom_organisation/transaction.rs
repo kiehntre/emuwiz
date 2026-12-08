@@ -640,6 +640,7 @@ pub fn revalidate_organisation_plan(
             candidates: &candidates,
             generation: plan.generation,
             unknown_folder: None,
+            preferred_folders: None,
             link_target_roots: link_roots.as_deref(),
         },
         capture,
@@ -747,6 +748,7 @@ pub(crate) fn revalidate_organisation_plan_per_entry(
             candidates: std::slice::from_ref(&candidate),
             generation: plan.generation,
             unknown_folder: None,
+            preferred_folders: None,
             link_target_roots: link_roots.as_deref(),
         });
         let re_entry = &re_plan.entries[0];
@@ -797,6 +799,7 @@ fn revalidate_disc_set(
             candidates: &candidates,
             generation: plan.generation,
             unknown_folder: None,
+            preferred_folders: None,
             link_target_roots: None,
         },
         None,

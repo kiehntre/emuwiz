@@ -302,15 +302,19 @@ impl Controller {
                 }
             }
         }
+        // The reader is counted against the storage's budget, and is not
+        // started while the storage is not answering.
         if state.pending.is_none()
             && state
                 .checked
                 .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
+            && let Some(permit) = crate::storage_gate::permit(&path)
         {
             let (tx, rx) = mpsc::channel();
             state.pending = Some((path.clone(), rx));
             let repaint = state.repaint.clone();
             std::thread::spawn(move || {
+                let _permit = permit;
                 let _ = tx.send(gather(path, beebjit::discover()));
                 if let Some(ctx) = repaint {
                     crate::emulator_setup::answers::arrived(&ctx);

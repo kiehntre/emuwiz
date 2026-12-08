@@ -14,6 +14,7 @@ pub(super) fn media_kind_label(storage_name: &str) -> &'static str {
         Some(ArchiveKind::DirectGameImage) => "Game image",
         Some(ArchiveKind::ArcadeSetDirectory) => "Arcade set",
         Some(ArchiveKind::ScummVmDirectory) => "ScummVM game folder",
+        Some(ArchiveKind::GameDirectory) => "Game folder",
         Some(ArchiveKind::PreservationRecording) => "Spectrum gameplay recording",
         None if storage_name.eq_ignore_ascii_case("iso") => "Game image",
         None => "Media",
@@ -500,6 +501,9 @@ pub(super) struct Library {
     pub verification: VerificationCounts,
     /// Informational scan detail (archive mounts read), not a warning.
     pub scan_note: Option<String>,
+    /// Set when the scan that produced this load was stopped (Stop or
+    /// Pause): where a resumed scan carries on from.
+    pub scan_stopped_at: Option<archivefs_core::ScanStoppedAt>,
     /// Superseded rows, preserved for provenance and Advanced details.
     pub historical: Vec<Game>,
     pub historical_links: HashMap<i64, HistoricalLink>,
@@ -512,6 +516,14 @@ pub(super) struct Library {
     pub identity_context: IdentityContext,
     /// What One per Game reads. Absent until a library is loaded.
     pub edition_sources: Option<std::sync::Arc<super::one_per_game::Sources>>,
+    /// Saved multi-disc sets that still rest on current evidence, as the
+    /// launch side checks them. Empty until a library is loaded.
+    pub saved_media_sets: std::sync::Arc<Vec<archivefs_core::media_set::MediaSet>>,
+    /// The verified files of each CUE disc those sets name, for Play.
+    pub saved_disc_files: std::sync::Arc<crate::multidisc_launch_view::DiscFiles>,
+    /// Why the player's confirmed disc orders could not be read, if so.
+    /// While set, none is shown and none can be saved.
+    pub confirmed_orders_problem: Option<String>,
 }
 
 /// Reference-data facts used to explain unconfirmed identities. Filled when the
@@ -1126,6 +1138,21 @@ pub(super) fn matches(game: &Game, filter: &Filter, cache: &ReadinessCache) -> b
 }
 
 pub(super) type SharedLibrary = Arc<Library>;
+
+impl Library {
+    /// Hands the launch side this library's multi-disc sets, the scan record
+    /// of their discs and the verified files of their CUE discs. Call it on
+    /// the UI thread whenever the shown library is replaced.
+    pub(super) fn publish_launch_media(&self) {
+        crate::multidisc_launch_view::publish_blue_library_media(
+            crate::multidisc_launch_view::LibraryMedia::new(
+                self.saved_media_sets.clone(),
+                self.games.iter().map(|game| &game.archive),
+                &self.saved_disc_files,
+            ),
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

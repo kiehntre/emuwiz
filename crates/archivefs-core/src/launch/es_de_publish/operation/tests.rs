@@ -461,8 +461,242 @@ fn retrodeck_direct_missing_or_corrupt_parent_never_allows_independent_child_und
     f.unchanged();
 }
 
+// Owner 2026-12-04: when ES-DE's list changed after publication, Undo no
+// longer refuses outright. It takes out only the entries EmuWiz added and
+// nobody changed, keeps every link the list still points at, and leaves the
+// rest of the list exactly as it is. (Replaces the earlier refusal test.)
+
+/// Inserts `extra` right after the `</name>` of the entry for `link`.
+fn edit_entry(list: &Path, link: &Path, extra: &str) -> String {
+    let text = fs::read_to_string(list).unwrap();
+    let at = text
+        .find(&*quick_xml::escape::escape(link.to_str().unwrap()))
+        .expect("EmuWiz's entry");
+    let name_end = at + text[at..].find("</name>").unwrap() + "</name>".len();
+    let mut edited = text.clone();
+    edited.insert_str(name_end, extra);
+    fs::write(list, &edited).unwrap();
+    edited
+}
+
+// A RetroDECK list that is incomplete (cut off, part-written) is never
+// changed and never read as an inventory: every link stays, the list's
+// bytes are untouched and the receipt is still found (review of 2ce54fa1).
+// Owner 2026-12-05: that is a pending Undo, not a failure, and nobody has
+// to delete the list: once it is whole again, Undo finishes.
 #[test]
-fn retrodeck_direct_changed_metadata_or_link_blocks_undo_preserves_evidence() {
+fn retrodeck_direct_incomplete_list_keeps_every_link_until_it_is_whole_again() {
+    let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
+    let out = f.apply().unwrap();
+    let id = out.transaction.transaction_id.clone();
+    let metadata = &f.projection.es_de_publication.gamelist_path;
+    let published = fs::read(metadata).unwrap();
+    fs::write(metadata, b"<gameList><game>").unwrap();
+    let all_links = || {
+        f.projection
+            .playing_library_plan
+            .operations
+            .iter()
+            .all(|op| op.destination_path.is_symlink())
+    };
+
+    let preview = restore_preview(&f.journal, &id).unwrap();
+    assert!(
+        preview.contains("will be left exactly as it is"),
+        "{preview}"
+    );
+    assert!(preview.contains("could not be checked"), "{preview}");
+    assert!(all_links(), "a preview changes nothing");
+
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.phase, Phase::Completed, "{:?}", result.detail);
+    let detail = result.detail.unwrap();
+    assert!(detail.contains("was left exactly as it is"), "{detail}");
+    assert!(all_links());
+    assert_eq!(fs::read(metadata).unwrap(), b"<gameList><game>");
+    assert_eq!(discover(&f.journal).0.len(), 1);
+    f.unchanged();
+
+    // Whole again (ES-DE finished writing it): Undo completes.
+    fs::write(metadata, &published).unwrap();
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.phase, Phase::Restored, "{:?}", result.detail);
+    f.no_links();
+    assert_eq!(fs::read_to_string(metadata).unwrap(), XML);
+    f.unchanged();
+}
+
+// Review of #779: Undo keeps at least what its preview kept, also when the
+// check at Undo time finds nothing to keep (the other list stopped naming
+// the link between the preview and the Undo).
+#[test]
+fn retrodeck_direct_undo_never_removes_what_its_preview_kept() {
+    let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
+    let out = f.apply().unwrap();
+    let id = out.transaction.transaction_id.clone();
+    let metadata = f.projection.es_de_publication.gamelist_path.clone();
+    let launcher = f.projection.games[0].launcher.destination_path.clone();
+    let other = metadata
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .join("snes/gamelist.xml");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(
+        &other,
+        format!(
+            "<gameList>\n<game><path>{}</path></game>\n</gameList>\n",
+            quick_xml::escape::escape(launcher.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    let plan = restore_preview_with(&f.journal, &id, &DirectReader).unwrap();
+    assert!(plan.keep.contains(&launcher), "{}", plan.text);
+
+    // The other list drops the game after the preview was shown.
+    fs::write(&other, "<gameList>\n</gameList>\n").unwrap();
+    let result = restore_with(
+        &f.journal,
+        &id,
+        &AtomicBool::new(false),
+        &DirectReader,
+        &plan.keep,
+    )
+    .unwrap();
+    assert_eq!(result.phase, Phase::Completed, "{:?}", result.detail);
+    assert!(launcher.is_symlink(), "the preview showed it as kept");
+    let detail = result.detail.unwrap();
+    assert!(detail.contains("the preview showed it as kept"), "{detail}");
+    assert_eq!(fs::read_to_string(&metadata).unwrap(), XML);
+
+    // A fresh Undo, with a fresh preview that keeps nothing, finishes.
+    let plan = restore_preview_with(&f.journal, &id, &DirectReader).unwrap();
+    assert!(plan.keep.is_empty(), "{}", plan.text);
+    let result = restore_with(
+        &f.journal,
+        &id,
+        &AtomicBool::new(false),
+        &DirectReader,
+        &plan.keep,
+    )
+    .unwrap();
+    assert_eq!(result.phase, Phase::Restored, "{:?}", result.detail);
+    f.no_links();
+    f.unchanged();
+}
+
+// Codex P2 on #779 (removal.rs sibling lists): a sibling system folder that is
+// a link to another folder was skipped, so its list (which ES-DE follows) was
+// never consulted and a link it names could be removed. It is now an
+// unchecked list: every link is kept, and the result says so.
+#[test]
+fn retrodeck_direct_undo_keeps_every_link_while_a_sibling_system_folder_is_a_link() {
+    let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
+    let out = f.apply().unwrap();
+    let id = out.transaction.transaction_id.clone();
+    let metadata = f.projection.es_de_publication.gamelist_path.clone();
+    let launcher = f.projection.games[0].launcher.destination_path.clone();
+    let gamelists = metadata.parent().and_then(Path::parent).unwrap();
+    // The real "snes" folder lives elsewhere and its list names the link.
+    let elsewhere = gamelists.parent().unwrap().join("elsewhere-snes");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(
+        elsewhere.join("gamelist.xml"),
+        format!(
+            "<gameList>\n<game><path>{}</path></game>\n</gameList>\n",
+            quick_xml::escape::escape(launcher.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&elsewhere, gamelists.join("snes")).unwrap();
+
+    let plan = restore_preview_with(&f.journal, &id, &DirectReader).unwrap();
+    assert!(plan.keep.contains(&launcher), "{}", plan.text);
+    let result = restore_with(
+        &f.journal,
+        &id,
+        &AtomicBool::new(false),
+        &DirectReader,
+        &plan.keep,
+    )
+    .unwrap();
+    assert_eq!(result.phase, Phase::Completed, "{:?}", result.detail);
+    assert!(
+        launcher.is_symlink(),
+        "a link a linked folder may name stays"
+    );
+
+    // Without the link a fresh Undo finishes: nothing else keeps it.
+    fs::remove_file(gamelists.join("snes")).unwrap();
+    let plan = restore_preview_with(&f.journal, &id, &DirectReader).unwrap();
+    assert!(plan.keep.is_empty(), "{}", plan.text);
+}
+
+// Owner 2026-12-04/05: another system's list can name this export's link by
+// an absolute path, so it is consulted even when the export's own list is
+// exactly as published. Listed there: the link stays. That list cut off
+// cleanly between two games: every link stays. Free: Undo finishes.
+#[test]
+fn retrodeck_direct_undo_keeps_a_link_another_systems_list_names() {
+    let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
+    let out = f.apply().unwrap();
+    let id = out.transaction.transaction_id.clone();
+    let metadata = f.projection.es_de_publication.gamelist_path.clone();
+    let launcher = f.projection.games[0].launcher.destination_path.clone();
+    let other = metadata
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .join("snes/gamelist.xml");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    let naming = format!(
+        "<gameList>\n<game><path>{}</path></game>\n<game><path>./Other.sfc</path></game>\n</gameList>\n",
+        quick_xml::escape::escape(launcher.to_str().unwrap())
+    );
+    fs::write(&other, &naming).unwrap();
+
+    let plan = restore_preview_with(&f.journal, &id, &DirectReader).unwrap();
+    assert!(plan.keep.contains(&launcher), "{}", plan.text);
+    assert!(
+        plan.text.contains("goes back to exactly how it was"),
+        "{}",
+        plan.text
+    );
+
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.phase, Phase::Completed, "{:?}", result.detail);
+    let detail = result.detail.unwrap();
+    assert!(detail.contains("put back exactly as it was"), "{detail}");
+    assert!(
+        detail.contains("kept because ES-DE still lists"),
+        "{detail}"
+    );
+    assert!(launcher.is_symlink(), "the other list still names it");
+    assert_eq!(fs::read_to_string(&metadata).unwrap(), XML);
+    assert_eq!(fs::read_to_string(&other).unwrap(), naming);
+
+    // The other list now cut off cleanly before the game that named it.
+    let cut = "<gameList>\n<game><path>./Other.sfc</path></game>\n";
+    fs::write(&other, cut).unwrap();
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.phase, Phase::Completed, "{:?}", result.detail);
+    assert!(
+        result.detail.unwrap().contains("could not be checked"),
+        "an incomplete list is named"
+    );
+    assert!(launcher.is_symlink(), "an incomplete list frees nothing");
+    assert_eq!(fs::read_to_string(&other).unwrap(), cut);
+
+    // Complete, and no longer naming it: Undo finishes.
+    fs::write(&other, format!("{cut}</gameList>\n")).unwrap();
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.phase, Phase::Restored, "{:?}", result.detail);
+    f.no_links();
+    f.unchanged();
+}
+
+#[test]
+fn retrodeck_direct_undo_after_es_de_dropped_its_entry_removes_links_and_keeps_the_list() {
     let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
     let out = f.apply().unwrap();
     let metadata = &f.projection.es_de_publication.gamelist_path;
@@ -473,13 +707,96 @@ fn retrodeck_direct_changed_metadata_or_link_blocks_undo_preserves_evidence() {
         &AtomicBool::new(false),
     )
     .unwrap();
-    assert_eq!(result.phase, Phase::RecoveryRequired);
-    assert!(f.projection.games[0].launcher.destination_path.is_symlink());
+    assert_eq!(result.phase, Phase::Restored, "{:?}", result.detail);
+    f.no_links();
+    // Nothing of EmuWiz's was left in the list, so it is not written at all.
     assert_eq!(
         fs::read(metadata).unwrap(),
         b"<gameList><!-- external edit --></gameList>"
     );
-    assert_eq!(discover(&f.journal).0.len(), 1);
+    f.unchanged();
+}
+
+#[test]
+fn retrodeck_direct_undo_with_an_unrelated_edit_removes_only_its_entry() {
+    let f = Fixture::new("Game Boy Advance", "gba", "Game.gba", &[], true);
+    let out = f.apply().unwrap();
+    let metadata = f.projection.es_de_publication.gamelist_path.clone();
+    let mine = "<game><path>./Mine.gba</path><name>Mine</name></game>\r\n";
+    let published = fs::read_to_string(&metadata).unwrap();
+    fs::write(
+        &metadata,
+        published.replace("</gameList>", &format!("{mine}</gameList>")),
+    )
+    .unwrap();
+    let result = restore(
+        &f.journal,
+        &out.transaction.transaction_id,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(result.phase, Phase::Restored, "{:?}", result.detail);
+    assert!(result.detail.unwrap().contains("1 entry removed"));
+    f.no_links();
+    // Exactly the list from before EmuWiz published, plus the person's entry.
+    assert_eq!(
+        fs::read_to_string(&metadata).unwrap(),
+        XML.replace("</gameList>", &format!("{mine}</gameList>"))
+    );
+    f.unchanged();
+}
+
+#[test]
+fn retrodeck_direct_undo_keeps_an_entry_es_de_changed_with_its_links() {
+    let f = Fixture::new(
+        "PSX",
+        "psx",
+        "Game.cue",
+        &[("Track 01 Ω.bin", "track")],
+        true,
+    );
+    let out = f.apply().unwrap();
+    let metadata = f.projection.es_de_publication.gamelist_path.clone();
+    let launcher = f.projection.games[0].launcher.destination_path.clone();
+    let played = edit_entry(&metadata, &launcher, "<playcount>2</playcount>");
+    let id = out.transaction.transaction_id.clone();
+    let preview = restore_preview(&f.journal, &id).unwrap();
+    assert!(preview.contains("will be taken out"), "{preview}");
+    assert_eq!(
+        fs::read_to_string(&metadata).unwrap(),
+        played,
+        "a preview changes nothing"
+    );
+
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+
+    assert_eq!(result.phase, Phase::Completed, "{:?}", result.detail);
+    let detail = result.detail.unwrap();
+    assert!(detail.contains("1 entry changed since"), "{detail}");
+    assert!(
+        detail.contains("kept because ES-DE still lists"),
+        "{detail}"
+    );
+    // The entry, its launcher and the track its sheet names all stay.
+    assert_eq!(fs::read_to_string(&metadata).unwrap(), played);
+    assert!(
+        f.projection
+            .playing_library_plan
+            .operations
+            .iter()
+            .all(|op| op.destination_path.is_symlink()),
+        "a kept game keeps every file it needs"
+    );
+
+    // Once the person removes the entry, Undo finishes.
+    let at = played.find("<game>").unwrap();
+    let end = played[at..].find("</game>").unwrap() + at + "</game>".len();
+    let without = format!("{}{}", &played[..at], &played[end..]);
+    fs::write(&metadata, &without).unwrap();
+    let result = restore(&f.journal, &id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.phase, Phase::Restored, "{:?}", result.detail);
+    f.no_links();
+    assert_eq!(fs::read_to_string(&metadata).unwrap(), without);
     f.unchanged();
 }
 

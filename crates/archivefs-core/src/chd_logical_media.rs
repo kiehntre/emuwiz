@@ -47,6 +47,11 @@
 //!   only Form 1 sectors are supported - a Form 2 sector
 //!   encountered mid-read is a [`LogicalMediaError::DecodeFailed`], not a
 //!   silently wrong 2048 bytes. See [`extract_user_data`].
+//! - A **DVD** CHD (chdman's `DVD ` metadata, 2048-byte units, no CD track
+//!   metadata) is read as the single data area it is: logical block `n` is
+//!   unit `n`. A CHD that mixes `DVD ` with CD or GD-ROM track metadata, or
+//!   whose geometry is not 2048-byte units covering whole blocks, is
+//!   refused rather than guessed at.
 //! - No metadata/codec/frame chain is ever written back; this module has
 //!   no write path at all, matching `chd-rs` itself (read-only by design).
 //!
@@ -93,6 +98,9 @@ enum TrackKind {
     Mode1Raw,
     Mode1Cooked,
     Mode2Raw,
+    /// A DVD image: the CHD's unit is one 2048-byte logical block, stored
+    /// as it is (no sync, header or subcode to strip).
+    Dvd,
 }
 
 /// Why [`open_chd_track_logical_media`] could not produce a
@@ -253,6 +261,9 @@ fn build_chd_track_logical_media<R: Read + Seek>(
     let ChdMetadataOutcome::Observed(metadata) = &identity.metadata else {
         return Err(ChdLogicalMediaError::NoDataTrack);
     };
+    if is_dvd_chd(metadata) {
+        return build_dvd_logical_media(chd, identity);
+    }
     let candidate =
         select_candidate_data_track(metadata).ok_or(ChdLogicalMediaError::NoDataTrack)?;
     if candidate.track != 1 {
@@ -301,6 +312,59 @@ fn build_chd_track_logical_media<R: Read + Seek>(
         start_frame: 0,
         frame_count: u64::from(candidate.frames),
         track_kind,
+        cache: RefCell::new(None),
+    })
+}
+
+/// Whether the metadata describes a DVD image: a `DVD ` entry and no CD or
+/// GD-ROM track entry (a CHD claiming both is not guessed at, and falls to
+/// the track path, which refuses it).
+fn is_dvd_chd(metadata: &crate::chd_identity::ChdMetadataObservation) -> bool {
+    use crate::chd_identity::ChdMetadataTagKind as Tag;
+    let has = |wanted: fn(Tag) -> bool| metadata.entries.iter().any(|entry| wanted(entry.kind));
+    has(|kind| kind == Tag::Dvd)
+        && !has(|kind| {
+            matches!(
+                kind,
+                Tag::CdromOld
+                    | Tag::CdromTrack
+                    | Tag::CdromTrack2
+                    | Tag::CdromSession
+                    | Tag::GdromOld
+                    | Tag::GdromTrack
+            )
+        })
+}
+
+fn build_dvd_logical_media<R: Read + Seek>(
+    chd: Chd<R>,
+    identity: &crate::chd_identity::ChdIdentityObservation,
+) -> Result<ChdTrackLogicalMediaReader<R>, ChdLogicalMediaError> {
+    let Header::V5Header(header_v5) = chd.header() else {
+        return Err(ChdLogicalMediaError::Codec {
+            detail: "expected a CHD v5 header".to_string(),
+        });
+    };
+    let block = LOGICAL_BLOCK_BYTES as u64;
+    let hunk_bytes = u64::from(header_v5.hunk_bytes);
+    let unit_bytes = u64::from(header_v5.unit_bytes);
+    if unit_bytes != block
+        || hunk_bytes == 0
+        || !hunk_bytes.is_multiple_of(unit_bytes)
+        || identity.logical_bytes == 0
+        || !identity.logical_bytes.is_multiple_of(block)
+    {
+        return Err(ChdLogicalMediaError::Codec {
+            detail: "a DVD CHD must have 2048-byte units covering whole blocks".to_string(),
+        });
+    }
+    Ok(ChdTrackLogicalMediaReader {
+        chd: RefCell::new(chd),
+        hunk_bytes,
+        unit_bytes,
+        start_frame: 0,
+        frame_count: identity.logical_bytes / block,
+        track_kind: TrackKind::Dvd,
         cache: RefCell::new(None),
     })
 }
@@ -411,7 +475,7 @@ impl<R: Read + Seek> LogicalMedia for ChdTrackLogicalMediaReader<R> {
             let within_sector = (absolute % LOGICAL_BLOCK_BYTES as u64) as usize;
 
             let user_data = match self.track_kind {
-                TrackKind::Mode1Cooked => self
+                TrackKind::Mode1Cooked | TrackKind::Dvd => self
                     .read_cooked_sector(sector_index)
                     .map_err(|detail| LogicalMediaError::DecodeFailed { detail })?,
                 TrackKind::Mode1Raw | TrackKind::Mode2Raw => {
@@ -423,7 +487,7 @@ impl<R: Read + Seek> LogicalMedia for ChdTrackLogicalMediaReader<R> {
                         match self.track_kind {
                             TrackKind::Mode1Raw => RawCdSectorMode::Mode1Raw,
                             TrackKind::Mode2Raw => RawCdSectorMode::Mode2Raw,
-                            TrackKind::Mode1Cooked => unreachable!(),
+                            TrackKind::Mode1Cooked | TrackKind::Dvd => unreachable!(),
                         },
                     )
                     .map_err(|detail| LogicalMediaError::DecodeFailed { detail })?
@@ -580,6 +644,111 @@ mod tests {
     fn opens_a_valid_uncompressed_v5_chd() {
         let data = build_uncompressed_chd("MODE1_RAW", 2, 2, 2, [0; 20], mode1_pattern_sector);
         assert!(open_chd_track_logical_media(&data).is_ok());
+    }
+
+    /// An uncompressed CHD v5 of a DVD image: `DVD ` metadata, `unit_bytes`
+    /// units, `blocks` logical blocks of `block_pattern(n)` bytes, in hunks
+    /// of `blocks_per_hunk` units.
+    fn build_uncompressed_dvd_chd(
+        blocks: u32,
+        blocks_per_hunk: u32,
+        unit_bytes: u32,
+        extra_tag: Option<u32>,
+        block_pattern: impl Fn(u32) -> u8,
+    ) -> Vec<u8> {
+        let hunk_bytes = unit_bytes * blocks_per_hunk;
+        let logical_bytes = blocks as u64 * unit_bytes as u64;
+        let mut data = vec![0u8; 124];
+        data[0..8].copy_from_slice(CHD_MAGIC);
+        put_u32(&mut data, 8, 124);
+        put_u32(&mut data, 12, 5);
+        put_u64(&mut data, 32, logical_bytes);
+        put_u32(&mut data, 56, hunk_bytes);
+        put_u32(&mut data, 60, unit_bytes);
+        let meta_offset = data.len() as u64;
+        let mut tags = vec![u32::from_be_bytes(*b"DVD ")];
+        tags.extend(extra_tag);
+        for (index, tag) in tags.iter().enumerate() {
+            let payload: &[u8] = if index == 0 {
+                &[0]
+            } else {
+                b"TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:1 PREGAP:0 PGTYPE:NONE PGSUB:NONE POSTGAP:0"
+            };
+            data.extend_from_slice(&tag.to_be_bytes());
+            data.push(0);
+            data.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+            let next = if index + 1 == tags.len() {
+                0
+            } else {
+                data.len() as u64 + 8 + payload.len() as u64
+            };
+            data.extend_from_slice(&next.to_be_bytes());
+            data.extend_from_slice(payload);
+        }
+        let hunk_count = logical_bytes.div_ceil(hunk_bytes as u64) as u32;
+        let map_offset = data.len() as u64;
+        let map_end = map_offset + hunk_count as u64 * 4;
+        let hunk_data_start = map_end.div_ceil(hunk_bytes as u64).max(1) * hunk_bytes as u64;
+        let base_index = hunk_data_start / hunk_bytes as u64;
+        for index in 0..hunk_count {
+            data.extend_from_slice(&((base_index + index as u64) as u32).to_be_bytes());
+        }
+        data.resize(hunk_data_start as usize, 0);
+        for block in 0..blocks {
+            data.extend(std::iter::repeat_n(
+                block_pattern(block),
+                unit_bytes as usize,
+            ));
+        }
+        data.resize(
+            (hunk_data_start + hunk_count as u64 * hunk_bytes as u64) as usize,
+            0,
+        );
+        put_u64(&mut data, 40, map_offset);
+        put_u64(&mut data, 48, meta_offset);
+        data
+    }
+
+    #[test]
+    fn a_dvd_chd_reads_its_2048_byte_blocks_as_they_are() {
+        // Three blocks to a hunk and seven blocks: a read across a hunk edge
+        // and a last, partly filled hunk.
+        let data = build_uncompressed_dvd_chd(7, 3, 2048, None, |block| 0x10 + block as u8);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &data).unwrap();
+        let media = open_chd_track_logical_media_file(file.path()).unwrap();
+        assert_eq!(media.len(), 7 * 2048);
+        let mut across = vec![0u8; 4096];
+        media.read_at(2 * 2048, &mut across).unwrap();
+        assert!(across[..2048].iter().all(|byte| *byte == 0x12));
+        assert!(across[2048..].iter().all(|byte| *byte == 0x13));
+        let mut last = [0u8; 8];
+        media.read_at(7 * 2048 - 8, &mut last).unwrap();
+        assert_eq!(last, [0x16; 8]);
+        assert!(media.read_at(7 * 2048 - 4, &mut last).is_err());
+        let memory = open_chd_track_logical_media(&data).unwrap();
+        let mut first = [0u8; 4];
+        memory.read_at(0, &mut first).unwrap();
+        assert_eq!(first, [0x10; 4]);
+    }
+
+    #[test]
+    fn a_dvd_chd_with_other_geometry_or_cd_track_metadata_is_refused() {
+        // Not 2048-byte units.
+        let odd = build_uncompressed_dvd_chd(4, 2, 2352, None, |_| 1);
+        assert!(matches!(
+            open_chd_track_logical_media(&odd),
+            Err(ChdLogicalMediaError::Codec { .. })
+        ));
+        // `DVD ` beside a CD track entry is not guessed at as a DVD.
+        let dvd_only = build_uncompressed_dvd_chd(4, 2, 2048, None, |_| 1);
+        let mixed = build_uncompressed_dvd_chd(4, 2, 2048, Some(CDROM_TRACK2_TAG), |_| 1);
+        let metadata_of = |data: &[u8]| match observe_chd_identity(data).unwrap().metadata {
+            ChdMetadataOutcome::Observed(metadata) => metadata,
+            other => panic!("metadata not observed: {other:?}"),
+        };
+        assert!(is_dvd_chd(&metadata_of(&dvd_only)));
+        assert!(!is_dvd_chd(&metadata_of(&mixed)));
     }
 
     #[test]

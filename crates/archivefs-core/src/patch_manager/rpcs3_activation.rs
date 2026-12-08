@@ -2,7 +2,7 @@
 //! patch_config.yml may be created; no definition database is ever targeted.
 use super::*;
 use crate::game_identity::{
-    IdentityKind, IdentityPlatform, IdentityStatus, inspect_catalogued_game_identity,
+    IdentityKind, IdentityPlatform, IdentityStatus, inspect_library_game_identity,
 };
 use crate::launch::process_spawn::CapturedFileIdentity;
 use crate::param_sfo::{MAX_SFO_BYTES, SfoValue, parse_param_sfo};
@@ -242,7 +242,7 @@ fn inspect(selection: &Rpcs3ActivationSelection) -> Result<Inspection, String> {
         return Err("PS3 SELF evidence is unavailable".into());
     }
     evidence.push(self_evidence);
-    let identity = inspect_catalogued_game_identity(&selection.game, Some("PS3"));
+    let identity = inspect_library_game_identity(&selection.game, Some("PS3"));
     let title_evidence: Vec<_> = identity
         .evidence
         .iter()

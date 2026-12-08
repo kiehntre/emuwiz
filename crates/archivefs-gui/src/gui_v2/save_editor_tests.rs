@@ -450,3 +450,215 @@ fn a_value_no_game_has_shown_is_labelled_before_and_after_the_edit() {
         "Game Corner coins was not fully tested. Replace my save anyway"
     );
 }
+
+/// A save no built-in format knows, and a template of the person's for it.
+fn quest_scene() -> (
+    Scene,
+    PathBuf,
+    archivefs_core::save_editor::template::Template,
+) {
+    use archivefs_core::save_editor::template::{
+        ByteOrder, Encoding, Kind, Template, TemplateField,
+    };
+    let scene = scene();
+    let path = scene.save.with_file_name("Quest.srm");
+    let mut bytes: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
+    bytes[0x40] = 3;
+    fs::write(&path, &bytes).unwrap();
+    // RetroArch's history ties Quest.srm to one game file.
+    let history = scene
+        ._home
+        .path()
+        .join(".config/retroarch/content_history.lpl");
+    fs::write(
+        scene._home.path().join(".config/retroarch/retroarch.cfg"),
+        format!("content_history_path = \"{}\"\n", history.display()),
+    )
+    .unwrap();
+    fs::write(
+        &history,
+        r#"{"version":"1.5","items":[{"path":"/roms/quest/Quest.gb","label":"","core_path":"/cores/x_libretro.so","core_name":"X","crc32":"","db_name":""}]}"#,
+    )
+    .unwrap();
+    let mut template = Template::new("Quest values", 4096);
+    template.game = "Quest".into();
+    template.recognise.games.push("game file Quest.gb".into());
+    template.fields.push(TemplateField {
+        id: "lives".into(),
+        label: "Lives".into(),
+        group: String::new(),
+        at: 0x40,
+        size: 1,
+        order: ByteOrder::Little,
+        encoding: Encoding::Binary,
+        bits: None,
+        kind: Kind::Number { min: 0, max: 99 },
+    });
+    (scene, path, template)
+}
+
+#[test]
+fn a_users_template_opens_view_only_until_accepted_and_is_never_shown_as_verified() {
+    let (mut scene, path, template) = quest_scene();
+    let store = scene.state.templates.clone().unwrap();
+    store.save(&template, None).unwrap();
+    scene.state.started = true;
+    scene.state.refresh(&scene.ctx.clone());
+    wait(&mut scene);
+    assert!(visible(&mut scene).contains("Quest (user template)"));
+    scene.state.open_path(&scene.ctx.clone(), path.clone());
+    wait(&mut scene);
+    let text = visible(&mut scene);
+    for expected in [
+        "User-defined template",
+        "Not verified by EmuWiz",
+        "View only",
+        "Accept this template",
+        "Lives",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    assert!(!text.contains("Checksums correct"));
+    let document = &mut scene.state.opened.as_mut().unwrap().document;
+    assert!(document.set("lives", &Value::Number(9)).is_err());
+    scene.state.accept_template(&scene.ctx.clone());
+    wait(&mut scene);
+    assert!(store.accepted(&template));
+    let text = visible(&mut scene);
+    assert!(text.contains("Accepted by you") && text.contains("User-defined template"));
+    let document = &mut scene.state.opened.as_mut().unwrap().document;
+    document.set("lives", &Value::Number(9)).unwrap();
+    assert_eq!(
+        fs::read(&path).unwrap()[0x40],
+        3,
+        "nothing is written by an edit"
+    );
+}
+
+#[test]
+fn a_template_not_linked_to_the_saves_game_waits_for_confirmation() {
+    let (mut scene, path, mut template) = quest_scene();
+    template.recognise.games.clear();
+    let store = scene.state.templates.clone().unwrap();
+    let stored = store.save(&template, None).unwrap();
+    store.accept(&stored.template).unwrap();
+    scene.state.started = true;
+    scene.state.refresh(&scene.ctx.clone());
+    wait(&mut scene);
+    let text = visible(&mut scene);
+    assert!(!text.contains("Quest (user template)"), "{text}");
+    assert!(text.contains("Not linked to a template"), "{text}");
+    // Accepted, the same size, yet not opened with it on its own.
+    scene.state.open_path(&scene.ctx.clone(), path.clone());
+    wait(&mut scene);
+    assert!(scene.state.opened.is_none());
+    assert!(visible(&mut scene).contains("Open with “Quest values”…"));
+    scene.state.choosing = Some(stored);
+    let text = visible(&mut scene);
+    for expected in [
+        "Use this template for this save?",
+        "is not linked to any game yet",
+        "this save belongs to game file Quest.gb",
+        "Use it once",
+        "Use it and link it to game file Quest.gb",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    assert!(
+        scene.state.opened.is_none(),
+        "nothing opens until confirmed"
+    );
+    assert!(
+        !text.contains("Remember it for this save"),
+        "a save of a known game is linked by its game, not its file"
+    );
+}
+
+#[test]
+fn an_unidentified_save_can_remember_its_template_and_then_opens_without_asking() {
+    let (mut scene, path, mut template) = quest_scene();
+    template.recognise.games.clear();
+    // No play history: EmuWiz cannot tell which game the save is.
+    fs::write(
+        scene._home.path().join(".config/retroarch/retroarch.cfg"),
+        "",
+    )
+    .unwrap();
+    let store = scene.state.templates.clone().unwrap();
+    let stored = store.save(&template, None).unwrap();
+    scene.state.started = true;
+    scene.state.refresh(&scene.ctx.clone());
+    wait(&mut scene);
+    scene.state.open_path(&scene.ctx.clone(), path.clone());
+    wait(&mut scene);
+    assert!(scene.state.opened.is_none());
+    scene.state.choosing = Some(stored.clone());
+    let text = visible(&mut scene);
+    for expected in [
+        "EmuWiz cannot tell which game this save belongs to",
+        "Use it once",
+        "Remember it for this save",
+        "Cancel",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    assert!(!text.contains("link it to"), "no game to link to");
+
+    // Remembered: the next opening asks nothing, and the choice can be undone.
+    let context = scene
+        .state
+        .found
+        .saves
+        .iter()
+        .find(|save| save.path == path)
+        .unwrap()
+        .context
+        .clone();
+    store
+        .remember(
+            &path,
+            &archivefs_core::save_editor::template::store::Remembered {
+                template: stored.key.clone(),
+                context,
+            },
+        )
+        .unwrap();
+    scene.state.choosing = None;
+    scene.state.refresh(&scene.ctx.clone());
+    wait(&mut scene);
+    assert!(visible(&mut scene).contains("remembered for this save"));
+    scene.state.open_path(&scene.ctx.clone(), path.clone());
+    wait(&mut scene);
+    assert!(
+        scene.state.opened.is_some(),
+        "opened with the remembered template"
+    );
+    let text = visible(&mut scene);
+    for expected in [
+        "Remembered for this save, not verified",
+        "Change template…",
+        "Forget remembered template",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    assert!(!text.contains("Use this template for this save?"));
+    assert!(text.contains("Your templates ("), "the template list");
+}
+
+#[test]
+fn a_file_no_format_knows_offers_the_templates_that_fit_it() {
+    let (mut scene, path, template) = quest_scene();
+    let store = scene.state.templates.clone().unwrap();
+    let elsewhere = scene._home.path().join("Quest copy.sav");
+    fs::copy(&path, &elsewhere).unwrap();
+    scene.state.started = true;
+    scene.state.refresh(&scene.ctx.clone());
+    wait(&mut scene);
+    scene.state.open_path(&scene.ctx.clone(), elsewhere.clone());
+    wait(&mut scene);
+    assert!(visible(&mut scene).contains("None of your own templates fits this file"));
+    store.save(&template, None).unwrap();
+    scene.state.refresh(&scene.ctx.clone());
+    wait(&mut scene);
+    assert!(visible(&mut scene).contains("Open with “Quest values”"));
+}

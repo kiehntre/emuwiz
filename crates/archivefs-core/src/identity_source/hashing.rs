@@ -217,6 +217,24 @@ impl FileFingerprint {
                 .is_some_and(|opened| opened == *self)
     }
 
+    /// Whether this fingerprint describes the file whose facts were just
+    /// asked: the same object (device and inode), size, modification time
+    /// and change time. A fingerprint with no object never agrees.
+    pub fn agrees_with(&self, facts: &crate::source_availability::FileFacts) -> bool {
+        let (Some(object), Some(modified), Some(changed)) =
+            (self.object, facts.modified, facts.changed)
+        else {
+            return false;
+        };
+        facts.is_file()
+            && self.size_bytes == facts.size
+            && self.modified_unix_seconds == Some(modified.0)
+            && object.modified_nanoseconds == i64::from(modified.1)
+            && (object.changed_seconds, object.changed_nanoseconds)
+                == (changed.0, i64::from(changed.1))
+            && (object.device, object.inode) == (facts.device, facts.inode)
+    }
+
     /// Whether this fingerprint still describes the file on disk.
     pub fn still_current(&self) -> bool {
         Self::observe(&self.path).is_some_and(|current| &current == self)
@@ -637,6 +655,7 @@ fn hex(bytes: &[u8]) -> String {
 /// Eight bytes are folded per step through eight 256-entry tables built at
 /// compile time ("slicing by 8"). The bit-at-a-time loop this replaces was
 /// the slowest part of verifying a game: slower than MD5 and SHA-1 together.
+#[derive(Clone)]
 pub struct Crc32 {
     state: u32,
 }

@@ -433,6 +433,8 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
     state.want_shots(ui.ctx(), &game);
     let mut request = None;
     let mut act = None;
+    let mut repair = None;
+    let mut answer = None;
     card(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.heading(state.title(at));
@@ -481,7 +483,16 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
             ui.strong(format!("On memory cards ({})", saves.len()));
             for index in &saves {
                 ui.separator();
-                card_save(ui, state, *index, idle, &mut act, &mut request);
+                card_save(
+                    ui,
+                    state,
+                    *index,
+                    idle,
+                    &mut act,
+                    &mut request,
+                    &mut repair,
+                    &mut answer,
+                );
             }
         });
     }
@@ -510,6 +521,10 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
                 save_state(ui, state, *index, idle, &mut act);
             }
         });
+    }
+    answer_restore(state, ui.ctx(), answer);
+    if let Some((card, save)) = repair {
+        state.prepare_repair(ui.ctx(), card, save);
     }
     if let Some(act) = act {
         state.act(ui.ctx(), act);
@@ -699,6 +714,7 @@ fn check_button(ui: &mut egui::Ui, state: &State, id: i64, storage: Storage) -> 
         .clicked()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn card_save(
     ui: &mut egui::Ui,
     state: &State,
@@ -706,12 +722,15 @@ fn card_save(
     idle: bool,
     act: &mut Option<Act>,
     request: &mut Option<Request>,
+    repair: &mut Option<(PathBuf, String)>,
+    answer: &mut Option<bool>,
 ) {
     let entry = &state.library.entries[index];
     let EntryKind::CardSave {
         name,
         card_format,
         export_format,
+        repairable,
     } = &entry.kind
     else {
         return;
@@ -773,7 +792,27 @@ fn card_save(
         if action_button(ui, "Open the card", ActionStyle::Quiet, idle).clicked() {
             *request = Some(Request::OpenCard(entry.source.clone()));
         }
+        if *repairable
+            && action_button(ui, "Repair this save…", ActionStyle::Primary, idle)
+                .on_hover_text(
+                    "Makes a repaired copy of the card, checks it and shows what will change. \
+                     Nothing is written to the card until you confirm.",
+                )
+                .clicked()
+        {
+            *repair = Some((entry.source.clone(), name.clone()));
+        }
     });
+    if let Some(preview) = &state.restoring
+        && preview.backup.source == entry.source
+        && preview
+            .backup
+            .repair
+            .as_ref()
+            .is_some_and(|repair| &repair.save_name == name)
+    {
+        *answer = restore_question(ui, preview, idle).or(*answer);
+    }
 }
 
 fn save_state(ui: &mut egui::Ui, state: &State, index: usize, idle: bool, act: &mut Option<Act>) {
@@ -1089,7 +1128,15 @@ pub(super) fn answer_restore(state: &mut State, ctx: &egui::Context, answer: Opt
                 state.act(ctx, Act::Restore(preview));
             }
         }
-        Some(false) => state.restoring = None,
+        Some(false) => {
+            // Said no to a repair: its copy was made for nothing.
+            if let Some(preview) = state.restoring.take()
+                && preview.backup.repair.is_some()
+                && state.job.is_none()
+            {
+                state.act(ctx, Act::DropRepair(Box::new(preview.backup.clone())));
+            }
+        }
         _ => {}
     }
 }
@@ -1114,8 +1161,51 @@ pub(super) fn missing_folders(folders: &[PathBuf]) -> String {
     }
 }
 
+/// What a repair would do, and the choice; `None` until one is made.
+fn repair_question(
+    ui: &mut egui::Ui,
+    preview: &RestorePreview,
+    repair: &CardRepair,
+    idle: bool,
+) -> Option<bool> {
+    let mut answer = None;
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(format!(
+            "Repair the save {} so that games can find it again?",
+            repair.save_name
+        ));
+        ui.add(
+            egui::Label::new(egui::RichText::new(preview.card.display().to_string()).monospace())
+                .wrap(),
+        );
+        ui.label(format!(
+            "Only that save folder's own records change ({} page(s) of the card). Every save on \
+             the card, this one too, keeps exactly the files it has: this was checked in the \
+             repaired copy.",
+            repair.changed_pages
+        ));
+        ui.label(
+            "The card as it is now is backed up and verified first. Undo, under “Card changes”, \
+             puts it back while the card has not been used since. Close the emulators first.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            if action_button(ui, "Back up and repair", ActionStyle::Primary, idle).clicked() {
+                answer = Some(true);
+            }
+            if action_button(ui, "Cancel", ActionStyle::Quiet, true).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer
+}
+
 /// What a restore would do, and the choice; `None` until one is made.
 fn restore_question(ui: &mut egui::Ui, preview: &RestorePreview, idle: bool) -> Option<bool> {
+    if let Some(repair) = &preview.backup.repair {
+        return repair_question(ui, preview, repair, idle);
+    }
     let names = |names: &[String]| {
         if names.is_empty() {
             "none".to_string()

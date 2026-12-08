@@ -224,8 +224,9 @@ pub fn discover_executables(explicit: &[PathBuf], path_env: Option<&OsStr>) -> E
     super::native_support::discover_executables(explicit, path_env, &[ADAPTER_ID])
 }
 
-/// Upstream's read-only version option is `-v`. Output may be supplied by an
-/// existing discovery worker; this planner does not execute a version probe.
+/// Upstream's read-only version option is `-v` (it prints the version and
+/// exits before reading any configuration). The planner never runs it; only
+/// the explicit check in `atari800_setup::check_atari800_version` does.
 pub fn parse_version(output: &str) -> Option<String> {
     if output.len() > 4096 {
         return None;
@@ -271,18 +272,9 @@ fn validate_media(media: &Atari800Media, source: &SourceProvenance) -> Result<()
     let h = prefix(source, 16)?;
     let len = source.original_identity.size;
     // These are attachment guards for upstream AFILE/SIO, NOT a new platform
-    // identity parser. Conservative conventional floppy sizes only (<=184336).
+    // identity parser. Floppy-scale disks only (see `atr_envelope_is_valid`).
     let valid = match media.format {
-        Atari800MediaFormat::Atr if h.len() == 16 && h[..2] == [0x96, 0x02] => {
-            let paragraphs = u32::from_le_bytes([h[2], h[3], h[6], h[7]]) as u64;
-            let sector = u16::from_le_bytes([h[4], h[5]]);
-            paragraphs * 16 + 16 == len
-                && match sector {
-                    128 => matches!(len - 16, 92160 | 133120),
-                    256 => matches!(len - 16, 183936 | 184320),
-                    _ => false,
-                }
-        }
+        Atari800MediaFormat::Atr => atr_envelope_is_valid(&h, len),
         Atari800MediaFormat::Xfd if h.len() == 16 => {
             matches!(len, 92160 | 133120 | 183936 | 184320) && !non_xfd_dispatch(&h, len)
         }
@@ -294,6 +286,48 @@ fn validate_media(media: &Atari800Media, source: &SourceProvenance) -> Result<()
         ));
     }
     Ok(())
+}
+
+/// Most sectors a floppy-scale ATR may declare: 1440 is a double-sided
+/// double-density (XF551) disk. Anything larger is a hard-disk image, which
+/// this floppy route does not attach.
+pub(super) const MAX_ATR_FLOPPY_SECTORS: u64 = 1440;
+
+/// The ATR envelope as upstream SIO mounts it: a 16-byte header (magic
+/// 0x0296, size in 16-byte paragraphs split low word / high word, sector size)
+/// followed by the sectors. The sector count comes from the header, as in
+/// upstream. On a 256-byte disk an odd number of 128-byte chunks is the
+/// documented logical layout whose three boot sectors are stored as 128 bytes;
+/// an even number stores every sector as 256 bytes.
+///
+/// The file may hold fewer sectors than the header declares (catalogued disks
+/// are often stored with their unused tail sectors cut off; upstream reads the
+/// sectors present), but it must end on a sector boundary of the declared
+/// layout and must never hold more than the header declares.
+fn atr_envelope_is_valid(h: &[u8], len: u64) -> bool {
+    if h.len() != 16 || h[..2] != [0x96, 0x02] || len <= 16 {
+        return false;
+    }
+    let declared = u32::from_le_bytes([h[2], h[3], h[6], h[7]]) as u64 * 16;
+    let data = len - 16;
+    if data > declared {
+        return false;
+    }
+    // (declared sector count, data ends on a sector boundary)
+    let (sectors, aligned) = match u16::from_le_bytes([h[4], h[5]]) {
+        128 if declared.is_multiple_of(128) => (declared / 128, data.is_multiple_of(128)),
+        256 if declared.is_multiple_of(256) => (declared / 256, data.is_multiple_of(256)),
+        256 if declared % 256 == 128 && declared >= 3 * 128 => (
+            3 + (declared - 3 * 128) / 256,
+            if data <= 3 * 128 {
+                data.is_multiple_of(128)
+            } else {
+                (data - 3 * 128).is_multiple_of(256)
+            },
+        ),
+        _ => return false,
+    };
+    aligned && (1..=MAX_ATR_FLOPPY_SECTORS).contains(&sectors)
 }
 
 // AFILE_DetectFileType tests these BEFORE its raw XFD size fallback. Refuse,
@@ -331,6 +365,12 @@ pub struct Atari800Plan {
 }
 
 impl Atari800Plan {
+    /// SHA-256 of the program bytes this plan bound (None above the hashing
+    /// limit, which the explicit version check refuses anyway).
+    pub fn executable_sha256(&self) -> Option<[u8; 32]> {
+        self.executable_binding.sha256
+    }
+
     pub fn preparation_state(&self) -> Atari800PreparationState {
         Atari800PreparationState::NeedsScratchPreparation
     }

@@ -56,6 +56,9 @@ fn a_checksum_or_platform_echo_is_not_an_identity() {
     assert_eq!(category(IdentityKind::NesHeader), "attribute");
     assert_eq!(category(IdentityKind::Ps2Serial), "identity");
     assert_eq!(category(IdentityKind::DolphinGameId), "identity");
+    // A catalogue match is an identity: exact whole-file hash in the system's own
+    // complete TOSEC catalogue, never a bare checksum echo.
+    assert_eq!(category(IdentityKind::TosecWholeFileMatch), "identity");
 }
 
 #[test]

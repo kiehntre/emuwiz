@@ -237,6 +237,50 @@ pub fn local_adf_media(path: &Path) -> Result<LocalAdfMedia, FsUaeAdfLaunchError
     })
 }
 
+impl LocalAdfMedia {
+    /// For handing the media facts from the process that read the ADF (the
+    /// storage reader, for an ADF that is not on local disks) to EmuWiz.
+    pub fn to_answer(&self) -> Vec<u8> {
+        let time = |time: Option<std::time::SystemTime>| {
+            time.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|since| (since.as_secs(), since.subsec_nanos()))
+        };
+        serde_json::json!({
+            "sha256": self.sha256,
+            "size": self.size,
+            "device": self.identity.device,
+            "inode": self.identity.inode,
+            "identity_size": self.identity.size,
+            "modified": time(self.identity.modified),
+            "changed": time(self.identity.changed),
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// The media facts [`to_answer`](Self::to_answer) wrote, for `path`.
+    pub fn from_answer(path: &Path, answer: &[u8]) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_slice(answer).ok()?;
+        let time = |name: &str| {
+            let (seconds, nanos): (u64, u32) =
+                serde_json::from_value(value.get(name)?.clone()).ok()?;
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(seconds, nanos))
+        };
+        Some(Self {
+            path: path.to_path_buf(),
+            sha256: value.get("sha256")?.as_str()?.to_string(),
+            size: value.get("size")?.as_u64()?,
+            identity: crate::launch::process_spawn::CapturedFileIdentity {
+                device: value.get("device")?.as_u64()?,
+                inode: value.get("inode")?.as_u64()?,
+                size: value.get("identity_size")?.as_u64()?,
+                modified: time("modified"),
+                changed: time("changed"),
+            },
+        })
+    }
+}
+
 /// Builds the click-time request for one discovered FS-UAE profile, binding
 /// the exact media, executable and configuration objects seen now. Profile
 /// refusals are the same ones the verified-game route applies.

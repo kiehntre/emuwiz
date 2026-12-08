@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use archivefs_core::cheat_finder::cheat_store::{
     self, CheatStore, Edit, GameKey, KIND_FREEZE, KIND_SET_ONCE, SavedCheat, Stage,
 };
-use archivefs_core::cheat_finder::play_cheats::{SET_ONCE_IN_PLAY, ps2_key_if_saved};
+use archivefs_core::cheat_finder::play_cheats::SET_ONCE_IN_PLAY;
 use eframe::egui;
 
 /// The largest game file looked at here (matches Play's limit).
@@ -88,8 +88,10 @@ impl GameCheats {
     }
 
     fn load(&mut self, content: &Path) {
-        let meta = std::fs::symlink_metadata(content).ok();
-        let stamp = meta.as_ref().map(|m| (m.len(), m.modified().ok()));
+        // Asked off this thread unless the file is on this computer's own
+        // disks; nothing is shown until its facts are known.
+        let meta = crate::storage_gate::facts(content);
+        let stamp = meta.as_ref().map(|m| (m.size, m.modified_time()));
         let same = matches!(
             (&self.for_file, stamp),
             (Some((p, s, t)), Some((ls, lt))) if p == content && *s == ls && *t == lt
@@ -105,7 +107,7 @@ impl GameCheats {
             return;
         };
         self.for_file = Some((content.to_path_buf(), size, time));
-        let plain = meta.is_some_and(|m| m.file_type().is_file());
+        let plain = meta.is_some_and(|m| m.is_file());
         if !plain {
             return;
         }
@@ -125,25 +127,42 @@ impl GameCheats {
             }
         }
         // A cartridge is keyed by its whole file; a larger file only as a
-        // PlayStation 2 disc (serial and executable CRC, read bounded),
-        // the way Cheat Finder saved its cheats.
-        let key = if size <= MAX_GAME_BYTES {
-            GameKey::of_file(content)
+        // PlayStation 2 disc (serial and executable CRC, a bounded read),
+        // the way Cheat Finder saved its cheats. Either is found off this
+        // thread, and once for an unchanged file, and by the child reader
+        // unless the file is on this computer's own disks.
+        let job = if size <= MAX_GAME_BYTES {
+            "cheat-key"
         } else {
-            match ps2_key_if_saved(&store, content) {
-                Some(key) => Ok(key),
-                None => return,
-            }
+            "ps2-cheat-key"
         };
-        match key {
+        let Some(key) = crate::storage_gate::job(job, &[], content) else {
+            // Not known yet: looked at again on the next frame.
+            self.for_file = None;
+            return;
+        };
+        let key = match &*key {
+            Ok(answer) if answer.len() == 44 => Ok(GameKey {
+                sha256: answer[..32].try_into().unwrap_or_default(),
+                crc32: u32::from_le_bytes(answer[32..36].try_into().unwrap_or_default()),
+                size: u64::from_le_bytes(answer[36..44].try_into().unwrap_or_default()),
+                basename_hint: content
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            }),
+            Ok(_) => Err("the game file could not be read".to_string()),
+            Err(error) => Err(error.clone()),
+        };
+        match &key {
             Ok(key) => {
-                match store.list(&key) {
+                match store.list(key) {
                     Ok(c) => self.cheats = c,
                     Err(e) => self.error = Some(e),
                 }
-                self.key = Some(key);
+                self.key = Some(key.clone());
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => self.error = Some(e.clone()),
         }
     }
 

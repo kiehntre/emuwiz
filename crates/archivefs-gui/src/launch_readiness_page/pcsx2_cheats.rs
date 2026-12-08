@@ -136,6 +136,8 @@ impl State {
         let (note_sender, note_receiver) = mpsc::channel();
         thread::spawn(move || {
             let result = (|| {
+                // The storage answers first, like every other launch worker.
+                crate::storage_gate::before_launch(&selected.selected_content_path)?;
                 let root = CheatStore::default_root()?;
                 let store = CheatStore::open(&root)?;
                 let play = prepare_ps2(&store, &root, &selected.selected_content_path)?
@@ -273,9 +275,13 @@ impl State {
         self.message = None;
         let firmware = firmware.to_vec();
         let (sender, receiver) = mpsc::channel();
+        let storage = request.selected_content_path.clone();
         thread::spawn(move || {
-            let result = Pcsx2ProfileDiscoveryRoots::from_environment()
-                .map_err(|e| e.to_string())
+            // The storage answers first, whichever page's button this was.
+            let result = crate::storage_gate::before_launch(&storage)
+                .and_then(|()| {
+                    Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|e| e.to_string())
+                })
                 .and_then(|roots| {
                     launch_pcsx2_cheats(approved, &roots, &firmware, &CheatRuntimeRoots::default())
                 });

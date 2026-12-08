@@ -7,6 +7,7 @@
 #[path = "native_romm.rs"]
 pub(super) mod native_romm;
 
+mod disc_save_choice;
 mod interrupted_installs;
 #[cfg(test)]
 mod interrupted_installs_tests;
@@ -17,6 +18,9 @@ mod save_choice;
 mod cemu_stop_tests;
 #[cfg(test)]
 mod fresh_session_cheats_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "native_workflows/mesen_stop_tests.rs"]
+mod mesen_stop_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod retroarch_stop_tests;
 
@@ -102,6 +106,9 @@ pub(super) struct NativeWorkflows {
     /// How often that stand-in was pressed through to a launch.
     #[cfg(test)]
     pub(super) test_launches: usize,
+    /// The stand-in launch button's id, once drawn.
+    #[cfg(test)]
+    pub(super) test_launch_id: Option<egui::Id>,
     /// What the readiness checks answer for the drawn pages, in place of
     /// scanning emulators this test does not have. Play itself still builds
     /// its own input.
@@ -137,6 +144,10 @@ pub(super) struct NativeWorkflows {
     save_check: Option<save_choice::SaveCheck>,
     /// A Play waiting for the person to choose a save.
     save_choice: Option<save_choice::SaveChoice>,
+    /// The disc-save check of the current Play press (see `disc_save_choice`).
+    disc_check: Option<disc_save_choice::DiscCheck>,
+    /// A multi-disc Play waiting for the person to choose a save.
+    disc_choice: Option<disc_save_choice::DiscChoice>,
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
     /// Stage B: the next Play is plain, without the cheats ("Play without
@@ -155,16 +166,14 @@ pub(super) struct NativeWorkflows {
     /// stack of each frame that moves an `App` (a GUI test overflowed).
     source_check:
         Box<std::cell::RefCell<launch_readiness_summary::source_availability::SourceCheck>>,
+    /// A Recheck asked for this game's file to be read again; it is, once
+    /// its storage has answered.
+    reload_when_open: Option<PathBuf>,
     /// The last answer to Play was that its storage check is still running.
     waiting_for_source: bool,
     /// The last Play was refused because its storage is not delivering the
     /// file: the card says so, and the Launch page is not opened for it.
     source_refused: bool,
-    /// A press on the Launch page's launch panel waiting for the storage
-    /// answer Play would take, and when it was pressed.
-    launch_press: Option<std::time::Instant>,
-    /// Where the launch panel was last drawn.
-    launch_panel_rect: Option<egui::Rect>,
     /// The launch input the pages are drawing. Never read by Play or any
     /// other action; see [`launch_input_memo`].
     launch_input_memo: launch_input_memo::LaunchInputMemo,
@@ -404,6 +413,7 @@ pub(super) fn offers_review_identity(input: &launch_readiness_page::LaunchReadin
             launch_readiness_page::IdentityUnknownReason::SystemNotChosen
                 | launch_readiness_page::IdentityUnknownReason::NotConfirmed
                 | launch_readiness_page::IdentityUnknownReason::FolderOnly(_)
+                | launch_readiness_page::IdentityUnknownReason::FolderOnlyNoRoute(_)
                 | launch_readiness_page::IdentityUnknownReason::SystemUnknown
                 | launch_readiness_page::IdentityUnknownReason::MediaConflict { .. },
         ) | launch_readiness_page::LaunchReadinessInput::DiscFilesUnresolved(_)
@@ -472,7 +482,9 @@ pub(super) fn identity_next_step(
             "Choose system",
             "Next step: Choose system sets the system for this game after you review its confirmation. Without a system EmuWiz cannot pick an emulator.",
         ),
-        Input::IdentityUnknown(Reason::FolderOnly(_) | Reason::SystemUnknown) => (
+        Input::IdentityUnknown(
+            Reason::FolderOnly(_) | Reason::FolderOnlyNoRoute(_) | Reason::SystemUnknown,
+        ) => (
             CHANGE_SYSTEM_PERMANENTLY,
             "Or change the system permanently: Review identity saves your choice for this game. It then outranks later automatic detection until you choose \"Use the detected system again\".",
         ),
@@ -514,18 +526,37 @@ pub(super) const UNVERIFIED_LAUNCH_NEXT_STEP: &str = "Next step: Review identity
 
 /// The Launch page's scroller: the shared page-content scroller that brings a
 /// control into view when keyboard focus reaches it (see `simple_shell`).
+///
+/// It scrolls in the height the page has left. In a small window (1100x720
+/// with the "How do you play this game?" box above it) that was a one-row
+/// strip (#753 acceptance), so it is never given less than
+/// [`LAUNCH_LIST_MIN_HEIGHT`]: the page around it scrolls to reach the rest.
 pub(super) fn launch_scroll<R>(
     ui: &mut egui::Ui,
     game_id: i64,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    super::simple_shell::show_focus_reveal_scroll_entering(
-        ui,
-        ("v2_native_launch", game_id),
-        [true, true],
-        content,
+    let scroller = |ui: &mut egui::Ui| {
+        super::simple_shell::show_focus_reveal_scroll_entering(
+            ui,
+            ("v2_native_launch", game_id),
+            [true, true],
+            content,
+        )
+    };
+    if ui.available_height() >= LAUNCH_LIST_MIN_HEIGHT {
+        return scroller(ui);
+    }
+    ui.allocate_ui(
+        egui::vec2(ui.available_width(), LAUNCH_LIST_MIN_HEIGHT),
+        scroller,
     )
+    .inner
 }
+
+/// The least height the Launch page's readiness list is shown in: enough for
+/// a status row, its explanation and a button without scrolling inside it.
+pub(super) const LAUNCH_LIST_MIN_HEIGHT: f32 = 320.0;
 
 /// What the game page already knows about this entry before readiness runs.
 #[derive(Clone, Copy, Default)]
@@ -678,8 +709,8 @@ impl NativeWorkflows {
             launch_test_button: false,
             #[cfg(test)]
             test_launches: 0,
-            launch_press: None,
-            launch_panel_rect: None,
+            #[cfg(test)]
+            test_launch_id: None,
             #[cfg(test)]
             shown_input_for_test: None,
             launch_kind: None,
@@ -694,12 +725,15 @@ impl NativeWorkflows {
             waiting_for_bios: false,
             save_check: None,
             save_choice: None,
+            disc_check: None,
+            disc_choice: None,
             play_check_failed: None,
             plain_next: false,
             card_play_refused: None,
             saved_source_history: SavedSourceHistory::default(),
             route_truth: Default::default(),
             source_check: Default::default(),
+            reload_when_open: None,
             waiting_for_source: false,
             source_refused: false,
             launch_input_memo: Default::default(),
@@ -739,6 +773,7 @@ impl NativeWorkflows {
 
     pub(super) fn poll(&mut self, context: &egui::Context, activity: &mut Activity) {
         self.show_save_choice(context);
+        self.show_disc_choice(context);
         self.scummvm_trainer.poll();
         self.poll_texture_jobs(context);
         self.poll_cheat_catalogues(context);
@@ -1001,6 +1036,7 @@ impl NativeWorkflows {
             };
             let has_route = |system: &str| {
                 crate::emulator_setup::beebjit::has_route(path, system)
+                    || crate::emulator_setup::amiga_adf::has_route(path, system)
                     || environment.is_some_and(|environment| {
                         archivefs_core::launch::planning::retroarch_core_installed_for(
                             system,
@@ -1061,22 +1097,12 @@ impl NativeWorkflows {
         self.pending_on_card = false;
         self.continue_pending_play(ui.ctx(), game_id);
         let play_waiting = self.play_pending() == Some(game_id);
-        // The panel's own launch buttons start a game without Play: they are
-        // held to the same storage answer.
-        let press = ui.input(|input| {
-            let in_panel = self
-                .launch_panel_rect
-                .zip(input.pointer.interact_pos())
-                .is_some_and(|(panel, at)| panel.contains(at));
-            if input.pointer.primary_pressed() && in_panel {
-                LaunchPress::Pointer
-            } else if input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space) {
-                LaunchPress::Key
-            } else {
-                LaunchPress::None
-            }
-        });
-        let source = self.launch_page_source(path, press);
+        // The panel's launch buttons stay on with the last answer that the
+        // storage was delivering: a press launches at once, and the launch's
+        // own worker asks the storage first (bounded, off this thread) and
+        // refuses with the reason if it has gone. Nothing is asked from an
+        // open page.
+        let source = self.launch_page_source(path);
         let mut recheck_source = false;
 
         let (recovery_route, retry_readiness) = launch_scroll(ui, game_id, |ui| {
@@ -1107,6 +1133,7 @@ impl NativeWorkflows {
             let launch_active = self.launch_active();
             if launch_active {
                 self.app.launch_standalone.show_cemu_lifecycle(ui);
+                self.app.launch_standalone.show_mesen_lifecycle(ui);
                 self.app.launch_retroarch.show_stop_control(ui);
             }
             match &source {
@@ -1158,12 +1185,15 @@ impl NativeWorkflows {
                     &self.app.emulator_readiness.launch_choices,
                 );
                 #[cfg(test)]
-                if self.launch_test_button && ui.button(TEST_LAUNCH).clicked() {
-                    self.test_launches += 1;
+                if self.launch_test_button {
+                    let button = ui.button(TEST_LAUNCH);
+                    self.test_launch_id = Some(button.id);
+                    if button.clicked() {
+                        self.test_launches += 1;
+                    }
                 }
                 action
             });
-            self.launch_panel_rect = Some(panel.response.rect);
             let action = panel.inner;
             // An explicit emulator choice is saved (or held for once); the
             // next frame's readiness input is rebuilt from it.
@@ -1266,8 +1296,7 @@ impl NativeWorkflows {
                         );
                     if trial_systems.contains(&hint) && header_agrees {
                         ui.label(format!(
-                            "The file's own header says this is a {hint} game, and the folder name agrees. EmuWiz has no system recorded for it yet, so try it as {hint}; only {hint} can be remembered for this file."
-                        ));
+                            "The file's own header says this is {a_hint} game, and the folder name agrees. EmuWiz has no system recorded for it yet, so try it as {hint}; only {hint} can be remembered for this file.", a_hint = archivefs_core::platform::with_article(hint)));
                     } else if trial_systems.contains(&hint) {
                         ui.label(format!(
                             "The folder name suggests {hint} (a hint only, not identification). Nothing in the file confirms it; try it as {hint} first. Another system may not run it, and only {hint} can be remembered for this file."
@@ -1618,6 +1647,17 @@ impl NativeWorkflows {
         self.selected_game = Some(game_id);
         self.catalogue_identity_report = catalogue_identity_report.cloned();
         self.select(path);
+        // The storage is asked first, off this thread. Until it has
+        // answered that it is delivering the file, nothing of the game is
+        // read, no input is built and no checker is started.
+        if !self.source_check.borrow_mut().open(path, Some(context)) {
+            let mut summary = launch_readiness_summary::not_started_summary();
+            self.note_source_availability(&mut summary, path, Some(context));
+            return (
+                summary,
+                std::rc::Rc::new(launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded),
+            );
+        }
         self.start_launch_readiness_with(context, checksum);
         let input = self.shown_launch_input().input;
         self.continue_card_play(context, game_id);
@@ -1668,6 +1708,14 @@ impl NativeWorkflows {
         if action == ReadinessAction::LookUpOnline {
             self.lookup_online_requested = true;
         }
+        if action == ReadinessAction::SetUpEmulator
+            && let Some(card) =
+                launch_readiness_summary::setup_card_for(&self.shown_launch_input().input)
+        {
+            // Emulator Setup opens at that emulator's card, once.
+            self.app.emulator_readiness.emulator_setup_focus =
+                Some(crate::EmulatorSetupFocus::Emulator(card.to_owned()));
+        }
         if action == ReadinessAction::Play && !self.play_offered(game_id) {
             // Nothing is queued: the Launch page shows the checks, and Play
             // is pressed again once they pass.
@@ -1691,7 +1739,8 @@ impl NativeWorkflows {
                 PlayOutcome::Waiting
                     if self.play_waits_for_source()
                         || self.play_waits_for_bios()
-                        || self.play_waits_for_save() =>
+                        || self.play_waits_for_save()
+                        || self.play_waits_for_disc_saves() =>
                 {
                     self.pending_on_card = true;
                     context.request_repaint_after(PLAY_WAIT_REPAINT);
@@ -1784,6 +1833,11 @@ impl NativeWorkflows {
                 if !self.save_choice_clear(&context, game_id, asked, &request) {
                     return PlayOutcome::Waiting;
                 }
+                // A multi-disc game's saves under other names: the person
+                // chooses before its playlist starts.
+                if !self.disc_saves_clear(&context, game_id, asked, &request) {
+                    return PlayOutcome::Waiting;
+                }
                 self.play_asked = None;
                 // Stage B: cheats turned on for this game in Game Details:
                 // the canonical cheat launch with the person's own RetroArch
@@ -1807,6 +1861,16 @@ impl NativeWorkflows {
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
                 }
+                // The Flatpak RetroArch cannot apply cheats yet. The game
+                // still starts, and Play says plainly that its turned-on
+                // cheats were left out; never after "Play without cheats".
+                let cheats_not_applied = match &*request {
+                    launch_readiness_page::TypedLaunchRequest::RetroArch(r, _) if !plain => {
+                        launch_readiness_page::library_cheats::flatpak_cheats_note(r)
+                            .map(|note| (r.clone(), note))
+                    }
+                    _ => None,
+                };
                 request.start(
                     &mut self.app.launch_retroarch,
                     &mut self.app.launch_dolphin,
@@ -1814,6 +1878,11 @@ impl NativeWorkflows {
                     &mut self.app.launch_standalone,
                     &mut self.app.launch_amiga_whdload,
                 );
+                if let Some((request, note)) = cheats_not_applied {
+                    self.app
+                        .launch_retroarch
+                        .note_cheats_not_applied(&request, note);
+                }
                 // A one-time "Try anyway" is consumed by this attempt.
                 self.app.launch_system_trial = None;
                 PlayOutcome::Started
@@ -1963,6 +2032,11 @@ impl NativeWorkflows {
         if self.selected_game != Some(game_id) || self.selected.as_deref() != Some(path) {
             return None;
         }
+        if !self.source_check.borrow_mut().open(path, repaint) {
+            let mut summary = launch_readiness_summary::not_started_summary();
+            self.note_source_availability(&mut summary, path, repaint);
+            return Some(summary);
+        }
         let error = self.readiness_error();
         let freshness = if error.is_some() {
             ReadinessFreshness::Stale
@@ -1997,8 +2071,24 @@ impl NativeWorkflows {
         use launch_readiness_summary::source_availability::{Answer, apply, apply_pending};
         match self.source_check.borrow_mut().poll(path, repaint) {
             Answer::Known(result) => apply(summary, &result),
+            // Nothing was built without an answer: the card says what it
+            // is waiting for.
+            Answer::Pending
+                if summary.status
+                    == launch_readiness_summary::ReadinessPresentationState::Checking =>
+            {
+                launch_readiness_summary::source_availability::apply_checking(summary)
+            }
             Answer::Pending => apply_pending(summary),
         }
+    }
+
+    /// Whether the selected game's storage has answered that it is
+    /// delivering the file. Asks nothing by itself.
+    fn selected_source_open(&self) -> bool {
+        self.selected
+            .as_deref()
+            .is_none_or(|path| self.source_check.borrow_mut().open(path, None))
     }
 
     /// The storage answer a Play pressed at `asked` may start on.
@@ -2026,47 +2116,22 @@ impl NativeWorkflows {
 
     /// What the Launch page's own launch buttons may do now. Their answer
     /// is asked for once per look and kept, never refreshed by the page
-    /// being shown: the panel stays on the last playable answer. A press on
-    /// it is held to Play's rule (an answer from no earlier than shortly
-    /// before the press): an older one is asked again and the launch goes
-    /// ahead on its release once the storage has answered. A pointer press
-    /// launches only on its release, so the panel stays on in the frame of
-    /// the press; a key launches at once, so with an old answer that key
-    /// press only asks, and the person presses again once it is answered.
-    /// A refusal stays until the person asks again.
-    pub(super) fn launch_page_source(
-        &mut self,
-        path: &Path,
-        press: LaunchPress,
-    ) -> LaunchPageSource {
+    /// being shown: the panel stays on the last playable answer, however
+    /// old, and a known refusal keeps it off. No press is held back here:
+    /// every launch worker asks the storage itself before it starts
+    /// anything (`storage_gate::before_launch`).
+    pub(super) fn launch_page_source(&mut self, path: &Path) -> LaunchPageSource {
         use launch_readiness_summary::source_availability::Answer;
-        let mut check = self.source_check.borrow_mut();
-        match check.poll(path, Some(&self.context)) {
-            Answer::Pending => return LaunchPageSource::Checking,
+        match self
+            .source_check
+            .borrow_mut()
+            .poll(path, Some(&self.context))
+        {
+            Answer::Pending => LaunchPageSource::Checking,
             Answer::Known(result) if !result.availability.playable() => {
-                self.launch_press = None;
-                return LaunchPageSource::Refused(result);
-            }
-            Answer::Known(_) => {}
-        }
-        if press != LaunchPress::None && self.launch_press.is_none() {
-            self.launch_press = Some(std::time::Instant::now());
-        }
-        let Some(asked) = self.launch_press else {
-            return LaunchPageSource::Open;
-        };
-        // The same freshness rule, and the same check, as Play's gate.
-        match check.fresh_for_play(path, asked, &self.context) {
-            Answer::Known(result) if result.availability.playable() => {
-                self.launch_press = None;
-                LaunchPageSource::Open
-            }
-            Answer::Known(result) => {
-                self.launch_press = None;
                 LaunchPageSource::Refused(result)
             }
-            Answer::Pending if press == LaunchPress::Pointer => LaunchPageSource::Open,
-            Answer::Pending => LaunchPageSource::Checking,
+            Answer::Known(_) => LaunchPageSource::Open,
         }
     }
 
@@ -2190,13 +2255,18 @@ impl NativeWorkflows {
         if launch_readiness_page::retroarch_playlist(candidate, retroarch.as_ref()).is_some() {
             return Err("This game launches as a multi-disc playlist, so a per-game bezel can't be named for one file.".into());
         }
-        launch_readiness_page::retroarch_launch_request_checked(&plan, candidate, retroarch.as_ref())
+        let request = launch_readiness_page::retroarch_launch_request_checked(&plan, candidate, retroarch.as_ref())
             .map_err(|refusal| {
                 format!(
                     "{} A per-game bezel can only be named for the exact file and core a normal launch uses.",
                     refusal.message()
                 )
-            })
+            })?;
+        // A Flatpak RetroArch gets bezels too: the bezel and the per-game
+        // override naming it go into its own data folder, which its sandbox
+        // sees (see `flatpak_overlay_root`). The Cheat Finder, which also
+        // starts from this request, still refuses a Flatpak at its own check.
+        Ok(request)
     }
 
     /// Multi-disc guidance for the focused game: its verified disc set, this
@@ -2206,15 +2276,11 @@ impl NativeWorkflows {
         &self,
         path: &Path,
     ) -> Option<crate::multidisc_launch_view::DiscGuidance> {
-        let snapshot = self.app.database_state.snapshot()?;
-        let sets =
-            crate::multidisc_launch_view::library_sets(snapshot, self.app.database_generation.0);
-        let context = crate::multidisc_launch_view::MultiDiscLaunchContext::for_content(
-            &sets,
+        let context = crate::multidisc_launch_view::launch_context(
+            self.app.database_state.snapshot(),
+            self.app.database_generation.0,
             path,
-            &snapshot.archives,
-        )?
-        .with_disc_members(&snapshot.disc_members);
+        )?;
         let set = context.sets.first()?;
         let input = self.shown_launch_input().input;
         let decision = match &*input {
@@ -2246,7 +2312,10 @@ impl NativeWorkflows {
         &self,
         path: &Path,
     ) -> Option<archivefs_core::media_set::MediaSet> {
-        let snapshot = self.app.database_state.snapshot()?;
+        let Some(snapshot) = self.app.database_state.snapshot() else {
+            // Until a library action loads the snapshot, Blue's own library answers.
+            return crate::multidisc_launch_view::blue_library_set_of(path);
+        };
         let sets =
             crate::multidisc_launch_view::library_sets(snapshot, self.app.database_generation.0);
         sets.iter()
@@ -2658,6 +2727,11 @@ impl NativeWorkflows {
         }
         if let Some(feedback) = &self.app.feedback {
             ui.label(format!("Latest action: {}", feedback.message));
+            if crate::library_busy::is_plain(&feedback.message)
+                && let Some(details) = &feedback.more_information
+            {
+                ui.weak(format!("Details: {details}"));
+            }
             if let Some(warning) = &feedback.warning {
                 ui.label(warning);
             }
@@ -4836,8 +4910,10 @@ impl NativeWorkflows {
         crate::arcade_mame_probe::invalidate_path(&path);
         crate::emulator_setup::media_checks::retry(&path);
         self.launch_input_memo.forget();
-        // ... and asks the game's storage again.
+        // ... and asks the game's storage again. Its file is read again
+        // only once the storage has answered.
         self.source_check.borrow_mut().forget();
+        self.reload_when_open = Some(path.clone());
         // ... and has the BIOS answers the card shows verified again.
         self.app.emulator_readiness.pcsx2_bios_cache.verify_again();
         self.app
@@ -4852,7 +4928,8 @@ impl NativeWorkflows {
         ) {
             self.app.start_retroarch_profile_scan(context.clone());
         }
-        if !running {
+        if !running && self.selected_source_open() {
+            self.reload_when_open = None;
             self.app.launch_standalone.clear_cue_review();
             self.app.start_selected_evidence_load(context.clone(), path);
         }
@@ -4867,19 +4944,27 @@ impl NativeWorkflows {
         let Some(path) = self.selected.clone() else {
             return;
         };
-        let stale = match &self.app.selected_evidence_ui.selected_evidence {
-            selected_evidence_page::SelectedEvidenceState::Loading { path: current, .. } => {
-                current != &path
-            }
-            selected_evidence_page::SelectedEvidenceState::Ready { report, .. } => {
-                report.path != path
-            }
-            selected_evidence_page::SelectedEvidenceState::Idle => true,
-            selected_evidence_page::SelectedEvidenceState::Error { path: current, .. } => {
-                current != &path
-            }
-        };
+        if !self.selected_source_open() {
+            return;
+        }
+        let reload = self.reload_when_open.take_if(|wanted| *wanted == path);
+        let stale = reload.is_some()
+            || match &self.app.selected_evidence_ui.selected_evidence {
+                selected_evidence_page::SelectedEvidenceState::Loading {
+                    path: current, ..
+                } => current != &path,
+                selected_evidence_page::SelectedEvidenceState::Ready { report, .. } => {
+                    report.path != path
+                }
+                selected_evidence_page::SelectedEvidenceState::Idle => true,
+                selected_evidence_page::SelectedEvidenceState::Error { path: current, .. } => {
+                    current != &path
+                }
+            };
         if stale {
+            if reload.is_some() {
+                self.app.launch_standalone.clear_cue_review();
+            }
             self.app.start_selected_evidence_load(context.clone(), path);
         }
         if checksum {
@@ -4975,6 +5060,12 @@ impl NativeWorkflows {
             LoadState::Error(_) => None,
         };
         let mut firmware = LaunchAnswer::Current;
+        if !self.selected_source_open() {
+            return (
+                launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded,
+                firmware,
+            );
+        }
         let input = self.launch_input_memo.fresh(|| {
             let (input, answer) = self.app.build_play_readiness_input(live, asked);
             firmware = answer;
@@ -5010,6 +5101,9 @@ impl NativeWorkflows {
         #[cfg(test)]
         if let Some(input) = &self.shown_input_for_test {
             return input.clone();
+        }
+        if !self.selected_source_open() {
+            return launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded;
         }
         let live = match &self.app.state {
             LoadState::Ready(data) => Some(data.as_ref()),
@@ -5072,6 +5166,9 @@ impl NativeWorkflows {
         else {
             return None;
         };
+        if !self.selected_source_open() {
+            return None;
+        }
         let environment = self.environment_signature(now)?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         // The game.
@@ -5095,6 +5192,8 @@ impl NativeWorkflows {
             .snapshot()
             .map(std::ptr::from_ref)
             .hash(&mut hasher);
+        // Blue's own library, which answers multi-disc sets until then.
+        crate::multidisc_launch_view::blue_library_revision().hash(&mut hasher);
         match &self.app.state {
             LoadState::Ready(data) => Some(std::ptr::from_ref(data.as_ref())),
             LoadState::Loading { previous, .. } => previous.as_deref().map(std::ptr::from_ref),
@@ -6517,16 +6616,6 @@ fn saved_sources_from(
     })
 }
 
-/// What the person did to the Launch page's launch panel this frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LaunchPress {
-    None,
-    /// A pointer pressed on the panel: its launch, if any, is on release.
-    Pointer,
-    /// Enter or Space: a focused button launches at once.
-    Key,
-}
-
 /// The stand-in launch button tests press.
 #[cfg(test)]
 pub(super) const TEST_LAUNCH: &str = "Stand-in launch";
@@ -6534,7 +6623,8 @@ pub(super) const TEST_LAUNCH: &str = "Stand-in launch";
 /// The Launch page's buttons and the game's storage answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LaunchPageSource {
-    /// Answered, fresh enough for Play: the buttons are enabled.
+    /// The storage's last answer was that it delivers: the buttons are
+    /// enabled, and a launch's own worker asks again before it starts.
     Open,
     /// Asked, no answer yet: the buttons wait.
     Checking,
@@ -6591,7 +6681,8 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::Play
         | ReadinessAction::PlayWithoutCheats
         | ReadinessAction::ChooseEmulator
-        | ReadinessAction::TryAnyway => Some(Route::Task {
+        | ReadinessAction::TryAnyway
+        | ReadinessAction::SetUpEmulatorOnLaunchPage => Some(Route::Task {
             section: Section::Launch,
             game: game_id,
         }),

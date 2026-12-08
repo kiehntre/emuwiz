@@ -171,8 +171,37 @@ pub fn self_check() -> Result<(), String> {
 /// process are serialised here instead of contending for the store's write
 /// lock; other processes are covered by the busy timeout. Readers use their
 /// own read-only connections, which WAL never blocks.
+static WRITER: std::sync::Mutex<Option<(PathBuf, Connection)>> = std::sync::Mutex::new(None);
+
+/// Closes this process's writer connection to the seal store, for a
+/// program that is closing: waits up to `wait` for a writer that is in the
+/// middle of its work (it finishes; nothing is cut short), then closes the
+/// connection so the store is released whatever becomes of the process.
+/// Returns false when a writer was still at work after `wait`; the
+/// connection is then left to it. A later writer opens the store again.
+pub fn close_writer(wait: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match WRITER.try_lock() {
+            Ok(mut guard) => {
+                *guard = None;
+                return true;
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                *poisoned.into_inner() = None;
+                return true;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= until {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 fn with_writer<T>(work: impl FnOnce(&mut Connection) -> Result<T, String>) -> Result<T, String> {
-    static WRITER: std::sync::Mutex<Option<(PathBuf, Connection)>> = std::sync::Mutex::new(None);
     let path = store_path()?;
     let mut guard = WRITER
         .lock()
@@ -557,6 +586,8 @@ pub(crate) fn begin(
     path: &Path,
     transaction: &RenameTransaction,
 ) -> Result<Intent, String> {
+    super::writer_gate::protect(journal_dir);
+    super::writer_gate::protect(Path::new(&transaction.source_scan_root));
     super::writer_gate::check()?;
     // As the journal writer always has, create a missing journal folder.
     std::fs::create_dir_all(journal_dir)

@@ -286,6 +286,23 @@ pub fn offer_leftover_progress(parent: &Path, places: &Places, records: &Path) -
         .collect()
 }
 
+/// PCSX2 saves on a new card of the session's own when slot 1 has none of
+/// the player's: nothing would track it, and closing would remove it with
+/// the progress the player asked to keep. Refused before the game starts.
+fn keep_progress_has_a_card(keeping: bool, cards: &[Card]) -> Result<(), String> {
+    if keeping && !cards.iter().any(|card| card.slot == 1) {
+        return Err(
+            "Keep Progress needs one of your memory cards as a file in slot 1 of this \
+             installation, and it has none (it may use a folder card, or its card does not \
+             exist yet). The game would save on a new card that is removed when it closes, \
+             so it is not started; play without Keep Progress, or set up a card in slot 1 \
+             first."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Starts a Cheat Finder session on the player's own standalone PCSX2.
 /// Every refusal is in the player's words. Blocks until the game runs:
 /// never call it on an interface thread.
@@ -379,6 +396,7 @@ pub fn start_for_player(
             .extra_options
             .push("--env=LIBGL_ALWAYS_SOFTWARE=1".into());
     }
+    keep_progress_has_a_card(keeping, &emulator.cards).map_err(fail)?;
     // The player's cards as they are before the session: what the session's
     // copies are compared with at close.
     let baselines: Vec<Baseline> = if keeping {
@@ -554,5 +572,24 @@ mod gate_tests {
         builds.record(PCSX2_PROFILE_ID, &build).unwrap();
         assert!(may_use_build(Some(&builds), &build));
         assert!(!may_use_build(Some(&builds), &"f".repeat(64)));
+    }
+
+    /// Keep Progress with no card of the player's in slot 1 would let PCSX2
+    /// save on a new session card that nothing tracks and close removes.
+    #[test]
+    fn keep_progress_is_refused_when_slot_one_has_no_card_of_the_players() {
+        let card = |slot: u8| Card {
+            slot,
+            file: PathBuf::from(format!("/cards/Mcd00{slot}.ps2")),
+        };
+        // No card at all, or only a slot 2 card: nothing would be tracked.
+        for cards in [vec![], vec![card(2)]] {
+            let refused = keep_progress_has_a_card(true, &cards).unwrap_err();
+            assert!(refused.contains("slot 1"), "{refused}");
+        }
+        // Slot 1 has the player's card, or Keep Progress is not asked for.
+        assert!(keep_progress_has_a_card(true, &[card(1)]).is_ok());
+        assert!(keep_progress_has_a_card(true, &[card(2), card(1)]).is_ok());
+        assert!(keep_progress_has_a_card(false, &[]).is_ok());
     }
 }

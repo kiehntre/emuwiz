@@ -14,6 +14,7 @@ use archivefs_core::save_editor::{
     self, Change, EditError, Field, FieldKind, Gap, SaveDocument, Value,
     commit::{self, Applied, Dirs, Found, Opened, Prepared},
     compare_fields, diff, release,
+    template::store::{Listing, Remembered, SaveContext, Stored, TemplateStore},
 };
 use archivefs_core::save_snapshots::{SaveRestoreReceipt, history::default_closure_observer};
 use eframe::egui;
@@ -50,7 +51,7 @@ fn failure(error: save_editor::commit::CommitError) -> Failure {
 }
 
 enum Outcome {
-    Found(Box<Found>),
+    Found(Box<Found>, Box<Listing>),
     Opened(
         PathBuf,
         Result<(Box<Opened>, Option<String>), Unopened>,
@@ -62,6 +63,8 @@ enum Outcome {
     Undone(Result<bool, Failure>),
     Exported(&'static str, Result<PathBuf, String>),
     Rom(Result<release::Identified, String>),
+    /// A template imported, exported or unlinked, and the templates after.
+    Templates(Result<String, String>, Box<Listing>),
 }
 
 /// A file that is not a save EmuWiz can edit, and its bytes if it was read.
@@ -109,6 +112,15 @@ pub(super) struct State {
     hex_offset: String,
     hex_value: String,
     message: Option<(Notice, String)>,
+    /// The person's own templates. `None` until first use: then the profile's.
+    templates: Option<TemplateStore>,
+    listing: Listing,
+    /// The template the open (or unopened) save was opened with.
+    template: Option<Stored>,
+    /// A template picked for the unopened save, waiting for the person to
+    /// confirm it is for this save: fitting its size does not show that.
+    choosing: Option<Stored>,
+    creator: super::save_editor_creator::Creator,
 }
 
 impl State {
@@ -116,6 +128,7 @@ impl State {
     pub(super) fn for_home(home: &Path, dirs: Dirs) -> Self {
         Self {
             roots: Some(DiscoveryRoots::under_home(home)),
+            templates: Some(TemplateStore::at(home.join("save-templates"))),
             dirs: Some(dirs),
             ..Self::default()
         }
@@ -127,6 +140,13 @@ impl State {
             self.database = archivefs_core::default_database_path().ok();
         }
         Ok(self.dirs.clone().expect("set above"))
+    }
+
+    fn store(&mut self) -> Option<TemplateStore> {
+        if self.templates.is_none() {
+            self.templates = TemplateStore::live().ok();
+        }
+        self.templates.clone()
     }
 
     fn start(
@@ -150,25 +170,65 @@ impl State {
 
     fn refresh(&mut self, ctx: &egui::Context) {
         let roots = self.roots.clone().or_else(DiscoveryRoots::current);
+        let store = self.store();
         self.start(ctx, "Looking for saves…", move || {
-            Outcome::Found(Box::new(match roots {
-                Some(roots) => commit::find(&roots),
+            let listing = store.map(|store| store.list()).unwrap_or_default();
+            let found = match roots {
+                Some(roots) => commit::find_listed(&roots, &listing),
                 None => Found {
                     incomplete: vec!["Your home folder could not be determined.".into()],
                     ..Found::default()
                 },
-            }))
+            };
+            Outcome::Found(Box::new(found), Box::new(listing))
         });
     }
 
     /// Opens `path` in the editor. Unsaved edits to another save are dropped
     /// (nothing on disk changes), so callers ask first when there are any.
     pub(super) fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let template = self.template_for(&path);
+        self.open_with(ctx, path, template);
+    }
+
+    /// The template a save is opened with: the one discovery found for it, or
+    /// the one it was last opened with.
+    fn template_for(&self, path: &Path) -> Option<Stored> {
+        let found = self
+            .found
+            .saves
+            .iter()
+            .find(|save| save.path == path)
+            .and_then(|save| save.template.as_ref())
+            .and_then(|key| self.listing.templates.iter().find(|t| &t.key == key));
+        let shown = self.opened.as_ref().map(|opened| &opened.path);
+        let shown = shown.or(self.unopened.as_ref().map(|(path, _)| path));
+        // A remembered template comes through discovery, which checks it
+        // still matches what is known about the file.
+        found.cloned().or_else(|| {
+            self.template
+                .clone()
+                .filter(|_| shown == Some(&path.to_path_buf()))
+        })
+    }
+
+    fn open_with(&mut self, ctx: &egui::Context, path: PathBuf, template: Option<Stored>) {
         self.kept = None;
+        self.choosing = None;
+        self.template = template.clone();
         let dirs = self.dirs().ok();
+        let store = self.store();
         let (found, database) = (self.found.clone(), self.database.clone());
         self.start(ctx, "Reading the save…", move || {
-            let result = commit::read_and_identify(&path, &found, database.as_deref())
+            let result = match &template {
+                Some(stored) => {
+                    let accepted = store.is_some_and(|store| store.accepted(&stored.template));
+                    commit::read_with_template(&path, &stored.template, accepted)
+                        .map(|opened| (opened, None))
+                }
+                None => commit::read_and_identify(&path, &found, database.as_deref()),
+            };
+            let result = result
                 .map(|(opened, note)| (Box::new(opened), note))
                 .map_err(|error| Unopened {
                     why: error.to_string(),
@@ -327,7 +387,10 @@ impl State {
         self.busy = None;
         self.writing = false;
         match outcome {
-            Outcome::Found(found) => self.found = *found,
+            Outcome::Found(found, listing) => {
+                self.found = *found;
+                self.listing = *listing;
+            }
             Outcome::Opened(path, result, undo) => {
                 let kept = self.kept.take();
                 self.prepared = None;
@@ -358,6 +421,13 @@ impl State {
                         });
                     }
                 }
+            }
+            Outcome::Templates(result, listing) => {
+                self.message = Some(match result {
+                    Ok(done) => (Notice::Done, done),
+                    Err(error) => (Notice::NotDone, error),
+                });
+                self.listing = *listing;
             }
             Outcome::Compared(path, result) => match result {
                 Ok(compared) => self.compared = Some((path, compared)),
@@ -446,6 +516,36 @@ impl State {
             let chosen = chosen.cloned();
             self.open_path(ctx, path);
             self.kept = chosen;
+        }
+    }
+
+    /// The person accepts the open save's user template as it is now.
+    fn accept_template(&mut self, ctx: &egui::Context) {
+        let Some(template) = self
+            .opened
+            .as_ref()
+            .and_then(|opened| opened.document.user_template())
+            .cloned()
+        else {
+            return;
+        };
+        let Some(store) = self.store() else {
+            self.message = Some((Notice::NotDone, "EmuWiz's data folder is not known.".into()));
+            return;
+        };
+        match store.accept(&template) {
+            Ok(()) => {
+                self.message = Some((
+                    Notice::Done,
+                    format!(
+                        "You accepted the template “{}”. Changing what it reads or writes asks \
+                         again.",
+                        template.name
+                    ),
+                ));
+                self.reopen(ctx);
+            }
+            Err(error) => self.message = Some((Notice::NotDone, error.to_string())),
         }
     }
 
@@ -559,10 +659,350 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             ui.heading("Not a save EmuWiz can edit");
             ui.label(egui::RichText::new(path.display().to_string()).small());
             copy_unchanged(ui, state, &path, idle);
+            let fitting: Vec<Stored> = state
+                .listing
+                .templates
+                .iter()
+                .filter(|stored| stored.template.fits(&bytes).is_ok())
+                .cloned()
+                .collect();
+            let listed = state.found.saves.iter().find(|save| save.path == path);
+            let game_key = listed.and_then(|save| save.game_key.clone());
+            let note = listed.and_then(|save| save.note.clone());
+            // What is known about the file, kept with a remembered template.
+            let context = listed.map_or_else(
+                || SaveContext {
+                    size: bytes.len() as u64,
+                    ..SaveContext::default()
+                },
+                |save| save.context.clone(),
+            );
+            if let Some(note) = &note {
+                ui.colored_label(theme::warning(ui), note);
+            }
+            if fitting.is_empty() {
+                ui.label(
+                    "None of your own templates fits this file. You can make one under “Create \
+                     an editor for another game” below.",
+                );
+            } else if let Some(stored) = state.choosing.clone() {
+                match confirm_template(ui, &stored, game_key.as_deref(), idle) {
+                    Some(Confirmed::Once) => {
+                        state.choosing = None;
+                        state.open_with(&ctx, path.clone(), Some(stored));
+                    }
+                    Some(Confirmed::Remember) => {
+                        state.choosing = None;
+                        let remembered = Remembered {
+                            template: stored.key.clone(),
+                            context: context.clone(),
+                        };
+                        match state
+                            .store()
+                            .map(|store| store.remember(&path, &remembered))
+                        {
+                            Some(Ok(())) => {
+                                state.listing.remembered.insert(path.clone(), remembered);
+                                state.open_with(&ctx, path.clone(), Some(stored));
+                            }
+                            Some(Err(error)) => {
+                                state.message = Some((Notice::NotDone, error.to_string()));
+                            }
+                            None => {
+                                state.message = Some((
+                                    Notice::NotDone,
+                                    "Your templates folder could not be found.".into(),
+                                ));
+                            }
+                        }
+                    }
+                    Some(Confirmed::Link(key)) => {
+                        state.choosing = None;
+                        let mut template = stored.template.clone();
+                        template.recognise.games.push(key);
+                        match state
+                            .store()
+                            .map(|store| store.save(&template, Some(&stored.key)))
+                        {
+                            Some(Ok(linked)) => {
+                                for kept in &mut state.listing.templates {
+                                    if kept.key == linked.key {
+                                        *kept = linked.clone();
+                                    }
+                                }
+                                state.open_with(&ctx, path.clone(), Some(linked));
+                            }
+                            Some(Err(error)) => {
+                                state.message = Some((Notice::NotDone, error.to_string()));
+                            }
+                            None => {
+                                state.message = Some((
+                                    Notice::NotDone,
+                                    "Your templates folder could not be found.".into(),
+                                ));
+                            }
+                        }
+                    }
+                    Some(Confirmed::Cancel) => state.choosing = None,
+                    None => {}
+                }
+            } else {
+                ui.label(
+                    "Your own templates that fit this file's size (user-defined, not verified). \
+                     Fitting the size does not show the save is that game's:",
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for stored in fitting {
+                        let label = format!("Open with “{}”…", stored.template.name);
+                        if action_button(ui, &label, ActionStyle::Secondary, idle).clicked() {
+                            state.choosing = Some(stored);
+                        }
+                    }
+                });
+            }
             super::hex_view::rows(ui, &bytes, "save_editor_unopened", &[], None);
         });
-        state.unopened = Some((path, bytes));
+        if state.unopened.is_none() && state.opened.is_none() {
+            state.unopened = Some((path, bytes));
+        }
     }
+    card(ui, |ui| {
+        egui::CollapsingHeader::new(format!(
+            "Your templates ({})",
+            state.listing.templates.len()
+        ))
+        .id_salt("save_editor_templates")
+        .show(ui, |ui| your_templates(ui, state, idle));
+    });
+    card(ui, |ui| {
+        egui::CollapsingHeader::new("Create an editor for another game")
+            .id_salt("save_editor_creator")
+            .show(ui, |ui| {
+                let store = state.store();
+                let can_open = idle && !state.unsaved();
+                match super::save_editor_creator::show(ui, &mut state.creator, store.as_ref()) {
+                    Some(super::save_editor_creator::Action::Saved) if idle => state.refresh(&ctx),
+                    Some(super::save_editor_creator::Action::Open(path, stored)) if can_open => {
+                        state.message = None;
+                        state.open_with(&ctx, path, Some(*stored));
+                    }
+                    _ => {}
+                }
+            });
+    });
+}
+
+/// What the person can do with templates they made or were given.
+enum TemplateAction {
+    Import(PathBuf),
+    Export(Stored, PathBuf),
+    Unlink(Stored, String),
+}
+
+/// The person's templates: what each is linked to and whether it was
+/// accepted, with import, export and unlinking.
+fn your_templates(ui: &mut egui::Ui, state: &mut State, idle: bool) {
+    ui.label(
+        "Templates you made or were given. They are user-defined, not verified by EmuWiz, and \
+         contain no code. A template you import still has to be accepted before its first \
+         edit, unless you accepted exactly the same layout before.",
+    );
+    let store = state.store();
+    let mut action = None;
+    if action_button(
+        ui,
+        "Import a template…",
+        ActionStyle::Secondary,
+        idle && store.is_some(),
+    )
+    .clicked()
+        && let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose a save template to import")
+            .add_filter("Save template", &["json"])
+            .pick_file()
+    {
+        action = Some(TemplateAction::Import(path));
+    }
+    for problem in &state.listing.problems {
+        ui.colored_label(theme::warning(ui), problem);
+    }
+    for stored in &state.listing.templates {
+        let template = &stored.template;
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&template.name);
+            if !template.game.trim().is_empty() {
+                ui.label(format!("for {}", template.game));
+            }
+            if !template.platform.trim().is_empty() {
+                status_badge(ui, &template.platform, StatusTone::Info);
+            }
+            let accepted = store.as_ref().is_some_and(|store| store.accepted(template));
+            if accepted {
+                status_badge(ui, "Accepted by you", StatusTone::Success);
+            } else {
+                status_badge(ui, "Not accepted yet", StatusTone::Warning);
+            }
+        });
+        let remembered = state
+            .listing
+            .remembered
+            .values()
+            .filter(|kept| kept.template == stored.key)
+            .count();
+        ui.label(
+            egui::RichText::new(format!(
+                "{} values, {} checksums; fits saves of {} bytes; remembered for {remembered} \
+                 save files",
+                template.fields.len(),
+                template.checksums.len(),
+                template.recognise.size
+            ))
+            .small(),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if template.recognise.games.is_empty() {
+                ui.label(egui::RichText::new("Not linked to any game.").small());
+            }
+            for game in &template.recognise.games {
+                ui.label(format!("Linked to {game}"));
+                if ui
+                    .add_enabled(idle, egui::Button::new("Unlink").small())
+                    .on_hover_text("Saves of this game are no longer offered this template.")
+                    .clicked()
+                {
+                    action = Some(TemplateAction::Unlink(stored.clone(), game.clone()));
+                }
+            }
+            if action_button(ui, "Export…", ActionStyle::Secondary, idle)
+                .on_hover_text("Writes the template to a new file you can share.")
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export the template to a new file")
+                    .set_file_name(format!("{}.json", stored.key))
+                    .save_file()
+            {
+                action = Some(TemplateAction::Export(stored.clone(), path));
+            }
+        });
+    }
+    let (Some(action), Some(store)) = (action, store) else {
+        return;
+    };
+    // The chosen file may be on a slow or remote disk: never read or
+    // written on the window's thread.
+    let busy = match &action {
+        TemplateAction::Import(_) => "Importing the template…",
+        TemplateAction::Export(..) => "Exporting the template…",
+        TemplateAction::Unlink(..) => "Unlinking the template…",
+    };
+    state.start(ui.ctx(), busy, move || {
+        let result = match action {
+            TemplateAction::Import(path) => store.import(&path).map(|stored| {
+                format!(
+                    "Imported “{}”. Check it on a copy, and accept it before the first edit.",
+                    stored.template.name
+                )
+            }),
+            TemplateAction::Export(stored, path) => store
+                .export(&stored, &path)
+                .map(|()| format!("Exported to {}.", path.display())),
+            TemplateAction::Unlink(stored, game) => store
+                .unlink(&stored, &game)
+                .map(|_| format!("“{}” is no longer linked to {game}.", stored.template.name)),
+        };
+        Outcome::Templates(
+            result.map_err(|error| error.to_string()),
+            Box::new(store.list()),
+        )
+    });
+}
+
+enum Confirmed {
+    /// Use the template for this save now, remembering nothing.
+    Once,
+    /// Remember the template for this one save file, then use it.
+    Remember,
+    /// Link the template to this save's game, then use it.
+    Link(String),
+    Cancel,
+}
+
+/// Asks the person to confirm a template picked for a save it is not linked
+/// to. `game` is the save's game as the save identity names it, when known.
+fn confirm_template(
+    ui: &mut egui::Ui,
+    stored: &Stored,
+    game: Option<&str>,
+    idle: bool,
+) -> Option<Confirmed> {
+    let template = &stored.template;
+    let made_for = if template.recognise.games.is_empty() {
+        format!("“{}” is not linked to any game yet", template.name)
+    } else {
+        format!(
+            "“{}” is linked to {}",
+            template.name,
+            template.recognise.games.join(", ")
+        )
+    };
+    let this = game.map_or_else(
+        || "EmuWiz cannot tell which game this save belongs to".to_string(),
+        |game| format!("this save belongs to {game}"),
+    );
+    banner(
+        ui,
+        "Use this template for this save?",
+        &format!(
+            "{made_for}, and {this}. The file being the right size does not show it is the same \
+             game: check the values it shows before changing anything. Edits still need the \
+             template accepted, a preview and a confirmation."
+        ),
+        StatusTone::Warning,
+    );
+    let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        if action_button(ui, "Use it once", ActionStyle::Primary, idle).clicked() {
+            chosen = Some(Confirmed::Once);
+        }
+        // A save EmuWiz cannot tie to a game can keep its choice by file.
+        if game.is_none()
+            && action_button(
+                ui,
+                "Remember it for this save",
+                ActionStyle::Secondary,
+                idle,
+            )
+            .on_hover_text(
+                "This file opens with this template from now on, whatever its contents \
+                     become, shown as remembered and not verified. No other file is affected. \
+                     You are asked again if what EmuWiz knows about the file (emulator, \
+                     system, game, size) changes, or the template no longer fits it.",
+            )
+            .clicked()
+        {
+            chosen = Some(Confirmed::Remember);
+        }
+        if let Some(game) = game
+            && action_button(
+                ui,
+                format!("Use it and link it to {game}"),
+                ActionStyle::Secondary,
+                idle,
+            )
+            .on_hover_text(
+                "Saves of this game will be offered this template from now on. A template can \
+                 be linked to several compatible games or regions.",
+            )
+            .clicked()
+        {
+            chosen = Some(Confirmed::Link(game.to_string()));
+        }
+        if ui.button("Cancel").clicked() {
+            chosen = Some(Confirmed::Cancel);
+        }
+    });
+    chosen
 }
 
 /// Always offered, whatever the file holds.
@@ -660,6 +1100,10 @@ fn message(ui: &mut egui::Ui, state: &State) {
 
 fn opened_save(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let Some(opened) = &state.opened else { return };
+    if opened.document.user_template().is_some() {
+        template_header(ui, state, idle);
+        return opened_values(ui, state, idle);
+    }
     let info = opened.document.info();
     let export_only = opened.document.export_only();
     ui.heading(info.game);
@@ -679,8 +1123,127 @@ fn opened_save(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let path = opened.path.clone();
     copy_unchanged(ui, state, &path, idle);
     release_choice(ui, state, idle);
+    opened_values(ui, state, idle);
+}
+
+/// A save opened with the person's own template: never shown as verified.
+fn template_header(ui: &mut egui::Ui, state: &mut State, idle: bool) {
+    let Some(opened) = &state.opened else { return };
+    let Some(template) = opened.document.user_template() else {
+        return;
+    };
+    let title = if template.game.trim().is_empty() {
+        template.name.clone()
+    } else {
+        template.game.clone()
+    };
+    ui.heading(title);
+    ui.label(egui::RichText::new(opened.path.display().to_string()).small());
+    let standing = opened.document.standing();
+    let platform = template.platform.clone();
+    let name = template.name.clone();
+    let sums = opened.document.checksums();
+    ui.horizontal_wrapped(|ui| {
+        status_badge(ui, "User-defined template", StatusTone::Warning);
+        status_badge(ui, "Not verified by EmuWiz", StatusTone::Warning);
+        if !platform.is_empty() {
+            status_badge(ui, &platform, StatusTone::Info);
+        }
+        if sums.is_empty() {
+            let why = "This template protects no checksum. If the game checks its save, an edit \
+                       made with it may not load: try edits on a copy first.";
+            ui.scope(|ui| status_badge(ui, "No checksum described", StatusTone::Warning))
+                .response
+                .on_hover_text(why);
+        } else if sums.iter().all(save_editor::Checksum::ok) {
+            status_badge(ui, "Its checksums match", StatusTone::Success);
+        } else {
+            status_badge(ui, "Its checksum does not match", StatusTone::Warning);
+        }
+        if standing.can_edit {
+            status_badge(ui, "Accepted by you", StatusTone::Success);
+        } else {
+            status_badge(ui, "View only", StatusTone::Warning);
+        }
+    });
+    let path = opened.path.clone();
+    copy_unchanged(ui, state, &path, idle);
+    template_choice(ui, state, &path, idle);
+    if !sums.iter().all(save_editor::Checksum::ok) {
+        // Accepting would not help: the description does not fit this save.
+        ui.colored_label(theme::warning(ui), &standing.text);
+        return;
+    }
+    if standing.can_edit {
+        ui.label(egui::RichText::new(&standing.text).small());
+        return;
+    }
+    banner(
+        ui,
+        "Accept this template before editing",
+        &format!(
+            "“{name}” was made by a person, not checked by EmuWiz. Its values are shown as it \
+             describes them. Once accepted, an edit may change only the bytes of those values, \
+             and every edit is still previewed, confirmed and backed up with Undo. You are asked \
+             again only if what it reads or writes changes. Try edits on a copy first."
+        ),
+        StatusTone::Warning,
+    );
+    if action_button(ui, "Accept this template", ActionStyle::Primary, idle).clicked() {
+        state.accept_template(&ui.ctx().clone());
+    }
+}
+
+/// Lets the person correct which template a save is opened with.
+fn template_choice(ui: &mut egui::Ui, state: &mut State, path: &Path, idle: bool) {
+    let remembered = state.listing.remembered.contains_key(path);
+    let can_reopen = idle && !state.unsaved();
+    let (mut change, mut forget) = (false, false);
+    ui.horizontal_wrapped(|ui| {
+        if remembered {
+            status_badge(
+                ui,
+                "Remembered for this save, not verified",
+                StatusTone::Warning,
+            );
+        }
+        change = action_button(ui, "Change template…", ActionStyle::Secondary, can_reopen)
+            .on_hover_text("Opens the save again so you can choose another template.")
+            .clicked();
+        if remembered {
+            forget = action_button(
+                ui,
+                "Forget remembered template",
+                ActionStyle::Secondary,
+                idle,
+            )
+            .clicked();
+        }
+    });
+    if forget {
+        match state.store().map(|store| store.forget(path)) {
+            Some(Ok(())) => {
+                state.listing.remembered.remove(path);
+                state.message = Some((
+                    Notice::Done,
+                    "Forgotten: this save will ask for a template next time.".into(),
+                ));
+            }
+            Some(Err(error)) => state.message = Some((Notice::NotDone, error.to_string())),
+            None => {}
+        }
+    }
+    if change {
+        state.message = None;
+        state.open_with(&ui.ctx().clone(), path.to_path_buf(), None);
+    }
+}
+
+/// The values of an opened save, and what can be done with them.
+fn opened_values(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let Some(opened) = &state.opened else { return };
     let can_edit = opened.document.standing().can_edit;
+    let export_only = opened.document.export_only();
     if let Some(reason) = opened.document.needs_repair().map(str::to_string) {
         ui.colored_label(theme::warning(ui), reason);
         ui.label(
@@ -715,7 +1278,15 @@ fn opened_save(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     ui.add_space(theme::SPACE_XS);
     match state.tab {
         Tab::Values => values(ui, state, idle && can_edit),
-        Tab::Hex => hex(ui, state, idle && can_edit),
+        // A user template's values keep their limits only through the
+        // Values tab: its bytes are shown, never set one by one.
+        Tab::Hex => {
+            let raw_allowed = state
+                .opened
+                .as_ref()
+                .is_some_and(|opened| opened.document.user_template().is_none());
+            hex(ui, state, idle && can_edit && raw_allowed)
+        }
         Tab::Compare => compare(ui, state, idle),
     }
     ui.separator();
@@ -849,10 +1420,18 @@ fn hex(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let Some(opened) = &mut state.opened else {
         return;
     };
-    ui.label(
-        "Rows that differ from the original are highlighted. A byte change is kept only if the \
-         whole save still passes the game's checks; checksums are recomputed for you.",
-    );
+    if opened.document.user_template().is_some() {
+        ui.label(
+            "Rows that differ from the original are highlighted. With your own template, change \
+             values on the Values tab: setting single bytes could step past a value's limits or \
+             change bits it does not own, so it is turned off here.",
+        );
+    } else {
+        ui.label(
+            "Rows that differ from the original are highlighted. A byte change is kept only if \
+             the whole save still passes the game's checks; checksums are recomputed for you.",
+        );
+    }
     let mut set = None;
     ui.horizontal(|ui| {
         ui.label("Offset");
@@ -1000,6 +1579,8 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
     banner(ui, "Save states", SAVE_STATE_WARNING, StatusTone::Warning);
     let path = opened.path.clone();
     let untried = opened.document.untried();
+    // A user template is tried on a copy first, like an untried release.
+    let user_template = opened.document.user_template().is_some();
     let release = opened.document.identified();
     let release = release
         .filter(|_| opened.document.release_untried())
@@ -1053,7 +1634,7 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
         None => {}
     }
     // A copy is the first choice when replacing is not possible or not tried.
-    let (copy, replace) = if untried || export_only {
+    let (copy, replace) = if untried || export_only || user_template {
         (ActionStyle::Primary, ActionStyle::Secondary)
     } else {
         (ActionStyle::Secondary, ActionStyle::Primary)

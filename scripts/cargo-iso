@@ -136,7 +136,7 @@
 # slot locks in EMUWIZ_CARGO_SLOT_DIR (flock) and holds it until cargo exits; when all
 # are taken it says so once and waits on the lock itself (no fixed sleep), starting as
 # soon as a slot frees. This limits how many builds run, not how many jobs each build
-# uses. --rust-analyzer runs, --print-target and the designation commands take no slot,
+# uses. --rust-analyzer runs, `fmt`, --print-target and the designation commands take no slot,
 # and a cargo-iso started inside a build that already holds one (EMUWIZ_CARGO_SLOT set)
 # never waits for a second. A slot is held for the whole cargo run, so a long `cargo-iso test`
 # (for example an --ignored proof run) keeps its slot until the tests finish, not just
@@ -591,7 +591,13 @@ case "$max_builds" in
   ''|*[!0-9]*) echo "cargo-iso: EMUWIZ_CARGO_MAX_BUILDS must be a whole number, got '$max_builds'" >&2; exit 2 ;;
 esac
 slot_dir="${EMUWIZ_CARGO_SLOT_DIR:-$home/.cache/emuwiz-cargo-build-slots}"
-if [ "$ra_mode" -eq 0 ] && [ "$max_builds" -gt 0 ] && [ -z "${EMUWIZ_CARGO_SLOT:-}" ]; then
+# `cargo fmt` compiles nothing and takes seconds: it never waits for, or holds, a build slot.
+light=0
+for a in "$@"; do
+  case "$a" in +*) continue ;; fmt) light=1 ;; esac
+  break
+done
+if [ "$ra_mode" -eq 0 ] && [ "$light" -eq 0 ] && [ "$max_builds" -gt 0 ] && [ -z "${EMUWIZ_CARGO_SLOT:-}" ]; then
   if command -v flock >/dev/null 2>&1 && mkdir -p -- "$slot_dir" 2>/dev/null && [ -w "$slot_dir" ]; then
     slot=""
     announced=0

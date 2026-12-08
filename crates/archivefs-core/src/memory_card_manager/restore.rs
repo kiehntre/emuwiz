@@ -350,6 +350,13 @@ pub fn preview(
         )));
     }
     let saves_after: Vec<String> = report.saves.iter().map(|save| save.name.clone()).collect();
+    if backup.repair.is_some()
+        && (missing || !real_place(&backup.source).is_ok_and(|source| source == card))
+    {
+        return Err(CardError::Refused(
+            "a repaired card goes only back on the card it was made from".into(),
+        ));
+    }
     if missing {
         return Ok(RestorePreview {
             format: report.format,
@@ -366,6 +373,15 @@ pub fn preview(
         });
     }
     let now = read_card_bytes(&card)?;
+    if let Some(repair) = &backup.repair
+        && sha256_hex(&now) != repair.card_sha256
+    {
+        return Err(CardError::Refused(
+            "the card has changed since this repair was made (was a game saved?), so the \
+             repaired copy would lose that. Nothing was changed; repair the save again"
+                .into(),
+        ));
+    }
     let now_report = report_bytes(&card, &now);
     let card_unreadable =
         now_report.format == CardFormat::NotACard || now_report.health != CardHealth::Healthy;
@@ -606,6 +622,7 @@ fn record_previous(preview: &RestorePreview, previous: &Path, now: u64) -> Resul
         source_storage: SourceStorage::of(&preview.card),
         // Made by the restore itself; Undo keeps it while it can use it.
         kind: super::backup::BackupKind::Automatic,
+        repair: None,
     };
     let record = serde_json::to_vec_pretty(&record)
         .map_err(|error| CardError::Io(format!("cannot write the backup record: {error}")))?;

@@ -179,7 +179,11 @@ pub(crate) fn verified_media(
     set: &MediaSet,
     profile: &MediaProfile,
 ) -> Result<(MediaSwapPlan, Vec<PathBuf>, MediaFamily), MediaLaunchHandoffError> {
-    if set.state != MediaSetState::CompleteSet {
+    // The player's own confirmed order is accepted in place of a verified
+    // complete set; every other check below applies to it unchanged.
+    if set.state != MediaSetState::CompleteSet
+        && !crate::media_set::player_confirmed::player_confirmed_launchable(set)
+    {
         return Err(refusal(match set.state {
             MediaSetState::IncompleteSet => match set.family {
                 Some(MediaFamily::Floppy) => "One of the game disks is missing",
@@ -269,7 +273,9 @@ pub fn prepare_multimedia_launch(
         });
     }
 
-    let descriptor = write_managed_m3u(derived_root, &set.identity.key.value, &plan, &paths)?;
+    validate_cache_root(derived_root)?;
+    let descriptor = derived_root.join(format!("{}.m3u", playlist_names(set, &paths).current));
+    let descriptor = write_managed_m3u(derived_root, &descriptor, &plan, &paths)?;
     Ok(MediaLaunchHandoff {
         adapter,
         family,
@@ -302,16 +308,102 @@ fn validate_source(path: &Path) -> Result<(), MediaLaunchHandoffError> {
     Ok(())
 }
 
-/// The deterministic managed playlist path for these exact media (path, size
-/// and modification time feed the name). Validates the cache root; writes
-/// nothing, so Preview can show exactly the path Launch will stage.
+/// The managed playlist path of `set` (named by [`playlist_names`]).
+/// Validates the cache root; writes nothing, so Preview can show exactly the
+/// path Launch will stage.
 pub(crate) fn managed_playlist_path(
     root: &Path,
-    identity: &str,
+    set: &MediaSet,
     paths: &[PathBuf],
 ) -> Result<PathBuf, MediaLaunchHandoffError> {
     validate_cache_root(root)?;
-    Ok(derived_descriptor_path(root, identity, paths))
+    Ok(root.join(format!("{}.m3u", playlist_names(set, paths).current)))
+}
+
+/// A game's playlist name, which RetroArch also gives the game's save, and
+/// the names it may have had before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistNames {
+    /// The name now (a hex digest, without ".m3u").
+    pub current: String,
+    /// Names this set's playlist had under earlier rules, newest first:
+    /// its set-id name (before its discs had catalogue hashes) and the old
+    /// path, size and modification-time name. A save under one of them is
+    /// only ever offered to the player, never moved.
+    pub earlier: Vec<String>,
+}
+
+/// The one place a playlist is named (ORACLE 2026-12-06, option b). By
+/// content: the catalogue's exact content hash of every disc, in order, when
+/// each disc has one. Otherwise the set's own stable id (a player-confirmed
+/// set without hashes). A folder or file name never feeds the name, so a
+/// disc moved, renamed or touched keeps its save; two copies of the same
+/// game share one playlist save, as RetroArch does by content.
+pub fn playlist_names(set: &MediaSet, discs: &[PathBuf]) -> PlaylistNames {
+    let digest = |parts: &[&str]| {
+        let mut hash = Sha256::new();
+        for part in parts {
+            hash.update(part.as_bytes());
+            hash.update([0]);
+        }
+        hash.finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let by_set = digest(&["emuwiz-playlist-set-v1", set.identity.key.value.as_str()]);
+    let hashes = discs
+        .iter()
+        .map(|disc| content_hash_of(set, disc))
+        .collect::<Option<Vec<_>>>();
+    let mut earlier = Vec::new();
+    let current = match hashes {
+        Some(hashes) if !hashes.is_empty() => {
+            let mut parts = vec!["emuwiz-playlist-content-v1"];
+            parts.extend(hashes.iter().map(String::as_str));
+            earlier.push(by_set);
+            digest(&parts)
+        }
+        _ => by_set,
+    };
+    let legacy = legacy_path_digest(&set.identity.key.value, discs);
+    if legacy != current && !earlier.contains(&legacy) {
+        earlier.push(legacy);
+    }
+    PlaylistNames { current, earlier }
+}
+
+/// The names a player-confirmed set with id `key` and discs `discs` had
+/// (its set-id name and the old path name), for a save left under them after
+/// a catalogue set came to cover the same discs (review of #774, R2). Same
+/// rules as [`playlist_names`] for that set.
+pub fn player_confirmed_names(key: &str, discs: &[PathBuf]) -> Vec<String> {
+    let mut hash = Sha256::new();
+    for part in ["emuwiz-playlist-set-v1", key] {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    let by_set = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let legacy = legacy_path_digest(key, discs);
+    if legacy == by_set {
+        vec![by_set]
+    } else {
+        vec![by_set, legacy]
+    }
+}
+
+/// The catalogue content hash recorded for `disc` in `set`, if any.
+fn content_hash_of(set: &MediaSet, disc: &Path) -> Option<String> {
+    set.members
+        .iter()
+        .flat_map(|member| &member.representations)
+        .filter(|representation| representation.record.source.path == disc)
+        .flat_map(|representation| &representation.record.evidence)
+        .find_map(|evidence| evidence.content_hash.clone())
 }
 
 /// The exact managed playlist bytes for an ordered, verified plan.
@@ -335,14 +427,17 @@ pub(crate) fn managed_playlist_body(plan: &MediaSwapPlan, paths: &[PathBuf]) -> 
 /// replaces a non-managed file). Shared by the handoff and launch staging.
 pub(crate) fn stage_managed_playlist(
     root: &Path,
-    identity: &str,
+    descriptor: &Path,
     plan: &MediaSwapPlan,
     paths: &[PathBuf],
 ) -> Result<PathBuf, MediaLaunchHandoffError> {
-    write_managed_m3u(root, identity, plan, paths)
+    write_managed_m3u(root, descriptor, plan, paths)
 }
 
-fn derived_descriptor_path(root: &Path, identity: &str, paths: &[PathBuf]) -> PathBuf {
+/// The name playlists had before #774's stable names: path, size and
+/// modification time fed it, so any of them changing lost the save. Kept
+/// only to find saves made under it.
+fn legacy_path_digest(identity: &str, paths: &[PathBuf]) -> String {
     let mut hash = Sha256::new();
     hash.update(identity.as_bytes());
     for path in paths {
@@ -356,24 +451,31 @@ fn derived_descriptor_path(root: &Path, identity: &str, paths: &[PathBuf]) -> Pa
             }
         }
     }
-    let digest = hash
-        .finalize()
+    hash.finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    root.join(format!("{digest}.m3u"))
+        .collect::<String>()
 }
 
 fn write_managed_m3u(
     root: &Path,
-    identity: &str,
+    descriptor: &Path,
     plan: &MediaSwapPlan,
     paths: &[PathBuf],
 ) -> Result<PathBuf, MediaLaunchHandoffError> {
     validate_cache_root(root)?;
+    if descriptor.parent() != Some(root)
+        || descriptor
+            .extension()
+            .is_none_or(|extension| extension != "m3u")
+    {
+        return Err(refusal(
+            "The managed playlist path is not in the launch cache",
+        ));
+    }
     fs::create_dir_all(root)
         .map_err(|error| refusal(format!("Cannot create launch cache: {error}")))?;
-    let descriptor = derived_descriptor_path(root, identity, paths);
+    let descriptor = descriptor.to_path_buf();
     let body = managed_playlist_body(plan, paths);
 
     if let Ok(existing) = fs::read_to_string(&descriptor)
@@ -419,7 +521,7 @@ fn write_managed_m3u(
     Ok(descriptor)
 }
 
-fn validate_cache_root(root: &Path) -> Result<(), MediaLaunchHandoffError> {
+pub(crate) fn validate_cache_root(root: &Path) -> Result<(), MediaLaunchHandoffError> {
     if !root.is_absolute()
         || root.as_os_str().is_empty()
         || root.components().any(|c| matches!(c, Component::ParentDir))

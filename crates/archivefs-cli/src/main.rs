@@ -1575,10 +1575,12 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             let mut input_args: Vec<String> = args.collect();
             let json = extract_flag(&mut input_args, "--json");
             let forget = extract_flag(&mut input_args, "--forget-confirmed");
+            let duplicates = extract_flag(&mut input_args, "--with-proven-duplicates");
+            let removed_sources = extract_flag(&mut input_args, "--with-removed-sources");
             let token = extract_named_string_flag(&mut input_args, "--plan")?;
             let undo = extract_named_string_flag(&mut input_args, "--undo")?;
             if !input_args.is_empty() {
-                return Err("library-forget-missing accepts only --json, --forget-confirmed --plan <token>, or --undo <receipt>".into());
+                return Err("library-forget-missing accepts only --json, --with-proven-duplicates, --with-removed-sources, --forget-confirmed --plan <token>, or --undo <receipt>".into());
             }
             let database_path = default_database_path()?;
             if let Some(receipt) = undo {
@@ -1592,15 +1594,31 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                     .into_iter()
                     .map(|s| s.path)
                     .collect();
-                let output = run_library_forget_missing(
+                let output = run_library_forget_missing_with(
                     &database_path,
                     &roots,
                     forget,
                     token.as_deref(),
                     json,
+                    ForgetScope {
+                        duplicates,
+                        removed_sources,
+                    },
                 )?;
                 print!("{output}");
             }
+        }
+        "library-duplicates" => {
+            let mut input_args: Vec<String> = args.collect();
+            let json = extract_flag(&mut input_args, "--json");
+            if !input_args.is_empty() {
+                return Err(
+                    "library-duplicates accepts only --json (preview only; nothing is moved)"
+                        .into(),
+                );
+            }
+            let database_path = default_database_path()?;
+            print!("{}", run_library_duplicates_preview(&database_path, json)?);
         }
         "platform-alias-list" => {
             let json = args.any(|arg| arg == "--json");
@@ -5140,12 +5158,86 @@ fn run_library_remove_missing(
 /// `library-forget-missing`: read-only preview by default. With `forget` it
 /// re-previews and applies only if the fresh plan matches the reviewed `token`.
 /// Catalogue rows only; never accesses an archive file.
+#[cfg(test)]
 fn run_library_forget_missing(
     database_path: &Path,
     roots: &[PathBuf],
     forget: bool,
     token: Option<&str>,
     json: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    run_library_forget_missing_with(
+        database_path,
+        roots,
+        forget,
+        token,
+        json,
+        ForgetScope::default(),
+    )
+}
+
+/// Proof that flagged rows are old locations of files other rows list now,
+/// from the read-only `collection reconcile` engine (metadata only; no file
+/// contents are read).
+fn proven_duplicate_proofs(
+    database_path: &Path,
+) -> Result<
+    std::collections::BTreeMap<i64, archivefs_core::catalogue_health::DuplicateProof>,
+    Box<dyn std::error::Error>,
+> {
+    let request = archivefs_core::collection_intelligence::ReconcileRequest::new(database_path);
+    let report = archivefs_core::collection_intelligence::reconcile(
+        &request,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    Ok(archivefs_core::catalogue_health::proven_duplicates(&report))
+}
+
+/// What a forget-missing preview selects beyond confirmed missing records.
+#[derive(Debug, Clone, Copy, Default)]
+struct ForgetScope {
+    /// Old locations proven the same file as a listed one.
+    duplicates: bool,
+    /// Absent, stateless records of removed source folders.
+    removed_sources: bool,
+}
+
+impl ForgetScope {
+    fn flags(self) -> String {
+        let mut flags = String::new();
+        if self.duplicates {
+            flags.push_str(" --with-proven-duplicates");
+        }
+        if self.removed_sources {
+            flags.push_str(" --with-removed-sources");
+        }
+        flags
+    }
+}
+
+fn forget_plan(
+    database: &Database,
+    database_path: &Path,
+    roots: &[PathBuf],
+    scope: ForgetScope,
+) -> Result<archivefs_core::catalogue_health::ForgetMissingPlan, Box<dyn std::error::Error>> {
+    let proofs = if scope.duplicates {
+        Some(proven_duplicate_proofs(database_path)?)
+    } else {
+        None
+    };
+    Ok(database.preview_forget_missing_for_cleanup(roots, proofs, scope.removed_sources)?)
+}
+
+fn run_library_forget_missing_with(
+    database_path: &Path,
+    roots: &[PathBuf],
+    forget: bool,
+    token: Option<&str>,
+    json: bool,
+    scope: ForgetScope,
 ) -> Result<String, Box<dyn std::error::Error>> {
     if !database_path.exists() {
         return Err(format!(
@@ -5157,14 +5249,32 @@ fn run_library_forget_missing(
     if forget {
         let token = token.ok_or("--forget-confirmed requires --plan <token> from a preview")?;
         let mut database = Database::open_or_create(database_path)?;
-        let plan = database.preview_forget_confirmed_missing(roots)?;
+        let plan = forget_plan(&database, database_path, roots, scope)?;
         if plan.token() != token {
             return Err(format!("{FORGET_PLAN_STALE}: the library changed since the preview; preview again; nothing was removed").into());
         }
+        // A whole verified copy of the library first, as well as the receipt.
+        let backup = if plan.removable().next().is_some() {
+            Some(archivefs_core::create_verified_library_backup(
+                database_path,
+                "before-forget-missing",
+            )?)
+        } else {
+            None
+        };
         let result = database.apply_forget_confirmed_missing(&plan)?;
+        let backup_line = backup
+            .map(|b| {
+                format!(
+                    "Verified backup: {} (sha256 {})\n",
+                    b.backup_path.display(),
+                    b.sha256
+                )
+            })
+            .unwrap_or_default();
         return Ok(match &result.receipt_path {
             Some(receipt) => format!(
-                "EmuWiz Library Forget Missing\nForgotten: {} catalogue entr{}.\nNo archive files were deleted.\nUndo receipt: {}\n",
+                "EmuWiz Library Forget Missing\nForgotten: {} catalogue entr{}.\nNo archive files were deleted.\n{backup_line}Undo receipt: {}\n",
                 result.forgotten,
                 if result.forgotten == 1 { "y" } else { "ies" },
                 receipt.display()
@@ -5176,7 +5286,7 @@ fn run_library_forget_missing(
         return Err("--plan only applies together with --forget-confirmed".into());
     }
     let database = Database::open_catalogue_health_read_only(database_path)?;
-    let plan = database.preview_forget_confirmed_missing(roots)?;
+    let plan = forget_plan(&database, database_path, roots, scope)?;
     if json {
         return Ok(serde_json::to_string_pretty(&serde_json::json!({
             "counts": plan.counts,
@@ -5186,8 +5296,10 @@ fn run_library_forget_missing(
     }
     let c = &plan.counts;
     let mut out = format!(
-        "EmuWiz Library Missing Entries (preview, nothing changed)\n{} confirmed missing (eligible)\n{} possibly moved\n{} source unavailable\n{} scan incomplete\n{} review required\n",
+        "EmuWiz Library Missing Entries (preview, nothing changed)\n{} confirmed missing (eligible)\n{} proven duplicates (eligible)\n{} absent records of removed sources (eligible)\n{} possibly moved\n{} source unavailable\n{} scan incomplete\n{} review required\n",
         c.confirmed_missing,
+        c.proven_duplicate,
+        c.removed_source_absent,
         c.possibly_moved,
         c.source_unavailable,
         c.scan_incomplete,
@@ -5205,14 +5317,119 @@ fn run_library_forget_missing(
             e.reason
         ));
     }
-    if c.confirmed_missing > 0 {
+    if c.proven_duplicate > 0 {
         out.push_str(&format!(
-            "To forget the {} confirmed entries (files are never deleted):\n  emuwiz-cli library-forget-missing --forget-confirmed --plan {}\n",
-            c.confirmed_missing,
+            "  plus {} proven duplicates (old locations of files listed again; see --json)\n",
+            c.proven_duplicate
+        ));
+    }
+    if c.removed_source_absent > 0 {
+        out.push_str(&format!(
+            "  plus {} absent records of removed sources (no kept state; see --json)\n",
+            c.removed_source_absent
+        ));
+    }
+    let removable = c.confirmed_missing + c.proven_duplicate + c.removed_source_absent;
+    if removable > 0 {
+        out.push_str(&format!(
+            "To forget the {removable} eligible entries (files are never deleted):\n  emuwiz-cli library-forget-missing{} --forget-confirmed --plan {}\n",
+            scope.flags(),
             plan.token()
         ));
     }
     Ok(out)
+}
+
+/// Read-only whole-library exact-duplicate preview through the existing
+/// JANUS scan (`repair::scan_exact_duplicates`): only files the library lists
+/// as present, only local storage (remote and virtual copies are refused by
+/// the scan itself), contents hashed only where another listed file has the
+/// same size. Nothing is moved; a group is repaired through the Duplicates
+/// page's quarantine, with Undo.
+fn run_library_duplicates_preview(
+    database_path: &Path,
+    json: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use archivefs_core::repair::exact_duplicate::GroupQuarantineReadiness;
+    let database = Database::open_read_only(database_path)?;
+    let config = archivefs_core::Config::load_default()?;
+    let trusted =
+        archivefs_core::safe_read::TrustedRoots::from_paths(config.source_folders.clone());
+    let candidates: Vec<PathBuf> = database
+        .load_archives()?
+        .into_iter()
+        .filter(|archive| archive.last_verified_missing_at.is_none())
+        .filter(|archive| !archivefs_core::archive_kind_is_directory_item(&archive.archive_kind))
+        .map(|archive| archive.absolute_path)
+        .collect();
+    let report = archivefs_core::repair::scan_exact_duplicates(
+        &candidates,
+        &trusted,
+        &[],
+        &std::collections::BTreeSet::new(),
+        None,
+    );
+    let mut safe = 0usize;
+    let mut review = 0usize;
+    let mut blocked = 0usize;
+    let mut safe_bytes = 0u64;
+    for group in &report.groups {
+        match &group.readiness {
+            GroupQuarantineReadiness::Safe if group.recommendation.retained_path().is_some() => {
+                safe += 1;
+                safe_bytes += group.redundant_bytes();
+            }
+            GroupQuarantineReadiness::Blocked(_) => blocked += 1,
+            _ => review += 1,
+        }
+    }
+    if json {
+        let groups: Vec<_> = report
+            .groups
+            .iter()
+            .map(|group| {
+                serde_json::json!({
+                    "size_bytes": group.size_bytes,
+                    "sha256": group.sha256,
+                    "members": group.members.iter().map(|m| m.path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+                    "retained": group.recommendation.retained_path().map(|p| p.to_string_lossy().into_owned()),
+                    "reason": group.recommendation.reason(),
+                    "readiness": format!("{:?}", group.readiness),
+                    "redundant_bytes": group.redundant_bytes(),
+                })
+            })
+            .collect();
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "candidates": candidates.len(),
+            "files_examined": report.files_examined,
+            "hashed_files": report.storage.hashed_files,
+            "hashed_bytes": report.storage.hashed_bytes,
+            "skipped_remote": report.storage.skipped_remote,
+            "symlinks": report.storage.symlinks,
+            "hard_links": report.storage.hard_links,
+            "excluded": report.excluded.len(),
+            "groups": report.groups.len(),
+            "safe_groups": safe,
+            "safe_redundant_bytes": safe_bytes,
+            "review_groups": review,
+            "blocked_groups": blocked,
+            "detail": groups,
+        }))? + "\n");
+    }
+    Ok(format!(
+        "EmuWiz Library Exact Duplicates (preview, nothing changed)\n{} listed files examined; {} hashed ({} bytes); {} remote or virtual copies not read; {} links and {} hard links not compared\n{} groups of byte-identical files\n  {} with a safe copy to keep ({} redundant bytes; repaired by quarantine, with Undo)\n  {} need review (no objective keeper)\n  {} blocked\n",
+        report.files_examined,
+        report.storage.hashed_files,
+        report.storage.hashed_bytes,
+        report.storage.skipped_remote,
+        report.storage.symlinks,
+        report.storage.hard_links,
+        report.groups.len(),
+        safe,
+        safe_bytes,
+        review,
+        blocked
+    ))
 }
 
 fn run_library_forget_undo(
@@ -7016,6 +7233,7 @@ mod tests {
                     "/usr/bin/retroarch",
                 ))],
                 flatpak_metadata_found: false,
+                flatpak_program: None,
                 config_directory_found: true,
                 config_file_found: true,
             },

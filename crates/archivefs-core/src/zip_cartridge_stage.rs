@@ -201,6 +201,28 @@ fn member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
     Some(select_member(&mut archive, platform_id).is_ok())
 }
 
+/// The loose-ROM format and the first `n` bytes of the one member
+/// `platform_id`'s zipped-cartridge staging would extract, read without
+/// extracting anything: the central directory and at most `n` bytes of that
+/// member. `None` when staging does not apply, the ZIP cannot be looked into
+/// or holds no single acceptable member.
+pub fn zip_cartridge_member_head(
+    zip: &Path,
+    platform_id: &str,
+    n: usize,
+) -> Option<(&'static str, Vec<u8>)> {
+    if !is_zipped_cartridge_request(zip, platform_id) {
+        return None;
+    }
+    let file = open_read_only_regular(zip, &TrustedRoots::none()).ok()?;
+    let mut archive = crate::zip_open::open_zip(file).ok()?;
+    let member = select_member(&mut archive, platform_id).ok()?;
+    let mut entry = archive.by_index(member.index).ok()?;
+    let mut head = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(&mut entry, n as u64), &mut head).ok()?;
+    Some((member.format, head))
+}
+
 /// A zipped cartridge ROM (or a zipped Amiga game's disk set) extracted for
 /// one launch into a private, owner-only temporary directory outside the
 /// library, or an archive mounted there read-only (`archive_mount_stage`).

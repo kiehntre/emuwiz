@@ -304,6 +304,13 @@ pub enum IdentityKind {
     ThreeDsEncryption,
     ThreeDsClassification,
     ThreeDsPartition,
+    /// An exact whole-file SHA-256/SHA-1/MD5 match in a current, complete
+    /// TOSEC catalogue of exactly this platform's system that also proves a
+    /// single-medium release (`crate::dat::tosec_disk_identity`). The value
+    /// is the platform-scoped hash key (for example `tosec-st-sha1:<hex>`),
+    /// never a filename or title. Produced only by
+    /// [`GameIdentityReport::apply_tosec_disk_identity`].
+    TosecWholeFileMatch,
 }
 
 impl fmt::Display for IdentityKind {
@@ -350,6 +357,7 @@ impl fmt::Display for IdentityKind {
             Self::ThreeDsEncryption => "Nintendo 3DS encryption state",
             Self::ThreeDsClassification => "Nintendo 3DS title classification",
             Self::ThreeDsPartition => "Nintendo 3DS partition metadata",
+            Self::TosecWholeFileMatch => "TOSEC whole-file match",
         };
         f.write_str(value)
     }
@@ -415,6 +423,10 @@ pub enum IdentityPlatform {
     AtariLynx,
     AtariJaguar,
     AtariST,
+    /// Amstrad CPC disks and tapes. No structural identity exists for this
+    /// platform; a resolved identity comes only from an exact TOSEC
+    /// whole-file match ([`IdentityKind::TosecWholeFileMatch`]).
+    AmstradCpc,
     Arcade,
     Enterprise,
     Other,
@@ -523,6 +535,10 @@ impl IdentityPlatform {
             }
             "atari st" | "atarist" | "atari ste" | "atariste" | "atari tt" | "atarittu"
             | "atari falcon" | "atarifalcon" => Self::AtariST,
+            "amstrad cpc" | "amstradcpc" | "amstrad" | "cpc" | "amstrad cpc 464"
+            | "amstrad cpc 6128" | "amstradcpc464" | "amstradcpc6128" | "cpc464" | "cpc6128" => {
+                Self::AmstradCpc
+            }
             "arcade" | "mame" | "mame arcade" => Self::Arcade,
             "enterprise" | "enterprise 64" | "enterprise64" | "ep64" | "enterprise 128"
             | "enterprise128" | "ep128" => Self::Enterprise,
@@ -579,6 +595,7 @@ impl IdentityPlatform {
             Self::AtariLynx => "Atari Lynx",
             Self::AtariJaguar => "Atari Jaguar",
             Self::AtariST => "Atari ST",
+            Self::AmstradCpc => "Amstrad CPC",
             Self::Arcade => "Arcade",
             Self::Enterprise => "Enterprise 64/128",
             Self::Other => "Unsupported platform",
@@ -739,6 +756,48 @@ mod path_bytes_serde {
 }
 
 impl GameIdentityReport {
+    /// Records a DAT-verified Atari ST / Amstrad CPC identity on this report.
+    /// The only producer of [`IdentityKind::TosecWholeFileMatch`]: the value is
+    /// the identity's platform-scoped hash key, never a filename or title.
+    /// Refused (returns `false`, report unchanged) when the identity belongs
+    /// to another path or the report already names another platform.
+    pub fn apply_tosec_disk_identity(
+        &mut self,
+        path: &Path,
+        identity: &crate::dat::tosec_disk_identity::TosecDiskLaunchIdentity,
+    ) -> bool {
+        let platform = identity.platform.identity_platform();
+        if self.archive_path != path
+            || !(self.platform == platform || self.platform == IdentityPlatform::Other)
+        {
+            return false;
+        }
+        self.platform = platform;
+        self.evidence
+            .retain(|evidence| evidence.kind != IdentityKind::TosecWholeFileMatch);
+        self.evidence.push(IdentityEvidence {
+            kind: IdentityKind::TosecWholeFileMatch,
+            status: IdentityStatus::Verified,
+            value: Some(identity.game_key.clone()),
+            confidence: IdentityConfidence::ExactBytes,
+            provenance: IdentityProvenance {
+                archive_path: self.archive_path.clone(),
+                member_path: None,
+                member_index: None,
+                method: format!(
+                    "exact {} whole-file match in TOSEC catalogue {} ({})",
+                    identity.matched_algorithm, identity.source_id, identity.source_revision
+                ),
+            },
+            diagnostic: format!(
+                "TOSEC entry \"{}\" (display only): {}",
+                identity.entry_name,
+                identity.standalone.describe()
+            ),
+        });
+        true
+    }
+
     pub fn verified_value(&self, kind: IdentityKind) -> Option<&str> {
         self.evidence.iter().find_map(|evidence| {
             (evidence.kind == kind && evidence.status == IdentityStatus::Verified)
@@ -919,6 +978,27 @@ pub fn inspect_catalogued_game_identity(
     inspect_game_identity_with_platform_trust(path, platform_hint, true, &TrustedRoots::none())
 }
 
+/// [`inspect_catalogued_game_identity`] for a library row that may be reached
+/// through a library link (a file link, or a followed folder link above it):
+/// such a row is read through the library-link gate, exactly as the scanner
+/// read it; any other row keeps the strict rule. For local use only (Play,
+/// Game Details, saves): what it reads through a link, hashes included, must
+/// not be sent to an online service.
+pub fn inspect_library_game_identity(
+    path: &Path,
+    platform_hint: Option<&str>,
+) -> GameIdentityReport {
+    if crate::scan_links::runs_through_link(path) {
+        return inspect_game_identity_with_platform_trust(
+            path,
+            platform_hint,
+            true,
+            &crate::scan_links::library_link_roots(path),
+        );
+    }
+    inspect_catalogued_game_identity(path, platform_hint)
+}
+
 /// Catalogue CDI inspection bound to a caller's initial file stamp. A changed
 /// source produces invalid CDI evidence before descriptor or boot reads.
 #[cfg(feature = "dreamcast-cdi")]
@@ -997,6 +1077,33 @@ fn inspect_game_identity_with_platform_trust(
     )
 }
 
+/// Where a linked game folder or linked disc sheet really is, resolved
+/// through the library-link gate ([`crate::scan_links::linked_game_folder`],
+/// [`crate::scan_links::linked_game_binding`]). `None` for anything else,
+/// and when the link cannot be used (the ordinary inspection then refuses
+/// it as before).
+fn linked_real_for_identity(path: &Path) -> Option<PathBuf> {
+    if !crate::scan_links::runs_through_link(path) {
+        return None;
+    }
+    // Resolved through the link gate only (never a plain stat through the
+    // link, which could enter an unchecked remote mount).
+    let real = if let Ok(folder) = crate::scan_links::linked_game_folder(path) {
+        folder.real
+    } else if crate::launch::linked_media::DescriptorKind::of(path).is_some()
+        || crate::scan_links::parent_runs_through_link(path)
+    {
+        // A disc sheet (its tracks are beside the real sheet), or any game
+        // file below a followed folder link (the strict readers refuse a
+        // link above the file, so the real file is what they are given).
+        crate::scan_links::linked_game_binding(path).ok()?.target
+    } else {
+        return None;
+    };
+    // Resolved paths hold no link, so this cannot recurse twice.
+    (!crate::scan_links::runs_through_link(&real) && real != path).then_some(real)
+}
+
 fn inspect_game_identity_with_platform_trust_and_budget(
     path: &Path,
     platform_hint: Option<&str>,
@@ -1005,6 +1112,30 @@ fn inspect_game_identity_with_platform_trust_and_budget(
     native_budget: Option<u64>,
     cdi_expected: CdiExpectedStamp<'_>,
 ) -> GameIdentityReport {
+    // A game folder, or a disc sheet, reached through a library link is
+    // inspected where it really is: its inner files and tracks are found
+    // beside the real folder or sheet, and every existing rule (no link
+    // inside the game, tracks beside the sheet) applies there unchanged.
+    // The report still names the row path.
+    if trusted.allows_library_links()
+        && let Some(real) = linked_real_for_identity(path)
+    {
+        let mut report = inspect_game_identity_with_platform_trust_and_budget(
+            &real,
+            platform_hint,
+            trusted_platform,
+            trusted,
+            native_budget,
+            cdi_expected,
+        );
+        report.archive_path = path.to_path_buf();
+        for item in &mut report.evidence {
+            if item.provenance.archive_path == real {
+                item.provenance.archive_path = path.to_path_buf();
+            }
+        }
+        return report;
+    }
     let platform = IdentityPlatform::from_catalogue(platform_hint);
     let mut report = GameIdentityReport {
         archive_path: path.to_path_buf(),
@@ -3910,12 +4041,14 @@ fn ps3_directory_paths_are_regular(root: &Path) -> bool {
     } else {
         root.join("PS3_GAME")
     };
+    // (path, must be a file). Decided by what each item is, never by whether
+    // its name holds a dot: "Game (USA) (v02.00)" is a folder.
     let paths = [
-        root.to_path_buf(),
-        game_dir.clone(),
-        game_dir.join("USRDIR"),
-        game_dir.join("PARAM.SFO"),
-        game_dir.join("USRDIR").join("EBOOT.BIN"),
+        (root.to_path_buf(), false),
+        (game_dir.clone(), false),
+        (game_dir.join("USRDIR"), false),
+        (game_dir.join("PARAM.SFO"), true),
+        (game_dir.join("USRDIR").join("EBOOT.BIN"), true),
     ];
     let mut component_path = PathBuf::new();
     let components_safe = root.components().all(|component| {
@@ -3924,11 +4057,14 @@ fn ps3_directory_paths_are_regular(root: &Path) -> bool {
             .is_ok_and(|metadata| !metadata.file_type().is_symlink())
     });
     components_safe
-        && paths.iter().all(|path| {
+        && paths.iter().all(|(path, file)| {
             std::fs::symlink_metadata(path).is_ok_and(|metadata| {
                 !metadata.file_type().is_symlink()
-                    && ((path.extension().is_some() && metadata.is_file())
-                        || (path.extension().is_none() && metadata.is_dir()))
+                    && if *file {
+                        metadata.is_file()
+                    } else {
+                        metadata.is_dir()
+                    }
             })
         })
 }
@@ -4437,6 +4573,7 @@ fn inspect_iso_source(
         | IdentityPlatform::AtariLynx
         | IdentityPlatform::AtariJaguar
         | IdentityPlatform::AtariST
+        | IdentityPlatform::AmstradCpc
         | IdentityPlatform::Arcade
         | IdentityPlatform::Enterprise
         | IdentityPlatform::Amiga
@@ -6317,6 +6454,42 @@ fn inspect_ps1_iso(
     report.complete = true;
 }
 
+/// PlayStation 2 identity for a `.chd` read from its file rather than held
+/// whole in memory (CD or DVD media), through the existing CHD logical-media
+/// reader and the same [`inspect_ps2_iso`] a plain ISO uses: `SYSTEM.CNF`
+/// `BOOT2`, the referenced ELF, and the reviewed PCSX2 executable CRC.
+/// A multi-track GD-ROM CHD, a CHD needing a parent, or one whose data is not
+/// ISO 9660 is refused exactly as before; nothing comes from the file name.
+fn inspect_ps2_chd_file(report: &mut GameIdentityReport, aggregate_budget: Option<u64>) {
+    let observation = match crate::chd_identity::observe_chd_identity_file(&report.archive_path) {
+        Ok(observation) => observation,
+        Err(error) => {
+            push_disc_chd_refusal(
+                report,
+                &DiscCollectionRefusal::ChdHeaderDidNotParse(error.to_string()),
+            );
+            return;
+        }
+    };
+    if let crate::chd_identity::ChdMetadataOutcome::Observed(metadata) = &observation.metadata
+        && crate::chd_identity::needs_specialist_optical_backend(metadata)
+    {
+        push_disc_chd_refusal(report, &DiscCollectionRefusal::NoLogicalReaderAvailable);
+        return;
+    }
+    let media =
+        match crate::chd_logical_media::open_chd_track_logical_media_file(&report.archive_path) {
+            Ok(media) => media,
+            Err(_) => {
+                push_disc_chd_refusal(report, &DiscCollectionRefusal::NoLogicalReaderAvailable);
+                return;
+            }
+        };
+    let mut source = MediaSource::with_limit(media, aggregate_budget.unwrap_or(MAX_BYTES_READ));
+    inspect_ps2_iso(report, &mut source, None, None);
+    report.bytes_read = report.bytes_read.max(source.bytes_read());
+}
+
 /// Authoritative PS1 identity for a `.chd` - the exact same standard as
 /// [`inspect_ps1_iso`] (valid `BOOT=` serial, a supported PS1 product-code
 /// family, the referenced executable present, and a valid PS-X EXE header),
@@ -6351,6 +6524,16 @@ fn inspect_disc_chd(
         && crate::chd_identity::needs_specialist_optical_backend(metadata)
     {
         inspect_dreamcast_gdrom_chd(report);
+        return;
+    }
+    // A PlayStation 2 disc is often a DVD CHD of hundreds of megabytes or
+    // more, which the whole-file read below refuses (and must keep refusing
+    // for the platforms that still need it). It is read the way its serial
+    // and executable CRC need: hunk by hunk from the file, the decoded bytes
+    // counted against the same read budget, by the same `inspect_ps2_iso`
+    // an ISO or CUE goes through.
+    if report.platform == IdentityPlatform::PlayStation2 {
+        inspect_ps2_chd_file(report, aggregate_budget);
         return;
     }
     let bytes = match aggregate_budget.map_or_else(
@@ -7449,7 +7632,9 @@ fn add_unavailable(report: &mut GameIdentityReport, status: IdentityStatus, diag
         | IdentityPlatform::Atari8Bit
         | IdentityPlatform::AtariLynx
         | IdentityPlatform::AtariJaguar => &[IdentityKind::LooseRomSha256],
-        IdentityPlatform::AtariST => &[],
+        IdentityPlatform::AtariST | IdentityPlatform::AmstradCpc => {
+            &[IdentityKind::TosecWholeFileMatch]
+        }
         IdentityPlatform::Arcade => &[IdentityKind::MameMachineName],
         IdentityPlatform::Enterprise => &[],
         IdentityPlatform::GameCube | IdentityPlatform::Wii => {
@@ -7691,6 +7876,7 @@ fn add_filename_candidate(report: &mut GameIdentityReport) {
         | IdentityPlatform::AtariLynx
         | IdentityPlatform::AtariJaguar
         | IdentityPlatform::AtariST
+        | IdentityPlatform::AmstradCpc
         | IdentityPlatform::Arcade
         | IdentityPlatform::Enterprise
         | IdentityPlatform::Amiga
@@ -8129,6 +8315,77 @@ mod tests {
         let sce_sys = root.join("sce_sys");
         fs::create_dir_all(&sce_sys).unwrap();
         fs::write(sce_sys.join("param.sfo"), sfo_bytes).unwrap();
+    }
+
+    /// The owner's layout: one link at the system folder, the extracted games
+    /// below it. The game is identified exactly as at its real place, the
+    /// report names the row path, and a link INSIDE a game is still refused.
+    #[test]
+    #[cfg(unix)]
+    fn ps3_and_ps4_folders_below_a_linked_system_folder_are_identified() {
+        use std::os::unix::fs::symlink;
+        let drive = FixtureDir::new("linked-nvme");
+        let library = FixtureDir::new("linked-library");
+        // A dot in the folder's name (a version) must not matter.
+        let ps3_real = drive.0.join("ps3").join("Game Three (USA) (v02.00)");
+        fs::create_dir_all(&ps3_real).unwrap();
+        ps3_folder(&ps3_real, "BLUS30000", true);
+        let ps4_real = drive.0.join("ps4").join("Game Four").join("CUSA00001");
+        fs::create_dir_all(&ps4_real).unwrap();
+        ps4_folder(&ps4_real, &ps4_sfo(&[("TITLE_ID", "CUSA00001")]));
+        symlink(drive.0.join("ps3"), library.0.join("ps3")).unwrap();
+        symlink(drive.0.join("ps4"), library.0.join("ps4")).unwrap();
+
+        let ps3_row = library.0.join("ps3").join("Game Three (USA) (v02.00)");
+        let report = inspect_library_game_identity(&ps3_row, Some("PS3"));
+        assert_eq!(report.verified_ps3_title_id(), Some("BLUS30000"));
+        assert_eq!(report.archive_path, ps3_row);
+        assert!(
+            report
+                .evidence
+                .iter()
+                .all(|item| item.provenance.archive_path == ps3_row),
+            "evidence names the real folder, not the row"
+        );
+        let values = |report: &GameIdentityReport| {
+            report
+                .evidence
+                .iter()
+                .map(|item| (item.kind, item.status, item.value.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            values(&report),
+            values(&inspect_catalogued_game_identity(&ps3_real, Some("PS3")))
+        );
+
+        let ps4_row = library.0.join("ps4").join("Game Four").join("CUSA00001");
+        let report = inspect_library_game_identity(&ps4_row, Some("PS4"));
+        assert_eq!(report.verified_ps4_title_id(), Some("CUSA00001"));
+        assert_eq!(report.archive_path, ps4_row);
+
+        // Without the library opt-in a linked path is still refused.
+        for strict in [
+            inspect_game_identity(&ps3_row, Some("PS3")),
+            inspect_catalogued_game_identity(&ps3_row, Some("PS3")),
+        ] {
+            assert_eq!(strict.verified_ps3_title_id(), None);
+        }
+        // A link inside the game is refused even through the linked folder.
+        let sfo = ps3_real.join("PS3_GAME").join("PARAM.SFO");
+        let moved = drive.0.join("PARAM.SFO");
+        fs::rename(&sfo, &moved).unwrap();
+        symlink(&moved, &sfo).unwrap();
+        assert_eq!(
+            inspect_library_game_identity(&ps3_row, Some("PS3")).verified_ps3_title_id(),
+            None
+        );
+        // The drive goes away: no identity, no panic.
+        fs::rename(drive.0.join("ps4"), drive.0.join("ps4-away")).unwrap();
+        assert_eq!(
+            inspect_library_game_identity(&ps4_row, Some("PS4")).verified_ps4_title_id(),
+            None
+        );
     }
 
     #[test]
@@ -8772,6 +9029,42 @@ mod tests {
     /// data track would present them.
     fn threedo_chd(image: &[u8]) -> Vec<u8> {
         uncompressed_mode1_raw_chd(image)
+    }
+
+    /// An uncompressed CHD v5 of a DVD image (chdman's `DVD ` metadata,
+    /// 2048-byte units), the decoded blocks being `image` as it is, in one
+    /// hunk, completing the same PVD block-size field [`ps1_chd`] does.
+    fn ps2_dvd_chd(image: &[u8]) -> Vec<u8> {
+        use crate::dat::archive::chd::CHD_MAGIC;
+
+        let mut image = image.to_vec();
+        let pvd = 16 * ISO_SECTOR_SIZE as usize;
+        image[pvd + 128..pvd + 130].copy_from_slice(&2048u16.to_le_bytes());
+        image[pvd + 130..pvd + 132].copy_from_slice(&2048u16.to_be_bytes());
+        let blocks = (image.len() / 2048) as u32;
+        let hunk_bytes = 2048 * blocks;
+        let mut data = vec![0u8; 124];
+        data[0..8].copy_from_slice(CHD_MAGIC);
+        data[8..12].copy_from_slice(&124u32.to_be_bytes());
+        data[12..16].copy_from_slice(&5u32.to_be_bytes());
+        data[32..40].copy_from_slice(&(image.len() as u64).to_be_bytes());
+        data[56..60].copy_from_slice(&hunk_bytes.to_be_bytes());
+        data[60..64].copy_from_slice(&2048u32.to_be_bytes());
+        let meta_offset = data.len() as u64;
+        data.extend_from_slice(b"DVD ");
+        data.push(0);
+        data.extend_from_slice(&1u32.to_be_bytes()[1..]);
+        data.extend_from_slice(&0u64.to_be_bytes());
+        data.push(0);
+        let map_offset = data.len() as u64;
+        let hunk_data_start =
+            (map_offset + 4).div_ceil(hunk_bytes as u64).max(1) * hunk_bytes as u64;
+        data.extend_from_slice(&((hunk_data_start / hunk_bytes as u64) as u32).to_be_bytes());
+        data.resize(hunk_data_start as usize, 0);
+        data.extend_from_slice(&image);
+        data[40..48].copy_from_slice(&map_offset.to_be_bytes());
+        data[48..56].copy_from_slice(&meta_offset.to_be_bytes());
+        data
     }
 
     fn ps1_raw_bin(image: &[u8]) -> Vec<u8> {
@@ -9491,6 +9784,87 @@ mod tests {
         );
         assert_eq!(report.verified_pcsx2_crc(), Some(expected.as_str()));
         assert!(report.complete);
+    }
+
+    /// A PlayStation 2 disc as a CHD gives exactly the serial and executable
+    /// CRC the same disc as an ISO does, for DVD and CD media alike.
+    #[test]
+    fn ps2_chd_gives_the_same_serial_and_executable_crc_as_its_iso() {
+        let directory = FixtureDir::new("ps2-chd");
+        let iso = ps2_iso(b"BOOT2 = cdrom0:\\SLUS_123.45;1\r\n", true, None);
+        let expected_crc = format!(
+            "{:08X}",
+            pcsx2_executable_crc(&iso[22 * 2048..22 * 2048 + 12])
+        );
+        for (label, chd) in [("dvd", ps2_dvd_chd(&iso)), ("cd", ps1_chd(&iso))] {
+            let path = write_fixture(&directory, &format!("unrelated-{label}.chd"), &chd);
+            let report = inspect_game_identity(&path, Some("PlayStation 2"));
+            assert_eq!(report.format, IdentityImageFormat::Chd, "{label}");
+            assert_eq!(
+                report.verified_value(IdentityKind::Ps2Serial),
+                Some("SLUS-12345"),
+                "{label}: {:?}",
+                report.evidence
+            );
+            assert_eq!(
+                report.verified_pcsx2_crc(),
+                Some(expected_crc.as_str()),
+                "{label}"
+            );
+            assert!(report.complete, "{label}");
+        }
+    }
+
+    /// The disc is read from the file by the blocks it needs: a CHD bigger
+    /// than the whole read budget is still identified, and a budget too small
+    /// for what is needed is refused, never guessed.
+    #[test]
+    fn ps2_chd_larger_than_the_read_budget_is_read_by_its_needed_blocks() {
+        let directory = FixtureDir::new("ps2-chd-budget");
+        let iso = ps2_iso(b"BOOT2 = cdrom0:\\SLUS_123.45;1\r\n", true, None);
+        let chd = ps2_dvd_chd(&iso);
+        let path = write_fixture(&directory, "big.chd", &chd);
+        let budget = 30_000;
+        assert!(chd.len() as u64 > budget);
+        let roots = TrustedRoots::none();
+        let report = inspect_catalogued_game_identity_in_roots_with_budget(
+            &path,
+            Some("PlayStation 2"),
+            &roots,
+            budget,
+        );
+        assert_eq!(
+            report.verified_value(IdentityKind::Ps2Serial),
+            Some("SLUS-12345"),
+            "{:?}",
+            report.evidence
+        );
+        assert!(report.bytes_read <= budget);
+        let starved = inspect_catalogued_game_identity_in_roots_with_budget(
+            &path,
+            Some("PlayStation 2"),
+            &roots,
+            2048,
+        );
+        assert_eq!(starved.verified_value(IdentityKind::Ps2Serial), None);
+        assert!(!starved.complete);
+    }
+
+    /// A PlayStation 2 CHD whose executable is missing gets no executable CRC
+    /// (the check is not weakened for CHD), and a CHD of something that is not
+    /// ISO 9660 is not guessed at.
+    #[test]
+    fn ps2_chd_keeps_the_serial_and_executable_checks() {
+        let directory = FixtureDir::new("ps2-chd-checks");
+        let iso = ps2_iso(b"BOOT2 = cdrom0:\\SLUS_123.45;1\r\n", false, None);
+        let path = write_fixture(&directory, "no-exe.chd", &ps2_dvd_chd(&iso));
+        let report = inspect_game_identity(&path, Some("PlayStation 2"));
+        assert_eq!(report.verified_pcsx2_crc(), None);
+        assert!(!report.complete);
+        let blank = write_fixture(&directory, "blank.chd", &ps2_dvd_chd(&vec![0u8; 24 * 2048]));
+        let report = inspect_game_identity(&blank, Some("PlayStation 2"));
+        assert_eq!(report.verified_value(IdentityKind::Ps2Serial), None);
+        assert!(!report.complete);
     }
 
     #[test]

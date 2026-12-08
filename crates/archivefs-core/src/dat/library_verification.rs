@@ -285,8 +285,10 @@ fn catalogue_fits(
         return Err("Choose one installed DAT file, not an aggregate folder.".into());
     }
     if !catalogue_is_for(parsed, platform, resolved.chosen_platform()) {
+        // Says where it is fixed too: the preview has no control for it
+        // (#753 acceptance, Amiberry B1).
         return Err(
-            "Catalogue platform is unknown, ambiguous or incompatible with the selected system."
+            "Catalogue platform is unknown, ambiguous or incompatible with the selected system. To fix it, open All Tools > DAT Management, select this catalogue and use \"Change…\" beside Platform to set the system it is for."
                 .into(),
         );
     }

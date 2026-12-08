@@ -73,6 +73,8 @@ pub(crate) struct EmulatorSetupPageState {
     /// offending emulator's card until the next pick attempt replaces or
     /// clears it. Never persisted - purely a same-session UI message.
     picker_rejection: Option<(OverridableEmulator, String)>,
+    /// Atari800 / Caprice32 program choice (their own setup file).
+    native_program: crate::emulator_setup::native_program::NativeProgramState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +157,7 @@ fn adapter_name(adapter_id: &str) -> &'static str {
         "dosbox-staging" => "DOSBox Staging",
         "stella" => "Stella",
         "atari800" => "Atari800",
+        "caprice32" => "Caprice32",
         "vice" => "VICE",
         "openmsx" => "openMSX",
         "fuse" => "Fuse",
@@ -652,6 +655,17 @@ pub(crate) fn show(
                                 )
                             {
                                 action = Some(remediation_action);
+                            }
+                            if let Some(program) =
+                                crate::emulator_setup::native_program::NativeProgram::for_adapter(
+                                    candidate.adapter_id,
+                                )
+                            {
+                                crate::emulator_setup::native_program::show(
+                                    ui,
+                                    program,
+                                    &mut state.native_program,
+                                );
                             }
                             if candidate.state == CandidateState::Ready {
                                 ui.label(egui::RichText::new("Eligible evidence was found; final launch checks still run when you play.").small().color(theme::muted(ui)));

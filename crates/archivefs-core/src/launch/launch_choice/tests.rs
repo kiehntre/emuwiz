@@ -798,6 +798,7 @@ mod core_tie_review {
                 evidence: Evidence {
                     executables: vec![EncodedPath::from_path(&PathBuf::from("/usr/bin/retroarch"))],
                     flatpak_metadata_found: false,
+                    flatpak_program: None,
                     config_directory_found: true,
                     config_file_found: true,
                 },
@@ -1037,4 +1038,100 @@ fn a_saved_option_id_is_described_by_the_emulator_it_names() {
         "RetroArch core swanstation (native, user)"
     );
     assert_eq!(describe_option_id("something-else"), "something-else");
+}
+
+#[test]
+fn a_saved_choice_keeps_applying_when_the_same_file_becomes_catalogue_verified() {
+    const CPC: &str = "Amstrad CPC";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LAUNCH_PREFERENCES_FILE);
+    // The game as the unverified lane keyed it before any catalogue match.
+    let disk = dir.path().join("720 Degrees (Europe).dsk");
+    std::fs::write(&disk, b"MV - CPCEMU Disk-File game A").unwrap();
+    let previous = crate::launch::unverified_media::platform_media_identity_fresh(&disk, CPC)
+        .unwrap()
+        .game_key;
+    let cap32 = "retroarch/cap32/flatpak";
+    set_launch_preference_at(&path, &LaunchPreference::game(CPC, &previous, cap32)).unwrap();
+    let before_upgrade = std::fs::read_to_string(&path).unwrap();
+    let chosen = |game: &str| {
+        let preferences = load_launch_preferences_at(&path).unwrap();
+        effective_choice(CPC, Some(game), saved(&preferences))
+            .unwrap()
+            .map(|(source, option)| (source, option.to_string()))
+    };
+    let kept = Some((LaunchChoiceSource::Game, cap32.to_string()));
+    let verified = "tosec-cpc-sha1:00000000000000000000000000000000000000a1";
+    // Not yet told which file this verified key was: nothing is guessed.
+    assert_eq!(chosen(verified), None);
+    assert!(remember_previous_game_key(CPC, verified, &previous));
+    // The remembered cap32 choice still applies after the disk verifies...
+    assert_eq!(chosen(verified), kept);
+    // ...read-only: the old entry is unchanged and still answers for the
+    // old key, so an older EmuWiz finds it on rollback.
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before_upgrade);
+    assert_eq!(chosen(&previous), kept);
+    // Another system never sees it.
+    assert!(
+        effective_choice(
+            "ZX Spectrum",
+            Some(verified),
+            saved(&load_launch_preferences_at(&path).unwrap())
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // A different file with the same name: other contents, so another
+    // previous key and another verified key. It inherits nothing.
+    let other_dir = dir.path().join("other");
+    std::fs::create_dir(&other_dir).unwrap();
+    let other = other_dir.join("720 Degrees (Europe).dsk");
+    std::fs::write(&other, b"MV - CPCEMU Disk-File game B").unwrap();
+    let other_previous =
+        crate::launch::unverified_media::platform_media_identity_fresh(&other, CPC)
+            .unwrap()
+            .game_key;
+    assert_ne!(
+        preference_game_key(&other_previous),
+        preference_game_key(&previous)
+    );
+    let other_verified = "tosec-cpc-sha1:00000000000000000000000000000000000000b2";
+    assert!(remember_previous_game_key(
+        CPC,
+        other_verified,
+        &other_previous
+    ));
+    assert_eq!(chosen(other_verified), None);
+    assert_eq!(chosen(&other_previous), None);
+
+    // Never the reverse: an unverified key is never given another key's
+    // entry, and only an unverified content key can be a previous key.
+    set_launch_preference_at(&path, &LaunchPreference::game(CPC, other_verified, "x")).unwrap();
+    assert!(!remember_previous_game_key(
+        CPC,
+        &other_previous,
+        other_verified
+    ));
+    assert!(!remember_previous_game_key(CPC, &previous, &other_previous));
+    assert!(!remember_previous_game_key(CPC, verified, other_verified));
+    assert_eq!(chosen(&other_previous), None);
+
+    // A choice saved under the verified key wins; the old entry stays.
+    let native = "standalone/caprice32/p";
+    set_launch_preference_at(&path, &LaunchPreference::game(CPC, verified, native)).unwrap();
+    assert_eq!(
+        chosen(verified),
+        Some((LaunchChoiceSource::Game, native.to_string()))
+    );
+    assert_eq!(chosen(&previous), kept);
+    // "Forget game default" is the person's wish for none: both go, so the
+    // old choice cannot come back by itself.
+    clear_launch_preference_at(&path, LaunchPreferenceScope::Game, CPC, Some(verified)).unwrap();
+    assert_eq!(chosen(verified), None);
+    assert_eq!(chosen(&previous), None);
+    assert_eq!(
+        load_launch_preferences_at(&path).unwrap(),
+        vec![LaunchPreference::game(CPC, other_verified, "x")]
+    );
 }

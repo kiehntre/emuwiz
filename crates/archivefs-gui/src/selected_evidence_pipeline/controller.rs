@@ -53,6 +53,16 @@ impl ArchiveFsApp {
         }
         .or(persisted_hint);
         thread::spawn(move || {
+            // The reader is counted against the storage's budget, and is
+            // not started while the storage is not answering.
+            let _permit = match crate::storage_gate::permit_waiting(&path, 0) {
+                Ok(permit) => permit,
+                Err(refused) => {
+                    let _ = sender.send((generation, Err(refused.sentence().to_string())));
+                    context.request_repaint();
+                    return;
+                }
+            };
             // Fast pass only: bounded header read + the bounded per-platform
             // identity inspector. For loose files, the whole-file checksum
             // and No-Intro DAT resolution are the deferred enrichment pass
@@ -60,10 +70,25 @@ impl ArchiveFsApp {
             // terminate after bounded member evidence, so neither path can
             // hold back the visible identity.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                selected_evidence_page::gather_selected_evidence_fast(
-                    &path,
-                    platform_hint.as_deref(),
-                )
+                // Read once for an unchanged file: selecting the same game
+                // again reads nothing of it (held against its size, time
+                // and, on local disks, inode). A failure is not held.
+                crate::storage_gate::watch()
+                    .found_waiting_ok(
+                        "selected-evidence-fast",
+                        &path,
+                        crate::storage_gate::also(&platform_hint),
+                        |path| {
+                            selected_evidence_page::gather_selected_evidence_fast(
+                                path,
+                                platform_hint.as_deref(),
+                            )
+                        },
+                    )
+                    .map(|report| (*report).clone())
+                    .map_err(|error| {
+                        error.unwrap_or_else(|| "its storage did not answer".to_string())
+                    })
             }))
             .unwrap_or_else(|_| {
                 Err(
@@ -145,6 +170,19 @@ impl ArchiveFsApp {
         );
         let no_intro_source_cache = Arc::clone(&self.selected_evidence_ui.no_intro_source_cache);
         thread::spawn(move || {
+            // The whole file is read: counted against the storage's budget
+            // for as long as its size allows, and not started while the
+            // storage is not answering.
+            let size = crate::storage_gate::waiting(|| crate::storage_gate::facts_followed(&path))
+                .map_or(0, |facts| facts.size);
+            let _permit = match crate::storage_gate::permit_waiting(&path, size) {
+                Ok(permit) => permit,
+                Err(refused) => {
+                    let _ = sender.send((generation, Err(refused.sentence().to_string())));
+                    context.request_repaint();
+                    return;
+                }
+            };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(
@@ -246,7 +284,11 @@ impl ArchiveFsApp {
         else {
             return;
         };
-        let Some(sha1) = report.hashes.as_ref().map(|hashes| hashes.sha1.clone()) else {
+        let Some(sha1) = selected_hasheous_sha1(
+            &report.path,
+            report.hashes.as_ref().map(|hashes| hashes.sha1.as_str()),
+            crate::online_permission::online_allowed,
+        ) else {
             return;
         };
         let generation = *generation;
@@ -590,4 +632,79 @@ pub(crate) fn gather_selected_evidence_with_registry_at_and_platform(
         report.no_intro = selected_evidence_page::NoIntroLookupResult::Ambiguous { note };
     }
     result
+}
+
+/// The fingerprint the selected-game "Check Hasheous" action sends, if any.
+/// `cached` was worked out when the game was selected; whether it may be
+/// sent is decided NOW (`allowed`, in production
+/// [`archivefs_core::scan_links::online_lookup_allowed`]), so a fingerprint
+/// cached earlier is not sent for a linked game outside the game folders
+/// whose link is not, or is no longer, authorised for online lookups.
+pub(crate) fn selected_hasheous_sha1(
+    path: &std::path::Path,
+    cached: Option<&str>,
+    allowed: impl Fn(&std::path::Path) -> Result<(), String>,
+) -> Option<String> {
+    let sha1 = cached?;
+    allowed(path).ok()?;
+    Some(sha1.to_string())
+}
+
+#[cfg(test)]
+mod selected_hasheous_tests {
+    use super::selected_hasheous_sha1;
+    use archivefs_core::scan_links::{OnlineLinkGrants, may_go_online_with};
+    use std::cell::RefCell;
+    use std::os::unix::fs::symlink;
+
+    /// The selected-game action with a fingerprint already cached: sent for
+    /// an ordinary game and for an authorised link; not sent for an
+    /// unauthorised link, after the authorisation is withdrawn, or after the
+    /// link is pointed somewhere else.
+    #[test]
+    fn a_cached_fingerprint_is_not_sent_once_the_link_s_authorisation_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (library, elsewhere) = (root.join("library"), root.join("elsewhere"));
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(library.join("Plain.gb"), b"in the library").unwrap();
+        std::fs::write(elsewhere.join("Game.gb"), b"outside").unwrap();
+        std::fs::write(elsewhere.join("Other.gb"), b"another file").unwrap();
+        let link = library.join("Linked.gb");
+        symlink(elsewhere.join("Game.gb"), &link).unwrap();
+        let sources = [library.clone()];
+        let grants = RefCell::new(OnlineLinkGrants::default());
+        // The real decision, against the authorisations as they are now.
+        let allowed = |path: &std::path::Path| {
+            may_go_online_with(path, &sources, &grants.borrow())
+                .then_some(())
+                .ok_or_else(|| "not allowed".to_string())
+        };
+        const CACHED: &str = "6b47bb75d16514b6a476aa0c73a683a2a4c18765";
+        let send = |path: &std::path::Path| selected_hasheous_sha1(path, Some(CACHED), allowed);
+
+        assert_eq!(send(&library.join("Plain.gb")).as_deref(), Some(CACHED));
+        assert_eq!(send(&link), None, "an unauthorised link was looked up");
+        // Nothing cached: nothing to send, authorised or not.
+        assert_eq!(selected_hasheous_sha1(&link, None, allowed), None);
+
+        grants.borrow_mut().authorise(&link).unwrap();
+        assert_eq!(send(&link).as_deref(), Some(CACHED));
+
+        // Withdrawn after the fingerprint was cached: no longer sent.
+        assert!(grants.borrow_mut().withdraw(&link));
+        assert_eq!(
+            send(&link),
+            None,
+            "sent after the authorisation was withdrawn"
+        );
+
+        // Authorised again, then the link is pointed at another file: the
+        // old authorisation does not cover it.
+        grants.borrow_mut().authorise(&link).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        symlink(elsewhere.join("Other.gb"), &link).unwrap();
+        assert_eq!(send(&link), None, "sent after the link was retargeted");
+    }
 }

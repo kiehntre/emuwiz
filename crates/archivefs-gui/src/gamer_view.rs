@@ -301,7 +301,9 @@ pub(crate) fn show_gamer_launch_blocker(
             }
             // The Atari800 setup check also answers from a worker thread.
             #[cfg(target_os = "linux")]
-            if blocker.detail == launch_readiness_page::atari800::CHECKING {
+            if blocker.detail == launch_readiness_page::atari800::CHECKING
+                || blocker.detail == launch_readiness_page::caprice32::CHECKING
+            {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
             }
@@ -627,7 +629,7 @@ pub(crate) fn gamer_view_row_state_label(
 /// (retry; Advanced View has the detail), and no invented certainty
 /// about a cause this function cannot actually determine.
 pub(crate) fn gamer_view_failure_message(raw: &str) -> String {
-    if raw == GAMER_ADD_GAMES_FAILURE_MESSAGE {
+    if raw == GAMER_ADD_GAMES_FAILURE_MESSAGE || crate::library_busy::is_plain(raw) {
         return raw.to_string();
     }
     let lower = raw.to_ascii_lowercase();
