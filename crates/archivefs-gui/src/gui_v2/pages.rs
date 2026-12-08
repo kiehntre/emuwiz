@@ -1334,12 +1334,9 @@ impl App {
         {
             return;
         }
-        // Cheats Centre names itself; the old "Cheats & Mods" family title
-        // stays for the jump-to list and search.
+        // Cheats Centre draws its own page-kit header; the old "Cheats & Mods"
+        // family title stays for the jump-to list and search.
         if self.router.current == Route::Section(Section::CheatsMods) {
-            ui.heading("Cheats Centre");
-            ui.label("Find, apply and keep cheats for your games.");
-            ui.separator();
             return;
         }
         let family = family_for_route(&self.router.current);

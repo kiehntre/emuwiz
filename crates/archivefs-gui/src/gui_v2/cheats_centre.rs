@@ -15,14 +15,14 @@ use super::{
     media_sources::Kind,
     routes::{Route, Section, ToolPage},
 };
-use crate::ui::components::{self as widgets, ActionStyle, StatusTone};
-use crate::ui::theme;
+use crate::ui::page_kit::{self as kit, Chip};
+use crate::ui::theme::blue;
 
 /// The most games listed at once under the search box.
-const MAX_ROWS: usize = 8;
-/// Cover size in a picker row, and for the picked game.
-const ROW_COVER: egui::Vec2 = egui::vec2(48.0, 64.0);
-const PICKED_COVER: egui::Vec2 = egui::vec2(96.0, 128.0);
+const MAX_TILES: usize = 8;
+/// Cover size in a picker tile, and for the picked game.
+const TILE_COVER: egui::Vec2 = egui::vec2(120.0, 160.0);
+const PICKED_COVER: egui::Vec2 = egui::vec2(120.0, 160.0);
 
 /// The page's own memory: which game is picked and the search typed.
 #[derive(Debug, Default)]
@@ -106,15 +106,19 @@ const ACTIONS: [Action; 6] = [
 
 impl App {
     pub(super) fn cheats_centre(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(theme::SPACE_MD);
+        kit::page_header(
+            ui,
+            "Cheats Centre",
+            "Find, apply and keep cheats for your games.",
+            None,
+        );
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.cheats_game_picker(ui);
-                ui.add_space(theme::SPACE_LG);
                 self.cheats_actions(ui);
                 self.cheats_saved(ui);
-                ui.add_space(theme::SPACE_LG);
+                ui.add_space(kit::GAP);
                 self.cheats_advanced(ui);
             });
     }
@@ -126,107 +130,140 @@ impl App {
             .cheats_centre
             .game
             .and_then(|id| library.game(id).cloned());
-        ui.strong("1 · Choose a game");
-        ui.add_space(theme::SPACE_XS);
-        widgets::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if let Some(game) = &picked {
+        kit::section_title(ui, "1 · Choose a game");
+        if let Some(game) = &picked {
+            kit::card_frame(ui, |ui| {
                 ui.horizontal(|ui| {
                     self.picture_tile(ui, game, Kind::Cover, PICKED_COVER);
                     ui.vertical(|ui| {
-                        ui.heading(&game.title);
-                        ui.label(egui::RichText::new(&game.platform).color(theme::muted(ui)));
-                        ui.add_space(theme::SPACE_SM);
-                        if widgets::action_button(
-                            ui,
-                            "Choose another game",
-                            ActionStyle::Quiet,
-                            true,
-                        )
-                        .clicked()
-                        {
+                        ui.label(
+                            egui::RichText::new(&game.title)
+                                .size(kit::H2)
+                                .strong()
+                                .color(blue::PRIMARY_TEXT),
+                        );
+                        ui.label(
+                            egui::RichText::new(&game.platform)
+                                .size(kit::BODY)
+                                .color(blue::SECONDARY_TEXT),
+                        );
+                        ui.add_space(kit::GAP);
+                        if kit::secondary_button(ui, "Choose another game").clicked() {
                             self.cheats_centre.game = None;
                         }
                     });
                 });
-                return;
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.cheats_centre.search)
-                    .hint_text("Search your games by name…")
-                    .desired_width(f32::INFINITY),
+            });
+            return;
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut self.cheats_centre.search)
+                .hint_text("Search your games by name…")
+                .font(egui::FontId::proportional(kit::BODY))
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(kit::GAP);
+        let wanted = self.cheats_centre.search.trim().to_lowercase();
+        let tiles: Vec<Game> = library
+            .games
+            .iter()
+            .filter(|game| wanted.is_empty() || game.title.to_lowercase().contains(&wanted))
+            .take(MAX_TILES)
+            .cloned()
+            .collect();
+        if tiles.is_empty() {
+            ui.label(
+                egui::RichText::new("No game matches. Add games from Game Library first.")
+                    .size(kit::BODY),
             );
-            let wanted = self.cheats_centre.search.trim().to_lowercase();
-            let rows: Vec<&Game> = library
-                .games
-                .iter()
-                .filter(|game| wanted.is_empty() || game.title.to_lowercase().contains(&wanted))
-                .take(MAX_ROWS)
-                .collect();
-            if rows.is_empty() {
-                ui.label("No game matches. Add games from Library first.");
-            }
-            for game in rows {
-                if self.cheats_game_row(ui, game) {
-                    self.cheats_centre.game = Some(game.archive.id);
-                }
-            }
-        });
-    }
-
-    /// One readable row: cover, title, system. True when it was clicked.
-    fn cheats_game_row(&mut self, ui: &mut egui::Ui, game: &Game) -> bool {
-        let mut clicked = false;
-        ui.horizontal(|ui| {
-            self.picture_tile(ui, game, Kind::Cover, ROW_COVER);
-            ui.vertical(|ui| {
-                ui.label(egui::RichText::new(&game.title).strong());
-                ui.label(egui::RichText::new(&game.platform).color(theme::muted(ui)));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                clicked =
-                    widgets::action_button(ui, "Choose", ActionStyle::Primary, true).clicked();
-            });
-        });
-        clicked
+            return;
+        }
+        let mut chosen = None;
+        kit::card_grid(
+            ui,
+            "cheats_centre_games",
+            190.0,
+            tiles.len(),
+            |ui, index| {
+                let game = &tiles[index];
+                ui.vertical_centered(|ui| {
+                    self.picture_tile(ui, game, Kind::Cover, TILE_COVER);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&game.title)
+                                .size(kit::H3)
+                                .strong()
+                                .color(blue::PRIMARY_TEXT),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&game.platform)
+                                .size(kit::SMALL)
+                                .color(blue::SECONDARY_TEXT),
+                        )
+                        .truncate(),
+                    );
+                    if kit::primary_button(ui, "Choose").clicked() {
+                        chosen = Some(game.archive.id);
+                    }
+                });
+            },
+        );
+        if chosen.is_some() {
+            self.cheats_centre.game = chosen;
+        }
     }
 
     /// Step 2: "What do you want to do?", large actions with their warnings.
     fn cheats_actions(&mut self, ui: &mut egui::Ui) {
-        ui.strong("2 · What do you want to do?");
-        ui.add_space(theme::SPACE_XS);
+        kit::section_title(ui, "2 · What do you want to do?");
         let game = self.cheats_centre.game;
         let mut go = None;
-        for action in &ACTIONS {
-            let enabled = !action.needs_game || game.is_some();
-            widgets::card(ui, |ui| {
-                ui.set_width(ui.available_width());
+        kit::card_grid(
+            ui,
+            "cheats_centre_actions",
+            340.0,
+            ACTIONS.len(),
+            |ui, index| {
+                let action = &ACTIONS[index];
+                let enabled = !action.needs_game || game.is_some();
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(action.icon).size(28.0));
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(action.title).size(18.0).strong());
-                        ui.label(action.say);
-                        if let Some(warning) = action.warning {
-                            ui.label(
-                                egui::RichText::new(warning).color(ui.visuals().warn_fg_color),
-                            );
-                        }
-                        if !enabled {
-                            widgets::status_badge(ui, "Choose a game first", StatusTone::Pending);
-                        }
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::action_button(ui, "Open", ActionStyle::Primary, enabled)
-                            .clicked()
-                        {
-                            go = Some((action.route)(game));
+                    ui.label(egui::RichText::new(action.icon).size(kit::H2));
+                    ui.label(
+                        egui::RichText::new(action.title)
+                            .size(kit::H3)
+                            .strong()
+                            .color(blue::PRIMARY_TEXT),
+                    );
+                });
+                ui.label(egui::RichText::new(action.say).size(kit::BODY));
+                if let Some(warning) = action.warning {
+                    ui.label(
+                        egui::RichText::new(warning)
+                            .size(kit::SMALL)
+                            .color(ui.visuals().warn_fg_color),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if !enabled {
+                        kit::status_chip(ui, "Choose a game first", Chip::Attention);
+                    }
+                    ui.add_enabled_ui(enabled, |ui| {
+                        if kit::primary_button(ui, "Open").clicked() {
+                            go = Some((index, (action.route)(game)));
                         }
                     });
                 });
-            });
-            ui.add_space(theme::SPACE_SM);
-        }
-        if let Some(route) = go {
+            },
+        );
+        if let Some((index, route)) = go {
+            // "Find cheat codes" lands on the Cheats tab, not the Mods tab.
+            if index == 0 {
+                self.mods.select_cheats();
+            }
             self.go(route);
         }
     }
@@ -240,34 +277,29 @@ impl App {
         else {
             return;
         };
-        ui.add_space(theme::SPACE_MD);
-        ui.strong("3 · Your cheats for this game");
-        ui.add_space(theme::SPACE_XS);
+        kit::section_title(ui, "3 · Your cheats for this game");
         self.detail_cheats(ui, &game);
     }
 
     /// Technical detail and the other cheat tools, collapsed.
     fn cheats_advanced(&mut self, ui: &mut egui::Ui) {
         let mut go = None;
-        widgets::collapsible_section(ui, "cheats_centre_advanced", "Advanced", false, |ui| {
+        kit::advanced_section(ui, "cheats_centre_advanced", |ui| {
             ui.label(
-                "Other cheat tools. Each opens the page that already does it; nothing here changes \
-                 your files by itself.",
+                egui::RichText::new(
+                    "Other cheat tools. Each opens the page that already does it; nothing here \
+                     changes your files by itself.",
+                )
+                .size(kit::BODY),
             );
             ui.horizontal_wrapped(|ui| {
-                if widgets::action_button(ui, "Cheat extras", ActionStyle::Secondary, true)
-                    .clicked()
-                {
+                if kit::secondary_button(ui, "Cheat extras").clicked() {
                     go = Some(Route::Tool(ToolPage::CheatExtras));
                 }
-                if widgets::action_button(ui, "Mods & patches", ActionStyle::Secondary, true)
-                    .clicked()
-                {
+                if kit::secondary_button(ui, "Mods & patches").clicked() {
                     go = Some(Route::Section(Section::Mods));
                 }
-                if widgets::action_button(ui, "Memory cards", ActionStyle::Secondary, true)
-                    .clicked()
-                {
+                if kit::secondary_button(ui, "Memory cards").clicked() {
                     go = Some(Route::Tool(ToolPage::MemoryCards));
                 }
             });
