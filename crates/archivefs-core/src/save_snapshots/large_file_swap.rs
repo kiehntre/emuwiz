@@ -609,6 +609,9 @@ fn receipt_for(
         target_was_missing: false,
         rollback_eligible: true,
         receipt_path: options.receipt_root.join(format!("{transaction}.json")),
+        // Only a restore that created a missing file records its identity; this
+        // swap always replaces an existing image.
+        post_restore_identity: None,
     }
 }
 
