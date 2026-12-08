@@ -3,7 +3,6 @@
 //! Blue's settings file; the launch reads them again and writes them only
 //! into its private scratch configuration, never into an emulator profile.
 
-use super::App;
 use archivefs_core::launch::{AmigaBorders, AmigaDisplaySettings, AmigaScaling};
 use eframe::egui;
 
@@ -75,13 +74,4 @@ pub(super) fn controls(ui: &mut egui::Ui, display: &mut AmigaDisplaySettings) ->
         &[(false, "Window"), (true, "Full screen")],
     );
     changed
-}
-
-pub(super) fn settings(app: &mut App, ui: &mut egui::Ui) {
-    ui.collapsing("Amiga display (Amiberry floppy games)", |ui| {
-        ui.label("Used when Blue starts an Amiga floppy game in Amiberry. Your Amiberry profile is never changed; the choice applies only to that private session.");
-        if controls(ui, &mut app.amiga_display) {
-            app.preferences_dirty = Some(std::time::Instant::now());
-        }
-    });
 }

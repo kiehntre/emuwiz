@@ -269,7 +269,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Picture styles, shaders and display options.",
         group: NavGroup::PlayCustomise,
         icon: NavIcon::Palette,
-        target: route!(Route::Tool(ToolPage::ProfileSettings)),
+        target: route!(Route::Tool(ToolPage::Graphics)),
     },
     // ---- Manage & maintain
     NavEntry {

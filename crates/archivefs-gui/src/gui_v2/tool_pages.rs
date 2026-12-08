@@ -99,6 +99,7 @@ impl App {
             ToolPage::ProfileSettings => {
                 super::profile_settings_preview::show(ui, &mut self.tools.profile_settings_preview)
             }
+            ToolPage::Graphics => self.graphics_page(ui),
             ToolPage::WhdloadOptions => {
                 super::whdload_option_preview::show(ui, &mut self.tools.whdload_option_preview)
             }
