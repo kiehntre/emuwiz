@@ -245,7 +245,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Saves, save states and the Save Editor.",
         group: NavGroup::PlayCustomise,
         icon: NavIcon::Disk,
-        target: route!(Route::Section(Section::SavesStates)),
+        target: route!(Route::Section(Section::Saves)),
     },
     NavEntry {
         id: "memory-cards",

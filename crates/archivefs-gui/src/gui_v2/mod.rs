@@ -18,6 +18,7 @@ mod browse_play;
 mod card_restore;
 mod cheat_extras_page;
 mod cheat_finder_page;
+mod cheats_centre;
 pub(crate) mod classic_trainers;
 mod collection_reconcile;
 mod collections;
@@ -153,6 +154,7 @@ mod retroarch_journey_tests;
 mod romm_library;
 mod routes;
 mod saturn_manifest;
+mod save_centre_rows;
 mod save_compatibility;
 mod save_continuity_page;
 mod save_manager;
@@ -578,6 +580,7 @@ pub(super) struct App {
     native_workflows: Option<Box<native_workflows::NativeWorkflows>>,
     /// Stage B: the cheats card on Game Details.
     game_cheats: game_cheats::GameCheats,
+    cheats_centre: cheats_centre::CheatsCentre,
     environment: Option<environment::EnvironmentSnapshot>,
     environment_job: Option<u64>,
     /// Setup & Doctor's confirmed create actions and Copy summary.
@@ -742,6 +745,7 @@ impl App {
             finder_leave: None,
             native_workflows: None,
             game_cheats: Default::default(),
+            cheats_centre: Default::default(),
             environment: None,
             environment_job: None,
             setup_actions: Default::default(),
@@ -2522,6 +2526,7 @@ impl App {
                                     adopted,
                                     state_names,
                                     name_matches,
+                                    modified,
                                     generation,
                                 } => {
                                     if self.saves_states.job == Some(id) {
@@ -2532,6 +2537,18 @@ impl App {
                                         self.saves_states.inventory = Some(inventory);
                                         self.saves_states.state_names = state_names;
                                         self.saves_states.name_matches = name_matches;
+                                        self.saves_states.modified = modified;
+                                        self.saves_states.row_games = self
+                                            .saves_states
+                                            .inventory
+                                            .as_ref()
+                                            .map(|inventory| {
+                                                save_centre_rows::confirmed_games(
+                                                    &inventory.records,
+                                                    &self.library.games,
+                                                )
+                                            })
+                                            .unwrap_or_default();
                                         self.saves_states.cheat_failures = cheat_failures;
                                         self.saves_states.tracking.offers = adoption_offers;
                                         self.saves_states.tracking.adopted = adopted;
