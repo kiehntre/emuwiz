@@ -148,6 +148,9 @@ struct Kept {
     backups: Vec<SaveBackup>,
     changes: Ps2RestoreDiscovery,
     recoveries: Vec<RecoveryRow>,
+    /// Session folders kept because their card could not be read in full:
+    /// the folder and why. Never removed by EmuWiz.
+    preserved_cards: Vec<(PathBuf, String)>,
     /// What keeps each card backup (by its file); none: it may be deleted.
     holds: HashMap<PathBuf, Vec<retention::Hold>>,
     /// Card changes whose Undo can succeed now.
@@ -1331,18 +1334,26 @@ fn kept_in(folders: &Folders, guard: &Guard, skipped: &mut Vec<saves::SkippedFol
     } else {
         Ps2RestoreDiscovery::default()
     };
+    let mut preserved_cards = Vec::new();
     let recoveries = if local(&folders.recoveries) {
         // A session that was keeping progress and never reached its close:
         // its saves join those waiting. No card is written.
         if let Some(sessions) = &folders.finder_sessions
             && local(&folders.card_backups)
         {
-            for said in archivefs_core::cheat_finder::pine::player::offer_leftover_progress(
+            for offer in archivefs_core::cheat_finder::pine::player::offer_leftovers(
                 sessions,
                 &folders.places(),
                 &folders.recoveries,
             ) {
-                log::info!("save manager: {said}");
+                log::info!("save manager: {}", offer.words());
+                if let archivefs_core::cheat_finder::pine::player::LeftoverOffer::Preserved {
+                    folder,
+                    why,
+                } = offer
+                {
+                    preserved_cards.push((folder, why));
+                }
             }
         }
         keep::waiting_recoveries(&folders.recoveries)
@@ -1389,6 +1400,7 @@ fn kept_in(folders: &Folders, guard: &Guard, skipped: &mut Vec<saves::SkippedFol
         backups,
         changes,
         recoveries,
+        preserved_cards,
         holds,
         undo_ok,
         kept_saves,

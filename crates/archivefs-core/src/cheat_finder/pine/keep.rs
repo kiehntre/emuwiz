@@ -609,12 +609,13 @@ pub fn keep_progress(
         // all: that is not a success, and the session folder (the only copy
         // of the progress) must stay.
         if !comparison.trusted && !session_card_unchanged(progress, baseline) {
-            return Err(format!(
-                "{}: the session's card was not read in full, so what it holds could not be \
+            // The caller names the card (`Memory card 1: ...`) once.
+            return Err(
+                "the session's card was not read in full, so what it holds could not be \
                  compared or kept. Nothing was written to your card; the session folder is \
-                 kept with the session's card in it.",
-                progress.label
-            ));
+                 kept with the session's card in it."
+                    .to_string(),
+            );
         }
         return Ok(format!(
             "{}: no save changed in the session, so nothing was kept.{removed}",
@@ -798,7 +799,10 @@ pub fn offer_leftover(folder: &Path, keeping: &Keeping<'_>) -> Result<Option<Str
             keep_automatic: keeping.keep_automatic,
             unix_seconds: keeping.unix_seconds,
         };
-        said.push(keep_progress(&progress, &card.baseline, &keeping)?);
+        said.push(
+            keep_progress(&progress, &card.baseline, &keeping)
+                .map_err(|why| format!("{}: {why}", card.label))?,
+        );
     }
     // Only now: everything it held is in the Save Manager.
     let aside = folder.join(format!(

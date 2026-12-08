@@ -714,6 +714,24 @@ fn recovery_record(records: &Path, given: &Path) -> Result<PathBuf, String> {
     Ok(given.to_path_buf())
 }
 
+/// Session folders kept because their card could not be read in full, as
+/// lines for the recovery list. Read-only except for offering readable
+/// leftovers, as `leftovers` does.
+fn preserved_session_cards(records: &Path) -> Vec<String> {
+    let (Ok(Some(parent)), Ok(places)) = (leftovers_parent(None), Places::standard()) else {
+        return Vec::new();
+    };
+    pcsx2_player::offer_leftovers(&parent, &places, records)
+        .into_iter()
+        .filter_map(|offer| match offer {
+            pcsx2_player::LeftoverOffer::Preserved { folder, why } => {
+                Some(format!("  {}: {why}", folder.display()))
+            }
+            pcsx2_player::LeftoverOffer::Offered(_) => None,
+        })
+        .collect()
+}
+
 fn keep_saves_out(choice: KeepSaves) -> Outcome {
     let records = StandaloneRun::<Pcsx2>::default_store()?.join(KEPT_PROGRESS);
     let Some(given) = &choice.record else {
@@ -736,10 +754,23 @@ fn keep_saves_out(choice: KeepSaves) -> Outcome {
             }
         }
         found.sort();
-        say(&if found.is_empty() {
+        let preserved = preserved_session_cards(&records);
+        say(&if found.is_empty() && preserved.is_empty() {
             "No Keep Progress saves are waiting.".to_string()
         } else {
-            format!("Saves waiting for your choice:\n{}", found.join("\n"))
+            let mut text = if found.is_empty() {
+                "No Keep Progress saves are waiting for your choice.".to_string()
+            } else {
+                format!("Saves waiting for your choice:\n{}", found.join("\n"))
+            };
+            if !preserved.is_empty() {
+                text.push_str(&format!(
+                    "\nSession cards kept because they could not be read in full (nothing was \
+                     written to your card; nothing here is deleted by EmuWiz):\n{}",
+                    preserved.join("\n")
+                ));
+            }
+            text
         });
         return Ok(());
     };

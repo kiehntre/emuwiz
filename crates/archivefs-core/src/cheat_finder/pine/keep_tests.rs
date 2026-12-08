@@ -693,6 +693,10 @@ fn a_session_card_that_cannot_be_read_in_full_is_not_reported_as_nothing_changed
     let refused = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_000))
         .expect_err("a card that could not be read in full is not a success");
     assert!(refused.contains("not read in full"), "{refused}");
+    assert!(
+        !refused.contains("Memory card"),
+        "the caller names the card, once: {refused}"
+    );
     assert_eq!(
         rig.players(),
         before,
@@ -844,4 +848,44 @@ fn a_session_that_never_closed_has_its_saves_offered_and_is_not_removed_before()
         Ok(None)
     );
     assert_eq!(waiting_recoveries(&rig.root.join("records")).len(), 1);
+}
+
+#[test]
+fn a_damaged_session_card_left_behind_is_reported_with_its_folder_and_reason_and_kept() {
+    let rig = Rig::new();
+    let baseline = rig.baseline();
+    rig.session(&[(THIS_GAME, 1)]);
+    let mut damaged = fs::read(&rig.progress.session_file).unwrap();
+    for byte in &mut damaged[512..512 + 8192] {
+        *byte = 0xFF;
+    }
+    fs::write(&rig.progress.session_file, &damaged).unwrap();
+    let folder = rig.root.join("session");
+    write_intent(
+        &folder,
+        &Intent {
+            serial: SERIAL.into(),
+            cards: vec![IntentCard {
+                session_file: rig.progress.session_file.clone(),
+                original: rig.progress.original.clone(),
+                label: "Memory card 1".into(),
+                baseline,
+            }],
+        },
+    )
+    .unwrap();
+    let before = rig.players();
+    let why = offer_leftover(&folder, &rig.keeping(&CLOSED, 1_000)).expect_err("not offered");
+    assert!(
+        why.starts_with("Memory card 1: the session's card was not read in full"),
+        "{why}"
+    );
+    assert_eq!(why.matches("Memory card 1").count(), 1, "{why}");
+    assert_eq!(rig.players(), before);
+    assert!(
+        folder
+            .join(crate::cheat_finder::leftovers::UNKEPT_PROGRESS)
+            .exists()
+    );
+    assert_eq!(fs::read(&rig.progress.session_file).unwrap(), damaged);
 }
