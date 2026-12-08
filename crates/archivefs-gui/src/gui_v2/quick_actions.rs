@@ -115,10 +115,10 @@ impl QuickAction {
     }
 
     pub fn target(self) -> QuickTarget {
-        if let Some(entry) = self.nav_id().and_then(nav_groups::entry) {
-            if let Some(route) = entry.route() {
-                return QuickTarget::Route(route);
-            }
+        if let Some(entry) = self.nav_id().and_then(nav_groups::entry)
+            && let Some(route) = entry.route()
+        {
+            return QuickTarget::Route(route);
         }
         match self {
             Self::RescanLibrary => QuickTarget::Rescan,
@@ -186,7 +186,7 @@ fn quick_button(ui: &mut egui::Ui, action: QuickAction, width: f32) -> Option<Qu
             12.0,
             fill,
             egui::Stroke::new(
-                1.0,
+                1.0_f32,
                 if response.hovered() && enabled {
                     palette::ACCENT
                 } else {

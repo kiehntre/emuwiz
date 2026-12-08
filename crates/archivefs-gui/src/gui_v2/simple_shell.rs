@@ -768,7 +768,7 @@ pub(super) fn shell_metrics(width: f32, height: f32) -> ShellMetrics {
 pub(super) const NAV_TARGET_HEIGHT: f32 = 48.0;
 pub(super) const SEARCH_WIDTH_MAX: f32 = 490.0;
 pub(super) const SEARCH_WIDTH_MIN: f32 = 200.0;
-pub(super) const PAGE_TITLE_SIZE: f32 = 32.0;
+pub(super) const PAGE_TITLE_SIZE: f32 = 34.0;
 const CORNER_RADIUS: u8 = 12;
 const DIALOG_CORNER_RADIUS: u8 = 16;
 const WIDGET_CORNER_RADIUS: u8 = 6;
@@ -782,8 +782,17 @@ fn blue_style(style: &mut egui::Style) {
             egui::TextStyle::Heading,
             egui::FontId::proportional(PAGE_TITLE_SIZE),
         );
-        // Blue's four-step scale: page 32, section 24, card 20, body 18.
-        crate::ui::theme::set_role_sizes(style, PAGE_TITLE_SIZE, 24.0, 20.0);
+        // Blue's scale (see ui::page_kit): page 34, section 26, card 21, body 19.
+        crate::ui::theme::set_role_sizes(style, PAGE_TITLE_SIZE, 26.0, 21.0);
+        for (text_style, size) in [
+            (egui::TextStyle::Body, crate::ui::page_kit::BODY),
+            (egui::TextStyle::Button, 18.0),
+            (egui::TextStyle::Small, 15.0),
+        ] {
+            style
+                .text_styles
+                .insert(text_style, egui::FontId::proportional(size));
+        }
         style.spacing.button_padding = egui::vec2(16.0, 11.0);
         style.spacing.interact_size.y = 44.0;
         // A checkbox and radio box large enough to read and to hit.
