@@ -14,7 +14,7 @@ use super::routes::{Route, Section};
 use crate::rom_organisation_page::RomOrganisationPageState;
 use crate::rom_organisation_page::rename_view::RenameRow;
 use crate::rom_organisation_page::scope::{OrganisationScope, RenameGroup};
-use crate::ui::{components as widgets, theme};
+use crate::ui::page_kit::{self, Chip, ListRow};
 
 /// What the page asks the app to do. Every file change goes through the
 /// existing organisation jobs.
@@ -57,8 +57,9 @@ pub(super) struct PageInput<'a> {
     pub platforms: &'a [(String, usize)],
 }
 
-const ROW_HEIGHT: f32 = 24.0;
-const LIST_HEIGHT: f32 = 260.0;
+/// Height reserved for one before/after row (a kit `list_row` card).
+const ROW_HEIGHT: f32 = 96.0;
+const LIST_HEIGHT: f32 = 380.0;
 
 pub(super) fn show_rename_games(
     ui: &mut egui::Ui,
@@ -68,18 +69,21 @@ pub(super) fn show_rename_games(
 ) -> Option<RenameAction> {
     let mut action = None;
     page.shown = ShownSummary::default();
-    widgets::page_header_with_icon(
+    page_kit::page_header(
         ui,
-        crate::ui::icons::ORGANISE,
         "Rename Games",
         "Give your games their verified names. Nothing changes until you apply, and you can undo it.",
+        None,
     );
 
     scope_card(ui, state, page, input, &mut action);
 
     if let Some(error) = state.error() {
-        widgets::banner(ui, "Not applied", error, widgets::StatusTone::Blocked);
-        ui.add_space(theme::SECTION_GAP);
+        page_kit::card_frame(ui, |ui| {
+            page_kit::status_chip(ui, "Not applied", Chip::Problem);
+            ui.label(egui::RichText::new(error).size(page_kit::BODY));
+        });
+        ui.add_space(page_kit::GAP);
     }
     outcome_card(ui, state, input.busy, &mut action);
 
@@ -93,29 +97,36 @@ pub(super) fn show_rename_games(
         preview_groups(ui, state, page, &rows, input.busy, &mut action);
         page.rows = rows;
     } else if input.busy {
-        ui.label("Checking names. You can leave this page; it keeps going.");
+        ui.label(
+            egui::RichText::new("Checking names. You can leave this page; it keeps going.")
+                .size(page_kit::BODY),
+        );
     } else if state.scope().is_some() && state.applied().is_none() {
-        ui.label("Press Check names to see what would change.");
+        ui.label(
+            egui::RichText::new("Press Check names to see what would change.").size(page_kit::BODY),
+        );
     }
 
-    ui.add_space(theme::SECTION_GAP);
-    widgets::collapsible_section(ui, "rename-games-advanced", "Advanced", false, |ui| {
+    ui.add_space(page_kit::GAP);
+    page_kit::advanced_section(ui, "rename-games-advanced", |ui| {
         ui.label(
-            "DAT management and naming policy live here. The older rename views are unchanged.",
+            egui::RichText::new(
+                "DAT management and naming policy live here. The older rename views are unchanged.",
+            )
+            .size(page_kit::SMALL),
         );
+        let choices = [
+            ("DAT management", RenameAction::OpenDatManagement),
+            (
+                "Naming policy and full rename options",
+                RenameAction::OpenAdvancedRename,
+            ),
+            ("Quick Rename (older view)", RenameAction::OpenQuickRename),
+            ("Undo history", RenameAction::OpenHistory),
+        ];
         ui.horizontal_wrapped(|ui| {
-            for (label, next) in [
-                ("DAT management", RenameAction::OpenDatManagement),
-                (
-                    "Naming policy and full rename options",
-                    RenameAction::OpenAdvancedRename,
-                ),
-                ("Quick Rename (older view)", RenameAction::OpenQuickRename),
-                ("Undo history", RenameAction::OpenHistory),
-            ] {
-                if widgets::action_button(ui, label, widgets::ActionStyle::Secondary, true)
-                    .clicked()
-                {
+            for (label, next) in choices {
+                if page_kit::secondary_button(ui, label).clicked() {
                     action = Some(next);
                 }
             }
@@ -131,24 +142,18 @@ fn scope_card(
     input: &PageInput<'_>,
     action: &mut Option<RenameAction>,
 ) {
-    widgets::card(ui, |ui| {
+    page_kit::card_frame(ui, |ui| {
         match state.scope() {
-            Some(scope) => widgets::status_badge(
-                ui,
-                format!("Renaming {}", scope.label()),
-                widgets::StatusTone::Info,
-            ),
-            None => widgets::status_badge(
-                ui,
-                "Choose games or a platform",
-                widgets::StatusTone::Pending,
-            ),
-        }
+            Some(scope) => {
+                page_kit::status_chip(ui, &format!("Renaming {}", scope.label()), Chip::Neutral)
+            }
+            None => page_kit::status_chip(ui, "Choose games or a platform", Chip::Attention),
+        };
         ui.label(
             egui::RichText::new(
                 "Select games in the Library and choose Rename, or pick a platform here.",
             )
-            .color(theme::muted(ui)),
+            .size(page_kit::BODY),
         );
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("rename-games-platform")
@@ -166,35 +171,25 @@ fn scope_card(
                         );
                     }
                 });
-            if widgets::action_button(
-                ui,
-                "Use this platform",
-                widgets::ActionStyle::Secondary,
-                !input.busy && !page.platform_choice.is_empty(),
-            )
-            .clicked()
-            {
-                *action = Some(RenameAction::ChoosePlatform(page.platform_choice.clone()));
-            }
-            if widgets::action_button(
-                ui,
-                "Check names",
-                widgets::ActionStyle::Primary,
-                !input.busy && state.scope().is_some(),
-            )
-            .clicked()
-            {
-                *action = Some(RenameAction::Preview);
-            }
+            ui.add_enabled_ui(!input.busy && !page.platform_choice.is_empty(), |ui| {
+                if page_kit::secondary_button(ui, "Use this platform").clicked() {
+                    *action = Some(RenameAction::ChoosePlatform(page.platform_choice.clone()));
+                }
+            });
+            ui.add_enabled_ui(!input.busy && state.scope().is_some(), |ui| {
+                if page_kit::primary_button(ui, "Check names").clicked() {
+                    *action = Some(RenameAction::Preview);
+                }
+            });
         });
         ui.label(
             egui::RichText::new(
                 "Names come from each game's saved, verified catalogue match. Guesses are never used.",
             )
-            .color(theme::muted(ui)),
+            .size(page_kit::SMALL),
         );
     });
-    ui.add_space(theme::SECTION_GAP);
+    ui.add_space(page_kit::GAP);
 }
 
 /// After an Apply: what happened, and the Undo for it.
@@ -212,53 +207,60 @@ fn outcome_card(
         .result_message()
         .unwrap_or("The last rename can still be undone.");
     let complete = state.result_message().is_none() || state.result_complete();
-    widgets::card(ui, |ui| {
-        widgets::banner(
+    page_kit::card_frame(ui, |ui| {
+        page_kit::status_chip(
             ui,
             if complete { "Done" } else { "Not finished" },
-            message,
             if complete {
-                widgets::StatusTone::Success
+                Chip::Good
             } else {
-                widgets::StatusTone::Pending
+                Chip::Attention
             },
         );
+        ui.label(egui::RichText::new(message).size(page_kit::BODY));
         if state.rename_undo_offered() {
-            ui.horizontal(|ui| {
-                if widgets::action_button(ui, "Undo", widgets::ActionStyle::Undo, !busy).clicked() {
-                    *action = Some(RenameAction::Undo);
-                }
-                ui.label("Puts every file back to its old name.");
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if page_kit::primary_button(ui, "Undo").clicked() {
+                        *action = Some(RenameAction::Undo);
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Puts every file back to its old name.")
+                        .size(page_kit::SMALL),
+                );
             });
         } else if let Some(problem) = state.rename_undo_problem() {
-            ui.label(problem);
+            ui.label(egui::RichText::new(problem).size(page_kit::BODY));
         }
     });
-    ui.add_space(theme::SECTION_GAP);
+    ui.add_space(page_kit::GAP);
 }
 
-fn name_columns(ui: &mut egui::Ui, row: &RenameRow, lead: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        lead(ui);
-        let width = ((ui.available_width() - 40.0) / 2.0).max(80.0);
-        ui.add_sized(
-            [width, ROW_HEIGHT],
-            egui::Label::new(&row.current).truncate(),
-        );
-        ui.label("\u{2192}");
-        if row.reason.is_none() {
-            ui.add_sized(
-                [width, ROW_HEIGHT],
-                egui::Label::new(egui::RichText::new(&row.proposed).strong()).truncate(),
-            );
-        } else if let Some(reason) = &row.reason {
-            ui.add_sized(
-                [width, ROW_HEIGHT],
-                egui::Label::new(egui::RichText::new(reason).color(theme::muted(ui))).truncate(),
-            )
-            .on_hover_text(reason);
-        }
+/// One before/after row. `toggle` is the Selected / Not selected button of a
+/// verified row; review rows have none. Returns whether it was clicked.
+fn change_row(ui: &mut egui::Ui, row: &RenameRow, toggle: Option<bool>) -> bool {
+    let subtitle = match &row.reason {
+        Some(reason) => reason.clone(),
+        None => format!("becomes  {}", row.proposed),
+    };
+    let labels = [if toggle == Some(true) {
+        "Selected"
+    } else {
+        "Not selected"
+    }];
+    let list = ListRow {
+        name: &row.current,
+        subtitle: &subtitle,
+        date: "",
+        actions: if toggle.is_some() { &labels } else { &[] },
+        icon: None,
+    };
+    let mut clicked = false;
+    ui.allocate_ui(egui::vec2(ui.available_width(), ROW_HEIGHT), |ui| {
+        clicked = page_kit::list_row(ui, &list).is_some();
     });
+    clicked
 }
 
 fn preview_groups(
@@ -284,93 +286,98 @@ fn preview_groups(
     page.shown.already_correct = already;
 
     // Verified matches.
-    widgets::card(ui, |ui| {
-        widgets::status_badge(
-            ui,
-            format!("Verified: {}", verified.len()),
-            widgets::StatusTone::Success,
-        );
-        if verified.is_empty() {
-            ui.label("No verified renames are ready.");
-        } else {
-            ui.horizontal(|ui| {
-                if ui.small_button("Select all").clicked() {
-                    state.rename_select_all(true);
-                }
-                if ui.small_button("Select none").clicked() {
-                    state.rename_select_all(false);
+    page_kit::section_title(ui, "Verified names");
+    page_kit::status_chip(ui, &format!("Verified: {}", verified.len()), Chip::Good);
+    if verified.is_empty() {
+        ui.label(egui::RichText::new("No verified renames are ready.").size(page_kit::BODY));
+    } else {
+        let mut toggled = None;
+        egui::ScrollArea::vertical()
+            .id_salt("rename-games-verified")
+            .max_height(LIST_HEIGHT)
+            .show_rows(ui, ROW_HEIGHT + 8.0, verified.len(), |ui, range| {
+                for row in &verified[range] {
+                    ui.push_id(&row.source, |ui| {
+                        let on = state.rename_is_selected(&row.source);
+                        if change_row(ui, row, Some(on)) {
+                            toggled = Some((row.source.clone(), !on));
+                        }
+                    });
                 }
             });
-            egui::ScrollArea::vertical()
-                .id_salt("rename-games-verified")
-                .max_height(LIST_HEIGHT)
-                .show_rows(ui, ROW_HEIGHT, verified.len(), |ui, range| {
-                    for row in &verified[range] {
-                        ui.push_id(&row.source, |ui| {
-                            let mut on = state.rename_is_selected(&row.source);
-                            name_columns(ui, row, |ui| {
-                                if ui.checkbox(&mut on, "").changed() {
-                                    state.rename_set_selected(&row.source, on);
-                                }
-                            });
-                        });
-                    }
-                });
-            // Rows drawn are a window of the list; count what exists.
-            page.shown.verified = verified.len();
-            page.shown.checkboxes = verified.len();
+        if let Some((source, on)) = toggled {
+            state.rename_set_selected(&source, on);
         }
-        let count = state.rename_selected_count();
-        let incomplete = state.rename_preview_incomplete();
-        ui.horizontal(|ui| {
-            if widgets::action_button(
-                ui,
-                format!("Apply selected changes ({count})"),
-                widgets::ActionStyle::Primary,
-                count > 0 && !busy && !incomplete,
-            )
-            .clicked()
-            {
-                state.rename_request_apply();
-            }
-            if incomplete {
-                ui.label("Some files could not be read, so applying is switched off.");
-            }
-        });
-        apply_confirmation(ui, state, busy, action);
-    });
-    ui.add_space(theme::SECTION_GAP);
+        // Rows drawn are a window of the list; count what exists.
+        page.shown.verified = verified.len();
+        page.shown.checkboxes = verified.len();
+    }
+    let count = state.rename_selected_count();
+    let incomplete = state.rename_preview_incomplete();
+    if verified.is_empty() {
+        // Nothing to apply.
+    } else {
+        let enabled = count > 0 && !busy && !incomplete;
+        let clicked = ui
+            .add_enabled_ui(enabled, |ui| {
+                page_kit::action_bar(
+                    ui,
+                    &format!("Apply selected changes ({count})"),
+                    &["Select all", "Select none"],
+                )
+            })
+            .inner;
+        match clicked {
+            Some(0) => state.rename_request_apply(),
+            Some(1) => state.rename_select_all(true),
+            Some(2) => state.rename_select_all(false),
+            _ => {}
+        }
+        if incomplete {
+            ui.label(
+                egui::RichText::new("Some files could not be read, so applying is switched off.")
+                    .size(page_kit::BODY),
+            );
+        }
+    }
+    apply_confirmation(ui, state, busy, action);
+    ui.add_space(page_kit::GAP);
 
     // Needs review: shown, never applied.
     if !review.is_empty() {
-        widgets::card(ui, |ui| {
-            widgets::status_badge(
-                ui,
-                format!("Needs review: {}", review.len()),
-                widgets::StatusTone::Pending,
-            );
-            ui.label("These are not renamed. Check them first to get a verified name.");
-            page.shown.review = review.len();
-            read_only_list(ui, "rename-games-review", &review);
-        });
-        ui.add_space(theme::SECTION_GAP);
+        page_kit::section_title(ui, "Needs review");
+        page_kit::status_chip(
+            ui,
+            &format!("Needs review: {}", review.len()),
+            Chip::Attention,
+        );
+        ui.label(
+            egui::RichText::new("These are not renamed. Check them first to get a verified name.")
+                .size(page_kit::BODY),
+        );
+        page.shown.review = review.len();
+        read_only_list(ui, "rename-games-review", &review);
+        ui.add_space(page_kit::GAP);
     }
     if !cannot.is_empty() {
-        page.shown.cannot = cannot.len();
-        widgets::collapsible_section(
-            ui,
-            "rename-games-cannot",
-            &format!("Can't rename ({})", cannot.len()),
-            false,
-            |ui| read_only_list(ui, "rename-games-cannot-list", &cannot),
-        );
+        let title = format!("Can't rename ({})", cannot.len());
+        egui::CollapsingHeader::new(egui::RichText::new(&title).size(page_kit::H3).strong())
+            .id_salt("rename-games-cannot")
+            .default_open(false)
+            .show(ui, |ui| {
+                page.shown.cannot = cannot.len();
+                read_only_list(ui, "rename-games-cannot-list", &cannot);
+            });
     }
     if already > 0 {
-        ui.label(format!(
-            "{already} game{} already {} the right name.",
-            if already == 1 { "" } else { "s" },
-            if already == 1 { "has" } else { "have" }
-        ));
+        ui.label(
+            egui::RichText::new(format!(
+                "{already} game{} already {} the right name.",
+                if already == 1 { "" } else { "s" },
+                if already == 1 { "has" } else { "have" }
+            ))
+            .size(page_kit::BODY),
+        );
     }
 }
 
@@ -378,9 +385,11 @@ fn read_only_list(ui: &mut egui::Ui, id: &str, rows: &[&RenameRow]) {
     egui::ScrollArea::vertical()
         .id_salt(id)
         .max_height(LIST_HEIGHT)
-        .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+        .show_rows(ui, ROW_HEIGHT + 8.0, rows.len(), |ui, range| {
             for row in &rows[range] {
-                ui.push_id(&row.source, |ui| name_columns(ui, row, |_| {}));
+                ui.push_id(&row.source, |ui| {
+                    change_row(ui, row, None);
+                });
             }
         });
 }
@@ -394,33 +403,32 @@ fn apply_confirmation(
     let Some(count) = state.rename_pending_apply() else {
         return;
     };
-    ui.separator();
-    ui.label(
-        egui::RichText::new(format!(
-            "Rename {count} file{}? Only the names change, and Undo stays available.",
-            if count == 1 { "" } else { "s" }
-        ))
-        .strong(),
-    );
-    if let Some(phrase) = state.rename_confirm_phrase(count) {
+    page_kit::card_frame(ui, |ui| {
         ui.label(
-            egui::RichText::new(format!("Type '{phrase}' to confirm:")).color(theme::muted(ui)),
+            egui::RichText::new(format!(
+                "Rename {count} file{}? Only the names change, and Undo stays available.",
+                if count == 1 { "" } else { "s" }
+            ))
+            .size(page_kit::BODY)
+            .strong(),
         );
-        ui.text_edit_singleline(state.rename_confirm_text_mut());
-    }
-    ui.horizontal(|ui| {
-        if widgets::action_button(
-            ui,
-            "Confirm rename",
-            widgets::ActionStyle::Primary,
-            !busy && count > 0 && state.rename_may_confirm(count),
-        )
-        .clicked()
-        {
+        if let Some(phrase) = state.rename_confirm_phrase(count) {
+            ui.label(
+                egui::RichText::new(format!("Type '{phrase}' to confirm:")).size(page_kit::BODY),
+            );
+            ui.text_edit_singleline(state.rename_confirm_text_mut());
+        }
+        let enabled = !busy && count > 0 && state.rename_may_confirm(count);
+        let clicked = ui
+            .add_enabled_ui(enabled, |ui| {
+                page_kit::action_bar(ui, "Confirm rename", &[])
+            })
+            .inner;
+        if clicked.is_some() {
             state.rename_cancel_apply();
             *action = Some(RenameAction::Apply);
         }
-        if widgets::action_button(ui, "Cancel", widgets::ActionStyle::Secondary, true).clicked() {
+        if page_kit::secondary_button(ui, "Cancel").clicked() {
             state.rename_cancel_apply();
         }
     });
