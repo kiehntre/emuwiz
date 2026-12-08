@@ -2,7 +2,7 @@ use super::*;
 
 /// The shape of the owner's real Shadow of the Colossus settings file:
 /// hand-tuned graphics, the Sunshine audio routing, and the on-screen display.
-const OWNER_SOTC: &str = "[EmuCore/GS]\npcrtc_antiblur = true\nFMVAspectRatioSwitch = 16:9\ndeinterlace_mode = 0\nlinear_present_mode = 1\nFullscreenMode = \nupscale_multiplier = 3\nMaxAnisotropy = 16\ndithering_ps2 = 1\naccurate_blending_unit = 3\nfxaa = true\nOsdShowVersion = true\nOsdShowFPS = true\n\n\n[SPU2/Output]\nBackend = Cubeb\nDriverName = pulse\nDeviceName = sink-sunshine-stereo\nExpansionMode = StereoLFE\nSyncMode = TimeStretch\n";
+const OWNER_SOTC: &str = "[EmuCore/GS]\npcrtc_antiblur = true\nFMVAspectRatioSwitch = 16:9\ndeinterlace_mode = 0\nlinear_present_mode = 1\nFullscreenMode = \nupscale_multiplier = 3\nMaxAnisotropy = 16\ndithering_ps2 = 1\naccurate_blending_unit = 3\nfxaa = true\nOsdShowVersion = true\nOsdShowFPS = true\nOsdShowResolution = true\nOsdShowCPU = true\nOsdShowGPU = true\n\n\n[SPU2/Output]\nBackend = Cubeb\nDriverName = pulse\nDeviceName = sink-sunshine-stereo\nExpansionMode = StereoLFE\nSyncMode = TimeStretch\n";
 
 struct Fixture {
     _dir: tempfile::TempDir,
