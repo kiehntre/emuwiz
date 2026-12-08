@@ -1398,6 +1398,9 @@ impl App {
             egui::StrokeKind::Inside,
         );
         theme::paint_focus_ring(ui, &response, rect, 16.0);
+        if let Some(platform) = icon_for {
+            self.rename_platform_menu(&response, platform);
+        }
         let mut x = rect.left() + 12.0;
         if let Some(platform) = icon_for {
             let icon_rect = egui::Rect::from_min_size(
@@ -1886,6 +1889,7 @@ impl App {
             let response = response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.game_hover(game));
+            self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
                     "☑"
@@ -2009,6 +2013,7 @@ impl App {
             let response = response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.game_hover(game));
+            self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
                     "☑"

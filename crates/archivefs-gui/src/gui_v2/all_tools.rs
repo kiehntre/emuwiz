@@ -157,8 +157,8 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         &[S::Check, S::DatVerification, S::Dat],
     );
     verification.tools.push(Tool {
-        route: Route::QuickRename,
-        title: "Rename verified games",
+        route: Route::RenameGames,
+        title: "Rename Games",
         purpose: "Rename files to their verified catalogue names after a preview; Undo available.",
         safety: ToolSafety::AsksFirst,
     });

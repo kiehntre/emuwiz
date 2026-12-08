@@ -420,7 +420,7 @@ pub(super) fn family_children(family: FeatureFamily) -> Vec<FamilyAction> {
                 "quick-rename",
                 "Quick Rename",
                 "Rename files to their verified catalogue names after a preview.",
-                Route::QuickRename,
+                Route::RenameGames,
                 Easy,
             ),
             action(
@@ -1014,6 +1014,8 @@ pub(super) enum Route {
     /// verify automatically, finished.
     ReviewIdentity(i64),
     QuickRename,
+    /// The one simplified Rename Games page (every rename shortcut lands here).
+    RenameGames,
     /// The platform-first Check My Games flow for one canonical platform, so
     /// the destination already knows which platform the person came from.
     PlatformCheck(String),
@@ -1047,6 +1049,7 @@ impl Route {
             Self::Game(_) => Section::Games,
             Self::ReviewIdentity(_) => Section::Check,
             Self::QuickRename => Section::Dat,
+            Self::RenameGames => Section::Games,
             Self::PlatformCheck(_) => Section::Check,
             Self::GameCheck(_) => Section::Check,
             Self::LibraryFiles => Section::Problems,
@@ -1092,6 +1095,9 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
             labels.push(game_title.to_string());
         }
         return labels;
+    }
+    if matches!(route, Route::RenameGames) {
+        return vec!["Your Collection".into(), "Rename Games".into()];
     }
     if matches!(route, Route::QuickRename) {
         return vec!["DATs & Verification".into(), "Quick Rename".into()];
