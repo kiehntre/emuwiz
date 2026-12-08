@@ -73,6 +73,12 @@ pub(super) struct Preferences {
     /// Interface scale used with the Simple v1 shell; 1.0 when absent.
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// Sidebar entries pinned to the top, by stable id. Not written while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nav_pinned: Vec<String>,
+    /// Sidebar groups the person collapsed. Not written while empty.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub nav_collapsed: std::collections::BTreeSet<String>,
     /// How Favourites and collections are listed. The default is not
     /// written, so a first-start save is unchanged.
     #[serde(
@@ -122,6 +128,8 @@ impl Default for Preferences {
             simple_shell: true,
             classic_view: false,
             ui_scale: 1.0,
+            nav_pinned: Vec::new(),
+            nav_collapsed: Default::default(),
             collection_sort: Default::default(),
             one_per_game: Default::default(),
         }

@@ -1,0 +1,272 @@
+//! The everyday-journey panel shown on Home and Library: large, labelled
+//! buttons that each open the same page as the matching sidebar destination
+//! (never a second copy). Owners re-point an action by changing
+//! [`QuickAction::target`]; the panel itself stays the same on both pages.
+use eframe::egui;
+
+use super::nav_groups::{self, NavIcon};
+use super::routes::{Route, Section};
+use super::simple_shell::palette;
+
+/// Minimum width of one button; the grid fits as many columns as the page
+/// allows (and so reflows to one column at large scale instead of clipping).
+const BUTTON_MIN_WIDTH: f32 = 250.0;
+const BUTTON_HEIGHT: f32 = 64.0;
+const GAP: f32 = 12.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QuickAction {
+    RescanLibrary,
+    AddFolder,
+    AddFiles,
+    ManageFolders,
+    Identify,
+    DetectSystems,
+    Rename,
+    Duplicates,
+    Artwork,
+    CheckLibrary,
+}
+
+pub(super) const QUICK_ACTIONS: [QuickAction; 10] = [
+    QuickAction::RescanLibrary,
+    QuickAction::AddFolder,
+    QuickAction::AddFiles,
+    QuickAction::ManageFolders,
+    QuickAction::Identify,
+    QuickAction::DetectSystems,
+    QuickAction::Rename,
+    QuickAction::Duplicates,
+    QuickAction::Artwork,
+    QuickAction::CheckLibrary,
+];
+
+/// What a click does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum QuickTarget {
+    Route(Route),
+    /// Shown disabled with the reason as its tooltip.
+    Pending(&'static str),
+}
+
+impl QuickAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RescanLibrary => "Rescan Library",
+            Self::AddFolder => "Add New Folder",
+            Self::AddFiles => "Add Individual Game Files",
+            Self::ManageFolders => "Manage Existing Folders",
+            Self::Identify => "Identify Games",
+            Self::DetectSystems => "Detect Game Systems",
+            Self::Rename => "Rename Games",
+            Self::Duplicates => "Find Duplicates",
+            Self::Artwork => "Artwork & Metadata",
+            Self::CheckLibrary => "Check Library",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::RescanLibrary => "Look for new and changed games in your folders",
+            Self::AddFolder => "Pick a folder; EmuWiz detects the systems",
+            Self::AddFiles => "Coming soon",
+            Self::ManageFolders => "See each folder, its games and last scan",
+            Self::Identify => "Check games against trusted catalogues",
+            Self::DetectSystems => "Work out which system each game is for",
+            Self::Rename => "Preview verified names, then rename with Undo",
+            Self::Duplicates => "Review exact copies safely",
+            Self::Artwork => "Covers and information for your games",
+            Self::CheckLibrary => "Find and fix problems",
+        }
+    }
+
+    fn icon(self) -> NavIcon {
+        match self {
+            Self::RescanLibrary => NavIcon::Undo,
+            Self::AddFolder => NavIcon::Plus,
+            Self::AddFiles => NavIcon::Plus,
+            Self::ManageFolders => NavIcon::Folder,
+            Self::Identify => NavIcon::Magnifier,
+            Self::DetectSystems => NavIcon::Tag,
+            Self::Rename => NavIcon::Pencil,
+            Self::Duplicates => NavIcon::Copies,
+            Self::Artwork => NavIcon::Picture,
+            Self::CheckLibrary => NavIcon::Wrench,
+        }
+    }
+
+    /// The sidebar entry whose page this opens, so a shortcut can never
+    /// drift from its destination.
+    fn nav_id(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Identify => "identify-games",
+            Self::DetectSystems => "detect-systems",
+            Self::Rename => "rename-games",
+            Self::Duplicates => "duplicates",
+            Self::Artwork => "artwork",
+            Self::CheckLibrary => "repair",
+            _ => return None,
+        })
+    }
+
+    pub fn target(self) -> QuickTarget {
+        if let Some(entry) = self.nav_id().and_then(nav_groups::entry) {
+            if let Some(route) = entry.route() {
+                return QuickTarget::Route(route);
+            }
+        }
+        match self {
+            // Until the one-click scan and folder picker are wired, these
+            // open the existing game-folders page.
+            Self::RescanLibrary | Self::AddFolder | Self::ManageFolders => {
+                QuickTarget::Route(Route::Section(Section::Sources))
+            }
+            _ => QuickTarget::Pending(
+                "Adding single game files is coming soon: it needs a way to import one file safely.",
+            ),
+        }
+    }
+}
+
+/// Draws the panel and returns the route the person chose.
+pub(super) fn quick_action_panel(ui: &mut egui::Ui) -> Option<Route> {
+    let mut chosen = None;
+    ui.label(
+        egui::RichText::new("Quick actions")
+            .size(22.0)
+            .strong()
+            .color(palette::PRIMARY_TEXT),
+    );
+    ui.add_space(8.0);
+    let width = ui.available_width();
+    let columns = (((width + GAP) / (BUTTON_MIN_WIDTH + GAP)).floor() as usize).clamp(1, 5);
+    let button_width = (width - GAP * (columns as f32 - 1.0)) / columns as f32;
+    for row in QUICK_ACTIONS.chunks(columns) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for action in row {
+                if let Some(route) = quick_button(ui, *action, button_width) {
+                    chosen = Some(route);
+                }
+            }
+        });
+        ui.add_space(GAP - 4.0);
+    }
+    chosen
+}
+
+fn quick_button(ui: &mut egui::Ui, action: QuickAction, width: f32) -> Option<Route> {
+    let target = action.target();
+    let enabled = matches!(target, QuickTarget::Route(_));
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, BUTTON_HEIGHT),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, action.label())
+    });
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let fill = if !enabled {
+            palette::CARD_SURFACE
+        } else if response.hovered() {
+            palette::SELECTED
+        } else {
+            palette::RAISED_SURFACE
+        };
+        painter.rect(
+            rect,
+            12.0,
+            fill,
+            egui::Stroke::new(
+                1.0,
+                if response.hovered() && enabled {
+                    palette::ACCENT
+                } else {
+                    palette::BORDER_SUBTLE
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let colour = if enabled {
+            palette::PRIMARY_TEXT
+        } else {
+            palette::DIM_TEXT
+        };
+        nav_groups::paint_icon(
+            painter,
+            action.icon(),
+            egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 32.0, rect.center().y),
+                egui::vec2(28.0, 28.0),
+            ),
+            if enabled { palette::ACCENT } else { colour },
+        );
+        let text_x = rect.left() + 62.0;
+        let room = rect.right() - text_x - 8.0;
+        let title = painter.layout(
+            action.label().to_owned(),
+            egui::FontId::proportional(18.0),
+            colour,
+            room,
+        );
+        let hint = painter.layout(
+            action.hint().to_owned(),
+            egui::FontId::proportional(13.0),
+            palette::SECONDARY_TEXT,
+            room,
+        );
+        let total = title.size().y + hint.size().y + 2.0;
+        let top = rect.center().y - total / 2.0;
+        let title_height = title.size().y;
+        painter.galley(egui::pos2(text_x, top), title, colour);
+        painter.galley(
+            egui::pos2(text_x, top + title_height + 2.0),
+            hint,
+            palette::SECONDARY_TEXT,
+        );
+    }
+    crate::ui::theme::paint_focus_ring(ui, &response, rect, 12.0);
+    let clicked = response.clicked();
+    if let QuickTarget::Pending(reason) = &target {
+        response.on_hover_text(*reason);
+    }
+    match target {
+        QuickTarget::Route(route) if clicked => Some(route),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_open_the_same_page_as_their_sidebar_entry() {
+        for (action, id) in [
+            (QuickAction::Identify, "identify-games"),
+            (QuickAction::Rename, "rename-games"),
+            (QuickAction::Duplicates, "duplicates"),
+        ] {
+            let entry = nav_groups::entry(id).unwrap();
+            assert_eq!(
+                action.target(),
+                QuickTarget::Route(entry.route().unwrap()),
+                "{}",
+                action.label()
+            );
+        }
+    }
+
+    #[test]
+    fn single_file_import_is_shown_disabled() {
+        assert!(matches!(
+            QuickAction::AddFiles.target(),
+            QuickTarget::Pending(_)
+        ));
+    }
+}
