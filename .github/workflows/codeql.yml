@@ -102,10 +102,35 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@v5
+      - name: Test the lean-suite gate
+        run: scripts/codeql-lean-gate.sh --self-test
       - uses: github/codeql-action/init@v4
+        id: init
         with:
           languages: rust
           build-mode: none
+      # Lean Rust analysis (measured 2026-12-08, run 47998992818: 58.0 -> 46.9 min, identical alerts).
+      # The Action's analyze step always adds the extractor's 20 statistics queries, so the database
+      # is built with skip-queries and the alert queries (the default suite minus statistics queries)
+      # are run with the CodeQL CLI, then uploaded under the same category. The gate fails the job
+      # unless every alert query of the default suite is kept and only statistics queries are dropped.
       - uses: github/codeql-action/analyze@v4
         with:
+          skip-queries: true
+          upload: never
+      - name: Prove the lean query selection (fail closed)
+        run: |
+          scripts/codeql-lean-gate.sh "${{ steps.init.outputs.codeql-path }}" \
+            .github/codeql/rust-lean.qls codeql/rust-queries:codeql-suites/rust-code-scanning.qls
+      - name: Run the alert queries
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sarif-rust"
+          "${{ steps.init.outputs.codeql-path }}" database analyze "$RUNNER_TEMP/codeql_databases/rust" \
+            .github/codeql/rust-lean.qls --format=sarif-latest \
+            --output="$RUNNER_TEMP/sarif-rust/rust.sarif" --sarif-category=/language:rust \
+            --threads=4 --ram=14000
+      - uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ runner.temp }}/sarif-rust/rust.sarif
           category: /language:rust

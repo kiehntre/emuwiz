@@ -1,0 +1,13 @@
+# EXPERIMENT (workflow reform, 2026-12-08): the default Rust code-scanning suite minus the
+# statistics queries (kind diagnostic, metric, table). Those write extraction statistics, never
+# alerts; every problem and path-problem (security) query stays. Used only by
+# .github/workflows/codeql-rust-experiment.yml until the comparison shows identical alerts and a
+# shorter run. (First attempt excluded by path and matched nothing: both variants ran 38 queries.)
+- description: Rust code scanning, alert queries only (no statistics queries)
+- import: codeql-suites/rust-code-scanning.qls
+  from: codeql/rust-queries
+- exclude:
+    kind:
+      - diagnostic
+      - metric
+      - table
