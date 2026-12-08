@@ -196,7 +196,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Arrange your collection into tidy folders.",
         group: NavGroup::Collection,
         icon: NavIcon::Folder,
-        target: route!(Route::Section(Section::OrganisationFamily)),
+        target: route!(Route::Tool(ToolPage::FolderCheck)),
     },
     NavEntry {
         id: "duplicates",
