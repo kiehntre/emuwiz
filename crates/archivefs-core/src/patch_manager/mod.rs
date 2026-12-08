@@ -984,7 +984,7 @@ pub use retroarch::{
 pub use retroarch_bezel::{
     BezelAutomaticRollback, RetroArchBezelApplyError, RetroArchBezelApplyOptions,
     RetroArchBezelApplyReport, apply_retroarch_bezel_plan, apply_retroarch_bezel_plan_reported,
-    prepare_retroarch_bezel_plan,
+    flatpak_overlay_root, prepare_retroarch_bezel_plan,
 };
 pub use retroarch_cheat_library::{
     RETROARCH_CHEAT_LIBRARY_MAX_DEPTH, RETROARCH_CHEAT_LIBRARY_MAX_ENTRIES,

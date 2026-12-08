@@ -172,3 +172,100 @@ fn a_game_only_searched_never_gets_writes_during_play() {
         p.left_out[0].1
     );
 }
+
+fn ps2_cheat(name: &str, address: u32, kind: &str) -> SavedCheat {
+    SavedCheat {
+        id: SavedCheat::new_id().unwrap(),
+        name: name.into(),
+        description: String::new(),
+        stage: Stage::BehaviourVerified,
+        evidence: "it stayed fixed when the game tried to change it".into(),
+        profile: crate::cheat_finder::profiles::PCSX2_PROFILE_ID.into(),
+        region: "work RAM".into(),
+        address,
+        ty: "u32le".into(),
+        value: 1_112_014_848,
+        kind: kind.into(),
+        enabled: false,
+        core_sha256: "f".repeat(64),
+        saved_at: 1,
+        carried: None,
+        also_verified: Vec::new(),
+        more: Vec::new(),
+    }
+}
+
+/// Shadow of the Colossus (2026-12-04): grip and health found in a PCSX2
+/// Cheat Finder session, turned on in Game Details, used by normal Play.
+#[test]
+fn a_ps2_discs_cheats_become_the_pnach_pcsx2_plays_with() {
+    let f = fixture();
+    let key = GameKey {
+        sha256: [9; 32],
+        crc32: 0,
+        size: 1 << 30,
+        basename_hint: "sotc.iso".into(),
+    };
+    let canonical = "disc:ps2|SCUS-97472|crc=c19a374e";
+    let grip = ps2_cheat("Grip held at half", 0x12d_e260, KIND_FREEZE);
+    let health = ps2_cheat("Health held", 0x12d_e264, KIND_FREEZE);
+    let once = ps2_cheat("Health once", 0x12d_e264, KIND_SET_ONCE);
+    let off = ps2_cheat("Not on", 0x12d_e268, KIND_FREEZE);
+    for c in [&grip, &health, &once, &off] {
+        f.store.add(&key, c.clone()).unwrap();
+    }
+    assert_eq!(
+        prepare_ps2_for(&f.store, &f.root, &key, canonical).unwrap(),
+        None
+    );
+    for c in [&grip, &health, &once] {
+        f.store.set_enabled(&key, &c.id, true).unwrap();
+    }
+    let play = prepare_ps2_for(&f.store, &f.root, &key, canonical)
+        .unwrap()
+        .unwrap();
+    let names =
+        |cheats: Vec<&SavedCheat>| cheats.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        names(play.included.iter().collect()),
+        ["Grip held at half", "Health held"]
+    );
+    assert_eq!(
+        names(play.left_out.iter().map(|(c, _)| c).collect()),
+        ["Health once"]
+    );
+    assert!(
+        play.left_out[0].1.contains("frozen value"),
+        "{}",
+        play.left_out[0].1
+    );
+    let source = play.source.clone().unwrap();
+    assert_eq!(source, f.root.join("play/SCUS-97472_C19A374E.pnach"));
+    assert_eq!(
+        fs::read_to_string(&source).unwrap(),
+        "gametitle=Cheats turned on in EmuWiz\n\
+         patch=1,EE,012DE260,word,42480000\n\
+         patch=1,EE,012DE264,word,42480000\n"
+    );
+    assert_eq!(
+        play.summary(),
+        "Plays in PCSX2 with 2 cheats on; 1 cannot be used."
+    );
+
+    // The existing PCSX2 cheat launch takes the file as this game's.
+    let identity = crate::patch_manager::Pcsx2GameIdentity {
+        archive_path: PathBuf::from("/games/sotc.iso"),
+        title: "Shadow of the Colossus".into(),
+        region: None,
+        serial: Some("SCUS-97472".into()),
+        executable_crc: Some("C19A374E".into()),
+        state: crate::patch_manager::Pcsx2IdentityState::Verified,
+        evidence: Vec::new(),
+        plain_failure_reason: None,
+    };
+    let found = crate::patch_manager::discover_local_pcsx2_pnach_file(&source, &identity).unwrap();
+    assert_eq!(found.cheat.patch_lines.len(), 2);
+
+    // A disc without a serial and CRC is never given cheats.
+    assert!(prepare_ps2_for(&f.store, &f.root, &key, "disc:ps2|SCUS-97472").is_err());
+}

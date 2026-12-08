@@ -32,7 +32,7 @@ use super::{
 
 /// Official Flatpak application ID for RetroArch, confirmed against the
 /// official Flathub manifest (`flathub/org.libretro.RetroArch`).
-const FLATPAK_APP_ID: &str = "org.libretro.RetroArch";
+pub const FLATPAK_APP_ID: &str = "org.libretro.RetroArch";
 const CORE_SUFFIX: &str = "_libretro.so";
 
 /// Bounded read/listing limits. Exceeding one produces a structured
@@ -270,13 +270,24 @@ pub struct Evidence {
     /// list of verified regular executable targets resolved from PATH
     /// candidates literally named `retroarch`. A PATH symlink is resolved
     /// and its target re-checked before this exact target path is recorded.
-    /// Always empty for Flatpak profiles.
+    /// For the user-scope Flatpak profile this instead lists any literal
+    /// `flatpak run org.libretro.RetroArch` launcher scripts found on PATH
+    /// (evidence only: a script is never started; see `flatpak_program`).
     pub executables: Vec<EncodedPath>,
     /// Flatpak-only: whether this scope's Flatpak app directory for
     /// `org.libretro.RetroArch` exists. Always `false` for Native
     /// profiles. This is evidence the app is *installed*, not that it has
     /// ever been launched or has a config file - see `config_file_found`.
     pub flatpak_metadata_found: bool,
+    /// Flatpak-only: the `flatpak` program itself, as the exact regular
+    /// executable (an ELF file, never a script) the first `PATH` entry
+    /// holding one resolves to. Recorded only for a scope whose app is
+    /// installed (`flatpak_metadata_found`). This is what starts a Flatpak
+    /// RetroArch (`flatpak run org.libretro.RetroArch ...`); it is not
+    /// RetroArch, which is why it is kept apart from `executables`. `None`
+    /// for every other profile kind and when no such program is on `PATH`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flatpak_program: Option<EncodedPath>,
     pub config_directory_found: bool,
     pub config_file_found: bool,
 }
@@ -756,14 +767,34 @@ pub struct DiscoveryEnvironment {
     pub desktop_file_roots: Vec<PathBuf>,
 }
 
+/// This user's Flatpak installation. Flatpak itself uses `FLATPAK_USER_DIR`
+/// when it is set (and absolute) and `$HOME/.local/share/flatpak` otherwise,
+/// so EmuWiz looks where the `flatpak` it starts will look.
+pub fn user_flatpak_root(flatpak_user_dir: Option<&OsStr>, home: Option<&OsStr>) -> PathBuf {
+    if let Some(dir) = flatpak_user_dir.map(PathBuf::from)
+        && dir.is_absolute()
+    {
+        return dir;
+    }
+    home.map(|home| PathBuf::from(home).join(".local/share/flatpak"))
+        .unwrap_or_else(|| PathBuf::from(".local/share/flatpak"))
+}
+
 impl DiscoveryEnvironment {
+    /// Where Flatpak installs applications for this user and for the whole
+    /// system, as [`Self::from_process_environment`] resolves them.
+    pub fn process_flatpak_roots() -> (PathBuf, PathBuf) {
+        let user = user_flatpak_root(
+            std::env::var_os("FLATPAK_USER_DIR").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        );
+        (user, PathBuf::from("/var/lib/flatpak"))
+    }
+
     pub fn from_process_environment() -> Self {
         let home = std::env::var_os("HOME");
         let home_path = home.as_ref().map(PathBuf::from);
-        let user_flatpak_root = home_path
-            .as_ref()
-            .map(|home| home.join(".local/share/flatpak"))
-            .unwrap_or_else(|| PathBuf::from(".local/share/flatpak"));
+        let (user_flatpak_root, system_flatpak_root) = Self::process_flatpak_roots();
         let app_image_search_roots = home_path
             .as_ref()
             .map(|home| {
@@ -778,19 +809,30 @@ impl DiscoveryEnvironment {
             std::env::var_os("XDG_DATA_HOME").as_deref(),
             std::env::var_os("XDG_DATA_DIRS").as_deref(),
         );
+        // The saved installation choice: a program, or a Flatpak RetroArch
+        // (its own sidecar). A choice that cannot be read is an empty path,
+        // which discovery refuses, so damage never turns into automatic.
+        let saved_choice =
+            |file: &str| crate::app_dirs::config_path(file).map_err(|e| e.to_string());
+        let explicit_executables = saved_choice(installation_selection::EXECUTABLE_OVERRIDE_FILE)
+            .and_then(|programs| {
+                let flatpak = saved_choice(installation_selection::FLATPAK_SELECTION_FILE)?;
+                installation_selection::load_installation_selection_at(
+                    &programs,
+                    &flatpak,
+                    &user_flatpak_root,
+                    &system_flatpak_root,
+                )
+            })
+            .map(|path| path.into_iter().collect())
+            .unwrap_or_else(|_| vec![PathBuf::new()]);
         Self {
             home,
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
             path: std::env::var_os("PATH"),
-            explicit_executables: crate::app_dirs::config_path(
-                installation_selection::EXECUTABLE_OVERRIDE_FILE,
-            )
-            .map_err(|e| e.to_string())
-            .and_then(|path| installation_selection::load_executable_override_at(&path))
-            .map(|path| path.into_iter().collect())
-            .unwrap_or_else(|_| vec![PathBuf::new()]),
+            explicit_executables,
             user_flatpak_root,
-            system_flatpak_root: PathBuf::from("/var/lib/flatpak"),
+            system_flatpak_root,
             app_image_search_roots,
             desktop_file_roots,
         }
@@ -910,6 +952,14 @@ pub fn discover_retroarch_environment_with_core_directory_override(
     // Flathub manifest and RetroArch's own Flatpak-bundled seed config.
     let flatpak_sandbox_home = home_dir.join(".var/app").join(FLATPAK_APP_ID);
     let flatpak_config_dir = flatpak_sandbox_home.join("config").join("retroarch");
+    // Inside the sandbox `HOME` is the person's own home folder (only
+    // XDG_CONFIG_HOME and friends point into `.var/app`), so a `~` in the
+    // Flatpak's settings means that home, exactly as RetroArch expands it:
+    // RetroArch 1.22.2's first run writes `libretro_directory =
+    // "~/.var/app/org.libretro.RetroArch/config/retroarch/cores"` and keeps
+    // its cores in `$HOME/.var/app/org.libretro.RetroArch/config/retroarch/
+    // cores` (observed 2026-12-04 with a scratch HOME).
+    let flatpak_tilde_home = &home_dir;
 
     let (native_profile, native_sort_path, native_diagnostics) = discover_profile(
         filesystem,
@@ -920,6 +970,7 @@ pub fn discover_retroarch_environment_with_core_directory_override(
         environment.path.as_deref(),
         None,
         core_directory_override,
+        None,
     );
 
     // AppImage/desktop-file discovery is profile-independent scanning
@@ -975,6 +1026,7 @@ pub fn discover_retroarch_environment_with_core_directory_override(
             None,
             None,
             core_directory_override,
+            None,
         );
         distinct_profile.app_images = distinct_candidates;
         profiles.push((distinct_profile, distinct_sort_path, distinct_diagnostics));
@@ -985,26 +1037,28 @@ pub fn discover_retroarch_environment_with_core_directory_override(
         ProfileKind::Flatpak,
         ProfileScope::User,
         &flatpak_config_dir,
-        &flatpak_sandbox_home,
+        flatpak_tilde_home,
         None,
         Some(flatpak_metadata_found(
             filesystem,
             &environment.user_flatpak_root,
         )),
         core_directory_override,
+        Some(&flatpak_app_files(&environment.user_flatpak_root)),
     ));
     profiles.push(discover_profile(
         filesystem,
         ProfileKind::Flatpak,
         ProfileScope::System,
         &flatpak_config_dir,
-        &flatpak_sandbox_home,
+        flatpak_tilde_home,
         None,
         Some(flatpak_metadata_found(
             filesystem,
             &environment.system_flatpak_root,
         )),
         core_directory_override,
+        Some(&flatpak_app_files(&environment.system_flatpak_root)),
     ));
 
     // A literal Flatpak launcher is evidence for the Flatpak installation,
@@ -1038,10 +1092,21 @@ pub fn discover_retroarch_environment_with_core_directory_override(
             }
         }
     }
+    // What starts an installed Flatpak RetroArch. Found from the injected
+    // `PATH` like the native executables, so a report (and every test built
+    // on one) never depends on the machine it is read on.
+    let flatpak_program = discover_flatpak_program(filesystem, environment.path.as_deref());
+    for (profile, _, _) in &mut profiles {
+        if profile.profile_kind == ProfileKind::Flatpak && profile.evidence.flatpak_metadata_found {
+            profile.evidence.flatpak_program = flatpak_program.clone();
+        }
+    }
     installation_selection::apply_selection(
         filesystem,
         &mut profiles,
         &environment.explicit_executables,
+        &environment.user_flatpak_root,
+        &environment.system_flatpak_root,
     )?;
 
     profiles.sort_by(|left, right| {
@@ -1073,6 +1138,64 @@ pub fn discover_retroarch_environment_with_core_directory_override(
         profiles,
         diagnostics: finalize_diagnostics(report_diagnostics),
     })
+}
+
+/// The installed Flatpak RetroArch's own files: what its sandbox sees as `/app`.
+fn flatpak_app_files(root: &Path) -> PathBuf {
+    root.join("app")
+        .join(FLATPAK_APP_ID)
+        .join("current")
+        .join("active")
+        .join("files")
+}
+
+/// A Flatpak RetroArch's settings name its core information folder inside
+/// its own application by default (`libretro_info_path =
+/// "/app/share/libretro/info"`, written by RetroArch 1.22.2 on first run),
+/// a path that exists only inside the sandbox. On the host it is the same
+/// folder inside the installed application's files, which is read here to
+/// learn which systems the Flatpak's cores serve. Only core information is
+/// mapped: it is only ever read. The finding keeps showing the configured
+/// value, and no other purpose (overlays, saves, system) is mapped, because
+/// those may be written to and an application's files never are.
+fn map_flatpak_core_info(
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    path_results: &mut PathFindingsResult,
+    app_files: &Path,
+) {
+    if path_results
+        .resolved_dirs
+        .contains_key(&PathPurpose::CoreInfo)
+    {
+        return;
+    }
+    let Some(inside) = path_results
+        .findings
+        .iter()
+        .find(|finding| finding.purpose == PathPurpose::CoreInfo)
+        .and_then(|finding| finding.resolved_path.as_ref())
+        .filter(|path| !path.lossy)
+        .and_then(|path| {
+            Path::new(&path.display)
+                .strip_prefix("/app")
+                .ok()
+                .map(Path::to_path_buf)
+        })
+    else {
+        return;
+    };
+    if inside
+        .components()
+        .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return;
+    }
+    let mapped = app_files.join(inside);
+    if filesystem.probe(&mapped) == FsProbe::PresentDirectory {
+        path_results
+            .resolved_dirs
+            .insert(PathPurpose::CoreInfo, mapped);
+    }
 }
 
 fn flatpak_metadata_found(filesystem: &dyn ReadOnlyHostFilesystem, root: &Path) -> bool {
@@ -1123,6 +1246,7 @@ fn discover_profile(
     executable_search_path: Option<&OsStr>,
     flatpak_metadata_found: Option<bool>,
     core_directory_override: Option<&Path>,
+    flatpak_app_files: Option<&Path>,
 ) -> (RetroArchProfile, PathBuf, Vec<RawDiagnostic>) {
     let mut diagnostics: Vec<RawDiagnostic> = Vec::new();
     let profile_ref = ProfileRef {
@@ -1178,6 +1302,10 @@ fn discover_profile(
         );
     }
 
+    if let Some(files) = flatpak_app_files {
+        map_flatpak_core_info(filesystem, &mut path_results, files);
+    }
+
     let cores = discover_cores(
         filesystem,
         &path_results.resolved_dirs,
@@ -1212,6 +1340,7 @@ fn discover_profile(
     let evidence = Evidence {
         executables: executables.clone(),
         flatpak_metadata_found: flatpak_metadata_found.unwrap_or(false),
+        flatpak_program: None,
         config_directory_found,
         config_file_found,
     };
@@ -1344,6 +1473,24 @@ pub fn native_retroarch_executables_on_path(
                 == installation_selection::InstallationExecutable::Native
         })
         .collect()
+}
+
+/// The `flatpak` program on `PATH`: the first absolute entry whose `flatpak`
+/// resolves to a regular executable ELF file. A script named `flatpak` is
+/// never accepted (it is not read further and never run). Read-only.
+fn discover_flatpak_program(
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    path_value: Option<&OsStr>,
+) -> Option<EncodedPath> {
+    std::env::split_paths(path_value?)
+        .filter(|directory| directory.is_absolute())
+        .take(64)
+        .filter_map(|directory| filesystem.resolve_executable(&directory.join("flatpak")))
+        .find(|program| {
+            installation_selection::classify_installation_executable(filesystem, program)
+                == installation_selection::InstallationExecutable::Native
+        })
+        .map(|program| EncodedPath::from_path(&program))
 }
 
 fn discover_path_executables(
@@ -5213,6 +5360,70 @@ mod tests {
     }
 
     #[test]
+    fn flatpak_program_is_recorded_from_the_injected_path_for_installed_scopes_only() {
+        let fixture = Fixture::new("flatpak-program");
+        fixture.mkdir("user-flatpak/app/org.libretro.RetroArch");
+        fixture.mkdir("script");
+        fixture.mkdir("plain");
+        fixture.mkdir("real");
+        // A script named `flatpak` is never accepted, nor a file that cannot
+        // be executed; the first real program after them is.
+        fixture.write(
+            "script/flatpak",
+            "#!/bin/sh\nexec /usr/bin/flatpak \"$@\"\n",
+        );
+        make_executable(&fixture.path("script/flatpak"));
+        fixture.write("plain/flatpak", "\x7fELF");
+        fixture.write("real/flatpak", "\x7fELF");
+        make_executable(&fixture.path("real/flatpak"));
+        let mut env = fixture.env();
+        env.path = Some(
+            std::env::join_paths([
+                PathBuf::from("relative"),
+                fixture.path("script"),
+                fixture.path("plain"),
+                fixture.path("real"),
+            ])
+            .unwrap(),
+        );
+
+        let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &env).unwrap();
+        let program = Some(EncodedPath::from_path(&fixture.path("real/flatpak")));
+        for profile in &report.profiles {
+            let installed =
+                profile.profile_kind == ProfileKind::Flatpak && profile.scope == ProfileScope::User;
+            assert_eq!(
+                profile
+                    .evidence
+                    .flatpak_program
+                    .as_ref()
+                    .map(|p| &p.display),
+                if installed {
+                    program.as_ref().map(|p| &p.display)
+                } else {
+                    None
+                },
+                "{:?}/{:?}",
+                profile.profile_kind,
+                profile.scope
+            );
+            // The program that starts the sandbox is never listed as RetroArch.
+            assert!(profile.evidence.executables.is_empty());
+        }
+
+        // No PATH, or no `flatpak` on it: installed, but nothing to start it.
+        env.path = None;
+        let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &env).unwrap();
+        assert!(
+            report
+                .profiles
+                .iter()
+                .all(|profile| profile.evidence.flatpak_program.is_none())
+        );
+        assert!(report.profiles[1].evidence.flatpak_metadata_found);
+    }
+
+    #[test]
     fn flatpak_config_never_falls_back_to_a_config_directory() {
         // Flatpak's own environment sets XDG_CONFIG_HOME to
         // `.var/app/<id>/config` (no dot), never `.config`.
@@ -5235,11 +5446,33 @@ mod tests {
     }
 
     #[test]
-    fn flatpak_tilde_resolves_against_sandbox_home_not_host_home() {
+    fn the_users_flatpak_installation_is_where_flatpak_itself_looks() {
+        let home = OsStr::new("/home/someone");
+        assert_eq!(
+            user_flatpak_root(None, Some(home)),
+            PathBuf::from("/home/someone/.local/share/flatpak")
+        );
+        // FLATPAK_USER_DIR moves it, as it does for `flatpak run`.
+        assert_eq!(
+            user_flatpak_root(Some(OsStr::new("/data/flatpak")), Some(home)),
+            PathBuf::from("/data/flatpak")
+        );
+        // Flatpak ignores a relative or empty value; so does EmuWiz.
+        for ignored in ["", "relative/flatpak"] {
+            assert_eq!(
+                user_flatpak_root(Some(OsStr::new(ignored)), Some(home)),
+                PathBuf::from("/home/someone/.local/share/flatpak")
+            );
+        }
+    }
+
+    #[test]
+    fn flatpak_tilde_resolves_against_the_home_folder_the_sandbox_shares() {
         let fixture = Fixture::new("flatpak-tilde");
+        // What RetroArch 1.22.2 (Flatpak) writes on its first run.
         fixture.write(
             ".var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg",
-            "libretro_directory = \"~/cores\"\n",
+            "libretro_directory = \"~/.var/app/org.libretro.RetroArch/config/retroarch/cores\"\n",
         );
         let filesystem = HostReadOnlyFilesystem;
         let report = discover_retroarch_environment(&filesystem, &fixture.env()).unwrap();
@@ -5252,9 +5485,64 @@ mod tests {
         assert_eq!(
             cores.resolved_path.as_ref().unwrap().display,
             fixture
-                .path(".var/app/org.libretro.RetroArch/cores")
+                .path(".var/app/org.libretro.RetroArch/config/retroarch/cores")
                 .to_string_lossy()
         );
+    }
+
+    #[test]
+    fn flatpak_core_information_inside_the_application_is_read_from_its_installed_files() {
+        let fixture = Fixture::new("flatpak-app-info");
+        fixture.write(
+            ".var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg",
+            "libretro_directory = \"~/.var/app/org.libretro.RetroArch/config/retroarch/cores\"\n\
+             libretro_info_path = \"/app/share/libretro/info\"\n\
+             overlay_directory = \"/app/share/libretro/overlays\"\n",
+        );
+        fixture.write(
+            ".var/app/org.libretro.RetroArch/config/retroarch/cores/kronos_libretro.so",
+            "core",
+        );
+        let files = "user-flatpak/app/org.libretro.RetroArch/current/active/files";
+        fixture.write(
+            &format!("{files}/share/libretro/info/kronos_libretro.info"),
+            "systemname = \"Saturn\"\n",
+        );
+        fixture.write(&format!("{files}/share/libretro/overlays/keep.cfg"), "x");
+        let mut env = fixture.env();
+        env.user_flatpak_root = fixture.path("user-flatpak");
+        let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &env).unwrap();
+        let user_flatpak = report
+            .profiles
+            .iter()
+            .find(|p| p.profile_kind == ProfileKind::Flatpak && p.scope == ProfileScope::User)
+            .unwrap();
+        assert!(matches!(
+            &user_flatpak.cores[0].info,
+            CoreInfoFinding::Found { .. }
+        ));
+        // Only core information is mapped; the overlay folder keeps its
+        // sandbox path, so nothing is ever planned into the application.
+        let overlays = user_flatpak
+            .paths
+            .iter()
+            .find(|f| f.purpose == PathPurpose::Overlays)
+            .unwrap();
+        assert_eq!(
+            overlays.resolved_path.as_ref().unwrap().display,
+            "/app/share/libretro/overlays"
+        );
+        let info = user_flatpak
+            .paths
+            .iter()
+            .find(|f| f.purpose == PathPurpose::CoreInfo)
+            .unwrap();
+        assert_eq!(
+            info.resolved_path.as_ref().unwrap().display,
+            "/app/share/libretro/info"
+        );
+        // A native profile is never mapped.
+        assert!(report.profiles[0].cores.is_empty());
     }
 
     #[test]

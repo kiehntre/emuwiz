@@ -6626,6 +6626,42 @@ fn inspect_ps1_iso(
     report.complete = true;
 }
 
+/// PlayStation 2 identity for a `.chd` read from its file rather than held
+/// whole in memory (CD or DVD media), through the existing CHD logical-media
+/// reader and the same [`inspect_ps2_iso`] a plain ISO uses: `SYSTEM.CNF`
+/// `BOOT2`, the referenced ELF, and the reviewed PCSX2 executable CRC.
+/// A multi-track GD-ROM CHD, a CHD needing a parent, or one whose data is not
+/// ISO 9660 is refused exactly as before; nothing comes from the file name.
+fn inspect_ps2_chd_file(report: &mut GameIdentityReport, aggregate_budget: Option<u64>) {
+    let observation = match crate::chd_identity::observe_chd_identity_file(&report.archive_path) {
+        Ok(observation) => observation,
+        Err(error) => {
+            push_disc_chd_refusal(
+                report,
+                &DiscCollectionRefusal::ChdHeaderDidNotParse(error.to_string()),
+            );
+            return;
+        }
+    };
+    if let crate::chd_identity::ChdMetadataOutcome::Observed(metadata) = &observation.metadata
+        && crate::chd_identity::needs_specialist_optical_backend(metadata)
+    {
+        push_disc_chd_refusal(report, &DiscCollectionRefusal::NoLogicalReaderAvailable);
+        return;
+    }
+    let media =
+        match crate::chd_logical_media::open_chd_track_logical_media_file(&report.archive_path) {
+            Ok(media) => media,
+            Err(_) => {
+                push_disc_chd_refusal(report, &DiscCollectionRefusal::NoLogicalReaderAvailable);
+                return;
+            }
+        };
+    let mut source = MediaSource::with_limit(media, aggregate_budget.unwrap_or(MAX_BYTES_READ));
+    inspect_ps2_iso(report, &mut source, None, None);
+    report.bytes_read = report.bytes_read.max(source.bytes_read());
+}
+
 /// Authoritative PS1 identity for a `.chd` - the exact same standard as
 /// [`inspect_ps1_iso`] (valid `BOOT=` serial, a supported PS1 product-code
 /// family, the referenced executable present, and a valid PS-X EXE header),
@@ -6660,6 +6696,16 @@ fn inspect_disc_chd(
         && crate::chd_identity::needs_specialist_optical_backend(metadata)
     {
         inspect_dreamcast_gdrom_chd(report);
+        return;
+    }
+    // A PlayStation 2 disc is often a DVD CHD of hundreds of megabytes or
+    // more, which the whole-file read below refuses (and must keep refusing
+    // for the platforms that still need it). It is read the way its serial
+    // and executable CRC need: hunk by hunk from the file, the decoded bytes
+    // counted against the same read budget, by the same `inspect_ps2_iso`
+    // an ISO or CUE goes through.
+    if report.platform == IdentityPlatform::PlayStation2 {
+        inspect_ps2_chd_file(report, aggregate_budget);
         return;
     }
     let bytes = match aggregate_budget.map_or_else(
@@ -9157,6 +9203,42 @@ mod tests {
         uncompressed_mode1_raw_chd(image)
     }
 
+    /// An uncompressed CHD v5 of a DVD image (chdman's `DVD ` metadata,
+    /// 2048-byte units), the decoded blocks being `image` as it is, in one
+    /// hunk, completing the same PVD block-size field [`ps1_chd`] does.
+    fn ps2_dvd_chd(image: &[u8]) -> Vec<u8> {
+        use crate::dat::archive::chd::CHD_MAGIC;
+
+        let mut image = image.to_vec();
+        let pvd = 16 * ISO_SECTOR_SIZE as usize;
+        image[pvd + 128..pvd + 130].copy_from_slice(&2048u16.to_le_bytes());
+        image[pvd + 130..pvd + 132].copy_from_slice(&2048u16.to_be_bytes());
+        let blocks = (image.len() / 2048) as u32;
+        let hunk_bytes = 2048 * blocks;
+        let mut data = vec![0u8; 124];
+        data[0..8].copy_from_slice(CHD_MAGIC);
+        data[8..12].copy_from_slice(&124u32.to_be_bytes());
+        data[12..16].copy_from_slice(&5u32.to_be_bytes());
+        data[32..40].copy_from_slice(&(image.len() as u64).to_be_bytes());
+        data[56..60].copy_from_slice(&hunk_bytes.to_be_bytes());
+        data[60..64].copy_from_slice(&2048u32.to_be_bytes());
+        let meta_offset = data.len() as u64;
+        data.extend_from_slice(b"DVD ");
+        data.push(0);
+        data.extend_from_slice(&1u32.to_be_bytes()[1..]);
+        data.extend_from_slice(&0u64.to_be_bytes());
+        data.push(0);
+        let map_offset = data.len() as u64;
+        let hunk_data_start =
+            (map_offset + 4).div_ceil(hunk_bytes as u64).max(1) * hunk_bytes as u64;
+        data.extend_from_slice(&((hunk_data_start / hunk_bytes as u64) as u32).to_be_bytes());
+        data.resize(hunk_data_start as usize, 0);
+        data.extend_from_slice(&image);
+        data[40..48].copy_from_slice(&map_offset.to_be_bytes());
+        data[48..56].copy_from_slice(&meta_offset.to_be_bytes());
+        data
+    }
+
     fn ps1_raw_bin(image: &[u8]) -> Vec<u8> {
         use crate::raw_cd_sector::{
             LOGICAL_BLOCK_BYTES, MODE1_USER_DATA_OFFSET, RAW_SECTOR_BYTES, SYNC_PATTERN,
@@ -9874,6 +9956,87 @@ mod tests {
         );
         assert_eq!(report.verified_pcsx2_crc(), Some(expected.as_str()));
         assert!(report.complete);
+    }
+
+    /// A PlayStation 2 disc as a CHD gives exactly the serial and executable
+    /// CRC the same disc as an ISO does, for DVD and CD media alike.
+    #[test]
+    fn ps2_chd_gives_the_same_serial_and_executable_crc_as_its_iso() {
+        let directory = FixtureDir::new("ps2-chd");
+        let iso = ps2_iso(b"BOOT2 = cdrom0:\\SLUS_123.45;1\r\n", true, None);
+        let expected_crc = format!(
+            "{:08X}",
+            pcsx2_executable_crc(&iso[22 * 2048..22 * 2048 + 12])
+        );
+        for (label, chd) in [("dvd", ps2_dvd_chd(&iso)), ("cd", ps1_chd(&iso))] {
+            let path = write_fixture(&directory, &format!("unrelated-{label}.chd"), &chd);
+            let report = inspect_game_identity(&path, Some("PlayStation 2"));
+            assert_eq!(report.format, IdentityImageFormat::Chd, "{label}");
+            assert_eq!(
+                report.verified_value(IdentityKind::Ps2Serial),
+                Some("SLUS-12345"),
+                "{label}: {:?}",
+                report.evidence
+            );
+            assert_eq!(
+                report.verified_pcsx2_crc(),
+                Some(expected_crc.as_str()),
+                "{label}"
+            );
+            assert!(report.complete, "{label}");
+        }
+    }
+
+    /// The disc is read from the file by the blocks it needs: a CHD bigger
+    /// than the whole read budget is still identified, and a budget too small
+    /// for what is needed is refused, never guessed.
+    #[test]
+    fn ps2_chd_larger_than_the_read_budget_is_read_by_its_needed_blocks() {
+        let directory = FixtureDir::new("ps2-chd-budget");
+        let iso = ps2_iso(b"BOOT2 = cdrom0:\\SLUS_123.45;1\r\n", true, None);
+        let chd = ps2_dvd_chd(&iso);
+        let path = write_fixture(&directory, "big.chd", &chd);
+        let budget = 30_000;
+        assert!(chd.len() as u64 > budget);
+        let roots = TrustedRoots::none();
+        let report = inspect_catalogued_game_identity_in_roots_with_budget(
+            &path,
+            Some("PlayStation 2"),
+            &roots,
+            budget,
+        );
+        assert_eq!(
+            report.verified_value(IdentityKind::Ps2Serial),
+            Some("SLUS-12345"),
+            "{:?}",
+            report.evidence
+        );
+        assert!(report.bytes_read <= budget);
+        let starved = inspect_catalogued_game_identity_in_roots_with_budget(
+            &path,
+            Some("PlayStation 2"),
+            &roots,
+            2048,
+        );
+        assert_eq!(starved.verified_value(IdentityKind::Ps2Serial), None);
+        assert!(!starved.complete);
+    }
+
+    /// A PlayStation 2 CHD whose executable is missing gets no executable CRC
+    /// (the check is not weakened for CHD), and a CHD of something that is not
+    /// ISO 9660 is not guessed at.
+    #[test]
+    fn ps2_chd_keeps_the_serial_and_executable_checks() {
+        let directory = FixtureDir::new("ps2-chd-checks");
+        let iso = ps2_iso(b"BOOT2 = cdrom0:\\SLUS_123.45;1\r\n", false, None);
+        let path = write_fixture(&directory, "no-exe.chd", &ps2_dvd_chd(&iso));
+        let report = inspect_game_identity(&path, Some("PlayStation 2"));
+        assert_eq!(report.verified_pcsx2_crc(), None);
+        assert!(!report.complete);
+        let blank = write_fixture(&directory, "blank.chd", &ps2_dvd_chd(&vec![0u8; 24 * 2048]));
+        let report = inspect_game_identity(&blank, Some("PlayStation 2"));
+        assert_eq!(report.verified_value(IdentityKind::Ps2Serial), None);
+        assert!(!report.complete);
     }
 
     #[test]

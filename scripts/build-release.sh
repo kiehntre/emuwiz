@@ -54,6 +54,16 @@ for mapping in \
     "$TARGET_DIR=/build/target"; do
     CARGO_ENCODED_RUSTFLAGS+="${CARGO_ENCODED_RUSTFLAGS:+$'\x1f'}--remap-path-prefix=$mapping"
 done
+# rustc's default release build runs thin LTO across a crate's own codegen
+# units. LLVM then renames each promoted private symbol with a ".llvm.<number>"
+# suffix taken from a hash of the module, and that number can differ between
+# two independent builds of identical source. The program's code and data are
+# identical; only .strtab (and the build-id derived from it) changes, which
+# fails the release comparison for no behavioural reason (seen 2026-12-07: one
+# module, 989 symbols, #786/#791 CI). Turning thin-local LTO off removes the
+# renaming, so symbol names stay (the Ouroboros boundary check reads them) and
+# every byte is still compared. Only release packaging is affected.
+CARGO_ENCODED_RUSTFLAGS+="${CARGO_ENCODED_RUSTFLAGS:+$'\x1f'}-Clto=off"
 export CARGO_ENCODED_RUSTFLAGS
 
 (

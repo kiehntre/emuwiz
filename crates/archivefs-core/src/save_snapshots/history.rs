@@ -286,6 +286,34 @@ pub fn restore_quiescence(
     }
 }
 
+/// [`restore_quiescence`] for a restore that may create `save_path` (#774
+/// carry-over): when the save itself is absent, closure is proved by the
+/// provider's strict missing-save scan
+/// ([`QuiescenceProvider::observe_missing_target`], `Unknown` unless the
+/// provider can prove it), as the guarded restore itself does.
+pub fn restore_quiescence_creating(
+    emulator: StateEmulator,
+    save_path: &Path,
+    observer: &dyn QuiescenceProvider,
+) -> SaveQuiescenceRequirement {
+    let missing = matches!(
+        std::fs::symlink_metadata(save_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    if !missing {
+        return restore_quiescence(emulator, save_path, observer);
+    }
+    if !snapshot_closure_supported(emulator) {
+        return SaveQuiescenceRequirement::Unknown;
+    }
+    match observer.observe_missing_target(&closure_binding(emulator, save_path)) {
+        EmulatorQuiescence::Closed => SaveQuiescenceRequirement::ConfirmedClosed,
+        EmulatorQuiescence::Running => SaveQuiescenceRequirement::Running,
+        EmulatorQuiescence::CardInUse => SaveQuiescenceRequirement::InUse,
+        EmulatorQuiescence::Unknown => SaveQuiescenceRequirement::Unknown,
+    }
+}
+
 /// Emulator-use evidence for `save_path`, for showing before a snapshot.
 /// `NotDetected` only when the reviewed observer reports `Closed`. Observed
 /// under a kernel lease held for this check only (see `observe_card_now`).

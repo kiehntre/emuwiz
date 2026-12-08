@@ -2156,6 +2156,103 @@ mod tests {
         );
     }
 
+    /// An installed Flatpak RetroArch as discovery finds it, with the
+    /// settings RetroArch 1.22.2 writes on first run plus `overlay_directory`.
+    fn flatpak_profile(
+        root: &std::path::Path,
+        overlay: &str,
+    ) -> archivefs_core::emulator_environment::retroarch::RetroArchProfile {
+        use archivefs_core::emulator_environment::retroarch::{
+            DiscoveryEnvironment, ProfileKind, discover_retroarch_environment,
+        };
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::copy("/bin/true", root.join("bin/flatpak")).unwrap();
+        std::fs::create_dir_all(root.join("uf/app/org.libretro.RetroArch/current/active/files"))
+            .unwrap();
+        let config = root.join(".var/app/org.libretro.RetroArch/config/retroarch");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("retroarch.cfg"),
+            format!(
+                "libretro_directory = \"~/.var/app/org.libretro.RetroArch/config/retroarch/cores\"\n\
+                 libretro_info_path = \"/app/share/libretro/info\"\n\
+                 overlay_directory = \"{overlay}\"\nvideo_driver = \"gl\"\n"
+            ),
+        )
+        .unwrap();
+        let environment = DiscoveryEnvironment {
+            home: Some(root.as_os_str().into()),
+            xdg_config_home: Some(root.join("config").into()),
+            path: Some(root.join("bin").into()),
+            explicit_executables: vec![],
+            user_flatpak_root: root.join("uf"),
+            system_flatpak_root: root.join("sf"),
+            app_image_search_roots: vec![],
+            desktop_file_roots: vec![],
+        };
+        discover_retroarch_environment(
+            &archivefs_core::emulator_environment::HostReadOnlyFilesystem,
+            &environment,
+        )
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.profile_kind == ProfileKind::Flatpak && p.evidence.flatpak_metadata_found)
+        .unwrap()
+    }
+
+    #[test]
+    fn a_flatpak_bezel_is_planned_into_its_own_data_folder_where_its_sandbox_sees_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut state, _, _) = two_installs(root.path());
+        // RetroArch's first-run overlay folder is inside the application,
+        // which is read-only: the bezel goes into the Flatpak's own folder.
+        let profile = flatpak_profile(root.path(), "/app/share/libretro/overlays");
+        let overlays = archivefs_core::patch_manager::flatpak_overlay_root(&profile).unwrap();
+        let data = root
+            .path()
+            .join(".var/app/org.libretro.RetroArch/config/retroarch");
+        assert_eq!(overlays, data.join("overlays"));
+        let config = data.join("retroarch.cfg");
+        state.plan_with_launch(RetroArchBezelLaunch {
+            identity: archivefs_core::bezel_apply::RetroArchContentIdentity {
+                content_path: "/roms/Game (USA).sfc".into(),
+                core_library_name: "Snes9x".into(),
+                home: Some(root.path().to_path_buf()),
+            },
+            config: config.clone(),
+            overlays,
+        });
+        assert_eq!(
+            planned_override(&state),
+            data.join("config/Snes9x/Game (USA).cfg")
+        );
+        let plan = state.apply_plan.as_ref().unwrap();
+        assert_eq!(plan.target.config_path.as_ref(), Some(&config));
+        assert!(
+            plan.files.iter().all(|file| file.path.starts_with(&data)),
+            "{:?}",
+            plan.files
+        );
+        assert!(
+            !plan.files.iter().any(|file| file.path.starts_with("/app")),
+            "never into the read-only application"
+        );
+    }
+
+    #[test]
+    fn a_flatpak_overlay_folder_its_sandbox_cannot_see_is_refused_with_what_works() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("elsewhere/overlays");
+        let profile = flatpak_profile(root.path(), outside.to_str().unwrap());
+        let reason = archivefs_core::patch_manager::flatpak_overlay_root(&profile).unwrap_err();
+        assert!(
+            reason.contains("Settings > Directory > Overlay")
+                && reason.contains("native RetroArch"),
+            "{reason}"
+        );
+    }
+
     #[test]
     fn a_different_launch_invalidates_the_reviewed_plan() {
         let mut state = state_with_selected_asset_and_plan(plan_with_rollback(true, "ok"));

@@ -869,6 +869,18 @@ fn start_session(
                 "the private copy of the FDS BIOS differs from the checked one",
             ));
         }
+        // Mesen reads MesenNesDB.txt from its own (the session's) folder.
+        // A headerless file was accepted against the profile's database, so
+        // the session gets that database and the file is checked again
+        // against the very copy Mesen will load.
+        if let Some(db) = super::mesen_nes_zip::mesen_nes_db_bytes(&profile).map_err(refuse)? {
+            write_new(&home.join(super::mesen_nes_zip::MESEN_NES_DB_FILE), &db)
+                .map_err(|e| refuse(e.to_string()))?;
+        }
+        if super::mesen_nes_zip::is_headerless_nes(content).map_err(refuse)? {
+            super::mesen_nes_zip::check_native_staged_nes(content, &session_profile)
+                .map_err(|e| err(K::ContentFormatUnsupported, e))?;
+        }
     }
     let scratch = prepared
         .mappings()

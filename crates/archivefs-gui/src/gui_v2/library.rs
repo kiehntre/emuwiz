@@ -553,6 +553,14 @@ pub(super) struct Library {
     pub installed: HashMap<i64, archivefs_core::InstalledGameRow>,
     /// What One per Game reads. Absent until a library is loaded.
     pub edition_sources: Option<std::sync::Arc<super::one_per_game::Sources>>,
+    /// Saved multi-disc sets that still rest on current evidence, as the
+    /// launch side checks them. Empty until a library is loaded.
+    pub saved_media_sets: std::sync::Arc<Vec<archivefs_core::media_set::MediaSet>>,
+    /// The verified files of each CUE disc those sets name, for Play.
+    pub saved_disc_files: std::sync::Arc<crate::multidisc_launch_view::DiscFiles>,
+    /// Why the player's confirmed disc orders could not be read, if so.
+    /// While set, none is shown and none can be saved.
+    pub confirmed_orders_problem: Option<String>,
 }
 
 /// Reference-data facts used to explain unconfirmed identities. Filled when the
@@ -1218,6 +1226,21 @@ pub(super) fn matches(game: &Game, filter: &Filter, cache: &ReadinessCache) -> b
 }
 
 pub(super) type SharedLibrary = Arc<Library>;
+
+impl Library {
+    /// Hands the launch side this library's multi-disc sets, the scan record
+    /// of their discs and the verified files of their CUE discs. Call it on
+    /// the UI thread whenever the shown library is replaced.
+    pub(super) fn publish_launch_media(&self) {
+        crate::multidisc_launch_view::publish_blue_library_media(
+            crate::multidisc_launch_view::LibraryMedia::new(
+                self.saved_media_sets.clone(),
+                self.games.iter().map(|game| &game.archive),
+                &self.saved_disc_files,
+            ),
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {
