@@ -17,7 +17,7 @@ use archivefs_core::patch_manager::{
 
 /// One xemu installation EmuWiz found, by its settings file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct XemuInstall {
+pub(in crate::gui_v2) struct XemuInstall {
     pub label: String,
     /// xemu's own settings file: the player's choice is kept by it.
     pub config: PathBuf,
@@ -34,7 +34,7 @@ type Looked = Result<(Vec<XemuInstall>, bool), String>;
 /// A look at the player's xemu running on its own thread, and the
 /// installation the player had chosen before it began.
 #[derive(Debug, Clone)]
-pub(super) struct Looking {
+pub(in crate::gui_v2) struct Looking {
     answer: Arc<OnceLock<Looked>>,
     chosen: Option<PathBuf>,
 }
@@ -49,7 +49,7 @@ impl Eq for Looking {}
 
 /// A session on the player's own xemu, not on a RetroArch core.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct XemuStandalone {
+pub(in crate::gui_v2) struct XemuStandalone {
     /// The game disc image. Only read.
     pub content: PathBuf,
     /// Every xemu installation found, usable or not.
