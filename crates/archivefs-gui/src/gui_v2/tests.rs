@@ -103,6 +103,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         filter: Filter::default(),
         collections: Default::default(),
         game_rename: Default::default(),
+        rename_games: Default::default(),
         one_per_game: Default::default(),
         filter_generation: 0,
         filter_inflight: false,
@@ -1981,6 +1982,11 @@ fn gui_v2_organisation_each_target_card_routes_to_its_own_destination() {
                 },
                 |context| app.show(context),
             );
+        }
+        if title == "Rename verified games" {
+            // Renaming has its own page now, not a view of Organise & Export.
+            assert_eq!(app.router.current, Route::RenameGames, "{title}");
+            continue;
         }
         assert_eq!(
             app.router.current,

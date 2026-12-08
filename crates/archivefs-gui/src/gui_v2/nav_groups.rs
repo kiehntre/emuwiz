@@ -188,7 +188,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Preview verified filenames and rename, with Undo.",
         group: NavGroup::Collection,
         icon: NavIcon::Pencil,
-        target: route!(Route::QuickRename),
+        target: route!(Route::RenameGames),
     },
     NavEntry {
         id: "organise-library",
@@ -1003,7 +1003,7 @@ mod tests {
     #[test]
     fn a_page_highlights_its_own_entry() {
         assert_eq!(entry_for(&Route::BrowsePlay).unwrap().id, "game-library");
-        assert_eq!(entry_for(&Route::QuickRename).unwrap().id, "rename-games");
+        assert_eq!(entry_for(&Route::RenameGames).unwrap().id, "rename-games");
         assert_eq!(entry_for(&Route::Home).unwrap().id, "home");
     }
 }

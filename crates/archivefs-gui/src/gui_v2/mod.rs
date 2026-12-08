@@ -139,6 +139,7 @@ mod psp_iso_analyser;
 mod quarantine_confirm;
 mod quarantine_outcome;
 mod r2_rename;
+mod rename_games;
 mod rename_scope;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
@@ -486,6 +487,7 @@ pub(super) struct App {
     browse_play: browse_play::BrowsePlayState,
     /// Ctrl/Shift multi-select over the Library list (read-only bulk actions).
     library_selection: library_selection::LibrarySelection,
+    rename_games: rename_games::RenameGamesUi,
     batch_selection: multi_selection::MultiSelection,
     batch_state: crate::screenscraper_batch_enrichment_page::ScreenScraperBatchState,
     batch_open: bool,
@@ -668,6 +670,7 @@ impl App {
             index_job: None,
             browse_play: Default::default(),
             library_selection: Default::default(),
+            rename_games: Default::default(),
             batch_selection: multi_selection::MultiSelection::with_limit(
                 archivefs_core::screenscraper_enrichment::MAX_EXPLICIT_BATCH_SIZE,
             ),
@@ -1744,7 +1747,12 @@ impl App {
                 CanonicalOrganisationJobKind::Rollback => "Undoing game organisation",
                 CanonicalOrganisationJobKind::Rescan => "Finding your game files",
             },
-            Route::Section(Section::Build),
+            // A verified rename's job card reopens Rename Games.
+            if self.canonical_organisation.uses_scope() {
+                Route::RenameGames
+            } else {
+                Route::Section(Section::Build)
+            },
             match kind {
                 // A preview only reads files, so it can stop between files.
                 CanonicalOrganisationJobKind::Preview => activity::CancelPolicy::SafeNow,
