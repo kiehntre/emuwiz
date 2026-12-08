@@ -9,6 +9,7 @@ use eframe::egui;
 
 use super::App;
 use super::routes::{FeatureFamily, Route, Section, family_children};
+use crate::ui::components::collapsible_section;
 use crate::ui::page_kit::{self, Chip, status_chip};
 
 /// What a person needs to know at a glance.
@@ -161,7 +162,8 @@ impl App {
         } else {
             format!("{} installed; {attention} need attention.", installed.len())
         };
-        page_kit::page_header(ui, "Emulators", &subtitle, None);
+        ui.label(egui::RichText::new(subtitle).size(page_kit::BODY));
+        ui.add_space(page_kit::GAP);
         let mut go = None;
         page_kit::card_grid(
             ui,
@@ -175,27 +177,38 @@ impl App {
             },
         );
         if !rest.is_empty() {
-            page_kit::section_title(ui, &format!("Not installed ({})", rest.len()));
-            page_kit::advanced_section(ui, "emulator_centre_not_installed", |ui| {
-                page_kit::card_grid(ui, "emulator_centre_rest", 380.0, rest.len(), |ui, i| {
-                    if let Some(route) = show_tile(ui, rest[i]) {
-                        go = Some(route);
-                    }
-                });
-            });
+            collapsible_section(
+                ui,
+                "emulator_centre_not_installed",
+                &format!("Not installed ({})", rest.len()),
+                false,
+                |ui| {
+                    page_kit::card_grid(ui, "emulator_centre_rest", 380.0, rest.len(), |ui, i| {
+                        if let Some(route) = show_tile(ui, rest[i]) {
+                            go = Some(route);
+                        }
+                    });
+                },
+            );
         }
         // Every shortcut the old overview offered stays reachable.
         ui.add_space(page_kit::GAP);
-        page_kit::advanced_section(ui, "emulator_centre_more", |ui| {
-            for action in family_children(FeatureFamily::Emulators) {
-                ui.horizontal_wrapped(|ui| {
-                    if page_kit::secondary_button(ui, action.label).clicked() {
-                        go = Some(action.route.clone());
-                    }
-                    ui.label(egui::RichText::new(action.description).size(page_kit::SMALL));
-                });
-            }
-        });
+        collapsible_section(
+            ui,
+            "emulator_centre_more",
+            "More emulator tools",
+            false,
+            |ui| {
+                for action in family_children(FeatureFamily::Emulators) {
+                    ui.horizontal_wrapped(|ui| {
+                        if page_kit::secondary_button(ui, action.label).clicked() {
+                            go = Some(action.route.clone());
+                        }
+                        ui.label(egui::RichText::new(action.description).size(page_kit::SMALL));
+                    });
+                }
+            },
+        );
         if let Some(route) = go {
             self.go(route);
         }
@@ -205,8 +218,35 @@ impl App {
 const PRESET_EMULATORS: &[&str] = &["retroarch", "fs-uae", "pcsx2"];
 
 /// A person-facing name; unknown ids are shown capitalised, never raw.
+/// The game systems an emulator plays: the launch table where it names the
+/// emulator, else the well-known systems of the dedicated emulators.
+pub(super) fn systems_for(id: &str) -> Vec<String> {
+    let id = id.to_lowercase();
+    let from_table: Vec<String> = platforms_for_standalone_adapter(&id)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if !from_table.is_empty() {
+        return from_table;
+    }
+    let known: &[&str] = match id.as_str() {
+        "pcsx2" => &["PlayStation 2"],
+        "rpcs3" => &["PlayStation 3"],
+        "ppsspp" => &["PSP"],
+        "duckstation" => &["PlayStation"],
+        "dolphin" => &["GameCube", "Wii"],
+        "fs-uae" => &["Amiga"],
+        "flycast" => &["Dreamcast"],
+        "hatari" => &["Atari ST"],
+        "mame" | "fbneo" => &["Arcade"],
+        "retroarch" => &["Many classic systems"],
+        _ => &[],
+    };
+    known.iter().map(|s| s.to_string()).collect()
+}
+
 pub(super) fn display_name(id: &str) -> String {
-    match id {
+    match id.to_lowercase().as_str() {
         "pcsx2" => "PCSX2".into(),
         "retroarch" => "RetroArch".into(),
         "fs-uae" => "FS-UAE".into(),
@@ -216,8 +256,8 @@ pub(super) fn display_name(id: &str) -> String {
         "mame" => "MAME".into(),
         "dolphin" => "Dolphin".into(),
         "xemu" => "xemu".into(),
-        other => {
-            let mut chars = other.chars();
+        _ => {
+            let mut chars = id.chars();
             chars.next().map_or_else(String::new, |first| {
                 first.to_uppercase().chain(chars).collect()
             })
@@ -270,10 +310,7 @@ pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<Emulator
                 name: display_name(&p.emulator_id),
                 version: chosen.and_then(|i| i.version.version.clone()),
                 status,
-                systems: platforms_for_standalone_adapter(&p.emulator_id)
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect(),
+                systems: systems_for(&p.emulator_id),
                 installs: p.installations.len(),
                 primary: if matches!(status, TileStatus::Ready | TileStatus::UpdateAvailable) {
                     TileAction::Check
@@ -281,7 +318,7 @@ pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<Emulator
                     TileAction::SetUp
                 },
                 has_presets: status.is_installed()
-                    && PRESET_EMULATORS.contains(&p.emulator_id.as_str()),
+                    && PRESET_EMULATORS.contains(&p.emulator_id.to_lowercase().as_str()),
             }
         })
         .collect();
@@ -316,6 +353,15 @@ mod tests {
         assert_eq!(s(InstalledCurrent, 2, true, false), TileStatus::Ready);
         assert_eq!(s(InstalledCurrent, 1, true, true), TileStatus::NeedsSetup);
         assert_eq!(s(Broken, 1, true, false), TileStatus::NeedsSetup);
+    }
+
+    #[test]
+    fn the_real_capitalised_ids_still_get_names_systems_and_presets() {
+        assert_eq!(display_name("PCSX2"), "PCSX2");
+        assert_eq!(display_name("RetroArch"), "RetroArch");
+        assert!(!systems_for("PCSX2").is_empty());
+        assert!(systems_for("Unknown Thing").is_empty());
+        assert!(PRESET_EMULATORS.contains(&"PCSX2".to_lowercase().as_str()));
     }
 
     #[test]
