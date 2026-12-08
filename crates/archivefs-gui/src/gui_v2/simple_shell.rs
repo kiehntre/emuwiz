@@ -714,8 +714,8 @@ pub(super) mod palette {
     pub const DIM_TEXT: Color32 = blue::DIM_TEXT;
 }
 
-pub(super) const SIDEBAR_WIDTH: f32 = 284.0;
-pub(super) const SIDEBAR_WIDTH_NARROW: f32 = 260.0;
+pub(super) const SIDEBAR_WIDTH: f32 = 300.0;
+pub(super) const SIDEBAR_WIDTH_NARROW: f32 = 272.0;
 /// The compact icon rail (the 1024x600 boards).
 pub(super) const RAIL_WIDTH: f32 = 64.0;
 pub(super) const HEADER_HEIGHT: f32 = 64.0;
@@ -2030,13 +2030,13 @@ mod tests {
         let wide = shell_metrics(1920.0, 1080.0);
         assert_eq!(
             (wide.sidebar, wide.header, wide.status),
-            (284.0, 64.0, 44.0)
+            (300.0, 64.0, 44.0)
         );
         assert!(!wide.rail);
         let standard = shell_metrics(1440.0, 900.0);
         assert_eq!(
             (standard.sidebar, standard.header, standard.status),
-            (260.0, 60.0, 40.0)
+            (272.0, 60.0, 40.0)
         );
         let compact = shell_metrics(1024.0, 600.0);
         assert!(compact.rail);

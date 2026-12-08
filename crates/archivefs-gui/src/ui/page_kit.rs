@@ -61,7 +61,11 @@ pub(crate) fn page_header_with(
                 );
             }
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Clear of the page's scroll bar.
+            ui.add_space(16.0);
+            right(ui);
+        });
     });
     ui.add_space(GAP);
 }
