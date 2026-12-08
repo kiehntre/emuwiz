@@ -5,7 +5,8 @@ use super::nav_groups::{self, neighbour_entry};
 use super::simple_shell::Destination;
 use super::*;
 
-const SIZE: [f32; 2] = [1400.0, 900.0];
+// Tall enough that the larger cover cards fit the Library grid beneath its filter rows.
+const SIZE: [f32; 2] = [1400.0, 1100.0];
 
 fn app(context: &egui::Context) -> App {
     let mut app = fixture(context);
