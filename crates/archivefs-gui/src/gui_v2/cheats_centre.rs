@@ -104,6 +104,13 @@ const ACTIONS: [Action; 6] = [
     },
 ];
 
+impl CheatsCentre {
+    /// Opens the page with this game already chosen.
+    pub(super) fn pick(&mut self, game: i64) {
+        self.game = Some(game);
+    }
+}
+
 impl App {
     pub(super) fn cheats_centre(&mut self, ui: &mut egui::Ui) {
         kit::page_header(

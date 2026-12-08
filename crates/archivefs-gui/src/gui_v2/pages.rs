@@ -2934,6 +2934,7 @@ impl App {
                                 self.show_arcade_input_details(ui, game);
                                 self.classic_trainers.show(ui, game);
                                 self.detail_cheats(ui, game);
+                                self.detail_cheats_link(ui, game);
                             });
                             super::game_detail_blue::information_card(ui, game, self.artwork.index.as_deref());
                             self.detail_pbp_export(ui, game);
@@ -3009,6 +3010,7 @@ impl App {
             self.detail_pbp_export(ui, game);
             self.classic_trainers.show(ui, game);
             self.detail_cheats(ui, game);
+            self.detail_cheats_link(ui, game);
             ui.add_space(theme::SPACE_MD);
             ui.collapsing("Advanced details", |ui| {
                 self.detail_advanced(ui, &library, game, &key);
@@ -3208,6 +3210,14 @@ impl App {
                 }
             }
             None => {}
+        }
+    }
+
+    /// Shortcut to the Cheats Centre with this game already picked.
+    fn detail_cheats_link(&mut self, ui: &mut egui::Ui, game: &Game) {
+        if ui.button("Open Cheats Centre").clicked() {
+            self.cheats_centre.pick(game.archive.id);
+            self.go(Route::Section(Section::CheatsMods));
         }
     }
 
