@@ -77,6 +77,13 @@ const SANDBOX_WORDS: &[&str] = &["flatpak", "snap", "bwrap", "firejail", "docker
 /// `flatpak run <id>` is Flatpak; a script mentioning another sandbox tool
 /// (or an unreadable file) is Unknown; any other script is a plain wrapper.
 pub fn classify_retroarch_executable(executable: &Path) -> RetroArchSandbox {
+    // The `flatpak` program itself (what a Flatpak RetroArch plain Play
+    // starts): what RetroArch then sees depends on the arguments it is given,
+    // which this function is not told, so it is never taken for a native
+    // RetroArch that shares the host's files.
+    if executable.file_name().is_some_and(|name| name == "flatpak") {
+        return RetroArchSandbox::Unknown;
+    }
     let Ok(file) = fs::File::open(executable) else {
         return RetroArchSandbox::Unknown;
     };
@@ -446,6 +453,13 @@ mod tests {
         let elf = l.temp.path().join("elf");
         fs::write(&elf, b"\x7fELF....").unwrap();
         assert_eq!(classify_retroarch_executable(&elf), RetroArchSandbox::None);
+        // The `flatpak` program itself is never taken for a native RetroArch.
+        let flatpak = l.temp.path().join("flatpak");
+        fs::write(&flatpak, b"\x7fELF....").unwrap();
+        assert_eq!(
+            classify_retroarch_executable(&flatpak),
+            RetroArchSandbox::Unknown
+        );
         assert_eq!(
             classify_retroarch_executable(
                 &l.script("plain", "#!/bin/sh\nexec /opt/ra/retroarch \"$@\"\n")

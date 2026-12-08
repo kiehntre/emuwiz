@@ -51,8 +51,10 @@ pub const VERSION_EVIDENCE_FILE: &str = "atari800_version_evidence.json";
 /// and the isolated config seed) is written for.
 pub const MIN_ATARI800_MAJOR: u64 = 5;
 const MAX_SETUP_BYTES: u64 = 64 * 1024;
-/// Largest ATR envelope [`super::atari800`] accepts, header included.
-const MAX_ATR_BYTES: u64 = 184_320 + 16;
+/// Largest ATR envelope [`super::atari800`] accepts, header included: the
+/// 16-byte header plus its largest floppy (1440 sectors of 256 bytes, a
+/// double-sided double-density disk, 368,656 bytes in all).
+const MAX_ATR_BYTES: u64 = 16 + super::atari800::MAX_ATR_FLOPPY_SECTORS * 256;
 
 /// A ROM the user explicitly assigned to one role.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

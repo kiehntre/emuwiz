@@ -285,6 +285,41 @@ fn a_headerless_dump_in_mesens_database_launches_natively_under_its_stem_as_nes(
 }
 
 #[test]
+fn the_private_session_gives_mesen_the_database_that_accepted_a_headerless_dump() {
+    let data = member(32, 8, 7);
+    let f = fixture("Game (USA).unh", &data);
+    let db = format!(
+        "# MesenNesDB comment line\n{}",
+        db_row(crc_of(&data), 0, 32, 8)
+    );
+    f.write_db(&db);
+    // The stand-in records the database in its own (the session's) folder.
+    fs::write(
+        &f.exe,
+        format!(
+            "#!/bin/sh\ncp \"$XDG_CONFIG_HOME/Mesen2/{MESEN_NES_DB_FILE}\" '{root}/seen-db' 2>/dev/null\nfor last; do :; done\nprintf '%s' \"$last\" > '{root}/given'\nwhile [ ! -e '{root}/release' ]; do sleep 0.02; done\n",
+            root = f.root.display()
+        ),
+    )
+    .unwrap();
+    let mut process = f
+        .launch(&data, MesenNesCatalogueEvidence::default())
+        .expect("a dump Mesen's own database names starts natively");
+    f.given();
+    assert_eq!(
+        fs::read_to_string(f.root.join("seen-db")).ok().as_deref(),
+        Some(db.as_str()),
+        "Mesen in the session loads the database the route was decided on"
+    );
+    assert_eq!(
+        fs::read_to_string(f.profile.join(MESEN_NES_DB_FILE)).unwrap(),
+        db
+    );
+    f.release();
+    wait_for_exit(&mut process);
+}
+
+#[test]
 fn a_verified_dump_gets_the_catalogues_header_when_the_result_hashes_to_the_entry() {
     let data = member(16, 8, 2);
     let f = fixture("Game (USA).unh", &data);

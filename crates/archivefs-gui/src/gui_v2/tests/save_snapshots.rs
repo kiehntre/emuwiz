@@ -254,6 +254,7 @@ fn report_for(path: &Path, emulator_use: EmulatorUseStatus) -> SnapshotReport {
             entries: Vec::new(),
             emulator_use: Some(emulator_use),
             undoable: None,
+            played_since: None,
         },
     );
     report

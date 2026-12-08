@@ -9,7 +9,7 @@ mod archive_inspector;
 mod artwork;
 mod artwork_fallback;
 mod auto_identify;
-mod backend;
+pub(crate) mod backend;
 mod bezel;
 mod bezel_history;
 mod bg_readiness;
@@ -84,6 +84,11 @@ mod mame_collection_health;
 mod mame_reconstruction;
 mod manual_viewer;
 mod media_sets;
+#[cfg(test)]
+pub(crate) use media_sets::{
+    confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
+    remove_as_the_page_does, shown_after_library_load,
+};
 mod media_sets_tool;
 mod media_sources;
 mod memory_cards;
@@ -107,10 +112,12 @@ mod osk;
 mod pad_mouse;
 mod pad_play;
 mod pad_shell;
+mod picture_style;
 #[cfg(target_os = "linux")]
 mod relocation_page;
 mod romm_title;
 mod save_editor;
+mod save_editor_creator;
 mod saved_recheck;
 mod suggest;
 pub(crate) use pad_shell::mark_secret;
@@ -133,6 +140,7 @@ mod rename_scope;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod computer_play;
+mod keep_progress_view;
 mod kept_copies;
 mod play_history_settings;
 mod recently_played;
@@ -582,6 +590,7 @@ pub(super) struct App {
     archive_inspector: archive_inspector::ArchiveInspectorPageState,
     converter: OpticalConversionPageState,
     bezel: bezel::BezelPanelState,
+    picture_style: picture_style::PictureStyleState,
     hackhash: hackhash::HackHashPageState,
     romm_library: romm_library::RommBrowserState,
     romm_library_job: Option<u64>,
@@ -742,6 +751,7 @@ impl App {
             archive_inspector: archive_inspector::ArchiveInspectorPageState::default(),
             converter: OpticalConversionPageState::default(),
             bezel: bezel::BezelPanelState::default(),
+            picture_style: picture_style::PictureStyleState::default(),
             hackhash: hackhash::HackHashPageState::new(),
             romm_library: romm_library::RommBrowserState::default(),
             romm_library_job: None,
@@ -956,6 +966,9 @@ impl App {
             None => self.activity.finish(id, loaded, None),
         }
         self.library = library;
+        // Play asks this library which discs make one game: the launch side
+        // holds no library snapshot of its own until a scan loads one.
+        self.library.publish_launch_media();
         // Checked against what the library said before.
         self.forget_duplicate_results();
         // A move still waiting was judged against that library too.
@@ -2411,6 +2424,7 @@ impl App {
 
     fn poll(&mut self, context: &egui::Context) {
         kept_copies::poll(self);
+        self.reload_after_disc_order_change(context);
         snes9x_settings_notices(
             &mut self.activity,
             archivefs_core::launch::snes9x_saves::take_settings_notices(),
@@ -2674,6 +2688,9 @@ impl App {
                                     self.equivalent_applied(*record)
                                 }
                                 Payload::MediaSetReview(review) => self.media_sets_done(*review),
+                                Payload::DiscOrderChanged(message) => {
+                                    self.disc_order_changed(id, message, context)
+                                }
                                 Payload::DiscLookup(found) => {
                                     if let Some(found) = found {
                                         self.game_detail_facts.finish(*found);
@@ -2878,6 +2895,7 @@ impl App {
                             if self.multi.job == Some(id) {
                                 self.media_sets_failed();
                             }
+                            self.disc_order_failed(id, &error);
                             self.settle_romm_library_load(id, Err(error.clone()));
                             if self
                                 .romm_library

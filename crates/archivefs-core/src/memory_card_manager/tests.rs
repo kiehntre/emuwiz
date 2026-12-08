@@ -716,6 +716,59 @@ fn an_imported_ps2_save_folder_records_its_place_on_the_card_as_the_console_does
 }
 
 #[test]
+fn a_ps2_save_of_the_same_name_is_replaced_only_when_asked_and_others_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = ps2_inventory_fixture();
+    let payload = vec![7u8; 3000];
+    let first = write(
+        &dir,
+        "first.psu",
+        &psu("BESLES-50009GAME", "Old", &[1u8; 3000]),
+    );
+    let newer = write(&dir, "newer.psu", &psu("BESLES-50009GAME", "New", &payload));
+    for (name, bytes) in [("plain.ps2", plain.clone()), ("ecc.ps2", add_ecc(&plain))] {
+        let card = write(&dir, name, &bytes);
+        let with_old = dir.path().join(format!("old-{name}"));
+        import_save_into_copy(&card, &first, &with_old).unwrap();
+        // Without asking, a save of the same name is refused.
+        let refused = dir.path().join(format!("refused-{name}"));
+        assert!(import_save_into_copy(&with_old, &newer, &refused).is_err());
+        assert!(!refused.exists());
+        let replaced = dir.path().join(format!("new-{name}"));
+        let import = import_save_into_copy_replacing(&with_old, &newer, &replaced).unwrap();
+        assert_eq!(import.save_name, "BESLES-50009GAME");
+        let report = read_card(&replaced).unwrap();
+        assert_eq!(
+            report.health,
+            CardHealth::Healthy,
+            "{name}: {:?}",
+            report.notes
+        );
+        assert_eq!(report.saves.len(), 2);
+        assert_eq!(
+            report.save("BESLES-50009GAME").unwrap().title.as_deref(),
+            Some("New")
+        );
+        let (_, before) = read_card_with_fingerprints(&with_old).unwrap();
+        let (_, after) = read_card_with_fingerprints(&replaced).unwrap();
+        assert_eq!(
+            after.get("BASLUS-00001TEST"),
+            before.get("BASLUS-00001TEST")
+        );
+        assert_ne!(
+            after.get("BESLES-50009GAME"),
+            before.get("BESLES-50009GAME")
+        );
+    }
+    let ps1 = write(&dir, "ps1.mcr", &ps1_card(&[]));
+    let out = dir.path().join("ps1-out.mcr");
+    assert!(matches!(
+        import_save_into_copy_replacing(&ps1, &newer, &out),
+        Err(CardError::Unsupported(_))
+    ));
+}
+
+#[test]
 fn ps2_import_also_reads_emuwiz_older_psu_layout_and_refuses_other_formats() {
     let dir = tempfile::tempdir().unwrap();
     let card = write(&dir, "card.ps2", &ps2_inventory_fixture());

@@ -661,7 +661,15 @@ pub(super) fn bezel_identity(
 ) -> Result<super::RetroArchBezelLaunch, String> {
     let filesystem = HostReadOnlyFilesystem;
     let environment = DiscoveryEnvironment::from_process_environment();
-    let command = preflight_retroarch_launch(request, &filesystem, &environment).map_err(|e| {
+    // The plain Play check: it accepts a Flatpak RetroArch, whose bezel is
+    // planned from the same launch Play starts. Nothing is started here.
+    let command = archivefs_core::launch::execution::preflight_retroarch_launch_with_playlist(
+        request,
+        &filesystem,
+        &environment,
+        None,
+    )
+    .map_err(|e| {
         symlinked_settings_explanation(request, &filesystem, &environment)
             .unwrap_or_else(|| preflight_message(e))
     })?;
@@ -681,13 +689,20 @@ pub(super) fn bezel_identity(
     if profile.config_file.path.lossy {
         return Err("RetroArch's settings path is not valid UTF-8".into());
     }
-    let overlays = profile
-        .paths
-        .iter()
-        .find(|path| path.purpose == PathPurpose::Overlays)
-        .and_then(|path| path.resolved_path.as_ref())
-        .filter(|path| !path.lossy)
-        .ok_or("EmuWiz can't tell which overlay folder the RetroArch settings this game launches with use, so the bezel has nowhere safe to go.")?;
+    let overlays = if profile.profile_kind == ProfileKind::Flatpak {
+        archivefs_core::patch_manager::flatpak_overlay_root(profile).map_err(|reason| {
+            format!("A bezel can't be added for this Flatpak RetroArch: {reason}.")
+        })?
+    } else {
+        profile
+            .paths
+            .iter()
+            .find(|path| path.purpose == PathPurpose::Overlays)
+            .and_then(|path| path.resolved_path.as_ref())
+            .filter(|path| !path.lossy)
+            .map(|path| PathBuf::from(&path.display))
+            .ok_or("EmuWiz can't tell which overlay folder the RetroArch settings this game launches with use, so the bezel has nowhere safe to go.")?
+    };
     probed.ensure_unchanged().map_err(|e| e.explanation())?;
     Ok(super::RetroArchBezelLaunch {
         identity: archivefs_core::bezel_apply::RetroArchContentIdentity {
@@ -696,7 +711,7 @@ pub(super) fn bezel_identity(
             home: environment.home.as_ref().map(PathBuf::from),
         },
         config: PathBuf::from(&profile.config_file.path.display),
-        overlays: PathBuf::from(&overlays.display),
+        overlays,
     })
 }
 

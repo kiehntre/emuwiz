@@ -83,6 +83,7 @@ fn retroarch_environment_with_cores(cores: Vec<CoreFinding>) -> RetroArchEnviron
             evidence: Evidence {
                 executables: Vec::new(),
                 flatpak_metadata_found: false,
+                flatpak_program: None,
                 config_directory_found: true,
                 config_file_found: false,
             },

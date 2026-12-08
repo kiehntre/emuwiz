@@ -7233,6 +7233,7 @@ mod tests {
                     "/usr/bin/retroarch",
                 ))],
                 flatpak_metadata_found: false,
+                flatpak_program: None,
                 config_directory_found: true,
                 config_file_found: true,
             },

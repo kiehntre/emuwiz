@@ -219,7 +219,7 @@ fn every_emulator_that_may_hold_a_card_refuses_restore_and_undo() {
     for emulator in [
         "pcsx2",
         "duckstation",
-        "retroarch",
+        "retroarch playstation",
         "rpcs3",
         "other playstation",
     ] {
@@ -249,7 +249,7 @@ fn every_emulator_that_may_hold_a_card_refuses_restore_and_undo() {
         undo_with(
             &done.journal,
             &Guard::default(),
-            &Only("retroarch", EmulatorQuiescence::Running),
+            &Only("retroarch playstation", EmulatorQuiescence::Running),
         ),
         "RetroArch is running",
     );
@@ -772,7 +772,7 @@ fn every_emulator_refuses_a_missing_card_and_its_undo() {
     for emulator in [
         "pcsx2",
         "duckstation",
-        "retroarch",
+        "retroarch playstation",
         "rpcs3",
         "other playstation",
     ] {
@@ -1462,9 +1462,9 @@ fn refused_repairs_leave_no_stray_backups_and_an_applied_one_keeps_its_copy() {
                 &shown,
                 &world.places,
                 &Guard::default(),
-                &Only("retroarch", EmulatorQuiescence::Running),
+                &Only("duckstation", EmulatorQuiescence::Running),
             ),
-            "RetroArch is running",
+            "DuckStation is running",
         );
         let removed =
             discard_unused_repair(&repaired, &world.places.backups, &world.places.journals);
@@ -1489,6 +1489,46 @@ fn refused_repairs_leave_no_stray_backups_and_an_applied_one_keeps_its_copy() {
     let repaired = repaired_backup(&world.card, SAVE, &world.places.backups).unwrap();
     let shown = preview(&repaired.record_file(), None, &Guard::default()).unwrap();
     world.restore(&shown).unwrap();
+    assert!(
+        !discard_unused_repair(&repaired, &world.places.backups, &world.places.journals).unwrap()
+    );
+    assert!(repaired.backup_file.exists() && repaired.record_file().exists());
+}
+
+/// A journal names the repaired copy even when the path has a quote, a
+/// backslash or a newline in it (JSON escapes them, so a byte search for the
+/// raw path misses it), and a journal that cannot be read as JSON leaves the
+/// copy where it is: neither can be shown not to name it.
+#[test]
+fn a_journal_naming_an_oddly_named_repair_or_unreadable_keeps_the_copy() {
+    const SAVE: &str = "BESLES-50009GAME";
+    let faulty = ps2_card_with_misplaced_records(SAVE);
+    let world = World::new(faulty.clone(), faulty);
+    let repaired = repaired_backup(&world.card, SAVE, &world.places.backups).unwrap();
+    fs::create_dir_all(&world.places.journals).unwrap();
+
+    let odd = world
+        .places
+        .backups
+        .join("odd-repaired-\"quote\\back\nline.mcd");
+    fs::copy(&repaired.backup_file, &odd).unwrap();
+    let odd_backup = CardBackup {
+        backup_file: odd.clone(),
+        ..repaired.clone()
+    };
+    let journal = world.places.journals.join("names-the-odd-copy.json");
+    fs::write(
+        &journal,
+        serde_json::to_vec(&serde_json::json!({ "steps": [{ "from": odd }] })).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !discard_unused_repair(&odd_backup, &world.places.backups, &world.places.journals).unwrap()
+    );
+    assert!(odd.exists());
+    fs::remove_file(&journal).unwrap();
+
+    fs::write(world.places.journals.join("broken.json"), b"{ not json").unwrap();
     assert!(
         !discard_unused_repair(&repaired, &world.places.backups, &world.places.journals).unwrap()
     );
