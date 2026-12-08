@@ -21,8 +21,12 @@ runs:
         f="sccache-$v-x86_64-unknown-linux-musl.tar.gz"
         u="https://github.com/mozilla/sccache/releases/download/$v"
         d="$(mktemp -d)"
-        curl -fsSL -o "$d/$f" "$u/$f"
-        curl -fsSL -o "$d/$f.sha256" "$u/$f.sha256"
+        trap 'rm -rf "$d"' EXIT
+        if ! curl --retry 3 --retry-all-errors --retry-delay 2 --retry-max-time 30 -fsSL -o "$d/$f" "$u/$f" \
+          || ! curl --retry 3 --retry-all-errors --retry-delay 2 --retry-max-time 30 -fsSL -o "$d/$f.sha256" "$u/$f.sha256"; then
+          echo "::warning::Could not download sccache; continuing without the compiler cache."
+          exit 0
+        fi
         [ "$(awk '{print $1}' "$d/$f.sha256")" = "$(sha256sum "$d/$f" | awk '{print $1}')" ] \
           || { echo "sccache checksum mismatch" >&2; exit 1; }
         tar -xzf "$d/$f" -C "$d"
