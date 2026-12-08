@@ -132,7 +132,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "What changed, with a direct link to each new feature.",
         group: NavGroup::Home,
         icon: NavIcon::Bell,
-        target: || NavTarget::Pending("The What's New page arrives with this redesign."),
+        target: route!(Route::Tool(ToolPage::WhatsNew)),
     },
     NavEntry {
         id: "recently-played",

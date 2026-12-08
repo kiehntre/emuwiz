@@ -10,7 +10,7 @@ use eframe::egui::{self, RichText};
 
 use super::routes::{Route, Section, ToolPage};
 use super::simple_shell::palette;
-use crate::ui::theme::blue;
+use crate::ui::components::{ActionStyle, action_button, card};
 
 /// One new feature: what it is in a plain sentence, and where it opens.
 pub(super) struct Card {
@@ -113,29 +113,28 @@ pub(super) fn columns(available: f32) -> usize {
 /// The card on Home that leads to the page. True when its button is pressed.
 pub(super) fn home_card(ui: &mut egui::Ui) -> bool {
     let mut open = false;
-    egui::Frame::new()
-        .fill(blue::CARD_SURFACE_TOP)
-        .stroke(egui::Stroke::new(1.5_f32, palette::ACCENT))
-        .corner_radius(14)
-        .inner_margin(egui::Margin::same(18))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("New in this build").size(22.0).strong());
-                    ui.label(
-                        RichText::new(format!(
-                            "{} new things to try, from your own save editor to built-in emulators.",
-                            cards().len()
-                        ))
-                        .size(16.0),
-                    );
-                });
-                let button = egui::Button::new(RichText::new("See what's new").size(18.0))
-                    .min_size(egui::vec2(200.0, 42.0));
-                open = ui.add(button).clicked();
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("New in this build").size(22.0).strong());
+                ui.label(
+                    RichText::new(format!(
+                        "{} new things to try, from your own save editor to built-in emulators.",
+                        cards().len()
+                    ))
+                    .size(16.0),
+                );
             });
+            open = action_button(
+                ui,
+                RichText::new("See what's new").size(18.0),
+                ActionStyle::Primary,
+                true,
+            )
+            .clicked();
         });
+    });
     ui.add_space(14.0);
     open
 }
@@ -158,26 +157,26 @@ pub(super) fn show(ui: &mut egui::Ui) -> Option<Route> {
     for row in cards.chunks(count) {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = spacing;
-            for card in row {
+            for item in row {
                 ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
-                    egui::Frame::new()
-                        .fill(blue::CARD_SURFACE_TOP)
-                        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_SUBTLE))
-                        .corner_radius(14)
-                        .inner_margin(egui::Margin::same(18))
-                        .show(ui, |ui| {
-                            ui.set_width(width - 38.0);
-                            ui.set_min_height(150.0);
-                            ui.label(RichText::new(card.title).size(21.0).strong());
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(card.line).size(16.0));
-                            ui.add_space(10.0);
-                            let button = egui::Button::new(RichText::new(card.button).size(17.0))
-                                .min_size(egui::vec2(220.0, 38.0));
-                            if ui.add(button).clicked() {
-                                open = Some(card.route.clone());
-                            }
-                        });
+                    card(ui, |ui| {
+                        ui.set_width(width - 30.0);
+                        ui.set_min_height(150.0);
+                        ui.label(RichText::new(item.title).size(21.0).strong());
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(item.line).size(16.0));
+                        ui.add_space(10.0);
+                        if action_button(
+                            ui,
+                            RichText::new(item.button).size(17.0),
+                            ActionStyle::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            open = Some(item.route.clone());
+                        }
+                    });
                 });
             }
         });
@@ -194,14 +193,14 @@ mod tests {
     fn every_card_is_plain_and_distinct() {
         let cards = cards();
         for card in &cards {
-            assert!(!card.title.is_empty() && !card.button.is_empty());
-            assert!(card.line.ends_with('.'), "{}: one sentence", card.title);
-            assert!(card.line.len() <= 170, "{}: keep it short", card.title);
+            assert!(!item.title.is_empty() && !item.button.is_empty());
+            assert!(item.line.ends_with('.'), "{}: one sentence", item.title);
+            assert!(item.line.len() <= 170, "{}: keep it short", item.title);
             for jargon in ["CHD", "SHA", "journal", "schema", "hash", "PR #"] {
                 assert!(
-                    !card.line.contains(jargon) && !card.title.contains(jargon),
+                    !item.line.contains(jargon) && !item.title.contains(jargon),
                     "{}: plain words only",
-                    card.title
+                    item.title
                 );
             }
         }
