@@ -742,6 +742,7 @@ impl App {
                         Route::GameCheck(id) => self.game_dat_check(ui, id),
                         Route::LibraryFiles => self.library_files_page(ui),
                         Route::FolderSystems => self.folder_systems_page(ui),
+                        Route::LibraryFolders => self.library_folders_page(ui),
                         Route::Tool(tool) => self.tool_page(ui, tool),
                         Route::Section(Section::Duplicates) => self.duplicates(ui),
                         Route::Section(Section::Storage) => self.storage_page(ui),
@@ -894,6 +895,7 @@ impl App {
             Route::PlatformCheck(_) | Route::GameCheck(_) | Route::FolderSystems => {
                 GuidancePage::CheckGames
             }
+            Route::LibraryFolders => GuidancePage::Sources,
             Route::LibraryFiles => GuidancePage::ProblemsRepair,
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
             Route::Section(Section::Firmware) => GuidancePage::BiosFirmware,

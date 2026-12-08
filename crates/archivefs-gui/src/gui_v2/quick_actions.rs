@@ -5,7 +5,7 @@
 use eframe::egui;
 
 use super::nav_groups::{self, NavIcon};
-use super::routes::{Route, Section};
+use super::routes::Route;
 use super::simple_shell::palette;
 
 /// Minimum width of one button; the grid fits as many columns as the page
@@ -45,6 +45,11 @@ pub(super) const QUICK_ACTIONS: [QuickAction; 10] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum QuickTarget {
     Route(Route),
+    /// One click: scan every configured game folder (progress and Cancel in
+    /// Activity, results on the game-folders page).
+    Rescan,
+    /// Pick a folder; it is added as a game folder and scanned.
+    AddFolder,
     /// Shown disabled with the reason as its tooltip.
     Pending(&'static str),
 }
@@ -116,11 +121,9 @@ impl QuickAction {
             }
         }
         match self {
-            // Until the one-click scan and folder picker are wired, these
-            // open the existing game-folders page.
-            Self::RescanLibrary | Self::AddFolder | Self::ManageFolders => {
-                QuickTarget::Route(Route::Section(Section::Sources))
-            }
+            Self::RescanLibrary => QuickTarget::Rescan,
+            Self::AddFolder => QuickTarget::AddFolder,
+            Self::ManageFolders => QuickTarget::Route(Route::LibraryFolders),
             _ => QuickTarget::Pending(
                 "Adding single game files is coming soon: it needs a way to import one file safely.",
             ),
@@ -129,7 +132,7 @@ impl QuickAction {
 }
 
 /// Draws the panel and returns the route the person chose.
-pub(super) fn quick_action_panel(ui: &mut egui::Ui) -> Option<Route> {
+pub(super) fn quick_action_panel(ui: &mut egui::Ui) -> Option<QuickTarget> {
     let mut chosen = None;
     ui.label(
         egui::RichText::new("Quick actions")
@@ -155,9 +158,9 @@ pub(super) fn quick_action_panel(ui: &mut egui::Ui) -> Option<Route> {
     chosen
 }
 
-fn quick_button(ui: &mut egui::Ui, action: QuickAction, width: f32) -> Option<Route> {
+fn quick_button(ui: &mut egui::Ui, action: QuickAction, width: f32) -> Option<QuickTarget> {
     let target = action.target();
-    let enabled = matches!(target, QuickTarget::Route(_));
+    let enabled = !matches!(target, QuickTarget::Pending(_));
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(width, BUTTON_HEIGHT),
         if enabled {
@@ -236,7 +239,8 @@ fn quick_button(ui: &mut egui::Ui, action: QuickAction, width: f32) -> Option<Ro
         response.on_hover_text(*reason);
     }
     match target {
-        QuickTarget::Route(route) if clicked => Some(route),
+        QuickTarget::Pending(_) => None,
+        target if clicked => Some(target),
         _ => None,
     }
 }
@@ -244,6 +248,20 @@ fn quick_button(ui: &mut egui::Ui, action: QuickAction, width: f32) -> Option<Ro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_folder_buttons_start_the_work_or_open_the_game_folders_page() {
+        assert_eq!(QuickAction::RescanLibrary.target(), QuickTarget::Rescan);
+        assert_eq!(QuickAction::AddFolder.target(), QuickTarget::AddFolder);
+        assert_eq!(
+            QuickAction::ManageFolders.target(),
+            QuickTarget::Route(Route::LibraryFolders)
+        );
+        assert!(matches!(
+            QuickAction::AddFiles.target(),
+            QuickTarget::Pending(_)
+        ));
+    }
 
     #[test]
     fn shortcuts_open_the_same_page_as_their_sidebar_entry() {

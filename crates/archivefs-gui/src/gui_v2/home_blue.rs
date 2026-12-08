@@ -234,8 +234,8 @@ impl App {
                 .color(palette::SECONDARY_TEXT),
         );
         ui.add_space(if compact { 8.0 } else { 14.0 });
-        if let Some(route) = super::quick_actions::quick_action_panel(ui) {
-            self.go(route);
+        if let Some(target) = super::quick_actions::quick_action_panel(ui) {
+            self.quick_target(target);
         }
         ui.add_space(if compact { 8.0 } else { 14.0 });
         self.folder_check_cards(ui);
