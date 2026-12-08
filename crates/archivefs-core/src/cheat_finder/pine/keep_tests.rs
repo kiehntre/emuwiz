@@ -707,7 +707,12 @@ fn a_session_card_that_cannot_be_read_in_full_is_not_reported_as_nothing_changed
     // "nothing changed", readable or not.
     fs::copy(&rig.progress.original, &rig.progress.session_file).unwrap();
     let said = keep_progress(&rig.progress, &baseline, &rig.keeping(&CLOSED, 1_001)).unwrap();
-    assert!(said.contains("nothing was kept"), "{said}");
+    // The message does not echo `said`: CodeQL (rust/cleartext-logging) treats
+    // a panic message built from the keeper's text as a log sink.
+    assert!(
+        said.contains("nothing was kept"),
+        "an unchanged session card is reported as nothing kept"
+    );
 }
 
 /// The merge is bound to the card version the conflict check read: another
