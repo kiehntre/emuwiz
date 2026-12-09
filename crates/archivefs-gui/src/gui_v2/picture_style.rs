@@ -350,6 +350,42 @@ pub(super) fn applies_to_platform(platform: &str) -> bool {
     platform.to_ascii_lowercase().contains("amiga")
 }
 
+/// Classic 2D systems played in RetroArch, where its shaders give the
+/// styles (sharp pixels, CRT, scanlines, smoothing) a real effect.
+pub(super) fn is_retroarch_style_system(platform: &str) -> bool {
+    let name: String = platform
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    const EXACT: &[&str] = &["nes", "snes", "gb", "gbc", "gba"];
+    const CONTAINS: &[&str] = &[
+        "nintendoentertainmentsystem",
+        "famicom",
+        "supernintendo",
+        "gameboy",
+        "megadrive",
+        "genesis",
+        "mastersystem",
+        "gamegear",
+        "pcengine",
+        "turbografx",
+        "atari2600",
+        "zxspectrum",
+    ];
+    EXACT.contains(&name.as_str()) || CONTAINS.iter().any(|word| name.contains(word))
+}
+
+/// Whether to offer the picture-style panel for this game: Amiga as before,
+/// and the classic systems above only when the game really plays in
+/// RetroArch (a standalone emulator has no styles yet, and the panel must
+/// not talk about FS-UAE for a SNES game).
+pub(super) fn offered_for(platform: &str, target: Option<&DisplayTarget>) -> bool {
+    applies_to_platform(platform)
+        || (is_retroarch_style_system(platform)
+            && target.is_some_and(|t| t.retroarch_profile.is_some()))
+}
+
 /// Draws the picture-style panel for one game.
 pub(super) fn show(
     ui: &mut egui::Ui,
@@ -647,6 +683,54 @@ mod tests {
         assert!(applies_to_platform("Amiga"));
         assert!(applies_to_platform("Commodore Amiga CD32"));
         assert!(!applies_to_platform("Atari ST"));
+    }
+
+    #[test]
+    fn the_classic_systems_in_the_library_are_recognised_by_their_real_names() {
+        for name in [
+            "SNES",
+            "NES",
+            "Game Boy",
+            "Game Boy Color",
+            "Game Boy Advance",
+            "MegaDrive",
+            "MasterSystem",
+            "GameGear",
+            "PC Engine",
+            "ZX Spectrum",
+            "Atari2600",
+        ] {
+            assert!(is_retroarch_style_system(name), "{name}");
+        }
+        for name in [
+            "Arcade",
+            "PSX",
+            "N64",
+            "Nintendo DS",
+            "Amiga",
+            "Sharp X68000",
+        ] {
+            assert!(!is_retroarch_style_system(name), "{name}");
+        }
+    }
+
+    fn target(profile: Option<ProfileRef>) -> DisplayTarget {
+        DisplayTarget {
+            platform_id: "SNES".into(),
+            game_key: None,
+            adapter_id: "x".into(),
+            profile_id: None,
+            retroarch_profile: profile,
+        }
+    }
+
+    #[test]
+    fn a_snes_game_gets_the_panel_only_when_it_plays_in_retroarch() {
+        assert!(!offered_for("SNES", None));
+        assert!(!offered_for("SNES", Some(&target(None))));
+        assert!(offered_for("Amiga", None));
+        assert!(!offered_for("Arcade", None));
+        assert!(!offered_for("Nintendo DS", Some(&target(None))));
     }
 
     #[test]

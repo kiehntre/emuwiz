@@ -2214,11 +2214,20 @@ impl App {
                                     }
                                 });
                             }
-                            if super::picture_style::applies_to_platform(&game.platform) {
-                                ui.add_space(theme::SPACE_SM);
-                                let target = self.native_workflows.as_ref().and_then(|w| {
-                                    w.display_target(id, &game.archive.absolute_path)
+                            let style_target =
+                                (super::picture_style::applies_to_platform(&game.platform)
+                                    || super::picture_style::is_retroarch_style_system(
+                                        &game.platform,
+                                    ))
+                                .then(|| {
+                                    self.native_workflows.as_ref().and_then(|w| {
+                                        w.display_target(id, &game.archive.absolute_path)
+                                    })
                                 });
+                            if let Some(target) = style_target.filter(|target| {
+                                super::picture_style::offered_for(&game.platform, target.as_ref())
+                            }) {
+                                ui.add_space(theme::SPACE_SM);
                                 egui::CollapsingHeader::new("Picture style")
                                     .id_salt(("v2_picture_style", id))
                                     .default_open(false)
