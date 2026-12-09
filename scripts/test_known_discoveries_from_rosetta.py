@@ -42,7 +42,11 @@ CATALOGUE = """| Exp | System | Game | Revision | Status | Headline | Open leads
 PUBLISHED = {"version": 1, "entries": [
     {"system": "Atari - Jaguar", "game": "G", "title": "T", "status": "published_untested",
      "native": {"format": "retroarch_cht", "code": "1:2"}, "category": "level_select"},
-    {"system": "Atari - Jaguar", "game": "G2", "title": "T2", "status": "emulator_tested"}]}
+    {"system": "Atari - Jaguar", "game": "G2", "title": "T2", "status": "emulator_tested"},
+    {"system": "Nintendo - Nintendo 64", "game": "N", "title": "Stage select", "status": "documented_not_verified",
+     "activation": "At the opening.", "native": {"format": "button_sequence", "code": "Up, Down"},
+     "source": {"name": "Site", "url": "https://x.example/"}, "applies_to_files": ["N (U).z64"]},
+    {"system": "Nintendo - Nintendo 64", "game": "N", "title": "Lead", "status": "unresolved"}]}
 
 
 class Convert(unittest.TestCase):
@@ -72,7 +76,13 @@ class Convert(unittest.TestCase):
         buttons = by(kind="button_sequence")
         self.assertEqual({e["tier"] for e in buttons}, {"verified", "research_note"})  # tested vs idea
         self.assertTrue(any("Up Up Down" in e["text"] for e in buttons))
-        self.assertEqual(len(by(tier="known_untested")), 1)  # only the untested published entry
+        self.assertEqual(len(by(tier="known_untested")), 1)  # emulator_tested is not an unknown-status leak
+        n64 = by(game="N")
+        self.assertEqual({e["tier"] for e in n64}, {"research_note", "lead"})
+        seq = [e for e in n64 if e["tier"] == "research_note"][0]
+        self.assertIn("Up, Down", seq["text"])  # a button sequence is readable text
+        self.assertNotIn("native", seq)  # never an executable code
+        self.assertEqual(seq["file_name"], "N (U).z64")
         tiers = {e["game"]: e["tier"] for e in by(kind="note")}
         self.assertEqual(tiers["Parked Game"], "lead")
         self.assertEqual(tiers["Test Game"], "research_note")
