@@ -97,6 +97,10 @@ fn app_at(context: &egui::Context, settings: &std::path::Path, view: ViewPrefere
     app.library = Arc::new(library());
     app.loaded = true;
     app.router.current = Route::BrowsePlay;
+    // These tests are about the View choices themselves: a window this size
+    // keeps them under the collapsed filters panel, so open it (the panel's own
+    // behaviour is tested in blue_home_library).
+    app.browse_play.filters_open = true;
     app.one_per_game.settings = Some(Ok(settings.to_path_buf()));
     install(&mut app, view);
     app

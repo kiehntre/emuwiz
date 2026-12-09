@@ -43,6 +43,20 @@ pub(super) const SELECT_FOR_ARTWORK_NAME: &str = "Select for artwork (up to 25 g
 /// Shown while the artwork picker is open, so its purpose never depends on hover.
 /// Below this height the page keeps its rows for the games.
 const SHORT_WINDOW: f32 = 640.0;
+/// Below this height the view choices (All Games, One per Game, Options,
+/// Counts by system) are one "View" menu instead of a row of buttons, so the
+/// cover grid keeps the screen at large scale (1080p at 150% is 720 points).
+const VIEW_MENU_BELOW: f32 = 800.0;
+/// Below this height the collections, systems and view controls sit under one
+/// collapsed panel, so the first row of covers is on screen without scrolling
+/// (1080p at 150% is 720 points, at 200% 540, a 1440x900 screen leaves less than 900; a 941-point desktop window keeps
+/// every control in view).
+pub(super) const LIBRARY_COMPACT_BELOW: f32 = 920.0;
+
+/// Whether the Library is laid out compactly for this window.
+pub(super) fn library_compact(context: &egui::Context) -> bool {
+    context.content_rect().height() < LIBRARY_COMPACT_BELOW
+}
 pub(super) const ARTWORK_PICKER_PURPOSE: &str = "Artwork selection: pick up to 25 games, then \
      Enrich metadata looks up their artwork and details on ScreenScraper. Separate from \
      Selected games.";
@@ -85,11 +99,11 @@ pub(super) fn artwork_label_for(
 const PLATFORM_ICON_SIZE: f32 = 22.0;
 /// Largest systems shown as chips; the rest live in the dropdown.
 const TOP_SYSTEMS: usize = 7;
-const CARD_WIDTH: f32 = 176.0;
-const CARD_MAX_WIDTH: f32 = 230.0;
+const CARD_WIDTH: f32 = 220.0;
+const CARD_MAX_WIDTH: f32 = 300.0;
 const CARD_PAD: f32 = 8.0;
-const COVER_HEIGHT: f32 = 150.0;
-const CARD_HEIGHT: f32 = 246.0;
+const COVER_HEIGHT: f32 = 196.0;
+const CARD_HEIGHT: f32 = 292.0;
 const LIST_ROW_HEIGHT: f32 = 84.0;
 const LIST_COVER_SIZE: egui::Vec2 = egui::vec2(52.0, 68.0);
 const SELECTED_COVER_SIZE: egui::Vec2 = egui::vec2(150.0, 196.0);
@@ -188,6 +202,8 @@ pub(super) struct BrowsePlayState {
     cover_note: Option<String>,
     /// The selected game and when it was first shown, for the settle delay.
     settling: Option<(i64, f64)>,
+    /// The compact layout's "Collections, systems and view" panel is open.
+    pub(super) filters_open: bool,
     /// Games whose readiness check has finished positive. Filled only by the
     /// selection check; the Ready view never plans launches in bulk.
     pub(super) readiness: ReadinessCache,
@@ -487,20 +503,28 @@ impl App {
         let page_width = ui.available_width() - theme::SPACE_MD;
 
         let sort_in_toolbar = self.browse_play_toolbar(ui);
-        self.browse_play_scope_bar(ui);
-        // A short window has no room for another row: the same choices are in a
-        // menu beside the systems.
-        let short = ui.ctx().screen_rect().height() < SHORT_WINDOW;
-        if !short {
-            self.one_per_game_bar(ui);
-            self.missing_games_bar(ui, &library);
+        let short = ui.ctx().screen_rect().height() < VIEW_MENU_BELOW;
+        if library_compact(ui.ctx()) {
+            self.batch_selection
+                .retain(|id| library.by_id.contains_key(&id));
+            self.browse_play_batch_controls(ui, &library);
+            self.library_filters_panel(ui, &library, sort_in_toolbar, short);
+        } else {
+            self.collection_message(ui);
+            self.collection_journal_note(ui);
+            self.browse_play_scope_bar(ui, !short);
+            // A short window has no room for another row: the same choices are in a
+            // menu beside the systems.
+            if !short {
+                self.missing_games_bar(ui, &library);
+            }
+            self.edition_notices_bar(ui);
+            self.batch_selection
+                .retain(|id| library.by_id.contains_key(&id));
+            self.browse_play_batch_controls(ui, &library);
+            ui.add_space(theme::SPACE_XS);
+            self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
         }
-        self.edition_notices_bar(ui);
-        self.batch_selection
-            .retain(|id| library.by_id.contains_key(&id));
-        self.browse_play_batch_controls(ui, &library);
-        ui.add_space(theme::SPACE_XS);
-        self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
         let indices = self.browse_play_indices();
         let indices = self.one_per_game_rows(ui.ctx(), indices);
         self.library_selection_shortcuts(ui.ctx(), &indices);
@@ -556,6 +580,66 @@ impl App {
         self.surprise_me_window(ui.ctx());
         self.edition_counts_window(ui.ctx());
         self.systems_review_window(ui.ctx());
+    }
+
+    /// The compact layout: collections, systems and the view choices under one
+    /// panel (closed until asked for), headed by what is currently chosen, so
+    /// the search and readiness row and the covers keep the screen.
+    fn library_filters_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        library: &super::library::Library,
+        sort_in_toolbar: bool,
+        short: bool,
+    ) {
+        let mut chosen = Vec::new();
+        if !self.filter.platform.is_empty() {
+            chosen.push(self.filter.platform.clone());
+        }
+        if self.collections.scoped().is_some() {
+            chosen.push("collection".to_string());
+        }
+        let title = if chosen.is_empty() {
+            "Collections, systems and view".to_string()
+        } else {
+            format!("Collections, systems and view · {}", chosen.join(" · "))
+        };
+        // Errors, the retry offer and the paused note stay in view whether or
+        // not the panel is open.
+        self.collection_message(ui);
+        self.collection_journal_note(ui);
+        // A collection being worked in keeps the panel open: its sort, rename
+        // and delete controls are what the player is using.
+        let working_in_collection = self
+            .collections
+            .scoped()
+            .is_some_and(|view| !view.favourites);
+        let open = self.browse_play.filters_open || working_in_collection;
+        ui.horizontal(|ui| {
+            let arrow = if open { "▾" } else { "▸" };
+            let header = ui.add(
+                egui::Button::new(
+                    RichText::new(format!("{arrow} {title}"))
+                        .size(20.0)
+                        .strong(),
+                )
+                .frame(false),
+            );
+            if header.clicked() && !working_in_collection {
+                self.browse_play.filters_open = !open;
+            }
+            // Surprise me is a headline action: it keeps its place.
+            self.browse_play_surprise_button(ui);
+        });
+        if open {
+            self.browse_play_scope_bar(ui, !short);
+            if !short {
+                self.missing_games_bar(ui, library);
+            }
+            self.edition_notices_bar(ui);
+            ui.add_space(theme::SPACE_XS);
+            self.browse_play_systems(ui, library, !sort_in_toolbar, short);
+        }
     }
 
     /// The view choices as one button, for a short window.
@@ -1350,7 +1434,9 @@ impl App {
                 self.view_menu(ui);
             }
             self.browse_play_verify_button(ui);
-            self.browse_play_surprise_button(ui);
+            if !library_compact(ui.ctx()) {
+                self.browse_play_surprise_button(ui);
+            }
             if with_sort {
                 self.browse_play_sort_control(ui);
             }
@@ -1435,6 +1521,9 @@ impl App {
             egui::StrokeKind::Inside,
         );
         theme::paint_focus_ring(ui, &response, rect, 16.0);
+        if let Some(platform) = icon_for {
+            self.rename_platform_menu(&response, platform);
+        }
         let mut x = rect.left() + 12.0;
         if let Some(platform) = icon_for {
             let icon_rect = egui::Rect::from_min_size(
@@ -1923,6 +2012,7 @@ impl App {
             let response = response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.game_hover(game));
+            self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
                     "☑"
@@ -2046,6 +2136,7 @@ impl App {
             let response = response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.game_hover(game));
+            self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
                     "☑"

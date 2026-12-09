@@ -18,6 +18,7 @@ mod browse_play;
 mod card_restore;
 mod cheat_extras_page;
 mod cheat_finder_page;
+mod cheats_centre;
 pub(crate) mod classic_trainers;
 mod collection_reconcile;
 mod collections;
@@ -35,6 +36,7 @@ mod duplicate_undo;
 mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
+mod emulator_centre;
 mod environment;
 mod equivalent_duplicates;
 mod folder_check;
@@ -49,6 +51,7 @@ mod game_rename;
 mod game_verification_guidance;
 #[cfg(test)]
 mod glyph_coverage_tests;
+mod graphics_page;
 mod guidance;
 mod hackhash;
 mod hasheous_check;
@@ -66,6 +69,7 @@ mod history_view;
 mod home_blue;
 mod homebrew_browser;
 mod host_diagnostics;
+mod identify_games_page;
 mod identity_review;
 mod identity_review_page;
 mod imagery;
@@ -75,6 +79,7 @@ pub(crate) mod launch_readiness_summary;
 mod legacy;
 pub(crate) mod library;
 mod library_failure;
+mod library_folders_page;
 mod library_reconciliation;
 mod library_repair;
 mod library_selection;
@@ -129,6 +134,7 @@ mod pages;
 mod patch_composition;
 mod patch_package_preview;
 mod platform_aliases_page;
+mod played_page;
 mod problem_actions;
 mod problems;
 mod profile_settings_preview;
@@ -137,6 +143,7 @@ mod psp_iso_analyser;
 mod quarantine_confirm;
 mod quarantine_outcome;
 mod r2_rename;
+mod rename_games;
 mod rename_scope;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
@@ -145,7 +152,10 @@ mod computer_play;
 mod installed_game_guard_tests;
 mod keep_progress_view;
 mod kept_copies;
+mod mods_patches;
+mod nav_groups;
 mod play_history_settings;
+mod quick_actions;
 mod recently_played;
 mod recording_integrity;
 #[cfg(test)]
@@ -153,6 +163,7 @@ mod retroarch_journey_tests;
 mod romm_library;
 mod routes;
 mod saturn_manifest;
+mod save_centre_rows;
 mod save_compatibility;
 mod save_continuity_page;
 mod save_manager;
@@ -198,6 +209,7 @@ mod verify_journey_tests;
 pub(crate) mod vice_evidence;
 mod view_history_page;
 mod visual_pages;
+mod whats_new;
 mod whdload_option_preview;
 mod wiiu_disc;
 mod zip_loose_duplicates;
@@ -481,6 +493,7 @@ pub(super) struct App {
     browse_play: browse_play::BrowsePlayState,
     /// Ctrl/Shift multi-select over the Library list (read-only bulk actions).
     library_selection: library_selection::LibrarySelection,
+    rename_games: rename_games::RenameGamesUi,
     batch_selection: multi_selection::MultiSelection,
     batch_state: crate::screenscraper_batch_enrichment_page::ScreenScraperBatchState,
     batch_open: bool,
@@ -577,7 +590,10 @@ pub(super) struct App {
     native_workflows: Option<Box<native_workflows::NativeWorkflows>>,
     /// Stage B: the cheats card on Game Details.
     game_cheats: game_cheats::GameCheats,
+    cheats_centre: cheats_centre::CheatsCentre,
     environment: Option<environment::EnvironmentSnapshot>,
+    /// Settings: open every collapsed section at once (not saved).
+    settings_expand_all: bool,
     environment_job: Option<u64>,
     /// Setup & Doctor's confirmed create actions and Copy summary.
     setup_actions: onboarding::SetupActions,
@@ -617,6 +633,8 @@ pub(super) struct App {
     storage: storage_review::StorageState,
     reconcile: library_reconciliation::ReconcileState,
     folder_systems: confirmed_folders_page::State,
+    library_folders: library_folders_page::State,
+    identify_games: identify_games_page::State,
     multi: media_sets::MultiDiscState,
     pbp_export: Box<ps1_pbp_export::State>,
     /// Simple v1 shell: presentation state only.
@@ -662,6 +680,7 @@ impl App {
             index_job: None,
             browse_play: Default::default(),
             library_selection: Default::default(),
+            rename_games: Default::default(),
             batch_selection: multi_selection::MultiSelection::with_limit(
                 archivefs_core::screenscraper_enrichment::MAX_EXPLICIT_BATCH_SIZE,
             ),
@@ -741,7 +760,9 @@ impl App {
             finder_leave: None,
             native_workflows: None,
             game_cheats: Default::default(),
+            cheats_centre: Default::default(),
             environment: None,
+            settings_expand_all: false,
             environment_job: None,
             setup_actions: Default::default(),
             welcome_dismissed: false,
@@ -777,6 +798,8 @@ impl App {
             storage: Default::default(),
             reconcile: Default::default(),
             folder_systems: Default::default(),
+            library_folders: Default::default(),
+            identify_games: Default::default(),
             multi: Default::default(),
             pbp_export: Default::default(),
             simple: Default::default(),
@@ -1517,6 +1540,8 @@ impl App {
             simple_shell: self.simple.enabled,
             classic_view: !self.simple.enabled,
             ui_scale: self.simple.ui_scale,
+            nav_pinned: self.simple.nav.pinned.clone(),
+            nav_collapsed: self.simple.nav.collapsed.clone(),
             collection_sort: self.collections.sort,
             one_per_game: self.one_per_game.view,
         }
@@ -1530,6 +1555,8 @@ impl App {
         self.amiga_display = preferences.amiga_display;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
         self.simple.set_ui_scale(preferences.ui_scale);
+        self.simple.nav.pinned = preferences.nav_pinned.clone();
+        self.simple.nav.collapsed = preferences.nav_collapsed.clone();
         self.document_preferences.roots = preferences.document_roots.clone();
         self.document_preferences.associations = preferences.document_associations.clone();
         self.document_preferences.reading = preferences.document_reading.clone();
@@ -1750,7 +1777,12 @@ impl App {
                 CanonicalOrganisationJobKind::Rollback => "Undoing game organisation",
                 CanonicalOrganisationJobKind::Rescan => "Finding your game files",
             },
-            Route::Section(Section::Build),
+            // A verified rename's job card reopens Rename Games.
+            if self.canonical_organisation.uses_scope() {
+                Route::RenameGames
+            } else {
+                Route::Section(Section::Build)
+            },
             match kind {
                 // A preview only reads files, so it can stop between files.
                 CanonicalOrganisationJobKind::Preview => activity::CancelPolicy::SafeNow,
@@ -2535,6 +2567,7 @@ impl App {
                                     adopted,
                                     state_names,
                                     name_matches,
+                                    modified,
                                     generation,
                                 } => {
                                     if self.saves_states.job == Some(id) {
@@ -2545,6 +2578,18 @@ impl App {
                                         self.saves_states.inventory = Some(inventory);
                                         self.saves_states.state_names = state_names;
                                         self.saves_states.name_matches = name_matches;
+                                        self.saves_states.modified = modified;
+                                        self.saves_states.row_games = self
+                                            .saves_states
+                                            .inventory
+                                            .as_ref()
+                                            .map(|inventory| {
+                                                save_centre_rows::confirmed_games(
+                                                    &inventory.records,
+                                                    &self.library.games,
+                                                )
+                                            })
+                                            .unwrap_or_default();
                                         self.saves_states.cheat_failures = cheat_failures;
                                         self.saves_states.tracking.offers = adoption_offers;
                                         self.saves_states.tracking.adopted = adopted;
@@ -2805,6 +2850,17 @@ impl App {
                                     self.activity.settle(id, note, activity::Settled::Done);
                                     self.finish_folder_systems(Ok(found));
                                 }
+                                Payload::LibraryFolders(found) => {
+                                    let note = found.report.as_ref().map_or_else(
+                                        || {
+                                            "Read your game folders. Nothing was changed."
+                                                .to_string()
+                                        },
+                                        |(_, report)| report.headline(),
+                                    );
+                                    self.activity.settle(id, note, activity::Settled::Done);
+                                    self.finish_library_folders(Ok(found));
+                                }
                                 Payload::SystemAssigned { archive_id } => {
                                     self.activity.settle(
                                         id,
@@ -2834,6 +2890,9 @@ impl App {
                             }
                             if self.folder_systems.job == Some(id) {
                                 self.finish_folder_systems(Err(error.clone()));
+                            }
+                            if self.library_folders.job == Some(id) {
+                                self.finish_library_folders(Err(error.clone()));
                             }
                             if was_load_job {
                                 self.scan_pause.scan_failed();

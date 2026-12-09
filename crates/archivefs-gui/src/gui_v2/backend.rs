@@ -73,6 +73,12 @@ pub(super) struct Preferences {
     /// Interface scale used with the Simple v1 shell; 1.0 when absent.
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// Sidebar entries pinned to the top, by stable id. Not written while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nav_pinned: Vec<String>,
+    /// Sidebar groups the person collapsed. Not written while empty.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub nav_collapsed: std::collections::BTreeSet<String>,
     /// How Favourites and collections are listed. The default is not
     /// written, so a first-start save is unchanged.
     #[serde(
@@ -122,6 +128,8 @@ impl Default for Preferences {
             simple_shell: true,
             classic_view: false,
             ui_scale: 1.0,
+            nav_pinned: Vec::new(),
+            nav_collapsed: Default::default(),
             collection_sort: Default::default(),
             one_per_game: Default::default(),
         }
@@ -199,6 +207,10 @@ pub(super) enum Command {
     /// Read, confirm or undo systems confirmed for whole folders.
     FolderSystems {
         action: super::confirmed_folders_page::FolderAction,
+    },
+    /// Read, add or rescan the game folders (Manage Folders).
+    LibraryFolders {
+        action: super::library_folders_page::FolderAction,
     },
     /// Remove the person's own system choice for one game.
     ClearSystem {
@@ -382,6 +394,7 @@ pub(super) enum Payload {
         archive_id: i64,
     },
     FolderSystems(super::confirmed_folders_page::FolderSystems),
+    LibraryFolders(super::library_folders_page::LibraryFolders),
     Library(SharedLibrary),
     Environment(crate::gui_v2::environment::EnvironmentSnapshot),
     /// A confirmed setup action finished; the plain sentence to show.
@@ -462,6 +475,10 @@ pub(super) enum Payload {
         /// worker, and each listed state's file-name match.
         state_names: archivefs_core::save_library::state_names::Associations,
         name_matches: super::saves_states::NameMatches,
+        /// When each listed save last changed (seconds since the epoch), read
+        /// by the worker: the Save Centre shows dates, and the page thread
+        /// never touches a file.
+        modified: super::save_centre_rows::Modified,
         generation: u64,
     },
     SaveTracking(Result<String, String>),
@@ -1049,6 +1066,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             let path = default_database_path().map_err(|error| error.to_string())?;
             super::confirmed_folders_page::run(&path, &action).map(Payload::FolderSystems)
         }
+        Command::LibraryFolders { action } => {
+            super::library_folders_page::run(&action).map(Payload::LibraryFolders)
+        }
         Command::ClearSystem {
             archive_id,
             archive_path,
@@ -1341,9 +1361,11 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             }
             let name_matches =
                 super::saves_states::name_matches(&inventory.records, &state_names, &games);
+            let modified = super::save_centre_rows::modified_times(&inventory.records);
             Ok(Payload::PersistentStateInventory {
                 state_names,
                 name_matches,
+                modified,
                 inventory,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
                 adoption_offers: archivefs_core::sram_provenance::adoption_offers(),

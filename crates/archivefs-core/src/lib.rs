@@ -374,6 +374,10 @@ pub mod external_collections;
 /// process that is stopped at its deadline.
 pub mod source_availability;
 
+/// The everyday library actions behind the Home and Library quick buttons
+/// (rescan report, Manage Folders, Add Individual Game Files plan).
+pub mod library_actions;
+
 /// Read-only conversion-tool capability inventory and per-item eligibility.
 pub mod storage_conversion;
 /// Read-only storage usage and future conversion-opportunity analysis.

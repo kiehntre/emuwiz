@@ -580,13 +580,21 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     let idle = state.job.is_none();
     let can_open = idle && !state.unsaved();
     let mut open = None;
+    use crate::ui::page_kit;
+    page_kit::page_header(
+        ui,
+        "Save Editor",
+        "Look inside a game save, change named values safely, and compare or undo.",
+        None,
+    );
     ui.horizontal_wrapped(|ui| {
-        if action_button(ui, "Open a save file…", ActionStyle::Primary, can_open).clicked() {
+        ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
+        if page_kit::primary_button(ui, "Open a save file…").clicked() && can_open {
             open = rfd::FileDialog::new()
                 .set_title("Choose a saved game")
                 .pick_file();
         }
-        if action_button(ui, "Look again", ActionStyle::Secondary, idle).clicked() {
+        if page_kit::secondary_button(ui, "Look again").clicked() && idle {
             state.refresh(&ctx);
         }
         if state.unsaved() {
@@ -601,52 +609,63 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     if state.opened.is_none() {
         message(ui, state);
     }
-    card(ui, |ui| {
-        ui.strong(format!(
+    page_kit::section_title(
+        ui,
+        &format!(
             "RetroArch saves EmuWiz can edit ({})",
             state.found.saves.len()
-        ));
-        if state.found.saves.is_empty() && idle {
-            ui.label("None were found. Use “Open a save file…” for a save kept elsewhere.");
-        }
-        for save in &state.found.saves {
-            let name = save
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let selected = state
-                .opened
-                .as_ref()
-                .is_some_and(|opened| opened.path == save.path);
-            if ui
-                .selectable_label(
-                    selected,
-                    format!("{}  ·  {}  ·  {name}", save.game, save.platform),
-                )
-                .on_hover_text(save.path.display().to_string())
-                .clicked()
+        ),
+    );
+    if state.found.saves.is_empty() && idle {
+        ui.label("None were found. Use “Open a save file…” for a save kept elsewhere.");
+    }
+    for save in &state.found.saves {
+        let name = save
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let selected = state
+            .opened
+            .as_ref()
+            .is_some_and(|opened| opened.path == save.path);
+        ui.push_id(&save.path, |ui| {
+            let subtitle = format!("{}  ·  {name}", save.platform);
+            let action = if selected { "Showing" } else { "Open" };
+            if page_kit::list_row(
+                ui,
+                &page_kit::ListRow {
+                    name: &save.game,
+                    subtitle: &subtitle,
+                    date: "",
+                    actions: &[action],
+                    icon: None,
+                },
+            ) == Some(0)
                 && can_open
             {
                 open = Some(save.path.clone());
             }
-        }
-        for line in &state.found.incomplete {
-            ui.colored_label(theme::warning(ui), format!("Not checked: {line}"));
-        }
-        ui.collapsing("Supported games", |ui| {
-            let mut games = save_editor::supported();
-            games.sort_by_key(|format| (format.platform, format.game));
-            let mut platform = "";
-            for format in games {
-                if platform != format.platform {
-                    platform = format.platform;
-                    ui.add_space(theme::SPACE_XS);
-                    ui.strong(platform);
-                }
-                ui.label(format!("{}. {}", format.game, format.notes));
-            }
+            page_kit::advanced_section(ui, "save-editor-where", |ui| {
+                ui.label(save.path.display().to_string());
+            });
         });
+    }
+    for line in &state.found.incomplete {
+        ui.colored_label(theme::warning(ui), format!("Not checked: {line}"));
+    }
+    ui.collapsing("Supported games", |ui| {
+        let mut games = save_editor::supported();
+        games.sort_by_key(|format| (format.platform, format.game));
+        let mut platform = "";
+        for format in games {
+            if platform != format.platform {
+                platform = format.platform;
+                ui.add_space(theme::SPACE_XS);
+                ui.strong(platform);
+            }
+            ui.label(format!("{}. {}", format.game, format.notes));
+        }
     });
     if let Some(path) = open {
         state.message = None;
