@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use archivefs_core::patch_manager::{
-    KnownDiscoveries, KnownDiscovery, KnownTier, load_known_discoveries,
+    KnownDiscoveries, KnownDiscovery, KnownFit, KnownTier, load_known_discoveries,
 };
 use eframe::egui;
 
@@ -37,8 +37,10 @@ pub(super) struct KnownView {
     found: Vec<KnownDiscovery>,
     found_for: Option<String>,
     /// Entries for the picked game, recomputed only when the game changes.
-    for_game: Vec<KnownDiscovery>,
-    for_game_key: Option<(String, String)>,
+    for_game: Vec<(KnownDiscovery, KnownFit)>,
+    /// Entries for another version of this game, hidden here.
+    other_version: usize,
+    for_game_key: Option<(String, String, Option<String>)>,
 }
 
 impl Default for KnownView {
@@ -49,6 +51,7 @@ impl Default for KnownView {
             found: Vec::new(),
             found_for: None,
             for_game: Vec::new(),
+            other_version: 0,
             for_game_key: None,
         }
     }
@@ -168,37 +171,47 @@ impl KnownView {
 
     fn show_list(&mut self, ui: &mut egui::Ui, list: &Arc<KnownDiscoveries>, game: Option<&Game>) {
         if let Some(game) = game {
-            let key = (game.platform.clone(), game.title.clone());
+            let file_sha1 = game_sha1(game);
+            let key = (game.platform.clone(), game.title.clone(), file_sha1.clone());
             if self.for_game_key.as_ref() != Some(&key) {
-                self.for_game = list
-                    .for_game(&game.platform, &game.title)
-                    .into_iter()
-                    .take(MAX_ROWS)
-                    .cloned()
-                    .collect();
+                let mut kept = Vec::new();
+                let mut other = 0;
+                for entry in list.for_game(&game.platform, &game.title) {
+                    match entry.fit(file_sha1.as_deref()) {
+                        KnownFit::Other => other += 1,
+                        fit if kept.len() < MAX_ROWS => kept.push((entry.clone(), fit)),
+                        _ => {}
+                    }
+                }
+                // Exact first, then the same title only; tier order inside each.
+                kept.sort_by_key(|(entry, fit)| (*fit == KnownFit::Unchecked, entry.tier()));
+                self.for_game = kept;
+                self.other_version = other;
                 self.for_game_key = Some(key);
             }
-            kit::section_title(ui, "Known for this game's name");
+            kit::section_title(ui, "Known for this game");
             if self.for_game.is_empty() {
                 ui.label(
                     egui::RichText::new(
-                        "Nothing in your list has this exact system and game name. Other regions \
-                         and revisions are never matched.",
+                        "Nothing in your list is for this exact game and file. Other regions and \
+                         revisions are never matched.",
                     )
                     .size(kit::BODY),
                 );
             } else {
+                for (entry, fit) in &self.for_game {
+                    row(ui, entry, Some(*fit));
+                }
+            }
+            if self.other_version > 0 {
                 ui.label(
-                    egui::RichText::new(
-                        "Matched by system and game name only: no file was compared, so check the \
-                         revision shown is the same version of the game.",
-                    )
+                    egui::RichText::new(format!(
+                        "{} entries for a different version are in the ROSETTA Museum.",
+                        self.other_version
+                    ))
                     .size(kit::SMALL)
                     .color(blue::SECONDARY_TEXT),
                 );
-                for entry in &self.for_game {
-                    row(ui, entry);
-                }
             }
         }
         kit::section_title(ui, "Search all discoveries");
@@ -223,12 +236,21 @@ impl KnownView {
             ui.label(egui::RichText::new("No known discovery matches.").size(kit::BODY));
         }
         for entry in &self.found {
-            row(ui, entry);
+            row(ui, entry, None);
         }
     }
 }
 
-fn row(ui: &mut egui::Ui, entry: &KnownDiscovery) {
+/// The game's SHA-1 when a DAT match or a saved hash knows it.
+fn game_sha1(game: &Game) -> Option<String> {
+    [&game.dat_exact_hashes, &game.saved_hashes]
+        .into_iter()
+        .flatten()
+        .find_map(|hashes| hashes.sha1.clone())
+        .filter(|sha1| !sha1.trim().is_empty())
+}
+
+fn row(ui: &mut egui::Ui, entry: &KnownDiscovery, fit: Option<KnownFit>) {
     let tier = entry.tier().unwrap_or(KnownTier::KnownUntested);
     let chip = match tier {
         KnownTier::Verified => Chip::Good,
@@ -244,6 +266,19 @@ fn row(ui: &mut egui::Ui, entry: &KnownDiscovery) {
                     .color(blue::PRIMARY_TEXT),
             );
             kit::status_chip(ui, tier.label(), chip);
+            match fit {
+                Some(KnownFit::Exact) => {
+                    kit::status_chip(ui, "Matches your file exactly", Chip::Good);
+                }
+                Some(_) => {
+                    kit::status_chip(
+                        ui,
+                        "Same title, not confirmed for your file",
+                        Chip::Attention,
+                    );
+                }
+                None => {}
+            }
         });
         ui.label(
             egui::RichText::new(format!(
@@ -333,7 +368,7 @@ mod tests {
                 let _ = ctx.run(egui::RawInput::default(), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         for entry in list.search("", 10) {
-                            row(ui, entry);
+                            row(ui, entry, None);
                         }
                     });
                 });

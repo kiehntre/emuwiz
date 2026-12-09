@@ -32,7 +32,8 @@ JSON_NOTES = {"format": 1, "system": "ps1", "game": "Disc Game",
               "revision": {"sha1": "cc" * 20, "name": "SLUS-1"},
               "discoveries": [{"id": "menu", "reveal": "Debug menu", "tested": "emulator",
                                "activate": {"kind": "buttons", "steps": ["Pause", "Hold L2", "Up Up Down"]}},
-                              {"id": "idea", "reveal": "Maybe a movie", "activate": {"kind": "buttons", "steps": ["?"]}}]}
+                              {"id": "idea", "reveal": "Maybe a movie", "activate": {"kind": "buttons", "steps": ["?"]}},
+                              {"id": "lead", "reveal": "Unproven", "status": "unverified_lead", "activate": {"kind": "buttons", "steps": ["??"]}}]}
 CATALOGUE = """| Exp | System | Game | Revision | Status | Headline | Open leads |
 |---|---|---|---|---|---|---|
 |001|Mega Drive|Test Game|USA 14dd06fc|explored|dev switch by patch|zones 1/3|
@@ -74,7 +75,8 @@ class Convert(unittest.TestCase):
         self.assertTrue(by(kind="instruction", game="Test Game (USA)"))  # readable how-to
         self.assertTrue(any("ABCDEF" in e["text"] for e in by(game="Pass Game (USA)")))  # password
         buttons = by(kind="button_sequence")
-        self.assertEqual({e["tier"] for e in buttons}, {"verified", "research_note"})  # tested vs idea
+        self.assertEqual({e["tier"] for e in buttons}, {"verified", "research_note", "lead"})  # tested, idea, lead
+        self.assertEqual([e["tier"] for e in buttons if e["title"] == "Unproven"], ["lead"])
         self.assertTrue(any("Up Up Down" in e["text"] for e in buttons))
         self.assertEqual(len(by(tier="known_untested")), 1)  # emulator_tested is not an unknown-status leak
         n64 = by(game="N")

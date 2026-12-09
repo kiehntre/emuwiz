@@ -164,7 +164,8 @@ def from_notes_json(path):
         kind = {"buttons": "button_sequence", "memory": "memory", "cheat-codes": "code",
                 "patch-copy": "patch"}.get(act.get("kind"), "instruction")
         tested = d.get("tested") or ""
-        out.append(entry(system, game, "verified" if tested else "research_note", kind,
+        tier = "verified" if tested else ("lead" if d.get("status") == "unverified_lead" else "research_note")
+        out.append(entry(system, game, tier, kind,
                          d.get("reveal") or d.get("rumour") or d.get("id", "Discovery"),
                          text="\n".join(lines), tested=tested, origin=d.get("origin"), **ident))
     return out
