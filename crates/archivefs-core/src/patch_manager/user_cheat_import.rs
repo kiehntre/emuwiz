@@ -997,7 +997,7 @@ fn candidate_from_cht(
 
 /// The game-file SHA-256 a cheat file declares in its leading `#` comments
 /// (`# sha256: <64 hex digits>`), lowercased; `None` when absent or malformed.
-fn declared_sha256(comments: &[String]) -> Option<String> {
+pub(crate) fn declared_sha256(comments: &[String]) -> Option<String> {
     comments.iter().find_map(|line| {
         let value = line.trim().strip_prefix("sha256:")?.trim();
         (value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit()))
