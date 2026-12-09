@@ -944,14 +944,27 @@ fn candidate_from_cht(
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Unknown cheat set".to_string());
     let platform_hint = infer_platform_hint(path);
-    let matches = match_library(
+    // A file that names the exact game file it was made for (a `# sha256:`
+    // line in its leading comments) is offered only for a game whose own
+    // content hash is that value: the name never stands in for it, so another
+    // region or revision with the same title is not matched.
+    let declared_hash = declared_sha256(&document.preserved_comments);
+    let mut matches = match_library(
         std::slice::from_ref(&title),
         platform_hint.as_deref(),
         None,
         None,
-        None,
+        declared_hash.as_deref(),
         library,
     );
+    if declared_hash.is_some() {
+        matches.retain(|found| {
+            found
+                .evidence
+                .iter()
+                .any(|evidence| evidence.kind == "exact_content_hash")
+        });
+    }
     let match_state = overall_match_state(&matches);
     UserCheatCandidate {
         source_evidence: document
@@ -980,6 +993,16 @@ fn candidate_from_cht(
         matches,
         duplicate_of: None,
     }
+}
+
+/// The game-file SHA-256 a cheat file declares in its leading `#` comments
+/// (`# sha256: <64 hex digits>`), lowercased; `None` when absent or malformed.
+fn declared_sha256(comments: &[String]) -> Option<String> {
+    comments.iter().find_map(|line| {
+        let value = line.trim().strip_prefix("sha256:")?.trim();
+        (value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| value.to_ascii_lowercase())
+    })
 }
 
 fn parse_pnach(
@@ -1593,6 +1616,62 @@ cheat0_enable = true
         assert_eq!(
             report.candidates[0].provenance.source_sha256,
             sha256_hex(&before)
+        );
+    }
+
+    const DECLARED: &str = "1debdd6853a5630fb5602fbc2f5f03a4a929f833d00e072e733cac573414f05a";
+
+    fn declared_cht() -> Vec<u8> {
+        format!(
+            "# sha256: {DECLARED}\ncheats = 1\ncheat0_desc = \"A door\"\ncheat0_code = \"ATBT-AA5G+2LGA-L5EW\"\ncheat0_enable = false\n"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_cht_naming_its_game_hash_is_exact_only_for_that_exact_file() {
+        let root = tempdir().unwrap();
+        let platform_root = root.path().join("Mega Drive");
+        fs::create_dir_all(&platform_root).unwrap();
+        let path = write(&platform_root, "Ristar (USA, Europe).cht", &declared_cht());
+        let mut same = game("a", "Ristar (USA, Europe)", "Mega Drive");
+        same.content_hash = Some(DECLARED.to_string());
+        let report = scan_user_cheat_file(&path, &[same]).unwrap();
+        assert_eq!(report.candidates[0].match_state, UserCheatMatchState::Exact);
+        assert_eq!(report.candidates[0].matches.len(), 1);
+    }
+
+    #[test]
+    fn a_cht_naming_its_game_hash_is_never_offered_by_name_alone() {
+        let root = tempdir().unwrap();
+        let platform_root = root.path().join("Mega Drive");
+        fs::create_dir_all(&platform_root).unwrap();
+        let path = write(&platform_root, "Ristar (USA, Europe).cht", &declared_cht());
+        // Same title, but no known hash, or another revision's hash.
+        let unknown = game("b", "Ristar (USA, Europe)", "Mega Drive");
+        let mut other = game("c", "Ristar (USA, Europe)", "Mega Drive");
+        other.content_hash = Some("0".repeat(64));
+        let report = scan_user_cheat_file(&path, &[unknown, other]).unwrap();
+        assert!(report.candidates[0].matches.is_empty());
+        assert_eq!(report.candidates[0].match_state, UserCheatMatchState::NoMatch);
+    }
+
+    #[test]
+    fn a_cht_without_a_declared_hash_still_matches_by_name_as_before() {
+        let root = tempdir().unwrap();
+        let platform_root = root.path().join("Mega Drive");
+        fs::create_dir_all(&platform_root).unwrap();
+        let path = write(
+            &platform_root,
+            "Sonic the Hedgehog.cht",
+            b"cheats = 1\ncheat0_desc = \"x\"\ncheat0_code = \"1234+ABCD\"\ncheat0_enable = false\n",
+        );
+        let report =
+            scan_user_cheat_file(&path, &[game("sonic", "Sonic the Hedgehog", "Mega Drive")])
+                .unwrap();
+        assert_eq!(
+            report.candidates[0].match_state,
+            UserCheatMatchState::Strong
         );
     }
 
