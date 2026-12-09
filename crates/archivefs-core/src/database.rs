@@ -18415,6 +18415,7 @@ echo "$out"
             crate::launch::LaunchReadiness::Ready
         );
         let request = crate::launch::ScummVmLaunchRequest {
+            offered_content: None,
             selected_game_folder: game.clone(),
             expected_game_key: plan.game_key.clone().unwrap(),
             expected_executable: exe.clone(),
@@ -18427,6 +18428,7 @@ echo "$out"
         for folder in [&ambiguous, &unrelated] {
             let refused =
                 crate::launch::preflight_scummvm_launch(&crate::launch::ScummVmLaunchRequest {
+                    offered_content: None,
                     selected_game_folder: folder.clone(),
                     expected_game_key: "queen:queen".into(),
                     expected_executable: exe.clone(),

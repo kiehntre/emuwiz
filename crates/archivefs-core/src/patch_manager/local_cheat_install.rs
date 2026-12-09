@@ -72,6 +72,13 @@ pub enum LocalCheatFileError {
         path: PathBuf,
         detail: String,
     },
+    /// The file declares the SHA-256 of the exact game file it was made for
+    /// (a `# sha256:` comment) and the selected game's own content hash is
+    /// not that value (or is not known): never installed by title alone.
+    DeclaredHashMismatch {
+        path: PathBuf,
+        declared: String,
+    },
     /// The currently selected game's own identity is not yet resolved -
     /// forwarded from [`discover_cheat_journey`] unchanged.
     Identity(CheatJourneyError),
@@ -108,6 +115,11 @@ impl std::fmt::Display for LocalCheatFileError {
             Self::PathNotRepresentable { path, detail } => {
                 write!(formatter, "{}: {detail}", path.display())
             }
+            Self::DeclaredHashMismatch { path, .. } => write!(
+                formatter,
+                "{} was made for one exact game file, and the selected game is not known to be that file",
+                path.display()
+            ),
             Self::Identity(error) => std::fmt::Display::fmt(error, formatter),
         }
     }
@@ -213,6 +225,20 @@ pub fn discover_local_retroarch_cheat_file(
         })?
         .to_string();
 
+    if let Some(declared) = declared_hash_of(source_path) {
+        let matches = game
+            .archive
+            .content_hash
+            .as_deref()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&declared));
+        if !matches {
+            return Err(LocalCheatFileError::DeclaredHashMismatch {
+                path: source_path.to_path_buf(),
+                declared,
+            });
+        }
+    }
+
     let mut options = options.clone();
     options.include_uninstallable = true;
 
@@ -227,6 +253,24 @@ pub fn discover_local_retroarch_cheat_file(
             catalogue_relative_path: file_name,
         },
     })
+}
+
+/// The `# sha256:` a cheat file declares in its leading comments, read from
+/// the first 8 KiB only; `None` when absent, unreadable or malformed.
+fn declared_hash_of(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(8 * 1024)
+        .read_to_end(&mut head)
+        .ok()?;
+    let text = String::from_utf8_lossy(&head);
+    let comments: Vec<String> = text
+        .lines()
+        .map_while(|line| line.trim_start().strip_prefix('#').map(str::to_string))
+        .collect();
+    super::user_cheat_import::declared_sha256(&comments)
 }
 
 #[cfg(test)]
@@ -502,5 +546,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.location.catalogue_relative_path, "chosen.cht");
+    }
+
+    const HASH: &str = "1debdd6853a5630fb5602fbc2f5f03a4a929f833d00e072e733cac573414f05a";
+
+    fn declared_file(dir: &Path) -> PathBuf {
+        let file = dir.join("Ristar (USA, Europe).cht");
+        std::fs::write(&file, format!("# sha256: {HASH}\n{VALID_CHT}")).unwrap();
+        file
+    }
+
+    fn ristar(hash: Option<&str>, dir: &Path) -> CheatJourneyGameIdentity {
+        verified_game(
+            CheatCandidateArchive {
+                display_name: "Ristar (USA, Europe)".to_string(),
+                platform: Some("Genesis".to_string()),
+                region: None,
+                serial: None,
+                content_hash: hash.map(str::to_string),
+                content_basename: Some("Ristar (USA, Europe)".to_string()),
+            },
+            dir.join("Ristar (USA, Europe).md"),
+        )
+    }
+
+    #[test]
+    fn a_file_naming_its_game_hash_installs_only_for_that_exact_file() {
+        let dir = tempdir().unwrap();
+        let file = declared_file(dir.path());
+        let result = discover_local_retroarch_cheat_file(
+            &HostReadOnlyFilesystem,
+            &file,
+            &ristar(Some(HASH), dir.path()),
+            &CheatCandidateOptions::default(),
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn a_file_naming_its_game_hash_is_refused_for_another_or_unknown_revision() {
+        let dir = tempdir().unwrap();
+        let file = declared_file(dir.path());
+        for hash in [None, Some("0".repeat(64))] {
+            let result = discover_local_retroarch_cheat_file(
+                &HostReadOnlyFilesystem,
+                &file,
+                &ristar(hash.as_deref(), dir.path()),
+                &CheatCandidateOptions::default(),
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(LocalCheatFileError::DeclaredHashMismatch { .. })
+                ),
+                "{result:?}"
+            );
+        }
     }
 }

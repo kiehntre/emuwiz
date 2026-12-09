@@ -83,12 +83,32 @@ pub fn preflight_azahar_launch(
         AzaharPreflightErrorKind::ExecutableDrift,
         "Azahar executable",
     )?;
-    check(
-        &request.content,
-        request.captured_identity,
-        AzaharPreflightErrorKind::ContentDrift,
-        "selected .3dsx",
-    )?;
+    // A .3dsx reached through a library link (the file itself, or a linked
+    // folder above it) is bound to the opened target through the shared link
+    // gate; Azahar is still given the row path. Only the game file goes
+    // through here: the executable and the profile stay strict.
+    match crate::launch::linked_content::linked_file_identity(&request.content) {
+        Some(linked) => {
+            let current = linked.map_err(|detail| {
+                error(
+                    AzaharPreflightErrorKind::ContentUnavailable,
+                    format!("selected .3dsx unavailable: {detail}"),
+                )
+            })?;
+            if current != request.captured_identity {
+                return Err(error(
+                    AzaharPreflightErrorKind::ContentDrift,
+                    "selected .3dsx changed or is unsafe",
+                ));
+            }
+        }
+        None => check(
+            &request.content,
+            request.captured_identity,
+            AzaharPreflightErrorKind::ContentDrift,
+            "selected .3dsx",
+        )?,
+    }
     if AzaharContentForm::from_path(&request.content) != AzaharContentForm::ThreeDsx {
         return Err(error(
             AzaharPreflightErrorKind::ContentDrift,

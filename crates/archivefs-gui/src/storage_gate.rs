@@ -64,6 +64,7 @@ pub(crate) fn attach(context: &egui::Context) {
 
 /// Answers that were pending ask this window for a new frame.
 pub(crate) fn wake(context: &egui::Context) {
+    crate::launch_readiness_page::row_link::remember_window(context);
     let waking = context.clone();
     watch().set_waker(move || {
         crate::emulator_setup::answers::arrived(&waking);
@@ -117,6 +118,30 @@ thread_local! {
     /// checks: it may wait for a bounded answer instead of being told
     /// "not known yet".
     static MAY_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is a background worker that may wait and read
+/// (inside [`waiting`]).
+pub(crate) fn may_wait() -> bool {
+    MAY_WAIT.get()
+}
+
+/// For a test that calls a launch path the way a background worker does:
+/// until it is dropped, this thread reads what drawing would only be handed
+/// (the row's link answer is read, not awaited).
+#[cfg(test)]
+pub(crate) fn as_worker() -> AsWorker {
+    AsWorker(MAY_WAIT.replace(true))
+}
+
+#[cfg(test)]
+pub(crate) struct AsWorker(bool);
+
+#[cfg(test)]
+impl Drop for AsWorker {
+    fn drop(&mut self) {
+        MAY_WAIT.set(self.0);
+    }
 }
 
 /// Runs `work` as a background worker that may wait for bounded answers.

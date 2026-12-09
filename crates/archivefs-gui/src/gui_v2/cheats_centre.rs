@@ -29,6 +29,7 @@ const PICKED_COVER: egui::Vec2 = egui::vec2(120.0, 160.0);
 pub(super) struct CheatsCentre {
     game: Option<i64>,
     search: String,
+    known: super::known_discoveries_view::KnownView,
 }
 
 /// One thing the person can do, with the page it opens.
@@ -120,6 +121,7 @@ impl App {
                 self.cheats_game_picker(ui);
                 self.cheats_actions(ui);
                 self.cheats_saved(ui);
+                self.cheats_known(ui);
                 ui.add_space(kit::GAP);
                 self.cheats_advanced(ui);
             });
@@ -281,6 +283,15 @@ impl App {
         };
         kit::section_title(ui, "3 · Your cheats for this game");
         self.detail_cheats(ui, &game);
+    }
+
+    /// The private list of known, untested discoveries (never applied here).
+    fn cheats_known(&mut self, ui: &mut egui::Ui) {
+        let game = self
+            .cheats_centre
+            .game
+            .and_then(|id| self.library.game(id).cloned());
+        self.cheats_centre.known.show(ui, game.as_ref());
     }
 
     /// Technical detail and the other cheat tools, collapsed.

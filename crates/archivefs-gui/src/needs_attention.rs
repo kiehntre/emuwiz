@@ -336,6 +336,18 @@ fn launch_attention(
                 Some("BBC Micro".into()),
             )
         }
+        LaunchReadinessInput::Switch(switch) => {
+            if switch.is_checking() || switch.launch_request().is_some() {
+                return snapshot;
+            }
+            (
+                "Nintendo Switch launch needs attention".into(),
+                switch.reason(),
+                AttentionCategory::Launch,
+                AttentionDestination::LaunchReadiness,
+                Some("Switch".into()),
+            )
+        }
         LaunchReadinessInput::DiscFilesUnresolved(detail) => (
             "Disc files need attention".into(),
             detail.clone(),

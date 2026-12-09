@@ -20,6 +20,7 @@
 //! emulator update) is skipped with a warning; it never blocks Play.
 
 pub mod fsuae;
+pub mod pcsx2;
 pub mod presets;
 pub mod retroarch;
 pub mod store;

@@ -34,6 +34,8 @@ pub(crate) enum ReadinessPresentationState {
     SourceUnavailable,
     MediaUnreadable,
     Blocked,
+    /// The game's drive, folder or file cannot be reached right now.
+    NotAvailable,
     Stale,
 }
 
@@ -177,6 +179,32 @@ pub(crate) fn project(
             summary.details.extend(snapshot.details());
             summary
         }
+        LaunchReadinessInput::Switch(snapshot) if snapshot.is_checking() => checking_summary(),
+        LaunchReadinessInput::Switch(snapshot) => {
+            use crate::emulator_setup::ryujinx::Blocked;
+            let mut summary = project_plan(&snapshot.plan(), true, true);
+            let blocked = snapshot.blocked();
+            if blocked != Blocked::No {
+                summary.status = ReadinessPresentationState::Blocked;
+                summary.headline = match blocked {
+                    Blocked::NotInstalled => "Ryujinx is not installed",
+                    Blocked::KeysMissing => "Ryujinx needs your Switch keys",
+                    _ => "This Nintendo Switch game cannot start yet",
+                }
+                .into();
+                summary.explanation = snapshot.reason();
+                summary.identity = IdentitySummary::NeedsReview;
+                // Missing keys: the Launch page opens Ryujinx so they can be
+                // installed there. No emulator: the Emulators page installs it.
+                summary.primary_action = match blocked {
+                    Blocked::NotInstalled => Some(ReadinessAction::SetUpEmulator),
+                    Blocked::KeysMissing => Some(ReadinessAction::Play),
+                    _ => None,
+                };
+            }
+            summary.details.extend(snapshot.details());
+            summary
+        }
         LaunchReadinessInput::AtariSt(snapshot) => {
             let mut summary = project_plan(&snapshot.plan(), true, true);
             summary.status = ReadinessPresentationState::Blocked;
@@ -240,6 +268,43 @@ pub(crate) fn project(
     summary
 }
 
+/// Said after every plain refusal of a check: nothing was lost.
+const NOTHING_CHANGED: &str =
+    "Nothing was changed: the game's identity, details and saves are kept.";
+
+/// A check refused for a reason the player can act on: the badge, the
+/// headline (also the reason on the disabled Play button) and what to do.
+/// The button is always Check again.
+fn plain_check_refusal(
+    error: &str,
+) -> Option<(ReadinessPresentationState, &'static str, &'static str)> {
+    use crate::selected_evidence_page as reasons;
+    const NOT_AVAILABLE: &str = "This game is not available right now";
+    Some(match error {
+        reasons::LINK_TARGET_UNAVAILABLE => (
+            ReadinessPresentationState::NotAvailable,
+            NOT_AVAILABLE,
+            "Connect the drive or put the folder back, then choose Check again.",
+        ),
+        reasons::FILE_UNAVAILABLE => (
+            ReadinessPresentationState::NotAvailable,
+            NOT_AVAILABLE,
+            "Connect the drive or put the file back, then choose Check again.",
+        ),
+        reasons::NOT_ALLOWED_TO_READ => (
+            ReadinessPresentationState::MediaUnreadable,
+            "EmuWiz is not allowed to open this game",
+            "Give your account permission to read it, then choose Check again.",
+        ),
+        reasons::LINK_LEADS_BACK_TO_ITSELF => (
+            ReadinessPresentationState::Blocked,
+            "This game's link does not lead to a game",
+            "Point the link at the game's real file or folder, then choose Check again.",
+        ),
+        _ => return None,
+    })
+}
+
 /// A readiness check that stopped with an error is shown as that error, not
 /// as the generic "changed since this result": rechecking a game whose file
 /// is missing otherwise repeats that sentence forever without saying why.
@@ -248,9 +313,16 @@ pub(super) fn describe_check_error(summary: &mut GameReadinessSummary, error: &s
     if summary.freshness != ReadinessFreshness::Stale {
         return;
     }
+    if let Some((status, headline, next_step)) = plain_check_refusal(error) {
+        summary.status = status;
+        summary.headline = headline.into();
+        summary.explanation = format!("{error} {NOTHING_CHANGED} {next_step}");
+        summary.primary_action = Some(ReadinessAction::RecheckReadiness);
+        return;
+    }
     summary.headline = "EmuWiz couldn't check this game".into();
     summary.explanation = format!(
-        "The check stopped with this error: {}. Nothing was changed. Fix the cause (for example reconnect the game's drive), then recheck.",
+        "The check stopped with this error: {}. Nothing was changed. Fix the cause (for example reconnect the game's drive), then choose Check again.",
         error.trim().trim_end_matches('.')
     );
 }
@@ -1125,6 +1197,7 @@ pub(crate) fn status_tone(status: ReadinessPresentationState) -> crate::ui::comp
         ReadinessPresentationState::Ready => crate::ui::components::StatusTone::Success,
         ReadinessPresentationState::ReadyWithWarnings
         | ReadinessPresentationState::Checking
+        | ReadinessPresentationState::NotAvailable
         | ReadinessPresentationState::Stale => crate::ui::components::StatusTone::Warning,
         ReadinessPresentationState::NeedsEmulator
         | ReadinessPresentationState::NeedsFirmware
@@ -1165,7 +1238,8 @@ pub(crate) fn status_label(status: ReadinessPresentationState) -> &'static str {
         ReadinessPresentationState::SourceUnavailable => "Game file unavailable",
         ReadinessPresentationState::MediaUnreadable => "Game file unreadable",
         ReadinessPresentationState::Blocked => "Needs attention",
-        ReadinessPresentationState::Stale => "Check again",
+        ReadinessPresentationState::NotAvailable => "Not available",
+        ReadinessPresentationState::Stale => "Needs checking",
     }
 }
 
@@ -1247,7 +1321,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::CheckGamesFolder => "Check games folder",
         ReadinessAction::ReviewProblem => "Review problem",
         ReadinessAction::ChooseEmulator => "Choose emulator",
-        ReadinessAction::RecheckReadiness => "Recheck readiness",
+        ReadinessAction::RecheckReadiness => "Check again",
         ReadinessAction::ReviewDiscSet => "Review multi-disc set",
         ReadinessAction::OpenActivity => "Open Activity",
         ReadinessAction::PlayWithoutCheats => "Play without cheats",
@@ -2471,6 +2545,105 @@ pub(crate) mod tests {
         let before = current.headline.clone();
         describe_check_error(&mut current, "boom");
         assert_eq!(current.headline, before);
+    }
+
+    fn refused(error: &str) -> GameReadinessSummary {
+        let mut summary = project(
+            &plan(vec![candidate(
+                LaunchReadiness::Ready,
+                FirmwareReadiness::NotRequired,
+                vec![],
+                vec![],
+                CandidatePreference::SoleEligible,
+                Some("/game.iso"),
+            )]),
+            ReadinessFreshness::Stale,
+        );
+        describe_check_error(&mut summary, error);
+        summary
+    }
+
+    /// Owner 2026-12-05, wording by the design owner: an unavailable link
+    /// target is a plain refusal with the reason and the next step, never
+    /// the raw error or a path. Badge "Not available", button "Check again".
+    #[test]
+    fn an_unavailable_link_target_is_explained_in_plain_words() {
+        let summary = refused(crate::selected_evidence_page::LINK_TARGET_UNAVAILABLE);
+        assert_eq!(summary.headline, "This game is not available right now");
+        assert_eq!(
+            summary.explanation,
+            "The drive or folder this game is on cannot be reached. The drive may not be \
+             connected, or the folder may have been moved. Nothing was changed: the game's \
+             identity, details and saves are kept. Connect the drive or put the folder back, \
+             then choose Check again."
+        );
+        assert_eq!(status_label(summary.status), "Not available");
+        // Play is not offered: the one action is Check again. (Play itself
+        // stays on screen, disabled, with the headline as its reason.)
+        assert_eq!(
+            summary.primary_action,
+            Some(ReadinessAction::RecheckReadiness)
+        );
+        assert_eq!(
+            action_label(ReadinessAction::RecheckReadiness),
+            "Check again"
+        );
+        assert_eq!(summary.freshness, ReadinessFreshness::Stale);
+    }
+
+    /// The other refusals a player can act on are each worded truthfully: a
+    /// file that cannot be reached is not called missing, and a permission
+    /// refusal or a link loop is not called unreachable.
+    #[test]
+    fn a_missing_file_a_permission_refusal_and_a_link_loop_are_each_explained() {
+        use crate::selected_evidence_page as reasons;
+        let file = refused(reasons::FILE_UNAVAILABLE);
+        assert_eq!(file.headline, "This game is not available right now");
+        assert_eq!(status_label(file.status), "Not available");
+        assert_eq!(
+            file.explanation,
+            "This game's file cannot be reached where EmuWiz last saw it. The drive may not be \
+             connected, or the file may have been moved or renamed. Nothing was changed: the \
+             game's identity, details and saves are kept. Connect the drive or put the file \
+             back, then choose Check again."
+        );
+        let refusal = refused(reasons::NOT_ALLOWED_TO_READ);
+        assert_eq!(refusal.headline, "EmuWiz is not allowed to open this game");
+        assert_eq!(status_label(refusal.status), "Game file unreadable");
+        assert_eq!(
+            refusal.explanation,
+            "This game's file or folder is there, but your user account is not allowed to read \
+             it. Nothing was changed: the game's identity, details and saves are kept. Give \
+             your account permission to read it, then choose Check again."
+        );
+        let circle = refused(reasons::LINK_LEADS_BACK_TO_ITSELF);
+        assert_eq!(circle.headline, "This game's link does not lead to a game");
+        assert_eq!(status_label(circle.status), "Needs attention");
+        assert_eq!(
+            circle.explanation,
+            "This game's link leads back to itself, so there is no game file behind it. Nothing \
+             was changed: the game's identity, details and saves are kept. Point the \
+             link at the game's real file or folder, then choose Check again."
+        );
+        for summary in [file, refusal, circle] {
+            assert_eq!(
+                summary.primary_action,
+                Some(ReadinessAction::RecheckReadiness)
+            );
+            assert!(!summary.explanation.contains("The check stopped"));
+            assert!(!summary.explanation.contains("missing"));
+            assert!(!summary.explanation.contains("deleted"));
+        }
+        assert!(
+            !refused(reasons::NOT_ALLOWED_TO_READ)
+                .explanation
+                .contains("reached")
+        );
+        assert!(
+            !refused(reasons::LINK_LEADS_BACK_TO_ITSELF)
+                .explanation
+                .contains("reached")
+        );
     }
 
     #[test]

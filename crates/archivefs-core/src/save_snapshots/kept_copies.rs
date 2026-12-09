@@ -12,7 +12,7 @@ use super::history::{SnapshotHistoryEntry, SnapshotListing, history_for_location
 use super::tree_restore::safety::{
     DirectoryRestorePreview, DirectorySaveBinding, EmulatorQuiescence, FilesystemSpace,
     QuiescenceProvider, ResolvedSaveGame, RestoreSpaceProvider, apply_directory_restore,
-    preview_directory_restore, recover_directory_restore, undo_directory_restore,
+    preview_directory_restore, recover_directory_restore, undo_directory_restore_marking,
 };
 use super::tree_restore::{
     TreeRestoreError, TreeRestoreJournal, TreeRestoreOptions, TreeRestoreRefusal,
@@ -182,6 +182,16 @@ fn binding(folder: &Path) -> DirectorySaveBinding {
         profile: folder.to_string_lossy().into_owned(),
         artifact_type: SaveArtifactType::SaveDirectory,
     }
+}
+
+/// Whether anything is using the kept folder `folder` now, for the module that
+/// moves a kept folder aside (`launch::game_working_earlier`): the check a
+/// backup or a restore makes here, not a second one.
+pub(crate) fn folder_in_use(
+    folder: &Path,
+    observer: &dyn QuiescenceProvider,
+) -> EmulatorQuiescence {
+    KeptCopyUse::new(observer, None).observe(&binding(folder))
 }
 
 fn identity(folder: &Path) -> String {
@@ -629,9 +639,9 @@ fn shown(emulator: &str) -> &str {
 /// What is in the way of backing up, restoring or undoing, said so that the
 /// person knows what to close. `None` when nothing is.
 fn explain(
-    (state, emulator, whole_kind): (EmulatorQuiescence, Option<&'static str>, bool),
+    (state, emulator, whole_kind): (EmulatorQuiescence, Option<String>, bool),
 ) -> Option<String> {
-    let name = emulator.map(shown);
+    let name = emulator.as_deref().map(shown);
     Some(match (state, name) {
         (EmulatorQuiescence::Closed, _) => return None,
         (EmulatorQuiescence::Running, Some("RetroArch")) => "RetroArch is running. EmuWiz cannot tell which game it is playing, so this saved disk is left alone until RetroArch is closed.".into(),
@@ -659,10 +669,7 @@ impl KeptCopyUse<'_> {
     /// Whether the kept folder is free, and when it is not: the emulator in
     /// the way (`None` when a lease or the folder itself is), and whether
     /// that emulator was looked for because every disk is of its kind.
-    fn check(
-        &self,
-        binding: &DirectorySaveBinding,
-    ) -> (EmulatorQuiescence, Option<&'static str>, bool) {
+    fn check(&self, binding: &DirectorySaveBinding) -> (EmulatorQuiescence, Option<String>, bool) {
         let state = |state| (state, None, false);
         let folder = Path::new(&binding.profile);
         let mut paths: Vec<PathBuf> = if folder.exists() {
@@ -706,12 +713,37 @@ impl KeptCopyUse<'_> {
         // A kept disk that is not in a drive just now is not held open, so
         // only the scan can see its emulator (owner 2026-12-05). RetroArch
         // plays every kind and which game it has is not established here;
-        // of the others, only the one the disks belong to.
+        // of the others, only the one the disks belong to. Every emulator
+        // that has played this folder (its row note) and the binding's own
+        // are asked about as well. One the scan has no identity for is
+        // "unknown", never "closed".
         let standalone = standalone_users(&paths);
         let whole_kind = standalone.len() == 1;
-        for emulator in std::iter::once("RetroArch").chain(standalone) {
+        let mut emulators: Vec<String> = std::iter::once("RetroArch")
+            .chain(standalone)
+            .map(str::to_owned)
+            .collect();
+        let played = crate::launch::game_working_copy::read_row_note(folder)
+            .map(|note| note.emulators)
+            .unwrap_or_default();
+        for name in played.into_iter().chain([binding.emulator.clone()]) {
+            // The scan knows FS-UAE by its program name.
+            let name = if name.eq_ignore_ascii_case("FS-UAE") {
+                "fs-uae".to_owned()
+            } else {
+                name
+            };
+            if !name.is_empty()
+                && !emulators
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(&name))
+            {
+                emulators.push(name);
+            }
+        }
+        for emulator in emulators {
             let scanned = DirectorySaveBinding {
-                emulator: emulator.into(),
+                emulator: emulator.clone(),
                 profile: path.to_string_lossy().into_owned(),
                 ..binding.clone()
             };
@@ -1297,7 +1329,9 @@ pub fn undo(
         super::tree_restore::unsettled(&journal.destination_root, journals);
     }
     if journal.status == TreeRestoreStatus::Published {
-        undo_directory_restore(&journal.journal_path, &provider, now)
+        // `<journal>.undone` first: an earlier saved disk this restore kept
+        // for its Undo is released by it (game_working_earlier::undo_hold).
+        undo_directory_restore_marking(&journal.journal_path, &provider, now, true)
     } else {
         recover_directory_restore(&journal.journal_path, &provider, now)
     }

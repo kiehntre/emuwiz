@@ -1166,6 +1166,30 @@ fn only_a_failed_check_of_the_configured_program_can_be_confirmed() {
     assert!(acknowledge_unchecked_program_with(&fixture.paths, None, &other, "x", fail).is_err());
 }
 
+/// Defect 1 at 9c0916a4: a game below a followed folder link (the library's
+/// "Atari 8-bit" folder is a link to where the games really are) is read at
+/// its real file and launched; the real file is never written.
+#[test]
+fn a_game_below_a_folder_link_launches_and_its_real_file_is_unchanged() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root();
+    std::fs::create_dir_all(root.join("library")).unwrap();
+    symlink(root.join("games"), root.join("library/Atari 8-bit")).unwrap();
+    fixture.game = root.join("library/Atari 8-bit/Homebrew Disk.atr");
+    let real = root.join("games/Homebrew Disk.atr");
+    let before = std::fs::read(&real).unwrap();
+
+    let mut launched = fixture.launch().unwrap();
+
+    assert_eq!(wait(&mut launched), Some(0));
+    assert_eq!(std::fs::read(&real).unwrap(), before);
+    // The row itself being a link is still refused, as before.
+    let link = root.join("games/link.atr");
+    symlink(&real, &link).unwrap();
+    let offered = CapturedFileIdentity::capture(&std::fs::symlink_metadata(&link).unwrap());
+    assert!(verify_selected_atr(&link, &fixture.key, &offered).is_err());
+}
+
 #[test]
 fn a_double_sided_double_density_atr_that_planning_accepts_also_launches() {
     // 1440 sectors of 256 bytes (XF551): the largest floppy planning accepts,

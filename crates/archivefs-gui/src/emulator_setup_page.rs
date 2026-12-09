@@ -77,6 +77,13 @@ pub(crate) struct EmulatorSetupPageState {
     native_program: crate::emulator_setup::native_program::NativeProgramState,
 }
 
+impl EmulatorSetupPageState {
+    /// Shows `message` on `emulator`'s card until the next pick.
+    pub(crate) fn reject(&mut self, emulator: OverridableEmulator, message: String) {
+        self.picker_rejection = Some((emulator, message));
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RetroArchSetupStatus {
     NotChecked,
@@ -122,6 +129,9 @@ pub(crate) enum EmulatorSetupAction {
     /// Remove the configuration-folder override and re-run automatic
     /// detection.
     ResetConfigurationFolderOverride(OverridableEmulator),
+    /// Start the chosen Xenia program once, with no game, so it makes its
+    /// own settings folder (a Xenia that has never been started has none).
+    StartXeniaOnce(std::path::PathBuf),
 }
 
 fn adapter_name(adapter_id: &str) -> &'static str {
@@ -144,6 +154,7 @@ fn adapter_name(adapter_id: &str) -> &'static str {
         "desmume" => "DeSmuME",
         "hatari" => "Hatari",
         "beebjit" => "beebjit",
+        "ryujinx" => "Ryujinx",
         "mgba" => "mGBA",
         "mesen" => "Mesen 2",
         "snes9x" => "Snes9x",
@@ -356,6 +367,30 @@ fn pick_executable_candidate(
     crate::ui::picker::take(ui.ctx(), slot)
 }
 
+/// A Xenia that has never been started has no settings folder, and EmuWiz
+/// does not make one: the person starts Xenia once and it makes its own.
+/// Shown only while the standard folder is missing.
+fn xenia_first_start_action(
+    ui: &mut egui::Ui,
+    chosen: &std::path::Path,
+) -> Option<EmulatorSetupAction> {
+    let data_home = archivefs_core::patch_manager::xenia_data_home_from_environment()?;
+    if archivefs_core::patch_manager::standard_xenia_configuration_root(&data_home).is_some() {
+        return None;
+    }
+    ui.label(XENIA_FIRST_START_TEXT);
+    widgets::action_button(
+        ui,
+        "Start Xenia once",
+        widgets::ActionStyle::Secondary,
+        true,
+    )
+    .clicked()
+    .then(|| EmulatorSetupAction::StartXeniaOnce(chosen.to_path_buf()))
+}
+
+pub(crate) const XENIA_FIRST_START_TEXT: &str = "Xenia has not been started on this computer yet, so it has no settings folder. Start it once (it makes the folder itself), close it, then press Check emulators. EmuWiz changes nothing in it.";
+
 fn pick_configuration_folder_candidate(
     ui: &egui::Ui,
     emulator: OverridableEmulator,
@@ -410,8 +445,32 @@ fn show_path_override_controls(
             if let Some(picked) = pick_executable_candidate(ui, emulator, choose) {
                 match classify_picked_executable(&picked) {
                     PickedExecutable::Usable => {
-                        *picker_rejection = None;
-                        action = Some(EmulatorSetupAction::SetExecutableOverride(emulator, picked));
+                        // Xenia's program is never found by name, so the
+                        // choice itself is checked: a regular file, no link,
+                        // a Linux program (ELF or AppImage). It is not run
+                        // to find out.
+                        let refusal = (emulator == OverridableEmulator::Xenia)
+                            .then(|| {
+                                archivefs_core::patch_manager::validate_chosen_xenia_executable(
+                                    &picked,
+                                )
+                                .err()
+                            })
+                            .flatten();
+                        match refusal {
+                            Some(refusal) => {
+                                *picker_rejection = Some((
+                                    emulator,
+                                    format!("That cannot be used as Xenia: {}.", refusal.detail),
+                                ));
+                            }
+                            None => {
+                                *picker_rejection = None;
+                                action = Some(EmulatorSetupAction::SetExecutableOverride(
+                                    emulator, picked,
+                                ));
+                            }
+                        }
                     }
                     PickedExecutable::NotAFile => {
                         *picker_rejection = Some((
@@ -451,6 +510,12 @@ fn show_path_override_controls(
                 message,
                 widgets::StatusTone::Warning,
             );
+        }
+        if emulator == OverridableEmulator::Xenia
+            && let Some(chosen) = overrides.executable(emulator)
+            && let Some(first_start) = xenia_first_start_action(ui, chosen)
+        {
+            action = Some(first_start);
         }
     }
     if emulator.supports_configuration_folder_override() {

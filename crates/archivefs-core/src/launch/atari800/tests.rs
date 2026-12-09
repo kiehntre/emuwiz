@@ -147,12 +147,11 @@ fn xfd_requests_scratch_and_never_receives_original_argv() {
         prepared.original_plan().sandbox_plan().declaration(),
         Atari800MediaFormat::Xfd.safety()
     );
+    // The disk handed over is the game's kept working copy (owner
+    // instruction 10, 2026-12-05), never the library file.
     assert_eq!(
-        command.arguments.last().unwrap(),
-        &prepared
-            .workspace_path()
-            .join("media/primary-00.xfd")
-            .into_os_string()
+        kept_disk(&f, &command.arguments).extension().unwrap(),
+        "xfd"
     );
     for source in prepared.original_plan().sandbox_plan().sources() {
         assert!(
@@ -161,6 +160,20 @@ fn xfd_requests_scratch_and_never_receives_original_argv() {
                 .contains(&source.original_path.clone().into_os_string())
         );
     }
+}
+
+/// The game's kept working disk: the last argument, inside the manager's
+/// store, under a name EmuWiz made (never the library file's own name).
+fn kept_disk(f: &Fixture, arguments: &[OsString]) -> PathBuf {
+    let disk = PathBuf::from(arguments.last().unwrap());
+    assert!(
+        disk.starts_with(f.manager.disk_copies().unwrap().root()),
+        "{}",
+        disk.display()
+    );
+    assert_eq!(disk.file_stem().unwrap(), "disk");
+    assert_ne!(disk, f.media.path);
+    disk
 }
 
 #[test]
@@ -180,7 +193,7 @@ fn exact_xl_argv_uses_only_private_config_and_rom_media_copies() {
         "-xlxe_rom".into(),
         root.join("media/secondary-01.rom").into_os_string(),
         "-nobasic".into(),
-        root.join("media/primary-00.atr").into_os_string(),
+        kept_disk(&f, &p.command_preview().arguments).into_os_string(),
     ];
     assert_eq!(p.command_preview().arguments, expected);
     assert_eq!(p.command_preview().executable, f.profile.executable);
@@ -313,7 +326,7 @@ test -f "$2" || exit 16
 printf config-write > "$2"
 for arg do
     case "$arg" in
-        */media/primary-00.atr|*/media/secondary-01.rom) printf disk-write > "$arg";;
+        */game-working/*|*/media/secondary-01.rom) printf disk-write > "$arg";;
     esac
 done
 printf new-save > "$XDG_STATE_HOME/session.state"
@@ -693,8 +706,10 @@ fn selected_game_switch_does_not_spawn_stale_request() {
 fn scratch_tampering_fails_and_never_uses_source_as_fallback() {
     let f = Fixture::new(Atari800MediaFormat::Atr);
     let p = f.prepare();
+    // The disk that would be handed over is changed behind EmuWiz's back
+    // between the check and the start.
     fs::write(
-        p.workspace_path().join("media/primary-00.atr"),
+        kept_disk(&f, &p.command_preview().arguments),
         b"changed scratch",
     )
     .unwrap();
@@ -910,4 +925,108 @@ fn changed_removed_or_symlinked_firmware_refuses_before_spawn() {
         assert!(prepared.spawn(&f.profile, &f.media).is_err(), "{change}");
         assert!(!workspace.join("ran").exists(), "{change}");
     }
+}
+
+/// Owner instruction 2026-12-05 (instructions 4 and 8): a game on a linked
+/// disk must be able to save, and the linked original is never modified.
+#[test]
+fn a_linked_disk_is_played_from_its_kept_copy_and_the_save_is_there_next_time() {
+    let mut f = Fixture::new(Atari800MediaFormat::Atr);
+    let real = f.media.path.canonicalize().unwrap();
+    let before = std::fs::read(&real).unwrap();
+    let modified = std::fs::metadata(&real).unwrap().modified().unwrap();
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("Game.atr");
+    symlink(&real, &link).unwrap();
+    f.media.path = link.clone();
+    let store = crate::launch::safe_launch_sandbox::KeptDisks::at(
+        links
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("data/game-working"),
+    );
+    // One start: the disk Atari800 is given.
+    let session = |f: &Fixture| {
+        let prepared = f
+            .plan()
+            .prepare_keeping_saves_in(&f.manager, &f.profile, &f.media, Some(&store))
+            .unwrap();
+        assert!(
+            !prepared
+                .command
+                .arguments
+                .iter()
+                .any(|argument| Path::new(argument) == real || Path::new(argument) == link),
+            "the original is never handed over"
+        );
+        prepared
+            .command
+            .arguments
+            .iter()
+            .map(PathBuf::from)
+            .find(|argument| argument.starts_with(store.root()))
+            .expect("the kept copy is the disk the emulator is given")
+    };
+    let disk = session(&f);
+    assert_eq!(std::fs::read(&disk).unwrap(), before);
+    // The game saves onto its disk; the emulator is closed.
+    let mut saved = before.clone();
+    *saved.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&disk, &saved).unwrap();
+    // Next start: the same disk, with the save.
+    assert_eq!(session(&f), disk);
+    assert_eq!(std::fs::read(&disk).unwrap(), saved);
+    // The original: same bytes, same time; the link is still a link.
+    assert_eq!(std::fs::read(&real).unwrap(), before);
+    assert_eq!(
+        std::fs::metadata(&real).unwrap().modified().unwrap(),
+        modified
+    );
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // The original is replaced: not started, and the saved disk is kept.
+    std::fs::remove_file(&real).unwrap();
+    let mut other = before.clone();
+    other.extend_from_slice(&before);
+    std::fs::write(&real, &other).unwrap();
+    assert_eq!(std::fs::read(&disk).unwrap(), saved);
+}
+
+/// Owner instruction 10 (2026-12-05): an ordinary library disk is played
+/// from its kept working copy too.
+#[test]
+fn an_ordinary_disk_is_played_from_its_kept_copy_and_the_original_is_not_handed_over() {
+    let f = Fixture::new(Atari800MediaFormat::Atr);
+    let before = std::fs::read(&f.media.path).unwrap();
+    let store = f.manager.disk_copies().unwrap();
+    assert!(store.root().starts_with(f.temp.path()));
+    let disk = |f: &Fixture| {
+        let prepared = f.prepare();
+        assert!(
+            !prepared
+                .command
+                .arguments
+                .iter()
+                .any(|argument| Path::new(argument) == f.media.path)
+        );
+        prepared
+            .command
+            .arguments
+            .iter()
+            .map(PathBuf::from)
+            .find(|argument| argument.starts_with(store.root()))
+            .expect("the kept copy is the disk Atari800 is given")
+    };
+    let kept = disk(&f);
+    let mut saved = before.clone();
+    *saved.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&kept, &saved).unwrap();
+    assert_eq!(disk(&f), kept);
+    assert_eq!(std::fs::read(&kept).unwrap(), saved);
+    assert_eq!(std::fs::read(&f.media.path).unwrap(), before);
 }

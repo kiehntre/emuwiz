@@ -58,7 +58,7 @@ impl Request {
         Ok(Self {
             plan: plan.clone(),
             candidate: candidate.clone(),
-            content_identity: content_capture(path)?,
+            content_identity: super::row_link::offered(path, capture)?,
         })
     }
 
@@ -301,6 +301,8 @@ mod tests {
 
     #[test]
     fn selected_n64_starts_and_reports_exit_without_touching_the_game() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         for code in [0, 7] {
             let (_dir, roots, plan, candidate) = fixture(code);
             let game = candidate.content.resolved_path.as_ref().unwrap();
@@ -323,6 +325,8 @@ mod tests {
 
     #[test]
     fn changed_content_and_archive_are_refused() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         let (_dir, roots, plan, candidate) = fixture(0);
         let request = Request::offer(&plan, &candidate).unwrap();
         std::fs::write(
@@ -345,6 +349,8 @@ mod tests {
 
     #[test]
     fn fifo_replacing_selected_cartridge_is_refused_without_blocking() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         let (_dir, roots, plan, candidate) = fixture(0);
         let request = Request::offer(&plan, &candidate).unwrap();
         let path = candidate.content.resolved_path.as_ref().unwrap();

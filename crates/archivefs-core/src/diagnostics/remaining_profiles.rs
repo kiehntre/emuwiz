@@ -278,7 +278,7 @@ fn atari800_readiness() -> Option<RemainingEmulatorReadiness> {
             vec![
                 "Profile semantics: EmuWiz-owned setup; your own Atari800 configuration is never read or changed".into(),
                 "Firmware: user-selected OS/BASIC ROMs bound by role, size and SHA-256; contents are not verified".into(),
-                "Media: direct .atr only, in a temporary session whose disk changes are discarded".into(),
+                "Media: direct .atr only, played from a working disk EmuWiz keeps for the game; the original is never changed".into(),
             ],
             "Open an Atari 8-bit game's Launch panel and complete the Atari800 setup, then run Doctor again.",
         ),

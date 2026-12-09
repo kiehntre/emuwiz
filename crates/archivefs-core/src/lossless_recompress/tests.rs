@@ -31,7 +31,20 @@ esac
     )
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    RecompressTool::probe_with(&path, Isolation::Direct).unwrap()
+    // A script written and run at once can meet ETXTBSY ("Text file busy")
+    // when another test thread forks while the write handle is still open:
+    // a kernel race in this test's setup, not a property of the tool. Try
+    // again briefly, as sram_provenance's probe does.
+    let mut tries = 0;
+    loop {
+        match RecompressTool::probe_with(&path, Isolation::Direct) {
+            Err(error) if tries < 5 && error.to_string().contains("Text file busy") => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            other => return other.unwrap(),
+        }
+    }
 }
 
 fn gamecube_iso(path: &Path) -> Vec<u8> {

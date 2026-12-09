@@ -418,8 +418,27 @@ fn a_verified_dsk_launches_in_scratch_and_the_original_never_changes() {
     assert_eq!(lines[0], launched.workspace.display().to_string());
     assert_eq!(lines[1], "--cfg_file");
     assert!(lines[2].starts_with(&launched.workspace.display().to_string()));
-    assert!(lines[3].starts_with(&launched.workspace.display().to_string()));
-    assert!(lines[3].ends_with(".dsk"));
+    // The disk handed over (last) is the game's kept disk (owner instruction
+    // 10, 2026-12-05): in EmuWiz's kept copies under the manager's own base,
+    // under a name EmuWiz made, and never the library file. It is not in the
+    // workspace, so what the game saves is still there after cleanup.
+    let disk = Path::new(*lines.last().unwrap());
+    let kept_copies = f.root().join("run/emuwiz/game-working");
+    assert!(disk.starts_with(&kept_copies), "{}", disk.display());
+    assert!(!disk.starts_with(&launched.workspace));
+    assert_ne!(disk, f.game);
+    assert_eq!(disk.file_name().unwrap(), "disk.dsk");
+    // Caprice32's own F1 Save opens in the kept disk's folder (Option A,
+    // owner instruction 12): nothing else comes between config and disk.
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    assert_eq!(lines[3], "-O");
+    assert_eq!(
+        lines[4],
+        format!("file.dsk_path={}/", disk.parent().unwrap().display())
+    );
+    // What the stand-in wrote went to the kept disk, not to the original.
+    let saved = std::fs::read(disk).unwrap();
+    assert!(saved.starts_with(&before) && saved.ends_with(b"changed\n"));
     // No user config was created beside the program.
     assert!(!f.program.parent().unwrap().join("cap32.cfg").exists());
     // A repeat launch is fresh and works the same way.
@@ -693,4 +712,24 @@ fn a_same_size_same_second_swap_is_refused_by_saved_evidence_and_by_the_byte_com
     assert!(!marker.exists(), "the emulator never ran");
     // Nothing was written to the swapped file.
     assert_eq!(std::fs::read(&lab.disk).unwrap(), other);
+}
+
+/// Defect 1 at 9c0916a4: a game below a followed folder link is read at its
+/// real file and launched; the real file is never written.
+#[test]
+fn a_game_below_a_folder_link_launches_and_its_real_file_is_unchanged() {
+    let mut f = Fixture::complete("exit 0");
+    let root = f.root();
+    std::fs::create_dir_all(root.join("store")).unwrap();
+    let real = root.join("store/Game (Side A).dsk");
+    std::fs::rename(&f.game, &real).unwrap();
+    std::fs::create_dir_all(root.join("library")).unwrap();
+    symlink(root.join("store"), root.join("library/Amstrad CPC")).unwrap();
+    f.game = root.join("library/Amstrad CPC/Game (Side A).dsk");
+    let before = std::fs::read(&real).unwrap();
+
+    let mut launched = f.launch().unwrap();
+
+    assert_eq!(wait(&mut launched), Some(0));
+    assert_eq!(std::fs::read(&real).unwrap(), before);
 }

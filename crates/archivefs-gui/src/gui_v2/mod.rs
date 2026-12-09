@@ -75,6 +75,7 @@ mod identity_review_page;
 mod imagery;
 mod installed_look;
 mod job_card;
+mod known_discoveries_view;
 pub(crate) mod launch_readiness_summary;
 mod legacy;
 pub(crate) mod library;
@@ -119,6 +120,7 @@ mod pad_mouse;
 mod pad_play;
 mod pad_shell;
 mod picture_style;
+mod ps2_style;
 #[cfg(target_os = "linux")]
 mod relocation_page;
 mod romm_title;
@@ -610,6 +612,7 @@ pub(super) struct App {
     converter: OpticalConversionPageState,
     bezel: bezel::BezelPanelState,
     picture_style: picture_style::PictureStyleState,
+    ps2_style: ps2_style::Ps2StyleState,
     hackhash: hackhash::HackHashPageState,
     romm_library: romm_library::RommBrowserState,
     romm_library_job: Option<u64>,
@@ -776,6 +779,7 @@ impl App {
             converter: OpticalConversionPageState::default(),
             bezel: bezel::BezelPanelState::default(),
             picture_style: picture_style::PictureStyleState::default(),
+            ps2_style: ps2_style::Ps2StyleState::default(),
             hackhash: hackhash::HackHashPageState::new(),
             romm_library: romm_library::RommBrowserState::default(),
             romm_library_job: None,
