@@ -24,7 +24,7 @@ type Loaded = Result<Arc<KnownDiscoveries>, String>;
 enum Load {
     NotAsked,
     Loading(Receiver<Option<(PathBuf, Loaded)>>),
-    Ready(Arc<KnownDiscoveries>, PathBuf),
+    Ready(Arc<KnownDiscoveries>),
     Failed(String),
     /// Nothing was found in the data folder; waiting for a chosen file.
     Absent,
@@ -91,8 +91,8 @@ impl KnownView {
             return;
         };
         match receiver.try_recv() {
-            Ok(Some((path, Ok(list)))) => {
-                self.load = Load::Ready(list, path);
+            Ok(Some((_, Ok(list)))) => {
+                self.load = Load::Ready(list);
                 self.found_for = None;
                 self.for_game_key = None;
             }
@@ -143,7 +143,7 @@ impl KnownView {
                 );
                 choose = kit::secondary_button(ui, "Choose another file…").clicked();
             }
-            Load::Ready(list, _) => {
+            Load::Ready(list) => {
                 let list = list.clone();
                 ui.horizontal_wrapped(|ui| {
                     kit::status_chip(ui, NOT_TESTED_LABEL, Chip::Attention);
