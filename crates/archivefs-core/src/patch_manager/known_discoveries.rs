@@ -406,4 +406,17 @@ mod tests {
         assert!(load_known_discoveries(&link).is_err());
         assert!(load_known_discoveries(dir.path()).is_err());
     }
+
+    /// Reads a real list when `KNOWN_DISCOVERIES_FILE` names one (run by hand:
+    /// `cargo test ... -- --ignored`); nothing from it is kept in the repository.
+    #[test]
+    #[ignore]
+    fn a_real_list_loads_with_nothing_skipped() {
+        let Some(path) = std::env::var_os("KNOWN_DISCOVERIES_FILE") else {
+            return;
+        };
+        let list = load_known_discoveries(Path::new(&path)).unwrap();
+        assert!(!list.is_empty());
+        assert_eq!(list.skipped, 0, "entries the loader did not understand");
+    }
 }
