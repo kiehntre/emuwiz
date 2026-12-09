@@ -811,7 +811,7 @@ impl App {
         let organise = &mut self.folder_check.organise;
         ui.add_space(6.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            
+
             match &organise.phase {
                 Phase::Idle | Phase::Failed(_) | Phase::Done(_) => {
                     ui.horizontal_wrapped(|ui| {
