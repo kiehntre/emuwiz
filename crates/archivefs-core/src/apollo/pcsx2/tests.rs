@@ -360,8 +360,47 @@ fn a_portable_install_keeps_its_settings_beside_the_program() {
     assert_eq!(
         data_dir_for(
             &dir.path().join("PCSX2.AppImage"),
-            Path::new("/nonexistent")
+            Path::new("/nonexistent"),
+            Path::new("/nonexistent/.config")
         ),
         Some(fs::canonicalize(dir.path()).unwrap())
     );
+}
+
+#[test]
+fn a_custom_xdg_config_home_is_used_for_the_native_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("custom-config");
+    fs::create_dir_all(xdg.join("PCSX2")).unwrap();
+    let exe = dir.path().join("bin/pcsx2-qt");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, "").unwrap();
+    assert_eq!(
+        data_dir_for(&exe, dir.path(), &xdg),
+        Some(xdg.join("PCSX2"))
+    );
+    // The default ~/.config is not consulted when another folder is given.
+    fs::create_dir_all(dir.path().join(".config/PCSX2")).unwrap();
+    assert_eq!(
+        data_dir_for(&exe, dir.path(), &xdg),
+        Some(xdg.join("PCSX2"))
+    );
+}
+
+#[test]
+fn a_planted_symlink_at_the_old_temp_name_is_never_written_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("victim.txt");
+    fs::write(&target, "keep me").unwrap();
+    let ini = dir.path().join("game.ini");
+    std::os::unix::fs::symlink(&target, dir.path().join(".game.ini.apollo-tmp")).unwrap();
+    write_atomic(&ini, "[EmuCore/GS]\nfilter = 2\n").unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep me");
+    assert!(fs::read_to_string(&ini).unwrap().contains("filter = 2"));
+    let leftovers = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains("apollo-tmp-"))
+        .count();
+    assert_eq!(leftovers, 0);
 }

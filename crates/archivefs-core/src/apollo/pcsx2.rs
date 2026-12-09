@@ -403,7 +403,7 @@ impl IniText {
 /// A PCSX2 installation's data folder: where `inis/` and `gamesettings/`
 /// live. Portable installs (a `portable.ini` beside the program) keep them
 /// next to the program; others use PCSX2's per-user folders.
-pub fn data_dir_for(executable: &Path, home: &Path) -> Option<PathBuf> {
+pub fn data_dir_for(executable: &Path, home: &Path, xdg_config_home: &Path) -> Option<PathBuf> {
     let resolved = fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
     let folder = resolved.parent()?;
     if folder.join("portable.ini").is_file() {
@@ -413,7 +413,7 @@ pub fn data_dir_for(executable: &Path, home: &Path) -> Option<PathBuf> {
     if resolved.to_string_lossy().contains("flatpak") && flatpak.is_dir() {
         return Some(flatpak);
     }
-    let native = home.join(".config/PCSX2");
+    let native = xdg_config_home.join("PCSX2");
     native.is_dir().then_some(native)
 }
 
@@ -467,14 +467,33 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     let dir = path.parent().ok_or("no folder")?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let tmp = dir.join(format!(
-        ".{}.apollo-tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("ini")
-    ));
+    // Exclusively created with a unique name and never following a link, so a
+    // pre-planted symlink can not redirect the write.
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("ini");
+    let (tmp, mut file) = (0u32..16)
+        .find_map(|attempt| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos());
+            let tmp = dir.join(format!(
+                ".{name}.apollo-tmp-{}-{nanos:x}-{attempt}",
+                std::process::id()
+            ));
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .mode(0o600)
+                .open(&tmp)
+                .ok()
+                .map(|f| (tmp, f))
+        })
+        .ok_or("could not create a private temporary file")?;
     let result = (|| {
-        let mut file = fs::File::create(&tmp)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&tmp, path)
     })();
     if result.is_err() {
