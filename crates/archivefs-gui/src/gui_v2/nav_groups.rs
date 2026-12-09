@@ -498,7 +498,7 @@ pub(super) fn show_grouped_sidebar(
         .collect();
     show_reveal_scroll(
         ui,
-        "v2_nav_groups",
+        std::any::TypeId::of::<NavScroll>(),
         height,
         &controls,
         selected.map(|entry| row_id(entry.group, entry.id)),
@@ -1005,6 +1005,10 @@ pub(super) fn paint_icon(
         }
     }
 }
+
+/// Identifies the sidebar list's scroll area (a type, not a text key, so it can never collide
+/// with another area's id).
+struct NavScroll;
 
 #[cfg(test)]
 mod tests {
