@@ -221,6 +221,35 @@ fn an_aged_answer_is_found_again_and_handed_over_meanwhile() {
     }
 }
 
+/// A change that affects every held answer of one kind (a prepared copy was
+/// made) drops them all at once, so the next look is computed afresh instead
+/// of handing over the stale answer; other kinds stay held.
+#[test]
+fn forgetting_a_kind_drops_its_held_answers_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("disk.adf");
+    fs::write(&file, b"first").unwrap();
+    let watch = watch(Path::new("/nowhere"), Duration::from_secs(30));
+    for kind in ["first", "other"] {
+        assert_eq!(
+            settle(|| watch.found(kind, &file, 0, first_byte)),
+            Bounded::Answered(Arc::new(b'f'))
+        );
+    }
+    watch.forget_kind("first");
+    assert!(matches!(
+        watch.found("other", &file, 0, first_byte),
+        Held::Known(Bounded::Answered(_))
+    ));
+    assert!(
+        !matches!(
+            watch.found("first", &file, 0, first_byte),
+            Held::Known(Bounded::Answered(_))
+        ),
+        "the forgotten answer was handed over again"
+    );
+}
+
 #[test]
 fn storage_that_stalls_after_a_good_answer_is_said_within_the_deadline_and_recovers() {
     let dir = tempfile::tempdir().unwrap();
