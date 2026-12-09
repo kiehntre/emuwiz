@@ -94,10 +94,9 @@ enum RetroArchDiscovery {
     Done(ProfileRef, Option<RetroArchInstallDisplay>),
 }
 
-/// Shown with every RetroArch style (owner, 2026-12-06): while a style is in
-/// use, RetroArch's own "save configuration on exit" is off for that launch,
-/// so the style never reaches the person's settings file.
-pub(super) const SESSION_SETTINGS_NOTICE: &str = "While a picture style is in use, changes you make in RetroArch's own menu during that game are not saved when you quit. Games without a style save their settings exactly as before.";
+/// Shown with every RetroArch style: what happens to the person's RetroArch
+/// settings during a styled game.
+pub(super) const SESSION_SETTINGS_NOTICE: &str = "Settings you change in RetroArch's own menu during a styled game are saved when you quit, as usual. The picture style itself is never saved into RetroArch's settings, so your other games are not affected. If you close EmuWiz while the game is running, that session's menu changes are not saved.";
 
 /// The emulator the panel is drawn for.
 enum Route<'a> {
@@ -619,9 +618,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_retroarch_notice_says_menu_changes_are_not_saved() {
-        assert!(SESSION_SETTINGS_NOTICE.contains("not saved"));
-        assert!(SESSION_SETTINGS_NOTICE.contains("Games without a style"));
+    fn the_retroarch_notice_says_menu_changes_are_kept_and_the_style_is_not() {
+        assert!(SESSION_SETTINGS_NOTICE.contains("saved when you quit"));
+        assert!(SESSION_SETTINGS_NOTICE.contains("never saved into RetroArch's settings"));
     }
 
     #[test]

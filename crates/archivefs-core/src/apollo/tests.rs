@@ -283,8 +283,18 @@ mod retroarch {
 
     /// A RetroArch settings file and a shader folder holding `presets`.
     fn install(dir: &Path, driver: Option<&str>, presets: &[&str]) -> std::path::PathBuf {
+        install_with(dir, driver, presets, "true", "")
+    }
+
+    fn install_with(
+        dir: &Path,
+        driver: Option<&str>,
+        presets: &[&str],
+        save_on_exit: &str,
+        extra: &str,
+    ) -> std::path::PathBuf {
         let config = dir.join("retroarch.cfg");
-        let mut text = String::from("config_save_on_exit = \"true\"\n");
+        let mut text = format!("config_save_on_exit = \"{save_on_exit}\"\n{extra}");
         if let Some(driver) = driver {
             text.push_str(&format!("video_driver = \"{driver}\"\n"));
         }
@@ -411,49 +421,60 @@ mod retroarch {
         );
     }
 
-    #[test]
-    fn play_follows_the_remembered_choice_and_own_settings_add_nothing() {
-        let temp = tempfile::tempdir().unwrap();
-        let config = install(temp.path(), Some("vulkan"), SLANG_ALL);
-        let before = std::fs::read(&config).unwrap();
-        let store = temp.path().join("display_presets.json");
-        let out = temp.path().join("apollo");
-        let shaders = temp.path().join("shaders");
-        let run = |game: &str| {
-            let mut arguments = Vec::new();
+    struct Play {
+        store: std::path::PathBuf,
+        out: std::path::PathBuf,
+        backups: std::path::PathBuf,
+        shaders: std::path::PathBuf,
+        config: std::path::PathBuf,
+    }
+
+    impl Play {
+        fn new(dir: &Path, save_on_exit: &str, extra: &str) -> Self {
+            let config = install_with(dir, Some("vulkan"), SLANG_ALL, save_on_exit, extra);
+            Self {
+                store: dir.join("display_presets.json"),
+                out: dir.join("apollo"),
+                backups: dir.join("backups"),
+                shaders: dir.join("shaders"),
+                config,
+            }
+        }
+
+        fn run(&self, game: &str) -> (Option<AppliedStyle>, Vec<OsString>) {
+            let mut arguments: Vec<OsString> = vec!["game.hdf".into()];
             let applied = apply_remembered_retroarch_style(
-                &store,
-                &out,
+                &self.store,
+                &self.out,
+                &self.backups,
                 "Amiga",
                 Some(game),
-                &config,
-                Some(&shaders),
+                &self.config,
+                Some(&self.shaders),
                 &mut arguments,
             );
             (applied, arguments)
-        };
+        }
 
-        // Nothing remembered: the command is untouched.
-        assert_eq!(run("dizzy"), (None, Vec::new()));
+        fn choose(&self, preset: VisualPreset) {
+            set_display_choice_at(
+                &self.store,
+                &DisplayChoice::system(RA, "Amiga", Some(preset)),
+            )
+            .unwrap();
+        }
+    }
 
-        set_display_choice_at(
-            &store,
-            &DisplayChoice::system(RA, "Amiga", Some(VisualPreset::ClassicCrt)),
-        )
-        .unwrap();
-        let (applied, arguments) = run("dizzy");
-        assert_eq!(applied, Some(VisualPreset::ClassicCrt));
-        let appended = std::path::PathBuf::from(&arguments[1]);
-        assert!(appended.starts_with(&out));
-        assert_eq!(
-            std::fs::read_to_string(appended).unwrap(),
-            appended_settings()
-        );
-        assert!(Path::new(&arguments[3]).ends_with("crt/crt-geom.slangp"));
-
+    #[test]
+    fn nothing_remembered_or_own_settings_add_nothing_and_never_touch_the_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let play = Play::new(temp.path(), "true", "");
+        let before = std::fs::read(&play.config).unwrap();
+        assert!(play.run("dizzy").0.is_none());
+        play.choose(VisualPreset::ClassicCrt);
         // An FS-UAE choice never reaches RetroArch.
         set_display_choice_at(
-            &store,
+            &play.store,
             &DisplayChoice::game(
                 super::super::FSUAE_EMULATOR_ID,
                 "Amiga",
@@ -462,13 +483,194 @@ mod retroarch {
             ),
         )
         .unwrap();
-        assert_eq!(run("other").0, Some(VisualPreset::ClassicCrt));
+        assert_eq!(
+            play.run("other").0.map(|a| a.preset),
+            Some(VisualPreset::ClassicCrt)
+        );
+        set_display_choice_at(
+            &play.store,
+            &DisplayChoice::game(RA, "Amiga", "dizzy", None),
+        )
+        .unwrap();
+        let (applied, arguments) = play.run("dizzy");
+        assert!(applied.is_none());
+        assert_eq!(arguments, vec![OsString::from("game.hdf")]);
+        assert_eq!(std::fs::read(&play.config).unwrap(), before);
+    }
 
-        // "RetroArch's own settings" for one game adds nothing.
-        set_display_choice_at(&store, &DisplayChoice::game(RA, "Amiga", "dizzy", None)).unwrap();
-        assert_eq!(run("dizzy"), (None, Vec::new()));
+    #[test]
+    fn a_person_who_does_not_save_on_exit_gets_the_guarded_append_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let play = Play::new(temp.path(), "false", "");
+        play.choose(VisualPreset::ClassicCrt);
+        let (applied, arguments) = play.run("dizzy");
+        let applied = applied.unwrap();
+        assert!(applied.writeback.is_none());
+        let appended = std::path::PathBuf::from(&arguments[2]);
+        assert_eq!(arguments[1], OsString::from("--appendconfig"));
+        assert_eq!(
+            std::fs::read_to_string(appended).unwrap(),
+            appended_settings()
+        );
+        assert!(Path::new(&arguments[4]).ends_with("crt/crt-geom.slangp"));
+    }
 
-        // The person's RetroArch settings file was only read.
-        assert_eq!(std::fs::read(&config).unwrap(), before);
+    #[test]
+    fn a_settings_file_with_include_lines_takes_the_guarded_route_not_a_lossy_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let play = Play::new(temp.path(), "true", "#include \"more.cfg\"\n");
+        play.choose(VisualPreset::ClassicCrt);
+        let (applied, arguments) = play.run("dizzy");
+        assert!(applied.unwrap().writeback.is_none());
+        assert!(arguments.iter().any(|a| a == "--appendconfig"));
+        assert!(!arguments.iter().any(|a| a == "--config"));
+    }
+
+    #[test]
+    fn a_person_who_saves_on_exit_runs_on_a_copy_that_keeps_everything_but_the_style() {
+        let temp = tempfile::tempdir().unwrap();
+        let play = Play::new(
+            temp.path(),
+            "true",
+            "audio_volume = \"0.0\"\naspect_ratio_index = \"21\"\nsavefile_directory = \"~/saves\"\n",
+        );
+        let before = std::fs::read(&play.config).unwrap();
+        play.choose(VisualPreset::ClassicCrt);
+        let (applied, arguments) = play.run("dizzy");
+        let pending = applied.unwrap().writeback.unwrap();
+        // Arguments: game, --config <copy>, --set-shader <preset>.
+        assert_eq!(arguments[1], OsString::from("--config"));
+        let copy = std::path::PathBuf::from(&arguments[2]);
+        assert!(copy.starts_with(&play.out));
+        assert!(!arguments.iter().any(|a| a == "--appendconfig"));
+        let text = std::fs::read_to_string(&copy).unwrap();
+        // Their own settings survive; the style's shape replaces theirs;
+        // saving on exit stays on so menu changes are saved to the copy.
+        assert_eq!(config_value(&text, "audio_volume"), Some("0.0"));
+        assert_eq!(config_value(&text, "savefile_directory"), Some("~/saves"));
+        assert_eq!(config_value(&text, "config_save_on_exit"), Some("true"));
+        assert_eq!(
+            config_value(&text, "aspect_ratio_index"),
+            Some(CORE_PROVIDED_ASPECT_INDEX)
+        );
+        // History and playlists stay the person's own files, not the copy's.
+        let real_dir = play.config.parent().unwrap();
+        assert_eq!(
+            config_value(&text, "content_history_directory"),
+            Some(real_dir.to_str().unwrap())
+        );
+        assert_eq!(std::fs::read(&play.config).unwrap(), before);
+        // RetroArch may leave files beside its copy; they go with the folder.
+        std::fs::write(
+            copy.parent().unwrap().join("content_video_history.lpl"),
+            "x",
+        )
+        .unwrap();
+        let folder = copy.parent().unwrap().to_path_buf();
+        pending.discard();
+        assert!(!copy.exists());
+        assert!(!folder.exists());
+        // Nothing outside the launch's own folder is touched.
+        assert!(play.out.exists());
+    }
+
+    #[test]
+    fn a_history_folder_the_person_named_is_left_as_written() {
+        // A `~` (or absolute) history folder resolves the same way for the copy
+        // as for their own file, whatever HOME RetroArch runs with (for example
+        // an AppImage's `.home`), so it is not rewritten with EmuWiz's HOME.
+        let temp = tempfile::tempdir().unwrap();
+        let play = Play::new(
+            temp.path(),
+            "true",
+            "content_history_directory = \"~/history\"\ncontent_favorites_directory = \"/abs/favs\"\n",
+        );
+        play.choose(VisualPreset::ClassicCrt);
+        let (applied, arguments) = play.run("dizzy");
+        let pending = applied.unwrap().writeback.unwrap();
+        let copy = std::path::PathBuf::from(&arguments[2]);
+        let text = std::fs::read_to_string(&copy).unwrap();
+        assert_eq!(
+            config_value(&text, "content_history_directory"),
+            Some("~/history")
+        );
+        assert_eq!(
+            config_value(&text, "content_favorites_directory"),
+            Some("/abs/favs")
+        );
+        // The ones left at RetroArch's default are still pinned to their folder.
+        let real_dir = play.config.parent().unwrap();
+        assert_eq!(
+            config_value(&text, "content_image_history_directory"),
+            Some(real_dir.to_str().unwrap())
+        );
+        pending.discard();
+    }
+
+    #[test]
+    fn after_play_the_persons_menu_changes_are_kept_and_the_style_never_is() {
+        use crate::launch::cheat_runtime_retroarch::settings_writeback::write_back;
+        let temp = tempfile::tempdir().unwrap();
+        let play = Play::new(
+            temp.path(),
+            "true",
+            "audio_volume = \"0.0\"\naspect_ratio_index = \"21\"\nvideo_shader_enable = \"true\"\n",
+        );
+        play.choose(VisualPreset::ClassicCrt);
+        let pending = play.run("dizzy").0.unwrap().writeback.unwrap();
+        // What RetroArch does on exit: it saves the copy, with the person's
+        // menu change (volume) and the launch's own values (shape, shader).
+        let copy = pending.writeback.copy.clone();
+        let saved = std::fs::read_to_string(&copy)
+            .unwrap()
+            .replace("audio_volume = \"0.0\"", "audio_volume = \"-6.0\"")
+            .replace(
+                "video_shader_enable = \"true\"",
+                "video_shader_enable = \"false\"",
+            )
+            + "video_shader = \"/s/crt-geom.slangp\"\n";
+        std::fs::write(&copy, saved).unwrap();
+        let outcome = write_back(&pending.writeback);
+        assert!(matches!(
+            outcome,
+            crate::launch::cheat_runtime_retroarch::settings_writeback::Writeback::Saved { .. }
+        ));
+        let real = std::fs::read_to_string(&play.config).unwrap();
+        assert_eq!(config_value(&real, "audio_volume"), Some("-6.0"));
+        // Not retained: the style's shape and shader.
+        assert_eq!(config_value(&real, "aspect_ratio_index"), Some("21"));
+        assert_eq!(config_value(&real, "video_shader_enable"), Some("true"));
+        assert_eq!(config_value(&real, "video_shader"), None);
+        // Their file as it was is backed up first.
+        assert!(std::fs::read_dir(&play.backups).unwrap().next().is_some());
+        pending.discard();
+    }
+
+    #[test]
+    fn a_settings_file_changed_meanwhile_wins_and_nothing_is_written() {
+        use crate::launch::cheat_runtime_retroarch::settings_writeback::write_back;
+        let temp = tempfile::tempdir().unwrap();
+        let play = Play::new(temp.path(), "true", "audio_volume = \"0.0\"\n");
+        play.choose(VisualPreset::ClassicCrt);
+        let pending = play.run("dizzy").0.unwrap().writeback.unwrap();
+        let copy = pending.writeback.copy.clone();
+        let saved = std::fs::read_to_string(&copy)
+            .unwrap()
+            .replace("audio_volume = \"0.0\"", "audio_volume = \"-6.0\"");
+        std::fs::write(&copy, saved).unwrap();
+        // Changed by hand while the game ran.
+        std::fs::write(
+            &play.config,
+            "config_save_on_exit = \"true\"\naudio_volume = \"3.0\"\n",
+        )
+        .unwrap();
+        let outcome = write_back(&pending.writeback);
+        assert!(matches!(
+            outcome,
+            crate::launch::cheat_runtime_retroarch::settings_writeback::Writeback::NotSaved(_)
+        ));
+        let real = std::fs::read_to_string(&play.config).unwrap();
+        assert_eq!(config_value(&real, "audio_volume"), Some("3.0"));
+        pending.discard();
     }
 }

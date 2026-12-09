@@ -418,7 +418,31 @@ pub fn plan_sandbox(
                 "reference-bearing manifests require a separate audited rebase contract",
             ));
         }
-        let source = capture(&member.source, MAX_MEMBER_BYTES)?;
+        // Game media reached through a library link (a file link, or a
+        // followed folder link above it) is copied from the real file the
+        // shared link gate resolves it to. Config and state inputs stay
+        // strict. The emulator only ever sees the scratch copy.
+        let resolved;
+        let member_source = if matches!(
+            member.role,
+            MediaRole::PrimaryMedia | MediaRole::SecondaryMedia
+        ) {
+            match crate::launch::linked_content::linked_real_file(&member.source) {
+                Some(Ok(real)) => {
+                    resolved = real;
+                    resolved.as_path()
+                }
+                Some(Err(_)) => {
+                    return Err(policy(
+                        "linked game file cannot be used (the link is broken or leads somewhere refused)",
+                    ));
+                }
+                None => member.source.as_path(),
+            }
+        } else {
+            member.source.as_path()
+        };
+        let source = capture(member_source, MAX_MEMBER_BYTES)?;
         if plan.members.iter().any(|m| {
             m.source.original_identity.device == source.original_identity.device
                 && m.source.original_identity.inode == source.original_identity.inode

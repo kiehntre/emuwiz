@@ -5,8 +5,7 @@ use super::nav_groups::{self, neighbour_entry};
 use super::simple_shell::Destination;
 use super::*;
 
-// Tall enough that the larger cover cards fit the Library grid beneath its filter rows.
-const SIZE: [f32; 2] = [1400.0, 1100.0];
+const SIZE: [f32; 2] = [1400.0, 900.0];
 
 fn app(context: &egui::Context) -> App {
     let mut app = fixture(context);
@@ -1307,7 +1306,13 @@ mod journey {
         assert_eq!(pad.destination(), Some(Destination::Library));
         assert!(matches!(pad.app.router.current, Route::BrowsePlay));
 
-        // Verify Games is reachable and opens its page.
+        // Verify Games sits under the compact layout's filters panel: open the
+        // panel with A, then reach and open Verify Games.
+        pad.focus(
+            |l| l.starts_with("Collections, systems and view"),
+            "the filters panel",
+        );
+        pad.tap(south);
         pad.focus(|l| l == "Verify Games", "Verify Games");
         pad.tap(south);
         assert_ne!(
@@ -1448,7 +1453,9 @@ mod spatial {
             "it is to the right of the sidebar"
         );
         assert!(
-            (to.center().y - from.center().y).abs() < from.height() * 2.5,
+            // The compact layout's content block is short, so its first
+            // control is within three sidebar rows of the one you left.
+            (to.center().y - from.center().y).abs() < from.height() * 3.0,
             "landed level with the sidebar row, not at the top of the page: {from:?} → {to:?}"
         );
     }

@@ -1,5 +1,5 @@
 //! Which game a disc image is, for keying saved cheats (PS1, PS2, PSP,
-//! Dreamcast, GameCube).
+//! Dreamcast, GameCube; Xbox and Xbox 360 through [`super::xbox_disc_key`]).
 //!
 //! A whole-file hash is wrong for discs: it reads hundreds of megabytes (or
 //! gigabytes, possibly from remote-backed storage), a `.cue` hashes only its
@@ -55,6 +55,13 @@ pub fn platform_hint(system: &str) -> Option<&'static str> {
 
 /// The disc key for `path` played as `system`, or why there is none.
 pub fn identify(path: &Path, system: &str) -> Result<DiscKey, String> {
+    // Xbox and Xbox 360 (PHOENIX 2026-12-04): keyed by the executable's own
+    // headers, title and build, in [`super::xbox_disc_key`].
+    match system {
+        "xbox" => return super::xbox_disc_key::xbox(path),
+        "xbox360" => return super::xbox_disc_key::xbox360(path),
+        _ => {}
+    }
     let hint = platform_hint(system).ok_or("not a disc machine")?;
     // The platform comes from the finder profile the person chose for this
     // game (an explicit assignment), never from the file name.

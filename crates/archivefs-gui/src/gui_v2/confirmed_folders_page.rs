@@ -17,6 +17,7 @@ use eframe::egui;
 use super::activity::CancelPolicy;
 use super::backend::Command;
 use super::{App, Route};
+use crate::ui::page_kit::{self, Chip};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -219,10 +220,13 @@ impl App {
             .id_salt("v2_folder_systems")
             .show(ui, |ui| {
                 let state = &mut self.folder_systems;
-                ui.heading("Folder systems");
-                ui.label("Confirm once that a folder holds games for one system. Its games, and games added to it later, then play without asking. This is your choice, not identification: a file whose own content or a catalogue shows another system still asks, and Play still checks each file.");
+                page_kit::page_header(
+                    ui,
+                    "Detect Game Systems",
+                    "Which system each game folder holds.",
+                    None,
+                );
                 if let Some(result) = &state.result {
-                    ui.add_space(4.0);
                     ui.label(result);
                 }
                 if let Some(error) = &state.error {
@@ -231,19 +235,98 @@ impl App {
                 if busy {
                     ui.label("Working…");
                 }
-                ui.add_space(8.0);
-                ui.strong("Confirmed folders");
+                // The warning stays where the choice is made.
+                ui.label("Accepting is your choice, not identification: Play still checks each file.");
+                ui.add_space(6.0);
+                let offered: Vec<Candidate> = state
+                    .candidates
+                    .iter()
+                    .filter(|c| !c.already_confirmed)
+                    .cloned()
+                    .collect();
+                page_kit::section_title(ui, "Folders to confirm");
+                if offered.is_empty() && state.loaded {
+                    ui.label("Nothing to confirm.");
+                }
+                let ready = offered.iter().filter(|c| offerable(c)).count();
+                if ready > 1
+                    && page_kit::primary_button(ui, &format!("Accept all {ready} that agree")).clicked()
+                    && !busy
+                {
+                    action = Some(FolderAction::Confirm(
+                        offered
+                            .iter()
+                            .filter(|c| offerable(c))
+                            .map(|c| (c.folder.clone(), c.platform.clone()))
+                            .collect(),
+                    ));
+                    state.ticked.clear();
+                }
+                ui.add_space(6.0);
+                page_kit::card_grid(ui, "detect-candidates", 340.0, offered.len(), |ui, index| {
+                    let candidate = &offered[index];
+                    let key = (candidate.folder.clone(), candidate.platform.clone());
+                    let name = archivefs_core::platform::display_name_for(&candidate.platform);
+                    ui.label(
+                        egui::RichText::new(folder_name(&candidate.folder))
+                            .size(page_kit::H3)
+                            .strong(),
+                    )
+                    .on_hover_text(candidate.folder.display().to_string());
+                    ui.label(format!("Looks like {name}"));
+                    ui.horizontal_wrapped(|ui| {
+                        page_kit::status_chip(
+                            ui,
+                            &format!("{} game{}", candidate.games, plural(candidate.games)),
+                            Chip::Neutral,
+                        );
+                        if candidate.mixed > 0 {
+                            page_kit::status_chip(ui, "Mixed: not offered", Chip::Problem);
+                        } else if candidate.conflicts > 0 || candidate.left_out > 0 {
+                            page_kit::status_chip(ui, "Some games keep their own", Chip::Attention);
+                        } else if offerable(candidate) {
+                            page_kit::status_chip(ui, "All agree", Chip::Good);
+                        }
+                        if state.ticked.contains(&key) {
+                            page_kit::status_chip(ui, "Chosen from Play", Chip::Neutral);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if offerable(candidate)
+                            && page_kit::primary_button(ui, "Accept").clicked()
+                            && !busy
+                        {
+                            action = Some(FolderAction::Confirm(vec![key.clone()]));
+                            state.ticked.remove(&key);
+                        }
+                        ui.menu_button("Review", |ui| {
+                            ui.label(candidate_text(candidate));
+                        });
+                    });
+                });
+                ui.add_space(10.0);
+                page_kit::section_title(ui, "Confirmed folders");
                 if state.rules.is_empty() {
                     ui.label("None yet.");
                 }
-                for (rule, rule_state) in &state.rules {
+                let rules = state.rules.clone();
+                page_kit::card_grid(ui, "detect-confirmed", 340.0, rules.len(), |ui, index| {
+                    let (rule, rule_state) = &rules[index];
+                    ui.label(
+                        egui::RichText::new(folder_name(&rule.folder))
+                            .size(page_kit::H3)
+                            .strong(),
+                    )
+                    .on_hover_text(rule.folder.display().to_string());
+                    ui.label(archivefs_core::platform::display_name_for(&rule.platform));
+                    let tone = if *rule_state == RuleState::Active {
+                        Chip::Good
+                    } else {
+                        Chip::Attention
+                    };
+                    page_kit::status_chip(ui, state_text(*rule_state), tone);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(format!(
-                            "{}: {}",
-                            rule.folder.display(),
-                            archivefs_core::platform::display_name_for(&rule.platform)
-                        ));
-                        ui.small(state_text(*rule_state));
                         if ui
                             .add_enabled(!busy, egui::Button::new("Undo"))
                             .on_hover_text("Removes this confirmation. Each game gets back the system EmuWiz had before; a system you chose for one game stays.")
@@ -262,79 +345,24 @@ impl App {
                             )]));
                         }
                     });
-                }
+                });
                 ui.add_space(8.0);
-                ui.strong("Folders you could confirm");
-                ui.label("These folders' systems were taken from their names or from a game folder's saved system. Tick the ones that are right; the counts show what confirming would do.");
-                let offered: Vec<&Candidate> =
-                    state.candidates.iter().filter(|c| !c.already_confirmed).collect();
-                if offered.is_empty() && state.loaded {
-                    ui.label("Nothing to confirm.");
-                }
-                let mut all = !offered.is_empty()
-                    && offered
-                        .iter()
-                        .filter(|c| offerable(c))
-                        .all(|c| state.ticked.contains(&(c.folder.clone(), c.platform.clone())));
-                if offered.iter().any(|c| offerable(c))
-                    && ui.checkbox(&mut all, "Tick every folder that can be confirmed").changed()
-                {
-                    for c in offered.iter().filter(|c| offerable(c)) {
-                        let key = (c.folder.clone(), c.platform.clone());
-                        if all {
-                            state.ticked.insert(key);
-                        } else {
-                            state.ticked.remove(&key);
-                        }
-                    }
-                }
-                for candidate in &offered {
-                    let key = (candidate.folder.clone(), candidate.platform.clone());
-                    let mut ticked = state.ticked.contains(&key);
-                    let name = archivefs_core::platform::display_name_for(&candidate.platform);
-                    ui.horizontal_wrapped(|ui| {
-                        let label = format!("{}: {name}", candidate.folder.display());
-                        if ui
-                            .add_enabled(offerable(candidate), egui::Checkbox::new(&mut ticked, label))
-                            .changed()
-                        {
-                            if ticked {
-                                state.ticked.insert(key.clone());
-                            } else {
-                                state.ticked.remove(&key);
-                            }
-                        }
-                        ui.small(candidate_text(candidate));
-                    });
-                }
-                if !state.ticked.is_empty() {
-                    let games: usize = state
-                        .candidates
-                        .iter()
-                        .filter(|c| state.ticked.contains(&(c.folder.clone(), c.platform.clone())))
-                        .map(|c| c.games)
-                        .sum();
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(format!(
-                                "Confirm {} folder{} ({games} game{})",
-                                state.ticked.len(),
-                                plural(state.ticked.len()),
-                                plural(games)
-                            )),
-                        )
-                        .clicked()
-                    {
-                        action = Some(FolderAction::Confirm(state.ticked.iter().cloned().collect()));
-                        state.ticked.clear();
-                    }
-                }
+                page_kit::advanced_section(ui, "detect-explained", |ui| {
+                    ui.label("Confirm once that a folder holds games for one system. Its games, and games added to it later, then play without asking. A file whose own content or a catalogue shows another system still asks. These folders' systems were taken from their names or from a game folder's saved system; the counts show what confirming would do.");
+                });
             });
         if let Some(action) = action {
             self.start_folder_action(action);
         }
     }
+}
+
+/// The folder's own name for a card title; the full path is on hover.
+fn folder_name(folder: &Path) -> String {
+    folder
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| folder.display().to_string())
 }
 
 /// What confirming this folder would do, in one line.

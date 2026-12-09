@@ -1,0 +1,779 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::super::{MIGRATIONS, Migration, latest_known_version};
+use super::*;
+
+const ROOT: &str = "/profiles/rpcs3/dev_hdd0/game";
+
+fn open(path: &Path) -> Database {
+    Database::open_or_create(path).unwrap()
+}
+
+fn identity(title_id: &str) -> InstalledGameIdentity {
+    InstalledGameIdentity {
+        installer: InstallerKind::Rpcs3,
+        platform: "PS3".into(),
+        stable_id: title_id.into(),
+    }
+}
+
+fn game_in(root: &Path, title_id: &str, title: &str) -> InstalledGameRecord {
+    InstalledGameRecord {
+        identity: identity(title_id),
+        title: Some(title.into()),
+        version: Some("01.00".into()),
+        install_folder: root.join(title_id),
+        startable: Ok(()),
+    }
+}
+
+fn game(title_id: &str, title: &str) -> InstalledGameRecord {
+    game_in(Path::new(ROOT), title_id, title)
+}
+
+fn sync(database: &mut Database, records: &[InstalledGameRecord]) -> InstalledSyncOutcome {
+    database
+        .sync_installed_games(
+            Path::new(ROOT),
+            InstallerKind::Rpcs3,
+            InstalledInventory::Read(records),
+        )
+        .unwrap()
+}
+
+fn library_titles(database: &Database) -> Vec<String> {
+    database
+        .load_library_archives()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.display_name)
+        .collect()
+}
+
+fn row_of(database: &Database, title_id: &str) -> InstalledGameRow {
+    database
+        .installed_game_rows()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.identity.stable_id == title_id)
+        .unwrap_or_else(|| panic!("{title_id} has no row"))
+}
+
+#[test]
+fn installed_games_are_library_rows_that_the_planners_loader_never_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut database = open(&dir.path().join("library.sqlite3"));
+    let mut classic = game("NPEE00006", "A PS1 Classic");
+    classic.startable = Err("Installed. RPCS3 cannot start this: it is a PS1 Classic.".into());
+    let outcome = sync(
+        &mut database,
+        &[
+            game("NPEB00747", "A Game"),
+            game("NP00PKGI3", "A Homebrew App"),
+            // Not something to play: never a Library entry.
+            classic,
+            // Not inside the folder this inventory is about.
+            game_in(Path::new("/elsewhere"), "NPUB30196", "Elsewhere"),
+        ],
+    );
+    assert_eq!(
+        outcome,
+        InstalledSyncOutcome {
+            added: 2,
+            ..Default::default()
+        }
+    );
+    // The loader every file-management planner reads is blind to them.
+    assert!(database.load_archives().unwrap().is_empty());
+    // The Library asks for them explicitly.
+    let rows = database.load_library_archives().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert!(row.is_installed_game());
+        assert_eq!(row.archive_kind, INSTALLED_GAME_ARCHIVE_KIND);
+        assert_eq!(row.platform.as_deref(), Some("PS3"));
+        assert_eq!(
+            row.platform_source.as_deref(),
+            Some(INSTALLED_GAME_PLATFORM_SOURCE)
+        );
+        assert!(row.absolute_path.starts_with(ROOT));
+        // Nothing of the installation was measured, hashed or judged.
+        assert_eq!(row.size_bytes, None);
+        assert_eq!(row.last_verified_missing_at, None);
+    }
+    let stored = row_of(&database, "NPEB00747");
+    assert_eq!(stored.identity, identity("NPEB00747"));
+    assert_eq!(stored.title, "A Game");
+    assert_eq!(stored.install_folder, Path::new(ROOT).join("NPEB00747"));
+    assert_eq!(stored.last_check, InstalledCheck::Installed);
+    assert!(!stored.hidden);
+    // The installer's folder is not one of the player's source folders: it
+    // is never listed for scanning.
+    assert!(database.list_source_folders().unwrap().is_empty());
+    assert_eq!(database.installed_game_source_ids().unwrap().len(), 1);
+    // A row by id still says what it is (the second line of defence).
+    let by_id = database.load_archive(stored.archive_id).unwrap().unwrap();
+    assert!(by_id.is_installed_game());
+    // An empty inventory for a folder never seen records nothing at all.
+    let untouched = database
+        .sync_installed_games(
+            Path::new("/another/dev_hdd0/game"),
+            InstallerKind::Rpcs3,
+            InstalledInventory::Read(&[]),
+        )
+        .unwrap();
+    assert_eq!(untouched, InstalledSyncOutcome::default());
+    assert_eq!(database.installed_game_source_ids().unwrap().len(), 1);
+}
+
+/// Every path under `root` with its size and modification time.
+fn snapshot(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(&folder).unwrap().flatten() {
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            if metadata.is_dir() {
+                pending.push(path.clone());
+            }
+            out.push((path, metadata.len(), metadata.modified().unwrap()));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn a_full_rescan_and_a_restart_keep_installed_rows_and_their_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let database_path = dir.path().join("library.sqlite3");
+    fs::write(
+        &config_path,
+        format!(
+            "mount_root = \"{}\"\nratarmount_bin = \"ratarmount\"\n",
+            dir.path().join("mounts").display()
+        ),
+    )
+    .unwrap();
+    let games = dir.path().join("games");
+    fs::create_dir_all(&games).unwrap();
+    fs::write(games.join("a.zip"), b"a").unwrap();
+    fs::write(games.join("b.zip"), b"b").unwrap();
+    crate::add_source_folder_at(&config_path, &database_path, &games).unwrap();
+    crate::scan_all_enabled_sources_at(&config_path, &database_path, "test").unwrap();
+    // A real installation folder on disk, so a rescan could see it if it
+    // ever looked.
+    let install_root = dir.path().join("rpcs3/dev_hdd0/game");
+    let installed = install_root.join("NPEB00747");
+    fs::create_dir_all(installed.join("USRDIR")).unwrap();
+    fs::write(installed.join("PARAM.SFO"), b"sfo").unwrap();
+    fs::write(installed.join("USRDIR/EBOOT.BIN"), b"self").unwrap();
+    let before_files = snapshot(&install_root);
+    let before = {
+        let mut database = open(&database_path);
+        database
+            .sync_installed_games(
+                &install_root,
+                InstallerKind::Rpcs3,
+                InstalledInventory::Read(&[game_in(&install_root, "NPEB00747", "A Game")]),
+            )
+            .unwrap();
+        row_of(&database, "NPEB00747")
+    };
+    // Two full rescans of every source folder, with one scanned file gone
+    // in between (so the scanner has something to reconcile).
+    crate::scan_all_enabled_sources_at(&config_path, &database_path, "test").unwrap();
+    fs::remove_file(games.join("a.zip")).unwrap();
+    crate::scan_all_enabled_sources_at(&config_path, &database_path, "test").unwrap();
+    // A new connection: a restart.
+    let database = open(&database_path);
+    let after = row_of(&database, "NPEB00747");
+    assert_eq!(after, before);
+    assert_eq!(after.last_check, InstalledCheck::Installed);
+    let library = database.load_library_archives().unwrap();
+    let installed_row = library
+        .iter()
+        .find(|row| row.is_installed_game())
+        .expect("the installed game is still a Library row");
+    assert_eq!(installed_row.id, before.archive_id);
+    assert_eq!(installed_row.absolute_path, installed);
+    assert_eq!(installed_row.last_verified_missing_at, None);
+    // The planners' loader returns the scanned rows only.
+    let scanned = database.load_archives().unwrap();
+    assert_eq!(scanned.len(), 2);
+    assert!(scanned.iter().all(|row| !row.is_installed_game()));
+    // The installer's folder never became a source folder, and neither
+    // full scan was given it: it has no scan on record and is still outside
+    // the configuration.
+    let sources = database.list_source_folders().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].path, games);
+    let (scanned_at, outside_configuration): (Option<String>, bool) = database
+        .connection
+        .query_row(
+            "SELECT last_scan_at, removed_from_config_at IS NOT NULL \
+             FROM source_folders WHERE source_role = ?1",
+            [INSTALLED_GAMES_SOURCE_ROLE],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(scanned_at, None);
+    assert!(outside_configuration);
+    // Nothing in the installation was written, renamed or removed.
+    assert_eq!(snapshot(&install_root), before_files);
+}
+
+#[test]
+fn an_unreadable_inventory_keeps_every_entry_as_could_not_be_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut database = open(&dir.path().join("library.sqlite3"));
+    sync(
+        &mut database,
+        &[game("NPEB00747", "A Game"), game("NPUB30196", "Another")],
+    );
+    let before = row_of(&database, "NPEB00747");
+    let outcome = database
+        .sync_installed_games(
+            Path::new(ROOT),
+            InstallerKind::Rpcs3,
+            InstalledInventory::CouldNotBeRead,
+        )
+        .unwrap();
+    assert_eq!(outcome.could_not_be_checked, 2);
+    assert_eq!(outcome.no_longer_installed, 0);
+    let unchecked = row_of(&database, "NPEB00747");
+    assert_eq!(unchecked.last_check, InstalledCheck::CouldNotBeChecked);
+    assert_eq!(unchecked.archive_id, before.archive_id);
+    assert_eq!(unchecked.identity, before.identity);
+    // Both are still Library entries.
+    assert_eq!(library_titles(&database), ["A Game", "Another"]);
+    // Read again: installed, the same entries.
+    let outcome = sync(
+        &mut database,
+        &[game("NPEB00747", "A Game"), game("NPUB30196", "Another")],
+    );
+    assert_eq!(outcome.refreshed, 2);
+    assert_eq!(outcome.added, 0);
+    assert_eq!(row_of(&database, "NPEB00747"), before);
+}
+
+#[test]
+fn only_a_read_inventory_says_a_game_is_gone_and_it_returns_as_the_same_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut database = open(&dir.path().join("library.sqlite3"));
+    sync(
+        &mut database,
+        &[game("NPEB00747", "A Game"), game("NPUB30196", "Another")],
+    );
+    let before = row_of(&database, "NPUB30196");
+    // Uninstalled in RPCS3.
+    let outcome = sync(&mut database, &[game("NPEB00747", "A Game")]);
+    assert_eq!(outcome.no_longer_installed, 1);
+    assert_eq!(library_titles(&database), ["A Game"]);
+    let gone = row_of(&database, "NPUB30196");
+    assert_eq!(gone.last_check, InstalledCheck::NotInstalled);
+    assert_eq!(gone.archive_id, before.archive_id);
+    // An unreadable inventory does not bring it back, nor count it again.
+    let outcome = database
+        .sync_installed_games(
+            Path::new(ROOT),
+            InstallerKind::Rpcs3,
+            InstalledInventory::CouldNotBeRead,
+        )
+        .unwrap();
+    assert_eq!(outcome.could_not_be_checked, 1);
+    assert_eq!(
+        row_of(&database, "NPUB30196").last_check,
+        InstalledCheck::NotInstalled
+    );
+    // Installed again, under a new display title: the same entry and id.
+    let outcome = sync(
+        &mut database,
+        &[
+            game("NPEB00747", "A Game"),
+            game("NPUB30196", "Another (v2)"),
+        ],
+    );
+    assert_eq!(outcome.added, 0);
+    let back = row_of(&database, "NPUB30196");
+    assert_eq!(back.archive_id, before.archive_id);
+    assert_eq!(back.last_check, InstalledCheck::Installed);
+    assert_eq!(library_titles(&database), ["A Game", "Another (v2)"]);
+}
+
+/// The library file and any journal beside it, byte for byte.
+fn database_files(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let file = PathBuf::from(name);
+        if let Ok(bytes) = fs::read(&file) {
+            files.push((file, bytes));
+        }
+    }
+    files
+}
+
+#[test]
+fn a_library_load_that_finds_nothing_changed_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite3");
+    let installed = [game("NPEB00747", "A Game"), game("NPUB30196", "Another")];
+    let mut gone = installed.to_vec();
+    gone.pop();
+    {
+        let mut database = open(&path);
+        sync(&mut database, &installed);
+        // One game uninstalled, then a look that could not read the folder:
+        // the states a later unchanged look has to leave alone.
+        sync(&mut database, &gone);
+        database
+            .sync_installed_games(
+                Path::new(ROOT),
+                InstallerKind::Rpcs3,
+                InstalledInventory::CouldNotBeRead,
+            )
+            .unwrap();
+        sync(&mut database, &gone);
+    }
+    let before = database_files(&path);
+    {
+        // The same look again, as every Library load makes it.
+        let mut database = Database::open_existing(&path).unwrap();
+        let outcome = sync(&mut database, &gone);
+        assert_eq!(outcome, InstalledSyncOutcome::default());
+        let outcome = database
+            .sync_installed_game_folders(
+                InstallerKind::Rpcs3,
+                &[InstalledFolderReport {
+                    install_root: PathBuf::from(ROOT),
+                    listed: true,
+                    complete: true,
+                    not_judged: Vec::new(),
+                    records: gone.clone(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(outcome, InstalledSyncOutcome::default());
+        assert_eq!(
+            row_of(&database, "NPEB00747").last_check,
+            InstalledCheck::Installed
+        );
+        assert_eq!(
+            row_of(&database, "NPUB30196").last_check,
+            InstalledCheck::NotInstalled
+        );
+    }
+    assert_eq!(
+        database_files(&path),
+        before,
+        "an unchanged installed-games look rewrote the library database"
+    );
+}
+
+#[test]
+fn remove_from_emuwiz_hides_by_identity_survives_rescans_and_show_again_restores() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite3");
+    let mut database = open(&path);
+    let records = [game("NPEB00747", "A Game"), game("NPUB30196", "Another")];
+    sync(&mut database, &records);
+    let before = row_of(&database, "NPEB00747");
+    database
+        .set_installed_game_hidden(&identity("NPEB00747"), true)
+        .unwrap();
+    // Asking twice is the same as asking once.
+    database
+        .set_installed_game_hidden(&identity("NPEB00747"), true)
+        .unwrap();
+    assert_eq!(library_titles(&database), ["Another"]);
+    assert!(row_of(&database, "NPEB00747").hidden);
+    assert!(!row_of(&database, "NPUB30196").hidden);
+    // The inventory is read again, the profile is unreadable once, and
+    // EmuWiz restarts: still hidden, still the same row.
+    sync(&mut database, &records);
+    database
+        .sync_installed_games(
+            Path::new(ROOT),
+            InstallerKind::Rpcs3,
+            InstalledInventory::CouldNotBeRead,
+        )
+        .unwrap();
+    sync(&mut database, &records);
+    drop(database);
+    let mut database = open(&path);
+    assert_eq!(library_titles(&database), ["Another"]);
+    let hidden = row_of(&database, "NPEB00747");
+    assert!(hidden.hidden);
+    assert_eq!(hidden.archive_id, before.archive_id);
+    assert_eq!(hidden.last_check, InstalledCheck::Installed);
+    // Show again.
+    database
+        .set_installed_game_hidden(&identity("NPEB00747"), false)
+        .unwrap();
+    assert_eq!(library_titles(&database), ["A Game", "Another"]);
+    assert_eq!(row_of(&database, "NPEB00747"), before);
+}
+
+#[test]
+fn registering_the_configured_folders_never_returns_or_revives_the_installers_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut database = open(&dir.path().join("library.sqlite3"));
+    sync(&mut database, &[game("NPEB00747", "A Game")]);
+    let folder = dir.path().join("games");
+    fs::create_dir_all(&folder).unwrap();
+    // What every scan does first, twice over.
+    for _ in 0..2 {
+        let registered = database
+            .register_source_folders(std::slice::from_ref(&folder))
+            .unwrap();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].path, folder);
+    }
+    let listed = database.list_source_folders().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, folder);
+    // The installer's folder is still known, still outside the configuration.
+    let installers = database.installed_game_source_ids().unwrap();
+    assert_eq!(installers.len(), 1);
+    assert_ne!(installers[0], listed[0].id);
+    assert_eq!(library_titles(&database), ["A Game"]);
+}
+
+#[test]
+fn one_of_the_players_own_game_folders_is_never_listed_as_an_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut database = open(&dir.path().join("library.sqlite3"));
+    let folder = dir.path().join("games");
+    fs::create_dir_all(&folder).unwrap();
+    database
+        .register_source_folders(std::slice::from_ref(&folder))
+        .unwrap();
+    let refused = database.sync_installed_games(
+        &folder,
+        InstallerKind::Rpcs3,
+        InstalledInventory::Read(&[game_in(&folder, "NPEB00747", "A Game")]),
+    );
+    assert!(refused.is_err());
+    assert!(database.installed_game_rows().unwrap().is_empty());
+    assert!(database.load_library_archives().unwrap().is_empty());
+}
+
+/// Every statement in core that selects Library rows, counted per file.
+/// Each was read when installed games were added: it selects by row id, by
+/// a scanned source folder, by a path it is about to use, through tables an
+/// installed game never has rows in (hashes, catalogue checks, Missing
+/// marks), or it excludes `installed_game` itself. A NEW statement must be
+/// checked the same way before its file's count is changed here: it must
+/// not be able to plan a change to an installed game.
+const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
+    ("database.rs", 38),
+    ("database/amiga_adf_identity.rs", 1),
+    ("database/attention.rs", 6),
+    ("database/authority.rs", 3),
+    ("database/bounded_import.rs", 1),
+    ("database/catalogue_health.rs", 3),
+    ("database/collection_records.rs", 2),
+    ("database/collections.rs", 6),
+    ("database/confirmed_folders.rs", 1),
+    ("database/dat_current.rs", 8),
+    ("database/discovery_import.rs", 4),
+    ("database/forget_missing.rs", 7),
+    ("database/missing_cleanup.rs", 9),
+    ("database/organisation_leftover.rs", 5),
+    ("database/organisation_paths.rs", 10),
+    ("database/platform_corrections.rs", 3),
+    ("database/preservation_fingerprint.rs", 4),
+    ("database/reconciliation.rs", 1),
+    ("database/restore.rs", 2),
+    ("database/tosec_disk_identity.rs", 1),
+    ("lib.rs", 1),
+];
+
+fn count_row_selections(folder: &Path, root: &Path, found: &mut BTreeMap<String, usize>) {
+    for entry in fs::read_dir(folder).unwrap().flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if name != "tests" {
+                count_row_selections(&path, root, found);
+            }
+            continue;
+        }
+        if !name.ends_with(".rs")
+            || name.ends_with("tests.rs")
+            || name.starts_with("installed_games")
+        {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let count = text.matches("FROM archives").count() + text.matches("JOIN archives").count();
+        if count > 0 {
+            found.insert(
+                path.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                count,
+            );
+        }
+    }
+}
+
+#[test]
+fn every_selection_of_library_rows_in_core_was_reviewed_for_installed_games() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = BTreeMap::new();
+    count_row_selections(&root, &root, &mut found);
+    let reviewed: BTreeMap<String, usize> = REVIEWED_ROW_SELECTIONS
+        .iter()
+        .map(|(file, count)| ((*file).to_string(), *count))
+        .collect();
+    assert_eq!(
+        found, reviewed,
+        "a statement that selects Library rows was added or removed: make sure it cannot plan \
+         a change to an installed game (select by id or scanned source, or exclude \
+         archive_kind 'installed_game'), then update REVIEWED_ROW_SELECTIONS"
+    );
+}
+
+fn report(
+    listed: bool,
+    complete: bool,
+    titles: &[&str],
+    not_judged: &[&str],
+) -> InstalledFolderReport {
+    InstalledFolderReport {
+        install_root: ROOT.into(),
+        listed,
+        complete,
+        records: titles.iter().map(|id| game(id, id)).collect(),
+        not_judged: not_judged.iter().map(|id| (*id).to_string()).collect(),
+    }
+}
+
+fn check_of(database: &Database, title_id: &str) -> InstalledCheck {
+    row_of(database, title_id).last_check
+}
+
+#[test]
+fn a_game_is_taken_to_be_gone_only_when_the_listing_could_judge_it() {
+    use InstalledCheck::{CouldNotBeChecked, Installed, NotInstalled};
+    let dir = tempfile::tempdir().unwrap();
+    let mut database = open(&dir.path().join("library.sqlite3"));
+    let all = ["NPEB00001", "NPEB00002", "NPEB00003"];
+    let look = |database: &mut Database, folders: &[InstalledFolderReport]| {
+        database
+            .sync_installed_game_folders(InstallerKind::Rpcs3, folders)
+            .unwrap()
+    };
+    assert_eq!(
+        look(&mut database, &[report(true, true, &all, &[])]).added,
+        3
+    );
+    // The folder could not be listed at all: nothing is said.
+    let outcome = look(&mut database, &[report(false, true, &[], &[])]);
+    assert_eq!(outcome.could_not_be_checked, 3);
+    assert_eq!(outcome.no_longer_installed, 0);
+    assert_eq!(library_titles(&database).len(), 3);
+    look(&mut database, &[report(true, true, &all, &[])]);
+    // The look did not reach the folder (RPCS3 or its disk not found).
+    let outcome = look(&mut database, &[]);
+    assert_eq!(outcome.could_not_be_checked, 3);
+    assert_eq!(library_titles(&database).len(), 3);
+    look(&mut database, &[report(true, true, &all, &[])]);
+    // One game's folder is there but could not be read; another is gone.
+    let outcome = look(
+        &mut database,
+        &[report(true, true, &["NPEB00001"], &["NPEB00002", "$locks"])],
+    );
+    assert_eq!(outcome.could_not_be_checked, 1);
+    assert_eq!(outcome.no_longer_installed, 1);
+    assert_eq!(check_of(&database, "NPEB00001"), Installed);
+    assert_eq!(check_of(&database, "NPEB00002"), CouldNotBeChecked);
+    assert_eq!(check_of(&database, "NPEB00003"), NotInstalled);
+    look(&mut database, &[report(true, true, &all, &[])]);
+    // The listing stopped early: a game it did not reach is not gone.
+    let outcome = look(&mut database, &[report(true, false, &["NPEB00001"], &[])]);
+    assert_eq!(outcome.no_longer_installed, 0);
+    assert_eq!(check_of(&database, "NPEB00002"), CouldNotBeChecked);
+    assert_eq!(check_of(&database, "NPEB00003"), CouldNotBeChecked);
+    assert_eq!(library_titles(&database).len(), 3);
+    // Every row kept its identity throughout.
+    assert_eq!(database.installed_game_rows().unwrap().len(), 3);
+    assert_eq!(
+        database.installed_game_roots().unwrap(),
+        [PathBuf::from(ROOT)]
+    );
+}
+
+#[test]
+fn the_migration_adds_both_tables_and_an_older_build_refuses_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite3");
+    let database = open(&path);
+    assert_eq!(database.schema_version().unwrap(), 31);
+    let tables: i64 = database
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('installed_games', 'installed_game_hidden')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 2);
+    // The build installed before this one knows the migrations up to 30.
+    // Meeting this database it refuses to read it and to write it, through
+    // the newer-schema check, and says nothing was changed.
+    let older: Vec<Migration> = MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= 30)
+        .map(|migration| Migration {
+            version: migration.version,
+            description: migration.description,
+            sql: migration.sql,
+        })
+        .collect();
+    assert_eq!(latest_known_version(&older), 30);
+    let read = super::super::newer_schema::check_readable(&database.connection, 31, &older)
+        .unwrap_err()
+        .to_string();
+    assert!(read.contains("needs at least schema 31"), "{read}");
+    assert!(read.contains("Nothing was changed"), "{read}");
+    let write = super::super::newer_schema::write_refusal(&database.connection, 31, &older);
+    assert!(write.contains("needs at least schema 31"), "{write}");
+    assert!(!write.contains("can show it"), "{write}");
+}
+
+fn count(connection: &rusqlite::Connection, table: &str) -> i64 {
+    connection
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn upgrading_from_30_to_31_first_makes_a_verified_backup_that_the_older_build_can_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let path = dir.path().join("library.sqlite3");
+    fs::write(
+        &config_path,
+        format!(
+            "mount_root = \"{}\"\nratarmount_bin = \"ratarmount\"\n",
+            dir.path().join("mounts").display()
+        ),
+    )
+    .unwrap();
+    let games = dir.path().join("games");
+    fs::create_dir_all(&games).unwrap();
+    fs::write(games.join("a.zip"), b"a").unwrap();
+    fs::write(games.join("b.zip"), b"b").unwrap();
+    crate::add_source_folder_at(&config_path, &path, &games).unwrap();
+    crate::scan_all_enabled_sources_at(&config_path, &path, "test").unwrap();
+    // Take the library back to exactly what a schema-30 build leaves.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE installed_games; DROP TABLE installed_game_hidden; \
+             DELETE FROM schema_migrations WHERE version=31; PRAGMA user_version=30;",
+        )
+        .unwrap();
+    let before = {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        (
+            count(&connection, "archives"),
+            count(&connection, "source_folders"),
+            count(&connection, "scan_runs"),
+        )
+    };
+    assert_eq!(before.0, 2);
+    // This build does not open it until it is upgraded.
+    assert!(Database::open_or_create(&path).is_err());
+
+    let report = super::super::upgrade_library_database(&path).unwrap();
+    assert_eq!((report.from_version, report.to_version), (30, 31));
+    assert_eq!(report.applied_versions, vec![31]);
+    // Where the backup is and what it is called: beside the library, named
+    // after it, with its ownership receipt next to it.
+    assert_eq!(
+        report.backup_path,
+        dir.path()
+            .join("library.sqlite3.schema-30-before-31.backup")
+    );
+    assert!(super::super::backup_ownership::receipt_path_for(&report.backup_path).is_file());
+    // The backup was made and verified before the migration ran.
+    assert!(matches!(
+        super::super::inspect_upgrade_backups(&path).unwrap()[0].state,
+        crate::UpgradeBackupState::Verified {
+            from_version: 30,
+            to_version: 31,
+            ..
+        }
+    ));
+    // The build installed before this one knows the migrations up to 30.
+    let older: Vec<Migration> = MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= 30)
+        .map(|migration| Migration {
+            version: migration.version,
+            description: migration.description,
+            sql: migration.sql,
+        })
+        .collect();
+    // The backup is a whole schema-30 library of that build's own lineage,
+    // with the same rows and neither new table: the older build opens it.
+    let backup = rusqlite::Connection::open(&report.backup_path).unwrap();
+    let version: i64 = backup
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, latest_known_version(&older));
+    super::super::verify_migration_lineage(&backup, &older).unwrap();
+    let check: String = backup
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+    assert_eq!(
+        (
+            count(&backup, "archives"),
+            count(&backup, "source_folders"),
+            count(&backup, "scan_runs"),
+        ),
+        before
+    );
+    let new_tables: i64 = backup
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'installed_game%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(new_tables, 0);
+    drop(backup);
+    // The upgraded library keeps every row, and the older build refuses it
+    // in plain words, changing nothing.
+    let upgraded = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(count(&upgraded, "archives"), before.0);
+    let refusal = super::super::newer_schema::check_readable(&upgraded, 31, &older)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains("this library database was made by a newer EmuWiz (schema 31"),
+        "{refusal}"
+    );
+    assert!(refusal.contains("needs at least schema 31"), "{refusal}");
+    assert!(
+        refusal.contains("Nothing was changed; open it with the newer EmuWiz."),
+        "{refusal}"
+    );
+    drop(upgraded);
+    // And this build opens the upgraded library as usual.
+    assert_eq!(open(&path).schema_version().unwrap(), 31);
+}

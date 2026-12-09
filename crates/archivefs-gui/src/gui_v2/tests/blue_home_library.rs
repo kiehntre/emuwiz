@@ -571,6 +571,8 @@ fn browse_play_shows_a_sort_control_that_reorders_the_list() {
     rows[6].size_bytes = None;
     let mut app = blue_app(&context, rows);
     app.router.current = Route::BrowsePlay;
+    // The Sort control sits under the compact layout's filters panel.
+    app.browse_play.filters_open = true;
     let strings = shown(&context, &mut app, COMPACT);
     assert!(has(&strings, "Sort: Title A–Z"), "{strings:?}");
     let ids = |app: &mut App| -> Vec<i64> {
@@ -997,4 +999,39 @@ fn readiness_views_never_suggest_the_whole_library_was_assessed() {
             .any(|s| s.contains("Not ready · Needs emulator")),
         "{strings:?}"
     );
+}
+
+/// The owner's TV case: 1080p at 150% is a 1280x720-point window. The Library's
+/// first row of covers must be on screen without scrolling, with the less used
+/// controls under one closed panel that opens on a click.
+#[test]
+fn the_first_row_of_covers_is_on_screen_at_1080p_and_150_percent() {
+    const TV: [f32; 2] = [1280.0, 720.0];
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, games());
+    app.router.current = Route::BrowsePlay;
+    frame(&context, &mut app, TV);
+    let layout = frame(&context, &mut app, TV);
+    let strings = text(&layout);
+    assert!(
+        has(&strings, "Collections, systems and view"),
+        "{strings:?}"
+    );
+    assert!(!has(&strings, "One per Game"), "the panel starts closed");
+    // A whole first row: the title of a card in it ends above the status bar.
+    let card = text_bounds(&layout, "Blue Fixture 01");
+    let bottom = card
+        .iter()
+        .map(|rect| rect.max.y)
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        bottom < TV[1] - 56.0,
+        "the first card is not fully on screen: {card:?}"
+    );
+    // The closed panel opens from its header and shows the View choices.
+    let header = text_bounds(&layout, "Collections, systems and view");
+    click(&context, &mut app, TV, header[0].center());
+    let opened = shown(&context, &mut app, TV);
+    assert!(has(&opened, "NES") || has(&opened, "SNES"), "{opened:?}");
+    assert!(app.browse_play.filters_open);
 }

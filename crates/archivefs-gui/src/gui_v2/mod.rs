@@ -51,6 +51,7 @@ mod game_rename;
 mod game_verification_guidance;
 #[cfg(test)]
 mod glyph_coverage_tests;
+mod graphics_page;
 mod guidance;
 mod hackhash;
 mod hasheous_check;
@@ -72,6 +73,7 @@ mod identify_games_page;
 mod identity_review;
 mod identity_review_page;
 mod imagery;
+mod installed_look;
 mod job_card;
 pub(crate) mod launch_readiness_summary;
 mod legacy;
@@ -146,6 +148,8 @@ mod rename_scope;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod computer_play;
+#[cfg(test)]
+mod installed_game_guard_tests;
 mod keep_progress_view;
 mod kept_copies;
 mod mods_patches;
@@ -1315,6 +1319,21 @@ impl App {
             _ => route.clone(),
         };
         self.moved_game = (resolved != route).then(|| resolved.game()).flatten();
+        // Every page that works on a game's file (checks, identity review,
+        // launch tasks, cheats) is closed to an installed game: it opens the
+        // game's own details instead.
+        let resolved = match resolved.game() {
+            Some(id)
+                if !matches!(resolved, Route::Game(_) | Route::BrowsePlayGame(_))
+                    && self
+                        .library
+                        .game(id)
+                        .is_some_and(|game| game.is_installed_game()) =>
+            {
+                Route::Game(id)
+            }
+            _ => resolved,
+        };
         if matches!(resolved, Route::ReviewIdentity(_)) {
             // Re-read what is recorded each time the review is opened, so a
             // check or setup done elsewhere is reflected on return.
@@ -1350,6 +1369,7 @@ impl App {
             }
             Some(onboarding::Action::Refresh) => self.refresh_environment(context),
             Some(onboarding::Action::Open(section)) => self.go(Route::Section(section)),
+            Some(onboarding::Action::OpenTool(page)) => self.go(Route::Tool(page)),
             Some(onboarding::Action::OpenPlatform(platform)) => {
                 self.doctor_platform = Some(platform);
             }
@@ -1617,7 +1637,8 @@ impl App {
         self.send(
             id,
             Command::ScanDuplicates {
-                games: self.library.games.clone(),
+                // Installed games are never compared, hashed or offered.
+                games: self.library.file_games(),
                 cancel,
             },
         );
@@ -2455,6 +2476,7 @@ impl App {
 
     fn poll(&mut self, context: &egui::Context) {
         kept_copies::poll(self);
+        self.installed_twins_poll(context);
         self.reload_after_disc_order_change(context);
         snes9x_settings_notices(
             &mut self.activity,

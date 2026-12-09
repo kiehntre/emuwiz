@@ -147,7 +147,10 @@ pub mod save_disk;
 pub mod tosec_disk_launch;
 pub use multidisc_launch::{MultiDiscLaunch, MultiDiscPlaylist, plan_multidisc_launch};
 #[cfg(target_os = "linux")]
+mod hash_evidence;
+#[cfg(target_os = "linux")]
 pub mod libretro_probe;
+pub mod linked_content;
 pub mod linked_media;
 pub mod melonds_command;
 pub mod melonds_execution;
@@ -188,6 +191,7 @@ pub mod installation;
 mod installation_kinds_tests;
 pub mod installation_known;
 pub mod installation_support;
+pub mod installed_game;
 pub mod readiness;
 pub mod resource_grants;
 pub mod retroarch_command;
@@ -198,6 +202,8 @@ pub mod rmg_command;
 pub mod rmg_execution;
 pub mod rpcs3_command;
 pub mod rpcs3_execution;
+pub mod rpcs3_installed;
+pub mod rpcs3_packages;
 #[cfg(target_os = "linux")]
 pub mod safe_launch_sandbox;
 pub mod sameboy_command;

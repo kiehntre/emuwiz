@@ -43,6 +43,20 @@ pub(super) const SELECT_FOR_ARTWORK_NAME: &str = "Select for artwork (up to 25 g
 /// Shown while the artwork picker is open, so its purpose never depends on hover.
 /// Below this height the page keeps its rows for the games.
 const SHORT_WINDOW: f32 = 640.0;
+/// Below this height the view choices (All Games, One per Game, Options,
+/// Counts by system) are one "View" menu instead of a row of buttons, so the
+/// cover grid keeps the screen at large scale (1080p at 150% is 720 points).
+const VIEW_MENU_BELOW: f32 = 800.0;
+/// Below this height the collections, systems and view controls sit under one
+/// collapsed panel, so the first row of covers is on screen without scrolling
+/// (1080p at 150% is 720 points, at 200% 540, a 1440x900 screen leaves less than 900; a 941-point desktop window keeps
+/// every control in view).
+pub(super) const LIBRARY_COMPACT_BELOW: f32 = 920.0;
+
+/// Whether the Library is laid out compactly for this window.
+pub(super) fn library_compact(context: &egui::Context) -> bool {
+    context.content_rect().height() < LIBRARY_COMPACT_BELOW
+}
 pub(super) const ARTWORK_PICKER_PURPOSE: &str = "Artwork selection: pick up to 25 games, then \
      Enrich metadata looks up their artwork and details on ScreenScraper. Separate from \
      Selected games.";
@@ -131,9 +145,11 @@ type FilterKey = (
     String,
     String,
     (ReadinessFilter, bool),
-    (bool, SortOrder, bool),
+    (bool, SortOrder, bool, bool),
     usize,
     CollectionKey,
+    // The one-card join the list was made with.
+    usize,
 );
 /// Which collection is listed, its version, and its order.
 type CollectionKey = Option<(i64, u64, super::collections::CollectionSort)>;
@@ -186,6 +202,8 @@ pub(super) struct BrowsePlayState {
     cover_note: Option<String>,
     /// The selected game and when it was first shown, for the settle delay.
     settling: Option<(i64, f64)>,
+    /// The compact layout's "Collections, systems and view" panel is open.
+    pub(super) filters_open: bool,
     /// Games whose readiness check has finished positive. Filled only by the
     /// selection check; the Ready view never plans launches in bulk.
     pub(super) readiness: ReadinessCache,
@@ -333,6 +351,16 @@ fn status_text(game: &Game, blue: bool) -> (&'static str, Color32) {
                 theme::SECONDARY_TEXT
             },
         )
+    } else if game.is_installed_game() {
+        (
+            game.installed_status(),
+            match (blue, game.installed_unchecked) {
+                (true, false) => theme::blue::OK,
+                (true, true) => theme::blue::WARN,
+                (false, false) => theme::SUCCESS,
+                (false, true) => ATTENTION_TEXT,
+            },
+        )
     } else if game.attention {
         (
             "Needs attention",
@@ -367,6 +395,14 @@ fn status_text(game: &Game, blue: bool) -> (&'static str, Color32) {
 /// Shown under Play in Blue (board `D10-GP-SelectVsPlay`).
 pub(super) const SELECT_VS_PLAY: &str =
     "Clicking a cover only selects it. Press Play to start the game when it is ready.";
+/// The filter value that lists only installed games.
+pub(super) const INSTALLED_FILTER: &str = "Installed";
+/// Said once RPCS3 has been started with an installed game.
+pub(super) const INSTALLED_PLAY_STARTED: &str = "RPCS3 was started with this game.";
+/// Where a view has no Play of its own for an installed game (the
+/// controller views): it is started from its Game details.
+pub(super) const INSTALLED_GAME_SENTENCE: &str =
+    "This game is installed in RPCS3. Open Game details to play it.";
 /// Preservation-only media has no launch route, so it gets this instead of
 /// a readiness check.
 pub(super) const PRESERVATION_ONLY_SENTENCE: &str = "A recording of a play session, kept for \
@@ -467,19 +503,26 @@ impl App {
         let page_width = ui.available_width() - theme::SPACE_MD;
 
         let sort_in_toolbar = self.browse_play_toolbar(ui);
-        let short = ui.ctx().screen_rect().height() < SHORT_WINDOW;
-        self.browse_play_scope_bar(ui, !short);
-        // A short window has no room for another row: the same choices are in a
-        // menu beside the systems.
-        if !short {
-            self.missing_games_bar(ui, &library);
+        let short = ui.ctx().screen_rect().height() < VIEW_MENU_BELOW;
+        if library_compact(ui.ctx()) {
+            self.batch_selection
+                .retain(|id| library.by_id.contains_key(&id));
+            self.browse_play_batch_controls(ui, &library);
+            self.library_filters_panel(ui, &library, sort_in_toolbar, short);
+        } else {
+            self.browse_play_scope_bar(ui, !short);
+            // A short window has no room for another row: the same choices are in a
+            // menu beside the systems.
+            if !short {
+                self.missing_games_bar(ui, &library);
+            }
+            self.edition_notices_bar(ui);
+            self.batch_selection
+                .retain(|id| library.by_id.contains_key(&id));
+            self.browse_play_batch_controls(ui, &library);
+            ui.add_space(theme::SPACE_XS);
+            self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
         }
-        self.edition_notices_bar(ui);
-        self.batch_selection
-            .retain(|id| library.by_id.contains_key(&id));
-        self.browse_play_batch_controls(ui, &library);
-        ui.add_space(theme::SPACE_XS);
-        self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
         let indices = self.browse_play_indices();
         let indices = self.one_per_game_rows(ui.ctx(), indices);
         self.library_selection_shortcuts(ui.ctx(), &indices);
@@ -537,6 +580,46 @@ impl App {
         self.systems_review_window(ui.ctx());
     }
 
+    /// The compact layout: collections, systems and the view choices under one
+    /// panel (closed until asked for), headed by what is currently chosen, so
+    /// the search and readiness row and the covers keep the screen.
+    fn library_filters_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        library: &super::library::Library,
+        sort_in_toolbar: bool,
+        short: bool,
+    ) {
+        let mut chosen = Vec::new();
+        if !self.filter.platform.is_empty() {
+            chosen.push(self.filter.platform.clone());
+        }
+        if self.collections.scoped().is_some() {
+            chosen.push("collection".to_string());
+        }
+        let title = if chosen.is_empty() {
+            "Collections, systems and view".to_string()
+        } else {
+            format!("Collections, systems and view · {}", chosen.join(" · "))
+        };
+        let open = self.browse_play.filters_open;
+        let response = egui::CollapsingHeader::new(RichText::new(title).size(20.0).strong())
+            .id_salt("v2_library_filters")
+            .open(Some(open))
+            .show(ui, |ui| {
+                self.browse_play_scope_bar(ui, !short);
+                if !short {
+                    self.missing_games_bar(ui, library);
+                }
+                self.edition_notices_bar(ui);
+                ui.add_space(theme::SPACE_XS);
+                self.browse_play_systems(ui, library, !sort_in_toolbar, short);
+            });
+        if response.header_response.clicked() {
+            self.browse_play.filters_open = !open;
+        }
+    }
+
     /// The view choices as one button, for a short window.
     fn view_menu(&mut self, ui: &mut egui::Ui) {
         let library = self.library.clone();
@@ -544,7 +627,26 @@ impl App {
             ui.set_min_width(280.0);
             self.one_per_game_bar(ui);
             self.missing_games_bar(ui, &library);
+            self.installed_games_bar(ui, &library);
         });
+    }
+
+    /// The "Installed" view: only games an emulator already has installed.
+    /// Offered once the Library has such a game.
+    fn installed_games_bar(&mut self, ui: &mut egui::Ui, library: &super::library::Library) {
+        if library.installed.is_empty() && !self.filter.installed_only {
+            return;
+        }
+        if ui
+            .checkbox(&mut self.filter.installed_only, INSTALLED_FILTER)
+            .on_hover_text(
+                "Show only games an emulator already has installed (PlayStation 3 games in RPCS3).",
+            )
+            .changed()
+        {
+            self.browse_play_reset_scroll();
+            self.interacted = true;
+        }
     }
 
     /// Games whose files are known to be missing: hidden unless asked for.
@@ -715,11 +817,13 @@ impl App {
                 self.filter.unverified_only,
                 self.filter.sort,
                 self.filter.show_missing,
+                self.filter.installed_only,
             ),
             Arc::as_ptr(&self.library) as usize,
             self.collections
                 .scoped()
                 .map(|view| (view.id, self.collections.version(), self.collections.sort)),
+            Arc::as_ptr(&self.filter.installed_twins) as usize,
         );
         let scoped = key.5.is_some();
         if self.browse_play.key.as_ref() != Some(&key) {
@@ -838,7 +942,7 @@ impl App {
         game: &Game,
         view: &super::launch_readiness_summary::CompactReadiness,
     ) {
-        if game.is_preservation_only() {
+        if game.no_file_launch() {
             return;
         }
         self.sync_readiness_freshness();
@@ -2227,6 +2331,39 @@ impl App {
             );
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
                 .clicked()
+        } else if game.is_installed_game() {
+            // No launch check reads an installation: Play asks RPCS3 to
+            // start its own installed game, exactly as on Game details.
+            if let Some(play) = this.installed_play_state(ui.ctx(), id) {
+                if ui
+                    .add_enabled(
+                        play.offer.is_ok() && play.idle,
+                        egui::Button::new(RichText::new("Play").strong())
+                            .min_size(egui::vec2(width, 40.0)),
+                    )
+                    .clicked()
+                {
+                    this.installed_play(ui.ctx(), id);
+                }
+                let line = match (&play.offer, play.playing, &play.message) {
+                    (Err(reason), _, _) => Some(reason.as_str()),
+                    (Ok(()), true, _) => Some(INSTALLED_PLAY_STARTED),
+                    (Ok(()), false, Some(message)) => Some(message.as_str()),
+                    (Ok(()), false, None) => None,
+                };
+                if let Some(line) = line {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(line)
+                                .size(theme::METADATA_SIZE)
+                                .color(theme::SECONDARY_TEXT),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+            ui.add_sized([width, 34.0], egui::Button::new("Game details"))
+                .clicked()
         } else {
             let now = ui.input(|input| input.time);
             let remaining = this.browse_play.settle_remaining(id, now);
@@ -2283,7 +2420,7 @@ impl App {
             this.go(Route::Game(id));
         }
         this.surprise_retry_offer(ui, game);
-        if !game.is_preservation_only() && !tight && theme::blue_profile(ui) {
+        if !game.no_file_launch() && !tight && theme::blue_profile(ui) {
             ui.add(
                 egui::Label::new(
                     RichText::new(SELECT_VS_PLAY)

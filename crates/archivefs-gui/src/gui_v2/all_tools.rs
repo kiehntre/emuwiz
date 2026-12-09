@@ -223,6 +223,12 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         safety: ToolSafety::OpensElsewhere,
     });
     games.tools.push(Tool {
+        route: Route::Tool(ToolPage::Rpcs3Installed),
+        title: ToolPage::Rpcs3Installed.title(),
+        purpose: ToolPage::Rpcs3Installed.purpose(),
+        safety: ToolSafety::OpensElsewhere,
+    });
+    games.tools.push(Tool {
         route: Route::Tool(ToolPage::OpenRct2),
         title: ToolPage::OpenRct2.title(),
         purpose: ToolPage::OpenRct2.purpose(),
@@ -283,6 +289,12 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         title: ToolPage::ProfileSettings.title(),
         purpose: ToolPage::ProfileSettings.purpose(),
         safety: ToolSafety::LookingOnly,
+    });
+    games.tools.push(Tool {
+        route: Route::Tool(ToolPage::Graphics),
+        title: ToolPage::Graphics.title(),
+        purpose: ToolPage::Graphics.purpose(),
+        safety: ToolSafety::AsksFirst,
     });
     storage.tools.push(Tool {
         route: Route::Tool(ToolPage::OpticalCompare),
@@ -692,13 +704,13 @@ mod tests {
         assert_eq!(shown(&state), 0);
         state.query.clear();
         state.filter = ToolFilter::OpensElsewhere;
-        // The specialist-window tool and the Vita3K and OpenRCT2 launchers,
-        // which start an external window.
-        assert_eq!(shown(&state), 3);
+        // The specialist-window tool and the Vita3K, OpenRCT2 and installed
+        // RPCS3 game launchers, which start an external window.
+        assert_eq!(shown(&state), 4);
         state.filter = ToolFilter::LookingOnly;
         let looking = shown(&state);
         state.filter = ToolFilter::AsksFirst;
-        assert_eq!(looking + shown(&state) + 3, all);
+        assert_eq!(looking + shown(&state) + 4, all);
     }
 
     #[test]

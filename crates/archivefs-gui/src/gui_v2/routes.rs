@@ -96,7 +96,7 @@ impl Section {
             Self::MultiDisc => "Multi-disc games",
             Self::Storage => "Storage",
             Self::Platforms => "Platforms",
-            Self::Check => "Check Games",
+            Self::Check => "Identify Games",
             Self::Problems => "Problems & Repair",
             Self::Build => "Organisation",
             Self::Converter => "Converter",
@@ -328,7 +328,7 @@ impl FeatureFamily {
             Self::DatsVerification => {
                 "Identify games, review evidence and make safe rename decisions."
             }
-            Self::CheatsMods => "Keep cheats, mods and their conflicts discoverable in one place.",
+            Self::CheatsMods => "Find, apply and keep cheats for your games.",
             Self::SavesStates => "Manage saves, snapshots, restores and memory-card workflows.",
             Self::Emulators => "Set up emulators and review the firmware they require.",
             Self::Mame => "Inspect MAME collections without hiding the existing MAME workflows.",
@@ -781,11 +781,13 @@ pub(super) enum ToolPage {
     HomebrewBrowser,
     PatchPackagePreview,
     ProfileSettings,
+    Graphics,
     WhdloadOptions,
     OpticalCompare,
     SourceImpact,
     ArcadeShelf,
     Vita3kTitles,
+    Rpcs3Installed,
     OpenRct2,
     FolderCheck,
     Relocation,
@@ -800,7 +802,7 @@ pub(super) enum ToolPage {
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 33] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -816,11 +818,13 @@ impl ToolPage {
         Self::HomebrewBrowser,
         Self::PatchPackagePreview,
         Self::ProfileSettings,
+        Self::Graphics,
         Self::WhdloadOptions,
         Self::OpticalCompare,
         Self::SourceImpact,
         Self::ArcadeShelf,
         Self::Vita3kTitles,
+        Self::Rpcs3Installed,
         Self::OpenRct2,
         Self::FolderCheck,
         Self::Relocation,
@@ -847,6 +851,7 @@ impl ToolPage {
             Self::DatabaseStatus => "Database status",
             Self::PatchPackagePreview => "Patch-package inspection",
             Self::ProfileSettings => "Per-game settings explanation",
+            Self::Graphics => "Graphics & Enhancements",
             Self::WhdloadOptions => "WHDLoad ToolType review",
             Self::OpticalCompare => "Compare optical layouts",
             Self::SourceImpact => "Source-location impact preview",
@@ -856,8 +861,9 @@ impl ToolPage {
             Self::CheatExtras => "Providers and code previews",
             Self::ArcadeShelf => "Virtual Arcade Shelf",
             Self::Vita3kTitles => "PlayStation Vita (Vita3K) titles",
+            Self::Rpcs3Installed => "PlayStation 3 games installed in RPCS3",
             Self::OpenRct2 => "RollerCoaster Tycoon 2 via OpenRCT2 (alternative)",
-            Self::FolderCheck => "Organise my games",
+            Self::FolderCheck => "Organise Library",
             Self::Relocation => "Move a game between library folders",
             Self::MemoryCards => "PlayStation memory cards",
             Self::SaveManager => "Save Manager",
@@ -893,6 +899,7 @@ impl ToolPage {
                 "Inspect patches and untrusted package metadata without applying anything."
             }
             Self::ProfileSettings => "Classify pasted emulator settings without applying them.",
+            Self::Graphics => "Picture styles, shaders and display options for the games you play.",
             Self::WhdloadOptions => {
                 "Explain supplied ToolTypes and Config metadata without changing an installation."
             }
@@ -919,6 +926,9 @@ impl ToolPage {
             }
             Self::Vita3kTitles => {
                 "Start a title that is already installed in Vita3K; EmuWiz installs and changes nothing."
+            }
+            Self::Rpcs3Installed => {
+                "See and start the games RPCS3 already has installed; EmuWiz installs, moves and changes nothing there."
             }
             Self::OpenRct2 => {
                 "Play RollerCoaster Tycoon 2 with an OpenRCT2 you installed, using your own game folder; nothing is installed or copied."
@@ -968,7 +978,7 @@ impl ToolPage {
             Self::PlatformAliases => Section::Settings,
             Self::DatabaseStatus => Section::Settings,
             Self::PatchPackagePreview => Section::Mods,
-            Self::ProfileSettings => Section::Emulators,
+            Self::ProfileSettings | Self::Graphics => Section::Emulators,
             Self::WhdloadOptions => Section::Mods,
             Self::OpticalCompare => Section::Converter,
             Self::SourceImpact => Section::Sources,
@@ -978,6 +988,7 @@ impl ToolPage {
             Self::CheatExtras => Section::Mods,
             Self::ArcadeShelf => Section::Games,
             Self::Vita3kTitles => Section::Games,
+            Self::Rpcs3Installed => Section::Games,
             Self::OpenRct2 => Section::Games,
             Self::FolderCheck => Section::Games,
             Self::Relocation => Section::Games,
@@ -1000,7 +1011,7 @@ impl ToolPage {
             Self::ViewHistory | Self::LibraryViews => "Organise & Export",
             Self::PlatformAliases | Self::DatabaseStatus => "Settings",
             Self::PatchPackagePreview => "Tools",
-            Self::ProfileSettings => "Tools",
+            Self::ProfileSettings | Self::Graphics => "Tools",
             Self::WhdloadOptions => "Tools",
             Self::OpticalCompare => "Tools",
             Self::SourceImpact => "Tools",
@@ -1010,6 +1021,7 @@ impl ToolPage {
             Self::CheatExtras => "Enhance",
             Self::ArcadeShelf => "Games & collection",
             Self::Vita3kTitles => "Games & collection",
+            Self::Rpcs3Installed => "Games & collection",
             Self::OpenRct2 => "Games & collection",
             Self::FolderCheck => "Games & collection",
             Self::Relocation => "Games & collection",
@@ -1136,7 +1148,7 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return labels;
     }
     if matches!(route, Route::FolderSystems) {
-        return vec!["Check Games".into(), "Folder systems".into()];
+        return vec!["Detect Game Systems".into()];
     }
     if matches!(route, Route::LibraryFolders) {
         return vec!["Library".into(), "Manage Existing Folders".into()];
@@ -1148,7 +1160,7 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return vec![tool.parent_label().into(), tool.title().into()];
     }
     if let Route::PlatformCheck(platform) = route {
-        return vec!["Check Games".into(), platform.clone()];
+        return vec!["Identify Games".into(), platform.clone()];
     }
     if matches!(route, Route::ReviewIdentity(_) | Route::GameCheck(_)) {
         let mut labels = vec!["Games".to_string()];
@@ -1214,7 +1226,7 @@ mod tests {
         );
         assert_eq!(
             breadcrumb_labels(&Route::Section(Section::Check), None),
-            ["DATs & Verification", "Check Games"]
+            ["DATs & Verification", "Identify Games"]
         );
         assert_eq!(
             breadcrumb_labels(

@@ -111,10 +111,12 @@ fn library_verify_games_without_a_system_opens_the_platform_choice() {
     assert_eq!(app.check_platform, None);
     let strings = shown(&context, &mut app, DESKTOP);
     assert!(
-        strings.iter().any(|line| line == "Choose a platform"),
+        strings.iter().any(|line| line == "Identify Games"),
         "{strings:?}"
     );
-    assert!(strings.iter().any(|line| line == "Check SNES"));
+    // The system's own card, with its Identify button; no system is open.
+    assert!(strings.iter().any(|line| line == "SNES"), "{strings:?}");
+    assert!(strings.iter().any(|line| line == "Identify"), "{strings:?}");
     assert!(app.verification_job.is_none());
 }
 

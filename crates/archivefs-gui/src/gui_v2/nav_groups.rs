@@ -196,7 +196,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Arrange your collection into tidy folders.",
         group: NavGroup::Collection,
         icon: NavIcon::Folder,
-        target: route!(Route::Section(Section::OrganisationFamily)),
+        target: route!(Route::Tool(ToolPage::FolderCheck)),
     },
     NavEntry {
         id: "duplicates",
@@ -269,7 +269,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Picture styles, shaders and display options.",
         group: NavGroup::PlayCustomise,
         icon: NavIcon::Palette,
-        target: route!(Route::Tool(ToolPage::ProfileSettings)),
+        target: route!(Route::Tool(ToolPage::Graphics)),
     },
     // ---- Manage & maintain
     NavEntry {
