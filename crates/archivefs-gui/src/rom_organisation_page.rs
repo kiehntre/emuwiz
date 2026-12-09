@@ -125,6 +125,9 @@ pub(crate) struct RomOrganisationPageState {
     /// injected path performs no approval I/O at all, so a test can never read
     /// or write the user's real approvals.
     approvals_file: Option<PathBuf>,
+    /// Times the approvals file was asked to be written (tests only).
+    #[cfg(test)]
+    pub(crate) approval_writes: usize,
     /// Whether "Build Playing Library" is showing instead of the ordinary
     /// organisation flow above. A page-local view toggle, not a separate
     /// `OrganisationMode` - the playing-library planner is a genuinely
@@ -295,6 +298,8 @@ impl RomOrganisationPageState {
             pending_preview: false,
             approval_persistence_warning: None,
             approvals_file: None,
+            #[cfg(test)]
+            approval_writes: 0,
             showing_playing_library: false,
             playing_library: crate::playing_library_page::PlayingLibraryPageState::load(),
             name_choices: Default::default(),
@@ -1042,6 +1047,13 @@ impl RomOrganisationPageState {
     }
 
     pub(crate) fn toggle_approved(&mut self, source: &str) {
+        self.toggle_approved_unsaved(source);
+        self.persist_approved_set();
+    }
+
+    /// Flips a row (and its disc set) without writing the approvals file, so a
+    /// bulk change can write it once.
+    pub(crate) fn toggle_approved_unsaved(&mut self, source: &str) {
         let select = !self.approved.contains(source);
         let set: Vec<String> = self
             .plan
@@ -1070,7 +1082,6 @@ impl RomOrganisationPageState {
                 self.approved.remove(&member);
             }
         }
-        self.persist_approved_set();
     }
 
     /// The one result group of a row (verified Rename's classification).
@@ -1817,6 +1828,10 @@ impl RomOrganisationPageState {
     /// - Does **not** write inside game/source folders.
     fn persist_approved_set(&mut self) {
         self.approval_persistence_warning = None;
+        #[cfg(test)]
+        {
+            self.approval_writes += 1;
+        }
 
         let path = match resolve_approvals_file(self.approvals_file.as_deref()) {
             Ok(Some(p)) => p,

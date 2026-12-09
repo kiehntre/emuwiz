@@ -318,15 +318,15 @@ fn preview_groups(
         // Nothing to apply.
     } else {
         let enabled = count > 0 && !busy && !incomplete;
-        let clicked = ui
-            .add_enabled_ui(enabled, |ui| {
-                page_kit::action_bar(
-                    ui,
-                    &format!("Apply selected changes ({count})"),
-                    &["Select all", "Select none"],
-                )
-            })
-            .inner;
+        // Select all must work from zero selected; only Apply waits for a
+        // selection. Nothing changes while a job runs.
+        let clicked = page_kit::action_bar_with(
+            ui,
+            &format!("Apply selected changes ({count})"),
+            enabled,
+            !busy,
+            &["Select all", "Select none"],
+        );
         match clicked {
             Some(0) => state.rename_request_apply(),
             Some(1) => state.rename_select_all(true),

@@ -95,6 +95,14 @@ impl RomOrganisationPageState {
     /// Ticks or unticks a verified row (and its disc set, as the engine does).
     /// Rows that are not verified can never be ticked.
     pub(crate) fn rename_set_selected(&mut self, source: &str, on: bool) {
+        if self.rename_set_selected_unsaved(source, on) {
+            self.persist_approved_set();
+        }
+    }
+
+    /// As `rename_set_selected` without writing the approvals file; true when
+    /// the selection changed.
+    fn rename_set_selected_unsaved(&mut self, source: &str, on: bool) -> bool {
         let selectable = self.plan.as_ref().is_some_and(|plan| {
             plan.entries.iter().any(|entry| {
                 entry.source_path.to_string_lossy() == source
@@ -102,8 +110,10 @@ impl RomOrganisationPageState {
             })
         });
         if selectable && self.approved.contains(source) != on {
-            self.toggle_approved(source);
+            self.toggle_approved_unsaved(source);
+            return true;
         }
+        false
     }
 
     /// Tick or untick every verified row at once.
@@ -114,8 +124,13 @@ impl RomOrganisationPageState {
             .filter(|row| row.selectable)
             .map(|row| row.source)
             .collect();
+        // One write of the approvals file for the whole change.
+        let mut changed = false;
         for source in sources {
-            self.rename_set_selected(&source, on);
+            changed |= self.rename_set_selected_unsaved(&source, on);
+        }
+        if changed {
+            self.persist_approved_set();
         }
     }
 
