@@ -338,7 +338,9 @@ fn pcsx2_made_by(archive: &mut zip::ZipArchive<fs::File>) -> Option<String> {
     member.take(MAX_RECORD + 1).read_to_end(&mut stored).ok()?;
     let record = match method {
         zip::CompressionMethod::Stored => stored,
-        zip::CompressionMethod::Unsupported(93) => {
+        // `ZSTD` is `Unsupported(93)` or a named variant depending on which
+        // features the build unified, so the constant is compared, not a pattern.
+        method if method == zip::CompressionMethod::ZSTD => {
             let mut record = Vec::new();
             ruzstd::decoding::StreamingDecoder::new(&stored[..])
                 .ok()?
