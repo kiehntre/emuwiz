@@ -2933,6 +2933,7 @@ impl App {
                                 self.classic_trainers.show(ui, game);
                                 self.detail_cheats(ui, game);
                                 self.detail_cheats_link(ui, game);
+                                self.detail_investigate_link(ui, game);
                             });
                             super::game_detail_blue::information_card(ui, game, self.artwork.index.as_deref());
                             self.detail_pbp_export(ui, game);
@@ -4531,6 +4532,15 @@ impl App {
         collapsible_section(ui, "settings_history", "Play history", false, &mut |ui| {
             super::play_history_settings::show(ui, &mut self.play_history);
         });
+        collapsible_section(
+            ui,
+            "settings_ai_providers",
+            "AI Providers (for ROSETTA research)",
+            false,
+            &mut |ui| {
+                super::ai_providers::show(ui, &mut self.rosetta);
+            },
+        );
         collapsible_section(
             ui,
             "settings_shortcuts",

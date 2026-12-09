@@ -1,0 +1,255 @@
+//! Shared state for the ROSETTA pages (Research Centre, Settings > AI Providers).
+//!
+//! Every call to the research backend runs on its own short-lived thread and answers through one
+//! channel that the page drains each frame, so nothing here ever blocks the GUI thread. The
+//! research itself runs in a separate detached worker process started by the bridge; closing
+//! Blue does not interrupt or freeze it, and nothing starts until a person presses Start.
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use archivefs_core::rosetta_bridge::{
+    BridgeError, Capability, JobRequest, JobStatus, Profile, RosettaBridge,
+};
+use eframe::egui;
+
+/// Lines of live activity kept for display.
+const KEEP_LINES: usize = 400;
+/// How often a running job's status is read.
+const POLL_EVERY: Duration = Duration::from_millis(1500);
+
+#[derive(Debug)]
+pub(super) enum Reply {
+    Profiles(Vec<Profile>),
+    Models(Vec<String>),
+    Test(bool, String),
+    Capabilities(Vec<(String, Capability)>),
+    Systems(Vec<(String, bool, String)>),
+    Saved,
+    Started(String),
+    Status(JobStatus),
+    Done(&'static str),
+    Compare(Vec<serde_json::Value>),
+}
+
+pub(super) struct Rosetta {
+    /// The person's ROSETTA collection folder (editable; the research tools live there).
+    pub folder: String,
+    pub bridge: Result<RosettaBridge, String>,
+    tx: Sender<Result<Reply, BridgeError>>,
+    rx: Receiver<Result<Reply, BridgeError>>,
+    pub profiles: Vec<Profile>,
+    pub profiles_loaded: bool,
+    pub systems: Vec<(String, bool, String)>,
+    pub models: Vec<String>,
+    pub capabilities: Vec<(String, Capability)>,
+    /// One-line messages for the person (connection test results, errors); newest last.
+    pub notes: VecDeque<String>,
+    pub busy: u32,
+    // Research
+    pub status: JobStatus,
+    pub activity: VecDeque<String>,
+    pub compare: Vec<serde_json::Value>,
+    status_in_flight: bool,
+    last_status: Option<Instant>,
+    /// A job was started from this window and has not been seen finishing yet.
+    pub watching: bool,
+    seen_running: bool,
+    started_at: Option<Instant>,
+    pub compare_loaded: bool,
+    pub form: super::ai_providers::Form,
+    pub research: super::research_centre::Form,
+}
+
+impl Default for Rosetta {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        let folder = default_folder();
+        Self {
+            bridge: RosettaBridge::locate(std::path::Path::new(&folder)).map_err(|e| e.to_string()),
+            folder,
+            tx,
+            rx,
+            profiles: Vec::new(),
+            profiles_loaded: false,
+            systems: Vec::new(),
+            models: Vec::new(),
+            capabilities: Vec::new(),
+            notes: VecDeque::new(),
+            busy: 0,
+            status: JobStatus::default(),
+            activity: VecDeque::new(),
+            compare: Vec::new(),
+            status_in_flight: false,
+            last_status: None,
+            watching: false,
+            seen_running: false,
+            started_at: None,
+            compare_loaded: false,
+            form: Default::default(),
+            research: Default::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Rosetta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Rosetta")
+    }
+}
+
+/// `~/rosetta-collection` unless the person changes it on the AI Providers page.
+fn default_folder() -> String {
+    // Tests never reach for the real collection folder.
+    if cfg!(test) {
+        return String::new();
+    }
+    std::env::var_os("HOME")
+        .map(|h| {
+            PathBuf::from(h)
+                .join("rosetta-collection")
+                .display()
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+impl Rosetta {
+    pub fn note(&mut self, text: impl Into<String>) {
+        self.notes.push_back(text.into());
+        while self.notes.len() > 8 {
+            self.notes.pop_front();
+        }
+    }
+
+    /// Re-reads the folder box (after an edit) and forgets everything loaded from the old one.
+    pub fn relocate(&mut self) {
+        self.bridge = RosettaBridge::locate(std::path::Path::new(self.folder.trim()))
+            .map_err(|e| e.to_string());
+        self.profiles_loaded = false;
+        self.systems.clear();
+    }
+
+    /// Runs `work` on its own thread; the answer arrives through `drain`.
+    pub fn spawn(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce(RosettaBridge) -> Result<Reply, BridgeError> + Send + 'static,
+    ) {
+        let Ok(bridge) = self.bridge.clone() else {
+            return;
+        };
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        self.busy += 1;
+        std::thread::spawn(move || {
+            let _ = tx.send(work(bridge));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Reads the answers that have arrived. Call once per frame from the page.
+    pub fn drain(&mut self, ctx: &egui::Context) {
+        while let Ok(answer) = self.rx.try_recv() {
+            self.busy = self.busy.saturating_sub(1);
+            match answer {
+                Err(e) => {
+                    self.status_in_flight = false;
+                    self.note(e.to_string());
+                }
+                Ok(Reply::Profiles(p)) => {
+                    self.profiles = p;
+                    self.profiles_loaded = true;
+                }
+                Ok(Reply::Models(m)) => {
+                    self.note(format!("{} model(s) found", m.len()));
+                    self.models = m;
+                }
+                Ok(Reply::Test(ok, text)) => self.note(format!(
+                    "{}: {text}",
+                    if ok { "Connected" } else { "Not connected" }
+                )),
+                Ok(Reply::Capabilities(c)) => self.capabilities = c,
+                Ok(Reply::Systems(s)) => self.systems = s,
+                Ok(Reply::Saved) => self.profiles_loaded = false,
+                Ok(Reply::Done(what)) => self.note(what),
+                Ok(Reply::Compare(c)) => self.compare = c,
+                Ok(Reply::Started(id)) => {
+                    self.activity.clear();
+                    self.status = JobStatus::default();
+                    self.watching = true;
+                    self.seen_running = false;
+                    self.started_at = Some(Instant::now());
+                    self.last_status = None;
+                    self.note(format!("Research started ({id})"));
+                }
+                Ok(Reply::Status(s)) => {
+                    self.status_in_flight = false;
+                    self.activity.extend(s.lines.iter().cloned());
+                    while self.activity.len() > KEEP_LINES {
+                        self.activity.pop_front();
+                    }
+                    self.seen_running |= matches!(s.state.as_str(), "running" | "paused");
+                    // The worker takes a moment to start: "idle" right after Start is not "finished".
+                    let settled = self.seen_running
+                        || self
+                            .started_at
+                            .is_none_or(|t| t.elapsed() > Duration::from_secs(10));
+                    let finished = s.state == "finished" || s.state == "idle";
+                    if finished && settled && self.watching {
+                        self.watching = false;
+                        self.compare_loaded = false;
+                        self.note("Research finished");
+                    }
+                    self.status = JobStatus {
+                        lines: Vec::new(),
+                        ..s
+                    };
+                }
+            }
+        }
+        // Keep the list of profiles and systems fresh without a button.
+        if self.bridge.is_ok() && !self.profiles_loaded && self.busy == 0 {
+            self.profiles_loaded = true; // set now so a failure does not retry every frame
+            self.spawn(ctx, |b| b.providers().map(Reply::Profiles));
+        }
+        if self.bridge.is_ok() && self.systems.is_empty() && self.busy == 0 {
+            self.spawn(ctx, |b| b.systems().map(Reply::Systems));
+        }
+        // Follow a running job.
+        if self.watching && !self.status_in_flight {
+            let due = self.last_status.is_none_or(|t| t.elapsed() >= POLL_EVERY);
+            if due {
+                self.last_status = Some(Instant::now());
+                self.status_in_flight = true;
+                let from = self.status.next_line;
+                self.spawn(ctx, move |b| b.job_status(from).map(Reply::Status));
+            }
+        }
+        if self.watching {
+            ctx.request_repaint_after(POLL_EVERY);
+        }
+    }
+
+    pub fn start(&mut self, ctx: &egui::Context, request: JobRequest) {
+        self.spawn(ctx, move |b| b.job_start(&request).map(Reply::Started));
+    }
+    pub fn pause(&mut self, ctx: &egui::Context) {
+        self.spawn(ctx, |b| {
+            b.job_pause()
+                .map(|_| Reply::Done("Pausing after the current step"))
+        });
+    }
+    pub fn resume(&mut self, ctx: &egui::Context) {
+        self.spawn(ctx, |b| b.job_resume().map(|_| Reply::Done("Resumed")));
+    }
+    pub fn stop(&mut self, ctx: &egui::Context) {
+        self.spawn(ctx, |b| {
+            b.job_stop()
+                .map(|_| Reply::Done("Stopping after the current step"))
+        });
+    }
+    pub fn running(&self) -> bool {
+        matches!(self.status.state.as_str(), "running" | "paused") || self.watching
+    }
+}
