@@ -1653,7 +1653,10 @@ cheat0_enable = true
         other.content_hash = Some("0".repeat(64));
         let report = scan_user_cheat_file(&path, &[unknown, other]).unwrap();
         assert!(report.candidates[0].matches.is_empty());
-        assert_eq!(report.candidates[0].match_state, UserCheatMatchState::NoMatch);
+        assert_eq!(
+            report.candidates[0].match_state,
+            UserCheatMatchState::NoMatch
+        );
     }
 
     #[test]

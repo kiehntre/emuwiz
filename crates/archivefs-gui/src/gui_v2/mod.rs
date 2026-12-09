@@ -19,6 +19,7 @@ mod card_restore;
 mod cheat_extras_page;
 mod cheat_finder_page;
 mod cheats_centre;
+mod known_discoveries_view;
 pub(crate) mod classic_trainers;
 mod collection_reconcile;
 mod collections;
