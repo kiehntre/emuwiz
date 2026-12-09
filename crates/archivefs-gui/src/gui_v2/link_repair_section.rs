@@ -616,7 +616,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, report: &Reconciliation
                     let proposed = &preview.proposed[row];
                     ui.horizontal(|ui| {
                         ui.monospace(proposed.link.to_string_lossy());
-                        ui.label("→");
+                        ui.label("->");
                         ui.monospace(proposed.new_target.to_string_lossy());
                     });
                 }

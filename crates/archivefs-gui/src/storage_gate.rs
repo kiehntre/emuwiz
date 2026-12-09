@@ -312,6 +312,11 @@ pub(crate) fn recheck(path: &Path) {
     watch().forget(path);
 }
 
+/// Forget every held answer of one kind of [`looked`] look.
+pub(crate) fn recheck_kind(kind: &'static str) {
+    watch().forget_kind(kind);
+}
+
 /// The words for a refusal: the same on every page.
 pub(crate) fn refusal_text(result: &ProbeResult) -> (&'static str, &'static str) {
     crate::gui_v2::launch_readiness_summary::source_availability::refusal(result.availability)
