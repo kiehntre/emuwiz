@@ -75,6 +75,7 @@ mod identity_review_page;
 mod imagery;
 mod installed_look;
 mod job_card;
+mod known_discoveries_view;
 pub(crate) mod launch_readiness_summary;
 mod legacy;
 pub(crate) mod library;
