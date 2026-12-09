@@ -1,15 +1,17 @@
-//! A private, read-only list of known game discoveries (cheat codes, debug
-//! menus, level selects) that someone has published but nobody here has tested.
+//! A private, read-only list of known game discoveries: cheat codes, debug
+//! menus, level selects, passwords, controller sequences, notes and leads.
 //!
-//! The list is the user's own file (a ROSETTA-style `index.json`), read in
-//! place and never copied into the repository, a build or an emulator. Every
-//! entry is *not tested* and *never* switched on or installed from here: it is
-//! only shown, searched and copied as text. An entry names its game only by
-//! its cheat-file name (title and region), so it is offered for a library game
-//! only when the system and the whole normalised game name are the same: a
-//! different region, revision or similar title is never matched. Entries
-//! tested and verified against an exact game file go through the normal
-//! cheat-file import instead (see `user_cheat_import`).
+//! The list is the user's own file (`index.json`, version 1 = a published
+//! list, version 2 = the fuller list made by `scripts/known_discoveries_from_
+//! rosetta.py`), read in place and never copied into the repository, a build
+//! or an emulator. Every entry has a [`Tier`] that says how far it is
+//! established, and *nothing* is ever switched on or installed from here: it
+//! is only shown, searched and copied as text. An entry is offered for a
+//! library game only when the system and the whole normalised game name are
+//! the same, so a different region, revision or similar title is never
+//! matched; the revision it was made for is always shown with it. Executable
+//! cheats are installed only through the cheat-file import, which requires the
+//! exact game file (see `user_cheat_import` and `local_cheat_install`).
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -46,16 +48,71 @@ pub struct KnownDiscovery {
     pub native: Option<KnownDiscoveryNative>,
     #[serde(default)]
     pub status: String,
+    /// Version 2: verified / research_note / lead / known_untested.
+    #[serde(default)]
+    pub tier: String,
+    /// code, instruction, button_sequence, memory, patch, note.
+    #[serde(default)]
+    pub kind: String,
+    /// Readable steps, password or note text.
+    #[serde(default)]
+    pub text: String,
+    /// The revision the entry was made for, in words.
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub sha1: String,
+    #[serde(default)]
+    pub sha256: String,
+    /// Who tested it and how, when stated.
+    #[serde(default)]
+    pub tested: String,
+    /// The full file name this revision has, when it differs from `game`.
+    #[serde(default)]
+    pub file_name: String,
     #[serde(default)]
     pub identity_note: String,
     #[serde(default)]
     pub limitations: String,
 }
 
+/// How far an entry is established, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tier {
+    Verified,
+    ResearchNote,
+    Lead,
+    KnownUntested,
+}
+
+impl Tier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "Verified",
+            Self::ResearchNote => "Research finding",
+            Self::Lead => "Unresolved lead",
+            Self::KnownUntested => NOT_TESTED_LABEL,
+        }
+    }
+}
+
 impl KnownDiscovery {
-    /// Always true here: only entries marked untested are kept.
-    pub fn is_not_tested(&self) -> bool {
-        self.status == "published_untested"
+    /// Version 1 entries carry only a status; those marked untested are the
+    /// "known, not tested" tier.
+    pub fn tier(&self) -> Option<Tier> {
+        match (self.tier.as_str(), self.status.as_str()) {
+            ("verified", _) => Some(Tier::Verified),
+            ("research_note", _) => Some(Tier::ResearchNote),
+            ("lead", _) => Some(Tier::Lead),
+            ("known_untested", _) | ("", "published_untested") => Some(Tier::KnownUntested),
+            _ => None,
+        }
+    }
+
+    /// Whether this entry names `title` (its game or its full file name).
+    fn names(&self, wanted: &str) -> bool {
+        normalise(&self.game) == wanted
+            || (!self.file_name.is_empty() && normalise(&self.file_name) == wanted)
     }
 
     /// The code text, when there is one (some entries are notes only).
@@ -78,7 +135,7 @@ struct DiscoveriesFile {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KnownDiscoveries {
     entries: Vec<KnownDiscovery>,
-    /// Entries in the file that were not understood or not marked untested.
+    /// Entries in the file that were not understood.
     pub skipped: usize,
 }
 
@@ -111,8 +168,7 @@ impl std::fmt::Display for KnownDiscoveriesError {
 impl std::error::Error for KnownDiscoveriesError {}
 
 /// Reads the file at `path` in place. Never writes, never follows a link out
-/// of a plain file, and keeps only entries marked untested: an entry marked
-/// tested belongs to the cheat-file import, not to this list.
+/// of a plain file, and keeps every entry with a tier it understands.
 pub fn load_known_discoveries(path: &Path) -> Result<KnownDiscoveries, KnownDiscoveriesError> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| KnownDiscoveriesError::Unreadable(error.to_string()))?;
@@ -136,14 +192,14 @@ pub fn load_known_discoveries(path: &Path) -> Result<KnownDiscoveries, KnownDisc
 pub fn parse_known_discoveries(bytes: &[u8]) -> Result<KnownDiscoveries, KnownDiscoveriesError> {
     let file: DiscoveriesFile = serde_json::from_slice(bytes)
         .map_err(|error| KnownDiscoveriesError::NotADiscoveriesFile(error.to_string()))?;
-    if file.version != 1 {
+    if !(1..=2).contains(&file.version) {
         return Err(KnownDiscoveriesError::UnsupportedVersion(file.version));
     }
     let mut kept = Vec::new();
     let mut skipped = 0usize;
     for value in file.entries {
         match serde_json::from_value::<KnownDiscovery>(value) {
-            Ok(entry) if entry.is_not_tested() && kept.len() < KNOWN_DISCOVERIES_MAX_ENTRIES => {
+            Ok(entry) if entry.tier().is_some() && kept.len() < KNOWN_DISCOVERIES_MAX_ENTRIES => {
                 kept.push(entry)
             }
             _ => skipped += 1,
@@ -176,19 +232,28 @@ impl KnownDiscoveries {
     /// `query` (any order, any case). An empty query lists the first `limit`.
     pub fn search(&self, query: &str, limit: usize) -> Vec<&KnownDiscovery> {
         let words: Vec<String> = query.split_whitespace().map(normalise).collect();
-        self.entries
+        let mut found: Vec<&KnownDiscovery> = self
+            .entries
             .iter()
             .filter(|entry| {
                 let hay = normalise(&format!(
-                    "{} {} {} {}",
-                    entry.game, entry.title, entry.system, entry.category
+                    "{} {} {} {} {} {} {}",
+                    entry.game,
+                    entry.title,
+                    entry.system,
+                    entry.category,
+                    entry.text,
+                    entry.revision,
+                    entry.sha1
                 ));
                 words
                     .iter()
                     .all(|word| word.is_empty() || hay.contains(word))
             })
-            .take(limit)
-            .collect()
+            .collect();
+        found.sort_by_key(|entry| entry.tier());
+        found.truncate(limit);
+        found
     }
 
     /// Entries for one library game: the same system and the same whole game
@@ -202,13 +267,16 @@ impl KnownDiscoveries {
         if wanted.is_empty() {
             return Vec::new();
         }
-        self.entries
+        let mut found: Vec<&KnownDiscovery> = self
+            .entries
             .iter()
             .filter(|entry| {
-                normalise(&entry.game) == wanted
+                entry.names(&wanted)
                     && crate::canonical_platform_for_alias(&entry.system) == Some(platform)
             })
-            .collect()
+            .collect();
+        found.sort_by_key(|entry| entry.tier());
+        found
     }
 }
 
@@ -223,19 +291,31 @@ mod tests {
       {"id":"d","game":"no system","status":"published_untested"}
     ]}"#;
 
+    const V2: &str = r#"{"version":2,"entries":[
+      {"id":"v","system":"Sega - Mega Drive - Genesis","game":"Addams Family, The (USA) (Beta)","tier":"verified","kind":"button_sequence","title":"Room warp","text":"Pause, then A+B.","revision":"USA beta","sha1":"34deb427aaaa","tested":"emulator"},
+      {"id":"n","system":"Sega - Mega Drive - Genesis","game":"The Addams Family","file_name":"Addams Family, The (USA) (Beta)","tier":"research_note","kind":"note","title":"Summary","text":"Test string found."},
+      {"id":"l","system":"Sega - Mega Drive - Genesis","game":"Addams Family, The (USA) (Beta)","tier":"lead","kind":"note","title":"Open","text":"Hint parser."},
+      {"id":"u","system":"Sega - Mega Drive - Genesis","game":"Addams Family, The (USA) (Beta)","tier":"known_untested","kind":"code","title":"Published","native":{"format":"retroarch_cht","code":"1234"}},
+      {"id":"x","system":"Sega - Mega Drive - Genesis","game":"G","tier":"made_up","title":"?"}
+    ]}"#;
+
     fn list() -> KnownDiscoveries {
         parse_known_discoveries(FILE.as_bytes()).unwrap()
     }
 
+    fn v2() -> KnownDiscoveries {
+        parse_known_discoveries(V2.as_bytes()).unwrap()
+    }
+
     #[test]
-    fn only_untested_entries_are_kept_and_the_rest_are_counted_not_hidden() {
+    fn a_version_1_list_keeps_only_untested_entries_and_counts_the_rest() {
         let list = list();
         assert_eq!(list.len(), 2);
         assert_eq!(list.skipped, 2);
         assert!(
             list.search("", 10)
                 .iter()
-                .all(|entry| entry.is_not_tested())
+                .all(|entry| entry.tier() == Some(Tier::KnownUntested))
         );
     }
 
@@ -266,10 +346,46 @@ mod tests {
     }
 
     #[test]
+    fn every_tier_is_kept_shown_best_first_and_an_unknown_tier_is_counted() {
+        let list = v2();
+        assert_eq!(list.len(), 4);
+        assert_eq!(list.skipped, 1);
+        let tiers: Vec<_> = list
+            .for_game("Mega Drive", "Addams Family, The (USA) (Beta)")
+            .iter()
+            .map(|entry| entry.tier().unwrap())
+            .collect();
+        // The research note names the game differently but carries the exact
+        // file name, so it is found too; verified comes first, untested last.
+        assert_eq!(
+            tiers,
+            [
+                Tier::Verified,
+                Tier::ResearchNote,
+                Tier::Lead,
+                Tier::KnownUntested
+            ]
+        );
+    }
+
+    #[test]
+    fn readable_instructions_and_the_revision_survive_and_are_searchable() {
+        let list = v2();
+        let verified = list.search("room warp", 5);
+        assert_eq!(verified[0].text, "Pause, then A+B.");
+        assert_eq!(verified[0].revision, "USA beta");
+        assert_eq!(verified[0].code(), None);
+        // The revision hash and the steps are searchable too.
+        assert_eq!(list.search("34deb427", 5).len(), 1);
+        assert_eq!(list.search("pause then", 5).len(), 1);
+        assert_eq!(Tier::Verified.label(), "Verified");
+    }
+
+    #[test]
     fn a_wrong_version_or_a_non_list_is_refused_clearly() {
         assert_eq!(
-            parse_known_discoveries(br#"{"version":2,"entries":[]}"#),
-            Err(KnownDiscoveriesError::UnsupportedVersion(2))
+            parse_known_discoveries(br#"{"version":3,"entries":[]}"#),
+            Err(KnownDiscoveriesError::UnsupportedVersion(3))
         );
         assert!(matches!(
             parse_known_discoveries(b"not json"),

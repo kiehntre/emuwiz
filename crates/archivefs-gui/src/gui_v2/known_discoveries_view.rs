@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use archivefs_core::patch_manager::{
-    KnownDiscoveries, KnownDiscovery, NOT_TESTED_LABEL, load_known_discoveries,
+    KnownDiscoveries, KnownDiscovery, KnownTier, load_known_discoveries,
 };
 use eframe::egui;
 
@@ -109,14 +109,16 @@ impl KnownView {
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, game: Option<&Game>) {
         self.poll(ui.ctx());
-        kit::section_title(ui, "4 · Known discoveries (not tested)");
+        kit::section_title(ui, "4 · Known discoveries");
         ui.label(
             egui::RichText::new(
-                "Published by others and not tested here. Nothing on this list is turned on or \
-                 installed by EmuWiz: copy a code and try it yourself, with your saves backed up.",
+                "Hidden developer features, menus, passwords and codes. Each entry says how far it is \
+                 established: Verified (tested), Research finding, Unresolved lead, or Known, not \
+                 tested. Nothing here is turned on or installed by EmuWiz: read it, copy it and try \
+                 it yourself, with your saves backed up.",
             )
             .size(kit::BODY)
-            .color(ui.visuals().warn_fg_color),
+            .color(blue::SECONDARY_TEXT),
         );
         ui.add_space(6.0);
         let mut choose = false;
@@ -146,7 +148,6 @@ impl KnownView {
             Load::Ready(list) => {
                 let list = list.clone();
                 ui.horizontal_wrapped(|ui| {
-                    kit::status_chip(ui, NOT_TESTED_LABEL, Chip::Attention);
                     ui.label(
                         egui::RichText::new(format!("{} entries in your list", list.len()))
                             .size(kit::SMALL),
@@ -189,8 +190,8 @@ impl KnownView {
             } else {
                 ui.label(
                     egui::RichText::new(
-                        "Matched by system and game name only: no file was compared, so check it is \
-                         the same version of the game.",
+                        "Matched by system and game name only: no file was compared, so check the \
+                         revision shown is the same version of the game.",
                     )
                     .size(kit::SMALL)
                     .color(blue::SECONDARY_TEXT),
@@ -200,7 +201,7 @@ impl KnownView {
                 }
             }
         }
-        kit::section_title(ui, "Search every known discovery");
+        kit::section_title(ui, "Search all discoveries");
         ui.add(
             egui::TextEdit::singleline(&mut self.query)
                 .hint_text("Game, system or kind (for example: ristar debug)…")
@@ -228,6 +229,12 @@ impl KnownView {
 }
 
 fn row(ui: &mut egui::Ui, entry: &KnownDiscovery) {
+    let tier = entry.tier().unwrap_or(KnownTier::KnownUntested);
+    let chip = match tier {
+        KnownTier::Verified => Chip::Good,
+        KnownTier::ResearchNote => Chip::Neutral,
+        KnownTier::Lead | KnownTier::KnownUntested => Chip::Attention,
+    };
     kit::card_frame(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -236,31 +243,103 @@ fn row(ui: &mut egui::Ui, entry: &KnownDiscovery) {
                     .strong()
                     .color(blue::PRIMARY_TEXT),
             );
-            kit::status_chip(ui, NOT_TESTED_LABEL, Chip::Attention);
+            kit::status_chip(ui, tier.label(), chip);
         });
         ui.label(
             egui::RichText::new(format!(
-                "{} · {} · {}",
+                "{} · {}{}",
                 entry.game,
                 entry.system,
-                entry.category.replace('_', " ")
+                if entry.category.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", entry.category.replace('_', " "))
+                }
             ))
             .size(kit::SMALL)
             .color(blue::SECONDARY_TEXT),
         );
+        if !entry.revision.is_empty() || !entry.sha1.is_empty() {
+            let short: String = entry.sha1.chars().take(8).collect();
+            ui.label(
+                egui::RichText::new(format!(
+                    "Made for: {}{}{}. Check your copy is that exact version.",
+                    entry.revision,
+                    if entry.revision.is_empty() || short.is_empty() {
+                        ""
+                    } else {
+                        " · "
+                    },
+                    if short.is_empty() {
+                        String::new()
+                    } else {
+                        format!("sha1 {short}…")
+                    },
+                ))
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+        }
+        if !entry.tested.is_empty() {
+            ui.label(
+                egui::RichText::new(format!("Tested: {}", entry.tested))
+                    .size(kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        }
+        if !entry.text.is_empty() {
+            ui.label(egui::RichText::new(&entry.text).size(kit::BODY));
+            if kit::secondary_button(ui, "Copy steps").clicked() {
+                ui.ctx().copy_text(entry.text.clone());
+            }
+        }
         match entry.code() {
             Some(code) => {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(code).monospace().size(kit::BODY));
-                    if kit::secondary_button(ui, "Copy").clicked() {
+                    if kit::secondary_button(ui, "Copy code").clicked() {
                         ui.ctx().copy_text(code.to_string());
                     }
                 });
             }
-            None => {
+            None if entry.text.is_empty() => {
                 ui.label(egui::RichText::new("A note only: no code to copy.").size(kit::SMALL));
             }
+            None => {}
         }
     });
     ui.add_space(6.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archivefs_core::patch_manager::parse_known_discoveries;
+
+    const LIST: &str = r#"{"version":2,"entries":[
+      {"system":"Sega - Mega Drive - Genesis","game":"G (USA)","tier":"verified","kind":"button_sequence","title":"Warp","text":"Pause, then A+B.","revision":"USA","sha1":"34deb427aaaa","tested":"emulator"},
+      {"system":"Sega - Mega Drive - Genesis","game":"G (USA)","tier":"research_note","kind":"note","title":"Note","text":"Found a test string."},
+      {"system":"Sega - Mega Drive - Genesis","game":"G (USA)","tier":"lead","kind":"note","title":"Lead","text":"Unresolved."},
+      {"system":"Sega - Mega Drive - Genesis","game":"G (USA)","tier":"known_untested","kind":"code","title":"Published","native":{"format":"retroarch_cht","code":"1234"}}
+    ]}"#;
+
+    #[test]
+    fn every_tier_draws_readably_at_every_scale_without_applying_anything() {
+        let list = parse_known_discoveries(LIST.as_bytes()).unwrap();
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.set_zoom_factor(scale);
+            for _ in 0..2 {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        for entry in list.search("", 10) {
+                            row(ui, entry);
+                        }
+                    });
+                });
+            }
+        }
+        // Every entry is a plain, never-enabled record.
+        assert_eq!(list.search("", 10).len(), 4);
+    }
 }

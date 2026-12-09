@@ -775,7 +775,7 @@ pub use import_safety::{
 };
 pub use known_discoveries::{
     KNOWN_DISCOVERIES_MAX_BYTES, KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery,
-    NOT_TESTED_LABEL, load_known_discoveries, parse_known_discoveries,
+    NOT_TESTED_LABEL, Tier as KnownTier, load_known_discoveries, parse_known_discoveries,
 };
 pub use local_cheat_install::{
     LOCAL_CHEAT_SOURCE_NAME, LocalCheatFileDiscovery, LocalCheatFileError, LocalCheatFileLocation,
