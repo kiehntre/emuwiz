@@ -234,30 +234,25 @@ pub(super) fn show(
             ui.label("Nothing would change.");
         }
         Some(Ok(rows)) => {
-            egui::Grid::new(("apollo_ps2_preview", game_id))
-                .num_columns(3)
-                .striped(true)
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new("Setting").weak());
-                    ui.label(egui::RichText::new("Now").weak());
-                    ui.label(egui::RichText::new("New").weak());
-                    ui.end_row();
-                    for row in rows {
-                        ui.label(label(row.key));
-                        ui.label(row.current.as_deref().unwrap_or("(PCSX2's own)"));
-                        let text = if row.unchanged {
-                            format!("{} (same)", row.new)
-                        } else if row.overrides_yours && !state.keep_mine {
-                            format!("{} (replaces your value)", row.new)
-                        } else if row.overrides_yours {
-                            format!("{} (skipped: yours kept)", row.new)
-                        } else {
-                            row.new.clone()
-                        };
-                        ui.label(text);
-                        ui.end_row();
-                    }
-                });
+            // One wrapping entry per setting (not a table): the side panel is
+            // narrow and a table clips its right-hand columns.
+            ui.push_id(("apollo_ps2_preview", game_id), |ui| {
+                for row in rows {
+                    let now = row.current.as_deref().unwrap_or("PCSX2's own");
+                    let new = if row.unchanged {
+                        format!("{} (same)", row.new)
+                    } else if row.overrides_yours && !state.keep_mine {
+                        format!("{} (replaces your value)", row.new)
+                    } else if row.overrides_yours {
+                        format!("{} (skipped: yours kept)", row.new)
+                    } else {
+                        row.new.clone()
+                    };
+                    ui.label(egui::RichText::new(label(row.key)).strong());
+                    ui.add(egui::Label::new(format!("Now: {now}  →  New: {new}")).wrap());
+                    ui.add_space(2.0);
+                }
+            });
         }
         Some(Err(error)) => {
             ui.label(
