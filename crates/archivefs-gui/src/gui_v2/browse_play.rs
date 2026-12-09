@@ -510,6 +510,8 @@ impl App {
             self.browse_play_batch_controls(ui, &library);
             self.library_filters_panel(ui, &library, sort_in_toolbar, short);
         } else {
+            self.collection_message(ui);
+            self.collection_journal_note(ui);
             self.browse_play_scope_bar(ui, !short);
             // A short window has no room for another row: the same choices are in a
             // menu beside the systems.
@@ -602,21 +604,35 @@ impl App {
         } else {
             format!("Collections, systems and view · {}", chosen.join(" · "))
         };
+        // Errors, the retry offer and the paused note stay in view whether or
+        // not the panel is open.
+        self.collection_message(ui);
+        self.collection_journal_note(ui);
         let open = self.browse_play.filters_open;
-        let response = egui::CollapsingHeader::new(RichText::new(title).size(20.0).strong())
-            .id_salt("v2_library_filters")
-            .open(Some(open))
-            .show(ui, |ui| {
-                self.browse_play_scope_bar(ui, !short);
-                if !short {
-                    self.missing_games_bar(ui, library);
-                }
-                self.edition_notices_bar(ui);
-                ui.add_space(theme::SPACE_XS);
-                self.browse_play_systems(ui, library, !sort_in_toolbar, short);
-            });
-        if response.header_response.clicked() {
-            self.browse_play.filters_open = !open;
+        ui.horizontal(|ui| {
+            let arrow = if open { "▾" } else { "▸" };
+            let header = ui.add(
+                egui::Button::new(
+                    RichText::new(format!("{arrow} {title}"))
+                        .size(20.0)
+                        .strong(),
+                )
+                .frame(false),
+            );
+            if header.clicked() {
+                self.browse_play.filters_open = !open;
+            }
+            // Surprise me is a headline action: it keeps its place.
+            self.browse_play_surprise_button(ui);
+        });
+        if open {
+            self.browse_play_scope_bar(ui, !short);
+            if !short {
+                self.missing_games_bar(ui, library);
+            }
+            self.edition_notices_bar(ui);
+            ui.add_space(theme::SPACE_XS);
+            self.browse_play_systems(ui, library, !sort_in_toolbar, short);
         }
     }
 
@@ -1412,7 +1428,9 @@ impl App {
                 self.view_menu(ui);
             }
             self.browse_play_verify_button(ui);
-            self.browse_play_surprise_button(ui);
+            if !library_compact(ui.ctx()) {
+                self.browse_play_surprise_button(ui);
+            }
             if with_sort {
                 self.browse_play_sort_control(ui);
             }
