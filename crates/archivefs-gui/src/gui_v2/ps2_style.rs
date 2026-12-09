@@ -76,9 +76,10 @@ fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
         })
         .ok_or("EmuWiz does not know which PCSX2 to use yet. Set it up in Emulator Setup.")?;
     // Same environment rules as the rest of the PCSX2 pages (custom XDG_CONFIG_HOME).
-    let xdg_config_home = archivefs_core::patch_manager::Pcsx2ProfileDiscoveryRoots::from_environment()
-        .map(|roots| roots.xdg_config_home)
-        .unwrap_or_else(|_| home.join(".config"));
+    let xdg_config_home =
+        archivefs_core::patch_manager::Pcsx2ProfileDiscoveryRoots::from_environment()
+            .map(|roots| roots.xdg_config_home)
+            .unwrap_or_else(|_| home.join(".config"));
     let data_dir = pcsx2::data_dir_for(&executable, &home, &xdg_config_home)
         .ok_or("PCSX2's settings folder could not be found.")?;
     let report = inspect_game_identity(path, Some("ps2"));
