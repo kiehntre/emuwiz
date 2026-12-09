@@ -249,7 +249,7 @@ pub(super) fn show(
                         row.new.clone()
                     };
                     ui.label(egui::RichText::new(label(row.key)).strong());
-                    ui.add(egui::Label::new(format!("Now: {now}  →  New: {new}")).wrap());
+                    ui.add(egui::Label::new(format!("Now: {now}    New: {new}")).wrap());
                     ui.add_space(2.0);
                 }
             });
