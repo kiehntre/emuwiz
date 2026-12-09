@@ -76,6 +76,18 @@ pub struct KnownDiscovery {
     pub limitations: String,
 }
 
+/// Whether an entry was made for the user's exact game file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// The entry's revision hash is the file's hash.
+    Exact,
+    /// Both hashes are known and they differ: another version of the game.
+    Other,
+    /// The entry names no usable hash, or the file's hash is not known:
+    /// the same title only, nothing confirmed.
+    Unchecked,
+}
+
 /// How far an entry is established, best first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
@@ -106,6 +118,28 @@ impl KnownDiscovery {
             ("lead", _) => Some(Tier::Lead),
             ("known_untested", _) | ("", "published_untested") => Some(Tier::KnownUntested),
             _ => None,
+        }
+    }
+
+    /// Compares the entry's revision hash (8 or more hex digits, a prefix of a
+    /// SHA-1 is enough) with the file's SHA-1, case ignored.
+    pub fn fit(&self, file_sha1: Option<&str>) -> Fit {
+        let entry = self.sha1.trim().to_ascii_lowercase();
+        let usable = entry.len() >= 8 && entry.bytes().all(|b| b.is_ascii_hexdigit());
+        let file = file_sha1.map(|s| s.trim().to_ascii_lowercase());
+        match file {
+            Some(file)
+                if usable
+                    && file.len() >= entry.len()
+                    && file.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                if file.starts_with(&entry) {
+                    Fit::Exact
+                } else {
+                    Fit::Other
+                }
+            }
+            _ => Fit::Unchecked,
         }
     }
 
@@ -379,6 +413,24 @@ mod tests {
         assert_eq!(list.search("34deb427", 5).len(), 1);
         assert_eq!(list.search("pause then", 5).len(), 1);
         assert_eq!(Tier::Verified.label(), "Verified");
+    }
+
+    #[test]
+    fn fit_is_exact_only_for_the_same_hash_and_never_guessed() {
+        let entry = |sha1: &str| KnownDiscovery {
+            sha1: sha1.to_string(),
+            ..serde_json::from_str(r#"{"id":"x","system":"s","game":"g"}"#).unwrap()
+        };
+        let file = "34DEB427AAAA1111222233334444555566667777";
+        assert_eq!(entry("34deb427").fit(Some(file)), Fit::Exact);
+        assert_eq!(entry(&file.to_lowercase()).fit(Some(file)), Fit::Exact);
+        assert_eq!(entry("34deb428").fit(Some(file)), Fit::Other);
+        // No hash on the entry, a too-short or non-hex one, or no file hash.
+        assert_eq!(entry("").fit(Some(file)), Fit::Unchecked);
+        assert_eq!(entry("34deb4").fit(Some(file)), Fit::Unchecked);
+        assert_eq!(entry("34deb42z").fit(Some(file)), Fit::Unchecked);
+        assert_eq!(entry("34deb427").fit(None), Fit::Unchecked);
+        assert_eq!(entry("34deb427").fit(Some("abc")), Fit::Unchecked);
     }
 
     #[test]
