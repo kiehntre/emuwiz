@@ -827,7 +827,17 @@ fn read_states(
                 size_bytes: meta.len(),
                 modified_unix: Some(meta.mtime()),
                 internal_modified: None,
-                notes: Vec::new(),
+                notes: info
+                    .made_by
+                    .map(|version| {
+                        format!(
+                            "Made by PCSX2 v{version}. PCSX2 may refuse to load a state made by \
+                             a different version; keep this file, and your memory-card saves are \
+                             not affected."
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
             }),
             Err(why) => library.problems.push(format!("{}: {why}", path.display())),
         }
