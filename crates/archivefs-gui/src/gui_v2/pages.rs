@@ -1342,6 +1342,13 @@ impl App {
         if self.router.current == Route::Section(Section::CheatsMods) {
             return;
         }
+        // These pages draw their own page-kit header with the sidebar name.
+        if matches!(self.router.current, Route::FolderSystems | Route::LibraryFolders)
+            || (self.router.current == Route::Section(Section::Check)
+                && self.check_platform.is_none())
+        {
+            return;
+        }
         let family = family_for_route(&self.router.current);
         let title = match &self.router.current {
             Route::BrowsePlay | Route::BrowsePlayGame(_) => "Browse & Play",

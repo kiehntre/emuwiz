@@ -27,6 +27,10 @@ PAGES = {
     "Manage": {"Section": "OrganisationFamily"},
     "Problems": {"Section": "ProblemsRepair"},
     "DAT": {"Section": "DatVerification"},
+    "IdentifyGames": {"Section": "Check"},
+    "DetectSystems": "FolderSystems",
+    "OrganiseLibrary": {"Tool": "FolderCheck"},
+    "ManageFolders": "LibraryFolders",
 }
 FIRST_START = None
 

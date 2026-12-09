@@ -196,7 +196,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         purpose: "Arrange your collection into tidy folders.",
         group: NavGroup::Collection,
         icon: NavIcon::Folder,
-        target: route!(Route::Section(Section::OrganisationFamily)),
+        target: route!(Route::Tool(ToolPage::FolderCheck)),
     },
     NavEntry {
         id: "duplicates",
@@ -1038,5 +1038,22 @@ mod tests {
         assert_eq!(entry_for(&Route::BrowsePlay).unwrap().id, "game-library");
         assert_eq!(entry_for(&Route::RenameGames).unwrap().id, "rename-games");
         assert_eq!(entry_for(&Route::Home).unwrap().id, "home");
+    }
+
+    #[test]
+    fn organise_library_opens_the_organise_page_and_the_hub_stays_reachable() {
+        let entry = entry("organise-library").unwrap();
+        assert_eq!(entry.route(), Some(Route::Tool(ToolPage::FolderCheck)));
+        assert_eq!(
+            entry_for(&Route::Tool(ToolPage::FolderCheck)).unwrap().id,
+            "organise-library"
+        );
+        // The old Manage Library hub is no longer a sidebar entry, but its
+        // route still exists and the Organise page links to it.
+        assert!(
+            ENTRIES
+                .iter()
+                .all(|e| e.route() != Some(Route::Section(Section::OrganisationFamily)))
+        );
     }
 }

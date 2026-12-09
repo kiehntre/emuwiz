@@ -582,6 +582,16 @@ impl App {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
+        // The Manage Library hub of task cards stays one click away.
+        if ui
+            .link("More library tasks")
+            .on_hover_text("The Manage Library hub: every library task in one place.")
+            .clicked()
+        {
+            self.go(super::routes::Route::Section(
+                super::routes::Section::OrganisationFamily,
+            ));
+        }
         crate::ui::page_kit::advanced_section(ui, "organise-explained", |ui| {
             ui.label("Select a folder by adding it as a source in Setup; EmuWiz then identifies every game by its content, shows where each one belongs, and moves only what you approve.");
             ui.small(READ_ONLY_NOTE);
