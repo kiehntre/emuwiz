@@ -31,6 +31,8 @@ pub(super) mod screens;
 #[cfg(test)]
 #[path = "cheat_finder_page/tests.rs"]
 mod tests;
+#[path = "cheat_finder_page/xemu.rs"]
+pub(super) mod xemu;
 
 /// The candidates screen opens at or below this many places.
 pub(super) const CANDIDATES_AT: u64 = 20;
@@ -699,6 +701,8 @@ pub(super) struct FinderPage {
     pub availability: Availability,
     /// Set when the session runs on the player's standalone emulator.
     pub standalone: Option<Standalone>,
+    /// Set when the session runs on the player's own xemu (original Xbox).
+    pub xemu: Option<xemu::XemuStandalone>,
     /// The profile the next start uses (48K or 128K for Fuse).
     pub profile: Option<&'static Profile>,
     pub screen: Screen,
@@ -830,6 +834,7 @@ impl FinderPage {
             pick: Default::default(),
             availability,
             standalone: None,
+            xemu: None,
             profile,
             screen: Screen::Before,
             session: None,
@@ -974,6 +979,13 @@ impl FinderPage {
                 None
             }
             (a, Screen::Result | Screen::Play) if self.workshop_shown() => self.workshop_act(a),
+            // The same for xemu; and nothing starts on an installation
+            // the player has not chosen.
+            (Action::Start | Action::PlayWithCheats, Screen::Before)
+                if self.xemu.as_ref().is_some_and(|x| !x.may_start()) =>
+            {
+                None
+            }
             (Action::PlayWithCheats, Screen::Before) => {
                 let profile = self.profile?;
                 self.play = true;
@@ -1011,11 +1023,17 @@ impl FinderPage {
                 {
                     standalone.install = Some(index);
                 }
+                if let Some(xemu) = &mut self.xemu {
+                    xemu.choose(index);
+                }
                 None
             }
             (Action::SetFresh(fresh), Screen::Before) => {
                 if let Some(standalone) = &mut self.standalone {
                     standalone.fresh = fresh;
+                }
+                if let Some(xemu) = &mut self.xemu {
+                    xemu.fresh = fresh;
                 }
                 None
             }
@@ -1046,6 +1064,18 @@ impl FinderPage {
                     again.keep_progress = keep_progress;
                     again
                 });
+                None
+            }
+            // "Check again" before an xemu session: look at xemu again.
+            (Action::StartAgain, Screen::Before) if self.xemu.is_some() => {
+                self.xemu = self.xemu.take().map(xemu::XemuStandalone::look_again);
+                None
+            }
+            (Action::StartAgain, Screen::Closed { .. }) if self.xemu.is_some() => {
+                let availability = self.availability.clone();
+                let xemu = self.xemu.take().map(xemu::XemuStandalone::look_again);
+                *self = Self::new(self.game, availability);
+                self.xemu = xemu;
                 None
             }
             (Action::StartAgain, Screen::Closed { .. }) => {

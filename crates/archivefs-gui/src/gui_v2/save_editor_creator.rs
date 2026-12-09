@@ -15,7 +15,8 @@
 //! The template is then used by the Save Editor page itself: the same values
 //! view, preview, confirmation, backup and Undo as any other save.
 
-use crate::ui::components::{ActionStyle, StatusTone, action_button, banner, status_badge};
+use crate::ui::components::{ActionStyle, StatusTone, banner, status_badge};
+use crate::ui::page_kit;
 use crate::ui::theme;
 use archivefs_core::save_editor::template::checksum::{
     self, Algorithm, Findings, Finish, Repeat, Span, TemplateChecksum,
@@ -716,6 +717,20 @@ impl Creator {
     }
 }
 
+/// The shared large page-kit buttons, greyed out when the step is not ready.
+fn action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    style: ActionStyle,
+    enabled: bool,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| match style {
+        ActionStyle::Primary => page_kit::primary_button(ui, label),
+        _ => page_kit::secondary_button(ui, label),
+    })
+    .inner
+}
+
 pub(super) fn show(
     ui: &mut egui::Ui,
     creator: &mut Creator,
@@ -756,7 +771,10 @@ pub(super) fn show(
 
 fn copies(ui: &mut egui::Ui, creator: &mut Creator) {
     creator.poll_copies();
-    ui.strong(format!("1. Copies of the save ({})", creator.copies.len()));
+    page_kit::section_title(
+        ui,
+        &format!("1. Copies of the save ({})", creator.copies.len()),
+    );
     let mut remove = None;
     let first_seen = creator.copies.len();
     egui::Grid::new("creator_copies")
@@ -865,7 +883,7 @@ fn results(ui: &mut egui::Ui, creator: &mut Creator) {
             return;
         }
         Some(Ok(found)) => {
-            ui.strong(format!("2. Places that agree ({})", found.total));
+            page_kit::section_title(ui, &format!("2. Places that agree ({})", found.total));
             match found.total {
                 0 => {
                     ui.label(
@@ -1035,10 +1053,13 @@ fn results(ui: &mut egui::Ui, creator: &mut Creator) {
 }
 
 fn checksums(ui: &mut egui::Ui, creator: &mut Creator) {
-    ui.strong(format!(
-        "3. Checksums ({}), if the game checks its save",
-        creator.draft.checksums.len()
-    ));
+    page_kit::section_title(
+        ui,
+        &format!(
+            "3. Checksums ({}), if the game checks its save",
+            creator.draft.checksums.len()
+        ),
+    );
     ui.label(
         egui::RichText::new(
             "Many games keep a number worked out from the rest of the save, and refuse a save \
@@ -1323,10 +1344,10 @@ fn draft(
     store: Option<&TemplateStore>,
 ) -> Option<Action> {
     let mut action = None;
-    ui.strong(format!(
-        "4. Your editor ({} values)",
-        creator.draft.fields.len()
-    ));
+    page_kit::section_title(
+        ui,
+        &format!("4. Your editor ({} values)", creator.draft.fields.len()),
+    );
     status_badge(ui, "User-defined template", StatusTone::Warning);
     let mut remove = None;
     let size = creator.size();

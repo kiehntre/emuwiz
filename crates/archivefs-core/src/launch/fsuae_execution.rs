@@ -74,6 +74,21 @@ fn error(
     }
 }
 
+/// The game file: bound through the shared link gate when the row involves a
+/// library link (the emulator is still given the row path), otherwise the
+/// strict check. Only the game file goes through here.
+fn linked_or(
+    path: &Path,
+    strict: fn(&Path) -> Result<CapturedFileIdentity, FsUaeLaunchPreflightError>,
+) -> Result<CapturedFileIdentity, FsUaeLaunchPreflightError> {
+    match crate::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => {
+            linked.map_err(|detail| error(FsUaeLaunchPreflightErrorKind::ContentIsSymlink, detail))
+        }
+        None => strict(path),
+    }
+}
+
 fn file_identity(path: &Path) -> Result<CapturedFileIdentity, FsUaeLaunchPreflightError> {
     let metadata = fs::symlink_metadata(path).map_err(|e| {
         error(
@@ -120,7 +135,7 @@ pub fn preflight_fsuae_launch(
             "selected media path must be absolute",
         ));
     }
-    let current_content = file_identity(&request.selected_content_path)?;
+    let current_content = linked_or(&request.selected_content_path, file_identity)?;
     if current_content != request.content_identity {
         return Err(error(
             FsUaeLaunchPreflightErrorKind::ContentChanged,
@@ -280,7 +295,7 @@ pub fn preflight_fsuae_launch(
         ));
     }
     let command: FsUaeCommand = plan.command.expect("unblocked plan has a command");
-    if file_identity(&request.selected_content_path)? != request.content_identity {
+    if linked_or(&request.selected_content_path, file_identity)? != request.content_identity {
         return Err(error(
             FsUaeLaunchPreflightErrorKind::ContentChanged,
             "selected media changed immediately before spawn",

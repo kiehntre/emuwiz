@@ -52,7 +52,10 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, state: &mut State) -> Option<Re
         "Backups ({})",
         state.kept.card_backups.len() + state.kept.backups.len()
     );
-    let waiting = format!("Cheat Finder saves ({})", state.kept.recoveries.len());
+    let waiting = format!(
+        "Cheat Finder saves ({})",
+        state.kept.recoveries.len() + state.kept.preserved_cards.len()
+    );
     if let Some(tab) = tab_row(
         ui,
         &[
@@ -1288,7 +1291,7 @@ fn restore_question(ui: &mut egui::Ui, preview: &RestorePreview, idle: bool) -> 
 /// player keeps or discards them. Read from disk each time the page looks.
 fn recovery_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let mut asked = None;
-    if state.kept.recoveries.is_empty() {
+    if state.kept.recoveries.is_empty() && state.kept.preserved_cards.is_empty() {
         ui.label(
             "No saves from a Cheat Finder session are waiting. When a PCSX2 session with Keep \
              Progress leaves saves it could not match to its game, they appear here.",
@@ -1304,6 +1307,26 @@ fn recovery_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
         {
             asked = Some(action);
         }
+        ui.add_space(6.0);
+    }
+    for (folder, why) in &state.kept.preserved_cards {
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.strong("A Cheat Finder session card was kept");
+            ui.colored_label(ui.visuals().warn_fg_color, why);
+            ui.label(
+                "Your own card was not changed. The session's card is in this folder, and \
+                 EmuWiz never deletes it by itself.",
+            );
+            ui.label(folder.display().to_string());
+            if action_button(ui, "Open Folder", ActionStyle::Quiet, true).clicked() {
+                let folder = folder.clone();
+                // xdg-open may wait: never on the interface thread.
+                std::thread::spawn(move || {
+                    let _ = crate::open_folder_in_file_manager(&folder);
+                });
+            }
+        });
         ui.add_space(6.0);
     }
     let kept = state.kept.kept_saves.clone();

@@ -61,7 +61,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::emulator_environment::retroarch::RetroArchEnvironmentReport;
-use crate::game_identity::inspect_catalogued_game_identity;
 use crate::launch::evidence_bridge::canonical_identity_from_game_report;
 use crate::launch::flycast_command::{
     FLYCAST_SUPPORTED_PLATFORM_ID, FlycastCommand, build_flycast_command_plan,
@@ -449,13 +448,17 @@ fn inspect_and_capture_content_identity(
             format!("{}: {io_error}", path.display()),
         )
     })?;
-    if metadata.file_type().is_symlink() {
-        return Err(preflight_error(
-            FlycastLaunchPreflightErrorKind::ContentIsSymlink,
-            "content path is a symlink",
-        ));
-    }
-    if !metadata.is_file() {
+    // A library link (the file itself, or a followed folder above it): the
+    // game is read through it and never written. What is bound is the
+    // opened target, through the shared link gate, so the re-check before
+    // the start compares the game itself. The emulator is still given the
+    // row path, so anything it names after the content keeps its name.
+    let linked = crate::launch::linked_content::linked_file_identity(path)
+        .transpose()
+        .map_err(|detail| {
+            preflight_error(FlycastLaunchPreflightErrorKind::ContentIsSymlink, detail)
+        })?;
+    if linked.is_none() && !metadata.is_file() {
         return Err(preflight_error(
             FlycastLaunchPreflightErrorKind::ContentNotRegularFile,
             "content path is not a regular file",
@@ -474,7 +477,7 @@ fn inspect_and_capture_content_identity(
              launch slice",
         ));
     }
-    Ok(CapturedFileIdentity::capture(&metadata))
+    Ok(linked.unwrap_or_else(|| CapturedFileIdentity::capture(&metadata)))
 }
 
 fn fresh_identity_status(
@@ -487,8 +490,10 @@ fn fresh_identity_status(
     // catalogued/identified earlier; the platform hint here is fixed to
     // this slice's own supported platform, never derived from this path's
     // name or extension.
-    let report =
-        inspect_catalogued_game_identity(content_path, Some(FLYCAST_SUPPORTED_PLATFORM_ID));
+    let report = crate::launch::linked_content::inspect_row_identity(
+        content_path,
+        Some(FLYCAST_SUPPORTED_PLATFORM_ID),
+    );
     let (identity_status, facts) = canonical_identity_from_game_report(&report);
     match &identity_status {
         CanonicalIdentityStatus::Resolved(resolved) => {
@@ -606,6 +611,9 @@ pub struct LaunchedFlycastProcess {
     pub pid: u32,
     pub command_facts: FlycastLaunchCommandFacts,
     watched: WatchedProcess,
+    /// A linked multi-file game's staged layout, held while the emulator
+    /// runs and retired when its exit is seen.
+    linked_layout: crate::launch::linked_content::StagedForLaunch,
 }
 
 impl LaunchedFlycastProcess {
@@ -613,6 +621,9 @@ impl LaunchedFlycastProcess {
     /// thread has observed the process exit, `None` while it is still
     /// running. Safe to call every GUI frame.
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
+        if self.watched.poll().is_some() {
+            self.linked_layout.retire();
+        }
         self.watched.poll()
     }
 
@@ -631,17 +642,27 @@ pub fn spawn_flycast(
     command: FlycastCommand,
 ) -> Result<LaunchedFlycastProcess, FlycastLaunchSpawnError> {
     let facts = command_facts(&command);
-    let prepared = PreparedProcessCommand {
+    let mut prepared = PreparedProcessCommand {
         executable: command.executable,
         arguments: command.arguments,
         working_directory: command.working_directory,
     };
-    let watched =
-        process_spawn::spawn_watched_process(&prepared).map_err(FlycastLaunchSpawnError::Spawn)?;
+    // A linked CUE or GDI game: Flycast looks for the tracks beside the file
+    // it is given, so it is given the staged layout's file instead.
+    let mut linked_layout = crate::launch::linked_content::stage_linked_media_for_spawn(
+        &mut prepared.arguments,
+        &command.selection.content_path,
+    )
+    .map_err(|reason| FlycastLaunchSpawnError::Spawn(std::io::Error::other(reason)))?;
+    let watched = process_spawn::spawn_watched_process(&prepared).map_err(|error| {
+        linked_layout.retire();
+        FlycastLaunchSpawnError::Spawn(error)
+    })?;
     Ok(LaunchedFlycastProcess {
         pid: watched.pid,
         command_facts: facts,
         watched,
+        linked_layout,
     })
 }
 
