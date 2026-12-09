@@ -76,7 +76,7 @@ use crate::launch::xenia_command::{
     XENIA_SUPPORTED_PLATFORM_ID, XeniaCommand, build_xenia_command_plan,
 };
 use crate::patch_manager::{
-    XeniaProfileDiscoveryRoots, discover_xenia_profiles, resolve_xenia_launch_binding,
+    XeniaProfileDiscoveryRoots, discover_xenia_profiles, resolve_xenia_launch_binding_with,
 };
 
 // ---------------------------------------------------------------------------
@@ -169,7 +169,7 @@ pub enum XeniaLaunchPreflightErrorKind {
     /// [`XeniaLaunchRequest::profile_id`] - never substituted with a
     /// different profile.
     ProfileNotFound,
-    /// [`resolve_xenia_launch_binding`] itself refused to produce a binding
+    /// [`resolve_xenia_launch_binding_with`] itself refused to produce a binding
     /// for the matched profile (including a profile that only has the
     /// Windows `xenia_canary.exe` and no native Linux executable).
     BindingUnavailable,
@@ -283,7 +283,7 @@ impl From<XeniaLaunchSpawnError> for XeniaLaunchExecutionError {
 ///    [`discover_xenia_profiles`] - never a caller's cached discovery.
 /// 6. The profile whose id exactly equals `request.profile_id` is found -
 ///    never substituted with a different one.
-/// 7. [`resolve_xenia_launch_binding`] is called fresh against that
+/// 7. [`resolve_xenia_launch_binding_with`] is called fresh against that
 ///    profile; its executable must exactly equal
 ///    `request.expected_executable`.
 /// 8. The standalone launch plan is rebuilt via the existing
@@ -354,7 +354,8 @@ pub fn preflight_xenia_launch(
         })?;
 
     // --- 7: fresh launch binding, refuse silent substitution ---
-    let binding_result = resolve_xenia_launch_binding(profile);
+    let binding_result =
+        resolve_xenia_launch_binding_with(profile, roots.chosen_executable.as_deref());
     let binding = binding_result.as_ref().map_err(|error| {
         preflight_error(
             XeniaLaunchPreflightErrorKind::BindingUnavailable,
@@ -674,10 +675,25 @@ impl LaunchedXeniaProcess {
 /// to spawn. See that function's own doc comment for the exact lifecycle
 /// policy (stdin/stdout/stderr, environment, no timeout/kill).
 pub fn spawn_xenia(command: XeniaCommand) -> Result<LaunchedXeniaProcess, XeniaLaunchSpawnError> {
+    spawn_xenia_with_data_home(command, None)
+}
+
+/// [`spawn_xenia`], with `XDG_DATA_HOME` set on the child only when
+/// `data_home` is given (the folder that holds the profile's `Xenia` folder).
+pub fn spawn_xenia_with_data_home(
+    command: XeniaCommand,
+    data_home: Option<&std::path::Path>,
+) -> Result<LaunchedXeniaProcess, XeniaLaunchSpawnError> {
     let facts = command_facts(&command);
     let prepared = command.command_spec();
-    let watched =
-        process_spawn::spawn_watched_process(&prepared).map_err(XeniaLaunchSpawnError::Spawn)?;
+    let watched = match data_home {
+        Some(data_home) => process_spawn::spawn_watched_process_with_environment(
+            &prepared,
+            &[("XDG_DATA_HOME".into(), data_home.as_os_str().to_os_string())],
+        ),
+        None => process_spawn::spawn_watched_process(&prepared),
+    }
+    .map_err(XeniaLaunchSpawnError::Spawn)?;
     Ok(LaunchedXeniaProcess {
         pid: watched.pid,
         command_facts: facts,
@@ -698,7 +714,17 @@ pub fn preflight_and_launch_xenia(
     roots: &XeniaProfileDiscoveryRoots,
 ) -> Result<LaunchedXeniaProcess, XeniaLaunchExecutionError> {
     let command = preflight_xenia_launch(request, roots)?;
-    Ok(spawn_xenia(command)?)
+    // A program the person chose (an AppImage, say) is not beside its
+    // settings: it is started with the data home of the very profile that
+    // was just checked, so it cannot pick up another one from the session.
+    let data_home = roots.chosen_executable.as_ref().and_then(|_| {
+        discover_xenia_profiles(roots)
+            .profiles
+            .iter()
+            .find(|profile| profile.profile_id == request.profile_id)
+            .and_then(crate::patch_manager::xenia_profile_data_home)
+    });
+    Ok(spawn_xenia_with_data_home(command, data_home.as_deref())?)
 }
 
 #[cfg(test)]

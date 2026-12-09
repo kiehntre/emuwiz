@@ -18,6 +18,8 @@ pub(crate) struct EmulatorReadinessState {
     pub(crate) hatari: std::sync::Arc<std::sync::Mutex<crate::emulator_setup::hatari::Controller>>,
     pub(crate) beebjit:
         std::sync::Arc<std::sync::Mutex<crate::emulator_setup::beebjit::Controller>>,
+    pub(crate) ryujinx:
+        std::sync::Arc<std::sync::Mutex<crate::emulator_setup::ryujinx::Controller>>,
     pub(crate) flycast_gdi: crate::emulator_setup::flycast_gdi::Controller,
     pub(crate) vice: crate::launch_readiness_page::vice::Controller,
     pub(crate) ps3_package: crate::launch_readiness_page::ps3_package::Controller,
@@ -90,6 +92,7 @@ impl Default for EmulatorReadinessState {
             cemu: Default::default(),
             hatari: Default::default(),
             beebjit: Default::default(),
+            ryujinx: Default::default(),
             flycast_gdi: Default::default(),
             xroar_cassette: Default::default(),
             ps3_package: Default::default(),

@@ -97,7 +97,7 @@ impl Lab {
         let mut plan = plan_for(candidate.clone());
         plan.platform_id = Some("Nintendo DS".into());
         plan.game_key = Some(KEY.into());
-        standalone_launch_request(
+        standalone_launch_request_now(
             &plan,
             candidate,
             None,

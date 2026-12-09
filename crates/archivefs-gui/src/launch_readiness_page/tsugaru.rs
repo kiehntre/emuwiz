@@ -37,6 +37,22 @@ fn capture(path: &Path) -> Result<FileBinding, String> {
     })
 }
 
+/// The game disc: bound through the shared link gate when the row involves a
+/// library link (the file itself, or a linked folder above it; Tsugaru is
+/// still given the row path), otherwise the strict capture. Only the game
+/// disc goes through here; the executable and firmware stay strict.
+fn content_capture(path: &Path) -> Result<FileBinding, String> {
+    if path.is_absolute()
+        && let Some(linked) = archivefs_core::launch::linked_content::linked_file_identity(path)
+    {
+        return Ok(FileBinding {
+            path: path.into(),
+            identity: linked?,
+        });
+    }
+    capture(path)
+}
+
 // The upstream loader requires these four split ROMs with these lengths.
 // https://github.com/captainys/TOWNSEMU/blob/master/src/towns/memory/physmem.cpp
 // Presence/size is not authenticity. Combined FMT_ALL.ROM can override split
@@ -109,7 +125,7 @@ impl Request {
         {
             return Err("Blue supports direct ISO only for Tsugaru. CUE/MDS companion binding and D88/HDI/NHD execution are not supported; no settings were changed.".into());
         }
-        let content = capture(path)?;
+        let content = content_capture(path)?;
         let profile = discover_tsugaru_profiles(roots).profiles.into_iter().find(|p| p.profile_id == profile_id)
             .ok_or("The configured Tsugaru profile is unavailable. Supply Tsugaru_CUI and check again.")?;
         let directory = profile.rom_directory.clone().ok_or(

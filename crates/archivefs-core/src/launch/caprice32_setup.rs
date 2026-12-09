@@ -740,7 +740,11 @@ pub fn verify_selected_cpc(
                 .into(),
         ));
     }
-    let (bytes, identity) = read_bound_file(path, MAX_MEDIA_BYTES)
+    // A game reached through a library link is read at its real file; the
+    // row stays the game's path (the launch resolves it again).
+    let real = super::linked_content::file_to_check(path)
+        .map_err(|detail| game(format!("{detail}. Recheck this game.")))?;
+    let (bytes, identity) = read_bound_file(&real, MAX_MEDIA_BYTES)
         .map_err(|detail| game(format!("{detail}. Recheck this game.")))?;
     if identity != *offered {
         return Err(game(

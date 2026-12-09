@@ -45,7 +45,12 @@ pub(crate) fn poll(context: &egui::Context) {
 pub(crate) fn has_one(path: &Path) -> bool {
     ANSWERS.with_borrow_mut(|answers| {
         answers.lookup(path, Instant::now(), |path| {
-            archivefs_core::launch::locate_dosbox_game_directory(path, None).is_some()
+            // A game linked into the library by its folder is found through
+            // the shared link gate, in the real folder the link leads to.
+            matches!(
+                archivefs_core::launch::locate_linked_dosbox_game(path),
+                Ok(Some(_))
+            ) || archivefs_core::launch::locate_dosbox_game_directory(path, None).is_some()
         })
     })
 }

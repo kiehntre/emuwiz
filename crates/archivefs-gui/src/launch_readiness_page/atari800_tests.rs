@@ -204,7 +204,14 @@ fn a_ready_atr_reaches_blue_play_with_every_caveat() {
     let warnings = request.unverified_warnings();
     assert!(warnings.iter().any(|line| line.contains("not a DAT check")));
     assert!(warnings.iter().any(|line| line.contains("cannot verify")));
-    assert!(warnings.iter().any(|line| line.contains("discarded")));
+    // Owner instruction 10 (2026-12-05): the disk is a kept working disk, so
+    // the page no longer says its changes are discarded.
+    assert!(!warnings.iter().any(|line| line.contains("discarded")));
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("your original disk is never changed"))
+    );
 }
 
 #[test]

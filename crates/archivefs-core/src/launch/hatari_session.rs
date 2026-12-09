@@ -284,11 +284,20 @@ fn session_arguments(
 }
 
 fn read_source(path: &Path) -> Result<Vec<u8>, String> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| format!("cannot open the selected disk: {e}"))?;
+    // A disk reached through a library link (the file itself, or a linked
+    // folder above it) is opened through the shared link gate; any other
+    // path is opened without following a link, as before.
+    let file = if crate::launch::linked_content::linked_file_identity(path).is_some() {
+        crate::launch::linked_content::open_content_file(path)
+            .map_err(|e| format!("cannot open the selected disk: {e}"))?
+            .0
+    } else {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| format!("cannot open the selected disk: {e}"))?
+    };
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.file_type().is_file() {
         return Err("the selected disk is not a regular file".into());

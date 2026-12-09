@@ -101,6 +101,8 @@ pub mod dolphin_execution;
 pub mod dosbox_autoexec;
 pub mod dosbox_command;
 pub mod dosbox_execution;
+pub mod dosbox_folder_copy;
+pub mod dosbox_overlay;
 pub mod dosbox_sandbox;
 pub mod dosbox_target;
 mod loose_disk_set;
@@ -131,6 +133,7 @@ pub mod fsuae_execution;
 pub mod fsuae_ipf_zip;
 pub mod fuse_command;
 pub mod game_working_copy;
+pub mod game_working_earlier;
 pub mod hatari_command;
 pub mod hatari_execution;
 pub mod hatari_session;
@@ -204,6 +207,7 @@ pub mod rpcs3_command;
 pub mod rpcs3_execution;
 pub mod rpcs3_installed;
 pub mod rpcs3_packages;
+pub mod ryujinx;
 #[cfg(target_os = "linux")]
 pub mod safe_launch_sandbox;
 pub mod sameboy_command;
@@ -237,6 +241,7 @@ pub mod xemu_command;
 pub mod xemu_execution;
 pub mod xenia_command;
 pub mod xenia_execution;
+pub mod xenia_first_start;
 #[cfg(target_os = "linux")]
 mod xroar_bound_launch;
 pub mod xroar_command;
@@ -252,8 +257,9 @@ mod tests;
 pub use amiberry_adf::{
     AMIBERRY_ADF_DISPOSABLE_WARNING, AMIBERRY_ADF_LIMITATION, AmiberryAdfLaunchRequest,
     AmiberryAdfRefusal, LaunchedAmiberryAdf, ReviewedAmiberryAdfProfile,
-    build_amiberry_adf_request, build_unverified_amiberry_adf_request,
-    preflight_and_launch_amiberry_adf, review_amiberry_adf_profile,
+    amiberry_adf_program_present, build_amiberry_adf_request,
+    build_unverified_amiberry_adf_request, preflight_and_launch_amiberry_adf,
+    review_amiberry_adf_profile,
 };
 pub use amiberry_cd_command::{
     AmiberryCdCommand, AmiberryCdCommandPlan, AmiberryCdFileBinding, AmiberryCdLaunchRequest,
@@ -364,7 +370,9 @@ pub use dosbox_command::{
 pub use dosbox_execution::{
     DosBoxLaunchExecutionError, DosBoxLaunchExitReport, DosBoxLaunchPreflightError,
     DosBoxLaunchPreflightErrorKind, DosBoxLaunchRequest, DosBoxLaunchSpawnError,
-    LaunchedDosBoxProcess, preflight_and_launch_dosbox, preflight_dosbox_launch, spawn_dosbox,
+    LaunchedDosBoxProcess, LinkedDosBoxGame, linked_dosbox_changes, locate_linked_dosbox_game,
+    preflight_and_launch_dosbox, preflight_dosbox_launch, probe_linked_dosbox,
+    probe_linked_dosbox_in, spawn_dosbox,
 };
 pub use dosbox_sandbox::{BWRAP_PATH, DosBoxHostAccess, DosBoxSandboxError, probe_sandbox};
 pub use duckstation_command::{

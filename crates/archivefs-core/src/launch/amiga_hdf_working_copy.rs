@@ -721,8 +721,21 @@ pub fn redirect_arguments(
     }
 }
 
+/// The file a library row's hard-disk image really is: the row itself, or,
+/// for a row reached through a library link, the file the shared link gate
+/// says it leads to (`scan_links::linked_game_binding`). The working copy is
+/// made from that file, which is only ever read; the link and its target are
+/// never written (owner instruction 10, 2026-12-05).
+fn real_image(content: &Path) -> Result<PathBuf, String> {
+    match super::linked_content::linked_real_file(content) {
+        Some(real) => real.map_err(|reason| format!("the linked game cannot be used: {reason}")),
+        None => Ok(content.to_path_buf()),
+    }
+}
+
 /// Launch-time entry point: when the command starts an Amiga HDF, make sure
-/// the working copy exists and hand that to the emulator.
+/// the working copy exists and hand that to the emulator. A linked row is
+/// played from the working copy of the file it leads to.
 pub fn redirect_for_launch(
     platform_id: &str,
     content: &Path,
@@ -734,7 +747,7 @@ pub fn redirect_for_launch(
     let storage = effective_storage()?;
     refuse_ambiguous_storage(&storage, &default_root()?)?;
     let copy = working_copy_in(
-        content,
+        &real_image(content)?,
         &storage.root,
         &storage.earlier_roots,
         &storage.used_roots,
@@ -1333,6 +1346,54 @@ mod tests {
         let empty = src.path().join("empty.hdf");
         std::fs::write(&empty, b"").unwrap();
         assert!(working_copy_for(&empty, data.path()).is_err());
+    }
+
+    /// Owner instruction 10: a linked hard-disk game is played from the
+    /// working copy of the file its link leads to; saves stay in the copy
+    /// and neither the link nor its target is written.
+    #[test]
+    fn a_linked_image_is_kept_from_the_file_its_link_leads_to() {
+        let src = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let real = original(src.path(), b"hard disk bytes")
+            .canonicalize()
+            .unwrap();
+        let link = library.path().join("Game.hdf");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(real_image(&link).unwrap(), real);
+        // A row that is not linked is itself.
+        assert_eq!(real_image(&real).unwrap(), real);
+
+        let copy = working_copy_for(&real_image(&link).unwrap(), data.path()).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"hard disk bytes");
+        // The game saves into its hard disk; the next start finds it.
+        std::fs::write(&copy, b"hard disk bytes + save").unwrap();
+        let again = working_copy_for(&real_image(&link).unwrap(), data.path()).unwrap();
+        assert_eq!(again, copy);
+        assert_eq!(std::fs::read(&again).unwrap(), b"hard disk bytes + save");
+        assert_eq!(std::fs::read(&real).unwrap(), b"hard disk bytes");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // A second library game linked to the same file plays the same
+        // working copy: the copy belongs to the file's content, so what was
+        // saved in one game is there in the other, and no second copy is made.
+        let other = library.path().join("Game (alternate name).hdf");
+        std::os::unix::fs::symlink(&real, &other).unwrap();
+        let shared = working_copy_for(&real_image(&other).unwrap(), data.path()).unwrap();
+        assert_eq!(shared, copy);
+        assert_eq!(std::fs::read(&shared).unwrap(), b"hard disk bytes + save");
+
+        // A link that leads nowhere is refused with a reason; nothing is made.
+        let broken = library.path().join("Broken.hdf");
+        std::os::unix::fs::symlink(src.path().join("gone.hdf"), &broken).unwrap();
+        let refusal = real_image(&broken).unwrap_err();
+        assert!(refusal.contains("linked game cannot be used"), "{refusal}");
     }
 
     #[test]

@@ -1019,7 +1019,7 @@ const PLAYED_FROM: &str = "emuwiz-played-from-";
 pub(crate) fn is_note(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with(PLAYED_FROM) && n.ends_with(".json"))
+        .is_some_and(|n| (n.starts_with(PLAYED_FROM) && n.ends_with(".json")) || n == ROW_NOTE)
 }
 
 fn note_played(folder: &Path, source: &Path) -> Result<(), String> {
@@ -1456,15 +1456,23 @@ fn redirect_vice_into(
         (Some(at), _) | (None, Some(at)) => at,
         (None, None) => return Ok(()),
     };
-    let content = PathBuf::from(arguments.get(at + 1).ok_or("no game is named")?);
+    let named = PathBuf::from(arguments.get(at + 1).ok_or("no game is named")?);
+    // A game linked into the library is kept from the real file the shared
+    // link gate resolves it to: every open below refuses a link, and the
+    // copy must be of the game, not of the link. The original is only read.
+    let content = match super::linked_content::linked_real_file(&named) {
+        Some(real) => real.map_err(|reason| format!("the linked game cannot be used: {reason}"))?,
+        None => named.clone(),
+    };
     if !is_loose_single_file(COMMODORE_64, &content) {
         return Ok(());
     }
     if !is_loose_disk(COMMODORE_64, &content) {
-        return redirect_loose_into(root, &content, arguments, history);
+        let started = keep_loose(root, &content, history)?;
+        return redirect_arguments(arguments, &named, &started);
     }
     let kept = keep_loose_disks(root, &content, history)?;
-    redirect_arguments(arguments, &content, &kept[0])?;
+    redirect_arguments(arguments, &named, &kept[0])?;
     if kept.len() > 1 {
         let heading = "# Vice fliplist file\n\nUNIT 8\n";
         let list = disk_list(root, &content, &kept, "vfl", heading)?;
@@ -1472,6 +1480,15 @@ fn redirect_vice_into(
     }
     Ok(())
 }
+
+#[path = "game_working_copy_rows.rs"]
+mod rows;
+pub use rows::{
+    KeptDisk, KeptRefusal, ROW_NOTE, RowKeptStatus, RowNote, keep_disk_for_row,
+    keep_disk_for_row_as, keep_saved_for_row, kept_status_for_row, kept_status_for_row_held,
+    kept_status_for_row_known, play_folder_for_row, read_row_note, shared_with_rows, single_disk,
+    start_again_for_row,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2139,6 +2156,58 @@ mod tests {
         let cpc = dir.path().join("Game.dsk");
         assert!(applies("Amstrad CPC", &cpc));
         assert!(!applies("ZX Spectrum", &cpc));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_c64_disk_is_saved_into_its_kept_copy_and_a_replaced_original_never_overwrites_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game-working");
+        let store = dir.path().join("store");
+        let library = dir.path().join("library");
+        fs::create_dir(&store).unwrap();
+        fs::create_dir(&library).unwrap();
+        let original = store.join("Real (1987).d64");
+        fs::write(&original, b"disk one").unwrap();
+        let modified = fs::metadata(&original).unwrap().modified().unwrap();
+        let link = library.join("Game.d64");
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        // What VICE is started with for the library row.
+        let start = || {
+            let mut arguments: Vec<OsString> = vec!["-autostart".into(), link.clone().into()];
+            redirect_vice_into(&root, &mut arguments, &|_| Ok(Vec::new())).unwrap();
+            PathBuf::from(arguments.last().unwrap())
+        };
+        // Session 1: VICE is handed EmuWiz's copy and the game saves into it.
+        let copy = start();
+        assert!(copy.starts_with(&root), "{}", copy.display());
+        assert_eq!(fs::read(&copy).unwrap(), b"disk one");
+        fs::write(&copy, b"disk one + save").unwrap();
+        // Session 2: the same copy, with the save.
+        assert_eq!(start(), copy);
+        assert_eq!(fs::read(&copy).unwrap(), b"disk one + save");
+        // The original and the link are as they were.
+        assert_eq!(fs::read(&original).unwrap(), b"disk one");
+        assert_eq!(
+            fs::metadata(&original).unwrap().modified().unwrap(),
+            modified
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // The link now leads to a different disk: that disk gets a copy of
+        // its own; the saved one is neither overwritten nor removed.
+        let other = store.join("Other (1988).d64");
+        fs::write(&other, b"another disk").unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let second = start();
+        assert_ne!(second, copy);
+        assert_eq!(fs::read(&second).unwrap(), b"another disk");
+        assert_eq!(fs::read(&copy).unwrap(), b"disk one + save");
     }
 
     /// A library game, renamed and renamed back by EmuWiz itself.

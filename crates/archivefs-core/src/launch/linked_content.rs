@@ -97,6 +97,21 @@ pub fn linked_real_file(row: &Path) -> Option<Result<PathBuf, String>> {
         .then(|| scan_links::linked_game_binding(row).map(|binding| binding.target))
 }
 
+/// For launchers whose own checks read and bind a canonical, link-free path
+/// (Amiberry floppies, Atari800, Caprice32): for a game file below a followed
+/// folder link, the real file the shared gate resolves it to. Any other row
+/// is returned as it is, so those checks still refuse a row that is itself a
+/// symbolic link (or was swapped for one). The row stays what the launch, the
+/// kept disk and the library go by; the launch sandbox resolves it again
+/// through the same gate and copies from the real file.
+pub fn file_to_check(row: &Path) -> Result<PathBuf, String> {
+    let row_is_a_link = std::fs::symlink_metadata(row).is_ok_and(|m| m.file_type().is_symlink());
+    if row_is_a_link || !scan_links::parent_runs_through_link(row) {
+        return Ok(row.to_path_buf());
+    }
+    scan_links::linked_game_binding(row).map(|binding| binding.target)
+}
+
 /// A linked multi-file game (a CUE or GDI sheet with its tracks, an M3U list)
 /// staged for one launch by the shared engine
 /// ([`crate::launch::linked_media`]). Keep it for as long as the emulator
