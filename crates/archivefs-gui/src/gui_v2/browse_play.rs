@@ -608,7 +608,13 @@ impl App {
         // not the panel is open.
         self.collection_message(ui);
         self.collection_journal_note(ui);
-        let open = self.browse_play.filters_open;
+        // A collection being worked in keeps the panel open: its sort, rename
+        // and delete controls are what the player is using.
+        let working_in_collection = self
+            .collections
+            .scoped()
+            .is_some_and(|view| !view.favourites);
+        let open = self.browse_play.filters_open || working_in_collection;
         ui.horizontal(|ui| {
             let arrow = if open { "▾" } else { "▸" };
             let header = ui.add(
@@ -619,7 +625,7 @@ impl App {
                 )
                 .frame(false),
             );
-            if header.clicked() {
+            if header.clicked() && !working_in_collection {
                 self.browse_play.filters_open = !open;
             }
             // Surprise me is a headline action: it keeps its place.
