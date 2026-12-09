@@ -76,6 +76,18 @@ pub struct KnownDiscovery {
     pub limitations: String,
 }
 
+/// Whether an entry was made for the user's exact game file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// The entry's revision hash is the file's hash.
+    Exact,
+    /// Both are complete SHA-1s and they differ: another version of the game.
+    Other,
+    /// A partial hash, no hash, or no known file hash: the same title only,
+    /// nothing confirmed. Never offered as compatible with a selected file.
+    Unchecked,
+}
+
 /// How far an entry is established, best first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
@@ -106,6 +118,21 @@ impl KnownDiscovery {
             ("lead", _) => Some(Tier::Lead),
             ("known_untested", _) | ("", "published_untested") => Some(Tier::KnownUntested),
             _ => None,
+        }
+    }
+
+    /// Compares the entry's revision hash with the file's SHA-1, case ignored.
+    /// Only a COMPLETE 40-digit SHA-1 on both sides can be `Exact` or `Other`;
+    /// a partial hash, no hash or an unknown file hash is `Unchecked`.
+    pub fn fit(&self, file_sha1: Option<&str>) -> Fit {
+        fn full(hash: &str) -> Option<String> {
+            let hash = hash.trim().to_ascii_lowercase();
+            (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+        }
+        match (full(&self.sha1), file_sha1.and_then(full)) {
+            (Some(entry), Some(file)) if entry == file => Fit::Exact,
+            (Some(_), Some(_)) => Fit::Other,
+            _ => Fit::Unchecked,
         }
     }
 
@@ -379,6 +406,26 @@ mod tests {
         assert_eq!(list.search("34deb427", 5).len(), 1);
         assert_eq!(list.search("pause then", 5).len(), 1);
         assert_eq!(Tier::Verified.label(), "Verified");
+    }
+
+    #[test]
+    fn fit_is_exact_only_for_a_complete_matching_sha1_and_never_guessed() {
+        let entry = |sha1: &str| KnownDiscovery {
+            sha1: sha1.to_string(),
+            ..serde_json::from_str(r#"{"id":"x","system":"s","game":"g"}"#).unwrap()
+        };
+        let file = "34DEB427AAAA1111222233334444555566667777";
+        let lower = file.to_lowercase();
+        assert_eq!(entry(&lower).fit(Some(file)), Fit::Exact);
+        let other = "34deb427aaaa1111222233334444555566667778";
+        assert_eq!(entry(other).fit(Some(file)), Fit::Other);
+        // A prefix, however long, is not a match; nor is no hash or no file hash.
+        assert_eq!(entry("34deb427").fit(Some(file)), Fit::Unchecked);
+        assert_eq!(entry(&lower[..39]).fit(Some(file)), Fit::Unchecked);
+        assert_eq!(entry("").fit(Some(file)), Fit::Unchecked);
+        assert_eq!(entry(&"z".repeat(40)).fit(Some(file)), Fit::Unchecked);
+        assert_eq!(entry(&lower).fit(None), Fit::Unchecked);
+        assert_eq!(entry(&lower).fit(Some("34deb427")), Fit::Unchecked);
     }
 
     #[test]
