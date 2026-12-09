@@ -231,15 +231,41 @@ def promote_verified(entries, verified_hashes):
     return entries
 
 
+PUBLISHED_TIERS = {
+    "published_untested": "known_untested",
+    "documented_not_verified": "research_note",
+    "rediscovered": "research_note",
+    "unverified_lead": "lead",
+    "unresolved": "lead",
+}
+TEXT_FORMATS = {"button_sequence", "password", "text", "menu_path", "keyboard"}
+
+
 def from_published(path):
+    """The v1 hand-over: untested published codes plus researched entries (any status it knows)."""
     out = []
     for e in json.loads(path.read_text(encoding="utf-8")).get("entries", []):
-        if e.get("status") != "published_untested":
+        tier = PUBLISHED_TIERS.get(e.get("status"))
+        if not tier:
             continue
-        out.append(entry(e["system"], e["game"], "known_untested",
-                         "code" if (e.get("native") or {}).get("code") else "note", e.get("title", ""),
-                         category=e.get("category"), native=e.get("native") if (e.get("native") or {}).get("code") else None,
-                         limitations=e.get("limitations"), identity_note=e.get("identity_note")))
+        native = e.get("native") or {}
+        code, fmt = native.get("code", ""), native.get("format", "")
+        lines = [e["activation"]] if e.get("activation") else []
+        as_text = bool(code) and fmt in TEXT_FORMATS
+        if as_text:
+            lines.append(f"{fmt.replace('_', ' ').title()}: {code}")
+        source = e.get("source")
+        if isinstance(source, dict) and source.get("name"):
+            lines.append("Source: " + source["name"] + (f" ({source['url']})" if source.get("url") else ""))
+        files = e.get("applies_to_files") or []
+        out.append(entry(e["system"], e["game"], tier,
+                         "code" if code and not as_text else ("instruction" if as_text else "note"),
+                         e.get("title", ""), category=e.get("category"),
+                         native=native if code and not as_text else None,
+                         text="\n".join(lines), limitations=e.get("limitations"),
+                         identity_note=e.get("identity_note"),
+                         revision=e.get("source_region_or_version") if e.get("source_region_or_version") != "not stated" else "",
+                         file_name=files[0] if len(files) == 1 else ""))
     return out
 
 
