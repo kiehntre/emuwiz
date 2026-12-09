@@ -4975,7 +4975,12 @@ fn gui_v2_primary_action_is_visible_without_scrolling() {
         let actions = if section == Section::Setup {
             vec!["Setup & Doctor"]
         } else if section == Section::Check {
-            vec!["Choose a platform"]
+            // Identify Games lists systems as cards; with no library the page
+            // leads with its title and says to add a game folder first.
+            vec![
+                "Identify Games",
+                "Add a game folder first, then come back to identify your games.",
+            ]
         } else if section == Section::Problems {
             vec![
                 "Nothing needs attention right now.",
