@@ -27,6 +27,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Where Mr Wizzy is drawn. Every screen picks one; none picks its own number.
+// Header and Portrait are drawn by the drawer and the Mr Wizzy page (stage 3).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Size {
     /// The quiet slot under a page header.
