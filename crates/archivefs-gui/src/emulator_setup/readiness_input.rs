@@ -2015,6 +2015,14 @@ impl ReadinessSources<'_> {
                 &content,
                 focused,
             );
+            // Stella opens a ZIP holding one Atari 2600 cartridge as it is
+            // (its Play re-checks the member first), so it is the second
+            // standalone exception.
+            let stella_zip = crate::emulator_setup::stella_zip::stages_zipped_atari_2600(
+                &identity_status,
+                &content,
+                focused,
+            );
             for candidate in &mut plan.candidates {
                 if matches!(
                     candidate.target,
@@ -2027,6 +2035,14 @@ impl ReadinessSources<'_> {
                             ..
                         }
                     ))
+                    && !(stella_zip
+                        && matches!(
+                            candidate.target,
+                            archivefs_core::launch::LaunchTarget::Standalone {
+                                adapter_id: "stella",
+                                ..
+                            }
+                        ))
                 {
                     candidate.readiness = archivefs_core::launch::LaunchReadiness::Blocked;
                     candidate
