@@ -776,3 +776,93 @@ fn the_default_batch_size_is_one_of_the_choices() {
     assert!(super::BATCH_SIZES.contains(&super::BATCH_CAP));
     assert!(super::BATCH_SIZES.windows(2).all(|pair| pair[0] < pair[1]));
 }
+
+#[test]
+fn cancel_pressed_while_waiting_between_requests_sends_nothing_more() {
+    let fake = Fake::default();
+    let games = [saved(1, Some("GB"), SHA_A), saved(2, Some("GB"), SHA_B)];
+    let rows = both_scopes(&inventory(&games));
+    let mut deps = deps(&fake, None);
+    deps.interval = Duration::from_millis(400);
+    let cancel = AtomicBool::new(false);
+    let mut out = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(120));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        run_batch(&rows, &deps, &cancel, &mut |item| out.push(item));
+    });
+    assert_eq!(
+        fake.sent(),
+        vec![SHA_A.to_string()],
+        "the request after the pacing wait must not be sent once Cancel was pressed"
+    );
+    assert!(
+        matches!(out[1].outcome, Outcome::Skipped(_)),
+        "{:?}",
+        out[1].outcome
+    );
+}
+
+#[test]
+fn the_next_batch_moves_on_to_games_not_yet_looked_up() {
+    let fake = Fake::default();
+    fake.answer(SHA_A, &found("Fixture Quest (Europe)", "Nintendo Game Boy"));
+    let games = [saved(1, Some("GB"), SHA_A), saved(2, Some("GB"), SHA_B)];
+    let all = inventory(&games);
+    let mut state = State::with(deps(&fake, None));
+    let first = both_scopes(&all);
+    let (results, _) = run(&first[..1], &deps(&fake, None));
+    state.run = Some(Run {
+        total: 1,
+        results,
+        totals: None,
+        receiver: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+    state.record_settled();
+    let left: Vec<i64> = state.unsettled(&all).iter().map(|r| r.archive_id).collect();
+    assert_eq!(left, vec![2], "a settled game is not offered again");
+    // A later batch replaces the run; the earlier suggestion stays readable.
+    state.run = None;
+    assert_eq!(
+        state.suggestion_for(1).map(|s| s.name),
+        Some("Fixture Quest (Europe)".to_string())
+    );
+}
+
+#[test]
+fn a_failed_game_is_offered_again_by_the_next_batch() {
+    let fake = Fake::default();
+    fake.fail(
+        SHA_A,
+        HasheousRequestError::RateLimited {
+            status: 429,
+            retry_after_secs: None,
+        },
+    );
+    let games = [saved(1, Some("GB"), SHA_A)];
+    let all = inventory(&games);
+    let mut state = State::with(deps(&fake, None));
+    let (results, _) = run(&both_scopes(&all), &deps(&fake, None));
+    state.run = Some(Run {
+        total: 1,
+        results,
+        totals: None,
+        receiver: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+    state.record_settled();
+    assert_eq!(state.unsettled(&all).len(), 1);
+}
+
+#[test]
+fn an_in_place_edit_of_a_game_changes_the_library_stamp() {
+    let mut games = vec![saved(1, Some("GB"), SHA_A)];
+    let before = super::page::library_stamp(&games);
+    // What Game Details does when a saved proof is disproved: same allocation.
+    games[0].saved_hashes = None;
+    games[0].dat_proof_invalidated = true;
+    assert_ne!(super::page::library_stamp(&games), before);
+}

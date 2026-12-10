@@ -16,7 +16,27 @@ pub(super) const CONSENT: &str = "I understand: send SHA-1 values of these games
 #[derive(Default)]
 pub(in crate::gui_v2) struct InventoryCache {
     library: usize,
+    /// What the inventory reads from each game, so an in-place edit (which
+    /// keeps the allocation) still rebuilds the rows.
+    stamp: u64,
     rows: Arc<Vec<Row>>,
+}
+
+/// A cheap summary of what the inventory reads from the Library's games.
+pub(super) fn library_stamp(games: &[crate::gui_v2::library::Game]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for game in games {
+        game.archive.id.hash(&mut hasher);
+        game.platform.hash(&mut hasher);
+        game.saved_hashes.is_some().hash(&mut hasher);
+        game.dat_proof_invalidated.hash(&mut hasher);
+        game.dat_exact.is_some().hash(&mut hasher);
+        game.screenscraper.is_some().hash(&mut hasher);
+        game.attention.hash(&mut hasher);
+        (game.dat_state == Some(archivefs_core::LibraryDatState::NoMatch)).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 impl App {
@@ -28,19 +48,25 @@ impl App {
                 .request_repaint_after(std::time::Duration::from_millis(200));
         }
         let key = Arc::as_ptr(&self.library) as usize;
-        if self.tools.unknown_games_inventory.library != key {
+        let stamp = library_stamp(&self.library.games);
+        if self.tools.unknown_games_inventory.library != key
+            || self.tools.unknown_games_inventory.stamp != stamp
+        {
             self.tools.unknown_games_inventory = InventoryCache {
                 library: key,
+                stamp,
                 rows: Arc::new(inventory(&self.library.games)),
             };
         }
-        let rows = Arc::clone(&self.tools.unknown_games_inventory.rows);
+        let all_rows = Arc::clone(&self.tools.unknown_games_inventory.rows);
         let state = &mut self.tools.unknown_games;
+        // Games a finished batch already settled give way to the next ones.
+        let rows = state.unsettled(&all_rows);
         ui.label("Games EmuWiz cannot yet name, and an optional Hasheous lookup that suggests what they are.");
         ui.small(READ_ONLY);
         ui.add_space(6.0);
-        let counted = counts(&rows);
-        ui.strong(format!("Inventory: {} games", rows.len()));
+        let counted = counts(&all_rows);
+        ui.strong(format!("Inventory: {} games", all_rows.len()));
         for kind in Kind::ALL {
             ui.label(format!(
                 "· {}: {}",

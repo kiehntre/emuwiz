@@ -683,7 +683,7 @@ impl Runner<'_> {
             (_, Some(member)) => HashBasis::ZipMember(member),
             (_, None) => HashBasis::WholeFile,
         };
-        result.answers.push(self.ask(basis, worked.sha1));
+        result.answers.extend(self.ask(basis, worked.sha1));
         // The payload lookup comes second, and only while sending is allowed.
         if let Some(file) = &row.nes_file
             && self.not_sending().is_none()
@@ -694,10 +694,14 @@ impl Runner<'_> {
                         revision: layout.revision,
                         trainer: layout.trainer_bytes > 0,
                     };
-                    result.answers.push(self.ask(basis, sha1));
+                    result.answers.extend(self.ask(basis, sha1));
                 }
                 Err(note) => result.nes_note = Some(note),
             }
+        }
+        if result.answers.is_empty() && self.cancel.load(Ordering::SeqCst) {
+            result.outcome = Outcome::Skipped(CANCELLED.to_string());
+            return result;
         }
         let (candidates, outcome, proposal, recovered) = decide(&result.answers);
         result.candidates = candidates;
@@ -725,7 +729,7 @@ impl Runner<'_> {
     }
 
     /// The cached answer, or one paced request. A failure stops the batch.
-    fn ask(&mut self, basis: HashBasis, sha1: String) -> Answer {
+    fn ask(&mut self, basis: HashBasis, sha1: String) -> Option<Answer> {
         let cached = self
             .deps
             .cache
@@ -735,18 +739,22 @@ impl Runner<'_> {
             .cloned();
         if let Some(outcome) = cached {
             self.totals.cache_hits += 1;
-            return Answer {
+            return Some(Answer {
                 basis,
                 sha1,
                 outcome,
                 cached: true,
-            };
+            });
         }
         if let Some(last) = self.last_request {
             let wait = self.deps.interval.saturating_sub(last.elapsed());
             if !wait.is_zero() {
                 std::thread::sleep(wait);
             }
+        }
+        // Cancel may have been pressed while waiting: send nothing more.
+        if self.cancel.load(Ordering::SeqCst) {
+            return None;
         }
         self.last_request = Some(Instant::now());
         self.totals.requests += 1;
@@ -770,12 +778,12 @@ impl Runner<'_> {
                 );
             }
         }
-        Answer {
+        Some(Answer {
             basis,
             sha1,
             outcome,
             cached: false,
-        }
+        })
     }
 }
 
@@ -886,6 +894,12 @@ pub(super) struct State {
     /// When Hasheous said to wait (Retry-After), until which time no new
     /// batch starts.
     wait_until: Option<Instant>,
+    /// Games a batch already settled this session; the next batch moves on to
+    /// the games after them. A failed or skipped game is asked again.
+    looked_up: BTreeSet<i64>,
+    /// Settled results of earlier batches, kept so Rename can still read
+    /// their suggestions after a later batch replaces `run`.
+    earlier: Vec<ItemResult>,
 }
 
 impl Default for State {
@@ -908,6 +922,8 @@ impl State {
             scope: Scope::Unidentified,
             batch_size: BATCH_CAP,
             wait_until: None,
+            looked_up: BTreeSet::new(),
+            earlier: Vec::new(),
         }
     }
 
@@ -925,7 +941,11 @@ impl State {
         &self,
         archive_id: i64,
     ) -> Option<archivefs_core::dat::current_dat_identity::CandidateName> {
-        hasheous_suggestion_for(&self.run.as_ref()?.results, archive_id)
+        let current = self
+            .run
+            .as_ref()
+            .and_then(|run| hasheous_suggestion_for(&run.results, archive_id));
+        current.or_else(|| hasheous_suggestion_for(&self.earlier, archive_id))
     }
 
     pub(super) fn running(&self) -> bool {
@@ -964,6 +984,33 @@ impl State {
         });
     }
 
+    /// Records the finished run's settled answers (found, no match,
+    /// ambiguous, system disagreement) in the session, so the next batch
+    /// moves on to other games and these suggestions stay readable after a
+    /// later batch replaces the run. Failed and skipped games are not
+    /// recorded: they are asked again.
+    fn record_settled(&mut self) {
+        let Some(run) = &self.run else {
+            return;
+        };
+        for item in &run.results {
+            if matches!(item.outcome, Outcome::Failed(_) | Outcome::Skipped(_)) {
+                continue;
+            }
+            self.looked_up.insert(item.archive_id);
+            self.earlier.retain(|old| old.archive_id != item.archive_id);
+            self.earlier.push(item.clone());
+        }
+    }
+
+    /// The rows not yet settled by an earlier batch this session.
+    pub(super) fn unsettled(&self, rows: &[Row]) -> Vec<Row> {
+        rows.iter()
+            .filter(|row| !self.looked_up.contains(&row.archive_id))
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn cancel(&mut self) {
         if let Some(run) = &self.run {
             run.cancel.store(true, Ordering::SeqCst);
@@ -977,10 +1024,12 @@ impl State {
         let Some(receiver) = &run.receiver else {
             return;
         };
+        let mut finished = false;
         loop {
             match receiver.try_recv() {
                 Ok(Message::Item(item)) => run.results.push(*item),
                 Ok(Message::Finished(totals)) => {
+                    finished = true;
                     if let Some(seconds) = totals.retry_after_secs {
                         self.wait_until = Some(Instant::now() + Duration::from_secs(seconds));
                     }
@@ -998,6 +1047,9 @@ impl State {
                     break;
                 }
             }
+        }
+        if finished {
+            self.record_settled();
         }
     }
 }
