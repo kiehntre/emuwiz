@@ -477,7 +477,7 @@ impl fmt::Display for EvidenceReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "Mr Wiz evidence coverage ({} scripts)",
+            "Mr Wizzy evidence coverage ({} scripts)",
             self.scripts.len()
         )?;
         for c in [

@@ -1,7 +1,7 @@
 //! Native, keyboard-accessible controls; the approved artwork is decoration only.
 use super::*;
 
-// Only Mr Wiz: exclude the baked-in buttons and the fictitious READY monitor.
+// Only Mr Wizzy: exclude the baked-in buttons and the fictitious READY monitor.
 const WIZ_UV: egui::Rect =
     egui::Rect::from_min_max(egui::pos2(0.574, 0.01), egui::pos2(0.795, 0.679));
 

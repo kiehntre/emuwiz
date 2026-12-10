@@ -103,7 +103,7 @@ fn blue_repair_navigation_embeds_review_and_history_at_supported_sizes() {
                 history_dir.path().to_path_buf(),
             ),
         );
-        // At 1024x600 the shared Organisation/Mr Wiz header leaves the
+        // At 1024x600 the shared Organisation/Mr Wizzy header leaves the
         // empty-state card below the fold. Prove it is reachable by ordinary
         // scrolling, then return to the navigation; never assume a taller canvas.
         let empty = scroll_until(&ctx, &mut app, size, "No repair plan loaded");

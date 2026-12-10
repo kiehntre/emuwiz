@@ -282,7 +282,7 @@ fn mr_wiz_buttons_are_clickable_at_small_size_and_same_page_review_is_not_duplic
         frame(vec![]);
         let shown = frame(vec![]);
         let labels = texts(&shown);
-        assert!(labels.iter().any(|(text, _)| text.contains("Mr Wiz")));
+        assert!(labels.iter().any(|(text, _)| text.contains("Mr Wizzy")));
         if let Some(action) = expected {
             let targets: Vec<_> = labels
                 .iter()

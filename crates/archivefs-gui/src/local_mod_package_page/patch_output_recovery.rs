@@ -485,31 +485,31 @@ fn action_guidance(
 ) -> &'static str {
     match class {
         Class::SafeToResume if temporary_matches => {
-            "Mr Wiz: The output is incomplete because it has not reached its destination. This temporary file matches the recorded output, and the destination is still free. You can recover it after reviewing the exact paths."
+            "Mr Wizzy: The output is incomplete because it has not reached its destination. This temporary file matches the recorded output, and the destination is still free. You can recover it after reviewing the exact paths."
         }
         Class::PublicationLikelyComplete if destination_matches => {
-            "Mr Wiz: The destination matches the verified output, but the journal did not finish. You can keep and finalize this output, or leave it untouched. No automatic cleanup runs."
+            "Mr Wizzy: The destination matches the verified output, but the journal did not finish. You can keep and finalize this output, or leave it untouched. No automatic cleanup runs."
         }
         Class::Completed if destination_matches => {
-            "Mr Wiz: This operation completed and the current destination still matches its recorded output hash. Keep it as verified output; no recovery action is needed."
+            "Mr Wizzy: This operation completed and the current destination still matches its recorded output hash. Keep it as verified output; no recovery action is needed."
         }
         Class::Completed => {
-            "Mr Wiz: The journal says this completed, but the destination no longer matches its recorded output hash. Keep the file for review; recovery and removal are blocked."
+            "Mr Wizzy: The journal says this completed, but the destination no longer matches its recorded output hash. Keep the file for review; recovery and removal are blocked."
         }
         Class::Failed => {
-            "Mr Wiz: The operation stopped before verified completion. Any partial file is left untouched because ownership or completeness is not proven."
+            "Mr Wizzy: The operation stopped before verified completion. Any partial file is left untouched because ownership or completeness is not proven."
         }
         Class::RolledBack => {
-            "Mr Wiz: This operation was already rolled back. Its journal remains as history; nothing else will be removed."
+            "Mr Wizzy: This operation was already rolled back. Its journal remains as history; nothing else will be removed."
         }
         Class::NeedsReview | Class::UnsafeToResume => {
-            "Mr Wiz: The recorded state and current files do not prove a safe action. Keep every file and review the journal; recovery is blocked."
+            "Mr Wizzy: The recorded state and current files do not prove a safe action. Keep every file and review the journal; recovery is blocked."
         }
         Class::SafeToResume => {
-            "Mr Wiz: The expected temporary output is not verified. Nothing can be recovered or removed safely."
+            "Mr Wizzy: The expected temporary output is not verified. Nothing can be recovered or removed safely."
         }
         Class::PublicationLikelyComplete => {
-            "Mr Wiz: The destination is not verified against the recorded output. Keep it untouched; recovery is blocked."
+            "Mr Wizzy: The destination is not verified against the recorded output. Keep it untouched; recovery is blocked."
         }
     }
 }

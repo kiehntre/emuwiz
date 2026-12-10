@@ -127,7 +127,7 @@ pub(super) fn report(scripts: &'static [GuidanceScript]) -> CatalogueReport {
 
 impl fmt::Display for CatalogueReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "Mr Wiz catalogue report")?;
+        writeln!(f, "Mr Wizzy catalogue report")?;
         writeln!(
             f,
             "  scripts: {} ({} numbered design + {} documented variants + {} legacy)",

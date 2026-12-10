@@ -193,13 +193,13 @@ fn compact_home_keeps_the_welcome_action_and_setup_in_view() {
         open.iter().any(|rect| rect.max.y <= COMPACT[1] - 36.0),
         "Open Library is below the fold: {open:?}"
     );
-    // Setup status folds into one strip; Mr Wiz appears at most once.
+    // Setup status folds into one strip; Mr Wizzy appears at most once.
     let strings = text(&layout);
     assert!(has(&strings, "Setup status"));
     assert_eq!(
         strings
             .iter()
-            .filter(|value| *value == "Mr Wiz says…")
+            .filter(|value| *value == "Mr Wizzy says…")
             .count(),
         0,
         "compact uses the strip, not the card"

@@ -1,6 +1,6 @@
-//! The canonical, typed Mr Wiz guidance model. Pure data: no egui, no I/O.
+//! The canonical, typed Mr Wizzy guidance model. Pure data: no egui, no I/O.
 //!
-//! Mr Wiz explains product truth; it never determines it. Everything here is a
+//! Mr Wizzy explains product truth; it never determines it. Everything here is a
 //! description of facts the *caller already holds* (a page snapshot, a readiness
 //! result, a job registry), plus the vocabulary the deterministic selector and
 //! the authored catalogue share. Nothing in this module queries the database, the
@@ -189,7 +189,7 @@ pub(crate) enum GuidancePage {
     CheatFinder,
 }
 
-/// A next step Mr Wiz can *offer*. Typed identifiers only: the engine never
+/// A next step Mr Wizzy can *offer*. Typed identifiers only: the engine never
 /// executes or navigates. A later GUI adapter decides whether and how each is
 /// rendered, and re-validates the selection and evidence revision on click.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

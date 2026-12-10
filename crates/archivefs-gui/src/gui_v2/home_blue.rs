@@ -211,7 +211,7 @@ impl App {
         ]
     }
 
-    /// Blue Home: welcome, tasks and collection on the left; Mr Wiz, Setup
+    /// Blue Home: welcome, tasks and collection on the left; Mr Wizzy, Setup
     /// status and Recent activity on the right (one column when narrow).
     pub(super) fn home_blue(&mut self, ui: &mut egui::Ui) {
         // Home and Problems & Repair count the same findings: one summary.
@@ -465,7 +465,7 @@ impl App {
         }
     }
 
-    /// Mr Wiz with the page's one deterministic tip. The badge is the only
+    /// Mr Wizzy with the page's one deterministic tip. The badge is the only
     /// approved asset (decision D2); it is left out on warnings.
     fn home_mr_wiz_card(&mut self, ui: &mut egui::Ui) {
         let tip = self
@@ -494,7 +494,7 @@ impl App {
                     ui.add_space(8.0);
                 }
                 ui.vertical(|ui| {
-                    ui.label(theme::card_title("Mr Wiz says…"));
+                    ui.label(theme::card_title("Mr Wizzy says…"));
                     ui.add_space(4.0);
                     egui::Frame::new()
                         .fill(blue::INSET)
@@ -623,7 +623,7 @@ impl App {
         }
     }
 
-    /// Compact: Setup status as one line of marks, with a small Mr Wiz badge
+    /// Compact: Setup status as one line of marks, with a small Mr Wizzy badge
     /// and the short "Looking is always safe." note (board `C-Home-Compact`).
     fn home_setup_strip(&mut self, ui: &mut egui::Ui) {
         let rows = self.home_setup_rows();

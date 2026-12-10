@@ -10,6 +10,8 @@ mod database_recovery;
 mod first_start_preferences;
 #[path = "tests/launch_refusal.rs"]
 mod launch_refusal;
+#[path = "tests/mr_wizzy_slot.rs"]
+mod mr_wizzy_slot;
 #[path = "tests/visual_polish.rs"]
 mod visual_polish;
 
@@ -852,7 +854,7 @@ fn gui_v2_guidance_precedes_large_problem_body_and_stays_visible_when_scrolling(
         app.problem_summary = Some(Arc::new(summary));
         frame(&context, &mut app, [1280.0, height]);
         let output = frame(&context, &mut app, [1280.0, height]);
-        let guidance = text_bounds(&output, "Mr Wiz · Explain");
+        let guidance = text_bounds(&output, "Mr Wizzy · Explain");
         assert_eq!(guidance.len(), 1);
         let controls = text_bounds(&output, "Inbox view")[0];
         let header = text_bounds(&output, "Problems & Repair")
@@ -881,12 +883,12 @@ fn gui_v2_guidance_precedes_large_problem_body_and_stays_visible_when_scrolling(
             },
             |context| app.show(context),
         );
-        assert_eq!(text_bounds(&scrolled, "Mr Wiz · Explain"), guidance);
+        assert_eq!(text_bounds(&scrolled, "Mr Wizzy · Explain"), guidance);
         app.beginner_hints_enabled = false;
         assert!(
             text_bounds(
                 &frame(&context, &mut app, [1280.0, height]),
-                "Mr Wiz · Explain"
+                "Mr Wizzy · Explain"
             )
             .is_empty()
         );
@@ -2918,7 +2920,7 @@ fn gui_v2_beginner_hints_can_be_disabled_without_hiding_advanced_tools() {
     app.router.current = Route::Section(Section::Games);
 
     let strings = text(&frame(&context, &mut app, [1280.0, 720.0]));
-    assert!(strings.iter().all(|value| value != "Mr Wiz"));
+    assert!(strings.iter().all(|value| value != "Mr Wizzy"));
 
     app.router.current = Route::Section(Section::Advanced);
     assert_eq!(app.router.current, Route::Section(Section::Advanced));
@@ -6522,7 +6524,7 @@ fn browse_first_guidance_is_home_only_and_hubs_show_no_unrelated_tip() {
     app.router.current = Route::Section(Section::DatVerification);
     frame(&context, &mut app, [1280.0, 3200.0]);
     let strings = text(&frame(&context, &mut app, [1280.0, 3200.0]));
-    assert!(!strings.iter().any(|v| v.starts_with("Mr Wiz")));
+    assert!(!strings.iter().any(|v| v.starts_with("Mr Wizzy")));
 }
 
 #[test]
@@ -13170,7 +13172,7 @@ fn gui_v2_history_undoes_an_rvz_conversion_after_a_restart() {
 }
 
 /// The real page at 1280x720: Blue (the production default) adds the
-/// breadcrumb, the page heading and the Mr Wiz strip above the Museum grid,
+/// breadcrumb, the page heading and the Mr Wizzy strip above the Museum grid,
 /// about 100 px more than the classic view the other Museum tests draw. The
 /// classic fixture passed at b767193a while the application still had
 /// Details and Play below the grid's edge (#753 acceptance at 3e641d7c,

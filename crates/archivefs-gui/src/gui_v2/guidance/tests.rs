@@ -1,4 +1,4 @@
-//! Behaviour, truth and catalogue tests for the Mr Wiz guidance engine.
+//! Behaviour, truth and catalogue tests for the Mr Wizzy guidance engine.
 
 use super::audit::{all_categories, report};
 use super::catalogue::CATALOGUE;

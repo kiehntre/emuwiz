@@ -250,7 +250,7 @@ fn result_explanations(ui: &mut egui::Ui) {
     ui.label("Unknown: the evidence cannot establish completeness. The inspection may be incomplete, a checksum unavailable, or a dependency unresolved.");
     ui.label("Missing ROMs: required files were not found. A clone may need files from a parent, BIOS or device set. A matching filename alone does not verify content.");
     ui.label("Incorrect hashes: a checksum or size disagrees with the catalogue, so the inspected bytes do not match the expected content.");
-    // Reuse the distinctions explained by Mr Wiz's mame.bad_dump_reference
+    // Reuse the distinctions explained by Mr Wizzy's mame.bad_dump_reference
     // and mame.no_dump_reference guidance without inventing assessment facts.
     ui.label("BAD_DUMP: the reference marks this as a known imperfect dump. That alone does not mean your copy has become damaged. Even a matching copy retains this preservation limitation.");
     ui.label("NO_DUMP: no verified good dump is known for this member. This records a preservation gap; it does not establish that a usable replacement exists.");

@@ -4,7 +4,7 @@
 //! database, the filesystem or the network, renders anything, or decides anything:
 //! the canonical subsystem's answer is carried across, never re-derived.
 //!
-//! **Authority rule.** Mr Wiz is non-authoritative. Every adapter maps a canonical
+//! **Authority rule.** Mr Wizzy is non-authoritative. Every adapter maps a canonical
 //! value to a fact only when the fact says no more than the value does.
 //! Unknown, candidate, needs-review, unsupported, partial and "not loaded" never
 //! become verified, ready or success; they yield a weaker fact or no fact. `None`
@@ -95,7 +95,7 @@ impl SourceGuidanceEvidence {
 
 /// The selected game and its identity. Canonical source: the launch planner's
 /// [`CanonicalIdentityStatus`]. A resolved identity yields no design fact: the
-/// design catalogue has no "verified" script, and Mr Wiz does not announce it.
+/// design catalogue has no "verified" script, and Mr Wizzy does not announce it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GameGuidanceEvidence {
     /// `Some(false)` when the page has loaded and nothing is selected.

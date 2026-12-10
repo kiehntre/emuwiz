@@ -327,7 +327,7 @@ fn blue_section_explains_missing_saves_and_unsupported_emulators() {
         Err("This game has no verified identity yet, so EmuWiz cannot tie a snapshot to it."),
         None,
     ));
-    assert!(shown.iter().any(|s| s.contains("Mr Wiz")));
+    assert!(shown.iter().any(|s| s.contains("Mr Wizzy")));
     assert!(shown.iter().any(|s| s.contains("no verified identity")));
 
     let target = target_for(&record.path, StateEmulator::DuckStation);

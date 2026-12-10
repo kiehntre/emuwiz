@@ -84,7 +84,7 @@ fn unknown_candidate_and_conflicting_identity_never_become_verified() {
             Some("Maybe Game"),
             vec![K::IdentityConflicting],
         ),
-        // Resolved produces no design fact: Mr Wiz does not announce verification.
+        // Resolved produces no design fact: Mr Wizzy does not announce verification.
         (resolved(), Some("Maybe Game"), vec![]),
     ];
     for (status, title, expected) in table {

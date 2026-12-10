@@ -598,7 +598,7 @@ impl App {
             }
             let route = self.router.current.clone();
             // Health owns read-only guidance; publication tips do not apply.
-            // Blue Home shows its tip in the Mr Wiz card instead.
+            // Blue Home shows its tip in the Mr Wizzy card instead.
             let blue_home = self.simple.simple_navigation()
                 && matches!(route, Route::Home | Route::Section(Section::Home));
             let guidance = (!health_page && !blue_home)
@@ -2373,7 +2373,7 @@ impl App {
                         // The page title is already in the page header.
                         ui.label(
                             RichText::new(
-                                "Mr Wiz checks the copy in the mirror before anything moves.",
+                                "Mr Wizzy checks the copy in the mirror before anything moves.",
                             )
                             .color(theme::muted(ui)),
                         );
@@ -2433,7 +2433,7 @@ impl App {
                     ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(58.0, 58.0)));
                 }
                 ui.heading("Nothing has been compared yet");
-                ui.label("Mr Wiz compares verified file evidence, not filenames alone.");
+                ui.label("Mr Wizzy compares verified file evidence, not filenames alone.");
                 ui.label("Finding duplicates never deletes anything; review comes first.");
                 clicked = primary(ui, "Find duplicates");
             });

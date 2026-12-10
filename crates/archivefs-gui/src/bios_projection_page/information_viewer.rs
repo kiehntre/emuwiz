@@ -229,7 +229,7 @@ impl FirmwareInformationViewer {
         let catalogue_loaded = self.catalogue.is_some();
         let view = self.view(inventory, inventory_generation).clone();
         ui.label(format!(
-            "Mr Wiz · {}",
+            "Mr Wizzy · {}",
             mr_wiz_guidance(&view, catalogue_loaded)
         ));
         match &view.inventory_root {
