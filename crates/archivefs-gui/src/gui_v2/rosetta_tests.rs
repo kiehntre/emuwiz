@@ -243,6 +243,7 @@ fn updating_never_replaces_a_newer_research_helper() {
     let mut app = fixture(&context);
     app.rosetta.folder = dir.path().display().to_string();
     app.rosetta.relocate();
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
     app.rosetta.update_helper(&context);
     for _ in 0..8 {
         frame(&context, &mut app, [1024.0, 768.0]);

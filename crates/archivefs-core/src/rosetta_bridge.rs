@@ -803,15 +803,16 @@ mod tests {
     #[test]
     fn the_same_version_keeps_the_persons_copy_and_only_fills_in_missing_files() {
         let v = shipped_helper_version().unwrap();
-        let dir = helper_dir(Some(v));
+        let dir = helper_dir(None);
+        // the person's own working copy: same version, their own edit
+        let own = format!("{}\n# my local note\n", HELPER_FILES[0].1);
+        std::fs::write(dir.path().join("tools/rosetta_bridge.py"), &own).unwrap();
+        assert_eq!(v, shipped_helper_version().unwrap());
         let HelperUpdate::Installed(names) = install_helper(dir.path()).unwrap() else {
-            panic!("the other three files are missing");
+            panic!("the other files are missing");
         };
         assert!(!names.contains(&"rosetta_bridge.py".to_string()));
-        assert_eq!(
-            read(&dir, "rosetta_bridge.py"),
-            format!("BRIDGE_VERSION = {v}\n")
-        );
+        assert_eq!(read(&dir, "rosetta_bridge.py"), own);
         assert_eq!(names.len(), HELPER_FILES.len() - 1);
     }
 
