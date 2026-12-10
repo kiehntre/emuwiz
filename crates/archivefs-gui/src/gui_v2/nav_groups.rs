@@ -264,6 +264,22 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         target: route!(Route::Tool(ToolPage::ModsPatches)),
     },
     NavEntry {
+        id: "rosetta-museum",
+        label: "ROSETTA Museum",
+        purpose: "Hidden menus, debug features and unused content in games.",
+        group: NavGroup::PlayCustomise,
+        icon: NavIcon::Book,
+        target: route!(Route::Tool(ToolPage::RosettaMuseum)),
+    },
+    NavEntry {
+        id: "research-centre",
+        label: "Research Centre",
+        purpose: "Investigate your games for hidden features with an AI model you run yourself.",
+        group: NavGroup::PlayCustomise,
+        icon: NavIcon::Magnifier,
+        target: route!(Route::Tool(ToolPage::ResearchCentre)),
+    },
+    NavEntry {
         id: "graphics",
         label: "Graphics & Enhancements",
         purpose: "Picture styles, shaders and display options.",

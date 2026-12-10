@@ -992,6 +992,52 @@ pub fn discover_package_ownership(executable: &Path) -> Option<PackageEvidence> 
     None
 }
 
+/// The PPSSPP executables the player already confirmed with "Use this
+/// installation". They count as confirmed when launch support is assessed, so
+/// a confirmed installation is launchable rather than still awaiting
+/// confirmation.
+pub(crate) fn confirmed_ppsspp_paths(
+    selected_bindings: &BTreeMap<EmulatorId, ExactBinding>,
+) -> Vec<PathBuf> {
+    selected_bindings
+        .iter()
+        .filter(|(id, _)| id.eq_ignore_ascii_case("PPSSPP"))
+        .filter_map(|(_, binding)| match binding {
+            ExactBinding::NativeExecutable { path }
+            | ExactBinding::PortableExecutable { path }
+            | ExactBinding::UnknownExternal { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod confirmed_ppsspp_tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_ppsspp_choice_is_fed_to_the_assessment_and_other_emulators_are_not() {
+        let mut selected = BTreeMap::new();
+        selected.insert(
+            "PPSSPP".to_string(),
+            ExactBinding::UnknownExternal {
+                path: "/a/PPSSPP.AppImage".into(),
+            },
+        );
+        selected.insert(
+            "PCSX2".to_string(),
+            ExactBinding::NativeExecutable {
+                path: "/a/pcsx2".into(),
+            },
+        );
+        assert_eq!(
+            confirmed_ppsspp_paths(&selected),
+            vec![PathBuf::from("/a/PPSSPP.AppImage")]
+        );
+        assert!(confirmed_ppsspp_paths(&BTreeMap::new()).is_empty());
+    }
+}
+
 /// Bounded local inspection entry point. Remote update refresh is intentionally
 /// not part of this call, so offline use remains useful and fast.
 pub fn inspect_discovered_emulator_lifecycles() -> Vec<EmulatorLifecycleProjection> {
@@ -1031,9 +1077,13 @@ pub fn inspect_discovered_emulator_lifecycles_with_selections(
         })
         .collect();
     let flatpak_installations = discover_flatpak().unwrap_or_default();
+    let confirmed_ppsspp = confirmed_ppsspp_paths(&selected_bindings);
     inspect_all_emulator_lifecycles(&LifecycleContext {
         inventory,
-        launch_assessment: crate::launch::installation_support::assess_from_environment(),
+        launch_assessment:
+            crate::launch::installation_support::assess_from_environment_with_confirmed(
+                &confirmed_ppsspp,
+            ),
         flatpak_installations,
         package_evidence,
         raw_version_output,

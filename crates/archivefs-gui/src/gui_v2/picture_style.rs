@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use archivefs_core::apollo::fsuae::{
     FsUaeDisplayCapabilities, detect_fsuae_capabilities, fsuae_preset_options,
 };
+use archivefs_core::apollo::mame::{MAME_EMULATOR_ID, MameDisplayCapabilities, style_arguments};
 use archivefs_core::apollo::retroarch::{
     CORE_PROVIDED_ASPECT_INDEX, RetroArchInstallDisplay, discover_retroarch_display,
 };
@@ -87,6 +88,14 @@ enum Discovery {
 }
 
 #[derive(Default)]
+enum MameDiscovery {
+    #[default]
+    NotStarted,
+    Running(Receiver<MameDisplayCapabilities>),
+    Done(MameDisplayCapabilities),
+}
+
+#[derive(Default)]
 enum RetroArchDiscovery {
     #[default]
     NotStarted,
@@ -102,6 +111,7 @@ pub(super) const SESSION_SETTINGS_NOTICE: &str = "Settings you change in RetroAr
 enum Route<'a> {
     FsUae(&'a FsUaeInstall),
     RetroArch(&'a RetroArchInstallDisplay),
+    Mame(&'a MameDisplayCapabilities),
 }
 
 impl Route<'_> {
@@ -109,6 +119,7 @@ impl Route<'_> {
         match self {
             Route::FsUae(_) => FSUAE_EMULATOR_ID,
             Route::RetroArch(_) => RETROARCH_EMULATOR_ID,
+            Route::Mame(_) => MAME_EMULATOR_ID,
         }
     }
 
@@ -116,6 +127,7 @@ impl Route<'_> {
         match self {
             Route::FsUae(_) => "FS-UAE's own settings",
             Route::RetroArch(_) => "RetroArch's own settings",
+            Route::Mame(_) => "MAME's own settings",
         }
     }
 
@@ -133,6 +145,7 @@ impl Route<'_> {
                 .support(preset)
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
+            Route::Mame(capabilities) => capabilities.support(preset).map(|_| ()),
         }
     }
 
@@ -192,6 +205,33 @@ impl Route<'_> {
                     }
                 }
             }
+            Route::Mame(capabilities) => {
+                match &capabilities.source {
+                    Some(source) => ui.label(format!(
+                        "{} screen chains found in {}",
+                        capabilities.chains.len(),
+                        source.display()
+                    )),
+                    None => ui.label("This MAME's screen chains could not be read."),
+                };
+                match selected.map(|p| style_arguments(p, capabilities, "artwork")) {
+                    Some(Ok(options)) => {
+                        let text = options
+                            .iter()
+                            .map(|o| o.to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        ui.label(
+                            "MAME options added at launch only (your mame.ini is not changed):",
+                        );
+                        ui.monospace(text);
+                    }
+                    Some(Err(_)) => {}
+                    None => {
+                        ui.label("No options are added: MAME uses its own settings.");
+                    }
+                }
+            }
         }
     }
 }
@@ -200,6 +240,7 @@ impl Route<'_> {
 pub(super) struct PictureStyleState {
     discovery: Discovery,
     retroarch: RetroArchDiscovery,
+    mame: MameDiscovery,
     /// The style highlighted in the list; `None` = the emulator's own settings.
     selected: Option<Option<VisualPreset>>,
     all_games: bool,
@@ -325,6 +366,36 @@ impl PictureStyleState {
         }
     }
 
+    /// The screen chains MAME ships, read off the interface thread; `None`
+    /// while that is running.
+    fn mame_capabilities(&mut self, ctx: &egui::Context) -> Option<MameDisplayCapabilities> {
+        if matches!(self.mame, MameDiscovery::NotStarted) {
+            let (tx, rx) = mpsc::channel();
+            let repaint = ctx.clone();
+            std::thread::Builder::new()
+                .name("apollo-mame-discovery".into())
+                .spawn(move || {
+                    let _ = tx.send(MameDisplayCapabilities::discover(None));
+                    repaint.request_repaint();
+                })
+                .ok();
+            self.mame = MameDiscovery::Running(rx);
+        }
+        if let MameDiscovery::Running(rx) = &self.mame {
+            match rx.try_recv() {
+                Ok(found) => self.mame = MameDiscovery::Done(found),
+                Err(TryRecvError::Disconnected) => {
+                    self.mame = MameDiscovery::Done(MameDisplayCapabilities::default());
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        match &self.mame {
+            MameDiscovery::Done(found) => Some(found.clone()),
+            _ => None,
+        }
+    }
+
     fn store(&self) -> Result<PathBuf, String> {
         default_display_presets_path()
     }
@@ -384,6 +455,21 @@ pub(super) fn offered_for(platform: &str, target: Option<&DisplayTarget>) -> boo
     applies_to_platform(platform)
         || (is_retroarch_style_system(platform)
             && target.is_some_and(|t| t.retroarch_profile.is_some()))
+        || (is_mame_style_platform(platform) && target.is_some_and(plays_in_mame))
+}
+
+/// Arcade and Neo Geo games, which standalone MAME can style.
+pub(super) fn is_mame_style_platform(platform: &str) -> bool {
+    let name: String = platform
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(name.as_str(), "arcade" | "mame" | "neogeo")
+}
+
+fn plays_in_mame(target: &DisplayTarget) -> bool {
+    target.retroarch_profile.is_none() && target.adapter_id.eq_ignore_ascii_case(MAME_EMULATOR_ID)
 }
 
 /// Draws the picture-style panel for one game.
@@ -402,6 +488,7 @@ pub(super) fn show(
         state.reload();
     }
     let retroarch_install;
+    let mame_capabilities;
     let fsuae_installs;
     let route = if let Some(profile) = target.and_then(|t| t.retroarch_profile) {
         match state.retroarch(ui.ctx(), profile) {
@@ -424,6 +511,20 @@ pub(super) fn show(
             Some(Some(install)) => {
                 retroarch_install = install;
                 Route::RetroArch(&retroarch_install)
+            }
+        }
+    } else if target.is_some_and(plays_in_mame) {
+        match state.mame_capabilities(ui.ctx()) {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking which picture styles your MAME supports…");
+                });
+                return;
+            }
+            Some(found) => {
+                mame_capabilities = found;
+                Route::Mame(&mame_capabilities)
             }
         }
     } else {
@@ -731,6 +832,30 @@ mod tests {
         assert!(offered_for("Amiga", None));
         assert!(!offered_for("Arcade", None));
         assert!(!offered_for("Nintendo DS", Some(&target(None))));
+    }
+
+    #[test]
+    fn arcade_games_get_the_panel_only_when_they_play_in_standalone_mame() {
+        let mame = DisplayTarget {
+            platform_id: "Arcade".into(),
+            game_key: Some("sf2".into()),
+            adapter_id: "mame".into(),
+            profile_id: Some("mame-native".into()),
+            retroarch_profile: None,
+        };
+        assert!(offered_for("Arcade", Some(&mame)));
+        assert!(offered_for("Neo Geo", Some(&mame)));
+        // Not while the launch plan is still unknown, nor for another emulator.
+        assert!(!offered_for("Arcade", None));
+        let other = DisplayTarget {
+            adapter_id: "fbneo".into(),
+            ..mame.clone()
+        };
+        assert!(!offered_for("Arcade", Some(&other)));
+        // A MAME adapter never makes a console game offer MAME styles.
+        assert!(!offered_for("SNES", Some(&mame)));
+        assert!(is_mame_style_platform("Neo-Geo"));
+        assert!(!is_mame_style_platform("Neo Geo Pocket"));
     }
 
     #[test]

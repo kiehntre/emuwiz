@@ -213,8 +213,24 @@ impl AssessmentRoots {
 /// Filesystem reads only; nothing is executed or written.
 #[must_use]
 pub fn assess_from_environment() -> LaunchAssessment {
+    assess_from_environment_with_confirmed(&[])
+}
+
+/// [`assess_from_environment`], where `confirmed_ppsspp` are the PPSSPP
+/// executables the player already chose with "Use this installation". They
+/// enter discovery as caller-confirmed explicit executables, so the same
+/// binding validation runs on them and a confirmed installation is
+/// `Launchable` rather than still awaiting confirmation.
+#[must_use]
+pub fn assess_from_environment_with_confirmed(confirmed_ppsspp: &[PathBuf]) -> LaunchAssessment {
     AssessmentRoots::from_environment()
-        .map(|roots| assess(&roots))
+        .map(|mut roots| {
+            roots
+                .ppsspp
+                .explicit_executables
+                .extend(confirmed_ppsspp.iter().cloned());
+            assess(&roots)
+        })
         .unwrap_or_default()
 }
 
