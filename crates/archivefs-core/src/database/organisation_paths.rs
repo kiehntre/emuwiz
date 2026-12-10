@@ -1175,6 +1175,20 @@ impl CatalogueMove {
             if b.fingerprint {
                 self.connection.execute("UPDATE scan_fingerprints SET source_folder_id=?1,relative_path=?2 WHERE source_folder_id=?3 AND relative_path=?4",params![to.folder,to.relative,from.folder,from.relative]).map_err(|e|e.to_string())?;
             }
+            // The shown title follows the file name only while it was the
+            // title the scan derived from the old name: a title the person
+            // chose, or one set by anything else, is never overwritten. The
+            // same rule runs backwards on Undo, so it restores the old title.
+            let (old_title, _) =
+                crate::file_name_titles(Path::new(OsStr::from_bytes(&from.absolute)));
+            let (new_title, new_search) =
+                crate::file_name_titles(Path::new(OsStr::from_bytes(&to.absolute)));
+            if old_title != new_title {
+                self.connection.execute("UPDATE archives SET display_name=?1,normalized_name=?2 WHERE id=?3 AND display_name=?4",params![new_title,new_search,b.archive,old_title]).map_err(|e|e.to_string())?;
+                if b.fingerprint {
+                    self.connection.execute("UPDATE scan_fingerprints SET display_name=?1,normalized_name=?2 WHERE source_folder_id=?3 AND relative_path=?4 AND display_name=?5",params![new_title,new_search,to.folder,to.relative,old_title]).map_err(|e|e.to_string())?;
+                }
+            }
             if let Some(exchange) = &self.leftover {
                 leftover::take_place(&self.connection, exchange, to, from)?;
             }

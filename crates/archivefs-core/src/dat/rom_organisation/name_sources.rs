@@ -1,0 +1,393 @@
+//! Candidate-name sources for renaming. A new file name can come from several
+//! places, and a verified catalogue name is only one of them: a name the
+//! person typed, a find-and-replace on the current name, a template, or a
+//! clean-up of the current name. None of the others needs a verified
+//! catalogue identity or a master ROM root. A later source (names derived
+//! from metadata or filename analysis) is one more [`NameSource`] variant.
+//!
+//! A source only proposes a name (the file stem; the file's own extension
+//! always stays). Applying it is the one-game rename's preview, journal and
+//! Undo ([`super::game_rename`]), so every safety refusal stays in one place.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Where a proposed file name comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameSource {
+    /// Exactly this name, typed by the person.
+    Typed(String),
+    /// Replace `find` with `replace` in the current file stem.
+    FindReplace {
+        find: String,
+        replace: String,
+        case_sensitive: bool,
+    },
+    /// A template over the current name: `{name}` (current stem), `{title}`
+    /// (the library title), `{platform}`, `{n}` (1, 2, 3 ... in the order the
+    /// games are listed, or `{n:3}` zero-padded to 3 digits).
+    Template(String),
+    /// Tidy the current name: underscores to spaces, runs of spaces
+    /// collapsed, trimmed.
+    Cleanup,
+    /// The names the saved, verified catalogue check gives the game, one
+    /// candidate per catalogue (see [`catalogue_candidates`]).
+    Catalogue,
+}
+
+/// What the person's game looks like to a source.
+#[derive(Debug, Clone)]
+pub struct NameInput<'a> {
+    pub path: &'a Path,
+    /// The library title (never the file name).
+    pub title: &'a str,
+    pub platform: &'a str,
+    /// 1-based position in the list being renamed.
+    pub position: usize,
+}
+
+/// One proposed name and where it came from, shown beside the old name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateName {
+    /// The new file stem.
+    pub stem: String,
+    pub label: String,
+}
+
+impl NameSource {
+    /// The proposed stem for one game, or `None` when this source has no
+    /// change to offer for it (the name stays). `Err` says in plain words why
+    /// the result cannot be used.
+    pub fn propose(&self, input: &NameInput<'_>) -> Result<Option<CandidateName>, String> {
+        let stem = input
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .ok_or("This game has no file name.")?;
+        let (new, label) = match self {
+            Self::Typed(text) => (text.clone(), "typed name"),
+            Self::FindReplace {
+                find,
+                replace,
+                case_sensitive,
+            } => {
+                if find.is_empty() {
+                    return Err("Type the text to find.".into());
+                }
+                (
+                    replace_in(&stem, find, replace, *case_sensitive),
+                    "find and replace",
+                )
+            }
+            Self::Template(template) => (expand(template, &stem, input)?, "template"),
+            Self::Cleanup => (tidy(&stem), "tidied name"),
+            Self::Catalogue => return Ok(None),
+        };
+        let new = new.trim().to_owned();
+        if new == stem {
+            return Ok(None);
+        }
+        check_stem(&new)?;
+        Ok(Some(CandidateName {
+            stem: new,
+            label: label.into(),
+        }))
+    }
+}
+
+/// A stem is usable as a file name.
+fn check_stem(stem: &str) -> Result<(), String> {
+    if stem.is_empty() {
+        return Err("The new name would be empty.".into());
+    }
+    if stem.contains(['/', '\\']) || stem.chars().any(char::is_control) {
+        return Err("A file name cannot contain / or \\ or control characters.".into());
+    }
+    if stem.starts_with('.') {
+        return Err("A file name cannot start with a dot.".into());
+    }
+    Ok(())
+}
+
+fn replace_in(text: &str, find: &str, replace: &str, case_sensitive: bool) -> String {
+    if case_sensitive {
+        return text.replace(find, replace);
+    }
+    let lower = text.to_lowercase();
+    let needle = find.to_lowercase();
+    // Lower-casing can change byte lengths; only trust positions when it did not.
+    if lower.len() != text.len() || needle.len() != find.len() {
+        return text.replace(find, replace);
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(hit) = lower[at..].find(&needle) {
+        out.push_str(&text[at..at + hit]);
+        out.push_str(replace);
+        at += hit + needle.len();
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn tidy(stem: &str) -> String {
+    stem.replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn expand(template: &str, stem: &str, input: &NameInput<'_>) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let close = after
+            .find('}')
+            .ok_or("The template has a { without a closing }.")?;
+        let field = &after[..close];
+        match field {
+            "name" => out.push_str(stem),
+            "title" => out.push_str(input.title),
+            "platform" => out.push_str(input.platform),
+            "n" => out.push_str(&input.position.to_string()),
+            _ => match field
+                .strip_prefix("n:")
+                .and_then(|w| w.parse::<usize>().ok())
+            {
+                Some(width) if width <= 9 => out.push_str(&format!("{:0width$}", input.position)),
+                _ => {
+                    return Err(format!(
+                        "The template field {{{field}}} is not known. Use {{name}}, {{title}}, {{platform}} or {{n}}."
+                    ));
+                }
+            },
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Catalogue candidates for one game from the one shared freshness rule
+/// ([`crate::dat::current_dat_identity::current_dat_identities`]): only rows
+/// whose file is unchanged, whose catalogue is still configured and whose
+/// summary is fresh and a verified single match. Several catalogues give
+/// several candidates, each labelled with its catalogue, never picked
+/// silently. No such row means no candidate: every other source still works.
+pub fn catalogue_candidates(
+    database: &crate::Database,
+    archive_id: i64,
+    path: &Path,
+    configured: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+) -> Vec<CandidateName> {
+    use crate::dat::current_dat_identity::current_dat_identities;
+    use crate::dat::library_identity_summary::DatProvenanceFreshness;
+    let Ok(rows) = current_dat_identities(database, archive_id, path, configured) else {
+        return Vec::new();
+    };
+    let mut out: Vec<CandidateName> = Vec::new();
+    for row in rows {
+        let fresh = row.summary.as_ref().is_some_and(|summary| {
+            summary.is_verified() && summary.provenance_freshness == DatProvenanceFreshness::Current
+        });
+        if row.file_state != crate::dat::library_identity_summary::DiscFileState::Unchanged
+            || !row.source_configured
+            || !fresh
+        {
+            continue;
+        }
+        let Some(name) = row.persisted.canonical.canonical_dat_name.clone() else {
+            continue;
+        };
+        if check_stem(&name).is_err() {
+            continue;
+        }
+        let candidate = CandidateName {
+            stem: name,
+            label: format!("catalogue {}", row.persisted.source.source_name),
+        };
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+/// One game's row in a rename by rule: what it is now, what the rule would
+/// make it, and the reviewed one-game rename (or why there is none).
+#[derive(Debug, Clone)]
+pub struct RuleRow {
+    pub source: std::path::PathBuf,
+    pub title: String,
+    pub current: String,
+    /// `None` when the rule leaves the name alone.
+    pub proposed: Option<CandidateName>,
+    /// The reviewed rename, or the plain-words reason it cannot be done.
+    pub preview: Result<super::game_rename::GameRenamePreview, String>,
+}
+
+/// A game offered to a rule.
+#[derive(Debug, Clone)]
+pub struct RuleGame {
+    pub path: std::path::PathBuf,
+    pub title: String,
+    pub platform: String,
+}
+
+/// Previews `source` for every game, read-only. Each row is the one-game
+/// rename's own preview, so it refuses exactly what the one-game rename
+/// refuses (saves that cannot be told apart, a name already taken, a disc
+/// list naming the file, an arcade set); two games that would get the same
+/// name are refused here too, the second one.
+pub fn preview_by_rule(
+    database: &crate::Database,
+    games: &[RuleGame],
+    source: &NameSource,
+    generation: u64,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+) -> Vec<RuleRow> {
+    let mut taken: std::collections::HashSet<std::path::PathBuf> = Default::default();
+    let mut rows = Vec::with_capacity(games.len());
+    for (index, game) in games.iter().enumerate() {
+        let current = game
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let proposed = source.propose(&NameInput {
+            path: &game.path,
+            title: &game.title,
+            platform: &game.platform,
+            position: index + 1,
+        });
+        let (proposed, preview) = match proposed {
+            Err(reason) => (None, Err(reason)),
+            Ok(None) => (None, Err("The name stays as it is.".into())),
+            Ok(Some(candidate)) => {
+                let preview = super::game_rename::preview_game_rename(
+                    database,
+                    &game.path,
+                    &candidate.stem,
+                    generation,
+                    save_locations,
+                )
+                .and_then(|preview| {
+                    if taken.insert(preview.destination.clone()) {
+                        Ok(preview)
+                    } else {
+                        Err(format!(
+                            "Another game in this list would also be named {}. Nothing was changed.",
+                            preview.new_file_name
+                        ))
+                    }
+                });
+                (Some(candidate), preview)
+            }
+        };
+        rows.push(RuleRow {
+            source: game.path.clone(),
+            title: game.title.clone(),
+            current,
+            proposed,
+            preview,
+        });
+    }
+    rows
+}
+
+/// Applies the reviewed rows, each as its own journalled one-game rename (its
+/// saves go with it, and each has its own Undo in History). A row that
+/// cannot be applied is reported and the others still run. Returns each
+/// game's source path with its outcome.
+pub fn apply_by_rule(
+    rows: &[RuleRow],
+    database: &crate::Database,
+    journal_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+) -> Vec<(std::path::PathBuf, Result<String, String>)> {
+    rows.iter()
+        .filter_map(|row| {
+            let preview = row.preview.as_ref().ok()?;
+            let result = super::game_rename::apply_game_rename(
+                preview,
+                database,
+                journal_dir,
+                cancel,
+                save_locations,
+            )
+            .map(|outcome| outcome.transaction.transaction_id.clone());
+            Some((row.source.clone(), result))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input<'a>(path: &'a Path, position: usize) -> NameInput<'a> {
+        NameInput {
+            path,
+            title: "My Title",
+            platform: "SNES",
+            position,
+        }
+    }
+
+    fn stem(source: &NameSource, file: &str, position: usize) -> Option<String> {
+        source
+            .propose(&input(Path::new(file), position))
+            .unwrap()
+            .map(|c| c.stem)
+    }
+
+    #[test]
+    fn find_and_replace_needs_no_catalogue_and_ignores_case_when_asked() {
+        let find = |case_sensitive| NameSource::FindReplace {
+            find: "final v2".into(),
+            replace: "".into(),
+            case_sensitive,
+        };
+        assert_eq!(
+            stem(&find(false), "/g/zelda_FINAL V2.sfc", 1).as_deref(),
+            Some("zelda_")
+        );
+        assert_eq!(stem(&find(true), "/g/zelda_FINAL V2.sfc", 1), None);
+        assert!(
+            NameSource::FindReplace {
+                find: "".into(),
+                replace: "x".into(),
+                case_sensitive: false
+            }
+            .propose(&input(Path::new("/g/a.sfc"), 1))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn templates_cleanup_and_typed_names() {
+        let t = NameSource::Template("{n:3} - {title} [{platform}]".into());
+        assert_eq!(
+            stem(&t, "/g/a.sfc", 7).as_deref(),
+            Some("007 - My Title [SNES]")
+        );
+        assert!(
+            NameSource::Template("{bogus}".into())
+                .propose(&input(Path::new("/g/a.sfc"), 1))
+                .is_err()
+        );
+        assert_eq!(
+            stem(&NameSource::Cleanup, "/g/zelda__link_past.sfc", 1).as_deref(),
+            Some("zelda link past")
+        );
+        assert_eq!(stem(&NameSource::Cleanup, "/g/Clean Name.sfc", 1), None);
+        assert!(
+            NameSource::Typed("a/b".into())
+                .propose(&input(Path::new("/g/a.sfc"), 1))
+                .is_err()
+        );
+    }
+}

@@ -115,6 +115,74 @@ fn rename_applies_rebinds_the_same_game_and_undoes() {
     assert_eq!(lib.id_at(&lib.game), Some(lib.id));
 }
 
+fn titles_of(lib: &Lib) -> (String, String) {
+    rusqlite::Connection::open(lib.temp.path().join("library.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT display_name, normalized_name FROM archives WHERE id=?1",
+            [lib.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+fn set_title(lib: &Lib, title: &str) {
+    rusqlite::Connection::open(lib.temp.path().join("library.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE archives SET display_name=?1 WHERE id=?2",
+            rusqlite::params![title, lib.id],
+        )
+        .unwrap();
+}
+
+#[test]
+fn the_shown_title_follows_a_rename_of_its_file_and_undo_restores_it() {
+    let lib = Lib::new("zelda_link_past_FINAL v2.nes", Some("nes"));
+    assert_eq!(titles_of(&lib).0, "zelda_link_past_FINAL v2");
+    let preview = preview_game_rename(
+        &lib.db,
+        &lib.game,
+        "The Legend of Zelda - A Link to the Past (USA)",
+        1,
+        &none(),
+    )
+    .unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let (title, search) = titles_of(&lib);
+    assert_eq!(title, "The Legend of Zelda - A Link to the Past (USA)");
+    assert!(search.starts_with("the_legend_of_zelda"), "{search}");
+    let mut transaction = outcome.transaction;
+    rollback_organisation_transaction(
+        &mut transaction,
+        &lib.journal(),
+        &no_cancel(),
+        &preview.source_root,
+    )
+    .unwrap();
+    assert_eq!(titles_of(&lib).0, "zelda_link_past_FINAL v2");
+}
+
+#[test]
+fn a_title_the_person_chose_is_not_overwritten_by_a_rename() {
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    set_title(&lib, "My Favourite Game");
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    assert_eq!(titles_of(&lib).0, "My Favourite Game");
+    let mut transaction = outcome.transaction;
+    rollback_organisation_transaction(
+        &mut transaction,
+        &lib.journal(),
+        &no_cancel(),
+        &preview.source_root,
+    )
+    .unwrap();
+    assert_eq!(titles_of(&lib).0, "My Favourite Game");
+}
+
 #[test]
 fn existing_destination_is_refused_at_preview_and_at_apply() {
     let lib = Lib::new("Old.nes", Some("nes"));
@@ -1358,5 +1426,72 @@ fn playlist_changes_are_recorded_for_history_and_never_touch_the_journal() {
             .iter()
             .all(|name| !name.to_string_lossy().contains("playlist")),
         "nothing playlist-related is written into the journal folder: {journal_before:?} -> {journal_names:?}"
+    );
+}
+
+fn add_game(lib: &mut Lib, file: &str) -> PathBuf {
+    let path = lib.root.join("nes").join(file);
+    std::fs::write(&path, b"NES\x1a synthetic rom two").unwrap();
+    let folder = lib.db.list_source_folders().unwrap()[0].id;
+    let archive = crate::Archive::from_path_in_root(&path, &lib.root).unwrap();
+    let id = lib
+        .db
+        .upsert_archive(folder, &lib.root, &archive)
+        .unwrap()
+        .archive_id;
+    lib.db.set_manual_platform(id, "nes").unwrap();
+    path
+}
+
+/// Find-and-replace and templates rename games that have no verified
+/// catalogue identity at all, with saves, titles and Undo as for one game.
+#[test]
+fn rename_by_rule_works_without_a_catalogue_identity_and_undoes() {
+    use super::name_sources::{NameSource, RuleGame, apply_by_rule, preview_by_rule};
+    let mut lib = Lib::new("game_one_FINAL.nes", Some("nes"));
+    let second = add_game(&mut lib, "game_two_FINAL.nes");
+    let games: Vec<RuleGame> = [lib.game.clone(), second.clone()]
+        .into_iter()
+        .map(|path| RuleGame {
+            title: path.file_stem().unwrap().to_string_lossy().into_owned(),
+            path,
+            platform: "NES".into(),
+        })
+        .collect();
+    let rule = NameSource::FindReplace {
+        find: "_FINAL".into(),
+        replace: "".into(),
+        case_sensitive: false,
+    };
+    let rows = preview_by_rule(&lib.db, &games, &rule, 1, &none());
+    assert!(rows.iter().all(|row| row.preview.is_ok()), "{rows:?}");
+    assert!(lib.game.exists(), "a preview changes nothing");
+    let done = apply_by_rule(&rows, &lib.db, &lib.journal(), &no_cancel(), &none());
+    assert!(done.iter().all(|(_, result)| result.is_ok()), "{done:?}");
+    assert!(lib.root.join("nes").join("game_one.nes").exists());
+    assert!(lib.root.join("nes").join("game_two.nes").exists());
+    assert_eq!(titles_of(&lib).0, "game_one", "the title follows the file");
+
+    // Two games that would get one name: the second is refused.
+    let same = NameSource::Typed("Same".into());
+    let games: Vec<RuleGame> = [
+        lib.root.join("nes").join("game_one.nes"),
+        lib.root.join("nes").join("game_two.nes"),
+    ]
+    .into_iter()
+    .map(|path| RuleGame {
+        title: "t".into(),
+        path,
+        platform: "NES".into(),
+    })
+    .collect();
+    let rows = preview_by_rule(&lib.db, &games, &same, 2, &none());
+    assert!(rows[0].preview.is_ok());
+    assert!(
+        rows[1]
+            .preview
+            .as_ref()
+            .unwrap_err()
+            .contains("also be named")
     );
 }

@@ -664,7 +664,7 @@ pub(crate) fn find_retroarch_saves_with(
 /// a library file, or when a new save name is already taken. A longer name
 /// that only starts the same way (`Super Mario Bros. 3` beside
 /// `Super Mario Bros`) is a different game and does not refuse.
-fn plan_save_renames(
+pub(crate) fn plan_save_renames(
     database: &crate::Database,
     source: &Path,
     new_file_name: &str,
@@ -769,7 +769,10 @@ fn file_name_of(path: &Path) -> String {
 /// The journal entry renaming one save with its game. It has no library row
 /// and no catalogue binding: the executor renames the file (no-clobber,
 /// identity re-checked) and Undo renames it back.
-fn save_entry(game: &Path, save: &SaveRename) -> crate::dat::rename_apply::model::TransactionEntry {
+pub(crate) fn save_entry(
+    game: &Path,
+    save: &SaveRename,
+) -> crate::dat::rename_apply::model::TransactionEntry {
     use crate::dat::rename_apply::model::{EntryState, TransactionEntry, TransactionOperation};
     TransactionEntry {
         source_path: save.source.clone(),
