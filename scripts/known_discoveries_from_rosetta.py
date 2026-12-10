@@ -262,7 +262,33 @@ PUBLISHED_TIERS = {
     "not_reproduced": "lead",
     "blocked": "lead",
 }
-TEXT_FORMATS = {"button_sequence", "password", "text", "menu_path", "keyboard"}
+TEXT_FORMATS = {"button_sequence", "password", "text", "menu_path", "keyboard", "ini_setting"}
+
+
+MYSTERY_KEYS = ("what_we_know", "attempted", "revision", "next_leads", "solved_by", "contributions")
+
+
+def clean_text(value):
+    """A string or a short list of strings, size-capped; anything else is dropped."""
+    if isinstance(value, str):
+        return value[:2000]
+    if isinstance(value, list):
+        return [v[:2000] for v in value if isinstance(v, str)][:16]
+    return None
+
+
+def clean_mystery(block):
+    if not isinstance(block, dict):
+        return None
+    out = {k: clean_text(block.get(k)) for k in MYSTERY_KEYS}
+    out = {k: v for k, v in out.items() if v not in (None, "", [])}
+    return out or {"what_we_know": ""}
+
+
+def clean_provenance(block):
+    if not isinstance(block, dict) or not isinstance(block.get("class"), str):
+        return None
+    return {"class": block["class"][:40], "reuse": clean_text(block.get("reuse")) or []}
 
 
 def from_published(path):
@@ -296,7 +322,11 @@ def from_published(path):
                          status=e.get("status") if tier == "verified" else None,
                          evidence=[n for n in (e.get("evidence") or []) if isinstance(n, str)],
                          loading=e.get("loading"), exploration=e.get("exploration"),
-                         launch=e.get("launch") if isinstance(e.get("launch"), dict) else None))
+                         launch=e.get("launch") if isinstance(e.get("launch"), dict) else None,
+                         rank=e.get("rank") if isinstance(e.get("rank"), (int, float)) else None,
+                         compat_issue=clean_text(e.get("compat_issue")) if isinstance(e.get("compat_issue"), str) else None,
+                         mystery=clean_mystery(e.get("mystery")) if "mystery" in e else None,
+                         provenance=clean_provenance(e.get("provenance"))))
     return out
 
 

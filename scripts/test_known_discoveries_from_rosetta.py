@@ -54,7 +54,11 @@ PUBLISHED = {"version": 1, "entries": [
      "loading": "retroarch", "exploration": "verified",
      "launch": {"core": "parallel_n64_libretro", "rom_sha1": "3837f44cda784b466c9a2d99df70d77c322b97a0",
                 "verified_with": "RetroArch 1.22.2", "core_options": {"k": "v"}, "steps": [], "needs": []}},
-    {"system": "Nintendo - Nintendo 64", "game": "Armorines", "title": "x", "status": "not_reproduced"}]}
+    {"system": "Nintendo - Nintendo 64", "game": "Armorines", "title": "x", "status": "not_reproduced",
+     "mystery": {"what_we_know": "a menu", "next_leads": ["find the DMA"], "solved_by": None, "contributions": [], "junk": "x"},
+     "provenance": {"class": "rosetta_finding", "reuse": "ours"}},
+    {"system": "Nintendo - Nintendo 64", "game": "Excitebike 64", "title": "debug", "status": "verified_in_emulator",
+     "compat_issue": "black screen in RetroArch"}]}
 
 
 class Convert(unittest.TestCase):
@@ -99,6 +103,10 @@ class Convert(unittest.TestCase):
         self.assertEqual(pm["tested"], "RetroArch 1.22.2")
         self.assertFalse(pm["enabled_by_default"])
         self.assertEqual(by(game="Armorines")[0]["tier"], "lead")
+        mystery = by(game="Armorines")[0]["mystery"]
+        self.assertEqual(mystery, {"what_we_know": "a menu", "next_leads": ["find the DMA"]})  # only known keys, empties dropped
+        self.assertEqual(by(game="Armorines")[0]["provenance"], {"class": "rosetta_finding", "reuse": "ours"})
+        self.assertEqual(by(game="Excitebike 64")[0]["compat_issue"], "black screen in RetroArch")
         tiers = {e["game"]: e["tier"] for e in by(kind="note")}
         self.assertEqual(tiers["Parked Game"], "lead")
         self.assertEqual(tiers["Test Game"], "research_note")
