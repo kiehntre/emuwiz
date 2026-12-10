@@ -77,7 +77,7 @@ impl App {
         );
         let ctx = ui.ctx().clone();
         self.rosetta.drain(&ctx);
-        if let Err(message) = &self.rosetta.bridge {
+        if let Err(message) = self.rosetta.bridge.clone() {
             kit::card_frame(ui, |ui| {
                 wrapped(
                     ui,
