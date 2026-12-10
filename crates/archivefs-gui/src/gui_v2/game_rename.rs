@@ -7,8 +7,8 @@
 
 use archivefs_core::dat::reaudit::{GameRecheck, ReauditCatalogues, recheck_game};
 use archivefs_core::dat::rom_organisation::game_rename::{
-    GameRenamePreview, RetroArchSaveLocations, apply_game_rename, preview_game_rename,
-    refuse_if_unfinished_rename,
+    ApprovalSurface, GameRenamePreview, RetroArchSaveLocations, apply_game_rename, approve_preview,
+    preview_game_rename, refuse_if_unfinished_rename,
 };
 use eframe::egui::{self, RichText};
 
@@ -22,6 +22,8 @@ pub(super) struct State {
     /// Set when the card opens: the next frame scrolls it into view.
     scroll_pending: bool,
     typed: String,
+    /// Also rename the game's own folder (only when it holds just this game).
+    with_folder: bool,
     preview: Option<Result<GameRenamePreview, String>>,
     outcome: Option<Result<String, String>>,
     generation: u64,
@@ -279,7 +281,17 @@ impl State {
                     .saves
                     .clone()
                     .unwrap_or_else(RetroArchSaveLocations::discover);
-                preview_game_rename(&database, source, &self.typed, self.generation, &saves)
+                if self.with_folder {
+                    preview_game_folder_rename(
+                        &database,
+                        source,
+                        &self.typed,
+                        self.generation,
+                        &saves,
+                    )
+                } else {
+                    preview_game_rename(&database, source, &self.typed, self.generation, &saves)
+                }
             })
             .and_then(|preview| {
                 // An unfinished earlier rename of this game shows now, with
@@ -332,8 +344,12 @@ impl State {
                 .saves
                 .clone()
                 .unwrap_or_else(RetroArchSaveLocations::discover);
+            // The person pressed Apply on what the card showed: the approval is
+            // for exactly this preview.
+            let approval = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
             apply_game_rename(
                 &preview,
+                &approval,
                 &database,
                 &journal,
                 &std::sync::atomic::AtomicBool::new(false),
@@ -510,6 +526,15 @@ impl App {
                     ))
                     .color(theme::muted(ui)),
                 );
+            }
+            if ui
+                .checkbox(
+                    &mut self.game_rename.with_folder,
+                    "Also rename its folder (only when the folder holds just this game)",
+                )
+                .changed()
+            {
+                self.game_rename.preview = None;
             }
             let mut renamed = false;
             ui.horizontal(|ui| {

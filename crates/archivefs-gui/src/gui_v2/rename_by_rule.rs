@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    NameSource, RuleGame, RuleRow, apply_by_rule, preview_by_rule,
+    NameSource, RuleGame, RuleRow, apply_by_rule, preview_by_rule, rule_previews,
 };
 use eframe::egui;
 
@@ -47,6 +47,8 @@ pub(super) struct RuleState {
     /// file name when it was made from it). A title the person set is never
     /// overwritten either way.
     pub keep_title: bool,
+    /// Also rename each game's own folder when it holds only that game.
+    pub with_folder: bool,
     previewing: Option<Receiver<Vec<RuleRow>>>,
     applying: Option<Receiver<Vec<AppliedRow>>>,
     pub message: Option<String>,
@@ -110,6 +112,7 @@ impl RuleState {
         };
         let source = self.source();
         let overrides = self.overrides.clone();
+        let with_folder = self.with_folder;
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let rows = match archivefs_core::Database::open_read_only(&database) {
@@ -122,7 +125,16 @@ impl RuleState {
                             .map(|loaded| loaded.configured())
                             .unwrap_or_default()
                     };
-                    preview_by_rule(&db, &games, &source, &overrides, &catalogues, 1, &saves)
+                    preview_by_rule(
+                        &db,
+                        &games,
+                        &source,
+                        &overrides,
+                        &catalogues,
+                        1,
+                        &saves,
+                        with_folder,
+                    )
                 }
                 Err(error) => games
                     .iter()
@@ -154,15 +166,29 @@ impl RuleState {
         let keep_title = self.keep_title;
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            use archivefs_core::dat::rom_organisation::game_rename::{
+                ApprovalSurface, approve_preview,
+            };
             let done = match archivefs_core::Database::open_existing(&database) {
-                Ok(db) => apply_by_rule(
-                    &rows,
-                    &db,
-                    &journal,
-                    &std::sync::atomic::AtomicBool::new(false),
-                    &saves,
-                    keep_title,
-                ),
+                Ok(db) => {
+                    // The person pressed Apply on the preview shown: the
+                    // approval is for exactly those previews, one transaction.
+                    let previews = rule_previews(&rows, keep_title);
+                    let refs: Vec<_> = previews.iter().collect();
+                    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+                    let result = apply_by_rule(
+                        &previews,
+                        &approval,
+                        &db,
+                        &journal,
+                        &std::sync::atomic::AtomicBool::new(false),
+                        &saves,
+                    );
+                    previews
+                        .iter()
+                        .map(|preview| (preview.source.clone(), result.clone()))
+                        .collect()
+                }
                 Err(error) => vec![(
                     std::path::PathBuf::new(),
                     Err(format!("Could not open the library: {error}")),

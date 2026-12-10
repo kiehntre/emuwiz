@@ -289,6 +289,7 @@ pub fn preview_by_rule(
     catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
     generation: u64,
     save_locations: &super::game_rename::RetroArchSaveLocations,
+    with_folder: bool,
 ) -> Vec<RuleRow> {
     let mut taken: std::collections::HashSet<std::path::PathBuf> = Default::default();
     let mut rows = Vec::with_capacity(games.len());
@@ -317,13 +318,37 @@ pub fn preview_by_rule(
             Err(reason) => (None, Err(reason)),
             Ok(None) => (None, Err("The name stays as it is.".into())),
             Ok(Some(candidate)) => {
-                let preview = super::game_rename::preview_game_rename(
-                    database,
-                    &game.path,
-                    &candidate.stem,
-                    generation,
-                    save_locations,
-                )
+                let file_only = || {
+                    super::game_rename::preview_game_rename(
+                        database,
+                        &game.path,
+                        &candidate.stem,
+                        generation,
+                        save_locations,
+                    )
+                };
+                // With "also rename the folder": a game that has a folder of
+                // its own to itself moves with it; any other keeps its folder,
+                // and the preview says why in words.
+                let preview = if with_folder {
+                    match super::game_rename::preview_game_folder_rename(
+                        database,
+                        &game.path,
+                        &candidate.stem,
+                        generation,
+                        save_locations,
+                    ) {
+                        Ok(preview) => Ok(preview),
+                        Err(reason) => file_only().map(|mut preview| {
+                            preview
+                                .notes
+                                .push(format!("Its folder is kept as it is: {reason}"));
+                            preview
+                        }),
+                    }
+                } else {
+                    file_only()
+                }
                 .and_then(|preview| {
                     if taken.insert(preview.destination.clone()) {
                         Ok(preview)
@@ -349,53 +374,48 @@ pub fn preview_by_rule(
     rows
 }
 
-/// Applies the reviewed rows as ONE journalled transaction with ONE Undo in
-/// History: every game and all its saves are renamed together or not at all.
-/// Rows whose preview was refused are left out. Games in different library
-/// folders make one transaction per folder.
-pub fn apply_by_rule(
+/// The previews a rule's reviewed rows would apply, with the person's
+/// library-title choice already in them. This is what the person is shown,
+/// what an approval is minted for ([`super::game_rename::approve_preview`]),
+/// and what [`apply_by_rule`] applies. Rows whose preview was refused are
+/// left out.
+pub fn rule_previews(
     rows: &[RuleRow],
+    keep_library_title: bool,
+) -> Vec<super::game_rename::GameRenamePreview> {
+    rows.iter()
+        .filter_map(|row| row.preview.as_ref().ok().cloned())
+        .map(|mut preview| {
+            if keep_library_title {
+                preview.keep_library_title();
+            }
+            preview
+        })
+        .collect()
+}
+
+/// Applies the approved previews as ONE journalled transaction with ONE Undo
+/// in History: every game and all its saves are renamed together or not at
+/// all. Returns the History transaction id. The approval must be for exactly
+/// these previews (see [`rule_previews`]); they must share one library folder.
+pub fn apply_by_rule(
+    previews: &[super::game_rename::GameRenamePreview],
+    approval: &super::game_rename::RenameApproval,
     database: &crate::Database,
     journal_dir: &Path,
     cancel: &std::sync::atomic::AtomicBool,
     save_locations: &super::game_rename::RetroArchSaveLocations,
-    keep_library_title: bool,
-) -> Vec<(std::path::PathBuf, Result<String, String>)> {
-    let mut by_root: std::collections::BTreeMap<std::path::PathBuf, Vec<&RuleRow>> =
-        Default::default();
-    for row in rows.iter().filter(|row| row.preview.is_ok()) {
-        if let Ok(preview) = &row.preview {
-            by_root
-                .entry(preview.source_root.clone())
-                .or_default()
-                .push(row);
-        }
-    }
-    let mut out = Vec::new();
-    for group in by_root.values() {
-        let mut owned: Vec<super::game_rename::GameRenamePreview> = group
-            .iter()
-            .filter_map(|row| row.preview.as_ref().ok().cloned())
-            .collect();
-        if keep_library_title {
-            owned
-                .iter_mut()
-                .for_each(|preview| preview.keep_library_title());
-        }
-        let previews: Vec<&super::game_rename::GameRenamePreview> = owned.iter().collect();
-        let result = super::game_rename::apply_game_rename_batch(
-            &previews,
-            database,
-            journal_dir,
-            cancel,
-            save_locations,
-        )
-        .map(|outcome| outcome.transaction.transaction_id);
-        for row in group {
-            out.push((row.source.clone(), result.clone()));
-        }
-    }
-    out
+) -> Result<String, String> {
+    let refs: Vec<&super::game_rename::GameRenamePreview> = previews.iter().collect();
+    super::game_rename::apply_game_rename_batch(
+        &refs,
+        approval,
+        database,
+        journal_dir,
+        cancel,
+        save_locations,
+    )
+    .map(|outcome| outcome.transaction.transaction_id)
 }
 
 #[cfg(test)]

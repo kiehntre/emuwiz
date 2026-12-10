@@ -56,6 +56,16 @@ pub struct GameRenamePreview {
     pub save_locations: RetroArchSaveLocations,
     /// RetroArch saves and save states renamed with the game.
     pub saves: Vec<SaveRename>,
+    /// Set when the game's own folder is renamed with it.
+    pub folder: Option<FolderRename>,
+}
+
+/// A game's own folder renamed together with the game: the folder holds
+/// nothing else, so it moves with the file and the empty old folder goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderRename {
+    pub old_dir: PathBuf,
+    pub new_dir: PathBuf,
 }
 
 impl GameRenamePreview {
@@ -69,6 +79,186 @@ impl GameRenamePreview {
             }
         }
     }
+}
+
+/// Where the person gave the go-ahead for a rename. Recorded in the
+/// journal, so History says who or what approved it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalSurface {
+    /// The Apply button on the Rename page.
+    RenamePageButton,
+    /// The person's explicit confirmation inside Mr Wizzy's conversation.
+    AssistantConversation,
+}
+
+impl ApprovalSurface {
+    fn key(self) -> &'static str {
+        match self {
+            Self::RenamePageButton => "rename_page",
+            Self::AssistantConversation => "assistant_chat",
+        }
+    }
+
+    /// The words History uses.
+    pub fn plain(self) -> &'static str {
+        match self {
+            Self::RenamePageButton => "approved on the Rename page",
+            Self::AssistantConversation => "approved in Mr Wizzy's chat",
+        }
+    }
+}
+
+/// Journal marker on every renamed game: which surface approved it.
+pub const APPROVAL_SURFACE_KEY: &str = "emuwiz_rename_approved_by_v1";
+
+/// How long an approval stays good. A preview older than this is built again.
+const APPROVAL_LIFETIME: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// The person's go-ahead for ONE exact preview. It is created only by
+/// [`approve_preview`], by the layer that showed the person that preview and
+/// saw them confirm (the Rename page button, or the assistant's conversation
+/// UI), never by a language model. Not `Clone`; every apply consumes it.
+#[derive(Debug)]
+pub struct RenameApproval {
+    fingerprint: String,
+    surface: ApprovalSurface,
+    nonce: u64,
+    minted: std::time::Instant,
+}
+
+static USED_APPROVALS: std::sync::Mutex<BTreeSet<u64>> = std::sync::Mutex::new(BTreeSet::new());
+
+impl RenameApproval {
+    pub fn surface(&self) -> ApprovalSurface {
+        self.surface
+    }
+}
+
+/// Hash of everything the person approved: every old to new name, the folder
+/// change, each file's identity, each save, and the library-title choice
+/// (carried in the catalogue binding).
+fn preview_fingerprint(previews: &[&GameRenamePreview]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut lines: Vec<String> = previews
+        .iter()
+        .map(|preview| {
+            let identity = preview
+                .plan
+                .entries
+                .iter()
+                .map(|entry| {
+                    serde_json::json!([
+                        &entry.source_identity,
+                        &entry.catalogue_binding,
+                        entry.destination_path,
+                    ])
+                    .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("|");
+            let saves = preview
+                .saves
+                .iter()
+                .map(|save| {
+                    format!(
+                        "{}>{}#{}",
+                        save.source.display(),
+                        save.destination.display(),
+                        serde_json::to_string(&save.identity).unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let folder = preview
+                .folder
+                .as_ref()
+                .map(|folder| format!("{}>{}", folder.old_dir.display(), folder.new_dir.display()))
+                .unwrap_or_default();
+            format!(
+                "{}>{}|{}|{}|{}|{}|g{}",
+                preview.source.display(),
+                preview.destination.display(),
+                preview.new_file_name,
+                folder,
+                saves,
+                identity,
+                preview.plan.generation
+            )
+        })
+        .collect();
+    lines.sort();
+    let mut hasher = Sha256::new();
+    for line in &lines {
+        hasher.update(line.as_bytes());
+        hasher.update([0u8]);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Mints the approval for exactly these previews. Call it only at the moment
+/// the person confirms what they were shown: the Rename page's button, or the
+/// assistant conversation UI after it showed the exact preview and the
+/// person said yes. The model itself never calls this or an apply function.
+pub fn approve_preview(
+    previews: &[&GameRenamePreview],
+    surface: ApprovalSurface,
+) -> RenameApproval {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    RenameApproval {
+        fingerprint: preview_fingerprint(previews),
+        surface,
+        nonce: clock
+            ^ NEXT
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .rotate_left(48),
+        minted: std::time::Instant::now(),
+    }
+}
+
+/// Checks and consumes `approval` for these previews. Refuses a replayed,
+/// expired or mismatched approval, and one when no History record can be
+/// written (nothing could then be undone).
+fn consume_approval(
+    approval: &RenameApproval,
+    previews: &[&GameRenamePreview],
+    journal_dir: &Path,
+) -> Result<(), String> {
+    if approval.minted.elapsed() > APPROVAL_LIFETIME {
+        return Err(
+            "The approval has expired. Preview again and approve again. Nothing was changed."
+                .into(),
+        );
+    }
+    if approval.fingerprint != preview_fingerprint(previews) {
+        return Err("This approval is for a different preview. Preview again and approve what you see. Nothing was changed.".into());
+    }
+    // Undo needs a History record: it must be writable before anything moves.
+    std::fs::create_dir_all(journal_dir)
+        .and_then(|()| {
+            let probe = journal_dir.join(format!(".approval-probe-{}", approval.nonce));
+            std::fs::write(&probe, b"")?;
+            std::fs::remove_file(&probe)
+        })
+        .map_err(|error| {
+            format!("History cannot be written ({error}), so nothing was renamed: it could not be undone.")
+        })?;
+    let mut used = USED_APPROVALS
+        .lock()
+        .map_err(|_| "approval state is unavailable".to_string())?;
+    if !used.insert(approval.nonce) {
+        return Err(
+            "This approval was already used. Preview again and approve again. Nothing was changed."
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// One RetroArch save or save state renamed with its game, in the same
@@ -246,6 +436,30 @@ pub fn preview_game_rename(
     generation: u64,
     save_locations: &RetroArchSaveLocations,
 ) -> Result<GameRenamePreview, String> {
+    preview_game_rename_with(database, source, typed, generation, save_locations, false)
+}
+
+/// [`preview_game_rename`] that also renames the game's own folder (named
+/// like the new file, without its extension). Refused in words unless the
+/// folder holds only this game.
+pub fn preview_game_folder_rename(
+    database: &crate::Database,
+    source: &Path,
+    typed: &str,
+    generation: u64,
+    save_locations: &RetroArchSaveLocations,
+) -> Result<GameRenamePreview, String> {
+    preview_game_rename_with(database, source, typed, generation, save_locations, true)
+}
+
+fn preview_game_rename_with(
+    database: &crate::Database,
+    source: &Path,
+    typed: &str,
+    generation: u64,
+    save_locations: &RetroArchSaveLocations,
+    with_folder: bool,
+) -> Result<GameRenamePreview, String> {
     let new_file_name = normalise_new_file_name(source, typed)?;
     let current = source
         .file_name()
@@ -304,14 +518,31 @@ pub fn preview_game_rename(
             "This rename cannot be done: {reason}. Nothing was changed."
         ));
     }
-    let destination = entry.destination_path.clone();
+    let mut destination = entry.destination_path.clone();
     if destination.parent() != source.parent() {
         return Err("A rename must stay in the same folder. Nothing was changed.".into());
     }
+    let folder = if with_folder {
+        let folder = plan_folder_rename(source, &source_root, &new_file_name)?;
+        destination = folder.new_dir.join(&new_file_name);
+        plan.entries[0].destination_path = destination.clone();
+        Some(folder)
+    } else {
+        None
+    };
     prepare_organisation_catalogue(&mut plan, database)?;
     let approved: BTreeSet<String> = [source.to_string_lossy().into_owned()].into();
     let mut notes = vec![
-        format!("The file is renamed in place: {} to {}", current, new_file_name),
+        match &folder {
+            Some(folder) => format!(
+                "The file and its folder are renamed together: {} to {} (folder {} to {}). The empty old folder is removed; Undo puts it back.",
+                current,
+                new_file_name,
+                file_name_of(&folder.old_dir),
+                file_name_of(&folder.new_dir)
+            ),
+            None => format!("The file is renamed in place: {} to {}", current, new_file_name),
+        },
         "The game keeps its EmuWiz library entry: favourites, collections, play history and EmuWiz artwork stay with it.".into(),
         "RetroArch playlists that list the old file name are updated to the new one (not while RetroArch is open; a backup of each is kept), and back again on Undo. ES-DE gamelists and ES-DE artwork follow the same way (not while ES-DE may be open).".into(),
         if saves.is_empty() {
@@ -343,7 +574,84 @@ pub fn preview_game_rename(
         notes,
         save_locations: save_locations.clone(),
         saves,
+        folder,
     })
+}
+
+/// How deep below the library folder a renamed game folder may sit: the
+/// organiser owns (creates, and on Undo removes) folders one or two levels
+/// beneath its root, and no deeper.
+const MAX_FOLDER_DEPTH: usize = 2;
+
+/// Checks that `source`'s folder may be renamed with it, and names the new
+/// folder. Refuses in words when the folder holds anything else.
+fn plan_folder_rename(
+    source: &Path,
+    source_root: &Path,
+    new_file_name: &str,
+) -> Result<FolderRename, String> {
+    let old_dir = source
+        .parent()
+        .ok_or("This game has no folder. Nothing was changed.")?;
+    let relative = old_dir.strip_prefix(source_root).map_err(|_| {
+        "This game's folder is outside its library folder. Nothing was changed.".to_string()
+    })?;
+    let depth = relative.components().count();
+    if depth == 0 {
+        return Err("This game sits directly in the library folder, so there is no folder of its own to rename. Nothing was changed.".into());
+    }
+    if depth > MAX_FOLDER_DEPTH {
+        return Err(
+            "This game's folder is nested too deeply to rename safely. Nothing was changed.".into(),
+        );
+    }
+    let metadata = std::fs::symlink_metadata(old_dir)
+        .map_err(|error| format!("could not read the game's folder: {error}"))?;
+    if !metadata.file_type().is_dir() {
+        return Err(
+            "The game's folder is a link, so it is not renamed. Nothing was changed.".into(),
+        );
+    }
+    let new_name = Path::new(new_file_name)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| crate::dat::rename_apply::preflight::is_safe_basename(stem))
+        .ok_or("That name cannot be used as a folder name. Nothing was changed.")?;
+    let new_dir = old_dir
+        .parent()
+        .ok_or("This game has no folder. Nothing was changed.")?
+        .join(&new_name);
+    if new_dir == old_dir {
+        return Err("The folder already has that name. Nothing was changed.".into());
+    }
+    if std::fs::symlink_metadata(&new_dir).is_ok() {
+        return Err(format!(
+            "A folder named {new_name} already exists, so the folder is not renamed. Nothing was changed."
+        ));
+    }
+    require_folder_holds_only(old_dir, source)?;
+    Ok(FolderRename {
+        old_dir: old_dir.to_path_buf(),
+        new_dir,
+    })
+}
+
+/// The folder holds `source` and nothing else, so renaming it cannot touch
+/// another game or a file nothing here accounts for.
+fn require_folder_holds_only(folder: &Path, source: &Path) -> Result<(), String> {
+    let entries = std::fs::read_dir(folder)
+        .map_err(|error| format!("could not read the game's folder: {error}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("could not read the game's folder: {error}"))?;
+        if entry.path() != source {
+            return Err(format!(
+                "The folder {} also holds {}, so it is not renamed with this game (it may be another game or a file that belongs to it). Nothing was changed.",
+                file_name_of(folder),
+                entry.file_name().to_string_lossy()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Everything a confirmed preview is re-checked against before it may be
@@ -402,6 +710,15 @@ fn recheck_preview(
             ));
         }
     }
+    if let Some(folder) = &preview.folder {
+        require_folder_holds_only(&folder.old_dir, &preview.source)?;
+        if std::fs::symlink_metadata(&folder.new_dir).is_ok() {
+            return Err(format!(
+                "{} appeared after the preview, so this rename was refused. Nothing was changed.",
+                folder.new_dir.display()
+            ));
+        }
+    }
     // A file that took the new name since the preview is named plainly here;
     // the plan check below would refuse too, with a less direct reason.
     if preview.destination != preview.source
@@ -421,6 +738,7 @@ fn recheck_preview(
 /// exactly as [`apply_game_rename`] does.
 pub fn apply_game_rename_batch(
     previews: &[&GameRenamePreview],
+    approval: &RenameApproval,
     database: &crate::Database,
     journal_dir: &Path,
     cancel: &AtomicBool,
@@ -429,6 +747,9 @@ pub fn apply_game_rename_batch(
     let Some(first) = previews.first() else {
         return Err("There is nothing to rename. Nothing was changed.".into());
     };
+    // Before anything is read or changed: the go-ahead must be for exactly
+    // these previews, fresh, unused, with a History record writable.
+    consume_approval(approval, previews, journal_dir)?;
     let mut plan = first.plan.clone();
     let mut approved = BTreeSet::new();
     let mut roots = vec![first.source_root.clone()];
@@ -446,13 +767,43 @@ pub fn apply_game_rename_batch(
         wanted.insert(preview.source.clone(), preview.new_file_name.clone());
     }
     let name_for = move |path: &Path| wanted.get(path).cloned();
-    revalidate_organisation_plan(&plan, database.path(), &name_for)?;
+    // The live re-check plans a rename in place; a game that also moves into
+    // its renamed folder is checked as that same-folder rename.
+    let mut check_plan = plan.clone();
+    for preview in previews.iter().filter(|preview| preview.folder.is_some()) {
+        if let Some(entry) = check_plan
+            .entries
+            .iter_mut()
+            .find(|entry| entry.source_path == preview.source)
+            && let Some(folder) = &preview.folder
+        {
+            entry.destination_path = folder.old_dir.join(&preview.new_file_name);
+        }
+    }
+    revalidate_organisation_plan(&check_plan, database.path(), &name_for)?;
     let mut transaction: RenameTransaction =
         build_organisation_transaction(&plan, &approved, plan.generation)?;
     if transaction.entries.len() != previews.len() {
         return Err("A game changed since the preview. Nothing was changed.".into());
     }
+    for entry in &mut transaction.entries {
+        entry.unknown.insert(
+            APPROVAL_SURFACE_KEY.into(),
+            serde_json::Value::String(approval.surface.key().into()),
+        );
+    }
     for preview in previews {
+        if let Some(folder) = &preview.folder
+            && let Some(entry) = transaction
+                .entries
+                .iter_mut()
+                .find(|entry| entry.source_path == preview.source)
+        {
+            entry.unknown.insert(
+                crate::dat::rename_apply::model::RECREATE_SOURCE_DIR_KEY.into(),
+                serde_json::Value::String(folder.old_dir.to_string_lossy().into_owned()),
+            );
+        }
         for save in &preview.saves {
             transaction.entries.push(save_entry(&preview.source, save));
             approved.insert(save.source.to_string_lossy().into_owned());
@@ -503,6 +854,13 @@ pub fn apply_game_rename_batch(
             "The rename did not complete ({reason}). Check History before trying again."
         ));
     }
+    // The old folders are empty now: take them away (never one that still
+    // holds anything). Undo puts each back.
+    for preview in previews {
+        if let Some(folder) = &preview.folder {
+            let _ = std::fs::remove_dir(&folder.old_dir);
+        }
+    }
     Ok(outcome)
 }
 
@@ -513,77 +871,20 @@ pub fn apply_game_rename_batch(
 /// have run, or its settings changed, since the preview.
 pub fn apply_game_rename(
     preview: &GameRenamePreview,
+    approval: &RenameApproval,
     database: &crate::Database,
     journal_dir: &Path,
     cancel: &AtomicBool,
     save_locations: &RetroArchSaveLocations,
 ) -> Result<ApplyOutcome, String> {
-    recheck_preview(preview, database, journal_dir, save_locations)?;
-    let wanted = preview.new_file_name.clone();
-    let source = preview.source.clone();
-    let name_for = move |path: &Path| (path == source).then(|| wanted.clone());
-    revalidate_organisation_plan(&preview.plan, database.path(), &name_for)?;
-    let mut transaction: RenameTransaction =
-        build_organisation_transaction(&preview.plan, &preview.approved, preview.plan.generation)?;
-    if transaction.entries.len() != 1 {
-        return Err("The game changed since the preview. Nothing was changed.".into());
-    }
-    let mut approved = preview.approved.clone();
-    let mut roots = vec![preview.source_root.clone()];
-    for save in &preview.saves {
-        transaction.entries.push(save_entry(&preview.source, save));
-        approved.insert(save.source.to_string_lossy().into_owned());
-        if let Some(folder) = save.source.parent()
-            && !roots.iter().any(|root| folder.starts_with(root))
-        {
-            roots.push(folder.to_path_buf());
-        }
-    }
-    std::fs::create_dir_all(journal_dir)
-        .map_err(|error| format!("could not create the History folder: {error}"))?;
-    let result = apply_organisation_transaction(
-        &mut transaction,
-        &approved,
-        preview.plan.generation,
-        TrustedRoots::from_paths(roots),
+    apply_game_rename_batch(
+        &[preview],
+        approval,
+        database,
         journal_dir,
         cancel,
-        OrganisationMode::RenameInPlace,
-        &preview.source_root,
-        database,
-    );
-    // The game and its saves are renamed together or not at all: anything
-    // this run already renamed is put back.
-    let complete =
-        matches!(&result, Ok(outcome) if outcome.transaction.state == TransactionState::Applied);
-    if !complete && transaction.applied_count() > 0 {
-        let _ = super::rollback_organisation_transaction(
-            &mut transaction,
-            journal_dir,
-            &AtomicBool::new(false),
-            &preview.source_root,
-        );
-    }
-    let outcome = result.map_err(|error| error.to_string())?;
-    // The executor records a failed rename in the journal and still returns
-    // Ok: success is only the Applied state.
-    if outcome.transaction.state != TransactionState::Applied {
-        let reason = outcome
-            .transaction
-            .entries
-            .iter()
-            .find_map(|entry| {
-                entry
-                    .failure_reason
-                    .clone()
-                    .or_else(|| entry.preflight_failures.first().cloned())
-            })
-            .unwrap_or_else(|| format!("{:?}", outcome.transaction.state));
-        return Err(format!(
-            "The rename did not complete ({reason}). Check History before trying again."
-        ));
-    }
-    Ok(outcome)
+        save_locations,
+    )
 }
 
 /// RetroArch save and save-state names beside the game: `<file stem>.<one

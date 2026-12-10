@@ -2081,6 +2081,38 @@ fn rollback_mutation(
         return Err("rollback refused: the original source path is now occupied".to_string());
     }
 
+    // A game renamed together with its own folder: that folder was removed
+    // (empty) after the move, so it is put back here, only when it is exactly
+    // the recorded one, directly beneath a still-plain trusted ancestor.
+    if let Some(folder) = entry
+        .unknown
+        .get(super::model::RECREATE_SOURCE_DIR_KEY)
+        .and_then(|value| value.as_str())
+        .map(std::path::PathBuf::from)
+        && entry.source_path.parent() == Some(folder.as_path())
+        && std::fs::symlink_metadata(&folder)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        let confined = match (folder.parent(), trusted) {
+            (Some(parent), Some(trusted)) if !trusted.is_empty() => {
+                ancestor_chain_is_confined(parent, trusted)
+            }
+            // No trusted roots given: the folder's parent must at least be a
+            // plain directory (never a link).
+            (Some(parent), _) => std::fs::symlink_metadata(parent)
+                .is_ok_and(|metadata| metadata.file_type().is_dir()),
+            _ => false,
+        };
+        if !confined {
+            return Err(
+                "rollback refused: the game's old folder cannot be put back safely".to_string(),
+            );
+        }
+        std::fs::create_dir(&folder).map_err(|error| {
+            format!("rollback refused: could not put the game's old folder back ({error})")
+        })?;
+    }
+
     // Ancestor-directory containment, immediately before the mutation. The
     // leaf-only check above (`symlink_metadata` on the source path itself)
     // cannot see an *intermediate* ancestor - the source or destination
