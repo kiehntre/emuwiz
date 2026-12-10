@@ -1345,6 +1345,8 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         } => {
             roots.extend(super::saves_states::configured_roots());
             roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
+            let card_roots = super::saves_states::memory_card_roots(&roots);
+            roots.extend(card_roots);
             let state_names = archivefs_core::save_library::state_names::default_path()
                 .map(|path| archivefs_core::save_library::state_names::Associations::load(&path))
                 .unwrap_or_default();
