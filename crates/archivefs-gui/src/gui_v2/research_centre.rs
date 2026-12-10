@@ -154,16 +154,23 @@ impl App {
             });
     }
 
-    /// Sends the question in the box about the first ticked game to the chosen model. Does nothing when there is no game, model or text.
-    pub(super) fn send_question(&mut self, ctx: &egui::Context) {
-        let library = self.library.clone();
-        let r = &mut self.rosetta;
-        let Some(g) = r
+    /// The game a question is about: the first ticked here, else the game the person last had open anywhere in EmuWiz.
+    fn ask_game_id(&self) -> Option<i64> {
+        self.rosetta
             .research
             .chosen_games
             .iter()
-            .find_map(|id| library.games.iter().find(|g| g.archive.id == *id))
-        else {
+            .next()
+            .copied()
+            .or(self.router.last_game)
+    }
+
+    /// Sends the question in the box about the first ticked game to the chosen model. Does nothing when there is no game, model or text.
+    pub(super) fn send_question(&mut self, ctx: &egui::Context) {
+        let library = self.library.clone();
+        let game_id = self.ask_game_id();
+        let r = &mut self.rosetta;
+        let Some(g) = library.games.iter().find(|g| Some(g.archive.id) == game_id) else {
             return;
         };
         let Some(profile) = r
@@ -207,11 +214,8 @@ impl App {
         kit::section_title(ui, "Ask about a game");
         let library = self.library.clone();
         let game = self
-            .rosetta
-            .research
-            .chosen_games
-            .iter()
-            .find_map(|id| library.games.iter().find(|g| g.archive.id == *id));
+            .ask_game_id()
+            .and_then(|id| library.games.iter().find(|g| g.archive.id == id));
         let usable: Vec<archivefs_core::rosetta_bridge::Profile> = self
             .rosetta
             .profiles
@@ -237,7 +241,7 @@ impl App {
             }
             None => wrapped(
                 ui,
-                "Tick a game in step 3 below, or press Investigate with ROSETTA on a game's page, to ask about it.",
+                "Open a game (Browse & Play or its page) or tick one in step 3 below, then ask about it.",
                 kit::BODY,
             ),
         }

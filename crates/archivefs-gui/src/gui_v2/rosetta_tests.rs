@@ -460,3 +460,22 @@ fn asking_needs_a_game_and_a_model_and_sends_nothing_without_them() {
     settle();
     assert!(!dir.path().join("ask.json").exists());
 }
+
+#[test]
+fn the_game_last_open_in_emuwiz_is_the_game_a_question_is_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = ask_app(dir.path(), &context);
+    app.rosetta.research.chosen_games.clear();
+    // the person opens the game's page, then goes to the Research Centre: nothing ticked there
+    app.router.current = Route::Game(1);
+    app.router.go(Route::Tool(ToolPage::ResearchCentre));
+    app.rosetta.question = "Does it have a debug menu?".into();
+    frame(&context, &mut app, [1280.0, 1400.0]);
+    app.rosetta.ask_profile = "home".into();
+    app.send_question(&context);
+    settle();
+    settle();
+    let sent = std::fs::read_to_string(dir.path().join("ask.json")).unwrap();
+    assert!(sent.contains("Comix Zone (USA).md"), "{sent}");
+}

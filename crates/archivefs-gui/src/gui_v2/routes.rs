@@ -1309,6 +1309,9 @@ pub(super) fn migrate_route(route: Route) -> Route {
 #[derive(Default)]
 pub(super) struct Router {
     pub current: Route,
+    /// The game most recently open on a game page, so a page that is not about one game (the Research Centre) can still start from the
+    /// game the person was just looking at.
+    pub last_game: Option<i64>,
     back: Vec<Route>,
 }
 
@@ -1316,6 +1319,9 @@ impl Router {
     pub fn go(&mut self, route: Route) {
         if self.current == route {
             return;
+        }
+        if let Some(id) = self.current.game() {
+            self.last_game = Some(id);
         }
         self.back.push(self.current.clone());
         if self.back.len() > 64 {
