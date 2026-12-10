@@ -1079,9 +1079,10 @@ pub fn inspect_discovered_emulator_lifecycles_with_selections(
     let confirmed_ppsspp = confirmed_ppsspp_paths(&selected_bindings);
     inspect_all_emulator_lifecycles(&LifecycleContext {
         inventory,
-        launch_assessment: crate::launch::installation_support::assess_from_environment_with_confirmed(
-            &confirmed_ppsspp,
-        ),
+        launch_assessment:
+            crate::launch::installation_support::assess_from_environment_with_confirmed(
+                &confirmed_ppsspp,
+            ),
         flatpak_installations,
         package_evidence,
         raw_version_output,
