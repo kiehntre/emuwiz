@@ -1368,6 +1368,9 @@ impl App {
                 .map(|game| game.title.as_str())
                 .unwrap_or("Game no longer listed"),
             Route::Tool(tool) => tool.title(),
+            route if super::routes::sidebar_name(route).is_some() => {
+                super::routes::sidebar_name(route).unwrap_or_default()
+            }
             _ => family
                 .filter(|family| family_home(*family).section() == self.router.current.section())
                 .map(FeatureFamily::label)

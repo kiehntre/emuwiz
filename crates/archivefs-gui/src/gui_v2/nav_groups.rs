@@ -1060,4 +1060,23 @@ mod tests {
                 .all(|e| e.route() != Some(Route::Section(Section::OrganisationFamily)))
         );
     }
+
+    #[test]
+    fn six_destinations_carry_their_sidebar_name_as_title_and_breadcrumb() {
+        for (id, name) in [
+            ("duplicates", "Duplicates"),
+            ("dat-catalogues", "DAT Catalogues"),
+            ("storage", "Storage & Conversion"),
+            ("import-export", "Import & Export"),
+            ("repair", "Repair & Recovery"),
+            ("history", "History & Undo"),
+        ] {
+            let route = entry(id).unwrap().route().unwrap();
+            assert_eq!(super::super::routes::sidebar_name(&route), Some(name));
+            assert_eq!(
+                super::super::routes::breadcrumb_labels(&route, None),
+                vec![name.to_string()]
+            );
+        }
+    }
 }
