@@ -269,11 +269,12 @@ fn non_game_catalogues_are_never_assigned() {
 
 #[test]
 fn multi_system_catalogues_are_never_assigned() {
-    for ecosystem in [
-        DatEcosystem::MAMEArcade,
-        DatEcosystem::MAMESoftwareList,
-        DatEcosystem::FBNeo,
-    ] {
+    // A MAME arcade list is the ordinary Arcade list, whatever it is called.
+    assert_eq!(
+        recognise_catalogue(Some("MAME"), Some(DatEcosystem::MAMEArcade)).safe_platform(),
+        Some("Arcade")
+    );
+    for ecosystem in [DatEcosystem::MAMESoftwareList, DatEcosystem::FBNeo] {
         assert_eq!(
             recognise_catalogue(Some("Nintendo - Game Boy"), Some(ecosystem)),
             SeveralSystems

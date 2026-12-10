@@ -235,6 +235,23 @@ pub fn project_dat_audit_for_library_identity(
             audited_at.to_string(),
             item_completeness,
         );
+        // Content hashes for every file of the disc, so remote storage can
+        // recheck the whole disc later. All or nothing: a partial list would
+        // let one unrechecked track pass.
+        let member_hashes: Vec<LibraryItemHashes> = disc_members
+            .iter()
+            .filter_map(|member| {
+                outcome
+                    .known_hashes
+                    .get(member.path.to_string_lossy().as_ref())
+                    .map(to_library_item_hashes)
+            })
+            .collect();
+        persisted.disc_member_hashes = if member_hashes.len() == disc_members.len() {
+            member_hashes
+        } else {
+            Vec::new()
+        };
         persisted.disc_members = disc_members;
         persisted.audit_file = outcome
             .known_hashes
@@ -354,6 +371,11 @@ fn project_archive_members_onto_parents(
     skipped: &mut Vec<(String, LibraryDatIdentitySkipReason)>,
 ) {
     for archive in &outcome.archives {
+        // An arcade set whose shared chips match several machines is judged
+        // as the machine its archive is named for, but only once that
+        // machine's whole manifest was verified (a Complete set).
+        let narrowed = narrow_named_arcade_archive(outcome, archive);
+        let archive = narrowed.as_ref().unwrap_or(archive);
         let Some(member) = parent_representative_member(outcome, archive) else {
             continue;
         };
@@ -426,6 +448,43 @@ fn project_archive_members_onto_parents(
         }
         skipped.retain(|(path, _)| path != &archive.archive_path.to_string_lossy());
     }
+}
+
+/// The archive with each shared-chip member narrowed to the machine the
+/// archive is named for, when that machine's set is Complete. `None` when
+/// nothing is narrowed. Name never verifies: every required member of the
+/// named machine has already matched by checksum for the set to be Complete.
+fn narrow_named_arcade_archive(
+    outcome: &DatAuditOutcome,
+    archive: &DatArchiveAudit,
+) -> Option<DatArchiveAudit> {
+    let stem = archive.archive_path.file_stem()?.to_str()?;
+    outcome.sets.iter().find(|set| {
+        set.archive_path == archive.archive_path
+            && set.identity.game_name == stem
+            && set.state == SetState::Complete
+    })?;
+    let mut narrowed = archive.clone();
+    let mut changed = false;
+    for member in &mut narrowed.members {
+        let Some(AuditVerdict::ExactMultipleCandidates { algorithm, .. }) = &member.verdict else {
+            continue;
+        };
+        let algorithm = *algorithm;
+        let Some(named) =
+            super::set::named_arcade_refs(&archive.archive_path, &member.matched_refs)
+        else {
+            continue;
+        };
+        member.verdict = Some(AuditVerdict::Exact {
+            game_name: stem.to_string(),
+            rom_name: named[0].rom_name.clone(),
+            algorithm,
+        });
+        member.matched_refs = named;
+        changed = true;
+    }
+    changed.then_some(narrowed)
 }
 
 fn to_library_item_hashes(

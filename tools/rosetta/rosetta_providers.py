@@ -110,6 +110,11 @@ def capabilities(p):
         out['screenshots (vision)'] = (True, 'accepts images')
     except Exception as e: out['screenshots (vision)'] = (False, 'no image input: the investigator will work without looking at screenshots')
     d = profiles()
-    if p['name'] in d:
+    saved = d.get(p['name'])
+    # Record the result only when the tested address and model are the saved profile's own: a check on an edited, unsaved
+    # draft says nothing about the saved one.
+    same = saved is not None and saved.get('model') == p.get('model') and \
+        str(saved.get('base_url', '')).rstrip('/') == str(p.get('base_url', '')).rstrip('/')
+    if same:
         d[p['name']].update(tools_ok=out['tool calling'][0], vision=out['screenshots (vision)'][0]); _save(PROFILES, d)
     return out

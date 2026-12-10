@@ -5,6 +5,9 @@ on:
     branches:
       - main
   pull_request:
+    # ready_for_review: a draft runs only the cheap checks; marking it ready starts the rest.
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
   workflow_dispatch:
 
 concurrency:
@@ -93,6 +96,7 @@ jobs:
   validation:
     name: Formatting and relevant tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     timeout-minutes: 60
     needs: [classify]
     env:
@@ -116,7 +120,18 @@ jobs:
         run: scripts/ci-disk.sh ensure 20
       - name: Install tools for real patch and optical-conversion tests
         run: |
-          sudo apt-get update
+          # Some ubuntu-latest runner images have come up with only the Microsoft package
+          # source, so the Ubuntu archive packages cannot be found. Retry the index, and
+          # fail with a clear infrastructure message (rerun this job) if it never appears.
+          for attempt in 1 2 3; do
+            sudo apt-get update || true
+            if apt-cache policy xdelta3 | grep -q 'Candidate: [0-9]'; then break; fi
+            echo "attempt $attempt: no Ubuntu archive package index yet"; sleep 10
+          done
+          if ! apt-cache policy xdelta3 | grep -q 'Candidate: [0-9]'; then
+            echo "::error::INFRASTRUCTURE: this runner image has no Ubuntu package index; rerun this job"
+            exit 1
+          fi
           sudo apt-get install -y --no-install-recommends xdelta3 mame-tools
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -220,7 +235,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [classify, validation]
-    if: ${{ !cancelled() && needs.classify.result == 'success' }}
+    if: ${{ (!cancelled() && needs.classify.result == 'success') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
@@ -248,6 +263,7 @@ jobs:
   clippy:
     name: Clippy warning ratchet
     runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -275,6 +291,7 @@ jobs:
   r2-filesystem-gate:
     name: R2 filesystem gate
     runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     timeout-minutes: 45
     env:
       # Same as the validation and DOSBox jobs: the archivefs-core test build
@@ -346,6 +363,7 @@ jobs:
         # stock denial); ubuntu-latest (26.04 at the time of writing) lets bwrap through.
         os: [ubuntu-24.04, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     timeout-minutes: 30
     env:
       # Same reason as the validation job: the archivefs-core test build with
@@ -576,10 +594,10 @@ jobs:
   # another file's output. Each command still runs exactly once.
   install-script-tests:
     name: Installer script tests (${{ matrix.suite }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # apt installs below: the ubuntu-26.04 image behind ubuntu-latest has intermittently shipped without the Ubuntu package index
     timeout-minutes: 45
     needs: [classify]
-    if: needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request'
+    if: ${{ (needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     strategy:
       fail-fast: false
       matrix:
@@ -624,7 +642,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: [classify]
-    if: needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request'
+    if: ${{ (needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     strategy:
       fail-fast: false
       matrix:
@@ -645,7 +663,7 @@ jobs:
     # Installer tests run in parallel rather than first: they share no output
     # with this job, and a failure there still fails CI.
     needs: [classify, security]
-    if: needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request'
+    if: ${{ (needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     outputs:
       sha256: ${{ steps.digest.outputs.sha256 }}
     steps:
@@ -697,7 +715,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs: [classify, release-artifact]
-    if: needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request'
+    if: ${{ (needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
@@ -724,7 +742,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs: [classify, release-artifact]
-    if: needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request'
+    if: ${{ (needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     strategy:
       fail-fast: false
       matrix:
@@ -762,7 +780,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     needs: [classify]
-    if: needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request'
+    if: ${{ (needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     strategy:
       fail-fast: false
       matrix:
@@ -788,7 +806,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [classify, reproducibility-build]
-    if: needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request'
+    if: ${{ (needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
@@ -843,4 +861,5 @@ jobs:
         env:
           CI_GATE_NEEDS: ${{ toJSON(needs) }}
           CI_GATE_EVENT: ${{ github.event_name }}
+          CI_GATE_DRAFT: ${{ github.event.pull_request.draft }}
         run: python3 -I scripts/ci_gate.py

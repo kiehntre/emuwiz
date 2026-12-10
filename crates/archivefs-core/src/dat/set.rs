@@ -506,6 +506,65 @@ pub(crate) struct TouchedSet {
     pub(crate) duplicate_evidence: bool,
 }
 
+/// The candidates of an ambiguous member that belong to the machine the
+/// archive is named for. MAME and FBNeo name a set's archive after its
+/// machine's shortname (`pacman.zip`), a lower-case word with no spaces; a
+/// catalogue of titled games never matches that shape. The name alone never
+/// verifies anything: it only chooses among machines whose own entry already
+/// matched the member's hash, and the set is then judged against that one
+/// machine's whole manifest like any other set.
+pub(crate) fn named_arcade_refs(
+    archive_path: &std::path::Path,
+    refs: &[DatRomRef],
+) -> Option<Vec<DatRomRef>> {
+    let stem = archive_path.file_stem()?.to_str()?;
+    let shortname_shaped = !stem.is_empty()
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if !shortname_shaped {
+        return None;
+    }
+    let named: Vec<DatRomRef> = refs
+        .iter()
+        .filter(|candidate| candidate.game_name == stem)
+        .cloned()
+        .collect();
+    (!named.is_empty() && (named.len() == 1 || refs_share_cryptographic_identity(&named)))
+        .then_some(named)
+}
+
+/// True when another game lists exactly the same ROMs (names and checksums) as
+/// `game_name`. The archive name would then be the only thing telling the two
+/// machines apart, and a name is a hint, never verified identity.
+fn has_identical_manifest_rival(games: &[DatGameEntry], game_name: &str) -> bool {
+    fn manifest(game: &DatGameEntry) -> Vec<(String, Option<u64>, String, String, String)> {
+        let lower = |v: &Option<String>| v.as_deref().unwrap_or("").to_ascii_lowercase();
+        let mut roms: Vec<_> = game
+            .roms
+            .iter()
+            .map(|r| {
+                (
+                    r.name.clone(),
+                    r.size_bytes,
+                    lower(&r.crc32),
+                    lower(&r.md5),
+                    lower(&r.sha1),
+                )
+            })
+            .collect();
+        roms.sort();
+        roms
+    }
+    let Some(named) = games.iter().find(|g| g.name == game_name) else {
+        return false;
+    };
+    let wanted = manifest(named);
+    games
+        .iter()
+        .any(|g| g.name != game_name && manifest(g) == wanted)
+}
+
 /// Attributes one archive's member evidence to the catalogue sets it touches.
 ///
 /// Pure and idempotent: it reads `archive` and `games` and allocates a fresh
@@ -575,6 +634,18 @@ pub(crate) fn attribute_archive_members(
                 let set = touched.entry(game_name).or_default();
                 set.verified_member_keys
                     .extend(refs.iter().map(DatRomRef::key));
+                set.duplicate_evidence |= at_duplicate_index;
+            } else if let Some(named) = named_arcade_refs(&archive.archive_path, refs)
+                .filter(|_| strong_verdict && valid_positions)
+                .filter(|named| !has_identical_manifest_rival(games, &named[0].game_name))
+            {
+                // A shared chip proves the chip, not the game. The archive is
+                // named for one machine that is among the candidates, so that
+                // machine's manifest is the only one this archive is judged
+                // against; the other candidates are not touched at all.
+                let set = touched.entry(named[0].game_name.clone()).or_default();
+                set.verified_member_keys
+                    .extend(named.iter().map(DatRomRef::key));
                 set.duplicate_evidence |= at_duplicate_index;
             } else {
                 for candidate in refs {
@@ -2294,6 +2365,174 @@ mod tests {
                 == SetState::NeedsReview(NeedsReviewReason::AmbiguousMemberAttribution)),
             "a shared member proves the shared chip, not either game - neither set may be Complete"
         );
+    }
+
+    // -- 5b. an archive named for one of the candidate machines ---------------
+
+    fn sha_rom(name: &str, digit: char) -> DatRomEntry {
+        sha1_rom(name, digit)
+    }
+
+    fn shared_chip_games() -> Vec<DatGameEntry> {
+        vec![
+            game("pacman", vec![sha_rom("a.6e", '1'), sha_rom("b.6f", '2')]),
+            game(
+                "puckman",
+                vec![
+                    sha_rom("a.6e", '1'),
+                    sha_rom("b.6f", '2'),
+                    sha_rom("c.6g", '3'),
+                ],
+            ),
+            game("mspacman", vec![sha_rom("a.6e", '1'), sha_rom("c.6g", '3')]),
+        ]
+    }
+
+    fn shared_chip_members(games: &[DatGameEntry], only_first: bool) -> Vec<DatArchiveMemberAudit> {
+        let mut members = vec![keyed_member(
+            0,
+            (0..3).map(|g| top_ref(g, &games[g], 0)).collect::<Vec<_>>(),
+        )];
+        if !only_first {
+            members.push(keyed_member(
+                1,
+                (0..2).map(|g| top_ref(g, &games[g], 1)).collect::<Vec<_>>(),
+            ));
+        }
+        members
+    }
+
+    #[test]
+    fn an_archive_named_for_a_candidate_machine_is_judged_against_that_machine() {
+        let games = shared_chip_games();
+        let mut audit = archive(shared_chip_members(&games, false), complete_pass());
+        audit.archive_path = "pacman.zip".into();
+
+        let resolutions = classify_archive_sets(&audit, &[], true, &games, "mame");
+
+        assert_eq!(resolutions.len(), 1, "{resolutions:?}");
+        assert_eq!(resolutions[0].identity.game_name, "pacman");
+        assert_eq!(resolutions[0].state, SetState::Complete);
+    }
+
+    #[test]
+    fn a_named_archive_missing_a_member_is_incomplete_not_complete() {
+        let games = shared_chip_games();
+        let mut audit = archive(shared_chip_members(&games, true), complete_pass());
+        audit.archive_path = "pacman.zip".into();
+
+        let resolutions = classify_archive_sets(&audit, &[], true, &games, "mame");
+
+        assert_eq!(resolutions.len(), 1);
+        assert_eq!(resolutions[0].state, SetState::Incomplete);
+    }
+
+    /// pacman owns a.6e and b.6f. puckman is a split clone: a.6e is borrowed
+    /// from the parent (merge), and d.6h is its own.
+    fn parent_and_split_clone() -> Vec<DatGameEntry> {
+        let mut borrowed = sha_rom("a.6e", '1');
+        borrowed.merge = Some("a.6e".to_string());
+        vec![
+            game("pacman", vec![sha_rom("a.6e", '1'), sha_rom("b.6f", '2')]),
+            game("puckman", vec![borrowed, sha_rom("d.6h", '4')]),
+        ]
+    }
+
+    #[test]
+    fn a_parent_archive_is_judged_as_the_parent_though_a_split_clone_borrows_its_chip() {
+        let games = parent_and_split_clone();
+        let mut audit = archive(
+            vec![
+                keyed_member(0, vec![top_ref(0, &games[0], 0), top_ref(1, &games[1], 0)]),
+                keyed_member(1, vec![top_ref(0, &games[0], 1)]),
+            ],
+            complete_pass(),
+        );
+        audit.archive_path = "pacman.zip".into();
+
+        let resolutions = classify_archive_sets(&audit, &[], true, &games, "mame");
+
+        let parent: Vec<_> = resolutions
+            .iter()
+            .filter(|r| r.identity.game_name == "pacman")
+            .collect();
+        assert_eq!(parent.len(), 1, "{resolutions:?}");
+        assert_eq!(parent[0].state, SetState::Complete);
+    }
+
+    #[test]
+    fn a_split_clone_archive_with_only_its_own_chip_is_unaffected_by_naming() {
+        let games = parent_and_split_clone();
+        let mut audit = archive(
+            vec![keyed_member(0, vec![top_ref(1, &games[1], 1)])],
+            complete_pass(),
+        );
+        audit.archive_path = "puckman.zip".into();
+
+        let resolutions = classify_archive_sets(&audit, &[], true, &games, "mame");
+
+        assert_eq!(resolutions.len(), 1, "{resolutions:?}");
+        assert_eq!(resolutions[0].identity.game_name, "puckman");
+        assert!(
+            !matches!(resolutions[0].state, SetState::NeedsReview(_)),
+            "{:?}",
+            resolutions[0].state
+        );
+    }
+
+    #[test]
+    fn a_non_merged_clone_archive_is_judged_as_the_clone() {
+        // puckman as a non-merged set holds every chip, shared or its own.
+        let games = vec![
+            game("pacman", vec![sha_rom("a.6e", '1'), sha_rom("b.6f", '2')]),
+            game(
+                "puckman",
+                vec![
+                    sha_rom("a.6e", '1'),
+                    sha_rom("b.6f", '2'),
+                    sha_rom("d.6h", '4'),
+                ],
+            ),
+        ];
+        let mut audit = archive(
+            vec![
+                keyed_member(0, vec![top_ref(0, &games[0], 0), top_ref(1, &games[1], 0)]),
+                keyed_member(1, vec![top_ref(0, &games[0], 1), top_ref(1, &games[1], 1)]),
+                keyed_member(2, vec![top_ref(1, &games[1], 2)]),
+            ],
+            complete_pass(),
+        );
+        audit.archive_path = "puckman.zip".into();
+
+        let resolutions = classify_archive_sets(&audit, &[], true, &games, "mame");
+
+        let clone: Vec<_> = resolutions
+            .iter()
+            .filter(|r| r.identity.game_name == "puckman")
+            .collect();
+        assert_eq!(clone.len(), 1, "{resolutions:?}");
+        assert_eq!(clone[0].state, SetState::Complete);
+        // The parent's chips are all there too, but the archive is named for
+        // the clone: the parent is not claimed.
+        assert!(
+            resolutions.iter().all(|r| r.identity.game_name != "pacman"),
+            "{resolutions:?}"
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_among_the_candidates_changes_nothing() {
+        let games = shared_chip_games();
+        for stem in ["collection", "Pacman", "pac man", "pacmanx"] {
+            let mut audit = archive(shared_chip_members(&games, false), complete_pass());
+            audit.archive_path = format!("{stem}.zip").into();
+            let resolutions = classify_archive_sets(&audit, &[], true, &games, "mame");
+            assert!(
+                resolutions.iter().all(|r| r.state
+                    == SetState::NeedsReview(NeedsReviewReason::AmbiguousMemberAttribution)),
+                "{stem}: {resolutions:?}"
+            );
+        }
     }
 
     // -- 6. partial archive pass -> never Complete -------------------------

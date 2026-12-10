@@ -451,3 +451,30 @@ fn the_authoritys_own_reason_wins_over_a_warning_or_route_guess() {
     assert!(refusal.explanation.contains("Bubblewrap is missing"));
     assert!(!refusal.headline.contains("warning"));
 }
+
+#[test]
+fn a_ppsspp_without_a_request_asks_the_player_to_confirm_the_installation() {
+    use crate::launch_readiness_page::{GamerBlocker, GamerBlockerKind};
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("game.iso");
+    std::fs::write(&rom, b"x").unwrap();
+    let a = input(
+        "a",
+        vec![candidate("ppsspp", &rom, LaunchContainerKind::PlainFile)],
+    );
+    let LaunchReadinessInput::Plan { plan, .. } = &a else {
+        unreachable!()
+    };
+    let refusal = refusal_for(
+        plan,
+        &plan.candidates[0],
+        GamerBlocker {
+            kind: GamerBlockerKind::NoSafeEmulator,
+            emulator: None,
+            detail: super::NO_SAFE_CANDIDATE_DETAIL.into(),
+        },
+    );
+    assert_eq!(refusal.status, ReadinessPresentationState::NeedsEmulator);
+    assert_eq!(refusal.action, ReadinessAction::SetUpEmulator);
+    assert!(refusal.explanation.contains("Use this installation"));
+}

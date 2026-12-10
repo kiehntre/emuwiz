@@ -97,7 +97,7 @@ valid, non-animated 1024x1024 8-bit RGBA PNGs containing transparent pixels.
 | Sega 32X | Sega 32X | `sega32x.png` | console glyph | - | - | - | - | key only | same-name RGB candidate | yes | `console.svg` |
 | Dreamcast | Sega Dreamcast | `dreamcast.png` | `dreamcast.png` | 1024x1024 | RGBA8 | yes | 1,597,369 | bundled | `dreamcatst.png` and same-name replacement | no | no |
 | GameGear | Sega Game Gear | `gamegear.png` | handheld glyph | - | - | - | - | key only | same-name RGB candidate | yes | `handheld.svg` |
-| MasterSystem | Sega Master System | `mastersystem.png` | console glyph | - | - | - | - | key only | none | yes | `console.svg` |
+| MasterSystem | Sega Master System | `mastersystem.png` | `mastersystem.png` | 1024x1024 | RGBA8 | yes | 323,503 | bundled | - | no | - |
 | MegaDrive | Sega Mega Drive / Genesis | `megadrive.png` | `megadrive.png` | 1024x1024 | RGBA8 | yes | 1,555,855 | bundled | same-name RGB replacement candidate | no | no |
 | Sega CD | Sega/Mega CD | `segacd.png` | optical-disc glyph | - | - | - | - | key only | none | yes | `optical-disc.svg` |
 | Saturn | Sega Saturn | `saturn.png` | `saturn.png` | 1024x1024 | RGBA8 | yes | 1,537,579 | bundled | same-name RGB replacement candidate | no | no |
@@ -286,3 +286,13 @@ exclude the 17 platforms with reviewed bundled PNGs.
 - `playstationvita.png`: `Create a 1024x1024 square platform icon depicting the Sony PlayStation Vita. Transparent background. Machine centred in a three-quarter front product view. Entire handheld visible. Comfortable padding around every edge. No text, logos added as separate typography, people, characters, scenery or border. Clean realistic product-render appearance. Consistent camera angle, scale and lighting with the EmuWiz platform artwork set.`
 - `turbografx16.png`: `Create a 1024x1024 square platform icon depicting the TurboGrafx-16. Transparent background. Machine centred in a three-quarter front product view. Entire machine and essential controller visible. Comfortable padding around every edge. No text, logos added as separate typography, people, characters, scenery or border. Clean realistic product-render appearance. Consistent camera angle, scale and lighting with the EmuWiz platform artwork set.`
 - `zxspectrum.png`: `Create a 1024x1024 square platform icon depicting the ZX Spectrum. Transparent background. Machine centred in a three-quarter front product view. Entire machine and essential keyboard visible. Comfortable padding around every edge. No text, logos added as separate typography, people, characters, scenery or border. Clean realistic product-render appearance. Consistent camera angle, scale and lighting with the EmuWiz platform artwork set.`
+
+## Source and licence: `mastersystem.png` (2026-12-10)
+
+Photograph "Sega-Master-System-Console-FL.png" on Wikimedia Commons
+(https://commons.wikimedia.org/wiki/File:Sega-Master-System-Console-FL.png)
+by Evan-Amos, modified by Gunnar.offel. Licence: public domain (attribution
+not required; recorded here anyway). Cropped to the console, scaled to fit
+900 px and centred on a 1024x1024 transparent canvas, then PNG-optimised.
+A copy of `megadrive.png` had been bundled under this name until this date and
+showed the wrong console.
