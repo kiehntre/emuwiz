@@ -296,10 +296,6 @@ pub(crate) const BUNDLED_PLATFORM_ARTWORK: &[BundledPlatformArtwork] = &[
         png: include_bytes!("../../assets/platforms/macintosh.png"),
     },
     BundledPlatformArtwork {
-        asset_id: "mastersystem",
-        png: include_bytes!("../../assets/platforms/mastersystem.png"),
-    },
-    BundledPlatformArtwork {
         asset_id: "megadrive",
         png: include_bytes!("../../assets/platforms/megadrive.png"),
     },

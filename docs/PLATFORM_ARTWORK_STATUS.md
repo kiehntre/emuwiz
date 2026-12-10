@@ -97,7 +97,7 @@ valid, non-animated 1024x1024 8-bit RGBA PNGs containing transparent pixels.
 | Sega 32X | Sega 32X | `sega32x.png` | console glyph | - | - | - | - | key only | same-name RGB candidate | yes | `console.svg` |
 | Dreamcast | Sega Dreamcast | `dreamcast.png` | `dreamcast.png` | 1024x1024 | RGBA8 | yes | 1,597,369 | bundled | `dreamcatst.png` and same-name replacement | no | no |
 | GameGear | Sega Game Gear | `gamegear.png` | handheld glyph | - | - | - | - | key only | same-name RGB candidate | yes | `handheld.svg` |
-| MasterSystem | Sega Master System | `mastersystem.png` | console glyph | - | - | - | - | key only | none | yes | `console.svg` |
+| MasterSystem | Sega Master System | `mastersystem.png` | console glyph | - | - | - | - | key only | none | yes | `console.svg` (a copy of `megadrive.png` was bundled under this name until 2026-12-10 and showed the wrong console; removed) |
 | MegaDrive | Sega Mega Drive / Genesis | `megadrive.png` | `megadrive.png` | 1024x1024 | RGBA8 | yes | 1,555,855 | bundled | same-name RGB replacement candidate | no | no |
 | Sega CD | Sega/Mega CD | `segacd.png` | optical-disc glyph | - | - | - | - | key only | none | yes | `optical-disc.svg` |
 | Saturn | Sega Saturn | `saturn.png` | `saturn.png` | 1024x1024 | RGBA8 | yes | 1,537,579 | bundled | same-name RGB replacement candidate | no | no |
