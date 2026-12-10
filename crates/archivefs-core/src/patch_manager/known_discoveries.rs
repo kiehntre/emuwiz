@@ -101,8 +101,14 @@ pub struct KnownLaunch {
     pub core_options: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub rom_sha1: String,
+    /// The complete SHA-256 of the exact core file it was verified with.
+    #[serde(default)]
+    pub core_sha256: String,
     #[serde(default)]
     pub verified_with: String,
+    /// Fixed controller bindings (single-key objects), checked at launch.
+    #[serde(default)]
+    pub input_bindings: Vec<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
     pub steps: Vec<String>,
     /// Ids of other entries (cheats) the exploration needs.
@@ -690,6 +696,8 @@ mod tests {
                 core_version: "2.0-rc2".into(),
                 core_options: [("parallel-n64-rspplugin".to_string(), "cxd4".to_string())].into(),
                 rom_sha1: "3837f44cda784b466c9a2d99df70d77c322b97a0".into(),
+                core_sha256: String::new(),
+                input_bindings: vec![],
                 verified_with: "RetroArch 1.22.2".into(),
                 steps: vec!["Hold L+R".into()],
                 needs: vec!["abc".into()],

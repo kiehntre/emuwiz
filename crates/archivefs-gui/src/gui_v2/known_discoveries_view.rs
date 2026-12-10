@@ -15,6 +15,7 @@ use archivefs_core::patch_manager::{
 use eframe::egui;
 
 use super::library::Game;
+use super::museum_explore::Explore;
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
 
@@ -44,6 +45,7 @@ pub(super) struct KnownView {
     /// Where the loaded list lives; its `evidence` folder holds screenshots.
     list_folder: Option<PathBuf>,
     thumbs: Thumbs,
+    explore: Explore,
 }
 
 impl Default for KnownView {
@@ -57,6 +59,7 @@ impl Default for KnownView {
             for_game_key: None,
             list_folder: None,
             thumbs: Thumbs::default(),
+            explore: Explore::default(),
         }
     }
 }
@@ -118,6 +121,7 @@ impl KnownView {
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, game: Option<&Game>) {
         self.poll(ui.ctx());
+        self.explore.poll(ui.ctx());
         kit::section_title(ui, "4 · Known discoveries");
         ui.label(
             egui::RichText::new(
@@ -181,7 +185,7 @@ impl KnownView {
             let file_sha1 = game_sha1(game);
             let key = (game.platform.clone(), game.title.clone(), file_sha1.clone());
             if self.for_game_key.as_ref() != Some(&key) {
-                let mut kept: Vec<(KnownDiscovery, KnownFit)> = list
+                let mut kept: Vec<(KnownDiscovery, KnownFit, bool)> = list
                     .for_game(&game.platform, &game.title, file_sha1.as_deref())
                     .into_iter()
                     .map(|entry| {
@@ -216,12 +220,19 @@ impl KnownView {
                     .size(kit::SMALL)
                     .color(blue::SECONDARY_TEXT),
                 );
+                let mut want = None;
                 let mut env = RowEnv {
                     thumbs: &mut self.thumbs,
                     folder: self.list_folder.as_deref(),
+                    explore: &mut self.explore,
+                    want: &mut want,
                 };
                 for (entry, fit, truncated) in &self.for_game {
                     row(ui, entry, Some(*fit), *truncated, &mut env);
+                }
+                if let Some(entry) = want {
+                    self.explore
+                        .start(ui.ctx(), &entry, game.archive.absolute_path.clone());
                 }
             }
         }
@@ -246,12 +257,99 @@ impl KnownView {
         if self.found.is_empty() {
             ui.label(egui::RichText::new("No known discovery matches.").size(kit::BODY));
         }
+        let mut want = None;
         let mut env = RowEnv {
             thumbs: &mut self.thumbs,
             folder: self.list_folder.as_deref(),
+            explore: &mut self.explore,
+            want: &mut want,
         };
         for entry in &self.found {
             row(ui, entry, None, false, &mut env);
+        }
+    }
+}
+
+/// The Explore part of a row: the button on a confirmed game, the reason
+/// otherwise, and what the disposable session is doing.
+fn explore_section(
+    ui: &mut egui::Ui,
+    entry: &KnownDiscovery,
+    fit: Option<KnownFit>,
+    env: &mut RowEnv<'_>,
+) {
+    if entry.launch.is_none() {
+        return;
+    }
+    match fit {
+        None => {
+            ui.label(
+                egui::RichText::new("Open this game's own page to explore it with your copy.")
+                    .size(kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+            return;
+        }
+        Some(KnownFit::Exact) => {}
+        Some(_) => {
+            ui.label(
+                egui::RichText::new(
+                    "Explore needs your game file to be the exact version this was verified on.",
+                )
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+            return;
+        }
+    }
+    if entry.loading_level() == KnownLoading::Headless {
+        ui.label(
+            egui::RichText::new(
+                "Verified in the emulator core only, so it may behave differently in RetroArch.",
+            )
+            .size(kit::SMALL)
+            .color(blue::SECONDARY_TEXT),
+        );
+    }
+    if entry.exploration_level() != KnownExploration::Verified {
+        ui.label(
+            egui::RichText::new("Only part of this has been explored, or none of it yet.")
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
+    }
+    let mine = env.explore.entry() == Some(entry.id.as_str());
+    if kit::primary_button(ui, "Explore this in a disposable session").clicked()
+        && !env.explore.busy()
+    {
+        *env.want = Some(entry.clone());
+    }
+    if env.explore.busy() && !mine {
+        ui.label(
+            egui::RichText::new("Another exploration is running; close it first.").size(kit::SMALL),
+        );
+    }
+    if mine {
+        match &*env.explore {
+            Explore::Preparing { .. } => {
+                ui.label(
+                    egui::RichText::new("Checking your game and core, then starting RetroArch…")
+                        .size(kit::BODY),
+                );
+            }
+            Explore::Running { instructions, .. } => {
+                for line in instructions {
+                    ui.label(egui::RichText::new(format!("• {line}")).size(kit::BODY));
+                }
+            }
+            Explore::Failed { message, .. } => {
+                ui.label(
+                    egui::RichText::new(message)
+                        .size(kit::BODY)
+                        .color(ui.visuals().error_fg_color),
+                );
+            }
+            Explore::Idle => {}
         }
     }
 }
@@ -416,6 +514,7 @@ fn row(
             }
             None => {}
         }
+        explore_section(ui, entry, fit, env);
         let names = entry.evidence_files();
         if !names.is_empty() {
             ui.horizontal_wrapped(|ui| {
@@ -464,6 +563,9 @@ struct Thumbs {
 struct RowEnv<'a> {
     thumbs: &'a mut Thumbs,
     folder: Option<&'a Path>,
+    explore: &'a mut Explore,
+    /// Set when the person pressed Explore on an entry.
+    want: &'a mut Option<KnownDiscovery>,
 }
 
 fn safe_id(id: &str) -> bool {
@@ -591,12 +693,16 @@ mod tests {
                 let _ = ctx.run(egui::RawInput::default(), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let mut thumbs = Thumbs::default();
+                        let mut explore = Explore::default();
+                        let mut want = None;
                         let mut env = RowEnv {
                             thumbs: &mut thumbs,
                             folder: None,
+                            explore: &mut explore,
+                            want: &mut want,
                         };
                         for entry in list.search("", 10) {
-                            row(ui, entry, None);
+                            row(ui, entry, None, false, &mut env);
                         }
                     });
                 });
