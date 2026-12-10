@@ -31,6 +31,10 @@ pub(super) enum Reply {
     Status(JobStatus),
     Done(&'static str),
     Compare(Vec<serde_json::Value>),
+    /// The research helper's version was checked; `Err` carries what to tell the person.
+    HelperChecked(Result<(), String>),
+    /// The shipped helper was written into the collection's tools folder (names written).
+    HelperUpdated(Vec<String>),
 }
 
 pub(super) struct Rosetta {
@@ -56,6 +60,8 @@ pub(super) struct Rosetta {
     /// A job was started from this window and has not been seen finishing yet.
     pub watching: bool,
     seen_running: bool,
+    /// The first look for a job that is already running (started before this window opened) has been made.
+    job_checked: bool,
     started_at: Option<Instant>,
     pub compare_loaded: bool,
     pub form: super::ai_providers::Form,
@@ -85,6 +91,7 @@ impl Default for Rosetta {
             last_status: None,
             watching: false,
             seen_running: false,
+            job_checked: false,
             started_at: None,
             compare_loaded: false,
             form: Default::default(),
@@ -121,6 +128,28 @@ impl Rosetta {
         while self.notes.len() > 8 {
             self.notes.pop_front();
         }
+    }
+
+    /// The collection folder has a tools folder but its helper is missing or out of date, so the shipped one can be installed.
+    pub fn can_update_helper(&self) -> bool {
+        self.bridge.is_err()
+            && std::path::Path::new(self.folder.trim())
+                .join("tools")
+                .is_dir()
+    }
+
+    /// Writes the helper that ships with this EmuWiz into the collection's tools folder (only on the person's click).
+    pub fn update_helper(&mut self, ctx: &egui::Context) {
+        let folder = std::path::PathBuf::from(self.folder.trim());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.busy += 1;
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                archivefs_core::rosetta_bridge::install_helper(&folder).map(Reply::HelperUpdated),
+            );
+            ctx.request_repaint();
+        });
     }
 
     /// Re-reads the folder box (after an edit) and forgets everything loaded from the old one.
@@ -174,6 +203,20 @@ impl Rosetta {
                 Ok(Reply::Saved) => self.profiles_loaded = false,
                 Ok(Reply::Done(what)) => self.note(what),
                 Ok(Reply::Compare(c)) => self.compare = c,
+                Ok(Reply::HelperChecked(Err(message))) => {
+                    self.watching = false;
+                    self.bridge = Err(message);
+                }
+                Ok(Reply::HelperChecked(Ok(()))) => {}
+                Ok(Reply::HelperUpdated(names)) => {
+                    self.relocate();
+                    self.job_checked = false;
+                    self.note(if names.is_empty() {
+                        "The research tools were already current".to_string()
+                    } else {
+                        format!("Research tools updated: {}", names.join(", "))
+                    });
+                }
                 Ok(Reply::Started(id)) => {
                     self.activity.clear();
                     self.status = JobStatus::default();
@@ -199,7 +242,9 @@ impl Rosetta {
                     if finished && settled && self.watching {
                         self.watching = false;
                         self.compare_loaded = false;
-                        self.note("Research finished");
+                        if self.seen_running {
+                            self.note("Research finished");
+                        }
                     }
                     self.status = JobStatus {
                         lines: Vec::new(),
@@ -215,6 +260,19 @@ impl Rosetta {
         }
         if self.bridge.is_ok() && self.systems.is_empty() && self.busy == 0 {
             self.spawn(ctx, |b| b.systems().map(Reply::Systems));
+        }
+        // A job started earlier (before this window was opened or after it was restarted) keeps running in its own
+        // process: look once, and if it is running, follow it instead of showing a Start button that would be refused.
+        if self.bridge.is_ok() && !self.job_checked {
+            self.job_checked = true;
+            self.watching = true;
+            self.started_at = None;
+            // A stale helper outside this repository must not be used silently.
+            self.spawn(ctx, |b| {
+                Ok(Reply::HelperChecked(
+                    b.check_version().map_err(|e| e.to_string()),
+                ))
+            });
         }
         // Follow a running job.
         if self.watching && !self.status_in_flight {

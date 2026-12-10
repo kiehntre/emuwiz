@@ -16,6 +16,81 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Longest a quick bridge call (listing, saving, status) may take.
+/// The oldest research helper (`tools/rosetta_bridge.py` in the ROSETTA folder) this build can drive. The helper lives outside
+/// this repository, so a stale copy would otherwise be used silently: version 2 is the first where `job-status --from N`
+/// follows the latest job (version 1 read N as a job name and the live activity stayed empty).
+pub const REQUIRED_HELPER_VERSION: u64 = 2;
+
+/// The research helper scripts shipped inside this build (source: `tools/rosetta/`). They are the generic JSON bridge, the
+/// job runner and the provider layer only: no game data, no findings and no keys. The research engine and the collection stay in
+/// the person's own ROSETTA folder. "Update research tools" writes exactly these files, so the helper installs and updates
+/// together with EmuWiz and a stale copy cannot linger unnoticed.
+pub const HELPER_FILES: [(&str, &str); 3] = [
+    (
+        "rosetta_bridge.py",
+        include_str!("../../../tools/rosetta/rosetta_bridge.py"),
+    ),
+    (
+        "rosetta_job.py",
+        include_str!("../../../tools/rosetta/rosetta_job.py"),
+    ),
+    (
+        "rosetta_providers.py",
+        include_str!("../../../tools/rosetta/rosetta_providers.py"),
+    ),
+];
+
+/// The `BRIDGE_VERSION` of the shipped helper.
+pub fn shipped_helper_version() -> Option<u64> {
+    let (_, text) = HELPER_FILES[0];
+    text.lines()
+        .find_map(|l| l.strip_prefix("BRIDGE_VERSION = "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+}
+
+/// Writes the shipped helper into `<collection>/tools/`, which must already be a real folder (it holds the research engine).
+/// Only the three helper files are touched; a differing file that is replaced is first kept as `<name>.previous`.
+/// Returns the names written. Symlinks are refused and nothing is written outside that folder.
+pub fn install_helper(collection: &Path) -> Result<Vec<String>, BridgeError> {
+    let tools = collection.join("tools");
+    match std::fs::symlink_metadata(&tools) {
+        Ok(m) if m.file_type().is_dir() => {}
+        _ => {
+            return Err(BridgeError::NotFound(format!(
+                "{} has no tools folder; choose your ROSETTA collection folder first",
+                collection.display()
+            )));
+        }
+    }
+    let mut written = Vec::new();
+    for (name, text) in HELPER_FILES {
+        let target = tools.join(name);
+        match std::fs::symlink_metadata(&target) {
+            Ok(m) if m.file_type().is_symlink() || !m.file_type().is_file() => {
+                return Err(BridgeError::Failed(format!(
+                    "{} is not a regular file; refusing to replace it",
+                    target.display()
+                )));
+            }
+            Ok(_) => {
+                if std::fs::read_to_string(&target).is_ok_and(|old| old == text) {
+                    continue;
+                }
+                std::fs::copy(&target, tools.join(format!("{name}.previous")))
+                    .map_err(|e| BridgeError::Failed(format!("could not keep {name}: {e}")))?;
+            }
+            Err(_) => {}
+        }
+        let temp = tools.join(format!(".{name}.new"));
+        std::fs::write(&temp, text)
+            .and_then(|()| std::fs::rename(&temp, &target))
+            .map_err(|e| BridgeError::Failed(format!("could not write {name}: {e}")))?;
+        written.push(name.to_string());
+    }
+    Ok(written)
+}
+
 pub const QUICK: Duration = Duration::from_secs(20);
 /// Longest a call that talks to a model server (test, models, capability check) may take.
 pub const NETWORK: Duration = Duration::from_secs(300);
@@ -270,6 +345,21 @@ impl RosettaBridge {
             .collect()
     }
 
+    /// Refuses a research helper older than [`REQUIRED_HELPER_VERSION`] (or one that does not report a version at all).
+    pub fn check_version(&self) -> Result<(), BridgeError> {
+        let found = self
+            .call(&["version"], None, QUICK)
+            .ok()
+            .and_then(|v| v.get("bridge_version").and_then(Value::as_u64));
+        match found {
+            Some(n) if n >= REQUIRED_HELPER_VERSION => Ok(()),
+            other => Err(BridgeError::Failed(format!(
+                "The research tools in your ROSETTA folder are out of date (version {}, this EmuWiz needs {REQUIRED_HELPER_VERSION} or newer). Update the tools folder from your current ROSETTA copy; nothing was started.",
+                other.map_or_else(|| "unknown".to_string(), |n| n.to_string())
+            ))),
+        }
+    }
+
     /// `(system id, supported, reason when not)`.
     pub fn systems(&self) -> Result<Vec<(String, bool, String)>, BridgeError> {
         let v = self.call(&["systems"], None, QUICK)?;
@@ -454,5 +544,112 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bridge = fake(dir.path(), "not json");
         assert!(matches!(bridge.systems(), Err(BridgeError::Failed(_))));
+    }
+    #[test]
+    fn a_helper_older_than_required_is_refused_and_a_current_one_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = fake(dir.path(), r#"{"bridge_version":1}"#);
+        let err = old.check_version().unwrap_err().to_string();
+        assert!(
+            err.contains("out of date") && err.contains("version 1"),
+            "{err}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let current = fake(
+            dir.path(),
+            &format!(r#"{{"bridge_version":{REQUIRED_HELPER_VERSION}}}"#),
+        );
+        assert!(current.check_version().is_ok());
+    }
+
+    #[test]
+    fn a_helper_that_reports_no_version_is_treated_as_out_of_date() {
+        // An old helper answers an unknown command with an error object (or nothing useful).
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = fake(dir.path(), r#"{"error":"unknown command"}"#);
+        let err = bridge.check_version().unwrap_err().to_string();
+        assert!(
+            err.contains("out of date") && err.contains("unknown"),
+            "{err}"
+        );
+    }
+    #[test]
+    fn the_shipped_helper_reports_the_version_this_build_requires() {
+        assert_eq!(shipped_helper_version(), Some(REQUIRED_HELPER_VERSION));
+    }
+
+    #[test]
+    fn install_helper_writes_only_the_three_files_and_keeps_what_it_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = dir.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(tools.join("rosetta_bridge.py"), "old helper").unwrap();
+        std::fs::write(tools.join("local_researcher.py"), "engine, untouched").unwrap();
+        let written = install_helper(dir.path()).unwrap();
+        assert_eq!(written.len(), 3);
+        assert_eq!(
+            std::fs::read_to_string(tools.join("rosetta_bridge.py")).unwrap(),
+            HELPER_FILES[0].1
+        );
+        assert_eq!(
+            std::fs::read_to_string(tools.join("rosetta_bridge.py.previous")).unwrap(),
+            "old helper"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tools.join("local_researcher.py")).unwrap(),
+            "engine, untouched"
+        );
+        // Running it again changes nothing.
+        assert!(install_helper(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn install_helper_refuses_a_missing_tools_folder_and_a_symlinked_target() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            install_helper(dir.path()),
+            Err(BridgeError::NotFound(_))
+        ));
+        let tools = dir.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let elsewhere = dir.path().join("elsewhere.py");
+        std::fs::write(&elsewhere, "keep me").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, tools.join("rosetta_job.py")).unwrap();
+        assert!(matches!(
+            install_helper(dir.path()),
+            Err(BridgeError::Failed(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn the_shipped_helper_passes_its_own_self_test() {
+        // The self-test is the regression guard for `job-status --from N` (it failed on the broken helper).
+        let Ok(python) = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+        else {
+            return; // no Python here: the self-test runs wherever Python exists
+        };
+        assert!(python.status.success());
+        let dir = tempfile::tempdir().unwrap();
+        let tools = dir.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        install_helper(dir.path()).unwrap();
+        std::fs::write(
+            tools.join("test_rosetta_bridge.py"),
+            include_str!("../../../tools/rosetta/test_rosetta_bridge.py"),
+        )
+        .unwrap();
+        let out = std::process::Command::new("python3")
+            .args(["-I", "test_rosetta_bridge.py"])
+            .current_dir(&tools)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

@@ -10,6 +10,11 @@ use super::tests::{fixture, frame};
 
 /// A fake bridge: logs each command to `calls.txt` and answers with canned JSON.
 fn fake_bridge(dir: &Path) -> RosettaBridge {
+    fake_bridge_with_status(dir, r#"{"state":"idle"}"#)
+}
+
+/// The same fake, but `job-status` answers with `status` (a JSON object).
+fn fake_bridge_with_status(dir: &Path, status: &str) -> RosettaBridge {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir.join("tools")).unwrap();
     let script = dir.join("tools/rosetta_bridge.py");
@@ -23,11 +28,13 @@ case "$1" in
 providers) echo '{{"profiles":[{{"name":"home","base_url":"http://127.0.0.1:8080/v1","model":"m","minutes_per_game":12,"max_turns":50,"tools_ok":true,"vision":false,"has_key":true}}]}}';;
 systems) echo '{{"systems":{{"megadrive":{{"supported":true,"reason":""}},"snes":{{"supported":false,"reason":"no tools yet"}}}}}}';;
 compare) echo '{{"runs":[{{"job":"centre:home:independent:x","model":"m","file":"G.md","reproduced":1,"findings":2,"seconds":90,"tokens_in":1000,"tokens_out":200}}]}}';;
-job-status) echo '{{"state":"idle"}}';;
+version) echo '{{"bridge_version":2}}';;
+job-status) echo '{status}';;
 *) echo '{{"ok":true}}';;
 esac
 "#,
-            log = dir.join("calls.txt").display()
+            log = dir.join("calls.txt").display(),
+            status = status
         ),
     )
     .unwrap();
@@ -125,4 +132,103 @@ fn a_missing_research_folder_is_explained_not_a_crash() {
     assert!(app.rosetta.bridge.is_err());
     frame(&context, &mut app, [1024.0, 768.0]);
     assert!(app.rosetta.bridge.is_err());
+}
+
+#[test]
+fn a_job_that_is_already_running_is_followed_and_shows_its_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.bridge = Ok(fake_bridge_with_status(
+        dir.path(),
+        r#"{"job_id":"j1","state":"running","next_line":1,"lines":["disassembling 000200"],"results":[],"errors":[]}"#,
+    ));
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
+    for _ in 0..8 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    assert!(
+        app.rosetta.running(),
+        "a job started before this window opened must be followed"
+    );
+    assert!(
+        app.rosetta
+            .activity
+            .iter()
+            .any(|l| l.contains("disassembling 000200")),
+        "its live lines must reach the page: {:?}",
+        app.rosetta.activity
+    );
+    assert!(
+        !calls(dir.path()).contains("job-start"),
+        "following a job never starts one"
+    );
+}
+
+#[test]
+fn a_stale_research_helper_is_refused_with_an_explanation_and_nothing_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = fake_bridge(dir.path());
+    // Replace the fake's version answer with an old one.
+    let script = dir.path().join("tools/rosetta_bridge.py");
+    let text = std::fs::read_to_string(&script)
+        .unwrap()
+        .replace(r#""bridge_version":2"#, r#""bridge_version":1"#);
+    std::fs::write(&script, text).unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.bridge = Ok(bridge);
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
+    for _ in 0..8 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    let message = app
+        .rosetta
+        .bridge
+        .as_ref()
+        .err()
+        .cloned()
+        .unwrap_or_default();
+    assert!(message.contains("out of date"), "{message}");
+    assert!(!calls(dir.path()).contains("job-start"));
+}
+
+#[test]
+fn updating_the_research_tools_installs_the_shipped_helper_only_when_asked() {
+    use archivefs_core::rosetta_bridge::HELPER_FILES;
+    let dir = tempfile::tempdir().unwrap();
+    let tools = dir.path().join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::write(tools.join("rosetta_bridge.py"), "old helper").unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.folder = dir.path().display().to_string();
+    app.rosetta.relocate();
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
+    // Showing the page (even with a stale helper) writes nothing: only the button does.
+    for _ in 0..3 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    assert_eq!(
+        std::fs::read_to_string(tools.join("rosetta_bridge.py")).unwrap(),
+        "old helper"
+    );
+    app.rosetta.update_helper(&context);
+    for _ in 0..8 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    assert_eq!(
+        std::fs::read_to_string(tools.join("rosetta_bridge.py")).unwrap(),
+        HELPER_FILES[0].1
+    );
+    assert!(
+        app.rosetta
+            .notes
+            .iter()
+            .any(|n| n.contains("Research tools updated"))
+    );
 }

@@ -4,6 +4,10 @@
 //! research tools on standard input, is stored apart from the profiles by those tools, and is
 //! never shown again: this page only learns whether one is saved.
 use archivefs_core::rosetta_bridge::Profile;
+
+/// Typical local addresses (both speak the OpenAI-compatible API; nothing here launches either server).
+const LLAMA_CPP_ADDRESS: &str = "http://127.0.0.1:8080/v1";
+const OLLAMA_ADDRESS: &str = "http://127.0.0.1:11434/v1";
 use eframe::egui;
 
 use super::rosetta_hub::{Reply, Rosetta};
@@ -34,7 +38,7 @@ impl Form {
 
     fn clear(&mut self) {
         *self = Self {
-            base_url: "http://127.0.0.1:8080/v1".into(),
+            base_url: LLAMA_CPP_ADDRESS.into(),
             minutes: "12".into(),
             turns: "50".into(),
             ..Self::default()
@@ -104,6 +108,7 @@ pub(super) fn show(ui: &mut egui::Ui, r: &mut Rosetta) {
     });
     if let Err(message) = &r.bridge {
         wrapped(ui, message.clone(), kit::SMALL);
+        helper_update_row(ui, r);
         return;
     }
     ui.add_space(kit::GAP);
@@ -207,6 +212,16 @@ pub(super) fn show(ui: &mut egui::Ui, r: &mut Rosetta) {
                 "http://host:port/v1",
                 false,
             );
+            ui.label("");
+            ui.horizontal_wrapped(|ui| {
+                if kit::secondary_button(ui, "Use the llama.cpp address").clicked() {
+                    form.base_url = LLAMA_CPP_ADDRESS.into();
+                }
+                if kit::secondary_button(ui, "Use the Ollama address").clicked() {
+                    form.base_url = OLLAMA_ADDRESS.into();
+                }
+            });
+            ui.end_row();
             field(
                 ui,
                 "API key (optional)",
@@ -370,5 +385,21 @@ mod tests {
         assert_eq!(f.profile(Some(&saved)).tools_ok, Some(true));
         f.model = "m2".into();
         assert_eq!(f.profile(Some(&saved)).tools_ok, None);
+    }
+}
+
+/// Offers the helper that ships with this EmuWiz when the collection's own copy is missing or out of date. Writes only on click.
+pub(super) fn helper_update_row(ui: &mut egui::Ui, r: &mut super::rosetta_hub::Rosetta) {
+    if !r.can_update_helper() {
+        return;
+    }
+    wrapped(
+        ui,
+        "This EmuWiz includes the current research helper. Updating writes three files into your ROSETTA tools folder (the old ones are kept as .previous) and touches nothing else.".to_string(),
+        kit::SMALL,
+    );
+    if kit::secondary_button(ui, "Update research tools").clicked() {
+        let ctx = ui.ctx().clone();
+        r.update_helper(&ctx);
     }
 }

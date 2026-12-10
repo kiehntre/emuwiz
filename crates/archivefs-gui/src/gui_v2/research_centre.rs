@@ -81,7 +81,7 @@ impl App {
             kit::card_frame(ui, |ui| {
                 wrapped(
                     ui,
-                    format!("The research tools were not found. {message}"),
+                    format!("The research tools cannot be used. {message}"),
                     kit::BODY,
                 );
                 wrapped(
@@ -89,6 +89,7 @@ impl App {
                     "Open Settings, AI Providers, and set the ROSETTA folder.",
                     kit::BODY,
                 );
+                super::ai_providers::helper_update_row(ui, &mut self.rosetta);
             });
             return;
         }
@@ -118,25 +119,27 @@ impl App {
             ui.add_space(6.0);
         }
         kit::section_title(ui, "Systems");
+        // Supported systems are chips; the rest is one wrapped sentence. A chip per unsupported system wrapped its
+        // label inside whatever width was left on the row, so near the edge each word got its own line and the page
+        // grew far past its content (seen in the real GUI).
         ui.horizontal_wrapped(|ui| {
-            for (id, supported, reason) in &r.systems {
-                let label = if *supported {
-                    format!("{id}: supported")
-                } else {
-                    format!("{id}: not supported yet")
-                };
-                kit::status_chip(
-                    ui,
-                    &label,
-                    if *supported {
-                        Chip::Good
-                    } else {
-                        Chip::Neutral
-                    },
-                )
-                .on_hover_text(reason);
+            for (id, _, reason) in r.systems.iter().filter(|(_, supported, _)| *supported) {
+                kit::status_chip(ui, &format!("{id}: supported"), Chip::Good).on_hover_text(reason);
             }
         });
+        let others: Vec<&str> = r
+            .systems
+            .iter()
+            .filter(|(_, supported, _)| !*supported)
+            .map(|(id, _, _)| id.as_str())
+            .collect();
+        if !others.is_empty() {
+            wrapped(
+                ui,
+                format!("Not supported yet: {}.", others.join(", ")),
+                kit::SMALL,
+            );
+        }
         wrapped(
             ui,
             "Only systems marked supported can be researched. The others have no disassembler or emulator tools wired in yet.",
@@ -407,7 +410,7 @@ impl App {
             );
         }
         kit::card_frame(ui, |ui| {
-            egui::ScrollArea::vertical().max_height(320.0).stick_to_bottom(true).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().min_scrolled_height(240.0).max_height(320.0).stick_to_bottom(true).auto_shrink([false, true]).show(ui, |ui| {
                 if r.activity.is_empty() {
                     wrapped(ui, "Disassembly, references, emulator experiments and the model's reasoning appear here while research runs.", kit::SMALL);
                 }
