@@ -4046,6 +4046,17 @@ mod identity_reason_wording_tests {
     }
 
     #[test]
+    fn the_arcade_setup_action_opens_the_arcade_check_page() {
+        assert_eq!(
+            crate::gui_v2::native_workflows::route_for_action(
+                ReadinessAction::SetUpArcadeVerification,
+                7
+            ),
+            Some(crate::gui_v2::routes::Route::PlatformCheck("Arcade".into()))
+        );
+    }
+
+    #[test]
     fn launch_page_blockers_differ_per_reason() {
         use IdentityUnknownReason as R;
         let texts: Vec<_> = [R::SystemNotChosen, R::UnsupportedArchive, R::NotConfirmed]

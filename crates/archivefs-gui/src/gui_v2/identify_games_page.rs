@@ -33,6 +33,7 @@ impl Card {
 enum Pressed {
     Identify(String),
     Review(String),
+    SetUpArcade(String),
 }
 
 impl App {
@@ -132,10 +133,16 @@ impl App {
                     );
                 }
                 if card.platform.eq_ignore_ascii_case("Arcade") && !arcade_ready {
-                    page_kit::status_chip(ui, "Needs a MAME catalogue", Chip::Attention)
+                    page_kit::status_chip(ui, "Needs a MAME catalogue", Chip::Attention);
+                    if page_kit::secondary_button(ui, "Set up arcade verification")
                         .on_hover_text(
-                            "Add and validate a MAME catalogue in DAT Catalogues first.",
-                        );
+                            "Checks your MAME catalogue, gives it the Arcade system and saves \
+                             it. Your game files are never changed.",
+                        )
+                        .clicked()
+                    {
+                        pressed = Some(Pressed::SetUpArcade(card.platform.clone()));
+                    }
                 } else if card.summary.no_data > 0 {
                     page_kit::status_chip(ui, "Needs catalogue data", Chip::Neutral);
                 }
@@ -168,6 +175,12 @@ impl App {
             // Both open the system's own page: its tally and its list of games
             // that need a decision.
             Some(Pressed::Identify(platform) | Pressed::Review(platform)) => {
+                self.check_platform(platform);
+            }
+            Some(Pressed::SetUpArcade(platform)) => {
+                if let Some(workflows) = self.native_workflows.as_mut() {
+                    workflows.app.sources_ui.arcade_setup_requested = true;
+                }
                 self.check_platform(platform);
             }
             None => {}

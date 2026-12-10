@@ -6830,7 +6830,7 @@ impl DatSourcesPageState {
     }
 
     /// The one guided arcade step: see [`DatSourcesPageAction::SetUpArcadeVerification`].
-    fn set_up_arcade_verification(&mut self) {
+    pub(crate) fn set_up_arcade_verification(&mut self) {
         if self.is_busy() {
             return;
         }
@@ -16098,6 +16098,12 @@ impl ArchiveFsApp {
         page.native_verification_busy = self.sources_ui.dat_sources_ui.simple.verification.busy();
         let verification_saved =
             std::mem::take(&mut self.sources_ui.dat_sources_ui.simple.verification.saved);
+        // The guided arcade step asked for from a game card or the Identify
+        // chip: run it once the page is idle, exactly as its own button would.
+        if simple_check && self.sources_ui.arcade_setup_requested && !page.is_busy() {
+            self.sources_ui.arcade_setup_requested = false;
+            page.set_up_arcade_verification();
+        }
         let dat_changed = page.poll() || verification_saved;
         if dat_changed && !page.is_busy() {
             self.sources_ui.dat_sources_ui.catalogue_picker.invalidate();
