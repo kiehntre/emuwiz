@@ -6729,6 +6729,7 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::ReviewIdentity
         | ReadinessAction::VerifyIdentity
         | ReadinessAction::ChooseSystem => Some(Route::ReviewIdentity(game_id)),
+        ReadinessAction::SetUpArcadeVerification => Some(Route::Section(Section::Check)),
         ReadinessAction::CheckGamesFolder => Some(Route::Section(Section::Sources)),
         ReadinessAction::ReviewProblem => Some(Route::Section(Section::Problems)),
     }
