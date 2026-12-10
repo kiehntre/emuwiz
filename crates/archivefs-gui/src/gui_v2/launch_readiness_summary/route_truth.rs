@@ -73,7 +73,10 @@ pub(crate) fn assess(input: &LaunchReadinessInput) -> RouteVerdict {
     {
         return RouteVerdict::Constructible;
     }
-    match gamer_play_action(input) {
+    // Only ever called by background workers (the route cache's worker and
+    // the background readiness check): they read the row's link answer
+    // themselves instead of being handed "not known yet".
+    match crate::storage_gate::waiting(|| gamer_play_action(input)) {
         GamerPlayAction::Launch(_) => RouteVerdict::Constructible,
         GamerPlayAction::BlockedTyped(blocker) => {
             RouteVerdict::Refused(refusal_for(plan, candidate, blocker))

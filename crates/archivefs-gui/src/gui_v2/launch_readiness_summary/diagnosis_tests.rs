@@ -247,7 +247,11 @@ fn a_stale_result_offers_recheck_and_will_not_reuse_the_old_approval() {
         Some(ReadinessAction::RecheckReadiness)
     );
     let text = text_of(&summary);
-    assert!(text.contains("Recheck readiness"));
+    assert_eq!(
+        action_label(ReadinessAction::RecheckReadiness),
+        "Check again"
+    );
+    assert!(text.contains("Check again"));
     assert!(text.contains("will not reuse an old approval"));
 }
 
@@ -924,7 +928,11 @@ fn the_library_card_says_the_real_reason_a_game_file_was_refused() {
         tracker.finished(Some(7), Some(LaunchFailure::new(None, said.into())));
         summary.attempt = tracker.for_game(7).cloned();
         let card = compact(&summary, false);
-        assert!(card.reason.contains(said), "{}", card.reason);
+        // The card leads with "<Emulator> could not be started: <why>" (the
+        // wording the readiness summary gives every refused start).
+        let shown = said.replacen(" was not started", " could not be started", 1);
+        assert!(card.reason.contains(&shown), "{}", card.reason);
+        assert!(!card.reason.contains(said), "{}", card.reason);
         assert_eq!(card.play_enabled, before.play_enabled, "Play is unchanged");
     }
     // A refused cheat launch does not speak for the game itself.

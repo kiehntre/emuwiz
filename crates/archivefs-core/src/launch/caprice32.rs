@@ -26,7 +26,7 @@ mod tests;
 
 pub use autostart::{Caprice32Autostart, autostart_for_dsk};
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -53,7 +53,7 @@ pub const DISPLAY_NAME: &str = "Caprice32";
 pub const CLASSIFICATION: super::native_support::NativeAdapterClassification =
     super::native_support::NativeAdapterClassification::VerifiedLaunchable;
 pub const PLATFORM_ID: &str = "Amstrad CPC";
-pub const DISPOSABLE_SESSION_WARNING: &str = "Temporary Caprice32 session: disk and tape changes are discarded; persistent-save sessions are not supported.";
+pub const DISPOSABLE_SESSION_WARNING: &str = "Caprice32 does not save a game's disk by itself. To keep what a game saved: press F1, choose Load/Save, then Save, Drive A, and pick this game's disk. EmuWiz keeps that disk for next time and never changes your original. Without that step, disk changes are discarded when Caprice32 closes. Tape changes are always discarded.";
 
 /// Which CPCEMU disk container a `.dsk` file claims to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,6 +468,18 @@ impl Caprice32Plan {
         if let Some(autostart) = &self.autostart {
             arguments.push(format!("--autocmd={}", autostart.command()).into());
         }
+        if primary.kept_disk.is_some()
+            && let Some(folder) = primary.scratch_path.parent()
+        {
+            // Caprice32 writes a changed disk to its file only when the
+            // player saves it from the F1 menu (measured, 4.6.0). That
+            // dialog then opens on the kept disk (`disk.dsk`).
+            let mut folder_override = OsString::from("file.dsk_path=");
+            folder_override.push(folder);
+            folder_override.push("/");
+            arguments.push("-O".into());
+            arguments.push(folder_override);
+        }
         arguments.push(primary.scratch_path.clone().into_os_string());
         Ok(PreparedProcessCommand {
             executable: self.profile.executable.clone(),
@@ -482,9 +494,31 @@ impl Caprice32Plan {
         profile: &Caprice32Profile,
         media: &Caprice32Media,
     ) -> Result<PreparedCaprice32, Caprice32Error> {
+        self.prepare_keeping_saves_in(manager, profile, media, None)
+    }
+
+    /// [`Self::prepare`] with the place disk games' kept working copies
+    /// live (tests use a private one): EmuWiz's kept copies.
+    pub fn prepare_keeping_saves_in(
+        &self,
+        manager: &SandboxManager,
+        profile: &Caprice32Profile,
+        media: &Caprice32Media,
+        saves: Option<&crate::launch::safe_launch_sandbox::KeptDisks>,
+    ) -> Result<PreparedCaprice32, Caprice32Error> {
         self.fresh(profile, media)?;
-        let sandbox = manager.prepare(&self.sandbox)?;
+        let mut sandbox = manager.prepare(&self.sandbox)?;
         self.fresh(profile, media)?;
+        // A disk is played from the game's kept working copy (owner
+        // instructions 8 and 10, 2026-12-05), linked or not; the library
+        // original is never written. The checks above ran on the original's
+        // bytes. A tape keeps its disposable copy.
+        if media.format == Caprice32MediaFormat::Dsk {
+            match saves {
+                Some(store) => sandbox.use_persistent_copies(store, "Caprice32")?,
+                None => sandbox.use_persistent_copies(&manager.disk_copies()?, "Caprice32")?,
+            }
+        }
         let command = self.command(&sandbox)?;
         Ok(PreparedCaprice32 {
             plan: self.clone(),

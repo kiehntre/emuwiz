@@ -71,6 +71,28 @@ fn checked_binding(
     checked(&binding.path, binding.identity, kind, label)
 }
 
+/// Game media (the selected disc and its track files): bound through the
+/// shared link gate when the row involves a library link (the profile still
+/// names the row path), otherwise the strict check. Only game media goes
+/// through here; the executable, profile and firmware stay strict.
+fn checked_media(
+    binding: &AmiberryCdFileBinding,
+    kind: AmiberryCdLaunchPreflightErrorKind,
+    label: &str,
+) -> Result<(), AmiberryCdLaunchPreflightError> {
+    match crate::launch::linked_content::linked_file_identity(&binding.path) {
+        Some(linked) => {
+            let current =
+                linked.map_err(|detail| error(kind, format!("{label} unavailable: {detail}")))?;
+            if current != binding.identity {
+                return Err(error(kind, format!("{label} changed since authorization")));
+            }
+            Ok(())
+        }
+        None => checked_binding(binding, kind, label),
+    }
+}
+
 fn prepared(command: AmiberryCdCommand) -> PreparedProcessCommand {
     PreparedProcessCommand {
         executable: command.executable,
@@ -99,13 +121,13 @@ pub fn preflight_amiberry_cd_launch(
         AmiberryCdLaunchPreflightErrorKind::ProfileDrift,
         "Amiberry profile",
     )?;
-    checked_binding(
+    checked_media(
         &request.selected_content,
         AmiberryCdLaunchPreflightErrorKind::ContentDrift,
         "selected CD media",
     )?;
     for dependency in &request.media_dependencies {
-        checked_binding(
+        checked_media(
             dependency,
             AmiberryCdLaunchPreflightErrorKind::DependencyDrift,
             "CD media dependency",
@@ -332,21 +354,45 @@ mod tests {
             AmiberryCdLaunchPreflightErrorKind::ContentDrift
         );
     }
+    #[cfg(unix)]
     #[test]
-    fn symlinked_media_is_rejected() {
-        let f = Fixture::new();
-        let other = f.root.join("other");
-        File::create(&other).unwrap();
-        #[cfg(unix)]
-        fs::remove_file(&f.request.selected_content.path).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&other, &f.request.selected_content.path).unwrap();
-        #[cfg(unix)]
+    fn a_library_link_to_the_disc_launches_and_a_retargeted_or_broken_one_is_refused() {
+        let mut f = Fixture::new();
+        let real = f.request.selected_content.path.clone();
+        let library = f.root.join("library");
+        fs::create_dir(&library).unwrap();
+        let link = library.join("disc.iso");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // The request names the row (link) path; the bound identity is the
+        // file it leads to.
+        f.request.selected_content = AmiberryCdFileBinding {
+            path: link.clone(),
+            identity: crate::launch::linked_content::linked_file_identity(&link)
+                .expect("the row is a link")
+                .expect("the link is usable"),
+        };
+        let p = preflight_amiberry_cd_launch(&f.request, &f.readiness, &f.machine, true).unwrap();
+        assert_eq!(p.arguments[0], "--config");
+        assert_eq!(fs::read(&real).unwrap(), b"x");
+        // The link now leads to another file: refused.
+        let other = f.root.join("other.iso");
+        File::create(&other)
+            .unwrap()
+            .write_all(b"another disc")
+            .unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
         assert_eq!(
             preflight_amiberry_cd_launch(&f.request, &f.readiness, &f.machine, true)
                 .unwrap_err()
                 .kind,
             AmiberryCdLaunchPreflightErrorKind::ContentDrift
         );
+        // The link leads nowhere: refused with the cause.
+        fs::remove_file(&other).unwrap();
+        let error =
+            preflight_amiberry_cd_launch(&f.request, &f.readiness, &f.machine, true).unwrap_err();
+        assert_eq!(error.kind, AmiberryCdLaunchPreflightErrorKind::ContentDrift);
+        assert!(error.detail.contains("not there"), "{}", error.detail);
     }
 }

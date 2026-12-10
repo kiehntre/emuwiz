@@ -887,7 +887,11 @@ pub fn verify_selected_atr(
             "only a direct .atr disk image is supported; other Atari 8-bit formats are not launched.".into(),
         ));
     }
-    let (bytes, identity) = read_bound_file(path, MAX_ATR_BYTES)
+    // A game reached through a library link is read at its real file; the
+    // row stays the game's path (the launch resolves it again).
+    let real = super::linked_content::file_to_check(path)
+        .map_err(|detail| game(format!("{detail}. Recheck this game.")))?;
+    let (bytes, identity) = read_bound_file(&real, MAX_ATR_BYTES)
         .map_err(|detail| game(format!("{detail}. Recheck this game.")))?;
     if identity != *offered {
         return Err(game(

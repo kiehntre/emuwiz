@@ -101,6 +101,7 @@ const XEX_MEDIA_ID: &str = "4C27792A";
 fn base_roots(fixture: &Fixture) -> XeniaProfileDiscoveryRoots {
     XeniaProfileDiscoveryRoots {
         explicit_configuration_roots: vec![fixture.root.clone()],
+        chosen_executable: None,
     }
 }
 

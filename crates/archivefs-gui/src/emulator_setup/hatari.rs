@@ -451,9 +451,17 @@ pub(crate) fn gather_checked(
                     expected_machine_model: inspection.config.machine.model,
                     disk_drive: 'A',
                     ipf_backend_available: false,
-                    expected_content_identity: std::fs::symlink_metadata(&selection.path)
-                        .ok()
-                        .map(|m| launch::process_spawn::CapturedFileIdentity::capture(&m)),
+                    // A library link is bound to the opened target through
+                    // the shared link gate; core refuses with the cause if
+                    // the link cannot be used.
+                    expected_content_identity: match launch::linked_content::linked_file_identity(
+                        &selection.path,
+                    ) {
+                        Some(linked) => linked.ok(),
+                        None => std::fs::symlink_metadata(&selection.path)
+                            .ok()
+                            .map(|m| launch::process_spawn::CapturedFileIdentity::capture(&m)),
+                    },
                     expected_config_identity: std::fs::symlink_metadata(&profile.config_path)
                         .ok()
                         .map(|m| launch::process_spawn::CapturedFileIdentity::capture(&m)),

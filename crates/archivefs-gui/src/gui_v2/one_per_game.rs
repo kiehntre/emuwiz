@@ -1023,34 +1023,44 @@ impl App {
     /// All Games / One per Game, and its options.
     pub(super) fn one_per_game_bar(&mut self, ui: &mut egui::Ui) {
         let before = self.one_per_game.view;
+        ui.horizontal_wrapped(|ui| self.one_per_game_controls(ui));
+        self.one_per_game_view_changed(before);
+    }
+
+    /// The View choices themselves, drawn into the row they are given (the
+    /// Library puts them on the collections row to save a line of height).
+    pub(super) fn one_per_game_controls(&mut self, ui: &mut egui::Ui) {
         let scoped = self.collections.scoped().is_some();
-        ui.horizontal_wrapped(|ui| {
-            let view = &mut self.one_per_game.view;
-            ui.label("View:");
-            for (value, text, hint) in [
-                (false, "All Games", "Every file in your library, one row each."),
-                (
-                    true,
-                    "One per Game",
-                    "One row per game. Every other version stays available under it.",
-                ),
-            ] {
-                if ui
-                    .add(egui::Button::new(text).selected(view.enabled == value))
-                    .on_hover_text(hint)
-                    .clicked()
-                {
-                    view.enabled = value;
-                }
+        let view = &mut self.one_per_game.view;
+        ui.label("View:");
+        for (value, text, hint) in [
+            (
+                false,
+                "All Games",
+                "Every file in your library, one row each.",
+            ),
+            (
+                true,
+                "One per Game",
+                "One row per game. Every other version stays available under it.",
+            ),
+        ] {
+            if ui
+                .add(egui::Button::new(text).selected(view.enabled == value))
+                .on_hover_text(hint)
+                .clicked()
+            {
+                view.enabled = value;
             }
-            if !view.enabled {
-                return;
-            }
-            if scoped {
-                ui.label("Favourites and collections always list the exact files in them.");
-                return;
-            }
-            ui.menu_button("Options", |ui| {
+        }
+        if !view.enabled {
+            return;
+        }
+        if scoped {
+            ui.label("Favourites and collections always list the exact files in them.");
+            return;
+        }
+        ui.menu_button("Options", |ui| {
                 ui.set_min_width(330.0);
                 ui.checkbox(&mut view.suggested, "Also suggest groups by name");
                 ui.small("Off by default. These groups come from file names, installed catalogues' names and file sizes; contents are never compared, so they are not proof of anything. Their choices last until you close EmuWiz. Arcade and ZX Spectrum games are never grouped by name.");
@@ -1067,29 +1077,30 @@ impl App {
                 );
                 ui.small("Off by default. One row for a game you have on several systems, opening on the system you prefer; every system stays one click away. Only games you confirm are grouped. Suggestions come from RomM's game ids, never from names alone.");
             });
-            if view.across_systems && ui.button("Same game on several systems").clicked() {
-                self.one_per_game.review_open = true;
-            }
-            if ui.button("Counts by system").clicked() {
-                self.one_per_game.counts_open = true;
-            }
-            if self.one_per_game.index().is_none() && self.one_per_game.busy() {
-                ui.spinner();
-                ui.label("Working out which files are the same game…");
-            } else if let Some((_, error)) =
-                self.one_per_game.failed.as_ref().filter(|(sources, _)| {
-                    self.one_per_game
-                        .current
-                        .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, sources))
-                })
-            {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("Showing all games: editions could not be worked out ({error})."),
-                );
-            }
-        });
+        if view.across_systems && ui.button("Same game on several systems").clicked() {
+            self.one_per_game.review_open = true;
+        }
+        if ui.button("Counts by system").clicked() {
+            self.one_per_game.counts_open = true;
+        }
+        if self.one_per_game.index().is_none() && self.one_per_game.busy() {
+            ui.spinner();
+            ui.label("Working out which files are the same game…");
+        } else if let Some((_, error)) = self.one_per_game.failed.as_ref().filter(|(sources, _)| {
+            self.one_per_game
+                .current
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, sources))
+        }) {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("Showing all games: editions could not be worked out ({error})."),
+            );
+        }
+    }
+
+    /// Records a change of the View choices made since `before`.
+    pub(super) fn one_per_game_view_changed(&mut self, before: ViewPreferences) {
         if self.one_per_game.view != before {
             self.one_per_game.version += 1;
             self.browse_play_reset_scroll();
@@ -1559,7 +1570,10 @@ impl App {
             .resizable(true)
             .vscroll(true)
             .hscroll(true)
-            .default_width(1000.0)
+            // As wide as the screen allows: the table's last column (By name)
+            // is wider now that text is larger, and should not hide behind a
+            // horizontal scroll bar when the window has room.
+            .default_width((context.content_rect().width() - 80.0).clamp(600.0, 1500.0))
             .max_height((context.content_rect().height() - 120.0).max(200.0))
             .show(context, |ui| {
                 close = ui.button("Close").clicked();

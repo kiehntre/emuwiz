@@ -98,6 +98,7 @@ fn request_for(fixture: &ReadyFixture) -> DosBoxLaunchRequest {
     DosBoxLaunchRequest {
         approval: approval_for(fixture),
         host_access: DosBoxHostAccess::none(),
+        linked: None,
         game_directory: fixture.game_directory.clone(),
         identity: dos_identity().into(),
         expected_executable: fixture.executable.clone(),
@@ -282,6 +283,7 @@ fn a_relative_game_directory_is_refused_before_spawn() {
         expected_config_path: PathBuf::from("relative/dir/dosbox.conf"),
         approval: dummy_approval(),
         host_access: DosBoxHostAccess::none(),
+        linked: None,
     })
     .unwrap_err();
     assert_eq!(
@@ -300,6 +302,7 @@ fn a_missing_game_directory_is_refused() {
         expected_config_path: PathBuf::from("/archivefs/does/not/exist/here/dosbox.conf"),
         approval: dummy_approval(),
         host_access: DosBoxHostAccess::none(),
+        linked: None,
     })
     .unwrap_err();
     assert_eq!(
@@ -547,4 +550,390 @@ fn a_user_approved_target_cannot_be_transplanted_to_another_folder() {
         preflight_dosbox_launch(&request).unwrap_err().kind,
         DosBoxLaunchPreflightErrorKind::StartCommandNotApproved
     );
+}
+
+// --- a linked game folder: private writable layer -------------------------
+
+mod linked {
+    use super::*;
+    use crate::launch::dosbox_overlay::OverlayStore;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    /// A game in `store/` (the original), linked into `library/`, and an
+    /// empty EmuWiz data folder. The stand-in for DOSBox is a shell script
+    /// run inside the real sandbox chain.
+    pub(super) struct LinkedWorld {
+        pub(super) fixture: ReadyFixture,
+        row: PathBuf,
+        pub(super) store: OverlayStore,
+    }
+
+    pub(super) fn linked_world(label: &str, script: &str) -> LinkedWorld {
+        let fixture = ready_fixture(label, "Keen", script);
+        let root = fixture.game_directory.parent().unwrap().to_path_buf();
+        std::fs::write(
+            fixture.game_directory.join("LEVELS.DAT"),
+            b"original levels",
+        )
+        .unwrap();
+        std::fs::write(
+            fixture.game_directory.join("README.TXT"),
+            b"original readme",
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("library")).unwrap();
+        let row = root.join("library/Commander Keen");
+        std::os::unix::fs::symlink(&fixture.game_directory, &row).unwrap();
+        LinkedWorld {
+            store: OverlayStore::at(root.join("data/dos-overlays")),
+            fixture,
+            row,
+        }
+    }
+
+    impl LinkedWorld {
+        pub(super) fn request(&self) -> DosBoxLaunchRequest {
+            let linked = locate_linked_dosbox_game(&self.row)
+                .expect("the link is usable")
+                .expect("a linked game folder");
+            assert_eq!(linked.folder.real, self.fixture.game_directory);
+            let mut request = request_for(&self.fixture);
+            request.linked = Some(linked);
+            request
+        }
+
+        pub(super) fn launch(&self, request: &DosBoxLaunchRequest) -> Result<String, String> {
+            let linked = request.linked.as_ref().unwrap();
+            match launch_linked_dosbox_in(request, linked, &self.store, Path::new(BWRAP_PATH)) {
+                Ok(mut process) => {
+                    let report = wait_for_exit(&mut process);
+                    let text = format!(
+                        "{:?} {}",
+                        report.status,
+                        String::from_utf8_lossy(&report.stderr)
+                    );
+                    if report.status.as_ref().is_ok_and(|status| status.success()) {
+                        Ok(text)
+                    } else {
+                        Err(format!("the session did not end cleanly: {text}"))
+                    }
+                }
+                Err(DosBoxLaunchExecutionError::Linked(reason)) => Err(reason),
+                Err(other) => Err(format!("{other:?}")),
+            }
+        }
+
+        /// Whether this machine can run the chain at all. Skips loudly.
+        fn usable(&self) -> bool {
+            let bwrap = Path::new(BWRAP_PATH);
+            if let Err(error) = probe_sandbox(bwrap) {
+                assert!(
+                    std::env::var_os("EMUWIZ_REQUIRE_SANDBOX").is_none(),
+                    "EMUWIZ_REQUIRE_SANDBOX is set but the sandbox is unusable: {error:?}"
+                );
+                eprintln!("SKIPPED (no usable bubblewrap here): {error:?}");
+                return false;
+            }
+            let linked = self.request().linked.unwrap();
+            if let Err(reason) = probe_linked_dosbox_in(&linked, &self.store, bwrap) {
+                assert!(
+                    std::env::var_os("EMUWIZ_REQUIRE_DOS_OVERLAY").is_none(),
+                    "EMUWIZ_REQUIRE_DOS_OVERLAY is set but the overlay is unusable: {reason}"
+                );
+                eprintln!("SKIPPED (no unprivileged overlay here): {reason}");
+                return false;
+            }
+            true
+        }
+
+        fn upper(&self) -> PathBuf {
+            let entries: Vec<_> = std::fs::read_dir(self.store.root())
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.path().join("row.txt").is_file())
+                .collect();
+            assert_eq!(entries.len(), 1, "exactly one layer for the game");
+            entries[0].path().join("upper")
+        }
+    }
+
+    /// Name -> (size, modified, SHA-256) of every file in `folder`, plus the
+    /// folder's own modification time under the empty name.
+    pub(super) fn snapshot(
+        folder: &Path,
+    ) -> BTreeMap<String, (u64, std::time::SystemTime, String)> {
+        let mut files = BTreeMap::new();
+        let own = std::fs::symlink_metadata(folder).unwrap();
+        files.insert(String::new(), (0, own.modified().unwrap(), String::new()));
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let metadata = std::fs::symlink_metadata(entry.path()).unwrap();
+            // A deletion is kept in the layer as a device entry, not a file.
+            let bytes = if metadata.is_file() {
+                std::fs::read(entry.path()).unwrap()
+            } else {
+                Vec::new()
+            };
+            let digest = Sha256::digest(bytes);
+            files.insert(
+                entry.file_name().to_string_lossy().into_owned(),
+                (
+                    metadata.len(),
+                    metadata.modified().unwrap(),
+                    digest.iter().map(|b| format!("{b:02x}")).collect(),
+                ),
+            );
+        }
+        files
+    }
+
+    /// Saves, changes one of the game's own files, deletes another; on a
+    /// later session finds its save again and proves it by copying it.
+    pub(super) const WRITING_GAME: &str = "#!/bin/sh\n\
+        if [ -f SAVE.DAT ]; then cp SAVE.DAT FOUND.DAT; fi\n\
+        echo 'level 3' > SAVE.DAT\n\
+        echo ' and a high score' >> LEVELS.DAT\n\
+        rm -f README.TXT\n\
+        cat LEVELS.DAT > SEEN.DAT\n";
+
+    #[test]
+    fn a_linked_game_keeps_its_save_for_the_next_session_and_never_changes_the_original() {
+        let world = linked_world("linked-save", WRITING_GAME);
+        if !world.usable() {
+            return;
+        }
+        let original = snapshot(&world.fixture.game_directory);
+        let request = world.request();
+
+        // Session 1: the game saves, changes a file and deletes one.
+        world.launch(&request).expect("session 1 starts");
+        let upper = world.upper();
+        assert_eq!(
+            std::fs::read_to_string(upper.join("SAVE.DAT")).unwrap(),
+            "level 3\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(upper.join("SEEN.DAT")).unwrap(),
+            "original levels and a high score\n"
+        );
+        assert!(!upper.join("FOUND.DAT").exists());
+        // The original: same listing, sizes, times and bytes.
+        assert_eq!(snapshot(&world.fixture.game_directory), original);
+
+        // Session 2: the save from session 1 is there, and so are the
+        // changed file and the deletion.
+        world.launch(&world.request()).expect("session 2 starts");
+        assert_eq!(
+            std::fs::read_to_string(upper.join("FOUND.DAT")).unwrap(),
+            "level 3\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(upper.join("SEEN.DAT")).unwrap(),
+            "original levels and a high score\n and a high score\n"
+        );
+        assert_eq!(snapshot(&world.fixture.game_directory), original);
+        // Nothing is left mounted or left behind beside the one layer.
+        let leftovers: Vec<_> = std::fs::read_dir(world.store.root())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("probe-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let merged = upper.parent().unwrap().join("merged");
+        assert_eq!(std::fs::read_dir(merged).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_unavailable_link_is_refused_before_anything_is_mounted_and_the_save_survives() {
+        let world = linked_world("linked-gone", WRITING_GAME);
+        if !world.usable() {
+            return;
+        }
+        let request = world.request();
+        world.launch(&request).expect("session 1 starts");
+        let upper = world.upper();
+        let kept = snapshot(&upper);
+        let layers = std::fs::read_dir(world.store.root()).unwrap().count();
+
+        // The link now leads nowhere (the disk with the game is away).
+        std::fs::remove_file(&world.row).unwrap();
+        std::os::unix::fs::symlink(world.row.with_file_name("not-there"), &world.row).unwrap();
+        let reason = world
+            .launch(&request)
+            .expect_err("a broken link is refused");
+        assert!(reason.contains("cannot be used"), "{reason}");
+        assert_eq!(snapshot(&upper), kept);
+        assert_eq!(
+            std::fs::read_dir(world.store.root()).unwrap().count(),
+            layers
+        );
+
+        // The link leads to a different folder than the one offered.
+        let elsewhere = world.fixture.game_directory.with_file_name("Other");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::copy(&world.fixture.config_path, elsewhere.join("dosbox.conf")).unwrap();
+        std::fs::remove_file(&world.row).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &world.row).unwrap();
+        let reason = world
+            .launch(&request)
+            .expect_err("a retargeted link is refused");
+        assert!(reason.contains("leads somewhere else"), "{reason}");
+        assert_eq!(snapshot(&upper), kept);
+        assert!(!elsewhere.join("SAVE.DAT").exists());
+
+        // Back where it was: the save is still used.
+        std::fs::remove_file(&world.row).unwrap();
+        std::os::unix::fs::symlink(&world.fixture.game_directory, &world.row).unwrap();
+        world
+            .launch(&world.request())
+            .expect("the game starts again");
+        assert_eq!(
+            std::fs::read_to_string(upper.join("FOUND.DAT")).unwrap(),
+            "level 3\n"
+        );
+    }
+
+    #[test]
+    fn a_computer_that_cannot_make_the_layer_refuses_and_starts_nothing() {
+        // Deterministic everywhere: this "bubblewrap" works for the plain
+        // sandbox probe and fails for both ways of layering (its own overlay,
+        // --overlay-src, and the overlay chain, the only caller that passes
+        // --uid). On a machine without user namespaces the
+        // chain fails even earlier; the outcome must be the same refusal.
+        let world = linked_world("linked-noprobe", "#!/bin/sh\necho ran > RAN.DAT\n");
+        let root = world.fixture.game_directory.parent().unwrap().to_path_buf();
+        let fake_bwrap = root.join("bwrap");
+        write_executable(
+            &fake_bwrap,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in --uid | --overlay-src) exit 1 ;; esac\ndone\nexit 0\n",
+        );
+        let original = snapshot(&world.fixture.game_directory);
+        let request = world.request();
+        let linked = request.linked.clone().unwrap();
+        let error = launch_linked_dosbox_in(&request, &linked, &world.store, &fake_bwrap)
+            .err()
+            .expect("refused");
+        let DosBoxLaunchExecutionError::Linked(reason) = error else {
+            panic!("expected the layer to be the reason: {error:?}");
+        };
+        assert!(reason.contains("private writable layer"), "{reason}");
+        // The player is told what can be done instead.
+        assert!(reason.contains("Make a copy"), "{reason}");
+        // Nothing ran, nothing was written to the original, no layer was
+        // made for the game and the probe's own folders are gone.
+        assert_eq!(snapshot(&world.fixture.game_directory), original);
+        let left: Vec<_> = std::fs::read_dir(world.store.root())
+            .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn kept_changes_that_replace_the_start_program_are_refused_until_reset() {
+        let world = linked_world("linked-shadow", WRITING_GAME);
+        if !world.usable() {
+            return;
+        }
+        let request = world.request();
+        world.launch(&request).expect("session 1 starts");
+        let upper = world.upper();
+        // As if the game had rewritten its own start program.
+        std::fs::write(upper.join("game.exe"), b"something else").unwrap();
+        let reason = world.launch(&request).expect_err("not what was reviewed");
+        assert!(reason.contains("Reset this game's changes"), "{reason}");
+        // Reset sets the changes aside (kept), and the game starts clean.
+        let linked = request.linked.as_ref().unwrap();
+        let real = crate::launch::dosbox_overlay::RealFolder::inspect(&linked.folder.real).unwrap();
+        let overlay = world
+            .store
+            .existing(&linked.folder.row, &real, &request.approval.config_sha256)
+            .expect("the game's layer");
+        let kept = overlay.reset().unwrap().expect("changes were set aside");
+        assert_eq!(
+            std::fs::read_to_string(kept.join("SAVE.DAT")).unwrap(),
+            "level 3\n"
+        );
+        world.launch(&request).expect("starts after the reset");
+        assert!(!upper.join("FOUND.DAT").exists());
+    }
+
+    #[test]
+    fn a_single_linked_file_is_told_to_link_the_folder() {
+        let world = linked_world("linked-file", "#!/bin/sh\nexit 0\n");
+        let file_row = world.row.with_file_name("GAME.EXE");
+        std::os::unix::fs::symlink(world.fixture.game_directory.join("GAME.EXE"), &file_row)
+            .unwrap();
+        let reason = locate_linked_dosbox_game(&file_row).unwrap_err();
+        assert!(reason.contains("link the folder"), "{reason}");
+        // A row inside the linked folder finds the folder.
+        let inside = locate_linked_dosbox_game(&world.row.join("GAME.EXE"))
+            .unwrap()
+            .expect("the linked folder above the file");
+        assert_eq!(inside.folder.row, world.row);
+        assert_eq!(inside.folder.real, world.fixture.game_directory);
+        // No link at all: not this route.
+        assert_eq!(
+            locate_linked_dosbox_game(&world.fixture.game_directory).unwrap(),
+            None
+        );
+    }
+}
+
+/// A linked game on a computer that cannot layer changes: played from the
+/// copy of its folder EmuWiz keeps. These tests need only the sandbox, never
+/// an overlay, so they run on every machine that can run bubblewrap.
+mod folder_copy {
+    use super::linked::{WRITING_GAME, linked_world, snapshot};
+    use super::*;
+    use crate::launch::dosbox_folder_copy;
+    use crate::launch::dosbox_overlay::RealFolder;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_linked_game_on_a_kept_copy_keeps_its_save_and_never_changes_the_original() {
+        let world = linked_world("linked-copy", WRITING_GAME);
+        if let Err(error) = probe_sandbox(Path::new(BWRAP_PATH)) {
+            assert!(
+                std::env::var_os("EMUWIZ_REQUIRE_SANDBOX").is_none(),
+                "EMUWIZ_REQUIRE_SANDBOX is set but the sandbox is unusable: {error:?}"
+            );
+            eprintln!("SKIPPED (no usable bubblewrap here): {error:?}");
+            return;
+        }
+        let original = snapshot(&world.fixture.game_directory);
+        let request = world.request();
+        let linked = request.linked.clone().unwrap();
+        let real = RealFolder::inspect(&linked.folder.real).unwrap();
+        // The player confirmed once: the copy is made.
+        let overlay = world
+            .store
+            .open(&linked.folder.row, &real, &request.approval.config_sha256)
+            .unwrap();
+        let copy =
+            dosbox_folder_copy::keep_copy(&overlay, &|_, _| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(snapshot(&world.fixture.game_directory), original);
+
+        // Session 1: the game saves, changes a file and deletes one, in the
+        // copy. A game that has a copy is played from it whatever this
+        // computer could otherwise do.
+        world.launch(&request).expect("session 1 starts");
+        assert_eq!(
+            std::fs::read_to_string(copy.join("SAVE.DAT")).unwrap(),
+            "level 3\n"
+        );
+        assert_eq!(snapshot(&world.fixture.game_directory), original);
+
+        // Session 2: the save from session 1 is there.
+        world.launch(&world.request()).expect("session 2 starts");
+        assert_eq!(
+            std::fs::read_to_string(copy.join("FOUND.DAT")).unwrap(),
+            "level 3\n"
+        );
+        assert_eq!(snapshot(&world.fixture.game_directory), original);
+        assert_eq!(overlay.mechanism().as_deref(), Some("folder-copy"));
+        // Nothing went into a layer, and nothing is left mounted.
+        assert!(!overlay.has_changes());
+        assert_eq!(std::fs::read_dir(&overlay.mount.merged).unwrap().count(), 0);
+    }
 }

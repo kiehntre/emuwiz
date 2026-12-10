@@ -637,7 +637,10 @@ pub(crate) fn gather_doctor_inputs(
         Ok(discovery) => Gathered::Ready(assess_xemu_readiness(Some(discovery))),
         Err(error) => Gathered::Failed(error.clone()),
     };
-    let xenia_readiness = Gathered::Ready(assess_xenia_readiness(discovered.xenia.as_ref()));
+    let xenia_readiness = Gathered::Ready(assess_xenia_readiness_with(
+        discovered.xenia.as_ref(),
+        emulator_overrides.executable(crate::emulator_setup_overrides::OverridableEmulator::Xenia),
+    ));
     let ppsspp_readiness = match &discovered.ppsspp {
         Ok(discovery) => Gathered::Ready(assess_ppsspp_readiness(Some(discovery))),
         Err(error) => Gathered::Failed(error.clone()),

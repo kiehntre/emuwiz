@@ -481,8 +481,8 @@ fn handoff_of(transaction: &RenameTransaction, source: Source, family: Family) -
         // Quick Rename draws the selected transaction with its Undo button;
         // the Organisation landing page does not.
         return Handoff {
-            label: "Open Undo in Quick Rename",
-            route: Route::QuickRename,
+            label: "Open Undo in Rename Games",
+            route: Route::RenameGames,
             selects_organisation: true,
         };
     }
@@ -2066,7 +2066,7 @@ impl super::App {
         }
     }
 
-    /// History's "Open Undo in Quick Rename": select exactly this transaction on the
+    /// History's "Open Undo in Rename Games": select exactly this transaction on the
     /// page, from its sealed journal. A running organisation job owns the page
     /// and its copy, so nothing is selected under it.
     pub(super) fn select_organisation_transaction(&mut self, id: &str) {

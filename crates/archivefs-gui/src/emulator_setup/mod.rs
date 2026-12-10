@@ -39,6 +39,7 @@ pub(crate) mod native_program;
 pub(crate) mod prepared_media;
 pub(crate) mod profile_resolution;
 pub(crate) mod readiness_input;
+pub(crate) mod ryujinx;
 #[cfg(target_os = "linux")]
 pub(crate) mod shadps4;
 mod state;

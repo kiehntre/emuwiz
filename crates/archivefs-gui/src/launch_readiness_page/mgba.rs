@@ -553,6 +553,15 @@ pub(super) fn exit_failure(
     }
 }
 
+/// The game file's identity: through the shared link gate when the row
+/// involves a library link, otherwise a regular file that is not a link.
+fn content_capture(path: &Path) -> Result<CapturedFileIdentity, String> {
+    match archivefs_core::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => linked,
+        None => capture(path),
+    }
+}
+
 fn capture(path: &Path) -> Result<CapturedFileIdentity, String> {
     let metadata =
         std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -626,7 +635,7 @@ fn review(
         expected_game_key: game_key.clone(),
         profile_id: profile_id.clone(),
         expected_executable: binding.executable.clone(),
-        content_identity: capture(path)?,
+        content_identity: content_capture(path)?,
         executable_identity,
         executable_sha256,
         expected_config_path: profile.config_path.clone(),

@@ -106,9 +106,20 @@ fn missing_firmware_empty_directory_unsupported_media_and_links_refuse() {
             .unwrap_err()
             .contains("direct ISO")
     );
+    // A library link to the disc is offered, with the link path as the
+    // path Tsugaru is given; a link that leads nowhere is refused with the
+    // cause.
     let linked = f.root.path().join("linked.iso");
     std::os::unix::fs::symlink(&f.path, &linked).unwrap();
-    assert!(Request::inspect(&linked, &f.identity, &f.roots, &f.profile).is_err());
+    let offered = Request::inspect(&linked, &f.identity, &f.roots, &f.profile).unwrap();
+    assert_eq!(offered.core.selected_content_path, linked);
+    let broken = f.root.path().join("broken.iso");
+    std::os::unix::fs::symlink(f.root.path().join("gone.iso"), &broken).unwrap();
+    assert!(
+        Request::inspect(&broken, &f.identity, &f.roots, &f.profile)
+            .unwrap_err()
+            .contains("not there")
+    );
     std::fs::remove_file(f.roots.explicit_profiles[0].1.join("FMT_DOS.ROM")).unwrap();
     assert!(
         Request::inspect(&f.path, &f.identity, &f.roots, &f.profile)

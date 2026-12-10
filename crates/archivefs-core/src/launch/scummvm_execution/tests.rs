@@ -50,6 +50,7 @@ fn executable_fixture(root: &std::path::Path, output: &str) -> std::path::PathBu
 #[test]
 fn malformed_request_is_rejected_before_any_spawn() {
     let result = preflight_scummvm_launch(&ScummVmLaunchRequest {
+        offered_content: None,
         selected_game_folder: "relative/game".into(),
         expected_game_key: "scumm:game".into(),
         expected_executable: "/does/not/exist".into(),
@@ -70,6 +71,7 @@ fn fresh_detector_evidence_builds_a_command_for_a_renamed_folder() {
     std::fs::write(folder.join("resource.dat"), b"content").unwrap();
     let executable = executable_fixture(root.path(), "Game ID: sci:monkey");
     let command = preflight_scummvm_launch(&ScummVmLaunchRequest {
+        offered_content: None,
         selected_game_folder: folder.clone(),
         expected_game_key: "sci:monkey".into(),
         expected_executable: executable,
@@ -83,12 +85,48 @@ fn fresh_detector_evidence_builds_a_command_for_a_renamed_folder() {
 
 #[cfg(unix)]
 #[test]
+fn a_linked_game_folder_launches_from_its_real_folder_and_a_broken_link_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let real = root.join("store/monkey");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("resource.dat"), b"content").unwrap();
+    std::fs::create_dir(root.join("library")).unwrap();
+    let link = root.join("library/Monkey Island");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let executable = executable_fixture(&root, "Game ID: sci:monkey");
+    let request = ScummVmLaunchRequest {
+        offered_content: None,
+        selected_game_folder: link.clone(),
+        expected_game_key: "sci:monkey".into(),
+        expected_executable: executable,
+        trainer: None,
+    };
+    // ScummVM is given the real folder (saves are kept by game ID in its
+    // own save path, so they do not depend on the folder's path).
+    let command = preflight_scummvm_launch(&request).unwrap();
+    assert_eq!(command.arguments[0], "-p");
+    assert_eq!(command.arguments[1], real.as_os_str());
+    // The link leads nowhere: refused with the cause.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(root.join("store/gone"), &link).unwrap();
+    let error = preflight_scummvm_launch(&request).unwrap_err();
+    assert_eq!(
+        error.kind,
+        ScummVmLaunchPreflightErrorKind::ContentIsSymlink
+    );
+    assert!(error.detail.contains("not there"), "{}", error.detail);
+}
+
+#[cfg(unix)]
+#[test]
 fn fresh_detector_disagreement_refuses_before_command_creation() {
     let root = tempfile::tempdir().unwrap();
     let folder = root.path().join("folder");
     std::fs::create_dir(&folder).unwrap();
     let executable = executable_fixture(root.path(), "Game ID: sci:other");
     let error = preflight_scummvm_launch(&ScummVmLaunchRequest {
+        offered_content: None,
         selected_game_folder: folder,
         expected_game_key: "sci:monkey".into(),
         expected_executable: executable,
@@ -109,6 +147,7 @@ fn trainer_request(root: &std::path::Path) -> ScummVmLaunchRequest {
     let config = root.join("owned.ini");
     std::fs::write(&config, format!("[scummvm]\nsavepath={}\n[emuwiz-game]\nengineid=hypno\ngameid=demo\npath={}\ninfiniteHealth=true\n", root.join("saves").display(), folder.display())).unwrap();
     ScummVmLaunchRequest {
+        offered_content: None,
         selected_game_folder: folder,
         expected_game_key: "hypno:demo".into(),
         expected_executable: executable_fixture(root, "Game ID: hypno:demo"),
