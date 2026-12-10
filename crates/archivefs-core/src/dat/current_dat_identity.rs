@@ -367,7 +367,9 @@ mod candidate_name_tests {
                 checksums: vec![("SHA-1".into(), SHA1.into())],
             }],
             audited_hashes: LibraryItemHashes {
-                size_bytes: None,
+                // The audit records the size it hashed; the saved-file proof
+                // compares it with the library row's size.
+                size_bytes: Some(4),
                 crc32: None,
                 md5: None,
                 sha1: Some(SHA1.into()),
@@ -440,7 +442,9 @@ mod candidate_name_tests {
                 .iter()
                 .map(|row| {
                     format!(
-                        "file_state={:?} configured={} freshness={:?} verified={:?}",
+                        "persisted_sha={:?} summary_sha={:?} file_state={:?} configured={} freshness={:?} verified={:?}",
+                        row.persisted.source.catalogue_sha256,
+                        row.summary.as_ref().map(|s| s.source.catalogue_sha256.clone()),
                         row.file_state,
                         row.source_configured,
                         row.summary.as_ref().map(|s| s.provenance_freshness),
@@ -455,7 +459,10 @@ mod candidate_name_tests {
                 source_label: "Sony - PlayStation".into(),
                 status: CandidateNameStatus::Applicable,
                 source: CandidateSource::Catalogue,
-                audited: names(&fx, &configured("v1"))[0].audited.clone(),
+                audited: names(&fx, &configured("v1"))
+                    .first()
+                    .map(|n| n.audited.clone())
+                    .unwrap_or_else(|| panic!("no name returned: {seen:?}")),
             }],
             "{seen:?}"
         );
