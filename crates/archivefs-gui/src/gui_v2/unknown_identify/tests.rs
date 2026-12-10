@@ -706,3 +706,27 @@ fn live_pilot() {
     }
     std::fs::write(&out, report).expect("report written");
 }
+
+#[test]
+fn a_refused_key_is_explained_and_stops_the_batch_without_going_anonymous() {
+    use crate::selected_evidence_page::HasheousCheckOutcome;
+    let refused = hasheous_check::status_line(&HasheousCheckOutcome::KeyProblem(
+        "Hasheous did not accept your key.".into(),
+    ));
+    assert!(refused.contains("Your Hasheous key"), "{refused}");
+    assert!(refused.contains("did not accept"), "{refused}");
+    // Any non-answer outcome is a failure that stops the batch (see
+    // `decide` and the request loop): it is never read as "no match".
+    for outcome in [
+        HasheousCheckOutcome::KeyProblem("x".into()),
+        HasheousCheckOutcome::AuthRefused,
+    ] {
+        assert!(super::failure(&outcome).is_some());
+    }
+}
+
+#[test]
+fn the_default_batch_size_is_one_of_the_choices() {
+    assert!(super::BATCH_SIZES.contains(&super::BATCH_CAP));
+    assert!(super::BATCH_SIZES.windows(2).all(|pair| pair[0] < pair[1]));
+}

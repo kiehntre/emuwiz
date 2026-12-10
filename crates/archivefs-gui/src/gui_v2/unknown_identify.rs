@@ -43,6 +43,10 @@ mod tests;
 
 /// The most games one batch looks up.
 pub(super) const BATCH_CAP: usize = 100;
+/// The batch sizes a person can choose. The default is [`BATCH_CAP`]; the
+/// one-request-per-interval pace and the stop on a provider refusal apply to
+/// every size.
+pub(super) const BATCH_SIZES: [usize; 6] = [10, 25, 50, 100, 250, 500];
 /// At most one Hasheous request per interval, one request at a time.
 pub(super) const MIN_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -841,6 +845,9 @@ pub(super) struct State {
     /// The person must tick this before a batch can start.
     pub consent: bool,
     pub scope: Scope,
+    /// How many games one batch looks up; the person's choice among
+    /// [`BATCH_SIZES`].
+    pub batch_size: usize,
 }
 
 impl Default for State {
@@ -861,6 +868,7 @@ impl State {
             run: None,
             consent: false,
             scope: Scope::Unidentified,
+            batch_size: BATCH_CAP,
         }
     }
 

@@ -705,6 +705,10 @@ pub(super) fn status_line(outcome: &HasheousCheckOutcome) -> String {
         HasheousCheckOutcome::RateLimited => {
             "Hasheous is busy and asked EmuWiz to slow down. Try again later.".to_string()
         }
+        HasheousCheckOutcome::AuthRefused => {
+            "Hasheous did not accept the key. Nothing more was sent.".to_string()
+        }
+        HasheousCheckOutcome::KeyProblem(why) => format!("Your Hasheous key: {}", clean(why)),
         HasheousCheckOutcome::NetworkError(detail) => {
             format!("Hasheous could not be checked: {}", clean(detail))
         }

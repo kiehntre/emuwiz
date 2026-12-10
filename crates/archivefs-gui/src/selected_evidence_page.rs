@@ -1169,6 +1169,10 @@ pub(crate) enum HasheousCheckOutcome {
     Found(Vec<EvidenceObservation>),
     Timeout,
     RateLimited,
+    /// Hasheous refused the key that was sent (or asked for one).
+    AuthRefused,
+    /// The person's key file cannot be used, said plainly; nothing was sent.
+    KeyProblem(String),
     NetworkError(String),
 }
 
@@ -1230,6 +1234,10 @@ pub(crate) fn run_hasheous_check_keyed<
         Err(HasheousRequestError::Disabled) => HasheousCheckOutcome::Disabled,
         Err(HasheousRequestError::Timeout) => HasheousCheckOutcome::Timeout,
         Err(HasheousRequestError::RateLimited { .. }) => HasheousCheckOutcome::RateLimited,
+        Err(
+            HasheousRequestError::Authentication { .. }
+            | HasheousRequestError::PermissionDenied { .. },
+        ) => HasheousCheckOutcome::AuthRefused,
         Err(other) => HasheousCheckOutcome::NetworkError(other.detail()),
     }
 }
@@ -1245,16 +1253,49 @@ pub(crate) fn run_hasheous_check_live(
     let transport = UreqTransport::new(config.timeout);
     // The person's own key, if the key file exists and is safe. Anonymous
     // otherwise: a missing key never stops a lookup.
-    let key = archivefs_core::app_dirs::config_path(HASHEOUS_KEY_FILE_NAME)
-        .ok()
-        .and_then(|path| {
-            archivefs_core::metadata_engine::keys::ProviderKey::load("Hasheous", Some(&path)).ok()
-        });
-    run_hasheous_check_keyed(config, &transport, sha1_hash, key.as_ref())
+    let key = hasheous_key();
+    // A key file that cannot be used is said so and nothing is sent: it never
+    // silently becomes an anonymous request.
+    if let KeyState::Unusable(why) = &key {
+        return HasheousCheckOutcome::KeyProblem(why.clone());
+    }
+    let outcome = match &key {
+        KeyState::Loaded(key) => run_hasheous_check_keyed(config, &transport, sha1_hash, Some(key)),
+        _ => run_hasheous_check_keyed(config, &transport, sha1_hash, None),
+    };
+    match (&key, outcome) {
+        (KeyState::Loaded(_), HasheousCheckOutcome::AuthRefused) => {
+            HasheousCheckOutcome::KeyProblem(
+                "Hasheous did not accept your key. Check the key in your Hasheous key file. No anonymous lookup was made instead.".to_string(),
+            )
+        }
+        (KeyState::None, HasheousCheckOutcome::AuthRefused) => HasheousCheckOutcome::KeyProblem(
+            "Hasheous asked for a key. Put your Hasheous key in a file named hasheous-key in the EmuWiz settings folder (owner-only, chmod 600).".to_string(),
+        ),
+        (_, outcome) => outcome,
+    }
 }
 
-/// The default name of the Hasheous key file in the settings folder.
-pub(crate) const HASHEOUS_KEY_FILE_NAME: &str = "hasheous-key";
+/// What the Hasheous key file is, for a lookup or a status line. The key
+/// itself is never part of this: only whether one is usable and, if not, why.
+pub(crate) enum KeyState {
+    /// No key file: lookups are anonymous, which Hasheous allows.
+    None,
+    Loaded(archivefs_core::metadata_engine::keys::ProviderKey),
+    /// A key file exists but cannot be used (link, open permissions, ...).
+    Unusable(String),
+}
+
+pub(crate) fn hasheous_key() -> KeyState {
+    use archivefs_core::metadata_engine::keys::{ProviderKey, default_hasheous_key_file};
+    match default_hasheous_key_file() {
+        None => KeyState::None,
+        Some(path) => match ProviderKey::load("Hasheous", Some(&path)) {
+            Ok(key) => KeyState::Loaded(key),
+            Err(why) => KeyState::Unusable(why),
+        },
+    }
+}
 
 // ---------------------------------------------------------------------
 // View state

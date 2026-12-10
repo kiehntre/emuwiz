@@ -3,7 +3,7 @@
 //! person's own Look up click, and results are proposals only.
 use super::super::App;
 use super::super::routes::Route;
-use super::{BATCH_CAP, Kind, Outcome, Row, Scope, batch, counts, inventory, tally};
+use super::{BATCH_SIZES, Kind, Outcome, Row, Scope, batch, counts, inventory, tally};
 use eframe::egui;
 use std::sync::Arc;
 
@@ -63,10 +63,53 @@ impl App {
                 format!("Optional, separate: {unverified} games with a known title and system whose identity is not verified"),
             );
         });
-        let planned = batch(&rows, state.scope, BATCH_CAP);
+        ui.add_enabled_ui(!state.running(), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Games per batch:");
+                egui::ComboBox::from_id_salt("unknown-games-batch-size")
+                    .selected_text(state.batch_size.to_string())
+                    .show_ui(ui, |ui| {
+                        for size in BATCH_SIZES {
+                            ui.selectable_value(&mut state.batch_size, size, size.to_string());
+                        }
+                    });
+            });
+        });
+        let planned = batch(&rows, state.scope, state.batch_size);
         ui.small(format!(
-            "One batch takes up to {BATCH_CAP}, spread across systems."
+            "One batch takes up to {}, spread across systems, at one request per second. Run it again for the next batch.",
+            state.batch_size
         ));
+        match crate::selected_evidence_page::hasheous_key() {
+            crate::selected_evidence_page::KeyState::None => {
+                ui.small("No Hasheous key file: lookups are anonymous. To use your own key, put it in a file named hasheous-key in the EmuWiz settings folder (owner-only).");
+            }
+            crate::selected_evidence_page::KeyState::Loaded(_) => {
+                ui.small("Using your Hasheous key file. The key is never shown or logged.");
+            }
+            crate::selected_evidence_page::KeyState::Unusable(why) => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(200, 120, 0),
+                    format!("Your Hasheous key file can't be used: {why}. Nothing will be sent until that is fixed."),
+                );
+            }
+        }
+        if !planned.is_empty() {
+            egui::CollapsingHeader::new(format!(
+                "Games that will be looked up ({})",
+                planned.len()
+            ))
+            .id_salt("unknown-games-preview")
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for row in &planned {
+                            ui.small(format!("{} ({})", row.title, row.platform));
+                        }
+                    });
+            });
+        }
         ui.small(PRIVACY);
         ui.small(NOT_VERIFICATION);
         let mut start = false;
@@ -174,7 +217,7 @@ impl App {
                                 });
                                 if let Some(proposal) = &result.proposal {
                                     ui.label(format!(
-                                        "Proposal: {}{} — from {}",
+                                        "Hasheous suggestion: {}{} — from {}",
                                         proposal.title,
                                         proposal
                                             .platform

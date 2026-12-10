@@ -2240,6 +2240,7 @@ impl App {
             self.show_auto_identify(ui);
             self.saved_recheck.show(ui);
             self.identify_read_only_note(ui);
+            self.identify_online_entry(ui);
             ui.add_space(8.0);
             self.identify_system_cards(ui);
             return;
