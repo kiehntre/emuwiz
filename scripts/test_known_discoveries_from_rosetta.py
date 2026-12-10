@@ -173,5 +173,24 @@ class LaunchHashTests(unittest.TestCase):
         self.assertIsNone(mod.launch_with_own_hash({"rom_sha1": a}))
 
 
+class EvidenceIdTests(unittest.TestCase):
+    def test_a_published_entry_keeps_its_id_so_its_evidence_folder_still_matches(self):
+        def row(id_, title):
+            return {"id": id_, "system": "S", "game": "G", "title": title,
+                    "status": "verified_in_retroarch", "evidence": ["a.png"]}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "published.json"
+            path.write_text(json.dumps({"entries": [
+                row("mario-debug", "one"), row("mario-debug", "two"),
+                row("../evil", "three"), row("fine_id-2", "four")]}))
+            entries = conv.dedupe(conv.from_published(path))
+        ids = {e["title"]: e["id"] for e in entries}
+        self.assertEqual(ids["one"], "mario-debug")
+        self.assertNotEqual(ids["two"], "mario-debug")      # repeated id: derived
+        self.assertRegex(ids["three"], r"^[0-9a-f]{12}$")   # unsafe id: derived
+        self.assertEqual(ids["four"], "fine_id-2")
+        self.assertTrue(all("origin_id" not in e for e in entries))
+
+
 if __name__ == "__main__":
     unittest.main()

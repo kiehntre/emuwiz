@@ -337,6 +337,7 @@ def from_published(path):
                          or ("verified in the emulator core" if tier == "verified" else ""),
                          status=e.get("status") if tier == "verified" else None,
                          evidence=[n for n in (e.get("evidence") or []) if isinstance(n, str)],
+                         origin_id=e.get("id"),
                          loading=e.get("loading"), exploration=e.get("exploration"),
                          launch=launch_with_own_hash(e),
                          rank=e.get("rank") if isinstance(e.get("rank"), (int, float)) else None,
@@ -381,14 +382,20 @@ def collect(root, published):
 
 def dedupe(entries):
     """Drop only exact repeats (same system, game, revision, kind, title, text/code)."""
-    seen, out = {}, []
+    seen, out, ids = {}, [], set()
     for e in sorted(entries, key=lambda x: TIER_ORDER[x["tier"]]):
         key = (norm(e["system"]), norm(e["game"]), e.get("sha1", "")[:8], e["kind"], norm(e["title"]),
                norm(e.get("text", "") + (e.get("native") or {}).get("code", "")))
         if key in seen:
             continue
         seen[key] = True
-        e["id"] = hashlib.sha256("|".join(map(str, key)).encode()).hexdigest()[:12]
+        # A published entry keeps its own id (its evidence/<id>/ folder is named
+        # by it); anything else, or a repeated or unsafe id, gets a derived one.
+        origin = e.pop("origin_id", None)
+        keep = (isinstance(origin, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", origin)
+                and origin not in (".", "..") and origin not in ids)
+        e["id"] = origin if keep else hashlib.sha256("|".join(map(str, key)).encode()).hexdigest()[:12]
+        ids.add(e["id"])
         out.append(e)
     return out
 

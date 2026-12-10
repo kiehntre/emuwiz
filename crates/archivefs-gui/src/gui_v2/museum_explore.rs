@@ -122,6 +122,9 @@ fn core_folders(home: Option<&Path>) -> Vec<PathBuf> {
     if let Some(home) = home {
         folders.push(home.join(".config/retroarch/cores"));
         folders.push(home.join(".local/share/libretro/cores"));
+        // The Flatpak RetroArch keeps its cores here (the build the discoveries
+        // were verified with).
+        folders.push(home.join(".var/app/org.libretro.RetroArch/config/retroarch/cores"));
     }
     folders
 }
@@ -409,6 +412,20 @@ mod tests {
             none.contains("Install RetroArch's ParaLLEl N64 core"),
             "{none}"
         );
+    }
+
+    #[test]
+    fn a_core_in_the_flatpak_cores_folder_is_found_by_its_hash() {
+        let home = tempfile::tempdir().unwrap();
+        let cores = home
+            .path()
+            .join(".var/app/org.libretro.RetroArch/config/retroarch/cores");
+        std::fs::create_dir_all(&cores).unwrap();
+        std::fs::write(cores.join("x_libretro.so"), b"core bytes").unwrap();
+        let want = hex(&Sha256::digest(b"core bytes"));
+        let found = find_core("x_libretro", &want, Some(home.path())).unwrap();
+        assert!(found.starts_with(&cores));
+        assert!(find_core("x_libretro", &"0".repeat(64), Some(home.path())).is_err());
     }
 
     #[test]
