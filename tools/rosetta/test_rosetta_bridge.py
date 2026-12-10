@@ -35,4 +35,38 @@ class Bridge(unittest.TestCase):
     def test_version_is_reported(self):
         self.assertGreaterEqual(self.call('version')['bridge_version'], 2)
 
+class CapabilityRecording(unittest.TestCase):
+    """A capability check on an edited, unsaved model or address must not mark the SAVED profile."""
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix='rosetta-caps-test-')
+        self.old_home = os.environ.get('HOME'); os.environ['HOME'] = self.home
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('providers_under_test', HERE + '/rosetta_providers.py')
+        self.P = importlib.util.module_from_spec(spec); spec.loader.exec_module(self.P)
+        def chat(p, messages, tools=None, **kw):
+            if tools: return {'choices': [{'message': {'tool_calls': [{'function': {'arguments': '{"a": 17, "b": 25}'}}]}}]}
+            return {'choices': [{'message': {'content': 'ok'}}]}
+        self.P.chat = chat
+        self.P.save({'name': 'home', 'base_url': 'http://127.0.0.1:8080/v1', 'model': 'A'})
+
+    def tearDown(self):
+        if self.old_home is None: os.environ.pop('HOME', None)
+        else: os.environ['HOME'] = self.old_home
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def draft(self, **kw): return {**self.P.get('home'), **kw}
+
+    def test_a_draft_model_that_passes_does_not_mark_the_saved_model(self):
+        caps = self.P.capabilities(self.draft(model='B'))
+        self.assertTrue(caps['tool calling'][0])                       # the window still sees the draft's result
+        self.assertIsNone(self.P.get('home')['tools_ok'])              # the saved model A is not marked tool-capable
+
+    def test_a_draft_address_does_not_mark_the_saved_profile(self):
+        self.P.capabilities(self.draft(base_url='http://127.0.0.1:9999/v1'))
+        self.assertIsNone(self.P.get('home')['tools_ok'])
+
+    def test_the_saved_model_and_address_are_recorded(self):
+        self.P.capabilities(self.draft(base_url='http://127.0.0.1:8080/v1/'))   # a trailing slash is the same address
+        self.assertTrue(self.P.get('home')['tools_ok'])
+
 if __name__ == '__main__': unittest.main()
