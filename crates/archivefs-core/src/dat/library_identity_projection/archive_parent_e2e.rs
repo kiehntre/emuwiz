@@ -1726,7 +1726,10 @@ const CHIP_C: &[u8] = b"mspacman rom 6g";
 fn machines() -> Vec<Dat<'static>> {
     vec![
         Dat::Set("pacman", vec![("a.6e", CHIP_A), ("b.6f", CHIP_B)]),
-        Dat::Set("puckman", vec![("a.6e", CHIP_A), ("b.6f", CHIP_B)]),
+        Dat::Set(
+            "puckman",
+            vec![("a.6e", CHIP_A), ("b.6f", CHIP_B), ("c.6g", CHIP_C)],
+        ),
         Dat::Set("mspacman", vec![("a.6e", CHIP_A), ("c.6g", CHIP_C)]),
     ]
 }
@@ -1782,4 +1785,30 @@ fn the_same_chips_in_an_archive_not_named_for_a_machine_stay_unverified() {
     );
     let (_, row) = fx.run();
     assert!(!is_verified(&row));
+}
+
+#[test]
+fn two_machines_with_identical_manifests_are_never_told_apart_by_the_file_name() {
+    let twins = vec![
+        Dat::Set("pacman", vec![("a.6e", CHIP_A), ("b.6f", CHIP_B)]),
+        Dat::Set("puckman", vec![("a.6e", CHIP_A), ("b.6f", CHIP_B)]),
+    ];
+    let mut fx = Fixture::new(
+        Format::NamedZip,
+        &[("a.6e", CHIP_A), ("b.6f", CHIP_B)],
+        &twins,
+    );
+    let (outcome, row) = fx.run();
+    assert!(
+        !is_verified(&row),
+        "a file name alone chose between identical machines: {row:?}"
+    );
+    assert!(
+        outcome
+            .sets
+            .iter()
+            .all(|set| set.state != crate::dat::set::SetState::Complete),
+        "{:?}",
+        outcome.sets
+    );
 }

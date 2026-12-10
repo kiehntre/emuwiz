@@ -534,6 +534,37 @@ pub(crate) fn named_arcade_refs(
         .then_some(named)
 }
 
+/// True when another game lists exactly the same ROMs (names and checksums) as
+/// `game_name`. The archive name would then be the only thing telling the two
+/// machines apart, and a name is a hint, never verified identity.
+fn has_identical_manifest_rival(games: &[DatGameEntry], game_name: &str) -> bool {
+    fn manifest(game: &DatGameEntry) -> Vec<(String, Option<u64>, String, String, String)> {
+        let lower = |v: &Option<String>| v.as_deref().unwrap_or("").to_ascii_lowercase();
+        let mut roms: Vec<_> = game
+            .roms
+            .iter()
+            .map(|r| {
+                (
+                    r.name.clone(),
+                    r.size_bytes,
+                    lower(&r.crc32),
+                    lower(&r.md5),
+                    lower(&r.sha1),
+                )
+            })
+            .collect();
+        roms.sort();
+        roms
+    }
+    let Some(named) = games.iter().find(|g| g.name == game_name) else {
+        return false;
+    };
+    let wanted = manifest(named);
+    games
+        .iter()
+        .any(|g| g.name != game_name && manifest(g) == wanted)
+}
+
 /// Attributes one archive's member evidence to the catalogue sets it touches.
 ///
 /// Pure and idempotent: it reads `archive` and `games` and allocates a fresh
@@ -606,6 +637,7 @@ pub(crate) fn attribute_archive_members(
                 set.duplicate_evidence |= at_duplicate_index;
             } else if let Some(named) = named_arcade_refs(&archive.archive_path, refs)
                 .filter(|_| strong_verdict && valid_positions)
+                .filter(|named| !has_identical_manifest_rival(games, &named[0].game_name))
             {
                 // A shared chip proves the chip, not the game. The archive is
                 // named for one machine that is among the candidates, so that
@@ -2344,7 +2376,14 @@ mod tests {
     fn shared_chip_games() -> Vec<DatGameEntry> {
         vec![
             game("pacman", vec![sha_rom("a.6e", '1'), sha_rom("b.6f", '2')]),
-            game("puckman", vec![sha_rom("a.6e", '1'), sha_rom("b.6f", '2')]),
+            game(
+                "puckman",
+                vec![
+                    sha_rom("a.6e", '1'),
+                    sha_rom("b.6f", '2'),
+                    sha_rom("c.6g", '3'),
+                ],
+            ),
             game("mspacman", vec![sha_rom("a.6e", '1'), sha_rom("c.6g", '3')]),
         ]
     }
