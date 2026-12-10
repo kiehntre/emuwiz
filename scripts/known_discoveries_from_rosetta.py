@@ -164,13 +164,31 @@ def from_notes_json(path):
         kind = {"buttons": "button_sequence", "memory": "memory", "cheat-codes": "code",
                 "patch-copy": "patch"}.get(act.get("kind"), "instruction")
         tested = d.get("tested") or ""
-        out.append(entry(system, game, "verified" if tested else "research_note", kind,
+        tier = "verified" if tested else ("lead" if d.get("status") == "unverified_lead" else "research_note")
+        out.append(entry(system, game, tier, kind,
                          d.get("reveal") or d.get("rumour") or d.get("id", "Discovery"),
                          text="\n".join(lines), tested=tested, origin=d.get("origin"), **ident))
     return out
 
 
-def from_catalogue_md(path):
+def authoritative_sha1(root, cells):
+    """The complete SHA-1 for a catalogue row, only from the SHA1 file inside the revision
+    folder the row itself names (systems/<system>/<game>/<sha8>/). No folder, no file, or a
+    file that does not start with the folder's digits: nothing (the short hash stays partial)."""
+    for cell in cells:
+        m = re.search(r"(systems/[^\s|`]+?/([0-9a-fA-F]{8}))/", cell + "/")
+        if m:
+            sha_file = root / m.group(1) / "SHA1"
+            try:
+                token = sha_file.read_text().split()[0].lower()
+            except (OSError, IndexError):
+                return ""
+            if re.fullmatch(r"[0-9a-f]{40}", token) and token.startswith(m.group(2).lower()):
+                return token
+    return ""
+
+
+def from_catalogue_md(path, root=None):
     out = []
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         if not line.startswith("|") or line.startswith("|---") or line.startswith("| Exp"):
@@ -180,8 +198,9 @@ def from_catalogue_md(path):
             continue
         _, system, game, revision, status, headline, leads = cells[:7]
         sha = re.search(r"\b([0-9a-f]{8})\b", revision)
+        full_sha1 = authoritative_sha1(root, cells) if root else ""
         ident = dict(system=system_name(system), game=game, revision=revision,
-                     sha1=sha.group(1) if sha else "")
+                     sha1=full_sha1 or (sha.group(1) if sha else ""))
         low = status.lower()
         if low.startswith("verified"):
             tier = "verified"
@@ -285,7 +304,7 @@ def collect(root, published):
             print(f"skipped {path}: {error}", file=sys.stderr)
     names, verified = {}, set()
     if (root / "CATALOGUE.md").is_file():
-        rows = from_catalogue_md(root / "CATALOGUE.md")
+        rows = from_catalogue_md(root / "CATALOGUE.md", root)
         for row in rows:
             if row.get("sha1"):
                 names.setdefault(row["sha1"].lower(), row["game"])

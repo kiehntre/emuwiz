@@ -32,7 +32,8 @@ JSON_NOTES = {"format": 1, "system": "ps1", "game": "Disc Game",
               "revision": {"sha1": "cc" * 20, "name": "SLUS-1"},
               "discoveries": [{"id": "menu", "reveal": "Debug menu", "tested": "emulator",
                                "activate": {"kind": "buttons", "steps": ["Pause", "Hold L2", "Up Up Down"]}},
-                              {"id": "idea", "reveal": "Maybe a movie", "activate": {"kind": "buttons", "steps": ["?"]}}]}
+                              {"id": "idea", "reveal": "Maybe a movie", "activate": {"kind": "buttons", "steps": ["?"]}},
+                              {"id": "lead", "reveal": "Unproven", "status": "unverified_lead", "activate": {"kind": "buttons", "steps": ["??"]}}]}
 CATALOGUE = """| Exp | System | Game | Revision | Status | Headline | Open leads |
 |---|---|---|---|---|---|---|
 |001|Mega Drive|Test Game|USA 14dd06fc|explored|dev switch by patch|zones 1/3|
@@ -74,7 +75,8 @@ class Convert(unittest.TestCase):
         self.assertTrue(by(kind="instruction", game="Test Game (USA)"))  # readable how-to
         self.assertTrue(any("ABCDEF" in e["text"] for e in by(game="Pass Game (USA)")))  # password
         buttons = by(kind="button_sequence")
-        self.assertEqual({e["tier"] for e in buttons}, {"verified", "research_note"})  # tested vs idea
+        self.assertEqual({e["tier"] for e in buttons}, {"verified", "research_note", "lead"})  # tested, idea, lead
+        self.assertEqual([e["tier"] for e in buttons if e["title"] == "Unproven"], ["lead"])
         self.assertTrue(any("Up Up Down" in e["text"] for e in buttons))
         self.assertEqual(len(by(tier="known_untested")), 1)  # emulator_tested is not an unknown-status leak
         n64 = by(game="N")
@@ -87,6 +89,23 @@ class Convert(unittest.TestCase):
         self.assertEqual(tiers["Parked Game"], "lead")
         self.assertEqual(tiers["Test Game"], "research_note")
         self.assertNotIn("Cool", tiers)  # "nothing found" with 0 findings carries nothing to read
+
+    def test_a_row_gets_a_complete_hash_only_from_the_sha1_file_of_the_folder_it_names(self):
+        root = Path(tempfile.mkdtemp())
+        folder = root / "systems/megadrive/g/14dd06fc"
+        folder.mkdir(parents=True)
+        (folder / "SHA1").write_text("14dd06fc" + "0" * 32 + "  file\n")
+        wrong = root / "systems/megadrive/g/9b42bb33"
+        wrong.mkdir(parents=True)
+        (wrong / "SHA1").write_text("ffffffff" + "0" * 32 + "\n")  # does not start with its folder's digits
+        row = "|1|Mega Drive|G|USA 14dd06fc|explored|h|systems/megadrive/g/14dd06fc/|"
+        bad = "|2|Mega Drive|H|USA 9b42bb33|explored|h|systems/megadrive/g/9b42bb33/|"
+        none = "|3|Mega Drive|I|USA aaaaaaaa|explored|h|no folder named|"
+        (root / "CATALOGUE.md").write_text("| Exp | S | G | R | St | H | L |\n|---|\n" + "\n".join([row, bad, none]))
+        by = {e["game"]: e["sha1"] for e in conv.from_catalogue_md(root / "CATALOGUE.md", root)}
+        self.assertEqual(by["G"], "14dd06fc" + "0" * 32)  # complete, from the named folder's SHA1 file
+        self.assertEqual(by["H"], "9b42bb33")  # file disagrees with its folder: stays partial
+        self.assertEqual(by["I"], "aaaaaaaa")  # nothing authoritative: stays partial
 
     def test_dedupe_keeps_unique_discoveries_and_drops_only_exact_repeats(self):
         one = conv.entry("S", "G", "verified", "code", "T", text="x", sha1="a" * 8)
