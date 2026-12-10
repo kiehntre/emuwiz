@@ -74,3 +74,250 @@ pub fn current_dat_identities(
     }
     Ok(out)
 }
+
+/// How sure a catalogue name is for one library item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateNameFreshness {
+    /// The file still matches the audit exactly, and the catalogue is the
+    /// one that matched.
+    Current,
+}
+
+/// One catalogue's name for a library item, for Rename to offer as a
+/// candidate. Only a verified single match whose file is unchanged and whose
+/// catalogue is still configured ever becomes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateName {
+    /// The catalogue entry's own game name.
+    pub name: String,
+    /// The catalogue that said so, as the person knows it.
+    pub source_label: String,
+    pub freshness: CandidateNameFreshness,
+}
+
+/// The catalogue names of many library items in one pass: `items` pairs each
+/// archive id with its path now. An item with no verified, current match is
+/// simply absent: that is an empty slot, never a guess. Several catalogues
+/// for one item give several separate candidates, in a stable order.
+pub fn current_dat_names_for_items(
+    database: &Database,
+    items: &[(i64, std::path::PathBuf)],
+    configured_sources: &HashMap<String, ConfiguredCatalogue>,
+) -> crate::Result<HashMap<i64, Vec<CandidateName>>> {
+    let mut out: HashMap<i64, Vec<CandidateName>> = HashMap::new();
+    for (archive_id, path) in items {
+        let mut names: Vec<CandidateName> = Vec::new();
+        for identity in current_dat_identities(database, *archive_id, path, configured_sources)? {
+            let Some(summary) = identity.summary.as_ref() else {
+                continue;
+            };
+            if identity.file_state != DiscFileState::Unchanged
+                || !identity.source_configured
+                || !summary.is_verified()
+                || summary.provenance_freshness != DatProvenanceFreshness::Current
+            {
+                continue;
+            }
+            let Some(name) = summary.canonical.canonical_dat_name.clone() else {
+                continue;
+            };
+            let candidate = CandidateName {
+                name,
+                source_label: summary.source.source_name.clone(),
+                freshness: CandidateNameFreshness::Current,
+            };
+            if !names.contains(&candidate) {
+                names.push(candidate);
+            }
+        }
+        if !names.is_empty() {
+            names.sort_by(|a, b| {
+                a.source_label
+                    .cmp(&b.source_label)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            out.insert(*archive_id, names);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod candidate_name_tests {
+    use super::*;
+    use crate::Archive;
+    use crate::dat::catalogue_selection::CatalogueRef;
+    use crate::dat::library_identity_summary::{
+        DatCanonicalIdentity, DatHashEvidenceSummary, DatSourceProvenance, DatVerificationState,
+        DurableDatEntryRef, LibraryItemHashes,
+    };
+    use crate::dat::model::DatEcosystem;
+    use crate::dat::sources::DatSourceKind;
+    use crate::identity_source::hashing::FileFingerprint;
+
+    const SHA1: &str = "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3";
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        database: Database,
+        path: std::path::PathBuf,
+        archive_id: i64,
+    }
+
+    /// A real file registered as a library item, with a verified single
+    /// match saved for source `src` as the audit would have stored it.
+    fn verified_item(source_name: &str) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        let folder = database
+            .register_source_folders(std::slice::from_ref(&root))
+            .unwrap()[0]
+            .id;
+        let path = root.join("Game.zip");
+        std::fs::write(&path, b"test").unwrap();
+        let archive = Archive::from_path_in_root(&path, root.clone()).unwrap();
+        let archive_id = database
+            .upsert_archive(folder, &root, &archive)
+            .unwrap()
+            .archive_id;
+        database
+            .assign_platform(archive_id, Some("PSX"), "folder_alias")
+            .unwrap();
+        let persisted = PersistedLibraryDatIdentity {
+            verification_state: DatVerificationState::VerifiedSingleMatch {
+                algorithm: "SHA-1".into(),
+            },
+            source: DatSourceProvenance {
+                source_id: "src".into(),
+                source_name: source_name.into(),
+                ecosystem: Some(DatEcosystem::NoIntro),
+                variant: None,
+                source_revision: Some("v1".into()),
+                catalogue_sha256: None,
+                author: None,
+                configured_platform: Some("PSX".into()),
+                catalogue_names: vec!["cat".into()],
+                dat_path: "/dats/src.dat".into(),
+            },
+            canonical: DatCanonicalIdentity {
+                canonical_dat_name: Some("Super Game (USA)".into()),
+                canonical_rom_name: Some("Super Game (USA).rom".into()),
+                region: None,
+                revision: None,
+            },
+            hash_evidence: DatHashEvidenceSummary {
+                matched_algorithm: Some("SHA-1".into()),
+                matched_value: Some(SHA1.into()),
+                available_algorithms: vec!["SHA-1".into()],
+            },
+            ambiguous_candidates: Vec::new(),
+            candidate_provenance: Vec::new(),
+            matched_entries: vec![DurableDatEntryRef {
+                source_id: "src".into(),
+                game_name: "Super Game (USA)".into(),
+                rom_name: Some("Super Game (USA).rom".into()),
+                checksums: vec![("SHA-1".into(), SHA1.into())],
+            }],
+            audited_hashes: LibraryItemHashes {
+                size_bytes: None,
+                crc32: None,
+                md5: None,
+                sha1: Some(SHA1.into()),
+                sha256: None,
+            },
+            audited_at: "2026-06-01T00:00:00Z".into(),
+            completeness: crate::dat::library_identity_summary::DatAuditCompleteness::Exhaustive,
+            archive_member: None,
+            disc_members: Vec::new(),
+            audit_file: Some(FileFingerprint::observe(&path).expect("fingerprint")),
+        };
+        database
+            .persist_library_dat_identity(archive_id, &persisted)
+            .unwrap();
+        Fixture {
+            dir,
+            database,
+            path,
+            archive_id,
+        }
+    }
+
+    fn configured(revision: &str) -> HashMap<String, ConfiguredCatalogue> {
+        HashMap::from([(
+            "src".to_string(),
+            ConfiguredCatalogue {
+                reference: CatalogueRef::local("src"),
+                source_id: "src".into(),
+                display_name: "No-Intro: Sony - PlayStation".into(),
+                path: "/dats/src.dat".into(),
+                kind: DatSourceKind::File,
+                sha256: None,
+                revision: Some(revision.into()),
+            },
+        )])
+    }
+
+    fn names(fx: &Fixture, sources: &HashMap<String, ConfiguredCatalogue>) -> Vec<CandidateName> {
+        current_dat_names_for_items(&fx.database, &[(fx.archive_id, fx.path.clone())], sources)
+            .unwrap()
+            .remove(&fx.archive_id)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_item_with_no_saved_match_has_no_candidate_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::open_or_create(dir.path().join("library.db")).unwrap();
+        let names = current_dat_names_for_items(
+            &database,
+            &[(1, dir.path().join("Game.zip"))],
+            &HashMap::new(),
+        )
+        .unwrap();
+        // An empty slot, never a guess: Rename must work without it.
+        assert!(names.is_empty());
+    }
+
+    #[test]
+    fn an_unchanged_verified_game_returns_its_catalogue_name() {
+        let fx = verified_item("Sony - PlayStation");
+        assert_eq!(
+            names(&fx, &configured("v1")),
+            vec![CandidateName {
+                name: "Super Game (USA)".into(),
+                source_label: "Sony - PlayStation".into(),
+                freshness: CandidateNameFreshness::Current,
+            }]
+        );
+        let _ = &fx.dir;
+    }
+
+    #[test]
+    fn a_changed_file_never_returns_a_stale_name() {
+        let fx = verified_item("Sony - PlayStation");
+        assert_eq!(names(&fx, &configured("v1")).len(), 1);
+        // The file is replaced after the audit: the saved name describes a
+        // file that is gone, so it is not offered.
+        std::fs::write(&fx.path, b"a different, longer file").unwrap();
+        assert!(names(&fx, &configured("v1")).is_empty());
+        // Missing is the same.
+        std::fs::remove_file(&fx.path).unwrap();
+        assert!(names(&fx, &configured("v1")).is_empty());
+    }
+
+    #[test]
+    fn a_catalogue_that_is_no_longer_configured_gives_no_name() {
+        let fx = verified_item("Sony - PlayStation");
+        assert!(names(&fx, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_newer_catalogue_revision_makes_the_saved_name_stale() {
+        let fx = verified_item("Sony - PlayStation");
+        assert!(
+            names(&fx, &configured("v2")).is_empty(),
+            "the catalogue moved on since the audit: not current"
+        );
+    }
+}

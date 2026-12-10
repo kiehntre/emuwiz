@@ -164,9 +164,9 @@ fn extras_name_the_right_system_but_are_never_the_ordinary_list() {
             "memory card data",
         ),
         (
-            "Nintendo - Nintendo DS (Encrypted)",
+            "Nintendo - Nintendo DSi (Encrypted)",
             "Nintendo DS",
-            "encrypted copies",
+            "DSi software, encrypted copies",
         ),
         (
             "Sega - Dreamcast (Development Kit Hard Drives)",
@@ -186,6 +186,33 @@ fn extras_name_the_right_system_but_are_never_the_ordinary_list() {
         assert_eq!(recognition.safe_platform(), None, "{name}");
         assert!(recognition.is_for(platform));
     }
+}
+
+#[test]
+fn the_decrypted_and_encrypted_nintendo_ds_sets_are_the_ordinary_ds_list() {
+    // The real No-Intro set names. Only the dump form differs.
+    for name in [
+        "Nintendo - Nintendo DS (Decrypted)",
+        "Nintendo - Nintendo DS (Encrypted)",
+    ] {
+        let recognition = no_intro(name);
+        assert_eq!(recognition.safe_platform(), Some("Nintendo DS"), "{name}");
+    }
+    // DSi, Download Play, source code and unofficial sets stay extras.
+    for name in [
+        "Nintendo - Nintendo DSi (Decrypted)",
+        "Nintendo - Nintendo DSi (Encrypted)",
+        "Nintendo - Nintendo DS (Download Play)",
+        "Nintendo - Nintendo DS (DSvision SD cards)",
+        "Unofficial - Nintendo - Nintendo DS (Decrypted)",
+    ] {
+        assert_eq!(no_intro(name).safe_platform(), None, "{name}");
+    }
+    // The relaxation is for this one system.
+    assert_eq!(
+        no_intro("Nintendo - Game Boy Advance (Encrypted)").safe_platform(),
+        None
+    );
 }
 
 #[test]
@@ -242,11 +269,12 @@ fn non_game_catalogues_are_never_assigned() {
 
 #[test]
 fn multi_system_catalogues_are_never_assigned() {
-    for ecosystem in [
-        DatEcosystem::MAMEArcade,
-        DatEcosystem::MAMESoftwareList,
-        DatEcosystem::FBNeo,
-    ] {
+    // A MAME arcade list is the ordinary Arcade list, whatever it is called.
+    assert_eq!(
+        recognise_catalogue(Some("MAME"), Some(DatEcosystem::MAMEArcade)).safe_platform(),
+        Some("Arcade")
+    );
+    for ecosystem in [DatEcosystem::MAMESoftwareList, DatEcosystem::FBNeo] {
         assert_eq!(
             recognise_catalogue(Some("Nintendo - Game Boy"), Some(ecosystem)),
             SeveralSystems

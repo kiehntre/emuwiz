@@ -264,9 +264,15 @@ pub fn recognise_catalogue(
     header_name: Option<&str>,
     ecosystem: Option<DatEcosystem>,
 ) -> CatalogueRecognition {
+    // A MAME arcade list is the ordinary game list for the Arcade system, so
+    // it can be assigned like any other. Its software lists and FBNeo are
+    // not: they span several systems and are never assigned automatically.
+    if ecosystem == Some(DatEcosystem::MAMEArcade) {
+        return CatalogueRecognition::Games { platform: "Arcade" };
+    }
     if matches!(
         ecosystem,
-        Some(DatEcosystem::MAMEArcade | DatEcosystem::MAMESoftwareList | DatEcosystem::FBNeo)
+        Some(DatEcosystem::MAMESoftwareList | DatEcosystem::FBNeo)
     ) {
         return CatalogueRecognition::SeveralSystems;
     }
@@ -480,8 +486,15 @@ fn recognise_listed(name: &str) -> CatalogueRecognition {
         extras.push("unofficial dumps".to_string());
     }
     let (system, labels) = split_labels(rest);
+    // No-Intro publishes the ordinary Nintendo DS game list as two sets that
+    // differ only in how the cartridge image is stored: "(Decrypted)" and
+    // "(Encrypted)". For this one system they name the ordinary list. DSi,
+    // Download Play and every other system keep these labels as extras.
+    let ds_dump_form = system == "Nintendo - Nintendo DS";
     for label in &labels {
-        if FORMAT_LABELS.contains(label) {
+        if FORMAT_LABELS.contains(label)
+            || (ds_dump_form && matches!(*label, "Decrypted" | "Encrypted"))
+        {
             continue;
         }
         let plain = EXTRA_LABELS
