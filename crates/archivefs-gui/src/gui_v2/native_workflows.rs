@@ -4943,6 +4943,10 @@ impl NativeWorkflows {
     /// a late result for an older check or another game is dropped by the
     /// selected-evidence pipeline.
     pub(super) fn recheck_readiness_in_place(&mut self, context: &egui::Context) {
+        // The library is read again too, so a game that was renamed or moved
+        // is looked for at its path in the database, not the one shown. Asked
+        // for before anything else: an explicit Check again always does it.
+        self.library_reload_requested = true;
         let Some(path) = self.selected.clone() else {
             return;
         };
@@ -4961,7 +4965,6 @@ impl NativeWorkflows {
         self.source_check.borrow_mut().forget();
         // The library is read again too, so a game that was renamed or moved
         // is looked for at its path in the database, not the one shown.
-        self.library_reload_requested = true;
         self.reload_when_open = Some(path.clone());
         // ... and has the BIOS answers the card shows verified again.
         self.app.emulator_readiness.pcsx2_bios_cache.verify_again();

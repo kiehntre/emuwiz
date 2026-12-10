@@ -70,7 +70,7 @@ impl Family {
         match self {
             Self::VerificationRename => "Verification / Rename",
             Self::Repair => "Repair",
-            Self::Organisation => "Organisation",
+            Self::Organisation => "Rename / organise",
             Self::Mame => "MAME",
         }
     }

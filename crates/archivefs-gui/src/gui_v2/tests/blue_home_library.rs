@@ -1091,3 +1091,29 @@ fn the_first_row_of_covers_is_on_screen_at_1080p_and_150_percent() {
     assert!(has(&opened, "NES") || has(&opened, "SNES"), "{opened:?}");
     assert!(app.browse_play.filters_open);
 }
+
+/// "Check again" on a game's readiness card also asks for the library to be
+/// read again, so a game renamed or moved is looked for at its path in the
+/// database and not the stale one shown.
+#[test]
+fn check_again_reads_the_library_again() {
+    use crate::gui_v2::launch_readiness_summary::ReadinessAction;
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, games());
+    app.router.current = Route::BrowsePlayGame(1);
+    frame(&context, &mut app, DESKTOP);
+    frame(&context, &mut app, DESKTOP);
+    assert!(app.load_job.is_none(), "no load running before");
+    let workflows = app.native_workflows.as_mut().expect("workflows exist");
+    let _ = workflows.readiness_action_route(&context, ReadinessAction::RecheckReadiness, 1);
+    frame(&context, &mut app, DESKTOP);
+    assert!(
+        app.load_job.is_some()
+            || app
+                .activity
+                .jobs
+                .values()
+                .any(|job| job.title == "Loading your library"),
+        "Check again must start a library reload"
+    );
+}

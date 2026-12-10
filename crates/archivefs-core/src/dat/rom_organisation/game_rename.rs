@@ -58,6 +58,19 @@ pub struct GameRenamePreview {
     pub saves: Vec<SaveRename>,
 }
 
+impl GameRenamePreview {
+    /// The person chose "Keep the library title as it is": the rename and its
+    /// Undo leave the title alone (a title they set is never overwritten
+    /// either way). Call before confirming.
+    pub fn keep_library_title(&mut self) {
+        for entry in &mut self.plan.entries {
+            if let Some(serde_json::Value::Object(binding)) = &mut entry.catalogue_binding {
+                binding.insert("keep_title".into(), serde_json::Value::Bool(true));
+            }
+        }
+    }
+}
+
 /// One RetroArch save or save state renamed with its game, in the same
 /// folder, with the identity the preview saw (a save changed since refuses).
 #[derive(Debug, Clone)]
@@ -333,18 +346,15 @@ pub fn preview_game_rename(
     })
 }
 
-/// Applies a confirmed preview with the journalled executor. Everything is
-/// re-checked against the live library and disk first; any change since the
-/// preview refuses with nothing renamed.
-/// `save_locations` is read again just before confirming: RetroArch may
-/// have run, or its settings changed, since the preview.
-pub fn apply_game_rename(
+/// Everything a confirmed preview is re-checked against before it may be
+/// applied (live library, disk, saves, History). `Err` refuses with nothing
+/// changed.
+fn recheck_preview(
     preview: &GameRenamePreview,
     database: &crate::Database,
     journal_dir: &Path,
-    cancel: &AtomicBool,
     save_locations: &RetroArchSaveLocations,
-) -> Result<ApplyOutcome, String> {
+) -> Result<(), String> {
     refuse_if_unfinished_rename(preview, journal_dir)?;
     if let Some(referrer) = referencing_sidecar(&preview.source, &preview.source_root)? {
         return Err(format!(
@@ -402,6 +412,113 @@ pub fn apply_game_rename(
             preview.destination.display()
         ));
     }
+    Ok(())
+}
+
+/// Applies several confirmed previews as ONE journalled transaction with ONE
+/// Undo: every game and every one of its saves is renamed together or not at
+/// all. The previews must share one library folder. Each is re-checked
+/// exactly as [`apply_game_rename`] does.
+pub fn apply_game_rename_batch(
+    previews: &[&GameRenamePreview],
+    database: &crate::Database,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    save_locations: &RetroArchSaveLocations,
+) -> Result<ApplyOutcome, String> {
+    let Some(first) = previews.first() else {
+        return Err("There is nothing to rename. Nothing was changed.".into());
+    };
+    let mut plan = first.plan.clone();
+    let mut approved = BTreeSet::new();
+    let mut roots = vec![first.source_root.clone()];
+    let mut wanted: std::collections::HashMap<PathBuf, String> = Default::default();
+    plan.entries.clear();
+    for preview in previews {
+        if preview.source_root != first.source_root {
+            return Err(
+                "These games are in different library folders. Nothing was changed.".into(),
+            );
+        }
+        recheck_preview(preview, database, journal_dir, save_locations)?;
+        plan.entries.extend(preview.plan.entries.iter().cloned());
+        approved.extend(preview.approved.iter().cloned());
+        wanted.insert(preview.source.clone(), preview.new_file_name.clone());
+    }
+    let name_for = move |path: &Path| wanted.get(path).cloned();
+    revalidate_organisation_plan(&plan, database.path(), &name_for)?;
+    let mut transaction: RenameTransaction =
+        build_organisation_transaction(&plan, &approved, plan.generation)?;
+    if transaction.entries.len() != previews.len() {
+        return Err("A game changed since the preview. Nothing was changed.".into());
+    }
+    for preview in previews {
+        for save in &preview.saves {
+            transaction.entries.push(save_entry(&preview.source, save));
+            approved.insert(save.source.to_string_lossy().into_owned());
+            if let Some(folder) = save.source.parent()
+                && !roots.iter().any(|root| folder.starts_with(root))
+            {
+                roots.push(folder.to_path_buf());
+            }
+        }
+    }
+    std::fs::create_dir_all(journal_dir)
+        .map_err(|error| format!("could not create the History folder: {error}"))?;
+    let result = apply_organisation_transaction(
+        &mut transaction,
+        &approved,
+        plan.generation,
+        TrustedRoots::from_paths(roots),
+        journal_dir,
+        cancel,
+        OrganisationMode::RenameInPlace,
+        &first.source_root,
+        database,
+    );
+    let complete =
+        matches!(&result, Ok(outcome) if outcome.transaction.state == TransactionState::Applied);
+    if !complete && transaction.applied_count() > 0 {
+        let _ = super::rollback_organisation_transaction(
+            &mut transaction,
+            journal_dir,
+            &AtomicBool::new(false),
+            &first.source_root,
+        );
+    }
+    let outcome = result.map_err(|error| error.to_string())?;
+    if outcome.transaction.state != TransactionState::Applied {
+        let reason = outcome
+            .transaction
+            .entries
+            .iter()
+            .find_map(|entry| {
+                entry
+                    .failure_reason
+                    .clone()
+                    .or_else(|| entry.preflight_failures.first().cloned())
+            })
+            .unwrap_or_else(|| format!("{:?}", outcome.transaction.state));
+        return Err(format!(
+            "The rename did not complete ({reason}). Check History before trying again."
+        ));
+    }
+    Ok(outcome)
+}
+
+/// Applies a confirmed preview with the journalled executor. Everything is
+/// re-checked against the live library and disk first; any change since the
+/// preview refuses with nothing renamed.
+/// `save_locations` is read again just before confirming: RetroArch may
+/// have run, or its settings changed, since the preview.
+pub fn apply_game_rename(
+    preview: &GameRenamePreview,
+    database: &crate::Database,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    save_locations: &RetroArchSaveLocations,
+) -> Result<ApplyOutcome, String> {
+    recheck_preview(preview, database, journal_dir, save_locations)?;
     let wanted = preview.new_file_name.clone();
     let source = preview.source.clone();
     let name_for = move |path: &Path| (path == source).then(|| wanted.clone());

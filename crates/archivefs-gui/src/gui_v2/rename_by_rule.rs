@@ -32,6 +32,15 @@ pub(super) struct RuleState {
     pub case_sensitive: bool,
     pub template: String,
     pub rows: Vec<RuleRow>,
+    /// A name chosen for one game (typed, or one of its candidates): it
+    /// replaces the rule's result for that game.
+    pub overrides: std::collections::HashMap<std::path::PathBuf, NameSource>,
+    /// Typed name being edited per game.
+    pub typing: std::collections::HashMap<std::path::PathBuf, String>,
+    /// "Keep the library title as it is" (default: the title follows the
+    /// file name when it was made from it). A title the person set is never
+    /// overwritten either way.
+    pub keep_title: bool,
     previewing: Option<Receiver<Vec<RuleRow>>>,
     applying: Option<Receiver<Vec<(std::path::PathBuf, Result<String, String>)>>>,
     pub message: Option<String>,
@@ -94,10 +103,21 @@ impl RuleState {
             }
         };
         let source = self.source();
+        let overrides = self.overrides.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let rows = match archivefs_core::Database::open_read_only(&database) {
-                Ok(db) => preview_by_rule(&db, &games, &source, 1, &saves),
+                Ok(db) => {
+                    // Read from the person's settings, on the worker.
+                    let catalogues = if cfg!(test) {
+                        Default::default()
+                    } else {
+                        archivefs_core::dat::reaudit::ReauditCatalogues::load_default()
+                            .map(|loaded| loaded.configured())
+                            .unwrap_or_default()
+                    };
+                    preview_by_rule(&db, &games, &source, &overrides, &catalogues, 1, &saves)
+                }
                 Err(error) => games
                     .iter()
                     .map(|game| RuleRow {
@@ -105,6 +125,7 @@ impl RuleState {
                         title: game.title.clone(),
                         current: String::new(),
                         proposed: None,
+                        candidates: Vec::new(),
                         preview: Err(format!("Could not open the library: {error}")),
                     })
                     .collect(),
@@ -124,6 +145,7 @@ impl RuleState {
             }
         };
         let rows = std::mem::take(&mut self.rows);
+        let keep_title = self.keep_title;
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let done = match archivefs_core::Database::open_existing(&database) {
@@ -133,6 +155,7 @@ impl RuleState {
                     &journal,
                     &std::sync::atomic::AtomicBool::new(false),
                     &saves,
+                    keep_title,
                 ),
                 Err(error) => vec![(
                     std::path::PathBuf::new(),
@@ -183,7 +206,7 @@ impl RuleState {
             .collect();
         self.message = Some(if failed.is_empty() {
             format!(
-                "Renamed {} file{}. Each rename has its own Undo in History.",
+                "Renamed {} file{}. One Undo in History puts them all back.",
                 renamed.len(),
                 if renamed.len() == 1 { "" } else { "s" }
             )
@@ -240,6 +263,7 @@ impl App {
         let busy = self.rename_rule.busy() || self.canonical_organisation_job.is_some();
         let mut preview = false;
         let mut apply = false;
+        let mut rechoose = false;
         let state = &mut self.rename_rule;
         page_kit::card_frame(ui, |ui| {
             page_kit::section_title(ui, "Rename by rule");
@@ -285,6 +309,16 @@ impl App {
                     );
                 }
             }
+            ui.radio_value(
+                &mut state.keep_title,
+                false,
+                "Also update the library title (when it was made from the file name)",
+            );
+            ui.radio_value(
+                &mut state.keep_title,
+                true,
+                "Keep the library title as it is",
+            );
             ui.add_enabled_ui(!busy && !games.is_empty(), |ui| {
                 if page_kit::secondary_button(ui, "Preview names").clicked() {
                     preview = true;
@@ -311,29 +345,64 @@ impl App {
                     .max_height(360.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        let mut chosen: Option<(std::path::PathBuf, NameSource)> = None;
                         for row in &state.rows {
                             ui.push_id(&row.source, |ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("File: {}", row.current))
+                                    egui::RichText::new(format!("File name: {}", row.current))
                                         .size(page_kit::BODY)
                                         .strong(),
                                 );
-                                match (&row.preview, &row.proposed) {
-                                    (Ok(preview), _) => {
+                                match &row.preview {
+                                    Ok(preview) => {
                                         ui.label(format!(
-                                            "becomes {}  (title shown: {})",
+                                            "becomes {}  (library title shown: {})",
                                             preview.new_file_name, row.title
                                         ));
                                     }
-                                    (Err(why), _) => {
+                                    Err(why) => {
                                         ui.label(
                                             egui::RichText::new(format!("Not renamed: {why}"))
                                                 .size(page_kit::SMALL),
                                         );
                                     }
                                 }
+                                for candidate in &row.candidates {
+                                    if ui
+                                        .small_button(format!(
+                                            "Use \"{}\" ({})",
+                                            candidate.stem, candidate.label
+                                        ))
+                                        .clicked()
+                                    {
+                                        chosen = Some((
+                                            row.source.clone(),
+                                            NameSource::Candidate(candidate.clone()),
+                                        ));
+                                    }
+                                }
+                                ui.horizontal(|ui| {
+                                    let typed = state.typing.entry(row.source.clone()).or_default();
+                                    ui.add(
+                                        egui::TextEdit::singleline(typed)
+                                            .hint_text("or type a name for this game")
+                                            .desired_width(240.0),
+                                    );
+                                    if !typed.trim().is_empty()
+                                        && ui.small_button("Use typed name").clicked()
+                                    {
+                                        chosen = Some((
+                                            row.source.clone(),
+                                            NameSource::Typed(typed.trim().to_owned()),
+                                        ));
+                                    }
+                                });
                                 ui.separator();
                             });
+                        }
+                        if let Some((path, source)) = chosen {
+                            state.overrides.insert(path, source);
+                            rechoose = true;
                         }
                     });
                 ui.add_enabled_ui(!busy && ready > 0, |ui| {
@@ -348,7 +417,7 @@ impl App {
                 });
             }
         });
-        if preview {
+        if preview || rechoose {
             self.rename_rule.start_preview(games);
         }
         if apply {

@@ -1463,10 +1463,18 @@ fn rename_by_rule_works_without_a_catalogue_identity_and_undoes() {
         replace: "".into(),
         case_sensitive: false,
     };
-    let rows = preview_by_rule(&lib.db, &games, &rule, 1, &none());
+    let rows = preview_by_rule(
+        &lib.db,
+        &games,
+        &rule,
+        &Default::default(),
+        &Default::default(),
+        1,
+        &none(),
+    );
     assert!(rows.iter().all(|row| row.preview.is_ok()), "{rows:?}");
     assert!(lib.game.exists(), "a preview changes nothing");
-    let done = apply_by_rule(&rows, &lib.db, &lib.journal(), &no_cancel(), &none());
+    let done = apply_by_rule(&rows, &lib.db, &lib.journal(), &no_cancel(), &none(), false);
     assert!(done.iter().all(|(_, result)| result.is_ok()), "{done:?}");
     assert!(lib.root.join("nes").join("game_one.nes").exists());
     assert!(lib.root.join("nes").join("game_two.nes").exists());
@@ -1485,7 +1493,15 @@ fn rename_by_rule_works_without_a_catalogue_identity_and_undoes() {
         platform: "NES".into(),
     })
     .collect();
-    let rows = preview_by_rule(&lib.db, &games, &same, 2, &none());
+    let rows = preview_by_rule(
+        &lib.db,
+        &games,
+        &same,
+        &Default::default(),
+        &Default::default(),
+        2,
+        &none(),
+    );
     assert!(rows[0].preview.is_ok());
     assert!(
         rows[1]
@@ -1494,4 +1510,125 @@ fn rename_by_rule_works_without_a_catalogue_identity_and_undoes() {
             .unwrap_err()
             .contains("also be named")
     );
+}
+
+fn history_count(lib: &Lib) -> usize {
+    crate::dat::rename_apply::journal::list_journals(&lib.journal())
+        .0
+        .len()
+}
+
+/// One find/replace over three games is ONE journalled transaction: exactly
+/// one History entry, and one Undo puts all three names, titles and saves
+/// back.
+#[test]
+fn rename_by_rule_is_one_history_entry_and_one_undo_restores_names_titles_and_saves() {
+    use super::name_sources::{NameSource, RuleGame, apply_by_rule, preview_by_rule};
+    let mut lib = Lib::new("a_FINAL.nes", Some("nes"));
+    let b = add_game(&mut lib, "b_FINAL.nes");
+    let c = add_game(&mut lib, "c_FINAL.nes");
+    let saves_dir = lib.temp.path().join("saves");
+    std::fs::create_dir_all(&saves_dir).unwrap();
+    std::fs::write(saves_dir.join("b_FINAL.srm"), b"progress").unwrap();
+    let locations = RetroArchSaveLocations {
+        directories: vec![saves_dir.clone()],
+        ..Default::default()
+    };
+    let games: Vec<RuleGame> = [lib.game.clone(), b.clone(), c.clone()]
+        .into_iter()
+        .map(|path| RuleGame {
+            title: path.file_stem().unwrap().to_string_lossy().into_owned(),
+            path,
+            platform: "NES".into(),
+        })
+        .collect();
+    let rule = NameSource::FindReplace {
+        find: "_FINAL".into(),
+        replace: "".into(),
+        case_sensitive: true,
+    };
+    let rows = preview_by_rule(
+        &lib.db,
+        &games,
+        &rule,
+        &Default::default(),
+        &Default::default(),
+        1,
+        &locations,
+    );
+    assert!(rows.iter().all(|row| row.preview.is_ok()), "{rows:?}");
+    let done = apply_by_rule(
+        &rows,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &locations,
+        false,
+    );
+    assert!(done.iter().all(|(_, r)| r.is_ok()), "{done:?}");
+    assert_eq!(history_count(&lib), 1, "exactly one History entry");
+    let dir = lib.root.join("nes");
+    for name in ["a.nes", "b.nes", "c.nes"] {
+        assert!(dir.join(name).exists(), "{name}");
+    }
+    assert!(saves_dir.join("b.srm").exists() && !saves_dir.join("b_FINAL.srm").exists());
+    assert_eq!(titles_of(&lib).0, "a");
+
+    let (mut journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    let mut transaction = journals.remove(0);
+    let undo = rollback_organisation_transaction(
+        &mut transaction,
+        &lib.journal(),
+        &no_cancel(),
+        &lib.root,
+    )
+    .unwrap();
+    assert_eq!(undo.rollback.result, RollbackResult::FullyRolledBack);
+    for name in ["a_FINAL.nes", "b_FINAL.nes", "c_FINAL.nes"] {
+        assert!(dir.join(name).exists(), "{name} back");
+    }
+    assert_eq!(
+        std::fs::read(saves_dir.join("b_FINAL.srm")).unwrap(),
+        b"progress"
+    );
+    assert_eq!(titles_of(&lib).0, "a_FINAL");
+}
+
+/// "Keep the library title as it is" leaves the title alone, on rename and on
+/// Undo; the default follows the file name.
+#[test]
+fn keep_the_library_title_leaves_it_alone_and_undo_restores_either_choice() {
+    use super::name_sources::{NameSource, RuleGame, apply_by_rule, preview_by_rule};
+    for keep in [false, true] {
+        let lib = Lib::new("zelda_FINAL.nes", Some("nes"));
+        let games = vec![RuleGame {
+            path: lib.game.clone(),
+            title: "zelda_FINAL".into(),
+            platform: "NES".into(),
+        }];
+        let rule = NameSource::Typed("Zelda (USA)".into());
+        let rows = preview_by_rule(
+            &lib.db,
+            &games,
+            &rule,
+            &Default::default(),
+            &Default::default(),
+            1,
+            &none(),
+        );
+        let done = apply_by_rule(&rows, &lib.db, &lib.journal(), &no_cancel(), &none(), keep);
+        assert!(done[0].1.is_ok(), "{done:?}");
+        let expected = if keep { "zelda_FINAL" } else { "Zelda (USA)" };
+        assert_eq!(titles_of(&lib).0, expected, "keep={keep}");
+        let (mut journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+        let mut transaction = journals.remove(0);
+        rollback_organisation_transaction(
+            &mut transaction,
+            &lib.journal(),
+            &no_cancel(),
+            &lib.root,
+        )
+        .unwrap();
+        assert_eq!(titles_of(&lib).0, "zelda_FINAL", "undo, keep={keep}");
+    }
 }

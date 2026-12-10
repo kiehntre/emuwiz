@@ -33,6 +33,10 @@ pub enum NameSource {
     /// The names the saved, verified catalogue check gives the game, one
     /// candidate per catalogue (see [`catalogue_candidates`]).
     Catalogue,
+    /// One candidate chosen from a list shown for the game (a catalogue name,
+    /// a remote-storage catalogue name, a Hasheous suggestion). Its status
+    /// decides whether it can be applied.
+    Candidate(CandidateName),
 }
 
 /// What the person's game looks like to a source.
@@ -52,6 +56,21 @@ pub struct CandidateName {
     /// The new file stem.
     pub stem: String,
     pub label: String,
+    pub status: CandidateStatus,
+}
+
+/// Whether a candidate may be applied as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateStatus {
+    /// Backed by current evidence or typed by the person: applicable.
+    Applicable,
+    /// A catalogue name whose file the storage cannot prove unchanged (a
+    /// remote-backed file). Shown, never applied until the file is rechecked
+    /// on a worker (`recheck_candidate_content`, AUTODAT) says it matches.
+    RecheckRequired,
+    /// A suggestion from a lookup service (Hasheous): shown and clearly
+    /// labelled, never applied automatically; the person must choose it.
+    SuggestionOnly,
 }
 
 impl NameSource {
@@ -82,6 +101,22 @@ impl NameSource {
             Self::Template(template) => (expand(template, &stem, input)?, "template"),
             Self::Cleanup => (tidy(&stem), "tidied name"),
             Self::Catalogue => return Ok(None),
+            Self::Candidate(candidate) => {
+                return match candidate.status {
+                    CandidateStatus::Applicable => {
+                        check_stem(&candidate.stem)?;
+                        Ok((candidate.stem != stem).then(|| candidate.clone()))
+                    }
+                    CandidateStatus::RecheckRequired => Err(format!(
+                        "Recheck required: the name \"{}\" ({}) cannot be applied until the file is rechecked.",
+                        candidate.stem, candidate.label
+                    )),
+                    CandidateStatus::SuggestionOnly => Err(format!(
+                        "The name \"{}\" is only a suggestion ({}) and is never applied automatically. Choose it to use it.",
+                        candidate.stem, candidate.label
+                    )),
+                };
+            }
         };
         let new = new.trim().to_owned();
         if new == stem {
@@ -91,6 +126,7 @@ impl NameSource {
         Ok(Some(CandidateName {
             stem: new,
             label: label.into(),
+            status: CandidateStatus::Applicable,
         }))
     }
 }
@@ -207,6 +243,7 @@ pub fn catalogue_candidates(
         let candidate = CandidateName {
             stem: name,
             label: format!("catalogue {}", row.persisted.source.source_name),
+            status: CandidateStatus::Applicable,
         };
         if !out.contains(&candidate) {
             out.push(candidate);
@@ -224,6 +261,9 @@ pub struct RuleRow {
     pub current: String,
     /// `None` when the rule leaves the name alone.
     pub proposed: Option<CandidateName>,
+    /// Names the saved checks offer for this game, each labelled with where
+    /// it comes from. Never picked silently: the person chooses one.
+    pub candidates: Vec<CandidateName>,
     /// The reviewed rename, or the plain-words reason it cannot be done.
     pub preview: Result<super::game_rename::GameRenamePreview, String>,
 }
@@ -245,6 +285,8 @@ pub fn preview_by_rule(
     database: &crate::Database,
     games: &[RuleGame],
     source: &NameSource,
+    overrides: &HashMap<std::path::PathBuf, NameSource>,
+    catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
     generation: u64,
     save_locations: &super::game_rename::RetroArchSaveLocations,
 ) -> Vec<RuleRow> {
@@ -256,6 +298,15 @@ pub fn preview_by_rule(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let candidates = database
+            .find_archive_id_by_absolute_path(&game.path)
+            .ok()
+            .flatten()
+            .map(|id| catalogue_candidates(database, id, &game.path, catalogues))
+            .unwrap_or_default();
+        // A name chosen for this one game (typed, or one of its candidates)
+        // replaces the rule's result for it.
+        let source = overrides.get(&game.path).unwrap_or(source);
         let proposed = source.propose(&NameInput {
             path: &game.path,
             title: &game.title,
@@ -291,37 +342,60 @@ pub fn preview_by_rule(
             title: game.title.clone(),
             current,
             proposed,
+            candidates,
             preview,
         });
     }
     rows
 }
 
-/// Applies the reviewed rows, each as its own journalled one-game rename (its
-/// saves go with it, and each has its own Undo in History). A row that
-/// cannot be applied is reported and the others still run. Returns each
-/// game's source path with its outcome.
+/// Applies the reviewed rows as ONE journalled transaction with ONE Undo in
+/// History: every game and all its saves are renamed together or not at all.
+/// Rows whose preview was refused are left out. Games in different library
+/// folders make one transaction per folder.
 pub fn apply_by_rule(
     rows: &[RuleRow],
     database: &crate::Database,
     journal_dir: &Path,
     cancel: &std::sync::atomic::AtomicBool,
     save_locations: &super::game_rename::RetroArchSaveLocations,
+    keep_library_title: bool,
 ) -> Vec<(std::path::PathBuf, Result<String, String>)> {
-    rows.iter()
-        .filter_map(|row| {
-            let preview = row.preview.as_ref().ok()?;
-            let result = super::game_rename::apply_game_rename(
-                preview,
-                database,
-                journal_dir,
-                cancel,
-                save_locations,
-            )
-            .map(|outcome| outcome.transaction.transaction_id.clone());
-            Some((row.source.clone(), result))
-        })
-        .collect()
+    let mut by_root: std::collections::BTreeMap<std::path::PathBuf, Vec<&RuleRow>> =
+        Default::default();
+    for row in rows.iter().filter(|row| row.preview.is_ok()) {
+        if let Ok(preview) = &row.preview {
+            by_root
+                .entry(preview.source_root.clone())
+                .or_default()
+                .push(row);
+        }
+    }
+    let mut out = Vec::new();
+    for group in by_root.values() {
+        let mut owned: Vec<super::game_rename::GameRenamePreview> = group
+            .iter()
+            .filter_map(|row| row.preview.as_ref().ok().cloned())
+            .collect();
+        if keep_library_title {
+            owned
+                .iter_mut()
+                .for_each(|preview| preview.keep_library_title());
+        }
+        let previews: Vec<&super::game_rename::GameRenamePreview> = owned.iter().collect();
+        let result = super::game_rename::apply_game_rename_batch(
+            &previews,
+            database,
+            journal_dir,
+            cancel,
+            save_locations,
+        )
+        .map(|outcome| outcome.transaction.transaction_id);
+        for row in group {
+            out.push((row.source.clone(), result.clone()));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -388,6 +462,36 @@ mod tests {
             NameSource::Typed("a/b".into())
                 .propose(&input(Path::new("/g/a.sfc"), 1))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_recheck_required_or_suggested_candidate_is_never_applicable() {
+        let path = Path::new("/g/old.sfc");
+        let make = |status| {
+            NameSource::Candidate(CandidateName {
+                stem: "New (USA)".into(),
+                label: "Hasheous".into(),
+                status,
+            })
+        };
+        assert_eq!(
+            make(CandidateStatus::Applicable)
+                .propose(&input(path, 1))
+                .unwrap()
+                .map(|c| c.stem),
+            Some("New (USA)".into())
+        );
+        let recheck = make(CandidateStatus::RecheckRequired)
+            .propose(&input(path, 1))
+            .unwrap_err();
+        assert!(recheck.starts_with("Recheck required"), "{recheck}");
+        let suggestion = make(CandidateStatus::SuggestionOnly)
+            .propose(&input(path, 1))
+            .unwrap_err();
+        assert!(
+            suggestion.contains("never applied automatically"),
+            "{suggestion}"
         );
     }
 }

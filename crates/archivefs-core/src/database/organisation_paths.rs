@@ -113,6 +113,10 @@ struct Binding {
         skip_serializing_if = "Vec::is_empty"
     )]
     disc_sets: Vec<DiscSetCarry>,
+    /// Set when the person chose to keep the library title as it is: the
+    /// rename (and its Undo) then leave the title alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keep_title: bool,
 }
 
 /// One saved whole-disc check (`disc_members` non-empty, the sheet first)
@@ -879,6 +883,7 @@ pub(crate) fn bind(
             fingerprint: fingerprint(c, &old)?,
             proofs: carried_proofs(c, ids[0], entry)?,
             disc_sets: disc_set_proofs(c, ids[0], entry, &transaction.entries)?,
+            keep_title: false,
             old,
             new,
             projections,
@@ -1183,7 +1188,7 @@ impl CatalogueMove {
                 crate::file_name_titles(Path::new(OsStr::from_bytes(&from.absolute)));
             let (new_title, new_search) =
                 crate::file_name_titles(Path::new(OsStr::from_bytes(&to.absolute)));
-            if old_title != new_title {
+            if old_title != new_title && !b.keep_title {
                 self.connection.execute("UPDATE archives SET display_name=?1,normalized_name=?2 WHERE id=?3 AND display_name=?4",params![new_title,new_search,b.archive,old_title]).map_err(|e|e.to_string())?;
                 if b.fingerprint {
                     self.connection.execute("UPDATE scan_fingerprints SET display_name=?1,normalized_name=?2 WHERE source_folder_id=?3 AND relative_path=?4 AND display_name=?5",params![new_title,new_search,to.folder,to.relative,old_title]).map_err(|e|e.to_string())?;
