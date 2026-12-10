@@ -281,6 +281,7 @@ pub struct RuleGame {
 /// refuses (saves that cannot be told apart, a name already taken, a disc
 /// list naming the file, an arcade set); two games that would get the same
 /// name are refused here too, the second one.
+#[allow(clippy::too_many_arguments)]
 pub fn preview_by_rule(
     database: &crate::Database,
     games: &[RuleGame],
