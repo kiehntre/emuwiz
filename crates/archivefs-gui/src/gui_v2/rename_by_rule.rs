@@ -16,6 +16,12 @@ use super::App;
 use crate::rom_organisation_page::scope::OrganisationScope;
 use crate::ui::page_kit::{self, Chip};
 
+/// A name picked for one game: its path and where the name comes from.
+type ChosenName = (std::path::PathBuf, NameSource);
+
+/// One game's outcome of an apply: its path and the History id or the reason.
+type AppliedRow = (std::path::PathBuf, Result<String, String>);
+
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(super) enum RuleKind {
     #[default]
@@ -42,7 +48,7 @@ pub(super) struct RuleState {
     /// overwritten either way.
     pub keep_title: bool,
     previewing: Option<Receiver<Vec<RuleRow>>>,
-    applying: Option<Receiver<Vec<(std::path::PathBuf, Result<String, String>)>>>,
+    applying: Option<Receiver<Vec<AppliedRow>>>,
     pub message: Option<String>,
     /// Test seam: library database, History folder and save locations.
     pub paths: Option<(
@@ -345,7 +351,7 @@ impl App {
                     .max_height(360.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        let mut chosen: Option<(std::path::PathBuf, NameSource)> = None;
+                        let mut chosen: Option<ChosenName> = None;
                         for row in &state.rows {
                             ui.push_id(&row.source, |ui| {
                                 ui.label(
