@@ -210,6 +210,81 @@ pub struct KnownLaunch {
     /// Ids of other entries (cheats) the exploration needs.
     #[serde(default)]
     pub needs: Vec<String>,
+    /// How the hidden feature is switched on, best first. Empty means the
+    /// older behaviour: the fixed cheat file and the written steps.
+    #[serde(default)]
+    pub methods: Vec<LaunchMethod>,
+}
+
+/// Who performs an activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationMode {
+    /// Applied at launch, no input from the player.
+    Automatic,
+    /// The player reaches the stated state, then presses Activate.
+    GuidedAutomatic,
+    /// The player does everything from written steps.
+    Manual,
+}
+
+/// One checked memory write (never a script).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MemoryWrite {
+    pub address: u32,
+    /// Width in bytes: 1, 2 or 4.
+    pub width: u8,
+    pub value: u32,
+}
+
+/// Bounded re-application, for games that overwrite the value.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RepeatSpec {
+    pub every_frames: u32,
+    pub max_frames: u32,
+}
+
+/// What a method does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MethodAction {
+    /// The fixed, reviewed cheat file already supported.
+    CheatFile,
+    /// Up to [`MAX_MEMORY_WRITES`] checked RAM writes.
+    MemoryPatch {
+        #[serde(default)]
+        writes: Vec<MemoryWrite>,
+        #[serde(default)]
+        repeat: Option<RepeatSpec>,
+    },
+    /// Instructions only.
+    Steps,
+}
+
+/// One way to activate a discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LaunchMethod {
+    pub mode: ActivationMode,
+    #[serde(flatten)]
+    pub action: MethodAction,
+    /// For guided activation: what the player must reach first.
+    #[serde(default)]
+    pub when: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+}
+
+pub const MAX_MEMORY_WRITES: usize = 32;
+pub const MAX_REPEAT_FRAMES: u32 = 36_000;
+const MAX_METHODS: usize = 4;
+
+/// The writable RAM range for a core, or none when memory writes are not
+/// supported for it (then a `memory_patch` is refused, never guessed).
+pub fn ram_range_for_core(core: &str) -> Option<(u32, u32)> {
+    match core {
+        "parallel_n64_libretro" | "mupen64plus_next_libretro" => Some((0x8000_0000, 0x807F_FFFF)),
+        _ => None,
+    }
 }
 
 /// Why a launch block was refused.
@@ -221,6 +296,8 @@ pub enum LaunchRefusal {
     TooManyOptions,
     RomHash,
     TooMuchText,
+    /// A method is malformed or outside what is allowed; says why.
+    Method(String),
 }
 
 const MAX_LAUNCH_OPTIONS: usize = 16;
@@ -264,6 +341,71 @@ impl KnownLaunch {
             || self.needs.len() > 16
         {
             return Err(LaunchRefusal::TooMuchText);
+        }
+        self.validate_methods()
+    }
+
+    fn validate_methods(&self) -> Result<(), LaunchRefusal> {
+        let bad = |why: &str| Err(LaunchRefusal::Method(why.to_string()));
+        if self.methods.len() > MAX_METHODS {
+            return bad("too many methods");
+        }
+        for m in &self.methods {
+            let text_ok = |v: &[String]| {
+                v.len() <= 32
+                    && v.iter()
+                        .all(|s| s.len() <= MAX_LAUNCH_TEXT && !s.chars().any(char::is_control))
+            };
+            if !text_ok(&m.steps)
+                || m.when.len() > MAX_LAUNCH_TEXT
+                || m.when.chars().any(char::is_control)
+            {
+                return Err(LaunchRefusal::TooMuchText);
+            }
+            let MethodAction::MemoryPatch { writes, repeat } = &m.action else {
+                if m.mode == ActivationMode::Manual && !matches!(m.action, MethodAction::Steps) {
+                    return bad("manual mode takes steps only");
+                }
+                continue;
+            };
+            if m.mode == ActivationMode::Manual {
+                return bad("a memory patch is never manual");
+            }
+            let Some((lo, hi)) = ram_range_for_core(&self.core) else {
+                return bad("memory writes are not supported for this core");
+            };
+            if writes.is_empty() || writes.len() > MAX_MEMORY_WRITES {
+                return bad("a memory patch needs 1 to 32 writes");
+            }
+            for w in writes {
+                if !matches!(w.width, 1 | 2 | 4) {
+                    return bad("width must be 1, 2 or 4");
+                }
+                let last = u64::from(w.address) + u64::from(w.width) - 1;
+                if w.address < lo || last > u64::from(hi) {
+                    return bad("address outside the console RAM range");
+                }
+                if w.address % u32::from(w.width) != 0 {
+                    return bad("address is not aligned to its width");
+                }
+                let max = if w.width == 4 {
+                    u64::from(u32::MAX)
+                } else {
+                    (1u64 << (8 * w.width)) - 1
+                };
+                if u64::from(w.value) > max {
+                    return bad("value does not fit the width");
+                }
+            }
+            let unbounded = |r: &RepeatSpec| {
+                r.every_frames == 0
+                    || r.max_frames == 0
+                    || r.max_frames > MAX_REPEAT_FRAMES
+                    || r.every_frames > r.max_frames
+            };
+            if repeat.as_ref().is_some_and(unbounded) {
+                return bad("repeat is not bounded");
+            }
         }
         Ok(())
     }
@@ -868,6 +1010,82 @@ mod tests {
         );
     }
 
+    fn patch_launch(json: &str) -> Result<(), LaunchRefusal> {
+        let text = format!(
+            r#"{{"core":"parallel_n64_libretro","rom_sha1":"3837f44cda784b466c9a2d99df70d77c322b97a0","methods":[{json}]}}"#
+        );
+        serde_json::from_str::<KnownLaunch>(&text)
+            .unwrap()
+            .validate()
+    }
+
+    #[test]
+    fn memory_patch_methods_are_checked() {
+        let ok = r#"{"mode":"guided_automatic","kind":"memory_patch","when":"In the castle hall","writes":[{"address":2148000000,"width":4,"value":1}],"repeat":{"every_frames":60,"max_frames":3600}}"#;
+        assert_eq!(patch_launch(ok), Ok(()));
+        assert_eq!(
+            patch_launch(r#"{"mode":"manual","kind":"steps","steps":["Hold L"]}"#),
+            Ok(())
+        );
+        assert_eq!(
+            patch_launch(r#"{"mode":"automatic","kind":"cheat_file"}"#),
+            Ok(())
+        );
+        let refused = |w: &str, extra: &str| {
+            let m =
+                format!(r#"{{"mode":"automatic","kind":"memory_patch","writes":[{w}]{extra}}}"#);
+            matches!(patch_launch(&m), Err(LaunchRefusal::Method(_)))
+        };
+        assert!(
+            refused(r#"{"address":2148000000,"width":3,"value":1}"#, ""),
+            "width"
+        );
+        assert!(
+            refused(r#"{"address":1000,"width":4,"value":1}"#, ""),
+            "below RAM"
+        );
+        assert!(
+            refused(r#"{"address":2155872256,"width":4,"value":1}"#, ""),
+            "above RAM"
+        );
+        assert!(
+            refused(r#"{"address":2148000001,"width":4,"value":1}"#, ""),
+            "unaligned"
+        );
+        assert!(
+            refused(r#"{"address":2148000000,"width":1,"value":256}"#, ""),
+            "too big"
+        );
+        assert!(refused("", ""), "no writes");
+        let w = r#"{"address":2148000000,"width":4,"value":1}"#;
+        assert!(
+            refused(w, r#","repeat":{"every_frames":1,"max_frames":36001}"#),
+            "unbounded"
+        );
+        assert!(
+            refused(w, r#","repeat":{"every_frames":0,"max_frames":10}"#),
+            "zero"
+        );
+        let many = vec![w; 33].join(",");
+        assert!(refused(&many, ""), "33 writes");
+        // Never manual, and never for a core without a known RAM range.
+        assert!(matches!(
+            patch_launch(&format!(
+                r#"{{"mode":"manual","kind":"memory_patch","writes":[{w}]}}"#
+            )),
+            Err(LaunchRefusal::Method(_))
+        ));
+        let other = format!(
+            r#"{{"core":"fceumm_libretro","rom_sha1":"3837f44cda784b466c9a2d99df70d77c322b97a0","methods":[{{"mode":"automatic","kind":"memory_patch","writes":[{w}]}}]}}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<KnownLaunch>(&other)
+                .unwrap()
+                .validate(),
+            Err(LaunchRefusal::Method(_))
+        ));
+    }
+
     #[test]
     fn launch_blocks_are_data_only_and_refuse_anything_else() {
         let good = |f: &dyn Fn(&mut KnownLaunch)| {
@@ -881,6 +1099,7 @@ mod tests {
                 verified_with: "RetroArch 1.22.2".into(),
                 steps: vec!["Hold L+R".into()],
                 needs: vec!["abc".into()],
+                methods: vec![],
             };
             f(&mut launch);
             launch.validate()

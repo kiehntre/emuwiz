@@ -491,6 +491,7 @@ mod tests {
             verified_with: "RetroArch 1.22.2".into(),
             steps: vec!["Hold L+R".into()],
             needs: vec![],
+            methods: vec![],
         };
         World {
             _dir: dir,
