@@ -23473,6 +23473,7 @@ echo "$out"
                 completeness,
                 archive_member: None,
                 disc_members: Vec::new(),
+                disc_member_hashes: Vec::new(),
                 audit_file: None,
             }
         }
@@ -23498,6 +23499,7 @@ echo "$out"
                 completeness,
                 archive_member: None,
                 disc_members: Vec::new(),
+                disc_member_hashes: Vec::new(),
                 audit_file: None,
             }
         }
