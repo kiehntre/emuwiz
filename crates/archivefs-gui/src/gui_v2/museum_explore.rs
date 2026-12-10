@@ -19,6 +19,7 @@ pub(super) enum Update {
         instructions: Vec<String>,
         /// The process this session started (the person closes RetroArch
         /// themselves; the number lets a test stop exactly this one).
+        #[allow(dead_code)] // read only by the hand-run demonstration test
         pid: u32,
     },
     /// It could not start, and what the person can do about it.
@@ -499,34 +500,28 @@ mod tests {
                 let _ = sender.send(u);
             })
         });
-        let mut pid = None;
-        for update in receiver.iter() {
-            match update {
-                Update::Running {
-                    instructions,
-                    pid: p,
-                } => {
-                    println!("RUNNING pid {p}");
-                    for line in &instructions {
-                        println!("  - {line}");
-                    }
-                    pid = Some(p);
-                    break;
+        let pid = match receiver.recv().expect("the session reported nothing") {
+            Update::Running {
+                instructions,
+                pid: p,
+            } => {
+                println!("RUNNING pid {p}");
+                for line in &instructions {
+                    println!("  - {line}");
                 }
-                Update::Failed(text) => panic!("did not start: {text}"),
-                Update::Ended => panic!("ended at once"),
+                p
             }
-        }
+            Update::Failed(text) => panic!("did not start: {text}"),
+            Update::Ended => panic!("ended at once"),
+        };
         std::thread::sleep(std::time::Duration::from_secs(seconds));
         let status = std::process::Command::new("xwd")
             .args(["-root", "-silent", "-out"])
             .arg(&shot)
             .status();
         println!("screenshot: {status:?}");
-        if let Some(pid) = pid {
-            // SAFETY: this number is the child this test's own session started.
-            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-        }
+        // SAFETY: this number is the child this test's own session started.
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
         let _ = worker.join();
         for update in receiver.try_iter() {
             if let Update::Failed(text) = update {
