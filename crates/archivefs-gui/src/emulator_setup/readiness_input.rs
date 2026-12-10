@@ -1686,6 +1686,12 @@ impl ReadinessSources<'_> {
             archivefs_core::patch_manager::discover_stella_profiles(&stella_roots)
                 .profiles
                 .iter()
+                // No Stella program found is "no emulator", not an emulator
+                // that is "found but incomplete": only a usable one is offered.
+                .filter(|profile| {
+                    archivefs_core::patch_manager::resolve_stella_native_launch_binding(profile)
+                        .is_ok()
+                })
                 .map(|profile| archivefs_core::launch::StandaloneProfileInput {
                     adapter_id: "stella",
                     profile_id: profile.profile_id.clone(),

@@ -34,6 +34,7 @@ pub enum InventoryEmulator {
     Xemu,
     ShadPs4,
     Flycast,
+    Stella,
 }
 
 impl InventoryEmulator {
@@ -48,6 +49,7 @@ impl InventoryEmulator {
             Self::Xemu => "xemu",
             Self::ShadPs4 => "shadPS4",
             Self::Flycast => "Flycast",
+            Self::Stella => "Stella",
         }
     }
 
@@ -63,6 +65,8 @@ impl InventoryEmulator {
             Self::Xemu => &["xemu"],
             Self::ShadPs4 => &["shadps4", "shadPS4"],
             Self::Flycast => &["flycast"],
+            // Stella documents one installed name, always lower case.
+            Self::Stella => &["stella"],
         }
     }
 }
@@ -337,6 +341,8 @@ fn throwaway_profile_environment(
 fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
     // shadPS4 has no read-only version probe: user paths are initialized
     // before argument parsing. Its adapter uses static recognition instead.
+    // Stella is recognised by name and never executed for discovery: its
+    // command line is not a documented version query and it opens a window.
     // Flycast has no version CLI; its cheat installer uses pinned artifact hashes.
     // PCSX2-Qt rejects `--version` with a modal "Unknown parameter" dialog and
     // keeps running, so it is never executed to read a version.
@@ -348,6 +354,7 @@ fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
         emulator,
         InventoryEmulator::ShadPs4
             | InventoryEmulator::Flycast
+            | InventoryEmulator::Stella
             | InventoryEmulator::Pcsx2
             | InventoryEmulator::Xemu
     ) {
