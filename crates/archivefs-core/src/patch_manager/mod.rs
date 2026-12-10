@@ -774,8 +774,9 @@ pub use import_safety::{
     automatic_execution_allowed, classify_active_content, trust_after_inspection,
 };
 pub use known_discoveries::{
-    KNOWN_DISCOVERIES_MAX_BYTES, KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery,
-    NOT_TESTED_LABEL, Tier as KnownTier, load_known_discoveries, parse_known_discoveries,
+    Fit as KnownFit, KNOWN_DISCOVERIES_MAX_BYTES, KnownDiscoveries, KnownDiscoveriesError,
+    KnownDiscovery, NOT_TESTED_LABEL, Tier as KnownTier, load_known_discoveries,
+    parse_known_discoveries,
 };
 pub use local_cheat_install::{
     LOCAL_CHEAT_SOURCE_NAME, LocalCheatFileDiscovery, LocalCheatFileError, LocalCheatFileLocation,

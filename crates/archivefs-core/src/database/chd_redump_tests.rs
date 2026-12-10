@@ -477,3 +477,76 @@ fn a_chd_against_a_catalogue_that_is_not_redump_gets_no_track_identity() {
             .any(|e| Path::new(&e.local_path) == lib.chd)
     );
 }
+
+/// The four files `gdrom-synthetic.chd` was made from (see the fixture
+/// README): a Dreamcast GD-ROM, whose Redump entry lists `.bin` data tracks
+/// and `.raw` audio tracks.
+const GD_TRACKS: [(&str, u64, &str, &str); 4] = [
+    (
+        "Orbit (USA) (Track 1).bin",
+        10 * 2352,
+        "82507f3d",
+        "69c4aac33aadfada1608766d76df1b9d85eaffdd",
+    ),
+    (
+        "Orbit (USA) (Track 2).raw",
+        8 * 2352,
+        "214fb15c",
+        "3c7e340bd59574399d1c0edd67390199767a8a99",
+    ),
+    (
+        "Orbit (USA) (Track 3).bin",
+        12 * 2352,
+        "15e75a2f",
+        "8a961cfd46af6d60c6eb708f57223ccdb8100611",
+    ),
+    (
+        "Orbit (USA) (Track 4).raw",
+        6 * 2352,
+        "d38ccddf",
+        "a37af4feba8de09b9db0d5526246ca42a9c51914",
+    ),
+];
+
+#[test]
+fn a_gd_rom_chd_whose_every_track_matches_redump_is_verified() {
+    let mut lib = library_with(
+        &game("Orbit (USA)", &GD_TRACKS),
+        &fixture_named("gdrom-synthetic.chd"),
+    );
+    assert_eq!(
+        lib.verdict(),
+        crate::dat::audit::AuditVerdict::Exact {
+            game_name: "Orbit (USA)".into(),
+            rom_name: "Orbit (USA) (Track 1).bin".into(),
+            algorithm: TRACK_SHA1,
+        }
+    );
+    assert!(lib.summary().is_some_and(|s| s.is_verified()));
+}
+
+#[test]
+fn a_gd_rom_catalogue_listing_its_tracks_out_of_order_still_verifies() {
+    let shuffled = [GD_TRACKS[2], GD_TRACKS[0], GD_TRACKS[3], GD_TRACKS[1]];
+    let mut lib = library_with(
+        &game("Orbit (USA)", &shuffled),
+        &fixture_named("gdrom-synthetic.chd"),
+    );
+    assert!(matches!(
+        lib.verdict(),
+        crate::dat::audit::AuditVerdict::Exact { .. }
+    ));
+}
+
+#[test]
+fn a_gd_rom_chd_is_not_verified_when_an_audio_track_differs() {
+    use crate::dat::audit::AuditVerdict;
+    let mut wrong = GD_TRACKS;
+    wrong[1].3 = "3c7e340bd59574399d1c0edd67390199767a8a90";
+    let mut lib = library_with(
+        &game("Orbit (USA)", &wrong),
+        &fixture_named("gdrom-synthetic.chd"),
+    );
+    assert!(matches!(lib.verdict(), AuditVerdict::Ambiguous { .. }));
+    assert!(!lib.summary().is_some_and(|s| s.is_verified()));
+}
