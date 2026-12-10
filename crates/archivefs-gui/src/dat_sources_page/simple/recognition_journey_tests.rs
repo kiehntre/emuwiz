@@ -71,7 +71,7 @@ fn opening_the_page_checks_nothing_and_changes_nothing() {
         text.contains("3 catalogues haven\u{2019}t had their system checked yet"),
         "{text}"
     );
-    assert!(text.contains("Check catalogues"), "{text}");
+    assert!(text.contains("Check catalogues and find systems"), "{text}");
     assert!(!text.contains("Apply all safe matches"), "{text}");
     assert_eq!(std::fs::read(&config).unwrap(), before);
     assert!(
@@ -90,7 +90,7 @@ fn checking_then_applying_sets_only_the_safe_match_and_undo_reverts_it() {
     let mut state = page(dir.path());
     let mut ui = DatSourcesPageUi::default();
 
-    let action = click(&state.view(), &mut ui, "Check catalogues");
+    let action = click(&state.view(), &mut ui, "Check catalogues and find systems");
     assert_eq!(action, DatSourcesPageAction::ValidateAll);
     state.apply(action);
     finish(&mut state);
@@ -115,14 +115,18 @@ fn checking_then_applying_sets_only_the_safe_match_and_undo_reverts_it() {
         text.contains("1 catalogue can\u{2019}t be used to check single games"),
         "{text}"
     );
-    assert!(text.contains("Review 1 safe match"), "{text}");
+    assert!(
+        text.contains("Checked your catalogues. 1 can be set automatically"),
+        "{text}"
+    );
+    // The check leads straight to the preview: no separate hidden step.
+    assert!(text.contains("These systems will be set"), "{text}");
     // Plain English: no internal source IDs.
     assert!(
         !text.contains("src-165") && !text.contains("src-170"),
         "{text}"
     );
 
-    ui.simple.recognition.preview_open = true;
     let text = render(&view, &mut ui).join("\n");
     assert!(
         text.contains("No-Intro: Nintendo - Game Boy Color \u{2192} Nintendo Game Boy Color"),

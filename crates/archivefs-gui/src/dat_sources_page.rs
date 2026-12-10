@@ -831,6 +831,10 @@ pub(crate) struct RecognitionView {
     /// The latest apply Undo can still reverse, from the saved receipts.
     pub(crate) undo: Option<archivefs_core::dat::sources::recognition::UndoableApply>,
     pub(crate) message: Option<Result<String, String>>,
+    /// Counts the finished "check every catalogue" runs. The panel opens the
+    /// safe-match preview once per new value, so a check leads straight to
+    /// what it found instead of leaving a second hidden step.
+    pub(crate) checks_finished: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3316,6 +3320,7 @@ pub(crate) struct DatSourcesPageState {
     saved_revision: Option<DatSourcesRevision>,
     /// Outcome of the last apply or undo.
     recognition_message: Option<Result<String, String>>,
+    recognition_checks_finished: u32,
     /// What the user has edited but not yet saved.
     draft: DatSourceRegistry,
     load_error: Option<String>,
@@ -3664,6 +3669,7 @@ impl DatSourcesPageState {
             saved,
             saved_revision,
             recognition_message: None,
+            recognition_checks_finished: 0,
             draft,
             load_error,
             load_problems,
@@ -4257,6 +4263,17 @@ impl DatSourcesPageState {
                     if let Some(bulk) = job.bulk {
                         self.last_validate_all_summary = Some(bulk.summary());
                     }
+                    // Say what the check found, in the same place Apply is.
+                    let safe =
+                        archivefs_core::dat::sources::recognition::safe_matches(&self.draft).len();
+                    self.recognition_message = Some(Ok(if safe == 0 {
+                        "Checked your catalogues. No system can be set automatically.".to_string()
+                    } else {
+                        format!(
+                            "Checked your catalogues. {safe} can be set automatically: review them below, then apply."
+                        )
+                    }));
+                    self.recognition_checks_finished += 1;
                     changed = true;
                     finished = true;
                 }
@@ -5401,6 +5418,10 @@ impl DatSourcesPageState {
                     }
                 }
                 self.save();
+                // New catalogues are checked straight away so their systems
+                // are offered without a separate step. Reads DAT files only;
+                // Apply still waits for the person.
+                self.start_validate_matching(true);
             }
             Err(error) => self.no_intro_action_error = Some(error.to_string()),
         }
@@ -6608,6 +6629,7 @@ impl DatSourcesPageState {
             safe: safe_matches(&self.draft),
             undo: last_undoable_apply(&self.saved),
             message: self.recognition_message.clone(),
+            checks_finished: self.recognition_checks_finished,
         }
     }
 
@@ -6785,12 +6807,29 @@ impl DatSourcesPageState {
     /// of once. A no-op while any job is already running, exactly like
     /// [`Self::start_validate`].
     fn start_validate_all(&mut self) {
+        self.start_validate_matching(false);
+    }
+
+    /// Checks every catalogue, or (`only_unchecked`) just those whose header
+    /// has not been recorded yet, such as catalogues just imported. Runs in
+    /// the same bounded background job, with progress and Stop.
+    fn start_validate_matching(&mut self, only_unchecked: bool) {
         if self.is_busy() {
             return;
         }
         self.action_error = None;
         self.last_validate_all_summary = None;
-        let entries: Vec<DatSourceEntry> = self.draft.sorted_all().into_iter().cloned().collect();
+        let entries: Vec<DatSourceEntry> = self
+            .draft
+            .sorted_all()
+            .into_iter()
+            .filter(|entry| {
+                !only_unchecked
+                    || (entry.kind == DatSourceKind::File
+                        && entry.health.current_header().is_none())
+            })
+            .cloned()
+            .collect();
         let total = entries.len();
         if total == 0 {
             // Nothing to schedule: report the (empty) summary immediately
