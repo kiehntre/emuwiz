@@ -520,6 +520,10 @@ pub(super) struct App {
     /// The current game a navigation was redirected to because the requested
     /// catalogue entry is from an older library location.
     moved_game: Option<i64>,
+    /// The game the person last worked on. Tools that are not about one game
+    /// (saves, cards, cheats extras, options) open already knowing it, so the
+    /// game never has to be picked again.
+    active_game: Option<i64>,
     review: identity_review_page::ReviewUi,
     game_dat_check: game_dat_check::State,
     saved_recheck: saved_recheck::State,
@@ -705,6 +709,7 @@ impl App {
             library_failure: None,
             library_repair,
             moved_game: None,
+            active_game: None,
             review: Default::default(),
             game_dat_check: Default::default(),
             saved_recheck: Default::default(),
@@ -1354,6 +1359,9 @@ impl App {
             && let Some(workflows) = &mut self.native_workflows
         {
             workflows.leave_platform_check();
+        }
+        if let Some(id) = resolved.game() {
+            self.active_game = Some(id);
         }
         self.router.go(resolved);
         // Back alone returns to where the person was on a page.

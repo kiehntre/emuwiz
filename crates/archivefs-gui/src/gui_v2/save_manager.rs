@@ -376,6 +376,8 @@ pub(super) struct State {
     platform: PlatformFilter,
     link: LinkFilter,
     search: String,
+    /// The game whose title already pre-filled the search, so it happens once.
+    started_on: Option<i64>,
     linking: Option<String>,
     link_search: String,
     disc_notes: BTreeMap<i64, String>,
@@ -390,6 +392,18 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Opens on the game the person came from: its title goes in the search
+    /// box once, and clearing the box shows every save again.
+    pub(super) fn start_on_game(&mut self, id: i64, title: &str) {
+        if self.started_on == Some(id) {
+            return;
+        }
+        self.started_on = Some(id);
+        if self.search.trim().is_empty() {
+            self.search = title.to_string();
+        }
+    }
+
     /// For workers to pass first; only tests can hold it shut.
     fn gate(&self) -> impl FnOnce() + Send + 'static {
         #[cfg(test)]
