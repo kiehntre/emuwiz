@@ -650,7 +650,10 @@ fn one_guided_step_checks_assigns_arcade_and_keeps_the_result() {
     );
     assert!(state.view().recognition.undo.is_some(), "Undo is offered");
     let text = render(&state.view(), &mut DatSourcesPageUi::default()).join("\n");
-    assert!(text.contains("Arcade catalogues checked and saved"), "{text}");
+    assert!(
+        text.contains("Arcade catalogues checked and saved"),
+        "{text}"
+    );
 }
 
 #[test]
