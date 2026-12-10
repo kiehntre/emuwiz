@@ -1517,6 +1517,48 @@ pub(crate) mod tests {
         assert!(candidate_executable(init).unwrap().is_none());
     }
 
+    /// Read-only probe of the REAL /proc (run by hand with `--ignored
+    /// --nocapture`): what the old rule (refuse every hidden process that is
+    /// not a listed system program) and the current rule say about each
+    /// running process. Writes nothing.
+    #[test]
+    #[ignore = "inspects the real /proc; run by hand"]
+    fn real_proc_probe() {
+        let (mut old_refused, mut new_refused, mut hidden) = (0, 0, 0);
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let path = entry.path();
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+            {
+                continue;
+            }
+            let Err(error) = read_executable_link(&path) else {
+                continue;
+            };
+            if error.kind() != std::io::ErrorKind::PermissionDenied {
+                continue;
+            }
+            use std::os::unix::fs::MetadataExt;
+            if std::fs::metadata(&path).map_or(true, |m| m.uid() != unsafe { libc::geteuid() }) {
+                continue;
+            }
+            hidden += 1;
+            let old = known_hidden_program(&path).is_none();
+            let new = candidate_executable(&path).is_err();
+            old_refused += usize::from(old);
+            new_refused += usize::from(new);
+            println!(
+                "hidden {} old_refuses={old} new_refuses={new}",
+                describe_process(&path)
+            );
+        }
+        println!(
+            "SUMMARY same-user hidden={hidden} old_refused={old_refused} new_refused={new_refused}"
+        );
+    }
+
     /// Writes the registration a sealing-capable instance would write.
     fn register(root: &Path, pid: u32) {
         let text = registration_text(
