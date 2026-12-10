@@ -107,6 +107,20 @@ class Convert(unittest.TestCase):
         self.assertEqual(by["H"], "9b42bb33")  # file disagrees with its folder: stays partial
         self.assertEqual(by["I"], "aaaaaaaa")  # nothing authoritative: stays partial
 
+    def test_a_complete_sha1_still_names_and_promotes_the_notes_of_its_eight_digit_folder(self):
+        root = Path(tempfile.mkdtemp())
+        folder = root / "systems/megadrive/slug-name/14dd06fc"
+        folder.mkdir(parents=True)
+        (folder / "SHA1").write_text("14dd06fc" + "0" * 32 + "  file\n")
+        (folder / "NOTES.txt").write_text("Press A at the title.")
+        row = "|1|Mega Drive|Canonical Game|USA 14dd06fc|explored|h|systems/megadrive/slug-name/14dd06fc/|"
+        (root / "CATALOGUE.md").write_text("| Exp | S | G | R | St | H | L |\n|---|\n" + row)
+        found = conv.collect(root, None)
+        notes = [e for e in found if e.get("text") == "Press A at the title."]
+        self.assertEqual(len(notes), 1)
+        # with the full SHA-1 present the note must still take the catalogue's canonical name, not the folder slug
+        self.assertEqual(notes[0]["game"], "Canonical Game")
+
     def test_dedupe_keeps_unique_discoveries_and_drops_only_exact_repeats(self):
         one = conv.entry("S", "G", "verified", "code", "T", text="x", sha1="a" * 8)
         two = conv.entry("S", "G", "known_untested", "code", "T", text="x", sha1="a" * 8)

@@ -307,9 +307,12 @@ def collect(root, published):
         rows = from_catalogue_md(root / "CATALOGUE.md", root)
         for row in rows:
             if row.get("sha1"):
-                names.setdefault(row["sha1"].lower(), row["game"])
+                # Consumers (system-notes folders, promote_verified) identify a revision by its 8-digit prefix, so key by the
+                # prefix even when the row now carries a complete SHA-1 from its SHA1 file.
+                key = row["sha1"].lower()[:8]
+                names.setdefault(key, row["game"])
                 if row["tier"] == "verified":
-                    verified.add(row["sha1"].lower())
+                    verified.add(key)
         found += rows
     found += from_system_notes(root, names)
     found = promote_verified(found, verified)
