@@ -1125,7 +1125,30 @@ impl Route {
 
 /// Presentation-only location labels for the app chrome. Navigation remains
 /// owned by `Route` and `Router`.
+/// The sidebar names of the destinations whose pages must carry exactly that
+/// name as their title and breadcrumb.
+const SIDEBAR_NAMED: &[&str] = &[
+    "duplicates",
+    "dat-catalogues",
+    "storage",
+    "import-export",
+    "repair",
+    "history",
+];
+
+/// The sidebar name of `route` when it is exactly one of those destinations.
+pub(super) fn sidebar_name(route: &Route) -> Option<&'static str> {
+    super::nav_groups::ENTRIES
+        .iter()
+        .filter(|entry| SIDEBAR_NAMED.contains(&entry.id))
+        .find(|entry| entry.route().as_ref() == Some(route))
+        .map(|entry| entry.label)
+}
+
 pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<String> {
+    if let Some(name) = sidebar_name(route) {
+        return vec![name.to_string()];
+    }
     if matches!(route, Route::BrowsePlay | Route::BrowsePlayGame(_)) {
         let mut labels = vec!["Browse & Play".to_string()];
         if let Some(game_title) = game_title.filter(|title| !title.trim().is_empty()) {
