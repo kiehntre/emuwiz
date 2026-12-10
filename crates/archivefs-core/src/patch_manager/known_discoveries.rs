@@ -37,22 +37,15 @@ pub struct KnownDiscoveryNative {
 /// A text field that may arrive as one string or a list of strings; kept as a
 /// short, size-capped list so one entry can never flood the screen.
 fn text_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany {
-        One(String),
-        Many(Vec<serde_json::Value>),
-        Other(serde_json::Value),
-    }
-    let cap = |s: String| s.chars().take(2000).collect::<String>();
-    Ok(match OneOrMany::deserialize(deserializer)? {
-        OneOrMany::One(s) => vec![cap(s)],
-        OneOrMany::Many(items) => items
-            .into_iter()
-            .filter_map(|v| v.as_str().map(|s| cap(s.to_string())))
+    let cap = |s: &str| s.chars().take(2000).collect::<String>();
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(s) => vec![cap(&s)],
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(cap))
             .take(16)
             .collect(),
-        OneOrMany::Other(_) => Vec::new(),
+        _ => Vec::new(),
     })
 }
 
