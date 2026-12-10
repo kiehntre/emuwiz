@@ -92,7 +92,7 @@ jobs:
   # test-shard-coverage proves the partition from each shard's real --list.
   validation:
     name: Formatting and relevant tests (${{ matrix.shard }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # apt installs below: the ubuntu-26.04 image behind ubuntu-latest has intermittently shipped without the Ubuntu package index
     timeout-minutes: 60
     needs: [classify]
     env:
@@ -576,7 +576,7 @@ jobs:
   # another file's output. Each command still runs exactly once.
   install-script-tests:
     name: Installer script tests (${{ matrix.suite }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # apt installs below: the ubuntu-26.04 image behind ubuntu-latest has intermittently shipped without the Ubuntu package index
     timeout-minutes: 45
     needs: [classify]
     if: needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request'
