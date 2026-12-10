@@ -1,6 +1,7 @@
 //! The game the person opened follows them into the tools that work on a
 //! game's saves, cheats and options, so it is never picked twice.
 use super::*;
+use crate::gui_v2::routes::ToolPage;
 
 fn app_with_games(context: &egui::Context) -> App {
     let mut app = fixture(context);
