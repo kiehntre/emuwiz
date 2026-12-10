@@ -1344,9 +1344,11 @@ impl App {
             return;
         }
         // These pages draw their own page-kit header with the sidebar name.
-        if matches!(self.router.current, Route::FolderSystems | Route::LibraryFolders)
-            || (self.router.current == Route::Section(Section::Check)
-                && self.check_platform.is_none())
+        if matches!(
+            self.router.current,
+            Route::FolderSystems | Route::LibraryFolders
+        ) || (self.router.current == Route::Section(Section::Check)
+            && self.check_platform.is_none())
         {
             return;
         }
