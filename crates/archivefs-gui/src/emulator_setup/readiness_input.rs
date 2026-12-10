@@ -2911,7 +2911,6 @@ mod identity_reason_tests {
     #[test]
     fn loose_files_a_cartridge_identity_check_does_not_read_are_an_unsupported_format() {
         for (path, platform, name) in [
-            ("/g/a.bin", IdentityPlatform::Atari2600, "Atari 2600"),
             ("/g/a.bin", IdentityPlatform::Atari5200, "Atari 5200"),
             ("/g/a.rom", IdentityPlatform::Atari7800, "Atari 7800"),
             ("/g/a.bin", IdentityPlatform::AtariLynx, "Atari Lynx"),
@@ -2922,10 +2921,15 @@ mod identity_reason_tests {
                 "{path}"
             );
         }
-        assert_eq!(
-            reason("/g/a.a26", IdentityPlatform::Atari2600, None),
-            R::NotConfirmed
-        );
+        // Atari 2600 is the exception: its loose .bin/.rom/.a26 are read by the
+        // identity check, so none of them is an unsupported format.
+        for path in ["/g/a.a26", "/g/a.bin", "/g/a.rom"] {
+            assert_eq!(
+                reason(path, IdentityPlatform::Atari2600, None),
+                R::NotConfirmed,
+                "{path}"
+            );
+        }
     }
 
     #[test]
