@@ -157,7 +157,36 @@ mod candidate_name_tests {
 
     const SHA1: &str = "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3";
 
+    /// Some CI hosts report no filesystem identity for temporary folders,
+    /// which the freshness rule (correctly) treats as weak storage. The
+    /// fixture says its folder is on an ordinary disk; the weak case has its
+    /// own test.
+    struct OrdinaryDisk;
+
+    impl OrdinaryDisk {
+        fn pretend() -> Self {
+            use crate::recovery::prepared_media::{FILESYSTEM_OVERRIDE, Filesystem};
+            FILESYSTEM_OVERRIDE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(|_| {
+                    Some(Filesystem {
+                        device: 1,
+                        id: Some(42),
+                    })
+                }));
+            });
+            Self
+        }
+    }
+
+    impl Drop for OrdinaryDisk {
+        fn drop(&mut self) {
+            crate::recovery::prepared_media::FILESYSTEM_OVERRIDE
+                .with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+
     struct Fixture {
+        _disk: OrdinaryDisk,
         dir: tempfile::TempDir,
         database: Database,
         path: std::path::PathBuf,
@@ -167,6 +196,7 @@ mod candidate_name_tests {
     /// A real file registered as a library item, with a verified single
     /// match saved for source `src` as the audit would have stored it.
     fn verified_item(source_name: &str) -> Fixture {
+        let disk = OrdinaryDisk::pretend();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
@@ -236,6 +266,7 @@ mod candidate_name_tests {
             .persist_library_dat_identity(archive_id, &persisted)
             .unwrap();
         Fixture {
+            _disk: disk,
             dir,
             database,
             path,
@@ -286,13 +317,28 @@ mod candidate_name_tests {
     #[test]
     fn an_unchanged_verified_game_returns_its_catalogue_name() {
         let fx = verified_item("Sony - PlayStation");
+        let seen: Vec<String> =
+            current_dat_identities(&fx.database, fx.archive_id, &fx.path, &configured("v1"))
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    format!(
+                        "file_state={:?} configured={} freshness={:?} verified={:?}",
+                        row.file_state,
+                        row.source_configured,
+                        row.summary.as_ref().map(|s| s.provenance_freshness),
+                        row.summary.as_ref().map(|s| s.is_verified()),
+                    )
+                })
+                .collect();
         assert_eq!(
             names(&fx, &configured("v1")),
             vec![CandidateName {
                 name: "Super Game (USA)".into(),
                 source_label: "Sony - PlayStation".into(),
                 freshness: CandidateNameFreshness::Current,
-            }]
+            }],
+            "{seen:?}"
         );
         let _ = &fx.dir;
     }
