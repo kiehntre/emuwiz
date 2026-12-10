@@ -334,7 +334,19 @@ pub(crate) fn disc_sets_to_keep(
     disc_sets_to_keep_by(transaction, |entry| {
         capture_identity(&entry.destination_path)
             .is_ok_and(|current| identity_matches(&entry.identity, &current))
+            || sheet_holds_recorded_text(entry)
     })
+}
+
+/// A rewritten disc sheet is a new file (new inode), and a crash between the
+/// rewrite and the journal update leaves the journal with the old identity:
+/// such a sheet is still the recorded one when it holds exactly the original
+/// or the rewritten text the journal recorded.
+fn sheet_holds_recorded_text(entry: &super::model::TransactionEntry) -> bool {
+    entry
+        .unknown
+        .get(super::sheet_text::SHEET_REWRITE_KEY)
+        .is_some_and(|recorded| super::sheet_text::is_here(&entry.destination_path, recorded))
 }
 
 /// As [`disc_sets_to_keep`], from file metadata only: no content is read, so
@@ -356,7 +368,7 @@ pub(crate) fn disc_sets_to_keep_by_metadata(
             #[cfg(not(unix))]
             let same = true;
             same && now.is_file() && now.len() == known.size_bytes
-        })
+        }) || sheet_holds_recorded_text(entry)
     })
 }
 
@@ -2070,7 +2082,10 @@ fn rollback_mutation(
                     .to_string(),
             );
         }
-        Ok(current) if !identity_matches(&entry.identity, &current) => {
+        Ok(current)
+            if !identity_matches(&entry.identity, &current)
+                && !sheet_holds_recorded_text(entry) =>
+        {
             return Err(
                 "rollback refused: the destination is no longer the object that was renamed"
                     .to_string(),

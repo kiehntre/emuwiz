@@ -42,6 +42,7 @@ pub fn marker(original: &[u8], rewritten: &[u8]) -> serde_json::Value {
     serde_json::json!({
         "original_hex": to_hex(original),
         "original_sha256": sha256_hex(original),
+        "rewritten_hex": to_hex(rewritten),
         "rewritten_sha256": sha256_hex(rewritten),
     })
 }
@@ -111,6 +112,23 @@ pub fn write_rewritten(
         return Err("the rewritten sheet is not the one that was approved".into());
     }
     write_atomically(path, rewritten)
+}
+
+/// Forward recovery: a sheet still holding the recorded original text is
+/// rewritten; one already holding the rewritten text is done; anything else
+/// refuses (someone changed it).
+pub fn finish_rewrite(path: &Path, recorded: &serde_json::Value) -> Result<(), String> {
+    let current = read_plain_file(path)?;
+    let now = sha256_hex(&current);
+    if recorded.get("rewritten_sha256").and_then(|v| v.as_str()) == Some(now.as_str()) {
+        return Ok(());
+    }
+    let rewritten = recorded
+        .get("rewritten_hex")
+        .and_then(|v| v.as_str())
+        .and_then(from_hex)
+        .ok_or("the journal has no copy of the rewritten sheet")?;
+    write_rewritten(path, recorded, &rewritten)
 }
 
 /// Undo: puts the original sheet bytes back. A sheet already holding them is

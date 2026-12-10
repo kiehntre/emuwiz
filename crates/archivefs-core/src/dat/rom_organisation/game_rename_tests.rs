@@ -2262,3 +2262,136 @@ fn an_interrupted_set_rename_is_recovered_and_undone_byte_for_byte() {
     );
     assert_eq!(snapshot(&dir), before);
 }
+
+/// The crash window between a sheet's rewrite and the journal update: the
+/// journal still holds the sheets' identities from before the rewrite. Undo
+/// still recovers the set, byte for byte, because a sheet holding exactly the
+/// recorded original or rewritten text is the recorded sheet.
+#[test]
+fn a_crash_between_the_sheet_rewrite_and_the_journal_update_is_still_undone() {
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let m3u = multi_disc_set(&mut lib);
+    let dir = lib.root.join("nes");
+    let before = snapshot(&dir);
+    let preview = preview_disc_set_rename(&lib.db, &m3u, "Final Fantasy", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    // The state a crash leaves: sheets rewritten on disk, journal identities
+    // still those of the files before the rewrite.
+    let mut stale = outcome.transaction;
+    for entry in &mut stale.entries {
+        if entry
+            .unknown
+            .contains_key(crate::dat::rename_apply::sheet_text::SHEET_REWRITE_KEY)
+        {
+            entry.identity.ino += 1;
+            entry.identity.freshness = None;
+        }
+    }
+    crate::dat::rename_apply::journal::write_journal(&lib.journal(), &stale).unwrap();
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    let mut reopened =
+        super::open_history_transaction_for_undo(&lib.journal(), &journals[0]).unwrap();
+    let undo =
+        rollback_organisation_transaction(&mut reopened, &lib.journal(), &no_cancel(), &lib.root)
+            .unwrap();
+    assert_eq!(
+        undo.rollback.result,
+        RollbackResult::FullyRolledBack,
+        "{undo:?}"
+    );
+    assert_eq!(snapshot(&dir), before);
+}
+
+/// Runs a set rename that "crashes" once `after` sheets were rewritten (the
+/// journal, written before any rename or rewrite, holds each sheet's original
+/// bytes and hashes). Returns the library and the set's original snapshot.
+fn set_crashed_after(after: usize) -> (Lib, PathBuf, Vec<(String, Vec<u8>)>) {
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let m3u = multi_disc_set(&mut lib);
+    let dir = lib.root.join("nes");
+    let before = snapshot(&dir);
+    let preview = preview_disc_set_rename(&lib.db, &m3u, "Final Fantasy", 1, &none()).unwrap();
+    super::game_rename::CRASH_AFTER_SHEETS.with(|c| c.set(Some(after)));
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+    }));
+    super::game_rename::CRASH_AFTER_SHEETS.with(|c| c.set(None));
+    assert!(crashed.is_err(), "the simulated crash happened");
+    (lib, dir, before)
+}
+
+fn journal_after_restart(lib: &Lib) -> crate::dat::rename_apply::RenameTransaction {
+    let (journals, problems) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(journals.len(), 1);
+    journals.into_iter().next().unwrap()
+}
+
+/// Crash after the journal (with every sheet's original bytes and hashes) was
+/// written and before any sheet was rewritten, and crash after the first
+/// sheet was rewritten and before the journal knew: Undo from the journal
+/// alone returns the set byte for byte, with no partial change left.
+#[test]
+fn a_crash_at_every_point_of_the_sheet_rewrites_undoes_to_the_original_bytes() {
+    for after in [0, 1, 2] {
+        let (lib, dir, before) = set_crashed_after(after);
+        let found = journal_after_restart(&lib);
+        let mut reopened =
+            super::open_history_transaction_for_undo(&lib.journal(), &found).unwrap();
+        let undo = rollback_organisation_transaction(
+            &mut reopened,
+            &lib.journal(),
+            &no_cancel(),
+            &lib.root,
+        )
+        .unwrap();
+        assert_eq!(
+            undo.rollback.result,
+            RollbackResult::FullyRolledBack,
+            "after {after}: {undo:?}"
+        );
+        assert_eq!(snapshot(&dir), before, "after {after}");
+    }
+}
+
+/// The same crash points, completed forward: every sheet ends with the new
+/// text, exactly as an uninterrupted rename leaves the set, and Undo of the
+/// completed set is still byte-identical.
+#[test]
+fn a_crash_during_the_sheet_rewrites_can_be_completed_forward_consistently() {
+    let mut clean = Lib::new("other.nes", Some("nes"));
+    let clean_m3u = multi_disc_set(&mut clean);
+    let clean_preview =
+        preview_disc_set_rename(&clean.db, &clean_m3u, "Final Fantasy", 1, &none()).unwrap();
+    apply_game_rename(
+        &clean_preview,
+        &clean.db,
+        &clean.journal(),
+        &no_cancel(),
+        &none(),
+    )
+    .unwrap();
+    let expected = snapshot(&clean.root.join("nes"));
+    for after in [0, 1, 2] {
+        let (lib, dir, before) = set_crashed_after(after);
+        let mut found = journal_after_restart(&lib);
+        super::game_rename::finish_sheet_rewrites(&mut found, &lib.journal(), &lib.db).unwrap();
+        assert_eq!(snapshot(&dir), expected, "forward after {after}");
+        let mut reopened =
+            super::open_history_transaction_for_undo(&lib.journal(), &found).unwrap();
+        let undo = rollback_organisation_transaction(
+            &mut reopened,
+            &lib.journal(),
+            &no_cancel(),
+            &lib.root,
+        )
+        .unwrap();
+        assert_eq!(
+            undo.rollback.result,
+            RollbackResult::FullyRolledBack,
+            "{undo:?}"
+        );
+        assert_eq!(snapshot(&dir), before, "undo after forward {after}");
+    }
+}

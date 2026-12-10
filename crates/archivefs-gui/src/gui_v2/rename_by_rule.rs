@@ -24,10 +24,11 @@ type AppliedRow = (std::path::PathBuf, Result<String, String>);
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(super) enum RuleKind {
-    #[default]
     FindReplace,
     Template,
     Cleanup,
+    /// The verified catalogue name (the default: what Rename Games always did).
+    #[default]
     Catalogue,
 }
 
@@ -50,6 +51,10 @@ pub(super) struct RuleState {
     pub keep_title: bool,
     /// Also rename each game's own folder when it holds only that game.
     pub with_folder: bool,
+    /// History id of the last Apply on this page, for its one Undo.
+    pub last_transaction: Option<String>,
+    last_paths: Vec<std::path::PathBuf>,
+    undoing: Option<Receiver<Result<String, String>>>,
     previewing: Option<Receiver<Vec<RuleRow>>>,
     applying: Option<Receiver<Vec<AppliedRow>>>,
     pub message: Option<String>,
@@ -76,7 +81,7 @@ impl RuleState {
     }
 
     pub fn busy(&self) -> bool {
-        self.previewing.is_some() || self.applying.is_some()
+        self.previewing.is_some() || self.applying.is_some() || self.undoing.is_some()
     }
 
     fn locations(
@@ -214,6 +219,25 @@ impl RuleState {
                 Err(TryRecvError::Disconnected) => self.previewing = None,
             }
         }
+        if let Some(receiver) = &self.undoing {
+            let finished = match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("Undo stopped unexpectedly.".into())),
+            };
+            if let Some(result) = finished {
+                self.undoing = None;
+                match result {
+                    Ok(message) => {
+                        self.message = Some(message);
+                        self.last_transaction = None;
+                        self.rows.clear();
+                        return Some(std::mem::take(&mut self.last_paths));
+                    }
+                    Err(why) => self.message = Some(why),
+                }
+            }
+        }
         let done = match &self.applying {
             Some(receiver) => match receiver.try_recv() {
                 Ok(done) => Some(done),
@@ -229,6 +253,10 @@ impl RuleState {
             .filter(|(_, result)| result.is_ok())
             .map(|(path, _)| path.clone())
             .collect();
+        self.last_transaction = done
+            .iter()
+            .find_map(|(_, result)| result.as_ref().ok().cloned());
+        self.last_paths = renamed.clone();
         let failed: Vec<String> = done
             .iter()
             .filter_map(|(path, result)| {
@@ -256,9 +284,77 @@ impl RuleState {
         Some(renamed)
     }
 
+    /// Starts the one Undo of the last Apply on a worker.
+    pub fn start_undo(&mut self) {
+        let Some(id) = self.last_transaction.clone() else {
+            return;
+        };
+        let journal = match self.locations() {
+            Ok((_, journal, _)) => journal,
+            Err(reason) => {
+                self.message = Some(reason);
+                return;
+            }
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(
+                archivefs_core::dat::rom_organisation::game_rename::undo_rename_by_id(
+                    &journal,
+                    &id,
+                    &std::sync::atomic::AtomicBool::new(false),
+                ),
+            );
+        });
+        self.undoing = Some(receiver);
+    }
+
     pub fn ready_count(&self) -> usize {
         self.rows.iter().filter(|row| row.preview.is_ok()).count()
     }
+}
+
+/// The plain-words consequences of one previewed rename: folder, saves,
+/// disc set, and what happens to the library title.
+pub(super) fn preview_details(
+    preview: &archivefs_core::dat::rom_organisation::game_rename::GameRenamePreview,
+    keep_title: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(folder) = &preview.folder {
+        let name = |path: &std::path::Path| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        lines.push(format!(
+            "Its folder is renamed too: {} to {}.",
+            name(&folder.old_dir),
+            name(&folder.new_dir)
+        ));
+    }
+    if let Some(set) = &preview.disc_set {
+        lines.push(format!(
+            "Multi-disc set: {} other file(s) are renamed with it and {} sheet(s) are rewritten with the new names.",
+            set.members.len(),
+            set.rewrites.len()
+        ));
+    }
+    if !preview.saves.is_empty() {
+        lines.push(format!(
+            "{} save file(s) follow the new name.",
+            preview.saves.len()
+        ));
+    }
+    lines.push(
+        if keep_title {
+            "The library title is kept as it is."
+        } else {
+            "The library title follows the file name when it was made from it."
+        }
+        .to_string(),
+    );
+    lines
 }
 
 impl App {
@@ -281,6 +377,14 @@ impl App {
             .collect()
     }
 
+    /// Starts the one preview for the games in scope (a worker).
+    pub(super) fn start_rule_preview(&mut self) {
+        let games = self.rule_games();
+        if !games.is_empty() {
+            self.rename_rule.start_preview(games);
+        }
+    }
+
     pub(super) fn rename_rule_card(&mut self, ui: &mut egui::Ui) {
         if let Some(renamed) = self.rename_rule.poll() {
             if !renamed.is_empty() {
@@ -295,177 +399,213 @@ impl App {
         }
         let games = self.rule_games();
         let busy = self.rename_rule.busy() || self.canonical_organisation_job.is_some();
-        let mut preview = false;
-        let mut apply = false;
-        let mut rechoose = false;
-        let state = &mut self.rename_rule;
-        page_kit::card_frame(ui, |ui| {
-            page_kit::section_title(ui, "Rename by rule");
-            ui.label(
+        let actions = show_rule_card(ui, &mut self.rename_rule, !games.is_empty(), busy);
+        if actions.preview || actions.rechoose {
+            self.rename_rule.start_preview(games);
+        }
+        if actions.apply {
+            self.rename_rule.start_apply();
+        }
+        if actions.undo {
+            self.rename_rule.start_undo();
+        }
+    }
+}
+
+/// What the person asked for on the one Rename Games card.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CardActions {
+    pub preview: bool,
+    pub apply: bool,
+    pub undo: bool,
+    pub rechoose: bool,
+}
+
+/// The one Rename Games card: source choice for all games, one consolidated
+/// preview (names, folder, saves, title, disc sets, reasons), one Apply and
+/// one Undo. Pure drawing: workers are started by the caller.
+pub(super) fn show_rule_card(
+    ui: &mut egui::Ui,
+    state: &mut RuleState,
+    has_games: bool,
+    busy: bool,
+) -> CardActions {
+    let mut preview = false;
+    let mut apply = false;
+    let mut undo = false;
+    let mut rechoose = false;
+    page_kit::card_frame(ui, |ui| {
+        page_kit::section_title(ui, "Choose the names");
+        ui.label(
                 egui::RichText::new(
-                    "Change the file names of the games in scope with find and replace, a template or a tidy-up. This needs no verified catalogue match. It changes the file name; the game's title follows only when it was made from the old file name, and a title you set yourself is kept.",
+                    "Choose one source of names for the games in scope: their verified catalogue name, find and replace, a template or a tidy-up. Any game can take a different name below (a catalogue name, or one you type). One preview, one Apply, one Undo. Guesses are never used as catalogue names. It changes the file name; the game's title follows only when it was made from the old file name, and a title you set yourself is kept.",
                 )
                 .size(page_kit::BODY),
             );
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut state.kind, RuleKind::FindReplace, "Find and replace");
-                ui.selectable_value(&mut state.kind, RuleKind::Template, "Template");
-                ui.selectable_value(&mut state.kind, RuleKind::Cleanup, "Tidy up names");
-                ui.selectable_value(&mut state.kind, RuleKind::Catalogue, "Catalogue name");
-            });
-            match state.kind {
-                RuleKind::FindReplace => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Find");
-                        ui.text_edit_singleline(&mut state.find);
-                        ui.label("Replace with");
-                        ui.text_edit_singleline(&mut state.replace);
-                        ui.checkbox(&mut state.case_sensitive, "Match case");
-                    });
-                }
-                RuleKind::Template => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Template");
-                        ui.text_edit_singleline(&mut state.template);
-                    });
-                    ui.label(
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut state.kind, RuleKind::FindReplace, "Find and replace");
+            ui.selectable_value(&mut state.kind, RuleKind::Template, "Template");
+            ui.selectable_value(&mut state.kind, RuleKind::Cleanup, "Tidy up names");
+            ui.selectable_value(&mut state.kind, RuleKind::Catalogue, "Catalogue name");
+        });
+        match state.kind {
+            RuleKind::FindReplace => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Find");
+                    ui.text_edit_singleline(&mut state.find);
+                    ui.label("Replace with");
+                    ui.text_edit_singleline(&mut state.replace);
+                    ui.checkbox(&mut state.case_sensitive, "Match case");
+                });
+            }
+            RuleKind::Template => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Template");
+                    ui.text_edit_singleline(&mut state.template);
+                });
+                ui.label(
                         egui::RichText::new(
                             "Fields: {name} the current file name, {title} the game title, {platform}, {n} or {n:3} a number in list order.",
                         )
                         .size(page_kit::SMALL),
                     );
-                }
-                RuleKind::Cleanup => {
-                    ui.label(
-                        egui::RichText::new(
-                            "Turns underscores into spaces and removes extra spaces.",
-                        )
+            }
+            RuleKind::Cleanup => {
+                ui.label(
+                    egui::RichText::new("Turns underscores into spaces and removes extra spaces.")
                         .size(page_kit::SMALL),
-                    );
-                }
-                RuleKind::Catalogue => {
-                    ui.label(
+                );
+            }
+            RuleKind::Catalogue => {
+                ui.label(
                         egui::RichText::new(
                             "Each game gets the name from its current, verified catalogue check. A game with no check, or with catalogues that disagree, is listed with the reason; pick one of its names below, or type one.",
                         )
                         .size(page_kit::SMALL),
                     );
-                }
             }
-            ui.radio_value(
-                &mut state.keep_title,
-                false,
-                "Also update the library title (when it was made from the file name)",
-            );
-            ui.radio_value(
-                &mut state.keep_title,
-                true,
-                "Keep the library title as it is",
-            );
-            ui.add_enabled_ui(!busy && !games.is_empty(), |ui| {
-                if page_kit::secondary_button(ui, "Preview names").clicked() {
-                    preview = true;
-                }
-            });
-            if games.is_empty() {
-                ui.label(
-                    egui::RichText::new("Choose games or a platform first.").size(page_kit::SMALL),
-                );
-            }
-            if let Some(message) = &state.message {
-                ui.label(egui::RichText::new(message).size(page_kit::BODY));
-            }
-            if state.busy() {
-                ui.label(
-                    egui::RichText::new("Working. You can leave this page.").size(page_kit::BODY),
-                );
-            }
-            if !state.rows.is_empty() {
-                let ready = state.ready_count();
-                page_kit::status_chip(ui, &format!("Ready to rename: {ready}"), Chip::Good);
-                egui::ScrollArea::vertical()
-                    .id_salt("rename-rule-rows")
-                    .max_height(360.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        let mut chosen: Option<ChosenName> = None;
-                        for row in &state.rows {
-                            ui.push_id(&row.source, |ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("File name: {}", row.current))
-                                        .size(page_kit::BODY)
-                                        .strong(),
-                                );
-                                match &row.preview {
-                                    Ok(preview) => {
-                                        ui.label(format!(
-                                            "becomes {}  (library title shown: {})",
-                                            preview.new_file_name, row.title
-                                        ));
-                                    }
-                                    Err(why) => {
-                                        ui.label(
-                                            egui::RichText::new(format!("Not renamed: {why}"))
-                                                .size(page_kit::SMALL),
-                                        );
-                                    }
-                                }
-                                for candidate in &row.candidates {
-                                    if ui
-                                        .small_button(format!(
-                                            "Use \"{}\" ({})",
-                                            candidate.stem, candidate.label
-                                        ))
-                                        .clicked()
-                                    {
-                                        chosen = Some((
-                                            row.source.clone(),
-                                            NameSource::Candidate(candidate.clone()),
-                                        ));
-                                    }
-                                }
-                                ui.horizontal(|ui| {
-                                    let typed = state.typing.entry(row.source.clone()).or_default();
-                                    ui.add(
-                                        egui::TextEdit::singleline(typed)
-                                            .hint_text("or type a name for this game")
-                                            .desired_width(240.0),
-                                    );
-                                    if !typed.trim().is_empty()
-                                        && ui.small_button("Use typed name").clicked()
-                                    {
-                                        chosen = Some((
-                                            row.source.clone(),
-                                            NameSource::Typed(typed.trim().to_owned()),
-                                        ));
-                                    }
-                                });
-                                ui.separator();
-                            });
-                        }
-                        if let Some((path, source)) = chosen {
-                            state.overrides.insert(path, source);
-                            rechoose = true;
-                        }
-                    });
-                ui.add_enabled_ui(!busy && ready > 0, |ui| {
-                    if page_kit::primary_button(
-                        ui,
-                        &format!("Rename {ready} file{}", if ready == 1 { "" } else { "s" }),
-                    )
-                    .clicked()
-                    {
-                        apply = true;
-                    }
-                });
+        }
+        ui.radio_value(
+            &mut state.keep_title,
+            false,
+            "Also update the library title (when it was made from the file name)",
+        );
+        ui.radio_value(
+            &mut state.keep_title,
+            true,
+            "Keep the library title as it is",
+        );
+        ui.add_enabled_ui(!busy && has_games, |ui| {
+            if page_kit::secondary_button(ui, "Preview names").clicked() {
+                preview = true;
             }
         });
-        if preview || rechoose {
-            self.rename_rule.start_preview(games);
+        if !has_games {
+            ui.label(
+                egui::RichText::new("Choose games or a platform first.").size(page_kit::SMALL),
+            );
         }
-        if apply {
-            self.rename_rule.start_apply();
+        if let Some(message) = &state.message {
+            ui.label(egui::RichText::new(message).size(page_kit::BODY));
         }
+        if state.last_transaction.is_some() {
+            ui.add_enabled_ui(!busy, |ui| {
+                if page_kit::secondary_button(ui, "Undo this rename").clicked() {
+                    undo = true;
+                }
+            });
+        }
+        if state.busy() {
+            ui.label(egui::RichText::new("Working. You can leave this page.").size(page_kit::BODY));
+        }
+        if !state.rows.is_empty() {
+            let ready = state.ready_count();
+            page_kit::status_chip(ui, &format!("Ready to rename: {ready}"), Chip::Good);
+            egui::ScrollArea::vertical()
+                .id_salt("rename-rule-rows")
+                .max_height(360.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let mut chosen: Option<ChosenName> = None;
+                    for row in &state.rows {
+                        ui.push_id(&row.source, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("File name: {}", row.current))
+                                    .size(page_kit::BODY)
+                                    .strong(),
+                            );
+                            match &row.preview {
+                                Ok(preview) => {
+                                    ui.label(format!(
+                                        "becomes {}  (library title shown: {})",
+                                        preview.new_file_name, row.title
+                                    ));
+                                    for line in preview_details(preview, state.keep_title) {
+                                        ui.label(egui::RichText::new(line).size(page_kit::SMALL));
+                                    }
+                                }
+                                Err(why) => {
+                                    ui.label(
+                                        egui::RichText::new(format!("Not renamed: {why}"))
+                                            .size(page_kit::SMALL),
+                                    );
+                                }
+                            }
+                            for candidate in &row.candidates {
+                                if ui
+                                    .small_button(format!(
+                                        "Use \"{}\" ({})",
+                                        candidate.stem, candidate.label
+                                    ))
+                                    .clicked()
+                                {
+                                    chosen = Some((
+                                        row.source.clone(),
+                                        NameSource::Candidate(candidate.clone()),
+                                    ));
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                let typed = state.typing.entry(row.source.clone()).or_default();
+                                ui.add(
+                                    egui::TextEdit::singleline(typed)
+                                        .hint_text("or type a name for this game")
+                                        .desired_width(240.0),
+                                );
+                                if !typed.trim().is_empty()
+                                    && ui.small_button("Use typed name").clicked()
+                                {
+                                    chosen = Some((
+                                        row.source.clone(),
+                                        NameSource::Typed(typed.trim().to_owned()),
+                                    ));
+                                }
+                            });
+                            ui.separator();
+                        });
+                    }
+                    if let Some((path, source)) = chosen {
+                        state.overrides.insert(path, source);
+                        rechoose = true;
+                    }
+                });
+            ui.add_enabled_ui(!busy && ready > 0, |ui| {
+                if page_kit::primary_button(
+                    ui,
+                    &format!("Rename {ready} file{}", if ready == 1 { "" } else { "s" }),
+                )
+                .clicked()
+                {
+                    apply = true;
+                }
+            });
+        }
+    });
+    CardActions {
+        preview,
+        apply,
+        undo,
+        rechoose,
     }
 }
 
@@ -496,6 +636,7 @@ mod tests {
         drop(db);
 
         let mut state = RuleState {
+            kind: RuleKind::FindReplace,
             find: "_FINAL v2".into(),
             replace: "".into(),
             paths: Some((database, temp.path().join("journal"), Default::default())),
@@ -545,6 +686,11 @@ mod tests {
 
     /// A library with one game per `(folder, file)` (the folder inside `nes`).
     fn fixture(games: &[(&str, &str)]) -> (Fixture, Vec<RuleGame>) {
+        fixture_with(games, &[])
+    }
+
+    /// As [`fixture`], with given text for some files (sheets) written first.
+    fn fixture_with(games: &[(&str, &str)], contents: &[(&str, &str)]) -> (Fixture, Vec<RuleGame>) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("games");
         std::fs::create_dir_all(root.join("nes")).unwrap();
@@ -562,8 +708,27 @@ mod tests {
             };
             std::fs::create_dir_all(&folder_path).unwrap();
             let path = folder_path.join(file);
-            std::fs::write(&path, format!("NES\x1a synthetic {file}")).unwrap();
-            let archive = archivefs_core::Archive::from_path_in_root(&path, &root).unwrap();
+            let text = contents.iter().find(|(name, _)| name == file).map_or_else(
+                || format!("NES\x1a synthetic {file}"),
+                |(_, t)| t.to_string(),
+            );
+            std::fs::write(&path, text).unwrap();
+            // A loose sheet is catalogued only after strict disc inspection;
+            // these synthetic ones are stored as plain game images.
+            let archive =
+                archivefs_core::Archive::from_path_in_root(&path, &root).unwrap_or_else(|| {
+                    let metadata = std::fs::symlink_metadata(&path).unwrap();
+                    archivefs_core::Archive {
+                        path: path.clone(),
+                        kind: archivefs_core::ArchiveKind::DirectGameImage,
+                        identity: archivefs_core::ArchiveIdentity::from_path(
+                            &path,
+                            &root,
+                            Some(&metadata),
+                        ),
+                        health: archivefs_core::ArchiveHealth::Pending,
+                    }
+                });
             let id = db
                 .upsert_archive(folder, &root, &archive)
                 .unwrap()
@@ -586,7 +751,7 @@ mod tests {
     }
 
     fn wait(state: &mut RuleState) -> Option<Vec<std::path::PathBuf>> {
-        for _ in 0..400 {
+        for _ in 0..2400 {
             let done = state.poll();
             if !state.busy() {
                 return done;
@@ -613,6 +778,7 @@ mod tests {
     fn the_folder_option_renames_own_folders_and_keeps_shared_ones() {
         let (f, games) = fixture(&[("Alpha_FINAL", "Alpha_FINAL.nes"), ("", "Beta_FINAL.nes")]);
         let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
         state.find = "_FINAL".into();
         state.with_folder = true;
         state.start_preview(games);
@@ -638,6 +804,7 @@ mod tests {
     fn the_keep_title_option_leaves_the_library_title_as_it_is() {
         let (f, games) = fixture(&[("", "Gamma_FINAL.nes")]);
         let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
         state.find = "_FINAL".into();
         state.keep_title = true;
         state.start_preview(games);
@@ -670,5 +837,245 @@ mod tests {
         assert_eq!(state.ready_count(), 0);
         let why = state.rows[0].preview.as_ref().err().unwrap();
         assert!(why.contains("No verified catalogue name"), "{why}");
+    }
+
+    fn card_frame(
+        ctx: &egui::Context,
+        state: &mut RuleState,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, CardActions) {
+        let mut actions = CardActions::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 1600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let found = show_rule_card(ui, state, true, false);
+                actions.preview |= found.preview;
+                actions.apply |= found.apply;
+                actions.undo |= found.undo;
+                actions.rechoose |= found.rechoose;
+            });
+        });
+        (output, actions)
+    }
+
+    fn text_rect(output: &egui::FullOutput, needle: &str) -> Option<egui::Rect> {
+        fn find(shape: &egui::Shape, needle: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                egui::Shape::Vec(nested) => nested.iter().find_map(|s| find(s, needle)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|c| find(&c.shape, needle))
+    }
+
+    /// Clicks the button whose text contains `label`; returns what it asked for.
+    fn click(ctx: &egui::Context, state: &mut RuleState, label: &str) -> CardActions {
+        let (output, _) = card_frame(ctx, state, Vec::new());
+        let at = text_rect(&output, label)
+            .unwrap_or_else(|| panic!("no '{label}' on the page"))
+            .center();
+        let mut total = CardActions::default();
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+            Vec::new(),
+        ] {
+            let (_, found) = card_frame(ctx, state, events);
+            total.preview |= found.preview;
+            total.apply |= found.apply;
+            total.undo |= found.undo;
+        }
+        total
+    }
+
+    fn history_files(f: &Fixture) -> usize {
+        std::fs::read_dir(f.temp.path().join("journal"))
+            .map(|dir| {
+                dir.flatten()
+                    .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// The unified page: one verified-catalogue game and one rule-renamed
+    /// game in ONE preview, ONE Apply, ONE History entry, ONE Undo.
+    #[test]
+    fn one_preview_holds_a_verified_game_and_a_rule_game_with_one_apply_and_one_undo() {
+        use archivefs_core::dat::rom_organisation::name_sources::{CandidateName, CandidateStatus};
+        let (f, games) = fixture(&[("", "alpha_X.nes"), ("", "beta_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.overrides.insert(
+            games[0].path.clone(),
+            NameSource::Candidate(CandidateName {
+                stem: "Alpha The Verified".into(),
+                label: "Verified catalogue".into(),
+                status: CandidateStatus::Applicable,
+            }),
+        );
+        state.start_preview(games.clone());
+        wait(&mut state);
+        let ctx = egui::Context::default();
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "becomes Alpha The Verified.nes").is_some());
+        assert!(text_rect(&output, "becomes beta.nes").is_some());
+        assert!(text_rect(&output, "Ready to rename: 2").is_some());
+        let asked = click(&ctx, &mut state, "Rename 2 files");
+        assert!(asked.apply, "one Apply button");
+        state.start_apply();
+        wait(&mut state);
+        assert!(f.root.join("nes").join("Alpha The Verified.nes").exists());
+        assert!(f.root.join("nes").join("beta.nes").exists());
+        assert_eq!(history_files(&f), 1, "one History entry");
+        let asked = click(&ctx, &mut state, "Undo this rename");
+        assert!(asked.undo, "one Undo button");
+        state.start_undo();
+        wait(&mut state);
+        assert!(games[0].path.exists() && games[1].path.exists());
+        assert!(!f.root.join("nes").join("beta.nes").exists());
+    }
+
+    /// A multi-disc set is one row that says what else it renames and
+    /// rewrites; Apply and Undo treat it as one.
+    #[test]
+    fn a_disc_set_is_one_row_that_says_what_it_renames_and_undo_puts_it_back() {
+        let sheet = |n: u8| {
+            format!(
+                "FILE \"Final ({n}).bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n"
+            )
+        };
+        let (f, games) = fixture_with(
+            &[
+                ("", "Final.m3u"),
+                ("", "Final (1).cue"),
+                ("", "Final (2).cue"),
+            ],
+            &[
+                ("Final.m3u", "Final (1).cue\nFinal (2).cue\n"),
+                ("Final (1).cue", &sheet(1)),
+                ("Final (2).cue", &sheet(2)),
+            ],
+        );
+        for n in [1, 2] {
+            std::fs::write(f.root.join("nes").join(format!("Final ({n}).bin")), "track").unwrap();
+        }
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "Final".into();
+        state.replace = "Finale".into();
+        state.start_preview(games[..1].to_vec());
+        wait(&mut state);
+        assert_eq!(
+            state.ready_count(),
+            1,
+            "{:?}",
+            state.rows[0].preview.as_ref().err()
+        );
+        let ctx = egui::Context::default();
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "Multi-disc set: 4 other file(s)").is_some());
+        assert!(text_rect(&output, "3 sheet(s) are rewritten").is_some());
+        state.start_apply();
+        wait(&mut state);
+        let text = std::fs::read_to_string(f.root.join("nes").join("Finale.m3u")).unwrap();
+        assert_eq!(text, "Finale (1).cue\nFinale (2).cue\n");
+        assert_eq!(history_files(&f), 1);
+        state.start_undo();
+        wait(&mut state);
+        assert_eq!(
+            std::fs::read_to_string(f.root.join("nes").join("Final.m3u")).unwrap(),
+            "Final (1).cue\nFinal (2).cue\n"
+        );
+        assert!(f.root.join("nes").join("Final (2).bin").exists());
+    }
+
+    /// A game that cannot be renamed is listed with the reason in words and
+    /// is not counted as ready; the others still apply.
+    #[test]
+    fn a_refused_game_is_listed_with_its_reason_in_words() {
+        let (f, games) = fixture(&[("", "one_X.nes"), ("", "two_X.nes"), ("", "two.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.start_preview(games[..2].to_vec());
+        wait(&mut state);
+        assert_eq!(state.ready_count(), 1);
+        let ctx = egui::Context::default();
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "Not renamed:").is_some());
+        assert!(text_rect(&output, "Ready to rename: 1").is_some());
+    }
+
+    /// At 80% and 150% the header actions and chips are all drawn, inside the
+    /// page, and none overlaps another.
+    #[test]
+    fn the_card_does_not_clip_or_overlap_at_80_and_150_percent() {
+        for zoom in [0.8_f32, 1.5] {
+            let (f, games) = fixture(&[("", "a_X.nes"), ("", "b_X.nes")]);
+            let mut state = state_for(&f);
+            state.kind = RuleKind::FindReplace;
+            state.find = "_X".into();
+            state.start_preview(games);
+            wait(&mut state);
+            let ctx = egui::Context::default();
+            ctx.set_zoom_factor(zoom);
+            card_frame(&ctx, &mut state, Vec::new());
+            let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1600.0));
+            let labels = [
+                "Find and replace",
+                "Template",
+                "Tidy up names",
+                "Catalogue name",
+                "Preview names",
+                "Ready to rename: 2",
+                "Rename 2 files",
+            ];
+            let rects: Vec<_> = labels
+                .iter()
+                .map(|label| {
+                    let rect = text_rect(&output, label)
+                        .unwrap_or_else(|| panic!("{label} missing at {zoom}"));
+                    assert!(
+                        screen.contains_rect(rect),
+                        "{label} is clipped at {zoom}: {rect:?}"
+                    );
+                    rect
+                })
+                .collect();
+            for (i, a) in rects.iter().enumerate() {
+                for (j, b) in rects.iter().enumerate().skip(i + 1) {
+                    assert!(
+                        !a.intersects(*b),
+                        "{} overlaps {} at {zoom}",
+                        labels[i],
+                        labels[j]
+                    );
+                }
+            }
+        }
     }
 }

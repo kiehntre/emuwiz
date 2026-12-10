@@ -1086,6 +1086,33 @@ pub fn apply_game_rename_batch(
     Ok(outcome)
 }
 
+/// Undoes the rename (or batch, or disc set) recorded in History under
+/// `transaction_id`, exactly as History's Undo does: the journal is opened
+/// verified and rolled back as one. Returns a short plain-words result.
+pub fn undo_rename_by_id(
+    journal_dir: &Path,
+    transaction_id: &str,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    let found = journals
+        .into_iter()
+        .find(|journal| journal.transaction_id == transaction_id)
+        .ok_or("That rename is no longer in History. Nothing was changed.")?;
+    let mut opened = super::open_history_transaction_for_undo(journal_dir, &found)?;
+    let root = PathBuf::from(&opened.source_scan_root);
+    let done = super::rollback_organisation_transaction(&mut opened, journal_dir, cancel, &root)
+        .map_err(|error| error.to_string())?;
+    if done.rollback.result == crate::dat::rename_apply::RollbackResult::FullyRolledBack {
+        Ok("Undone: every name, save and sheet is back as it was.".into())
+    } else {
+        Err(format!(
+            "Undo did not finish ({:?}). Open History and try Undo there.",
+            done.rollback.result
+        ))
+    }
+}
+
 /// Rewrites each sheet of every disc set (atomically, only while it is still
 /// the bytes the preview read), then records each sheet's new identity in the
 /// journal so Undo judges the rewritten file.
@@ -1103,12 +1130,52 @@ fn rewrite_sheets(
     written
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Fault injection: panic (a crash) once this many sheets were rewritten.
+    pub(crate) static CRASH_AFTER_SHEETS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Completes, forward, the sheet rewrites of an applied set whose rewrite was
+/// interrupted: each sheet still holding its recorded original text is
+/// rewritten (atomically) and the journal and library are brought up to date.
+/// A sheet already rewritten is left alone; one holding anything else
+/// refuses. The alternative is Undo, which puts the original back.
+pub fn finish_sheet_rewrites(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+    database: &crate::Database,
+) -> Result<(), String> {
+    use crate::dat::rename_apply::sheet_text;
+    for entry in &mut transaction.entries {
+        let Some(recorded) = entry.unknown.get(sheet_text::SHEET_REWRITE_KEY).cloned() else {
+            continue;
+        };
+        let path = entry.destination_path.clone();
+        sheet_text::finish_rewrite(&path, &recorded)?;
+        entry.identity = crate::dat::rename_apply::identity::capture_identity(&path)
+            .map_err(|error| format!("could not read the rewritten sheet: {error}"))?;
+        database
+            .record_file_metadata(
+                &path,
+                entry.identity.size_bytes,
+                entry.identity.modified_unix,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    crate::dat::rename_apply::journal::write_journal(journal_dir, transaction)
+        .map_err(|error| format!("could not record the rewritten sheets: {error}"))
+}
+
 fn write_sheets(
     transaction: &mut RenameTransaction,
     previews: &[&GameRenamePreview],
     database: &crate::Database,
 ) -> Result<(), String> {
     use crate::dat::rename_apply::sheet_text;
+    #[cfg(test)]
+    let mut written = 0usize;
     for preview in previews {
         let Some(set) = &preview.disc_set else {
             continue;
@@ -1124,6 +1191,13 @@ fn write_sheets(
                 .get(sheet_text::SHEET_REWRITE_KEY)
                 .cloned()
                 .ok_or("a sheet has no journal record")?;
+            #[cfg(test)]
+            {
+                if CRASH_AFTER_SHEETS.with(|c| c.get()) == Some(written) {
+                    panic!("simulated crash during the sheet rewrites");
+                }
+                written += 1;
+            }
             sheet_text::write_rewritten(&rewrite.new_path, &recorded, &rewrite.rewritten)?;
             entry.identity =
                 crate::dat::rename_apply::identity::capture_identity(&rewrite.new_path)

@@ -1012,11 +1012,18 @@ impl CatalogueMove {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|e| e.to_string())?;
-        if observed
-            != (
-                Some(i64::try_from(entry.identity.size_bytes).map_err(|e| e.to_string())?),
-                Some(entry.identity.modified_unix),
-            )
+        // A disc sheet whose text was rewritten is judged by its recorded
+        // content hashes (original or rewritten), not by size and time: a
+        // crash may leave the library and the journal one step apart.
+        let sheet = entry
+            .unknown
+            .contains_key(crate::dat::rename_apply::sheet_text::SHEET_REWRITE_KEY);
+        if !sheet
+            && observed
+                != (
+                    Some(i64::try_from(entry.identity.size_bytes).map_err(|e| e.to_string())?),
+                    Some(entry.identity.modified_unix),
+                )
         {
             return Err(
                 "catalogue file metadata is stale; regenerate after reviewing the source".into(),

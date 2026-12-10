@@ -12,6 +12,7 @@ use super::scope::RenameGroup;
 
 /// One preview row as the Rename Games page shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // the one Rename Games page no longer lists engine rows
 pub(crate) struct RenameRow {
     pub source: String,
     pub current: String,
@@ -47,6 +48,7 @@ fn reason_for(group: RenameGroup, detail: Option<&str>) -> Option<String> {
     })
 }
 
+#[allow(dead_code)] // engine rows are no longer listed on the one Rename Games page
 impl RomOrganisationPageState {
     /// Identifies the plan the rows were built from.
     pub(crate) fn rename_plan_key(&self) -> Option<(u64, u64, usize)> {
