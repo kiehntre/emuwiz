@@ -128,6 +128,14 @@ pub(crate) fn direct_atari2600_extension(path: &Path) -> bool {
         })
 }
 
+/// Whether `path` is named like something Stella is given (`.a26`, `.bin`,
+/// `.rom`, `.zip`). Name only: no file is read, so it is safe where the answer
+/// is wanted while drawing. A ZIP's content is checked separately and
+/// off-thread (`stella_accepts_content`, and the readiness worker).
+pub fn stella_accepts_extension(path: &Path) -> bool {
+    direct_atari2600_extension(path)
+}
+
 /// Whether Stella may be given `path`: a cartridge file with an extension
 /// Stella documents (`.a26`, `.bin`, `.rom`), or a ZIP that holds exactly one
 /// Atari 2600 cartridge (the shared single-ROM ZIP check; the ZIP is read

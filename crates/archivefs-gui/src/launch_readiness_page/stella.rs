@@ -42,7 +42,10 @@ impl Request {
             .resolved_path
             .as_deref()
             .ok_or("No direct Atari 2600 cartridge path is available.")?;
-        if !path.is_absolute() || !archivefs_core::launch::stella_accepts_content(path) {
+        // Name only: this runs while the card is drawn, so a ZIP is not opened here.
+        // Readiness already holds the worker-backed answer that its one member
+        // fits, and the launch worker checks the ZIP afresh before starting.
+        if !path.is_absolute() || !archivefs_core::launch::stella_accepts_extension(path) {
             return Err(
                 "Stella is given an Atari 2600 cartridge file (.a26, .bin, .rom) or a ZIP of one."
                     .into(),
@@ -569,5 +572,22 @@ mod tests {
         let request = blue_request(&plan);
         roots.explicit_executables.clear();
         assert!(request.execute_with_roots(roots).is_err());
+    }
+
+    #[test]
+    fn offering_a_zip_never_reads_the_zip() {
+        // A path that does not exist: any attempt to stat or open it would
+        // fail with a filesystem error, or (for the synchronous ZIP fit check)
+        // refuse the file. The name-only check accepts it without touching disk.
+        let zip = std::path::Path::new("/nonexistent-volume/slow-remote/Adventure.zip");
+        assert!(archivefs_core::launch::stella_accepts_extension(zip));
+        assert!(!archivefs_core::launch::stella_accepts_content(zip));
+        let (_dir, _roots, plan, mut candidate) = fixture(0);
+        candidate.content.resolved_path = Some(zip.to_path_buf());
+        // Not refused as the wrong kind of file; it only waits for the row's
+        // own off-thread file check ("Checking this game's file.").
+        let error = Request::offer(&plan, &candidate).err().unwrap();
+        assert!(!error.contains("cartridge file (.a26"), "{error}");
+        assert_eq!(error, super::super::row_link::CHECKING);
     }
 }
