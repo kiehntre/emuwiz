@@ -936,4 +936,52 @@ mod folder_copy {
         assert!(!overlay.has_changes());
         assert_eq!(std::fs::read_dir(&overlay.mount.merged).unwrap().count(), 0);
     }
+
+    #[test]
+    fn a_kept_copy_is_still_used_after_the_game_is_reached_through_a_renamed_link() {
+        let world = linked_world("linked-copy-renamed", WRITING_GAME);
+        if let Err(error) = probe_sandbox(Path::new(BWRAP_PATH)) {
+            assert!(
+                std::env::var_os("EMUWIZ_REQUIRE_SANDBOX").is_none(),
+                "EMUWIZ_REQUIRE_SANDBOX is set but the sandbox is unusable: {error:?}"
+            );
+            eprintln!("SKIPPED (no usable bubblewrap here): {error:?}");
+            return;
+        }
+        let original = snapshot(&world.fixture.game_directory);
+        let request = world.request();
+        let linked = request.linked.clone().unwrap();
+        let real = RealFolder::inspect(&linked.folder.real).unwrap();
+        let overlay = world
+            .store
+            .open(&linked.folder.row, &real, &request.approval.config_sha256)
+            .unwrap();
+        dosbox_folder_copy::keep_copy(&overlay, &|_, _| {}, &AtomicBool::new(false)).unwrap();
+
+        // The player renames the library link: the same game folder is now
+        // reached through another path, and the store brings the kept folder
+        // over to it when the game is opened there.
+        let renamed = linked.folder.row.with_file_name("Commander Keen (renamed)");
+        std::fs::rename(&linked.folder.row, &renamed).unwrap();
+        let linked_again = locate_linked_dosbox_game(&renamed)
+            .expect("the renamed link is usable")
+            .expect("a linked game folder");
+        let mut request = request_for(&world.fixture);
+        request.linked = Some(linked_again);
+        world
+            .launch(&request)
+            .expect("the game starts on its kept copy at the new path");
+
+        let now = world
+            .store
+            .open(&renamed, &real, &request.approval.config_sha256)
+            .unwrap();
+        let copy = dosbox_folder_copy::kept_copy(&now).expect("the copy came over");
+        assert_eq!(
+            std::fs::read_to_string(copy.join("SAVE.DAT")).unwrap(),
+            "level 3\n",
+            "the save went into the kept copy, not into a stale path"
+        );
+        assert_eq!(snapshot(&world.fixture.game_directory), original);
+    }
 }

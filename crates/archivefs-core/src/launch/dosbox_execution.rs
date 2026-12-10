@@ -516,6 +516,19 @@ pub(crate) fn launch_linked_dosbox_in(
     let overlay = store
         .open(&now.row, &real, &request.approval.config_sha256)
         .map_err(refused)?;
+    // Opening can bring the game's kept folder over to this library path (the
+    // same game folder reached through a renamed or second link), so the copy
+    // found before opening may no longer be where it was. Use the opened one.
+    let kept_copy = match kept_copy {
+        Some(_) => Some(dosbox_folder_copy::kept_copy(&overlay).ok_or_else(|| {
+            refused(
+                "this game's kept copy could not be found after it was brought over to this \
+                 library path; nothing was started"
+                    .to_string(),
+            )
+        })?),
+        None => None,
+    };
     let reviewed = [
         request.approval.config_path.as_path(),
         request.approval.start_file.as_path(),

@@ -120,6 +120,11 @@ impl QuickAction {
     }
 
     pub fn target(self) -> QuickTarget {
+        // The read-only library check: files never catalogued and entries
+        // whose files are gone.
+        if self == Self::CheckLibrary {
+            return QuickTarget::Route(Route::LibraryFiles);
+        }
         if let Some(entry) = self.nav_id().and_then(nav_groups::entry)
             && let Some(route) = entry.route()
         {
@@ -374,6 +379,14 @@ mod tests {
         assert_eq!(
             QuickAction::ManageFolders.target(),
             QuickTarget::Route(Route::LibraryFolders)
+        );
+    }
+
+    #[test]
+    fn check_library_opens_the_read_only_library_files_check() {
+        assert_eq!(
+            QuickAction::CheckLibrary.target(),
+            QuickTarget::Route(Route::LibraryFiles)
         );
     }
 

@@ -611,9 +611,11 @@ pub(super) fn quarantined(history: &[DuplicateRepairRecord]) -> (u64, usize) {
 
 impl App {
     pub(super) fn duplicates_page(&mut self, ui: &mut egui::Ui) {
-        self.duplicates_hero(ui);
+        // The page header already names the page; the notes sit under Advanced.
         self.equivalent_duplicates_section(ui);
-        ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
+        crate::ui::page_kit::advanced_section(ui, "duplicates-explained", |ui| {
+            ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
+        });
         self.duplicate_repair_status(ui);
         let Some(report) = self.duplicate_report.take() else {
             self.duplicates_not_checked(ui);
