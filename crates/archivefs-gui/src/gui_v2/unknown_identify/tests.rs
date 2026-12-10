@@ -299,6 +299,33 @@ fn results_are_matched_unmatched_ambiguous_or_failed_with_attribution() {
     assert_eq!(totals.stopped, None);
 }
 
+#[test]
+fn only_a_settled_match_becomes_a_labelled_hasheous_suggestion() {
+    use archivefs_core::dat::current_dat_identity::{CandidateNameStatus, CandidateSource};
+    let fake = Fake::default();
+    fake.answer(SHA_A, &found("Fixture Quest (Europe)", "Nintendo Game Boy"));
+    fake.answer(
+        SHA_C,
+        r#"{"signatures": {"NoIntros": [{"game": {"name": "One (World)"}}],
+                           "TOSEC": [{"game": {"name": "Another (1990)"}}]}}"#,
+    );
+    let games = [
+        saved(1, Some("GB"), SHA_A),
+        saved(2, Some("GB"), SHA_B),
+        saved(3, Some("GB"), SHA_C),
+    ];
+    let rows = both_scopes(&inventory(&games));
+    let (results, _) = run(&rows, &deps(&fake, None));
+    let suggestion = hasheous_suggestion_for(&results, 1).expect("matched game");
+    assert_eq!(suggestion.name, "Fixture Quest (Europe)");
+    assert_eq!(suggestion.source_label, "Hasheous");
+    assert_eq!(suggestion.source, CandidateSource::Hasheous);
+    assert_eq!(suggestion.status, CandidateNameStatus::SuggestionOnly);
+    assert!(hasheous_suggestion_for(&results, 2).is_none(), "unmatched");
+    assert!(hasheous_suggestion_for(&results, 3).is_none(), "ambiguous");
+    assert!(hasheous_suggestion_for(&results, 99).is_none(), "not asked");
+}
+
 /// The real pilot case: a game the Library records as Amiga, which No-Intro
 /// and TOSEC (via Hasheous) agree is a ZX Spectrum game.
 #[test]

@@ -564,6 +564,27 @@ pub(super) fn decide(answers: &[Answer]) -> (Vec<Candidate>, Outcome, Option<Pro
 /// no match) is kept; a failure is asked again next time.
 pub(super) type Cache = Arc<Mutex<HashMap<String, HasheousCheckOutcome>>>;
 
+/// Hasheous's name for one game, as a labelled suggestion for Rename and other
+/// consumers. Only a settled match (every named entry agrees on one title and
+/// the Library's system) yields one; it is never a verified catalogue name and
+/// never applied without the person choosing it.
+#[allow(dead_code)] // Used through State::suggestion_for and by tests.
+pub(super) fn hasheous_suggestion_for(
+    results: &[ItemResult],
+    archive_id: i64,
+) -> Option<archivefs_core::dat::current_dat_identity::CandidateName> {
+    let result = results.iter().find(|r| r.archive_id == archive_id)?;
+    if result.outcome != Outcome::Matched {
+        return None;
+    }
+    let proposal = result.proposal.as_ref()?;
+    Some(
+        archivefs_core::dat::current_dat_identity::CandidateName::hasheous_suggestion(
+            proposal.title.clone(),
+        ),
+    )
+}
+
 /// What one batch needs; tests pass fakes and a zero interval.
 #[derive(Clone)]
 pub(super) struct Deps {
@@ -886,6 +907,16 @@ impl State {
     pub(super) fn waiting_secs(&self) -> Option<u64> {
         let left = self.wait_until?.checked_duration_since(Instant::now())?;
         Some(left.as_secs().max(1))
+    }
+
+    /// This session's Hasheous suggestion for `archive_id`, if its lookup
+    /// settled on a match. Consumed by Rename's candidate names.
+    #[allow(dead_code)] // Rename's candidate names (MERCURY) consume this.
+    pub(super) fn suggestion_for(
+        &self,
+        archive_id: i64,
+    ) -> Option<archivefs_core::dat::current_dat_identity::CandidateName> {
+        hasheous_suggestion_for(&self.run.as_ref()?.results, archive_id)
     }
 
     pub(super) fn running(&self) -> bool {
