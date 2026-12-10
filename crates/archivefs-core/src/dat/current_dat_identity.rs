@@ -78,13 +78,27 @@ pub fn current_dat_identities(
 
 /// How sure a catalogue name is for one library item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CandidateNameFreshness {
-    /// The file is proven unchanged since the audit that matched it.
-    Current,
+pub enum CandidateNameStatus {
+    /// The file is proven unchanged since the audit that matched it: the name
+    /// can be applied.
+    Applicable,
     /// The game was verified, but this storage (network, FUSE, ratarmount)
     /// cannot prove the file is unchanged. The name is a suggestion that
     /// needs [`recheck_candidate_content`] before a rename is applied.
+    /// Shown, but not applicable until the recheck has passed.
     RecheckRequired,
+    /// An outside suggestion (Hasheous): shown for the person to choose,
+    /// never applied automatically and never a verified catalogue identity.
+    SuggestionOnly,
+}
+
+/// Where a candidate name comes from, so the preview can label it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateSource {
+    /// A catalogue the game was verified against.
+    Catalogue,
+    /// Hasheous, an online service: a suggestion only.
+    Hasheous,
 }
 
 /// One catalogue's name for a library item, for Rename (and any other
@@ -97,9 +111,32 @@ pub struct CandidateName {
     pub name: String,
     /// The catalogue that said so, as the person knows it.
     pub source_label: String,
-    pub freshness: CandidateNameFreshness,
+    pub status: CandidateNameStatus,
+    pub source: CandidateSource,
     /// The hashes the audit compared: what a recheck must find again.
     pub audited: LibraryItemHashes,
+}
+
+impl CandidateName {
+    /// A Hasheous suggestion as a preview row: labelled with its source,
+    /// shown for the person to choose, never applicable on its own and never
+    /// a verified identity. Carries no audit hashes, so there is nothing to
+    /// recheck against.
+    pub fn hasheous_suggestion(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            source_label: "Hasheous".to_string(),
+            status: CandidateNameStatus::SuggestionOnly,
+            source: CandidateSource::Hasheous,
+            audited: LibraryItemHashes {
+                size_bytes: None,
+                crc32: None,
+                md5: None,
+                sha1: None,
+                sha256: None,
+            },
+        }
+    }
 }
 
 /// The catalogue names of many library items in one pass: `items` pairs each
@@ -124,12 +161,12 @@ pub fn current_dat_names_for_items(
             }
             let freshness = match (&identity.file_state, summary.provenance_freshness) {
                 (DiscFileState::Unchanged, DatProvenanceFreshness::Current) => {
-                    CandidateNameFreshness::Current
+                    CandidateNameStatus::Applicable
                 }
                 // The file's identity cannot be proven here (weak storage),
                 // but nothing says it, or its catalogue, changed.
                 (DiscFileState::IdentityUncertain(_), DatProvenanceFreshness::Unknown) => {
-                    CandidateNameFreshness::RecheckRequired
+                    CandidateNameStatus::RecheckRequired
                 }
                 _ => continue,
             };
@@ -139,7 +176,8 @@ pub fn current_dat_names_for_items(
             let candidate = CandidateName {
                 name,
                 source_label: summary.source.source_name.clone(),
-                freshness,
+                status: freshness,
+                source: CandidateSource::Catalogue,
                 audited: identity.persisted.audited_hashes.clone(),
             };
             if !names.contains(&candidate) {
@@ -172,7 +210,7 @@ pub enum RecheckOutcome {
 
 /// Reads the file again and compares it with the hashes the audit matched.
 /// Rename calls this before applying a catalogue-based name to a
-/// [`CandidateNameFreshness::RecheckRequired`] candidate. Reads the file only.
+/// [`CandidateNameStatus::RecheckRequired`] candidate. Reads the file only.
 pub fn recheck_candidate_content(
     path: &Path,
     candidate: &CandidateName,
@@ -415,7 +453,8 @@ mod candidate_name_tests {
             vec![CandidateName {
                 name: "Super Game (USA)".into(),
                 source_label: "Sony - PlayStation".into(),
-                freshness: CandidateNameFreshness::Current,
+                status: CandidateNameStatus::Applicable,
+                source: CandidateSource::Catalogue,
                 audited: names(&fx, &configured("v1"))[0].audited.clone(),
             }],
             "{seen:?}"
@@ -437,6 +476,14 @@ mod candidate_name_tests {
     }
 
     #[test]
+    fn a_hasheous_suggestion_is_labelled_and_never_applicable() {
+        let row = CandidateName::hasheous_suggestion("Some Game (USA)");
+        assert_eq!(row.source_label, "Hasheous");
+        assert_eq!(row.source, CandidateSource::Hasheous);
+        assert_eq!(row.status, CandidateNameStatus::SuggestionOnly);
+    }
+
+    #[test]
     fn remote_storage_gets_the_name_labelled_recheck_required() {
         let fx = verified_item_on("Sony - PlayStation", true);
         let found = names(&fx, &configured("v1"));
@@ -446,7 +493,7 @@ mod candidate_name_tests {
             "a verified game is not hidden on weak storage"
         );
         assert_eq!(found[0].name, "Super Game (USA)");
-        assert_eq!(found[0].freshness, CandidateNameFreshness::RecheckRequired);
+        assert_eq!(found[0].status, CandidateNameStatus::RecheckRequired);
         // A changed catalogue still withdraws it, even on weak storage.
         assert!(names(&fx, &configured_with("bb22", "v1")).is_empty());
         assert!(names(&fx, &configured("v2")).is_empty());
