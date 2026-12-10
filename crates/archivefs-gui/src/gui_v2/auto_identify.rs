@@ -486,6 +486,9 @@ impl State {
 /// The plain sentence for a closed journal-writer gate. The gate's own wording
 /// names a process and an operating-system error, which belongs under Advanced.
 fn gate_plain_text(why: &str) -> Option<String> {
+    if why.contains(archivefs_core::dat::rename_apply::writer_gate::HIDDEN_WRITER_RUNNING) {
+        return Some("Another copy of EmuWiz seems to be running. Close that EmuWiz window or terminal copy, then try again. Nothing was changed.".to_string());
+    }
     why.contains("cannot inspect running process").then(|| {
         "EmuWiz cannot check whether another copy of it is running from here (this often happens inside a restricted test sandbox). It is waiting rather than risk your library. Nothing was changed.".to_string()
     })

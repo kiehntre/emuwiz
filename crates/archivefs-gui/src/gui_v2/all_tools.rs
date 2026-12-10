@@ -414,6 +414,15 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         purpose: ToolPage::SaveContinuity.purpose(),
         safety: ToolSafety::LookingOnly,
     });
+    // ROSETTA: the Museum only reads; the Research Centre starts nothing until Start is pressed.
+    for page in [ToolPage::RosettaMuseum, ToolPage::ResearchCentre] {
+        cheats.tools.push(Tool {
+            route: Route::Tool(page),
+            title: page.title(),
+            purpose: page.purpose(),
+            safety: ToolSafety::LookingOnly,
+        });
+    }
     vec![
         games,
         verification,

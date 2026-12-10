@@ -342,6 +342,11 @@ pub(super) fn destination_for(route: &Route) -> Option<Destination> {
 /// Only that parent is replaced; page and game crumbs are kept as they are.
 pub(super) fn simple_breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<String> {
     let mut labels = super::routes::breadcrumb_labels(route, game_title);
+    // A page the sidebar names keeps that name, not the rail group's.
+    if super::routes::sidebar_name(route).is_some() {
+        labels.dedup();
+        return labels;
+    }
     let family = super::routes::family_for_route(route).map(|family| family.label());
     if let (Some(destination), Some(first)) = (destination_for(route), labels.first_mut())
         && (family == Some(first.as_str()) || first == "Games" || matches!(route, Route::Tool(_)))

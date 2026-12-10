@@ -173,7 +173,20 @@ fn ambiguous_unmapped_or_missing_names_are_refused() {
     assert!(derive_catalogue_platform(Some(""), None).is_none());
     assert!(derive_catalogue_platform(Some("Totally Unknown Machine"), None).is_none());
     assert!(derive_catalogue_platform(Some("Nintendo - Wallpapers"), None).is_none());
-    assert!(derive_catalogue_platform(Some("MAME"), Some(DatEcosystem::MAMEArcade)).is_none());
+    // A MAME arcade header is an ordinary game list for Arcade (the
+    // catalogue recogniser maps it since the one-step catalogue check); the
+    // cartridge check never reads Arcade bytes. Software lists and other
+    // several-system lists still derive nothing.
+    let arcade = derive_catalogue_platform(Some("MAME"), Some(DatEcosystem::MAMEArcade))
+        .expect("a MAME arcade header names Arcade");
+    assert_eq!(arcade.platform, "Arcade");
+    assert!(
+        derive_catalogue_platform(
+            Some("MAME Software List"),
+            Some(DatEcosystem::MAMESoftwareList)
+        )
+        .is_none()
+    );
 }
 
 fn write_dat(dir: &Path, name: &str, sha1: &str) -> PathBuf {

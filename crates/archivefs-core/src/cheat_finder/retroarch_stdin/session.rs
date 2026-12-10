@@ -346,6 +346,64 @@ impl GambatteHwmode {
 pub enum CoreOption {
     FuseMachine(FuseMachine),
     GambatteHwmode(GambatteHwmode),
+    /// An N64 (ParaLLEl) setting, for Museum exploration sessions only.
+    ParallelN64(ParallelN64),
+}
+
+/// The fixed ParaLLEl N64 settings Museum exploration may use: each is one
+/// exact name and value, nothing else (no free text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParallelN64 {
+    GfxAngrylion,
+    RspCxd4,
+    CpuDynamicRecompiler,
+    Screen320x240,
+    AccuracyLow,
+    FramerateOriginal,
+    SaveTypeNone,
+    SaveTypeFlash,
+    Pak1Memory,
+}
+
+impl ParallelN64 {
+    pub const ALL: [Self; 9] = [
+        Self::GfxAngrylion,
+        Self::RspCxd4,
+        Self::CpuDynamicRecompiler,
+        Self::Screen320x240,
+        Self::AccuracyLow,
+        Self::FramerateOriginal,
+        Self::SaveTypeNone,
+        Self::SaveTypeFlash,
+        Self::Pak1Memory,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::GfxAngrylion => "parallel-n64-gfxplugin",
+            Self::RspCxd4 => "parallel-n64-rspplugin",
+            Self::CpuDynamicRecompiler => "parallel-n64-cpucore",
+            Self::Screen320x240 => "parallel-n64-screensize",
+            Self::AccuracyLow => "parallel-n64-gfxplugin-accuracy",
+            Self::FramerateOriginal => "parallel-n64-framerate",
+            Self::SaveTypeNone | Self::SaveTypeFlash => "parallel-n64-OverrideSaveType",
+            Self::Pak1Memory => "parallel-n64-pak1",
+        }
+    }
+
+    pub const fn value(self) -> &'static str {
+        match self {
+            Self::GfxAngrylion => "angrylion",
+            Self::RspCxd4 => "cxd4",
+            Self::CpuDynamicRecompiler => "dynamic_recompiler",
+            Self::Screen320x240 => "320x240",
+            Self::AccuracyLow => "low",
+            Self::FramerateOriginal => "original",
+            Self::SaveTypeNone => "None",
+            Self::SaveTypeFlash => "Flash",
+            Self::Pak1Memory => "memory",
+        }
+    }
 }
 
 impl CoreOption {
@@ -353,6 +411,7 @@ impl CoreOption {
         match self {
             Self::FuseMachine(_) => "fuse_machine",
             Self::GambatteHwmode(_) => "gambatte_gb_hwmode",
+            Self::ParallelN64(o) => o.name(),
         }
     }
 
@@ -360,6 +419,7 @@ impl CoreOption {
         match self {
             Self::FuseMachine(m) => m.value(),
             Self::GambatteHwmode(m) => m.value(),
+            Self::ParallelN64(o) => o.value(),
         }
     }
 
@@ -388,9 +448,14 @@ impl CoreOption {
                         GambatteHwmode::ALL.map(GambatteHwmode::value).join(", ")
                     )
                 }),
+            _ if name.starts_with("parallel-n64-") => ParallelN64::ALL
+                .into_iter()
+                .find(|o| o.name() == name && o.value() == value)
+                .map(Self::ParallelN64)
+                .ok_or_else(|| format!("core option {name}={value:?} is not on the N64 list")),
             _ => Err(format!(
                 "core option {name:?} is not one the finder may set (allowed: fuse_machine, \
-                 gambatte_gb_hwmode)"
+                 gambatte_gb_hwmode, and the fixed N64 settings of Museum exploration)"
             )),
         }
     }

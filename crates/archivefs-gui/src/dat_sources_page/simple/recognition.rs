@@ -16,6 +16,7 @@ use archivefs_core::platform::display_name_for;
 #[derive(Default)]
 pub(crate) struct RecognitionUi {
     pub(super) preview_open: bool,
+    seen_checks: u32,
 }
 
 fn count(rows: &[RecognitionRow], group: RecognitionGroup) -> usize {
@@ -127,6 +128,10 @@ pub(super) fn card(
 ) -> Option<DatSourcesPageAction> {
     let recognition = &view.recognition;
     let rows = &recognition.rows;
+    if state.seen_checks != recognition.checks_finished {
+        state.seen_checks = recognition.checks_finished;
+        state.preview_open = !recognition.safe.is_empty();
+    }
     if rows.is_empty() {
         return None;
     }
@@ -196,7 +201,10 @@ pub(super) fn card(
                 .color(theme::muted(ui)),
             );
             if ui
-                .add_enabled(!busy, egui::Button::new("Check catalogues"))
+                .add_enabled(
+                    !busy,
+                    egui::Button::new("Check catalogues and find systems"),
+                )
                 .clicked()
             {
                 action = Some(DatSourcesPageAction::ValidateAll);

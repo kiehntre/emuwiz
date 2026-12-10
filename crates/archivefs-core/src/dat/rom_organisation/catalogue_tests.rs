@@ -908,6 +908,132 @@ fn concurrent_undo_of_the_same_historical_transaction_never_double_moves_or_corr
     }
 }
 
+/// Two EmuWiz copies on the same library apply the same approved move at the
+/// same moment, each with its own catalogue connection and its own journal
+/// entry for the same plan. Whichever interleaving happens: the file moves
+/// exactly once, the loser is refused with a message (not a crash), the
+/// catalogue follows the file, both journals verify, and Undo of each journal
+/// ends with the original restored exactly once and the catalogue back.
+#[test]
+fn two_copies_applying_the_same_move_at_once_move_it_once_and_both_can_undo() {
+    for round in 0..8 {
+        let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+        let mut second = f.tx.clone();
+        second.transaction_id = format!("{}-second-copy", f.tx.transaction_id);
+        // Each copy opens its own connection to the same library file.
+        let db_path = f.db.path().to_path_buf();
+        let journal = f.journal();
+        let master = f.plan.master_root.clone();
+        let approved = f.approved.clone();
+        let mode = f.plan.mode;
+        let barrier = std::sync::Barrier::new(2);
+        let first_tx = &mut f.tx;
+        let results: Vec<Result<bool, String>> = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                let first_db = crate::Database::open_or_create(&db_path).unwrap();
+                barrier.wait();
+                super::super::transaction::apply_organisation_transaction(
+                    first_tx,
+                    &approved,
+                    1,
+                    TrustedRoots::from_paths([master.clone()]),
+                    &journal,
+                    &no_cancel(),
+                    mode,
+                    &master,
+                    &first_db,
+                )
+                .map(|o| o.transaction.state == TransactionState::Applied)
+                .map_err(|e| e.to_string())
+            });
+            let b = scope.spawn(|| {
+                let other_db = crate::Database::open_or_create(&db_path).unwrap();
+                barrier.wait();
+                super::super::transaction::apply_organisation_transaction(
+                    &mut second,
+                    &approved,
+                    1,
+                    TrustedRoots::from_paths([master.clone()]),
+                    &journal,
+                    &no_cancel(),
+                    mode,
+                    &master,
+                    &other_db,
+                )
+                .map(|o| o.transaction.state == TransactionState::Applied)
+                .map_err(|e| e.to_string())
+            });
+            vec![a.join().unwrap(), b.join().unwrap()]
+        });
+        eprintln!("round {round}: {results:?}");
+        let winners = results.iter().filter(|r| matches!(r, Ok(true))).count();
+        assert_eq!(
+            winners, 1,
+            "round {round}: exactly one apply wins: {results:?}"
+        );
+        for loser in results.iter().filter(|r| !matches!(r, Ok(true))) {
+            if let Err(error) = loser {
+                assert!(!error.is_empty(), "round {round}: a refusal says why");
+            }
+        }
+        // One file, at the destination, with the original contents.
+        assert!(
+            f.destination.exists() && !f.source.exists(),
+            "round {round}"
+        );
+        assert_eq!(std::fs::read(&f.destination).unwrap(), b"fixture contents");
+        assert_eq!(f.path_id(&f.destination), Some(f.id), "round {round}");
+        assert_eq!(f.path_id(&f.source), None, "round {round}");
+        let applied = if matches!(results[0], Ok(true)) {
+            f.tx.transaction_id.clone()
+        } else {
+            second.transaction_id.clone()
+        };
+        // Every journal still verifies; Undo of the winner restores everything.
+        for id in [&f.tx.transaction_id, &second.transaction_id] {
+            let path = crate::dat::rename_apply::journal_path(&journal, id).unwrap();
+            if path.exists() {
+                assert!(
+                    crate::dat::rename_apply::seal::verify(&journal, id).trusted(),
+                    "round {round}: journal {id} verifies"
+                );
+            }
+        }
+        let path = crate::dat::rename_apply::journal_path(&journal, &applied).unwrap();
+        let mut winner = crate::dat::rename_apply::read_journal(&path).unwrap();
+        let undone =
+            rollback_organisation_transaction(&mut winner, &journal, &no_cancel(), &master)
+                .unwrap();
+        assert_eq!(
+            undone.rollback.result,
+            crate::dat::rename_apply::RollbackResult::FullyRolledBack,
+            "round {round}"
+        );
+        assert!(
+            f.source.exists() && !f.destination.exists(),
+            "round {round}"
+        );
+        assert_eq!(std::fs::read(&f.source).unwrap(), b"fixture contents");
+        assert_eq!(f.path_id(&f.source), Some(f.id), "round {round}");
+        assert_eq!(f.path_id(&f.destination), None, "round {round}");
+        // The loser's journal is never an Applied claim on a file it did not move.
+        let loser_id = if applied == f.tx.transaction_id {
+            second.transaction_id.clone()
+        } else {
+            f.tx.transaction_id.clone()
+        };
+        let loser_path = crate::dat::rename_apply::journal_path(&journal, &loser_id).unwrap();
+        if loser_path.exists() {
+            let loser = crate::dat::rename_apply::read_journal(&loser_path).unwrap();
+            assert!(
+                loser.entries.iter().all(|e| e.state != EntryState::Applied),
+                "round {round}: the refused copy records no applied move: {:?}",
+                loser.entries.iter().map(|e| e.state).collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
 /// Deterministic: while another Undo of the same transaction is in progress,
 /// a second Undo waits instead of racing its journal fence and seal, and then
 /// judges the journal the first one left. Nothing is moved while it waits.

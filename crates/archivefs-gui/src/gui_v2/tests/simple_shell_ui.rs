@@ -182,6 +182,8 @@ const SIDEBAR: [(&str, &[&str]); 4] = [
             "Save Centre",
             "Memory Cards",
             "Mods & Patches",
+            "ROSETTA Museum",
+            "Research Centre",
             "Graphics & Enhancements",
         ],
     ),
@@ -210,7 +212,7 @@ fn blue_shows_exactly_the_approved_groups_and_entries_with_all_tools_last() {
         .collect();
     let actual: Vec<&str> = ENTRIES.iter().map(|entry| entry.label()).collect();
     assert_eq!(actual, expected);
-    assert_eq!(ENTRIES.len(), 24);
+    assert_eq!(ENTRIES.len(), 26);
     let group_labels: Vec<_> = [
         NavGroup::Home,
         NavGroup::Collection,

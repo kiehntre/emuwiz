@@ -831,6 +831,10 @@ pub(crate) struct RecognitionView {
     /// The latest apply Undo can still reverse, from the saved receipts.
     pub(crate) undo: Option<archivefs_core::dat::sources::recognition::UndoableApply>,
     pub(crate) message: Option<Result<String, String>>,
+    /// Counts the finished "check every catalogue" runs. The panel opens the
+    /// safe-match preview once per new value, so a check leads straight to
+    /// what it found instead of leaving a second hidden step.
+    pub(crate) checks_finished: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2240,6 +2244,12 @@ pub(crate) enum DatSourcesPageAction {
     /// [`validate_dat_source`] path a single Validate uses. A no-op while a
     /// job is already running.
     ValidateAll,
+    /// One guided step for arcade verification: checks the catalogues not yet
+    /// checked (or changed since), assigns the Arcade system to a valid MAME
+    /// arcade catalogue that has none (through the same journaled apply with
+    /// Undo), and saves the setup so the result is kept. Reads DAT files
+    /// only; the same bounded job, progress and Stop as `ValidateAll`.
+    SetUpArcadeVerification,
     Audit {
         id: String,
         scan_root: PathBuf,
@@ -3316,6 +3326,8 @@ pub(crate) struct DatSourcesPageState {
     saved_revision: Option<DatSourcesRevision>,
     /// Outcome of the last apply or undo.
     recognition_message: Option<Result<String, String>>,
+    recognition_checks_finished: u32,
+    arcade_setup_pending: bool,
     /// What the user has edited but not yet saved.
     draft: DatSourceRegistry,
     load_error: Option<String>,
@@ -3664,6 +3676,8 @@ impl DatSourcesPageState {
             saved,
             saved_revision,
             recognition_message: None,
+            recognition_checks_finished: 0,
+            arcade_setup_pending: false,
             draft,
             load_error,
             load_problems,
@@ -4119,6 +4133,7 @@ impl DatSourcesPageState {
             return changed;
         };
         let mut finished = false;
+        let mut arcade_setup_ready = false;
         // Read the clock once per drain pass. Every queued message was produced
         // between this pass and the last one, so they all share one elapsed
         // value; timestamping each message afresh would make a drained backlog
@@ -4257,6 +4272,22 @@ impl DatSourcesPageState {
                     if let Some(bulk) = job.bulk {
                         self.last_validate_all_summary = Some(bulk.summary());
                     }
+                    // Say what the check found, in the same place Apply is.
+                    let safe =
+                        archivefs_core::dat::sources::recognition::safe_matches(&self.draft).len();
+                    self.recognition_message = Some(Ok(if safe == 0 {
+                        "Checked your catalogues. No system can be set automatically.".to_string()
+                    } else {
+                        format!(
+                            "Checked your catalogues. {safe} can be set automatically: review them below, then apply."
+                        )
+                    }));
+                    self.recognition_checks_finished += 1;
+                    if self.arcade_setup_pending {
+                        // `job` is released below; finish after the page
+                        // owns the checked drafts again.
+                        arcade_setup_ready = true;
+                    }
                     changed = true;
                     finished = true;
                 }
@@ -4373,6 +4404,9 @@ impl DatSourcesPageState {
         }
         if finished {
             self.job = None;
+            if arcade_setup_ready {
+                self.finish_arcade_setup();
+            }
         }
         changed
     }
@@ -4511,6 +4545,7 @@ impl DatSourcesPageState {
             }
             DatSourcesPageAction::Validate { id } => self.start_validate(id),
             DatSourcesPageAction::ValidateAll => self.start_validate_all(),
+            DatSourcesPageAction::SetUpArcadeVerification => self.set_up_arcade_verification(),
             DatSourcesPageAction::LoadCoverage { id }
             | DatSourcesPageAction::RefreshCoverage { id } => self.load_coverage(&id),
             DatSourcesPageAction::LoadMoreCoverageMissing { id } => {
@@ -5401,6 +5436,10 @@ impl DatSourcesPageState {
                     }
                 }
                 self.save();
+                // New catalogues are checked straight away so their systems
+                // are offered without a separate step. Reads DAT files only;
+                // Apply still waits for the person.
+                self.start_validate_matching(true);
             }
             Err(error) => self.no_intro_action_error = Some(error.to_string()),
         }
@@ -6608,6 +6647,7 @@ impl DatSourcesPageState {
             safe: safe_matches(&self.draft),
             undo: last_undoable_apply(&self.saved),
             message: self.recognition_message.clone(),
+            checks_finished: self.recognition_checks_finished,
         }
     }
 
@@ -6785,12 +6825,71 @@ impl DatSourcesPageState {
     /// of once. A no-op while any job is already running, exactly like
     /// [`Self::start_validate`].
     fn start_validate_all(&mut self) {
+        self.arcade_setup_pending = false;
+        self.start_validate_matching(false);
+    }
+
+    /// The one guided arcade step: see [`DatSourcesPageAction::SetUpArcadeVerification`].
+    fn set_up_arcade_verification(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        self.arcade_setup_pending = true;
+        self.start_validate_matching(true);
+        if self.job.is_none() {
+            // Everything was already checked: go straight to the assignment.
+            self.finish_arcade_setup();
+        }
+    }
+
+    /// After the check: gives a valid MAME arcade catalogue the Arcade system
+    /// (only that, through the journaled apply) and saves what the check
+    /// recorded, so "needs checking" does not come back.
+    fn finish_arcade_setup(&mut self) {
+        self.arcade_setup_pending = false;
+        let arcade: Vec<_> = archivefs_core::dat::sources::recognition::safe_matches(&self.draft)
+            .into_iter()
+            .filter(|item| item.platform == "Arcade")
+            .collect();
+        let message = if arcade.is_empty() {
+            Ok(String::new())
+        } else {
+            self.try_apply_recognised(arcade)
+        };
+        self.save();
+        self.recognition_message = Some(match (message, self.save_state.clone()) {
+            (Err(error), _) => Err(error),
+            (Ok(_), DatSaveState::Failed(error)) => Err(error),
+            (Ok(applied), _) => Ok(if applied.is_empty() {
+                "Arcade catalogues checked and saved.".to_string()
+            } else {
+                format!("{applied} Arcade catalogues checked and saved.")
+            }),
+        });
+        self.recognition_checks_finished += 1;
+    }
+
+    /// Checks every catalogue, or (`only_unchecked`) just those whose header
+    /// has not been recorded yet, such as catalogues just imported. Runs in
+    /// the same bounded background job, with progress and Stop.
+    fn start_validate_matching(&mut self, only_unchecked: bool) {
         if self.is_busy() {
             return;
         }
         self.action_error = None;
         self.last_validate_all_summary = None;
-        let entries: Vec<DatSourceEntry> = self.draft.sorted_all().into_iter().cloned().collect();
+        let entries: Vec<DatSourceEntry> = self
+            .draft
+            .sorted_all()
+            .into_iter()
+            .filter(|entry| {
+                !only_unchecked
+                    || (entry.kind == DatSourceKind::File
+                        && (entry.health.current_header().is_none()
+                            || entry.health.is_stale_for(&entry.path, entry.kind)))
+            })
+            .cloned()
+            .collect();
         let total = entries.len();
         if total == 0 {
             // Nothing to schedule: report the (empty) summary immediately

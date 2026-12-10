@@ -1,5 +1,6 @@
 //! Native EmuWiz GUI v2 presentation layer.
 mod activity;
+mod ai_providers;
 mod all_tools;
 mod alternative_provider_preview;
 mod amiga_game;
@@ -91,6 +92,7 @@ mod mame_collection_health;
 mod mame_reconstruction;
 mod manual_viewer;
 mod media_sets;
+mod museum_explore;
 #[cfg(test)]
 pub(crate) use media_sets::{
     confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
@@ -147,6 +149,8 @@ mod quarantine_outcome;
 mod r2_rename;
 mod rename_games;
 mod rename_scope;
+mod research_centre;
+mod rosetta_hub;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod computer_play;
@@ -594,6 +598,8 @@ pub(super) struct App {
     /// Stage B: the cheats card on Game Details.
     game_cheats: game_cheats::GameCheats,
     cheats_centre: cheats_centre::CheatsCentre,
+    /// ROSETTA research (Research Centre, Settings > AI Providers): bridge to the separate worker.
+    rosetta: rosetta_hub::Rosetta,
     environment: Option<environment::EnvironmentSnapshot>,
     /// Settings: open every collapsed section at once (not saved).
     settings_expand_all: bool,
@@ -765,6 +771,7 @@ impl App {
             native_workflows: None,
             game_cheats: Default::default(),
             cheats_centre: Default::default(),
+            rosetta: Default::default(),
             environment: None,
             settings_expand_all: false,
             environment_job: None,
@@ -3384,3 +3391,6 @@ mod snes9x_settings_notice_tests {
         assert_eq!(job.technical, reason);
     }
 }
+
+#[cfg(test)]
+mod rosetta_tests;
