@@ -477,7 +477,8 @@ fn a_non_redump_catalogue_is_shown_for_review_and_only_set_by_a_person() {
         ),
         "{text}"
     );
-    assert!(text.contains("Review 1 safe match"), "{text}");
+    // The check opens the preview itself; the Review button only returns after Cancel.
+    assert!(text.contains("These systems will be set"), "{text}");
     // Excluded from Apply all safe matches.
     assert_eq!(
         view.recognition
