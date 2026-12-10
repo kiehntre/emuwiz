@@ -308,25 +308,63 @@ pub fn preview_by_rule(
             .unwrap_or_default();
         // A name chosen for this one game (typed, or one of its candidates)
         // replaces the rule's result for it.
-        let source = overrides.get(&game.path).unwrap_or(source);
-        let proposed = source.propose(&NameInput {
-            path: &game.path,
-            title: &game.title,
-            platform: &game.platform,
-            position: index + 1,
-        });
+        let resolved;
+        let mut catalogue_problem: Option<String> = None;
+        let source = match overrides.get(&game.path) {
+            Some(chosen) => chosen,
+            None if matches!(source, NameSource::Catalogue) => match candidates.as_slice() {
+                [one] => {
+                    resolved = NameSource::Candidate(one.clone());
+                    &resolved
+                }
+                [] => {
+                    catalogue_problem = Some(
+                            "No verified catalogue name for this game (it has not been checked, or the check is out of date)."
+                                .into(),
+                        );
+                    source
+                }
+                _ => {
+                    catalogue_problem = Some(
+                        "Several catalogues name this game differently. Choose one below.".into(),
+                    );
+                    source
+                }
+            },
+            None => source,
+        };
+        let proposed = match catalogue_problem {
+            Some(problem) => Err(problem),
+            None => source.propose(&NameInput {
+                path: &game.path,
+                title: &game.title,
+                platform: &game.platform,
+                position: index + 1,
+            }),
+        };
         let (proposed, preview) = match proposed {
             Err(reason) => (None, Err(reason)),
             Ok(None) => (None, Err("The name stays as it is.".into())),
             Ok(Some(candidate)) => {
                 let file_only = || {
-                    super::game_rename::preview_game_rename(
-                        database,
-                        &game.path,
-                        &candidate.stem,
-                        generation,
-                        save_locations,
-                    )
+                    // A playlist or cue sheet renames with its whole disc set.
+                    if super::disc_sets::sheet_kind(&game.path).is_some() {
+                        super::game_rename::preview_disc_set_rename(
+                            database,
+                            &game.path,
+                            &candidate.stem,
+                            generation,
+                            save_locations,
+                        )
+                    } else {
+                        super::game_rename::preview_game_rename(
+                            database,
+                            &game.path,
+                            &candidate.stem,
+                            generation,
+                            save_locations,
+                        )
+                    }
                 };
                 // With "also rename the folder": a game that has a folder of
                 // its own to itself moves with it; any other keeps its folder,

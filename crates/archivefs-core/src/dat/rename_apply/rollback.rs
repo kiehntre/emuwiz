@@ -576,6 +576,9 @@ fn split_disc_sets_on_disk(
     // is never read to locate it, and a file that cannot be read is still
     // where it is.
     let at = |path: &Path, entry: &super::model::TransactionEntry| {
+        if let Some(recorded) = entry.unknown.get(super::sheet_text::SHEET_REWRITE_KEY) {
+            return super::sheet_text::is_here(path, recorded);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -2081,6 +2084,14 @@ fn rollback_mutation(
         return Err("rollback refused: the original source path is now occupied".to_string());
     }
 
+    // A disc set's sheet whose text was rewritten with the new names: the
+    // original text goes back first (refused when someone changed the sheet
+    // since), then the file name goes back below.
+    if let Some(recorded) = entry.unknown.get(super::sheet_text::SHEET_REWRITE_KEY) {
+        super::sheet_text::restore_original(&entry.destination_path, recorded)
+            .map_err(|reason| format!("rollback refused: {reason}"))?;
+    }
+
     // A game renamed together with its own folder: that folder was removed
     // (empty) after the move, so it is put back here, only when it is exactly
     // the recorded one, directly beneath a still-plain trusted ancestor.
@@ -2176,7 +2187,15 @@ fn rollback_mutation(
             // Confirm the source was restored with the recorded identity,
             // inside the bound source directory.
             match capture_identity(&dirs.source_entry()) {
-                Ok(current) if identity_matches(&entry.identity, &current) => {
+                Ok(current)
+                    if identity_matches(&entry.identity, &current)
+                        || entry
+                            .unknown
+                            .get(super::sheet_text::SHEET_REWRITE_KEY)
+                            .is_some_and(|recorded| {
+                                super::sheet_text::is_original(recorded, &current)
+                            }) =>
+                {
                     // The bound directories must be durable, and still the ones
                     // the paths name, before `RolledBack` may be recorded. A
                     // failure leaves the entry in flight: the file is back at

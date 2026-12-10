@@ -58,6 +58,9 @@ pub struct GameRenamePreview {
     pub saves: Vec<SaveRename>,
     /// Set when the game's own folder is renamed with it.
     pub folder: Option<FolderRename>,
+    /// Set when the game is a multi-disc set renamed whole (see
+    /// [`super::disc_set_rename`]).
+    pub disc_set: Option<super::disc_set_rename::DiscSetRename>,
 }
 
 /// A game's own folder renamed together with the game: the folder holds
@@ -177,14 +180,41 @@ fn preview_fingerprint(previews: &[&GameRenamePreview]) -> String {
                 .as_ref()
                 .map(|folder| format!("{}>{}", folder.old_dir.display(), folder.new_dir.display()))
                 .unwrap_or_default();
+            let set = preview
+                .disc_set
+                .as_ref()
+                .map(|set| {
+                    let members = set
+                        .members
+                        .iter()
+                        .map(|(a, b)| format!("{}>{}", a.display(), b.display()))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let sheets = set
+                        .rewrites
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "{}={}>{}",
+                                r.old_path.display(),
+                                crate::dat::rename_apply::sheet_text::digest(&r.original),
+                                crate::dat::rename_apply::sheet_text::digest(&r.rewritten)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("{members}#{sheets}")
+                })
+                .unwrap_or_default();
             format!(
-                "{}>{}|{}|{}|{}|{}|g{}",
+                "{}>{}|{}|{}|{}|{}|{}|g{}",
                 preview.source.display(),
                 preview.destination.display(),
                 preview.new_file_name,
                 folder,
                 saves,
                 identity,
+                set,
                 preview.plan.generation
             )
         })
@@ -439,7 +469,14 @@ pub fn preview_game_rename(
     generation: u64,
     save_locations: &RetroArchSaveLocations,
 ) -> Result<GameRenamePreview, String> {
-    preview_game_rename_with(database, source, typed, generation, save_locations, false)
+    preview_game_rename_with(
+        database,
+        source,
+        typed,
+        generation,
+        save_locations,
+        Extra::None,
+    )
 }
 
 /// [`preview_game_rename`] that also renames the game's own folder (named
@@ -452,7 +489,42 @@ pub fn preview_game_folder_rename(
     generation: u64,
     save_locations: &RetroArchSaveLocations,
 ) -> Result<GameRenamePreview, String> {
-    preview_game_rename_with(database, source, typed, generation, save_locations, true)
+    preview_game_rename_with(
+        database,
+        source,
+        typed,
+        generation,
+        save_locations,
+        Extra::Folder,
+    )
+}
+
+/// [`preview_game_rename`] for a multi-disc set, by its top sheet (`.m3u`,
+/// `.cue`, `.gdi`): every disc, track and sheet of the set is renamed
+/// consistently and the sheets' text is rewritten, as ONE transaction with
+/// ONE Undo. Refused in words unless every referenced file is covered.
+pub fn preview_disc_set_rename(
+    database: &crate::Database,
+    sheet: &Path,
+    typed: &str,
+    generation: u64,
+    save_locations: &RetroArchSaveLocations,
+) -> Result<GameRenamePreview, String> {
+    preview_game_rename_with(
+        database,
+        sheet,
+        typed,
+        generation,
+        save_locations,
+        Extra::DiscSet,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extra {
+    None,
+    Folder,
+    DiscSet,
 }
 
 fn preview_game_rename_with(
@@ -461,8 +533,9 @@ fn preview_game_rename_with(
     typed: &str,
     generation: u64,
     save_locations: &RetroArchSaveLocations,
-    with_folder: bool,
+    extra: Extra,
 ) -> Result<GameRenamePreview, String> {
+    let with_folder = extra == Extra::Folder;
     let new_file_name = normalise_new_file_name(source, typed)?;
     let current = source
         .file_name()
@@ -533,8 +606,40 @@ fn preview_game_rename_with(
     } else {
         None
     };
+    let mut saves = saves;
+    let mut approved: BTreeSet<String> = [source.to_string_lossy().into_owned()].into();
+    let disc_set = if extra == Extra::DiscSet {
+        let set = super::disc_set_rename::plan_disc_set(source, &new_file_name)?;
+        plan.entries[0].disc_set = Some(source.to_path_buf());
+        for (old, new) in &set.members {
+            let mut member = plan.entries[0].clone();
+            member.source_path = old.clone();
+            member.destination_path = new.clone();
+            member.catalogue_binding = None;
+            member.source_identity = Some(
+                crate::dat::rename_apply::identity::capture_identity(old)
+                    .map_err(|error| format!("could not read {}: {error}", old.display()))?,
+            );
+            plan.entries.push(member);
+            approved.insert(old.to_string_lossy().into_owned());
+            // A disc sheet or image's own saves follow it (by its name).
+            if super::disc_sets::sheet_kind(old).is_some() {
+                let found = find_retroarch_saves(old, save_locations)?;
+                let new_name = file_name_of(new);
+                saves.extend(plan_save_renames(
+                    database,
+                    old,
+                    &new_name,
+                    &found,
+                    save_locations.retroarch_running,
+                )?);
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
     prepare_organisation_catalogue(&mut plan, database)?;
-    let approved: BTreeSet<String> = [source.to_string_lossy().into_owned()].into();
     let mut notes = vec![
         match &folder {
             Some(folder) => format!(
@@ -566,6 +671,13 @@ fn preview_game_rename_with(
             file_name_of(&save.destination)
         ));
     }
+    if let Some(set) = &disc_set {
+        notes.push(format!(
+            "This is a multi-disc set: {} other file(s) are renamed with it and the text of {} playlist or cue sheet(s) is rewritten to the new names. Undo puts every name and every sheet's text back.",
+            set.members.len(),
+            set.rewrites.len()
+        ));
+    }
     notes.push("Saves kept by standalone emulators are not checked or renamed.".into());
     Ok(GameRenamePreview {
         plan,
@@ -578,6 +690,7 @@ fn preview_game_rename_with(
         save_locations: save_locations.clone(),
         saves,
         folder,
+        disc_set,
     })
 }
 
@@ -687,15 +800,48 @@ fn recheck_preview(
     )?;
     // The saves must be exactly the ones the preview showed: one made since
     // (the game was played) or a folder that changed refuses.
-    let mut now = find_retroarch_saves(&preview.source, &preview.save_locations)?;
-    now.extend(find_retroarch_saves(&preview.source, save_locations)?);
+    let mut owners: Vec<&Path> = vec![preview.source.as_path()];
+    if let Some(set) = &preview.disc_set {
+        for (old, _) in &set.members {
+            if super::disc_sets::sheet_kind(old).is_some() {
+                owners.push(old.as_path());
+            }
+        }
+        // Every sheet is still exactly what the preview read, and no new
+        // name has been taken.
+        for rewrite in &set.rewrites {
+            let now = std::fs::read(&rewrite.old_path).unwrap_or_default();
+            if crate::dat::rename_apply::sheet_text::digest(&now)
+                != crate::dat::rename_apply::sheet_text::digest(&rewrite.original)
+            {
+                return Err(format!(
+                    "{} changed since the preview, so the set was not renamed. Preview again. Nothing was changed.",
+                    file_name_of(&rewrite.old_path)
+                ));
+            }
+        }
+        for (_, new) in &set.members {
+            if std::fs::symlink_metadata(new).is_ok() {
+                return Err(format!(
+                    "{} appeared after the preview, so the set was not renamed: nothing is overwritten. Nothing was changed.",
+                    file_name_of(new)
+                ));
+            }
+        }
+    }
+    let mut now: Vec<PathBuf> = Vec::new();
+    for owner in &owners {
+        now.extend(find_retroarch_saves(owner, &preview.save_locations)?);
+        now.extend(find_retroarch_saves(owner, save_locations)?);
+    }
     now.sort();
     now.dedup();
-    let previewed: Vec<&Path> = preview
+    let mut previewed: Vec<&Path> = preview
         .saves
         .iter()
         .map(|save| save.source.as_path())
         .collect();
+    previewed.sort();
     if now.iter().map(PathBuf::as_path).collect::<Vec<_>>() != previewed {
         return Err(
             "This game's RetroArch saves changed since the preview. Preview again. Nothing was changed."
@@ -737,7 +883,7 @@ fn recheck_preview(
 
 /// Applies several confirmed previews as ONE journalled transaction with ONE
 /// Undo: every game and every one of its saves is renamed together or not at
-/// all. The previews must share one library folder. Each is re-checked
+/// all. Each is re-checked
 /// exactly as [`apply_game_rename`] does.
 pub fn apply_game_rename_batch(
     previews: &[&GameRenamePreview],
@@ -760,9 +906,18 @@ pub fn apply_game_rename_batch(
     plan.entries.clear();
     for preview in previews {
         if preview.source_root != first.source_root {
-            return Err(
-                "These games are in different library folders. Nothing was changed.".into(),
-            );
+            // Games in several library folders still apply as ONE
+            // transaction with ONE Undo (plain renames in place). A game that
+            // also renames its folder is created beneath one root only.
+            if previews
+                .iter()
+                .any(|other| other.folder.is_some() || other.disc_set.is_some())
+            {
+                return Err("A folder or a multi-disc set renames only together with games of its own library folder. Nothing was changed.".into());
+            }
+            if !roots.contains(&preview.source_root) {
+                roots.push(preview.source_root.clone());
+            }
         }
         recheck_preview(preview, database, journal_dir, save_locations)?;
         plan.entries.extend(preview.plan.entries.iter().cloned());
@@ -783,10 +938,31 @@ pub fn apply_game_rename_batch(
             entry.destination_path = folder.old_dir.join(&preview.new_file_name);
         }
     }
+    // A multi-disc set is checked live through its top sheet, as the same
+    // rename in place; its other files were read at the preview and are
+    // compared with the disk again when the transaction is built.
+    for preview in previews.iter().filter(|preview| preview.disc_set.is_some()) {
+        if let Some(set) = &preview.disc_set {
+            check_plan
+                .entries
+                .retain(|entry| !set.members.iter().any(|(old, _)| *old == entry.source_path));
+        }
+        if let Some(entry) = check_plan
+            .entries
+            .iter_mut()
+            .find(|entry| entry.source_path == preview.source)
+        {
+            entry.disc_set = None;
+        }
+    }
     revalidate_organisation_plan(&check_plan, database.path(), &name_for)?;
     let mut transaction: RenameTransaction =
         build_organisation_transaction(&plan, &approved, plan.generation)?;
-    if transaction.entries.len() != previews.len() {
+    let expected_entries: usize = previews
+        .iter()
+        .map(|preview| 1 + preview.disc_set.as_ref().map_or(0, |set| set.members.len()))
+        .sum();
+    if transaction.entries.len() != expected_entries {
         return Err("A game changed since the preview. Nothing was changed.".into());
     }
     for entry in &mut transaction.entries {
@@ -806,6 +982,23 @@ pub fn apply_game_rename_batch(
                 crate::dat::rename_apply::model::RECREATE_SOURCE_DIR_KEY.into(),
                 serde_json::Value::String(folder.old_dir.to_string_lossy().into_owned()),
             );
+        }
+        if let Some(set) = &preview.disc_set {
+            for rewrite in &set.rewrites {
+                if let Some(entry) = transaction
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.source_path == rewrite.old_path)
+                {
+                    entry.unknown.insert(
+                        crate::dat::rename_apply::sheet_text::SHEET_REWRITE_KEY.into(),
+                        crate::dat::rename_apply::sheet_text::marker(
+                            &rewrite.original,
+                            &rewrite.rewritten,
+                        ),
+                    );
+                }
+            }
         }
         for save in &preview.saves {
             transaction.entries.push(save_entry(&preview.source, save));
@@ -840,7 +1033,7 @@ pub fn apply_game_rename_batch(
             &first.source_root,
         );
     }
-    let outcome = result.map_err(|error| error.to_string())?;
+    let mut outcome = result.map_err(|error| error.to_string())?;
     if outcome.transaction.state != TransactionState::Applied {
         let reason = outcome
             .transaction
@@ -857,6 +1050,32 @@ pub fn apply_game_rename_batch(
             "The rename did not complete ({reason}). Check History before trying again."
         ));
     }
+    // The sheets' text is rewritten now that every file has its new name. A
+    // failure puts everything back through the same Undo.
+    if previews.iter().any(|preview| preview.disc_set.is_some()) {
+        if let Err(reason) = rewrite_sheets(&mut transaction, previews, journal_dir, database) {
+            let undone = super::rollback_organisation_transaction(
+                &mut transaction,
+                journal_dir,
+                &AtomicBool::new(false),
+                &first.source_root,
+            );
+            return Err(match undone {
+                Ok(done)
+                    if done.rollback.result
+                        == crate::dat::rename_apply::RollbackResult::FullyRolledBack =>
+                {
+                    format!(
+                        "The set's sheets could not be rewritten ({reason}); everything was put back. Nothing was changed."
+                    )
+                }
+                other => format!(
+                    "The set's sheets could not be rewritten ({reason}) and putting everything back did not finish ({other:?}). Open History and press Undo for this rename."
+                ),
+            });
+        }
+        outcome.transaction = transaction.clone();
+    }
     // The old folders are empty now: take them away (never one that still
     // holds anything). Undo puts each back.
     for preview in previews {
@@ -865,6 +1084,61 @@ pub fn apply_game_rename_batch(
         }
     }
     Ok(outcome)
+}
+
+/// Rewrites each sheet of every disc set (atomically, only while it is still
+/// the bytes the preview read), then records each sheet's new identity in the
+/// journal so Undo judges the rewritten file.
+fn rewrite_sheets(
+    transaction: &mut RenameTransaction,
+    previews: &[&GameRenamePreview],
+    journal_dir: &Path,
+    database: &crate::Database,
+) -> Result<(), String> {
+    // Whatever happens, the journal records the sheets written so far, so
+    // Undo (or the automatic put-back) judges the files as they are.
+    let written = write_sheets(transaction, previews, database);
+    crate::dat::rename_apply::journal::write_journal(journal_dir, transaction)
+        .map_err(|error| format!("could not record the rewritten sheets: {error}"))?;
+    written
+}
+
+fn write_sheets(
+    transaction: &mut RenameTransaction,
+    previews: &[&GameRenamePreview],
+    database: &crate::Database,
+) -> Result<(), String> {
+    use crate::dat::rename_apply::sheet_text;
+    for preview in previews {
+        let Some(set) = &preview.disc_set else {
+            continue;
+        };
+        for rewrite in &set.rewrites {
+            let entry = transaction
+                .entries
+                .iter_mut()
+                .find(|entry| entry.source_path == rewrite.old_path)
+                .ok_or("a sheet is missing from the journal")?;
+            let recorded = entry
+                .unknown
+                .get(sheet_text::SHEET_REWRITE_KEY)
+                .cloned()
+                .ok_or("a sheet has no journal record")?;
+            sheet_text::write_rewritten(&rewrite.new_path, &recorded, &rewrite.rewritten)?;
+            entry.identity =
+                crate::dat::rename_apply::identity::capture_identity(&rewrite.new_path)
+                    .map_err(|error| format!("could not read the rewritten sheet: {error}"))?;
+            // The library holds the sheet as it now is; Undo checks it so.
+            database
+                .record_file_metadata(
+                    &rewrite.new_path,
+                    entry.identity.size_bytes,
+                    entry.identity.modified_unix,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// Applies a confirmed preview with the journalled executor. Everything is

@@ -28,6 +28,7 @@ pub(super) enum RuleKind {
     FindReplace,
     Template,
     Cleanup,
+    Catalogue,
 }
 
 #[derive(Default)]
@@ -70,6 +71,7 @@ impl RuleState {
             },
             RuleKind::Template => NameSource::Template(self.template.clone()),
             RuleKind::Cleanup => NameSource::Cleanup,
+            RuleKind::Catalogue => NameSource::Catalogue,
         }
     }
 
@@ -309,6 +311,7 @@ impl App {
                 ui.selectable_value(&mut state.kind, RuleKind::FindReplace, "Find and replace");
                 ui.selectable_value(&mut state.kind, RuleKind::Template, "Template");
                 ui.selectable_value(&mut state.kind, RuleKind::Cleanup, "Tidy up names");
+                ui.selectable_value(&mut state.kind, RuleKind::Catalogue, "Catalogue name");
             });
             match state.kind {
                 RuleKind::FindReplace => {
@@ -336,6 +339,14 @@ impl App {
                     ui.label(
                         egui::RichText::new(
                             "Turns underscores into spaces and removes extra spaces.",
+                        )
+                        .size(page_kit::SMALL),
+                    );
+                }
+                RuleKind::Catalogue => {
+                    ui.label(
+                        egui::RichText::new(
+                            "Each game gets the name from its current, verified catalogue check. A game with no check, or with catalogues that disagree, is listed with the reason; pick one of its names below, or type one.",
                         )
                         .size(page_kit::SMALL),
                     );
@@ -524,5 +535,140 @@ mod tests {
                 .unwrap()
                 .starts_with("Renamed 1 file.")
         );
+    }
+
+    struct Fixture {
+        temp: tempfile::TempDir,
+        root: std::path::PathBuf,
+        database: std::path::PathBuf,
+    }
+
+    /// A library with one game per `(folder, file)` (the folder inside `nes`).
+    fn fixture(games: &[(&str, &str)]) -> (Fixture, Vec<RuleGame>) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("games");
+        std::fs::create_dir_all(root.join("nes")).unwrap();
+        let database = temp.path().join("library.sqlite3");
+        let mut db = archivefs_core::Database::open_or_create(&database).unwrap();
+        db.register_source_folders(std::slice::from_ref(&root))
+            .unwrap();
+        let folder = db.list_source_folders().unwrap()[0].id;
+        let mut out = Vec::new();
+        for (dir, file) in games {
+            let folder_path = if dir.is_empty() {
+                root.join("nes")
+            } else {
+                root.join("nes").join(dir)
+            };
+            std::fs::create_dir_all(&folder_path).unwrap();
+            let path = folder_path.join(file);
+            std::fs::write(&path, format!("NES\x1a synthetic {file}")).unwrap();
+            let archive = archivefs_core::Archive::from_path_in_root(&path, &root).unwrap();
+            let id = db
+                .upsert_archive(folder, &root, &archive)
+                .unwrap()
+                .archive_id;
+            db.set_manual_platform(id, "nes").unwrap();
+            out.push(RuleGame {
+                title: path.file_stem().unwrap().to_string_lossy().into_owned(),
+                path,
+                platform: "NES".into(),
+            });
+        }
+        (
+            Fixture {
+                temp,
+                root,
+                database,
+            },
+            out,
+        )
+    }
+
+    fn wait(state: &mut RuleState) -> Option<Vec<std::path::PathBuf>> {
+        for _ in 0..400 {
+            let done = state.poll();
+            if !state.busy() {
+                return done;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("worker did not finish");
+    }
+
+    fn state_for(f: &Fixture) -> RuleState {
+        RuleState {
+            paths: Some((
+                f.database.clone(),
+                f.temp.path().join("journal"),
+                Default::default(),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// "Also rename a game's own folder" renames a game that has a folder of
+    /// its own to itself and keeps the folder of one that shares it, saying why.
+    #[test]
+    fn the_folder_option_renames_own_folders_and_keeps_shared_ones() {
+        let (f, games) = fixture(&[("Alpha_FINAL", "Alpha_FINAL.nes"), ("", "Beta_FINAL.nes")]);
+        let mut state = state_for(&f);
+        state.find = "_FINAL".into();
+        state.with_folder = true;
+        state.start_preview(games);
+        wait(&mut state);
+        assert_eq!(state.ready_count(), 2, "{:?}", state.rows);
+        let kept = state.rows[1].preview.as_ref().unwrap();
+        assert!(
+            kept.notes
+                .iter()
+                .any(|note| note.contains("folder is kept")),
+            "{:?}",
+            kept.notes
+        );
+        state.start_apply();
+        wait(&mut state);
+        assert!(f.root.join("nes").join("Alpha").join("Alpha.nes").exists());
+        assert!(!f.root.join("nes").join("Alpha_FINAL").exists());
+        assert!(f.root.join("nes").join("Beta.nes").exists());
+    }
+
+    /// "Keep the library title as it is" leaves the shown title alone.
+    #[test]
+    fn the_keep_title_option_leaves_the_library_title_as_it_is() {
+        let (f, games) = fixture(&[("", "Gamma_FINAL.nes")]);
+        let mut state = state_for(&f);
+        state.find = "_FINAL".into();
+        state.keep_title = true;
+        state.start_preview(games);
+        wait(&mut state);
+        state.start_apply();
+        wait(&mut state);
+        let db = archivefs_core::Database::open_read_only(&f.database).unwrap();
+        let id = db
+            .find_archive_id_by_absolute_path(&f.root.join("nes").join("Gamma.nes"))
+            .unwrap()
+            .expect("renamed game keeps its library entry");
+        let title: String = rusqlite::Connection::open(&f.database)
+            .unwrap()
+            .query_row("SELECT display_name FROM archives WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(title.starts_with("Gamma_FINAL"), "{title}");
+    }
+
+    /// "Catalogue name" as the source for all games: a game with no verified
+    /// check is listed with the reason and is not renamed.
+    #[test]
+    fn the_catalogue_source_lists_a_game_with_no_verified_name_with_its_reason() {
+        let (f, games) = fixture(&[("", "Delta.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::Catalogue;
+        state.start_preview(games);
+        wait(&mut state);
+        assert_eq!(state.ready_count(), 0);
+        let why = state.rows[0].preview.as_ref().err().unwrap();
+        assert!(why.contains("No verified catalogue name"), "{why}");
     }
 }

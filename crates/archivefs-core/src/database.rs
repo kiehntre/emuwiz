@@ -6933,6 +6933,29 @@ impl Database {
     /// one row somehow matches, instead of silently acting on the wrong
     /// archive. `Ok(None)` means no persisted archive has this path -
     /// not yet scanned into the library database, for example.
+    /// Records the size and modification time the library holds for the file
+    /// at `path` (a disc set's sheet whose text was just rewritten), so the
+    /// catalogue matches the file as it now is.
+    pub(crate) fn record_file_metadata(
+        &self,
+        path: &Path,
+        size_bytes: u64,
+        modified_unix: i64,
+    ) -> Result<()> {
+        self.connection
+            .execute(
+                "UPDATE archives SET size_bytes = ?1, modified_time_unix_seconds = ?2 \
+                 WHERE absolute_path_cached = ?3",
+                params![
+                    i64::try_from(size_bytes).unwrap_or(i64::MAX),
+                    modified_unix,
+                    path.as_os_str().as_bytes()
+                ],
+            )
+            .map_err(|error| db_error("failed to record a rewritten sheet's metadata", error))?;
+        Ok(())
+    }
+
     pub fn find_archive_id_by_absolute_path(&self, path: &Path) -> Result<Option<i64>> {
         let path_bytes = path.as_os_str().as_bytes();
         let mut stmt = self
