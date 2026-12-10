@@ -105,14 +105,34 @@ pub(crate) fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response
 /// wrapping onto a second line when narrow. Returns the index clicked, the
 /// primary being index 0 and the secondaries following in order.
 pub(crate) fn action_bar(ui: &mut egui::Ui, primary: &str, secondary: &[&str]) -> Option<usize> {
+    action_bar_with(ui, primary, true, true, secondary)
+}
+
+/// `action_bar` where the primary and the secondaries can be switched off
+/// separately (for example Apply waits for a selection while Select all does not).
+pub(crate) fn action_bar_with(
+    ui: &mut egui::Ui,
+    primary: &str,
+    primary_enabled: bool,
+    secondary_enabled: bool,
+    secondary: &[&str],
+) -> Option<usize> {
     let mut clicked = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-        if primary_button(ui, primary).clicked() {
+        if ui
+            .add_enabled_ui(primary_enabled, |ui| primary_button(ui, primary))
+            .inner
+            .clicked()
+        {
             clicked = Some(0);
         }
         for (index, label) in secondary.iter().enumerate() {
-            if secondary_button(ui, label).clicked() {
+            if ui
+                .add_enabled_ui(secondary_enabled, |ui| secondary_button(ui, label))
+                .inner
+                .clicked()
+            {
                 clicked = Some(index + 1);
             }
         }
