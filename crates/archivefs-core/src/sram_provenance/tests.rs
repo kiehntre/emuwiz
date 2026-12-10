@@ -2850,3 +2850,31 @@ fn two_launches_from_fresh_copies_of_one_zip_record_the_same_game() {
     // current because it names the unchanged ZIP.
     super::current_game(&container).unwrap();
 }
+
+/// A record is current only against the scope of its own RetroArch: a Flatpak
+/// record is not current under a native-only set of scopes and a native record
+/// is not accepted against the Flatpak scope (a conflicting origin then needs
+/// review, never reads as current).
+#[test]
+fn a_record_is_current_only_under_the_scope_of_its_own_retroarch() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let native = context(t.path());
+    let mut flatpak = native.clone();
+    flatpak.scope.profile = format!("flatpak-{}", native.scope.profile);
+    assert_ne!(native.scope, flatpak.scope);
+    let only_native: &[Scope] = &[native.scope.clone()];
+    let only_flatpak: &[Scope] = &[flatpak.scope.clone()];
+    let both: &[Scope] = &[native.scope.clone(), flatpak.scope.clone()];
+    inventory::context_current(&native, only_native).unwrap();
+    inventory::context_current(&flatpak, only_flatpak).unwrap();
+    assert!(inventory::context_current(&flatpak, only_native).is_err());
+    assert!(inventory::context_current(&native, only_flatpak).is_err());
+    assert!(inventory::context_current(&native, Some(&flatpak.scope)).is_err());
+    assert!(inventory::context_current(&flatpak, Some(&native.scope)).is_err());
+    inventory::context_current(&native, both).unwrap();
+    inventory::context_current(&flatpak, both).unwrap();
+    // No scope found now (the RetroArch is gone): nothing is current.
+    assert!(inventory::context_current(&flatpak, &[][..] as &[Scope]).is_err());
+}

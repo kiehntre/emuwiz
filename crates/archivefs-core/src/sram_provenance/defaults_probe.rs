@@ -130,6 +130,53 @@ pub(super) fn flatpak_installation(program_sha256: &str) -> String {
     format!("flatpak:{program_sha256}")
 }
 
+/// The command that starts the installation for the probe. A Flatpak is
+/// given only the disposable folder (`host:reset` first, never `host`).
+fn probe_command(
+    installation: &Installation,
+    text: &str,
+    retroarch_arguments: &[String],
+) -> Command {
+    match installation {
+        Installation::Native { executable } => {
+            let mut command = Command::new(executable);
+            command.env_clear().args(retroarch_arguments);
+            command
+        }
+        Installation::Flatpak { flatpak, user_dir } => {
+            let mut command = Command::new(flatpak);
+            command
+                .env_clear()
+                .arg("run")
+                .arg(if user_dir.is_some() {
+                    "--user"
+                } else {
+                    "--system"
+                })
+                .args([
+                    "--nofilesystem=host:reset",
+                    &format!("--filesystem={text}"),
+                    "--nodevice=all",
+                    "--unshare=network",
+                    "--nosocket=wayland",
+                    "--nosocket=x11",
+                    "--nosocket=pulseaudio",
+                    "--nosocket=session-bus",
+                    // Its Qt companion needs a display unless told otherwise.
+                    "--env=QT_QPA_PLATFORM=offscreen",
+                    crate::emulator_environment::retroarch::FLATPAK_APP_ID,
+                ])
+                .args(retroarch_arguments);
+            if let Some(user_dir) = user_dir {
+                // HOME is the disposable folder, so the person's own Flatpak
+                // installation is named explicitly.
+                command.env("FLATPAK_USER_DIR", user_dir);
+            }
+            command
+        }
+    }
+}
+
 /// Starts the installation in a disposable folder with [`PROBE_SETTINGS`]
 /// and reads RetroArch's own rewrite of them.
 pub(super) fn measure(installation: &Installation) -> Result<Defaults, String> {
@@ -157,44 +204,7 @@ pub(super) fn measure(installation: &Installation) -> Result<Defaults, String> {
         format!("{text}/probe.cfg"),
         "--max-frames=3".to_string(),
     ];
-    let mut command = match installation {
-        Installation::Native { executable } => {
-            let mut command = Command::new(executable);
-            command.env_clear().args(&retroarch_arguments);
-            command
-        }
-        Installation::Flatpak { flatpak, user_dir } => {
-            let mut command = Command::new(flatpak);
-            command
-                .env_clear()
-                .arg("run")
-                .arg(if user_dir.is_some() {
-                    "--user"
-                } else {
-                    "--system"
-                })
-                .args([
-                    "--nofilesystem=host:reset",
-                    &format!("--filesystem={text}"),
-                    "--nodevice=all",
-                    "--unshare=network",
-                    "--nosocket=wayland",
-                    "--nosocket=x11",
-                    "--nosocket=pulseaudio",
-                    "--nosocket=session-bus",
-                    // Its Qt companion needs a display unless told otherwise.
-                    "--env=QT_QPA_PLATFORM=offscreen",
-                    crate::emulator_environment::retroarch::FLATPAK_APP_ID,
-                ])
-                .args(&retroarch_arguments);
-            if let Some(user_dir) = user_dir {
-                // HOME is the disposable folder, so the person's own Flatpak
-                // installation is named explicitly.
-                command.env("FLATPAK_USER_DIR", user_dir);
-            }
-            command
-        }
-    };
+    let mut command = probe_command(installation, &text, &retroarch_arguments);
     command
         .env("HOME", &home)
         .env("PATH", "/usr/bin:/bin")
@@ -343,5 +353,47 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.contains("did not write its settings back"), "{error}");
+    }
+
+    /// The Flatpak probe is given only its disposable folder: `host:reset`
+    /// comes first, never `--filesystem=host`, and the installation named is
+    /// the user's (`--user`) or the system's (`--system`).
+    #[test]
+    fn the_flatpak_probe_is_given_only_its_disposable_folder() {
+        let arguments = vec!["--config".to_string(), "/d/probe.cfg".to_string()];
+        let user = Path::new("/home/p/.local/share/flatpak");
+        for (user_dir, installation) in [(Some(user), "--user"), (None, "--system")] {
+            let command = probe_command(
+                &Installation::Flatpak {
+                    flatpak: Path::new("/usr/bin/flatpak"),
+                    user_dir,
+                },
+                "/d",
+                &arguments,
+            );
+            let args: Vec<String> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(command.get_program(), "/usr/bin/flatpak");
+            assert_eq!(args[0], "run");
+            assert_eq!(args[1], installation);
+            assert!(args.iter().any(|a| a == "--nofilesystem=host:reset"));
+            assert!(args.iter().any(|a| a == "--filesystem=/d"));
+            assert!(
+                args.iter()
+                    .all(|a| a != "--filesystem=host" && a != "--filesystem=home"),
+                "{args:?}"
+            );
+            let reset = args.iter().position(|a| a == "--nofilesystem=host:reset");
+            let grant = args.iter().position(|a| a == "--filesystem=/d");
+            assert!(reset < grant, "the reset comes before the one grant");
+            assert!(args.ends_with(&arguments), "RetroArch's own arguments last");
+            let user_dir_env = command
+                .get_envs()
+                .find(|(k, _)| *k == "FLATPAK_USER_DIR")
+                .and_then(|(_, v)| v);
+            assert_eq!(user_dir_env.is_some(), user_dir.is_some());
+        }
     }
 }
