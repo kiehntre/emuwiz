@@ -118,7 +118,8 @@ pub const SAVE_ENTRY_KEY: &str = crate::database::organisation_paths::SAVE_KEY;
 pub const APPROVAL_SURFACE_KEY: &str = "emuwiz_rename_approved_by_v1";
 
 /// How long an approval stays good. A preview older than this is built again.
-const APPROVAL_LIFETIME: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// How long an approval (and so a preview shown for Apply) stays valid.
+pub const APPROVAL_LIFETIME: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// The person's go-ahead for ONE exact preview. It is created only by
 /// [`approve_preview`], by the layer that showed the person that preview and
@@ -810,7 +811,14 @@ fn recheck_preview(
         // Every sheet is still exactly what the preview read, and no new
         // name has been taken.
         for rewrite in &set.rewrites {
-            let now = std::fs::read(&rewrite.old_path).unwrap_or_default();
+            let now = {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                // Sheets over 1 MiB were never read, so none is read whole here.
+                let _ = std::fs::File::open(&rewrite.old_path)
+                    .and_then(|file| file.take((1 << 20) + 1).read_to_end(&mut bytes));
+                bytes
+            };
             if crate::dat::rename_apply::sheet_text::digest(&now)
                 != crate::dat::rename_apply::sheet_text::digest(&rewrite.original)
             {
@@ -1308,6 +1316,23 @@ pub fn earlier_paths_from_history(journal_dir: &Path, path: &Path) -> Result<Vec
 pub fn is_unfinished_rename(transaction: &RenameTransaction) -> bool {
     use crate::dat::rename_apply::model::EntryState;
     if transaction.state.needs_recovery() {
+        return true;
+    }
+    // Renamed, but a disc sheet still has the old text: the rename was cut
+    // short before the sheets were rewritten (Undo puts everything back).
+    let sheet_pending = transaction.entries.iter().any(|entry| {
+        entry.state == EntryState::Applied
+            && entry
+                .unknown
+                .get(crate::dat::rename_apply::sheet_text::SHEET_REWRITE_KEY)
+                .is_some_and(|recorded| {
+                    crate::dat::rename_apply::sheet_text::rewrite_pending(
+                        &entry.destination_path,
+                        recorded,
+                    )
+                })
+    });
+    if sheet_pending {
         return true;
     }
     let has_saves = transaction.entries.iter().any(|entry| {

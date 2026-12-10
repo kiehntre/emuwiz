@@ -6773,9 +6773,6 @@ pub(crate) mod scope;
 #[path = "rom_organisation_page_external.rs"]
 pub(crate) mod external;
 
-#[path = "rom_organisation_page_rename_view.rs"]
-pub(crate) mod rename_view;
-
 #[cfg(test)]
 #[path = "rom_organisation_page_d2_tests.rs"]
 mod d2_tests;

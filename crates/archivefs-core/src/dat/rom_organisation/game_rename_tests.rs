@@ -2395,3 +2395,68 @@ fn a_crash_during_the_sheet_rewrites_can_be_completed_forward_consistently() {
         assert_eq!(snapshot(&dir), before, "undo after forward {after}");
     }
 }
+
+/// A crash between the renames and the sheet rewrite leaves an Applied
+/// record whose sheets still name the old files: it counts as unfinished,
+/// renaming the set again is refused in words, and History's Undo recovers.
+#[test]
+fn a_set_renamed_but_not_yet_rewritten_is_flagged_unfinished_and_a_second_rename_is_refused() {
+    let (lib, dir, before) = set_crashed_after(0);
+    let found = journal_after_restart(&lib);
+    assert!(is_unfinished_rename(&found), "flagged as unfinished");
+    // The playlist still names the old files: a second rename of the set is
+    // refused in words (at the preview), and the earlier record is unfinished.
+    let refused = preview_disc_set_rename(
+        &lib.db,
+        &dir.join("Final Fantasy.m3u"),
+        "Final Fantasy 2",
+        2,
+        &none(),
+    )
+    .unwrap_err();
+    assert!(refused.contains("Nothing was changed"), "{refused}");
+    let mut reopened = super::open_history_transaction_for_undo(&lib.journal(), &found).unwrap();
+    let undo =
+        rollback_organisation_transaction(&mut reopened, &lib.journal(), &no_cancel(), &lib.root)
+            .unwrap();
+    assert_eq!(
+        undo.rollback.result,
+        RollbackResult::FullyRolledBack,
+        "{undo:?}"
+    );
+    assert_eq!(snapshot(&dir), before);
+    assert!(!is_unfinished_rename(&journal_after_restart(&lib)));
+}
+
+/// An Undo that refuses after the game's old folder was due to be put back
+/// leaves no recreated folder behind and the entry still Applied.
+#[test]
+fn a_refused_undo_leaves_no_recreated_folder_behind() {
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let game = add_game_in_folder(&mut lib, "Old Game", "Old Game.nes");
+    let preview = preview_game_folder_rename(&lib.db, &game, "New Game", 1, &none()).unwrap();
+    apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let old_dir = game.parent().unwrap().to_path_buf();
+    let moved = lib.root.join("nes").join("New Game").join("New Game.nes");
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    let mut reopened =
+        super::open_history_transaction_for_undo(&lib.journal(), &journals[0]).unwrap();
+    // Just before the reverse rename the game file vanishes: the rename fails
+    // after the old folder was recreated.
+    let away = moved.clone();
+    crate::dat::rename_apply::rollback::BEFORE_REVERSE_RENAME.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let _ = std::fs::rename(&away, away.with_extension("gone"));
+        }));
+    });
+    let undo =
+        rollback_organisation_transaction(&mut reopened, &lib.journal(), &no_cancel(), &lib.root);
+    assert!(
+        !matches!(&undo, Ok(done) if done.rollback.result == RollbackResult::FullyRolledBack),
+        "{undo:?}"
+    );
+    assert!(
+        !old_dir.exists(),
+        "no empty recreated folder is left behind"
+    );
+}

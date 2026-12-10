@@ -114,6 +114,18 @@ pub fn write_rewritten(
     write_atomically(path, rewritten)
 }
 
+/// Whether the sheet at `path` still holds the recorded ORIGINAL text although
+/// the rename that should have rewritten it is recorded as applied (a crash
+/// between the renames and the rewrite left it so).
+pub fn rewrite_pending(path: &Path, recorded: &serde_json::Value) -> bool {
+    let original = recorded.get("original_sha256").and_then(|v| v.as_str());
+    let rewritten = recorded.get("rewritten_sha256").and_then(|v| v.as_str());
+    if original.is_none() || original == rewritten {
+        return false;
+    }
+    read_plain_file(path).is_ok_and(|bytes| Some(sha256_hex(&bytes).as_str()) == original)
+}
+
 /// Forward recovery: a sheet still holding the recorded original text is
 /// rewritten; one already holding the rewritten text is done; anything else
 /// refuses (someone changed it).

@@ -53,6 +53,8 @@ pub(super) struct RuleState {
     pub with_folder: bool,
     /// History id of the last Apply on this page, for its one Undo.
     pub last_transaction: Option<String>,
+    /// When the rows on show were previewed: Apply refuses an older preview.
+    pub previewed_at: Option<std::time::Instant>,
     last_paths: Vec<std::path::PathBuf>,
     undoing: Option<Receiver<Result<String, String>>>,
     previewing: Option<Receiver<Vec<RuleRow>>>,
@@ -169,6 +171,16 @@ impl RuleState {
                 return;
             }
         };
+        if self.previewed_at.is_none_or(|at| {
+            at.elapsed() > archivefs_core::dat::rom_organisation::game_rename::APPROVAL_LIFETIME
+        }) {
+            self.message = Some(
+                "This preview is out of date. Preview the names again, then rename. Nothing was changed."
+                    .into(),
+            );
+            self.rows.clear();
+            return;
+        }
         let rows = std::mem::take(&mut self.rows);
         let keep_title = self.keep_title;
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -213,6 +225,7 @@ impl RuleState {
             match receiver.try_recv() {
                 Ok(rows) => {
                     self.rows = rows;
+                    self.previewed_at = Some(std::time::Instant::now());
                     self.previewing = None;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -1077,5 +1090,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An Apply on a preview older than the approval lifetime is refused in
+    /// words and changes nothing; a fresh preview applies.
+    #[test]
+    fn an_old_preview_is_refused_at_apply_and_a_fresh_one_applies() {
+        let (f, games) = fixture(&[("", "old_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.start_preview(games.clone());
+        wait(&mut state);
+        state.previewed_at = std::time::Instant::now()
+            .checked_sub(archivefs_core::dat::rom_organisation::game_rename::APPROVAL_LIFETIME)
+            .and_then(|t| t.checked_sub(std::time::Duration::from_secs(60)));
+        state.start_apply();
+        assert!(!state.busy(), "no worker was started");
+        assert!(state.message.as_deref().unwrap().contains("out of date"));
+        assert!(games[0].path.exists());
+        state.start_preview(games);
+        wait(&mut state);
+        state.start_apply();
+        wait(&mut state);
+        assert!(f.root.join("nes").join("old.nes").exists());
     }
 }
