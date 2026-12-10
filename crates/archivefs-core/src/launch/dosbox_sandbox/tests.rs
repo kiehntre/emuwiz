@@ -1033,3 +1033,183 @@ fn the_bind_comes_from_the_resolved_folder_and_grants_are_checked_against_it() {
         "{error:?}"
     );
 }
+
+// --- a linked game folder: the merged view is the one writable bind ----------
+
+#[test]
+fn a_linked_game_binds_the_merged_view_and_never_the_real_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let game = root.join("store/Keen");
+    std::fs::create_dir_all(&game).unwrap();
+    let layer = root.join("data/dos-overlays/k");
+    let overlay = OverlayMount {
+        real: game.clone(),
+        lower: layer.join("lower"),
+        upper: layer.join("upper"),
+        work: layer.join("work"),
+        merged: layer.join("merged"),
+    };
+    let exe = PathBuf::from(stand_in_emulator());
+    let command = command_for(&exe, &game);
+    let text = |arguments: &[OsString]| -> Vec<String> {
+        arguments
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect()
+    };
+
+    // An ordinary (unlinked) game is exactly what it always was: bubblewrap
+    // itself, the real folder as the one writable bind, no step before it.
+    let plain =
+        sandboxed_command(&command, &DosBoxHostAccess::none(), Path::new(BWRAP_PATH)).unwrap();
+    assert_eq!(plain.executable, PathBuf::from(BWRAP_PATH));
+    let plain_arguments = text(&plain.arguments);
+    assert!(!plain_arguments.iter().any(|a| a == "--uid" || a == "-c"));
+    let game_text = game.to_string_lossy().into_owned();
+    assert!(
+        plain_arguments
+            .windows(3)
+            .any(|w| w[0] == "--bind" && w[1] == game_text && w[2] == game_text)
+    );
+
+    // The linked game: the same sandbox behind the mount step.
+    let linked = sandboxed_overlay_command(
+        &command,
+        &DosBoxHostAccess::none(),
+        Path::new(BWRAP_PATH),
+        &overlay,
+    )
+    .unwrap();
+    assert_eq!(linked.executable, PathBuf::from("/usr/bin/env"));
+    let arguments = text(&linked.arguments);
+    let bwrap_at = arguments.iter().position(|a| a == BWRAP_PATH).unwrap();
+    let (step, sandbox) = arguments.split_at(bwrap_at + 1);
+    assert_eq!(step[0], "-i");
+    assert_eq!(step[1], "/usr/bin/unshare");
+    assert_eq!(step[step.len() - 6], "emuwiz-dos-overlay");
+    assert_eq!(step[step.len() - 5], game_text);
+    // The only writable bind is the merged view, at the game folder's path.
+    let merged = overlay.merged.to_string_lossy().into_owned();
+    let binds: Vec<_> = sandbox
+        .windows(3)
+        .filter(|w| w[0] == "--bind")
+        .map(|w| (w[1].clone(), w[2].clone()))
+        .collect();
+    assert_eq!(binds, vec![(merged.clone(), game_text.clone())]);
+    // Apart from that bind's source and the player's own user, the sandbox
+    // is the unlinked one, argument for argument.
+    let mut expected = plain_arguments.clone();
+    let bind_at = expected.iter().position(|a| a == "--bind").unwrap();
+    expected[bind_at + 1] = merged;
+    let without_identity: Vec<String> = {
+        let at = sandbox.iter().position(|a| a == "--uid").unwrap();
+        assert_eq!(sandbox[at + 2], "--gid");
+        let mut rest = sandbox.to_vec();
+        rest.drain(at..at + 4);
+        rest
+    };
+    assert_eq!(without_identity, expected);
+
+    // Bubblewrap's own overlay: bubblewrap itself with no step before it,
+    // the real folder only as the read-only lower layer, the kept changes
+    // above it, shown at the game folder's path. No writable bind at all.
+    let own = sandboxed_overlay_command_by(
+        &command,
+        &DosBoxHostAccess::none(),
+        Path::new(BWRAP_PATH),
+        &overlay,
+        OverlayMechanism::Bubblewrap,
+    )
+    .unwrap();
+    assert_eq!(own.executable, PathBuf::from(BWRAP_PATH));
+    let own_arguments = text(&own.arguments);
+    assert!(!own_arguments.iter().any(|a| a == "--bind" || a == "--uid"));
+    let upper = overlay.upper.to_string_lossy().into_owned();
+    let work = overlay.work.to_string_lossy().into_owned();
+    let layered: Vec<String> = [
+        "--overlay-src",
+        game_text.as_str(),
+        "--overlay",
+        upper.as_str(),
+        work.as_str(),
+        game_text.as_str(),
+    ]
+    .iter()
+    .map(|argument| (*argument).to_owned())
+    .collect();
+    assert!(
+        own_arguments.windows(6).any(|w| w == layered.as_slice()),
+        "{own_arguments:?}"
+    );
+    // Apart from how the game folder is put there, it is the unlinked
+    // sandbox, argument for argument.
+    let mut expected_own = plain_arguments.clone();
+    let bind_at = expected_own.iter().position(|a| a == "--bind").unwrap();
+    expected_own.splice(bind_at..bind_at + 3, layered);
+    assert_eq!(own_arguments, expected_own);
+
+    // EmuWiz's kept copy of the game folder (a computer that cannot layer
+    // changes): the unlinked sandbox with the copy as the one writable bind
+    // at the game folder's path. No step before it; the real folder is not
+    // bound at all.
+    let copy = root.join("data/dos-overlays/k/copy");
+    let on_copy = sandboxed_overlay_command_by(
+        &command,
+        &DosBoxHostAccess::none(),
+        Path::new(BWRAP_PATH),
+        &OverlayMount {
+            merged: copy.clone(),
+            ..overlay.clone()
+        },
+        OverlayMechanism::FolderCopy,
+    )
+    .unwrap();
+    assert_eq!(on_copy.executable, PathBuf::from(BWRAP_PATH));
+    let mut expected_copy = plain_arguments.clone();
+    let bind_at = expected_copy.iter().position(|a| a == "--bind").unwrap();
+    expected_copy[bind_at + 1] = copy.to_string_lossy().into_owned();
+    assert_eq!(text(&on_copy.arguments), expected_copy);
+
+    // A layer made for another folder is refused.
+    let mut other = overlay.clone();
+    other.real = root.join("store/Other");
+    assert!(matches!(
+        sandboxed_overlay_command(
+            &command,
+            &DosBoxHostAccess::none(),
+            Path::new(BWRAP_PATH),
+            &other
+        ),
+        Err(DosBoxSandboxError::InvalidGrant(_))
+    ));
+}
+
+/// The way a linked game's changes are layered is chosen by trying, in this
+/// order; the mount step is not even tried when bubblewrap's own overlay
+/// works, and when neither works the reason is the mount step's.
+#[test]
+fn the_overlay_mechanism_is_the_first_one_that_works_here() {
+    let tried = std::cell::Cell::new(false);
+    assert_eq!(
+        choose_overlay_mechanism(
+            || Ok::<(), &str>(()),
+            || {
+                tried.set(true);
+                Ok(())
+            }
+        ),
+        Ok(OverlayMechanism::Bubblewrap)
+    );
+    assert!(!tried.get());
+    assert_eq!(
+        choose_overlay_mechanism(|| Err("no --overlay-src"), || Ok(())),
+        Ok(OverlayMechanism::Unshare)
+    );
+    assert_eq!(
+        choose_overlay_mechanism(|| Err("no --overlay-src"), || Err("no user namespace")),
+        Err("no user namespace")
+    );
+    assert_eq!(OverlayMechanism::Bubblewrap.word(), "bubblewrap-overlay");
+    assert_eq!(OverlayMechanism::Unshare.word(), "unshare-overlay");
+}

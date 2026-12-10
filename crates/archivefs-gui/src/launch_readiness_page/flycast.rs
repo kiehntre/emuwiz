@@ -104,7 +104,7 @@ impl DirectRequest {
             );
         }
         Ok(Self {
-            file: content_capture(&path)?,
+            file: super::row_link::offered(&path, capture)?,
             path,
             profile_id: profile_id.clone(),
             platform_id: "Dreamcast".into(),
@@ -467,6 +467,15 @@ fn selection_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The offer as a background worker reads it (the row's link answer is
+    /// read, not awaited while drawing).
+    fn direct_offer_for(
+        plan: &LaunchPlan,
+        candidate: &LaunchCandidate,
+    ) -> Option<Result<Request, String>> {
+        crate::storage_gate::waiting(|| super::direct_offer_for(plan, candidate))
+    }
     use archivefs_core::launch::{
         CandidatePreference, FirmwareReadiness, LaunchContentKind, ResolvedIdentity,
         StandaloneProfileInput, build_launch_plan,

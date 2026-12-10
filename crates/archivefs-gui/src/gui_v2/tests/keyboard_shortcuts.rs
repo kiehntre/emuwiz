@@ -458,6 +458,8 @@ fn escape_cancels_a_confirmation_without_going_back() {
 fn settings_lists_the_keyboard_shortcuts() {
     let context = egui::Context::default();
     let mut app = blue(&context);
+    // The shortcuts sit in a collapsed Settings section.
+    app.settings_expand_all = true;
     app.go(Route::Section(Section::Settings));
     idle(&context, &mut app);
     let output = context.run(

@@ -1,0 +1,287 @@
+//! Everyday library actions behind the Home and Library quick buttons:
+//! Rescan Library, Add New Folder, Add Individual Game Files and Manage
+//! Folders. Everything here wraps what already exists (the source list, the
+//! scan engine, the stored scan history and the bounded availability probe);
+//! there is no new scanner. Nothing here moves, copies or changes a game file.
+//!
+//! Slow or remote storage is only ever asked through the bounded probe, so a
+//! stuck mount answers "did not answer in time" and never hangs a worker.
+
+use crate::database::{Database, ScanPersistSummary};
+use crate::source_availability::{Bounded, SourceProber};
+use crate::{Result, SourceFolderConfig};
+use std::path::{Path, PathBuf};
+
+/// What a rescan found, in the words a person uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RescanReport {
+    /// Games seen in the folders this scan read.
+    pub found: i64,
+    /// Games new to the library.
+    pub new: i64,
+    /// Games whose file changed since the last scan.
+    pub changed: i64,
+    /// Games that were missing and are back.
+    pub restored: i64,
+    /// Games no longer there.
+    pub missing: i64,
+    /// Files left out (not games, or no clear system).
+    pub skipped: i64,
+    /// Games in the library with no verified identity yet; `None` when it was
+    /// not counted.
+    pub unidentified: Option<i64>,
+    /// Folders that could not be read this time, with why. Games in them are
+    /// left exactly as they were.
+    pub folders_not_read: Vec<(PathBuf, String)>,
+}
+
+impl RescanReport {
+    pub fn from_summary(summary: &ScanPersistSummary, unidentified: Option<i64>) -> Self {
+        let counts = &summary.counts;
+        Self {
+            found: counts.archives_seen,
+            new: counts.archives_added,
+            // `archives_updated` already includes the restored games; adding it
+            // would count a changed file twice and a restored one as changed.
+            changed: counts.archives_changed,
+            restored: counts.archives_restored,
+            missing: counts.archives_missing,
+            skipped: counts.skipped_unsupported_extension + counts.skipped_ambiguous_platform,
+            unidentified,
+            folders_not_read: summary.folder_errors.clone(),
+        }
+    }
+
+    /// One plain sentence for the result card.
+    pub fn headline(&self) -> String {
+        if !self.folders_not_read.is_empty() {
+            let folders = self.folders_not_read.len();
+            return format!(
+                "Rescan finished, but {folders} {} could not be read. Their games are unchanged.",
+                if folders == 1 { "folder" } else { "folders" }
+            );
+        }
+        match (self.new, self.changed, self.missing) {
+            (0, 0, 0) => format!("Nothing changed. {} games checked.", self.found),
+            (new, changed, missing) => {
+                let mut parts = Vec::new();
+                if new > 0 {
+                    parts.push(format!("{new} new"));
+                }
+                if changed > 0 {
+                    parts.push(format!("{changed} changed"));
+                }
+                if missing > 0 {
+                    parts.push(format!("{missing} missing"));
+                }
+                format!("{} games checked: {}.", self.found, parts.join(", "))
+            }
+        }
+    }
+
+    /// The figures a person asked for, one per line.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("Found: {}", self.found),
+            format!("New: {}", self.new),
+            format!("Changed: {}", self.changed),
+            format!("Missing: {}", self.missing),
+        ];
+        if self.restored > 0 {
+            lines.push(format!("Back again: {}", self.restored));
+        }
+        if let Some(unidentified) = self.unidentified {
+            lines.push(format!("Not yet identified: {unidentified}"));
+        }
+        if self.skipped > 0 {
+            lines.push(format!(
+                "Left out (not a game or no clear system): {}",
+                self.skipped
+            ));
+        }
+        lines
+    }
+}
+
+/// Whether a folder can be reached right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderReach {
+    Available,
+    /// Not there, or its drive is not connected.
+    NotThere,
+    /// The storage did not answer in time (a stuck or sleeping mount).
+    NotAnswering,
+    /// Not asked: earlier questions of this storage have not ended.
+    NotChecked,
+}
+
+impl FolderReach {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Available => "Available",
+            Self::NotThere => "Not connected",
+            Self::NotAnswering => "Not answering",
+            Self::NotChecked => "Not checked",
+        }
+    }
+}
+
+/// One source folder as Manage Folders shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderOverview {
+    pub path: PathBuf,
+    pub enabled: bool,
+    /// Games listed from this folder; `None` before its first scan.
+    pub games: Option<i64>,
+    /// Games from this folder with no clear system or identity yet.
+    pub unidentified: i64,
+    pub reach: FolderReach,
+    /// When it was last scanned (as recorded), `None` if never.
+    pub last_scan_at: Option<String>,
+    /// The last scan could not read it, with why.
+    pub last_scan_problem: Option<String>,
+}
+
+/// Every configured source folder with its game count, whether it can be
+/// reached now, and when it was last scanned. The mount questions use the
+/// bounded probe; the database is opened read-only.
+pub fn manage_folders(
+    sources: &[SourceFolderConfig],
+    database_path: &Path,
+    availability: &SourceProber,
+) -> Result<Vec<FolderOverview>> {
+    let database = Database::open_read_only(database_path).ok();
+    let records = match &database {
+        Some(database) => database.list_source_folders()?,
+        None => Vec::new(),
+    };
+    let mut folders = Vec::with_capacity(sources.len());
+    for source in sources {
+        let record = records.iter().find(|record| record.path == source.path);
+        let games = match (&database, record) {
+            (Some(database), Some(record)) => {
+                Some(database.count_archives_for_source_folder(record.id)?)
+            }
+            _ => None,
+        };
+        let reach = match availability.stat_bounded(&source.path, true) {
+            Bounded::Answered(facts) if facts.is_dir() => FolderReach::Available,
+            Bounded::Answered(_) | Bounded::Absent | Bounded::Unreadable(_) => {
+                FolderReach::NotThere
+            }
+            Bounded::Stalled => FolderReach::NotAnswering,
+            Bounded::BudgetSpent | Bounded::NotStarted => FolderReach::NotChecked,
+        };
+        folders.push(FolderOverview {
+            path: source.path.clone(),
+            enabled: source.enabled,
+            games,
+            unidentified: record.map_or(0, |record| record.unknown_archive_count),
+            reach,
+            last_scan_at: record.and_then(|record| record.last_scan_at.clone()),
+            last_scan_problem: record.and_then(|record| record.last_scan_error.clone()),
+        });
+    }
+    Ok(folders)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(path: &str) -> SourceFolderConfig {
+        SourceFolderConfig {
+            path: PathBuf::from(path),
+            enabled: true,
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn changed_and_restored_games_are_each_counted_once() {
+        let summary = ScanPersistSummary {
+            counts: crate::database::ScanRunCounts {
+                archives_changed: 1,
+                archives_restored: 1,
+                archives_updated: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let report = RescanReport::from_summary(&summary, None);
+        assert_eq!((report.changed, report.restored), (1, 1));
+    }
+
+    #[test]
+    fn a_rescan_is_reported_in_the_figures_the_owner_asked_for() {
+        let report = RescanReport {
+            found: 120,
+            new: 3,
+            changed: 2,
+            missing: 1,
+            unidentified: Some(40),
+            skipped: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            report.headline(),
+            "120 games checked: 3 new, 2 changed, 1 missing."
+        );
+        let lines = report.lines();
+        assert!(lines.contains(&"Found: 120".to_string()));
+        assert!(lines.contains(&"New: 3".to_string()));
+        assert!(lines.contains(&"Changed: 2".to_string()));
+        assert!(lines.contains(&"Missing: 1".to_string()));
+        assert!(lines.contains(&"Not yet identified: 40".to_string()));
+        assert_eq!(
+            RescanReport {
+                found: 7,
+                ..Default::default()
+            }
+            .headline(),
+            "Nothing changed. 7 games checked."
+        );
+    }
+
+    #[test]
+    fn a_folder_that_could_not_be_read_is_said_plainly_and_its_games_are_left_alone() {
+        let report = RescanReport {
+            found: 10,
+            folders_not_read: vec![(PathBuf::from("/mnt/usbdrive/games"), "not mounted".into())],
+            ..Default::default()
+        };
+        assert_eq!(
+            report.headline(),
+            "Rescan finished, but 1 folder could not be read. Their games are unchanged."
+        );
+    }
+
+    #[test]
+    fn manage_folders_shows_count_reach_and_scan_time_without_asking_a_missing_drive_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let games = dir.path().join("games");
+        let gone = dir.path().join("usbdrive");
+        std::fs::create_dir(&games).unwrap();
+        let database_path = dir.path().join("library.sqlite3");
+        {
+            let mut database = Database::open_or_create(&database_path).unwrap();
+            database
+                .register_source_folders(&[games.clone(), gone.clone()])
+                .unwrap();
+        }
+        let folders = manage_folders(
+            &[
+                source(games.to_str().unwrap()),
+                source(gone.to_str().unwrap()),
+            ],
+            &database_path,
+            &SourceProber::live(),
+        )
+        .unwrap();
+        assert_eq!(folders[0].reach, FolderReach::Available);
+        assert_eq!(folders[0].games, Some(0));
+        assert_eq!(folders[1].reach, FolderReach::NotThere);
+        assert_eq!(folders[1].reach.label(), "Not connected");
+        assert_eq!(folders[1].last_scan_at, None);
+    }
+}

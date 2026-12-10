@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::launch::amiberry_command::{
     AmiberryCommand, AmiberryCommandPlan, AmiberryKickstartEvidence, AmiberryLaunchRequest,
-    build_amiberry_command_plan,
+    AmiberryMediaFormat, build_amiberry_command_plan,
 };
 use crate::launch::planning::CanonicalIdentityStatus;
 use crate::launch::process_spawn::{
@@ -149,12 +149,32 @@ pub fn preflight_amiberry_launch(
         AmiberryLaunchPreflightErrorKind::ProfileDrift,
         "Amiberry profile",
     )?;
-    checked_file(
-        &request.selected_content,
-        request.content_identity,
-        AmiberryLaunchPreflightErrorKind::ContentDrift,
-        "selected Amiga media",
-    )?;
+    // Media reached through a library link (the file itself, or a linked
+    // folder above it) is bound to the opened target through the shared link
+    // gate; the profile still names the row path. Only the game media goes
+    // through here: the executable, profile and Kickstart stay strict.
+    match crate::launch::linked_content::linked_file_identity(&request.selected_content) {
+        Some(linked) => {
+            let current = linked.map_err(|detail| {
+                error(
+                    AmiberryLaunchPreflightErrorKind::ContentUnavailable,
+                    format!("selected Amiga media is unavailable: {detail}"),
+                )
+            })?;
+            if current != request.content_identity {
+                return Err(error(
+                    AmiberryLaunchPreflightErrorKind::ContentDrift,
+                    "selected Amiga media changed since authorization",
+                ));
+            }
+        }
+        None => checked_file(
+            &request.selected_content,
+            request.content_identity,
+            AmiberryLaunchPreflightErrorKind::ContentDrift,
+            "selected Amiga media",
+        )?,
+    }
     check_kickstart(&request.kickstart_evidence, current_kickstart)?;
 
     if request.machine_model.trim().is_empty()
@@ -242,6 +262,29 @@ pub fn spawn_amiberry(
     })
 }
 
+/// This route starts Amiberry outside any sandbox with the person's own
+/// profile, which names the media by its library path. Amiberry writes a
+/// game's saves straight into a plain disk image (measured, 8.5.0: an ADF is
+/// written in place, with or without its write-protect option) or hard-disk
+/// file, and a linked original is never written. So only the preservation
+/// format it cannot write (IPF) is started from a link here. A linked ADF is
+/// played through the ADF route (`amiberry_adf`), which hands Amiberry the
+/// game's kept working copy instead.
+fn refuse_linked_writable_media(
+    request: &AmiberryLaunchRequest,
+) -> Result<(), AmiberryLaunchPreflightError> {
+    if request.media_format != AmiberryMediaFormat::Ipf
+        && crate::launch::linked_content::linked_file_identity(&request.selected_content).is_some()
+    {
+        return Err(error(
+            AmiberryLaunchPreflightErrorKind::ContentUnavailable,
+            "this disk is linked into the library, and started this way Amiberry could write \
+             the game's saves into the original, which EmuWiz never allows. Nothing was started",
+        ));
+    }
+    Ok(())
+}
+
 pub fn preflight_and_launch_amiberry(
     request: &AmiberryLaunchRequest,
     identity: &CanonicalIdentityStatus,
@@ -249,6 +292,7 @@ pub fn preflight_and_launch_amiberry(
     current_kickstart: &AmiberryKickstartEvidence,
     current_ipf_backend_available: bool,
 ) -> Result<LaunchedAmiberryProcess, AmiberryLaunchExecutionError> {
+    refuse_linked_writable_media(request)?;
     let command = preflight_amiberry_launch(
         request,
         identity,
@@ -379,6 +423,90 @@ mod tests {
             let _ = process.poll();
         }
         assert!(process.poll().unwrap().status.as_ref().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_library_link_to_the_disk_launches_and_a_broken_one_is_refused() {
+        let mut fixture = Fixture::new();
+        let real = fixture.request.selected_content.clone();
+        let library = fixture.root.join("library");
+        fs::create_dir(&library).unwrap();
+        let before = fs::read(&real).unwrap();
+        // A linked plain disk image is refused: Amiberry could save into it.
+        let writable = library.join("disk one.adf");
+        std::os::unix::fs::symlink(&real, &writable).unwrap();
+        let mut refused = fixture.request.clone();
+        refused.selected_content = writable.clone();
+        refused.content_identity = crate::launch::linked_content::linked_file_identity(&writable)
+            .expect("the row is a link")
+            .expect("the link is usable");
+        let mut machine = fixture.machine.clone();
+        machine.floppy_mounts = vec![writable];
+        let error = refuse_linked_writable_media(&refused).unwrap_err();
+        assert_eq!(
+            error.kind,
+            AmiberryLaunchPreflightErrorKind::ContentUnavailable
+        );
+        assert!(error.detail.contains("write"), "{}", error.detail);
+        assert!(matches!(
+            preflight_and_launch_amiberry(
+                &refused,
+                &fixture.identity,
+                &machine,
+                &fixture.kickstart,
+                false,
+            ),
+            Err(AmiberryLaunchExecutionError::Preflight(_))
+        ));
+        // The same disk that is not linked is not refused by this rule.
+        assert!(refuse_linked_writable_media(&fixture.request).is_ok());
+        assert_eq!(fs::read(&real).unwrap(), before);
+        // A linked IPF (which Amiberry cannot write) is started.
+        let link = library.join("disk one.ipf");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        fixture.request.media_format = AmiberryMediaFormat::Ipf;
+        fixture.request.ipf_backend_available = true;
+        // The profile names the row (link) path, so that is the path
+        // Amiberry opens; the bound identity is the file it leads to.
+        fixture.request.selected_content = link.clone();
+        fixture.request.content_identity =
+            crate::launch::linked_content::linked_file_identity(&link)
+                .expect("the row is a link")
+                .expect("the link is usable");
+        fixture.machine.floppy_mounts = vec![link.clone()];
+        let command = preflight_amiberry_launch(
+            &fixture.request,
+            &fixture.identity,
+            &fixture.machine,
+            &fixture.kickstart,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            command.arguments,
+            vec![
+                OsString::from("--config"),
+                fixture.request.profile.clone().into_os_string()
+            ]
+        );
+        assert_eq!(command.working_directory, Some(library));
+        assert_eq!(fs::read(&real).unwrap(), before);
+        // The link leads nowhere: refused with the cause.
+        fs::remove_file(&real).unwrap();
+        let error = preflight_amiberry_launch(
+            &fixture.request,
+            &fixture.identity,
+            &fixture.machine,
+            &fixture.kickstart,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            AmiberryLaunchPreflightErrorKind::ContentUnavailable
+        );
+        assert!(error.detail.contains("not there"), "{}", error.detail);
     }
 
     #[test]

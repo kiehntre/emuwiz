@@ -351,7 +351,7 @@ fn amiberry_offers(
     let mut requests = Vec::new();
     let mut refusals = Vec::new();
     for profile in discover_amiga_profiles(roots).profiles {
-        if !is_usable_amiberry(&profile) {
+        if !is_usable_amiberry(&profile, roots) {
             continue;
         }
         let (eligible, firmware) = match build(&profile) {
@@ -380,11 +380,16 @@ fn amiberry_offers(
     (profiles, requests, refusals)
 }
 
+/// An existing Amiberry installation with a program: a native executable,
+/// or the installed Flatpak for the Flatpak's own settings folder.
 #[cfg(target_os = "linux")]
-fn is_usable_amiberry(profile: &archivefs_core::patch_manager::AmigaProfile) -> bool {
+fn is_usable_amiberry(
+    profile: &archivefs_core::patch_manager::AmigaProfile,
+    roots: &AmigaProfileDiscoveryRoots,
+) -> bool {
     profile.emulator == AmigaEmulatorKind::Amiberry
         && profile.eligible
-        && !profile.executable_candidates.is_empty()
+        && archivefs_core::launch::amiberry_adf_program_present(profile, roots)
 }
 
 /// Whether "Try anyway" as `system` can offer native Amiberry for this file:
@@ -411,7 +416,7 @@ pub(crate) fn has_route(path: &Path, system: &str) -> bool {
             discover_amiga_profiles(&roots)
                 .profiles
                 .iter()
-                .any(is_usable_amiberry)
+                .any(|profile| is_usable_amiberry(profile, &roots))
         });
         *known = Some((Instant::now(), answer));
         answer

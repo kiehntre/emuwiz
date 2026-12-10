@@ -138,7 +138,9 @@ fn the_setup_page_trail_reads_setup_in_the_blue_view() {
 
 #[test]
 fn home_tiles_show_every_explanation_whole_at_small_window_sizes() {
-    for size in [[1440.0, 900.0], [1280.0, 800.0]] {
+    // Widths of small windows; tall enough that both rows of the roomy tiles
+    // are inside the viewport (a tile below the fold is not painted at all).
+    for size in [[1440.0, 1800.0], [1280.0, 1700.0]] {
         let context = egui::Context::default();
         let mut app = blue_app(&context, Vec::new());
         app.router.current = Route::Home;

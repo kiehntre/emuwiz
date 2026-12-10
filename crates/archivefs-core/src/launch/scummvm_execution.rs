@@ -29,6 +29,11 @@ pub struct ScummVmLaunchRequest {
     pub expected_game_key: String,
     pub expected_executable: PathBuf,
     pub trainer: Option<ScummVmTrainerLaunchBinding>,
+    /// What the row led to when the game was offered (see
+    /// [`crate::launch::linked_content::resolve_launch_content`]). When set,
+    /// a row that leads anywhere else at the click is refused, even if the
+    /// game found there looks the same. `None`: not captured.
+    pub offered_content: Option<crate::launch::linked_content::LaunchContent>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,13 +97,29 @@ impl From<ScummVmLaunchSpawnError> for ScummVmLaunchExecutionError {
 pub fn preflight_scummvm_launch(
     request: &ScummVmLaunchRequest,
 ) -> Result<ScummVmCommand, ScummVmLaunchPreflightError> {
-    let folder = &request.selected_game_folder;
-    if !folder.is_absolute() {
+    if !request.selected_game_folder.is_absolute() {
         return Err(error(
             ScummVmLaunchPreflightErrorKind::ContentPathNotAbsolute,
             "ScummVM game folder must be an absolute path",
         ));
     }
+    // A game folder reached through a library link (the folder itself, or a
+    // linked folder above it) is resolved once through the shared link gate.
+    // Every check below, the detector and ScummVM itself then use the real
+    // folder, exactly as for an unlinked game. ScummVM keeps saves by game
+    // ID in its own save path, so they do not depend on the folder's path.
+    let launch_content = resolve_linked_content(&request.selected_game_folder)?;
+    if request
+        .offered_content
+        .as_ref()
+        .is_some_and(|offered| *offered != launch_content)
+    {
+        return Err(error(
+            ScummVmLaunchPreflightErrorKind::ContentIsSymlink,
+            "the game folder leads somewhere else than when it was offered; check it again",
+        ));
+    }
+    let folder = &launch_content.real;
     let metadata = fs::symlink_metadata(folder).map_err(|io_error| {
         error(
             ScummVmLaunchPreflightErrorKind::ContentNotFound,
@@ -174,12 +195,27 @@ pub fn preflight_scummvm_launch(
             ),
         ));
     }
-    command_plan.command.ok_or_else(|| {
+    let command = command_plan.command.ok_or_else(|| {
         error(
             ScummVmLaunchPreflightErrorKind::CommandMissing,
             "ScummVM command plan produced no command",
         )
-    })
+    })?;
+    // The row must still lead to the folder that was just checked.
+    if resolve_linked_content(&request.selected_game_folder)? != launch_content {
+        return Err(error(
+            ScummVmLaunchPreflightErrorKind::ContentIsSymlink,
+            "the linked game now leads somewhere else; try again",
+        ));
+    }
+    Ok(command)
+}
+
+fn resolve_linked_content(
+    row: &std::path::Path,
+) -> Result<crate::launch::linked_content::LaunchContent, ScummVmLaunchPreflightError> {
+    crate::launch::linked_content::resolve_launch_content(row)
+        .map_err(|detail| error(ScummVmLaunchPreflightErrorKind::ContentIsSymlink, detail))
 }
 
 pub use crate::launch::process_spawn::ProcessExitReport as ScummVmLaunchExitReport;

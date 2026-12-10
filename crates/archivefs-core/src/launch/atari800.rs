@@ -32,7 +32,7 @@ pub const DISPLAY_NAME: &str = "Atari800";
 pub const CLASSIFICATION: super::native_support::NativeAdapterClassification =
     super::native_support::NativeAdapterClassification::VerifiedLaunchable;
 pub const PLATFORM_ID: &str = "Atari 8-bit";
-pub const DISPOSABLE_SESSION_WARNING: &str = "Temporary Atari800 session: disk changes and new saves are discarded. Existing saves are not imported. Persistent-save sessions are not supported.";
+pub const DISPOSABLE_SESSION_WARNING: &str = "Temporary Atari800 session: emulator settings are not kept. The game is played from a working disk EmuWiz keeps for it, so what the game saves onto its disk is there next time; your original disk is never changed.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -424,9 +424,29 @@ impl Atari800Plan {
         current_profile: &Atari800Profile,
         current_media: &Atari800Media,
     ) -> Result<PreparedAtari800, Atari800Error> {
+        self.prepare_keeping_saves_in(manager, current_profile, current_media, None)
+    }
+
+    /// [`Self::prepare`] with the place disk games' kept working copies
+    /// live (tests use a private one).
+    pub fn prepare_keeping_saves_in(
+        &self,
+        manager: &SandboxManager,
+        current_profile: &Atari800Profile,
+        current_media: &Atari800Media,
+        saves: Option<&crate::launch::safe_launch_sandbox::KeptDisks>,
+    ) -> Result<PreparedAtari800, Atari800Error> {
         self.fresh(current_profile, current_media)?;
-        let sandbox = manager.prepare(&self.sandbox)?;
+        let mut sandbox = manager.prepare(&self.sandbox)?;
         self.fresh(current_profile, current_media)?;
+        // A disk is played from the game's kept working copy (owner
+        // instructions 8 and 10, 2026-12-05): what the game saves onto it is
+        // there next time and the library original is never written, linked
+        // or not. The checks above ran on the original's bytes.
+        match saves {
+            Some(store) => sandbox.use_persistent_copies(store, "Atari800")?,
+            None => sandbox.use_persistent_copies(&manager.disk_copies()?, "Atari800")?,
+        }
         let command = self.command(&sandbox)?;
         Ok(PreparedAtari800 {
             plan: self.clone(),

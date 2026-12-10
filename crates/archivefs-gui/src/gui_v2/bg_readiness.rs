@@ -42,7 +42,7 @@ pub(super) const MAX_CANDIDATES: usize = 24;
 /// C64 disks and tapes are checked like any other game), Wii U (Cemu), Atari ST (Hatari), NES (Mesen), PS4 (shadPS4): their
 /// own environment data in the snapshot. Dragon/CoCo cassette is NOT skipped:
 /// its check needs only the file path, so the worker runs it itself.
-const SELECTION_BOUND_PLATFORMS: [(&str, &str); 9] = [
+const SELECTION_BOUND_PLATFORMS: [(&str, &str); 11] = [
     ("Dreamcast", "Flycast GDI context"),
     ("Commodore 64", "VICE context"),
     ("WiiU", "Cemu context and inspection"),
@@ -52,6 +52,8 @@ const SELECTION_BOUND_PLATFORMS: [(&str, &str); 9] = [
     ("NES", "Mesen snapshot"),
     ("BBC Micro", "beebjit snapshot"),
     ("PS4", "shadPS4 snapshot"),
+    ("Switch", "Ryujinx snapshot"),
+    ("Nintendo Switch", "Ryujinx snapshot"),
 ];
 
 pub(super) fn selection_bound_platform(platform: &str, path: &Path) -> bool {

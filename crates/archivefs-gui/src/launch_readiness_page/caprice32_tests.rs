@@ -208,12 +208,19 @@ fn a_verified_cpc_disk_reaches_blue_play_with_every_caveat() {
     );
     assert!(warnings.iter().any(|line| line.contains("cannot verify")));
     assert!(warnings.iter().any(|line| line.contains("discarded")));
-    // cap32 saves into the disk image, which is the private copy.
+    // Measured (4.6.0): cap32 writes a changed disk only from its F1 menu;
+    // the page says so and names the steps (owner instruction 12).
     assert!(
         warnings
             .iter()
-            .any(|line| line.contains("saves into the disk image"))
+            .any(|line| line.contains("does not write a game's saves"))
     );
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("press F1, choose Load/Save, then Save, Drive A"))
+    );
+    assert!(MANUAL_SAVE.contains("press F1, choose Load/Save, then Save, Drive A"));
     // Without a found command the user is told what to type.
     assert!(warnings.iter().any(|line| line.contains("|TAPE then RUN")));
 }

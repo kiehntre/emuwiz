@@ -471,6 +471,7 @@ pub fn preflight_and_launch_with_trainer_profile(
     }
     let process = spawn_scummvm(
         preflight_scummvm_launch(&ScummVmLaunchRequest {
+            offered_content: None,
             selected_game_folder: request.selected_game_folder.clone(),
             expected_game_key: request.expected_game_key.clone(),
             expected_executable: request.expected_executable.clone(),

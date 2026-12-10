@@ -276,25 +276,24 @@ impl ProcScanQuiescence {
             {
                 report.emulator_processes.push(pid);
             }
-            match fs::read_dir(dir.join("fd")) {
-                Ok(fds) => {
-                    for fd in fds {
-                        match fd.and_then(|fd| fs::metadata(fd.path())) {
-                            Ok(metadata)
-                                if card.as_ref().is_some_and(|card| {
-                                    metadata.dev() == card.dev() && metadata.ino() == card.ino()
-                                }) =>
-                            {
-                                report.card_holders.push(pid)
-                            }
-                            Ok(_) => {}
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(_) => descriptors_unreadable = true,
-                        }
-                    }
+            // A descriptor can point into a stalled network or archive mount,
+            // and following it (stat) then never returns. The scan of one
+            // process's descriptors runs on a worker with a time limit; a
+            // process that does not answer in time counts as unreadable
+            // (fails closed), never as not holding the card.
+            match scan_descriptors(
+                dir.join("fd"),
+                card.as_ref().map(|card| (card.dev(), card.ino())),
+                DESCRIPTOR_SCAN_LIMIT,
+            ) {
+                DescriptorScan::Holds => report.card_holders.push(pid),
+                DescriptorScan::Clear => {}
+                DescriptorScan::Gone if !dir.exists() => {}
+                DescriptorScan::Gone | DescriptorScan::Unreadable => descriptors_unreadable = true,
+                DescriptorScan::HoldsButUnreadable => {
+                    report.card_holders.push(pid);
+                    descriptors_unreadable = true;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound && !dir.exists() => {}
-                Err(_) => descriptors_unreadable = true,
             }
             if !dir.exists() {
                 continue;
@@ -391,6 +390,67 @@ impl QuiescenceProvider for ProcScanQuiescence {
 
 /// `path` itself is absent (not even a dangling link) and its folder is a
 /// real directory reached from `/` without following any link.
+/// How long one process's descriptors may take to examine.
+const DESCRIPTOR_SCAN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+enum DescriptorScan {
+    Clear,
+    Holds,
+    HoldsButUnreadable,
+    /// The descriptor folder is not there (the process ended).
+    Gone,
+    Unreadable,
+}
+
+/// Examines `fd_dir` on a worker thread and waits at most `limit`. A worker
+/// stuck in a stalled mount is abandoned; the answer is then `Unreadable`.
+fn scan_descriptors(
+    fd_dir: PathBuf,
+    card: Option<(u64, u64)>,
+    limit: std::time::Duration,
+) -> DescriptorScan {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("proc-fd-scan".into())
+        .spawn(move || {
+            let _ = sender.send(scan_descriptors_now(&fd_dir, card));
+        });
+    if spawned.is_err() {
+        return DescriptorScan::Unreadable;
+    }
+    receiver
+        .recv_timeout(limit)
+        .unwrap_or(DescriptorScan::Unreadable)
+}
+
+fn scan_descriptors_now(fd_dir: &Path, card: Option<(u64, u64)>) -> DescriptorScan {
+    let fds = match fs::read_dir(fd_dir) {
+        Ok(fds) => fds,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return DescriptorScan::Gone,
+        Err(_) => return DescriptorScan::Unreadable,
+    };
+    let (mut holds, mut unreadable) = (false, false);
+    for fd in fds {
+        match fd.and_then(|fd| fs::metadata(fd.path())) {
+            Ok(metadata)
+                if card
+                    .is_some_and(|(dev, ino)| metadata.dev() == dev && metadata.ino() == ino) =>
+            {
+                holds = true
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => unreadable = true,
+        }
+    }
+    match (holds, unreadable) {
+        (true, true) => DescriptorScan::HoldsButUnreadable,
+        (true, false) => DescriptorScan::Holds,
+        (false, true) => DescriptorScan::Unreadable,
+        (false, false) => DescriptorScan::Clear,
+    }
+}
+
 fn missing_in_real_folder(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
         && path.is_absolute()
@@ -568,6 +628,9 @@ const SCRIPT_RUNNERS: &[&str] = &[
 
 const RETROARCH_PROCESS_NAMES: &[&str] = &["retroarch"];
 
+/// The Flatpak id of an emulator that has no Flatpak: no command-line token
+/// and no cgroup line can contain a NUL, so it matches nothing.
+const NO_FLATPAK: &str = "\0no Flatpak of this emulator exists";
 /// The binding name for "RetroArch, as far as it could have a PlayStation
 /// memory card": asked for card changes in place of plain `retroarch`, so a
 /// RetroArch playing something else does not stop them.
@@ -661,6 +724,22 @@ impl EmulatorIdentity {
                     "org.ppsspp.PPSSPP",
                     &["ppsspp"],
                 ),
+                // Computer emulators that write a kept disk in place. Names
+                // as measured on a running instance of each (2026-12-05,
+                // owner instruction on process identity): native packages of
+                // all four, the Flathub build and the official AppImage of
+                // Amiberry, the official AppImage of Atari800. An AppImage's
+                // emulator process is called `AppRun`, which is never listed:
+                // it is recognised by its executable (`…/usr/bin/amiberry`)
+                // and its runtime parent (`Amiberry-<version>-…`).
+                "amiberry" => (&["amiberry"], "com.blitterstudio.amiberry", &["amiberry"]),
+                // No Flatpak of Atari800 or Caprice32 exists (Flathub,
+                // upstream): nothing can match this id.
+                "atari800" => (&["atari800"], NO_FLATPAK, &["atari800"]),
+                "caprice32" => (&["cap32"], NO_FLATPAK, &["cap32"]),
+                // Measured: Ubuntu's `dosbox` 0.74-3. The Flathub id exists
+                // but that build was not installed or measured here.
+                "dosbox" => (&["dosbox"], "com.dosbox.DOSBox", &["dosbox"]),
                 _ => return None,
             };
         Some(Self {
