@@ -6631,9 +6631,15 @@ fn redump_game_disc_rows_show_the_reviewed_typed_supported_systems() {
     assert!(rendered_text_contains(&output, "System: Wii"));
     assert!(rendered_text_contains(&output, "System: Xbox"));
     assert!(rendered_text_contains(&output, "System: Xbox 360"));
+    // Every system is a managed download now, but only the ones proven by a
+    // real download say so: the two states stay distinct.
     assert!(rendered_text_contains(
         &output,
-        "Mapped Redump authority; managed endpoint is unverified"
+        "Managed Redump download; a real download has not been checked for this system yet."
+    ));
+    assert!(rendered_text_contains(
+        &output,
+        "Managed Redump download; a real download was checked and validated for this system."
     ));
     assert!(rendered_text_contains(
         &output,

@@ -420,6 +420,15 @@ impl RedumpGameSystem {
         self.definition().source_key
     }
 
+    /// Whether a real download of this system's datfile through the managed
+    /// updater has been run and its content validated (evidence, not an
+    /// endpoint check). A managed endpoint is still offered for every
+    /// system; this only says which ones have been proven to work.
+    /// 2026-12-10: PSP and Dreamcast, scratch profile, staged and validated.
+    pub fn download_verified(self) -> bool {
+        matches!(self, Self::Psp | Self::Dreamcast)
+    }
+
     pub fn acquisition_mode(self) -> RedumpAcquisitionMode {
         // Every reviewed system has a public per-system datfile on
         // redump.info (`/datfile/<slug>`), checked one by one on 2026-12-10:

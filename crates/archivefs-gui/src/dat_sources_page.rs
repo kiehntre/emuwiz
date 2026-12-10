@@ -11426,14 +11426,17 @@ fn show_managed_dat_source_row(
             || redump_game_from_source_key(&row.source_id.source_key).is_some_and(|system| {
                 system.acquisition_mode() == RedumpAcquisitionMode::RemoteManaged
             });
-        if row.provider == ManagedDatProvider::RedumpGames && !remote_acquisition {
-            ui.label(
-                egui::RichText::new(
-                    "Mapped Redump authority; managed endpoint is unverified. No remote update is offered.",
-                )
-                .color(theme::muted(ui))
-                .small(),
-            );
+        if row.provider == ManagedDatProvider::RedumpGames {
+            let verified = redump_game_from_source_key(&row.source_id.source_key)
+                .is_some_and(|system| system.download_verified());
+            let text = if !remote_acquisition {
+                "Mapped Redump authority; managed endpoint is unverified. No remote update is offered."
+            } else if verified {
+                "Managed Redump download; a real download was checked and validated for this system."
+            } else {
+                "Managed Redump download; a real download has not been checked for this system yet."
+            };
+            ui.label(egui::RichText::new(text).color(theme::muted(ui)).small());
         }
         if !row.configured {
             ui.horizontal(|ui| {
