@@ -61,12 +61,8 @@ impl Default for Form {
 
 /// The systems this window knows how to pick games for: (id as the research tools know it, label, library platform name).
 const SYSTEMS: [(&str, &str, &str); 2] = [
-    ("megadrive", "Mega Drive", "Sega - Mega Drive - Genesis"),
-    (
-        "snes",
-        "Super Nintendo",
-        "Nintendo - Super Nintendo Entertainment System",
-    ),
+    ("megadrive", "Mega Drive", "MegaDrive"),
+    ("snes", "Super Nintendo", "SNES"),
 ];
 
 /// Which research system can take this library game as a plain game file, if any. Archives are never offered: research needs a
@@ -299,12 +295,7 @@ impl App {
         let others = library
             .games
             .iter()
-            .filter(|g| {
-                research_system_of(g).is_none()
-                    && (g.platform == platform
-                        || (system == "megadrive"
-                            && g.platform.to_lowercase().contains("mega drive")))
-            })
+            .filter(|g| research_system_of(g).is_none() && g.platform == platform)
             .count();
         let shown: Vec<_> = mega
             .iter()

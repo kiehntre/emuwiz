@@ -275,8 +275,8 @@ fn library_archive(
     a
 }
 
-const SNES: &str = "Nintendo - Super Nintendo Entertainment System";
-const MD: &str = "Sega - Mega Drive - Genesis";
+const SNES: &str = "SNES";
+const MD: &str = "MegaDrive";
 
 #[test]
 fn a_game_is_matched_to_a_research_system_by_what_it_is() {
