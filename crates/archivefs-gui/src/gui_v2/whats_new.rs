@@ -210,7 +210,7 @@ pub(super) fn grid(ui: &mut egui::Ui, id: &str, cards: &[Card]) -> Option<Route>
             ui.label(
                 RichText::new(format!("Limit: {}", item.limit))
                     .size(page_kit::SMALL)
-                    .color(crate::ui::theme::blue::MUTED_TEXT),
+                    .color(crate::ui::theme::blue::SECONDARY_TEXT),
             );
         }
         ui.add_space(8.0);
