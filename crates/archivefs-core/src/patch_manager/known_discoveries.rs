@@ -16,7 +16,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 /// The most bytes read from a discoveries file.
 pub const KNOWN_DISCOVERIES_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -32,6 +32,92 @@ pub struct KnownDiscoveryNative {
     pub format: String,
     #[serde(default)]
     pub code: String,
+}
+
+/// A text field that may arrive as one string or a list of strings; kept as a
+/// short, size-capped list so one entry can never flood the screen.
+fn text_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let cap = |s: &str| s.chars().take(2000).collect::<String>();
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(s) => vec![cap(&s)],
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(cap))
+            .take(16)
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// A rank as a whole number, whether the file wrote it as 7 or 7.0; anything
+/// else counts as 0.
+fn lenient_rank<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_i64()
+        .or_else(|| value.as_f64().map(|f| f.round() as i64))
+        .unwrap_or(0))
+}
+
+/// An unfinished discovery's permanent card (ROSETTA's `mystery` block). The
+/// `solved_by` and `contributions` fields are placeholders for later: they
+/// are shown only when they have content, and nothing here submits anything.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct KnownMystery {
+    #[serde(default, deserialize_with = "text_list")]
+    pub what_we_know: Vec<String>,
+    #[serde(default, deserialize_with = "text_list")]
+    pub attempted: Vec<String>,
+    #[serde(default, deserialize_with = "text_list")]
+    pub revision: Vec<String>,
+    #[serde(default, deserialize_with = "text_list")]
+    pub next_leads: Vec<String>,
+    #[serde(default, deserialize_with = "text_list")]
+    pub solved_by: Vec<String>,
+    #[serde(default, deserialize_with = "text_list")]
+    pub contributions: Vec<String>,
+}
+
+/// Where an entry comes from: our own finding, or a public reference kept as
+/// a link only.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct KnownProvenance {
+    #[serde(default)]
+    pub class: String,
+    #[serde(default, deserialize_with = "text_list")]
+    pub reuse: Vec<String>,
+}
+
+/// What a person is looking at in the Museum. Exactly one per entry; the
+/// first that applies wins, so a limit is never hidden behind "playable".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MuseumKind {
+    /// Verified, with a launch recipe, and nothing known to stop it working.
+    Playable,
+    /// Findings, notes and published codes to read.
+    Documented,
+    /// An unfinished discovery with its own card.
+    Mystery,
+    /// A known emulator compatibility limit: Explore is not offered.
+    Limited,
+}
+
+impl MuseumKind {
+    pub const ALL: [Self; 4] = [
+        Self::Playable,
+        Self::Documented,
+        Self::Mystery,
+        Self::Limited,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Playable => "Playable",
+            Self::Documented => "Documented",
+            Self::Mystery => "Unsolved mysteries",
+            Self::Limited => "Emulator limits",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -74,6 +160,135 @@ pub struct KnownDiscovery {
     pub identity_note: String,
     #[serde(default)]
     pub limitations: String,
+    /// Bare screenshot file names kept beside the list (see
+    /// [`KnownDiscovery::evidence_files`]).
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// "retroarch", "headless" or "none": where loading it was verified.
+    #[serde(default)]
+    pub loading: String,
+    /// "verified", "partly", "not_reproduced" or "untested": playable exploration.
+    #[serde(default)]
+    pub exploration: String,
+    /// Structured instructions for the research launcher, validated before use.
+    #[serde(default)]
+    pub launch: Option<KnownLaunch>,
+    /// Why this cannot be explored in the emulator yet (e.g. a black screen).
+    #[serde(default)]
+    pub compat_issue: String,
+    /// Higher = developer menus, test rooms and hidden content above ordinary cheats.
+    #[serde(default, deserialize_with = "lenient_rank")]
+    pub rank: i64,
+    #[serde(default)]
+    pub mystery: Option<KnownMystery>,
+    #[serde(default)]
+    pub provenance: Option<KnownProvenance>,
+}
+
+/// Structured, data-only launch instructions. Never a script: every field is
+/// checked by [`KnownLaunch::validate`] before anything uses it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct KnownLaunch {
+    #[serde(default)]
+    pub core: String,
+    #[serde(default)]
+    pub core_version: String,
+    #[serde(default)]
+    pub core_options: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub rom_sha1: String,
+    /// The complete SHA-256 of the exact core file it was verified with.
+    #[serde(default)]
+    pub core_sha256: String,
+    #[serde(default)]
+    pub verified_with: String,
+    /// Fixed controller bindings (single-key objects), checked at launch.
+    #[serde(default)]
+    pub input_bindings: Vec<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    /// Ids of other entries (cheats) the exploration needs.
+    #[serde(default)]
+    pub needs: Vec<String>,
+}
+
+/// Why a launch block was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchRefusal {
+    CoreName,
+    OptionKey(String),
+    OptionValue(String),
+    TooManyOptions,
+    RomHash,
+    TooMuchText,
+}
+
+const MAX_LAUNCH_OPTIONS: usize = 16;
+const MAX_LAUNCH_TEXT: usize = 400;
+
+impl KnownLaunch {
+    /// A core name is `name_libretro` in lowercase letters, digits and `_`;
+    /// option keys and values are short plain words (no spaces, quotes,
+    /// `=`, `/` or control characters); the ROM hash is a complete SHA-1.
+    pub fn validate(&self) -> Result<(), LaunchRefusal> {
+        let plain = |s: &str, extra: &str| {
+            !s.is_empty()
+                && s.len() <= 48
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+        };
+        if !(self.core.ends_with("_libretro") && plain(&self.core, "_")) {
+            return Err(LaunchRefusal::CoreName);
+        }
+        if self.core_options.len() > MAX_LAUNCH_OPTIONS {
+            return Err(LaunchRefusal::TooManyOptions);
+        }
+        for (key, value) in &self.core_options {
+            if !plain(key, "_-") {
+                return Err(LaunchRefusal::OptionKey(key.clone()));
+            }
+            if !plain(value, "_-.") {
+                return Err(LaunchRefusal::OptionValue(value.clone()));
+            }
+        }
+        let sha = self.rom_sha1.trim();
+        if !(sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(LaunchRefusal::RomHash);
+        }
+        if self
+            .steps
+            .iter()
+            .chain(&self.needs)
+            .any(|s| s.len() > MAX_LAUNCH_TEXT || s.chars().any(char::is_control))
+            || self.steps.len() > 32
+            || self.needs.len() > 16
+        {
+            return Err(LaunchRefusal::TooMuchText);
+        }
+        Ok(())
+    }
+
+    /// Whether the verification ran in real RetroArch, from the stated tool.
+    pub fn verified_in_retroarch(&self) -> bool {
+        self.verified_with.trim_start().starts_with("RetroArch")
+    }
+}
+
+/// Where loading a discovery was verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadingLevel {
+    RetroArch,
+    Headless,
+    NotStated,
+}
+
+/// How far playable exploration is verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplorationLevel {
+    Verified,
+    Partly,
+    NotReproduced,
+    Untested,
 }
 
 /// How an entry's revision relates to the user's game file. Only `Exact`
@@ -152,6 +367,84 @@ impl KnownDiscovery {
             }
             _ => Fit::Unchecked,
         }
+    }
+
+    /// Screenshot names that are safe to join to the evidence folder: bare
+    /// file names ending png/jpg/jpeg, no directories, no `..`, no control
+    /// characters.
+    pub fn evidence_files(&self) -> Vec<&str> {
+        self.evidence
+            .iter()
+            .map(String::as_str)
+            .filter(|name| {
+                let lower = name.to_ascii_lowercase();
+                !name.is_empty()
+                    && name.len() <= 120
+                    && !name.contains(['/', '\\'])
+                    && !name.starts_with('.')
+                    && !name.chars().any(char::is_control)
+                    && [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e))
+            })
+            .take(24)
+            .collect()
+    }
+
+    /// The Museum group this entry belongs to.
+    pub fn kind(&self) -> MuseumKind {
+        if !self.compat_issue.trim().is_empty() {
+            MuseumKind::Limited
+        } else if self.mystery.is_some() {
+            MuseumKind::Mystery
+        } else if self.launch.is_some() && self.tier() == Some(Tier::Verified) {
+            MuseumKind::Playable
+        } else {
+            MuseumKind::Documented
+        }
+    }
+
+    /// The compatibility limit, when Explore must not be offered.
+    pub fn compat_limit(&self) -> Option<&str> {
+        Some(self.compat_issue.trim()).filter(|s| !s.is_empty())
+    }
+
+    pub fn loading_level(&self) -> LoadingLevel {
+        match self.loading.as_str() {
+            "retroarch" => LoadingLevel::RetroArch,
+            "headless" => LoadingLevel::Headless,
+            _ if self
+                .launch
+                .as_ref()
+                .is_some_and(KnownLaunch::verified_in_retroarch) =>
+            {
+                LoadingLevel::RetroArch
+            }
+            _ if self.status.starts_with("verified_in_") => LoadingLevel::Headless,
+            _ => LoadingLevel::NotStated,
+        }
+    }
+
+    pub fn exploration_level(&self) -> ExplorationLevel {
+        match self.exploration.as_str() {
+            "verified" => ExplorationLevel::Verified,
+            "partly" => ExplorationLevel::Partly,
+            "not_reproduced" => ExplorationLevel::NotReproduced,
+            _ => ExplorationLevel::Untested,
+        }
+    }
+
+    /// An N64 header name is 20 characters, so a name this short that begins
+    /// the wanted title (at least 12 letters) is a possible, unverified
+    /// match for it, never a confirmed one.
+    fn truncated_name_of(&self, wanted: &str) -> bool {
+        let own = normalise(&self.game);
+        own.len() >= 12 && own.len() <= 20 && own != wanted && wanted.starts_with(&own)
+    }
+
+    /// True when this entry's name is only a truncated start of `title`
+    /// (an N64 header name): a possible match, never a confirmed one.
+    pub fn is_truncated_name_match(&self, title: &str) -> bool {
+        let wanted = normalise(title);
+        !self.names(&wanted) && self.truncated_name_of(&wanted)
     }
 
     /// Whether this entry names `title` (its game or its full file name).
@@ -276,10 +569,32 @@ impl KnownDiscoveries {
     /// Entries whose game, title, system or category contains every word of
     /// `query` (any order, any case). An empty query lists the first `limit`.
     pub fn search(&self, query: &str, limit: usize) -> Vec<&KnownDiscovery> {
+        self.browse(query, None, limit)
+    }
+
+    /// How many entries fall in each Museum group.
+    pub fn kind_counts(&self) -> [usize; 4] {
+        let mut counts = [0; 4];
+        for entry in &self.entries {
+            if let Some(i) = MuseumKind::ALL.iter().position(|k| *k == entry.kind()) {
+                counts[i] += 1;
+            }
+        }
+        counts
+    }
+
+    /// Entries matching every word of `query`, only those of `kind` when given.
+    pub fn browse(
+        &self,
+        query: &str,
+        kind: Option<MuseumKind>,
+        limit: usize,
+    ) -> Vec<&KnownDiscovery> {
         let words: Vec<String> = query.split_whitespace().map(normalise).collect();
         let mut found: Vec<&KnownDiscovery> = self
             .entries
             .iter()
+            .filter(|entry| kind.is_none_or(|k| entry.kind() == k))
             .filter(|entry| {
                 let hay = normalise(&format!(
                     "{} {} {} {} {} {} {}",
@@ -296,31 +611,41 @@ impl KnownDiscoveries {
                     .all(|word| word.is_empty() || hay.contains(word))
             })
             .collect();
-        found.sort_by_key(|entry| entry.tier());
+        found.sort_by_key(|entry| (entry.tier(), std::cmp::Reverse(entry.rank)));
         found.truncate(limit);
         found
     }
 
-    /// Entries for one library game: the same system and the same whole game
-    /// name once case, spacing and punctuation are ignored. The region and
-    /// revision are part of the name, so another region never matches.
-    pub fn for_game(&self, platform: &str, title: &str) -> Vec<&KnownDiscovery> {
+    /// Entries for one library game. An entry is included when its system is
+    /// the game's and either its whole normalised name is the game's, or (N64
+    /// header names) it is a truncated start of the game's name, or its
+    /// complete SHA-1 is the file's, whatever the name. Best fit and tier
+    /// first. Whether an entry is actually *compatible* is [`Fit`], not this.
+    pub fn for_game(
+        &self,
+        platform: &str,
+        title: &str,
+        file_sha1: Option<&str>,
+    ) -> Vec<&KnownDiscovery> {
         let Some(platform) = crate::canonical_platform_for_alias(platform) else {
             return Vec::new();
         };
         let wanted = normalise(title);
-        if wanted.is_empty() {
-            return Vec::new();
-        }
+        // Only N64 names are cut to a 20-character header; elsewhere a short
+        // name that begins another title is a different game.
+        let truncating = crate::canonical_platform_for_alias("Nintendo 64") == Some(platform);
         let mut found: Vec<&KnownDiscovery> = self
             .entries
             .iter()
             .filter(|entry| {
-                entry.names(&wanted)
-                    && crate::canonical_platform_for_alias(&entry.system) == Some(platform)
+                crate::canonical_platform_for_alias(&entry.system) == Some(platform)
+                    && (entry.fit(file_sha1) == Fit::Exact
+                        || (!wanted.is_empty()
+                            && (entry.names(&wanted)
+                                || (truncating && entry.truncated_name_of(&wanted)))))
             })
             .collect();
-        found.sort_by_key(|entry| entry.tier());
+        found.sort_by_key(|entry| (entry.fit(file_sha1), entry.tier()));
         found
     }
 }
@@ -367,15 +692,21 @@ mod tests {
     #[test]
     fn a_game_gets_entries_only_for_its_exact_name_and_system() {
         let list = list();
-        let found = list.for_game("Mega Drive", "ristar (usa, europe)");
+        let found = list.for_game("Mega Drive", "ristar (usa, europe)", None);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "a");
         // Another region, a prefix, another system, or no system: nothing.
-        assert!(list.for_game("Mega Drive", "Ristar").is_empty());
-        assert!(list.for_game("Mega Drive", "Ristar (Europe)").is_empty());
-        assert!(list.for_game("SNES", "Ristar (USA, Europe)").is_empty());
+        assert!(list.for_game("Mega Drive", "Ristar", None).is_empty());
         assert!(
-            list.for_game("not a system", "Ristar (USA, Europe)")
+            list.for_game("Mega Drive", "Ristar (Europe)", None)
+                .is_empty()
+        );
+        assert!(
+            list.for_game("SNES", "Ristar (USA, Europe)", None)
+                .is_empty()
+        );
+        assert!(
+            list.for_game("not a system", "Ristar (USA, Europe)", None)
                 .is_empty()
         );
     }
@@ -396,7 +727,7 @@ mod tests {
         assert_eq!(list.len(), 4);
         assert_eq!(list.skipped, 1);
         let tiers: Vec<_> = list
-            .for_game("Mega Drive", "Addams Family, The (USA) (Beta)")
+            .for_game("Mega Drive", "Addams Family, The (USA) (Beta)", None)
             .iter()
             .map(|entry| entry.tier().unwrap())
             .collect();
@@ -450,6 +781,156 @@ mod tests {
         assert_eq!(entry("").fit(Some(file)), Fit::Unchecked);
         assert_eq!(entry(&lower).fit(None), Fit::Unchecked);
         assert_eq!(entry(&lower).fit(Some("34deb427")), Fit::Unchecked);
+    }
+
+    #[test]
+    fn a_complete_hash_finds_an_entry_under_any_name_and_n64_names_may_be_truncated() {
+        let sha = "3837f44cda784b466c9a2d99df70d77c322b97a0";
+        let list = parse_known_discoveries(
+            format!(
+                r#"{{"version":2,"entries":[
+              {{"id":"a","system":"Nintendo - Nintendo 64","game":"Paper Mario (USA)","tier":"verified","sha1":"{sha}","title":"Map"}},
+              {{"id":"b","system":"Nintendo - Nintendo 64","game":"AERO FIGHTERS ASSAUL","tier":"research_note","title":"Stage select"}},
+              {{"id":"c","system":"Sega - Mega Drive - Genesis","game":"Sonic The Hedgehog","tier":"lead","title":"x"}}
+            ]}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        // Same ROM under another library name: found by its complete SHA-1.
+        let by_hash = list.for_game("Nintendo 64", "Super Paper Renamed", Some(sha));
+        assert_eq!(by_hash.len(), 1);
+        assert_eq!(by_hash[0].fit(Some(sha)), Fit::Exact);
+        // Without the hash that name finds nothing.
+        assert!(
+            list.for_game("Nintendo 64", "Super Paper Renamed", None)
+                .is_empty()
+        );
+        // A truncated N64 header name is a possible match for the full title,
+        // but not for a different title that merely shares some letters.
+        assert!(
+            list.for_game("Nintendo 64", "Aero Fighters Rematch (USA)", None)
+                .is_empty()
+        );
+        assert_eq!(
+            list.for_game("Nintendo 64", "AERO FIGHTERS ASSAULT (USA)", None)
+                .len(),
+            1
+        );
+        // The same shortcut is never used for another system.
+        assert!(
+            list.for_game("Mega Drive", "Sonic The Hedgehog 2 (World)", None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn entries_fall_in_exactly_one_museum_group_and_a_limit_is_never_hidden() {
+        let list = parse_known_discoveries(
+            br#"{"version":2,"entries":[
+              {"id":"a","system":"s","game":"g","tier":"verified","title":"play","launch":{"core":"c_libretro"}},
+              {"id":"b","system":"s","game":"g","tier":"research_note","title":"doc"},
+              {"id":"c","system":"s","game":"g","tier":"lead","title":"mys","mystery":{"what_we_know":"x","next_leads":["a","b"],"solved_by":null,"contributions":[]}},
+              {"id":"d","system":"s","game":"g","tier":"verified","title":"lim","launch":{"core":"c_libretro"},"compat_issue":"black screen","mystery":{"what_we_know":"x"}},
+              {"id":"e","system":"s","game":"g","tier":"verified","title":"partly","status":"verified_in_emulator_partly","mystery":{"what_we_know":["a"]}}
+            ]}"#,
+        )
+        .unwrap();
+        let kind = |id: &str| {
+            list.search(id, 9)
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.kind())
+        };
+        assert_eq!(list.len(), 5);
+        let by = |k| {
+            list.browse("", Some(k), 9)
+                .iter()
+                .map(|e| e.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(by(MuseumKind::Playable), ["a"]);
+        assert_eq!(by(MuseumKind::Documented), ["b"]);
+        assert_eq!(by(MuseumKind::Mystery).len(), 2);
+        assert_eq!(by(MuseumKind::Limited), ["d"]);
+        assert_eq!(list.kind_counts(), [1, 1, 2, 1]);
+        let _ = kind;
+        // A mystery keeps its own tier: the card never upgrades verification.
+        let c = list.browse("mys", None, 9)[0];
+        assert_eq!(c.tier(), Some(Tier::Lead));
+        let m = c.mystery.as_ref().unwrap();
+        assert_eq!(m.what_we_know, ["x"]);
+        assert_eq!(m.next_leads, ["a", "b"]);
+        assert!(m.solved_by.is_empty() && m.contributions.is_empty());
+        assert_eq!(
+            list.browse("lim", None, 9)[0].compat_limit(),
+            Some("black screen")
+        );
+    }
+
+    #[test]
+    fn launch_blocks_are_data_only_and_refuse_anything_else() {
+        let good = |f: &dyn Fn(&mut KnownLaunch)| {
+            let mut launch = KnownLaunch {
+                core: "parallel_n64_libretro".into(),
+                core_version: "2.0-rc2".into(),
+                core_options: [("parallel-n64-rspplugin".to_string(), "cxd4".to_string())].into(),
+                rom_sha1: "3837f44cda784b466c9a2d99df70d77c322b97a0".into(),
+                core_sha256: String::new(),
+                input_bindings: vec![],
+                verified_with: "RetroArch 1.22.2".into(),
+                steps: vec!["Hold L+R".into()],
+                needs: vec!["abc".into()],
+            };
+            f(&mut launch);
+            launch.validate()
+        };
+        assert_eq!(good(&|_| {}), Ok(()));
+        assert_eq!(
+            good(&|l| l.core = "../evil.so".into()),
+            Err(LaunchRefusal::CoreName)
+        );
+        assert_eq!(
+            good(&|l| l.core = "fuse".into()),
+            Err(LaunchRefusal::CoreName)
+        );
+        assert!(matches!(
+            good(&|l| {
+                l.core_options.insert("a b".into(), "x".into());
+            }),
+            Err(LaunchRefusal::OptionKey(_))
+        ));
+        assert!(matches!(
+            good(&|l| {
+                l.core_options.insert("k".into(), "x;rm -rf /".into());
+            }),
+            Err(LaunchRefusal::OptionValue(_))
+        ));
+        assert_eq!(
+            good(&|l| l.rom_sha1 = "3837f44c".into()),
+            Err(LaunchRefusal::RomHash)
+        );
+        assert_eq!(
+            good(&|l| l.steps = vec!["a\nb".into()]),
+            Err(LaunchRefusal::TooMuchText)
+        );
+    }
+
+    #[test]
+    fn evidence_names_are_bare_images_and_levels_are_read_apart() {
+        let entry: KnownDiscovery = serde_json::from_str(
+            r#"{"id":"x","system":"s","game":"g","status":"verified_in_emulator",
+                "evidence":["a.png","../b.png","c/d.png","e.txt",".hidden.png","f.JPG"],
+                "exploration":"partly"}"#,
+        )
+        .unwrap();
+        assert_eq!(entry.evidence_files(), ["a.png", "f.JPG"]);
+        assert_eq!(entry.loading_level(), LoadingLevel::Headless);
+        assert_eq!(entry.exploration_level(), ExplorationLevel::Partly);
+        let none: KnownDiscovery =
+            serde_json::from_str(r#"{"id":"y","system":"s","game":"g"}"#).unwrap();
+        assert_eq!(none.loading_level(), LoadingLevel::NotStated);
+        assert_eq!(none.exploration_level(), ExplorationLevel::Untested);
     }
 
     #[test]
