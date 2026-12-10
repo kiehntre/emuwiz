@@ -133,6 +133,19 @@ jobs:
           label=$(bwrap --ro-bind / / --proc /proc --unshare-all cat /proc/self/attr/current)
           echo "inside bwrap: $label"
           case "$label" in 'bwrap//&unpriv_bwrap'*) ;; *) echo "::error::bwrap's children are not confined by unpriv_bwrap"; exit 1 ;; esac
+      - name: Probe mGBA-style bwrap launch under the profile (diagnostic, never fails the job)
+        continue-on-error: true
+        run: |
+          printf '#!/bin/sh\nexit 0\n' > "$RUNNER_TEMP/probe.sh"; chmod 755 "$RUNNER_TEMP/probe.sh"
+          for mode in plain bind-root bind-root-data; do
+            case $mode in
+              plain) set -- bwrap --ro-bind / / --proc /proc -- "$RUNNER_TEMP/probe.sh" ;;
+              bind-root) set -- bwrap --bind / / --dev-bind /dev /dev --proc /proc -- "$RUNNER_TEMP/probe.sh" ;;
+              bind-root-data) set -- bwrap --bind / / --dev-bind /dev /dev --proc /proc --perms 0755 --ro-bind-data 9 "$RUNNER_TEMP/probe.sh" -- "$RUNNER_TEMP/probe.sh" ;;
+            esac
+            "$@" 9<"$RUNNER_TEMP/probe.sh"; echo "probe $mode rc=$?"
+          done
+          sudo dmesg | grep -i 'apparmor="DENIED"' | tail -15 || true
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97.1"
