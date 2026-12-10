@@ -535,14 +535,18 @@ rules; efficiency never overrides those guarantees.
       artifact downloads; a guard hook denies them. This applies equally to subagents.
     - When CI passes, complete an already-authorised merge only after verifying the
       exact head SHA, the required checks and the merge state on GitHub.
-    - `main` requires branches to be up to date before merging (ruleset "Protect main
-      branch", `strict_required_status_checks_policy`, enabled 2026-11-28 by owner
-      decision): "CI gate" must pass on a head that already contains the current
-      `main`. When another PR merges first, update the next PR against `main`
-      (rebase or merge `main` in), wait for its required checks on the new head, and
-      only then merge it pinned. Passing checks on an older base, or disjoint file
-      lists, are not enough: two PRs can conflict without sharing a file. No merge
-      queue is used.
+    - Branch freshness is NOT required (owner 2026-12-10): `strict_required_status_checks_policy`
+      on the "Protect main" ruleset is false. Do not update, rebase or re-validate a branch
+      solely because another PR merged first; a PR whose required checks (CI gate and the
+      CodeQL checks) passed on its own head merges. Never restore strict freshness
+      automatically. Agents may enable the pinned auto-merge
+      (`gh pr merge <N> -R kiehntre/emuwiz --auto --merge --match-head-commit <full head SHA>`)
+      on their own PRs without asking the owner when required checks and reviews pass, the
+      base is protected `main` and no explicit owner HOLD exists. If an integration
+      regression reaches `main`, investigate and promptly fix or revert the offending
+      change. `main` keeps being fully validated, and an exact commit that failed validation
+      is never installed. Merge queue activation, repository transfer and removal of
+      required CodeQL checks need separate owner approval.
     - When CI fails, report the actual failure (failing job and log excerpt) instead
       of checking again.
     Never claim green CI early or merge without approval; all security, preservation,
