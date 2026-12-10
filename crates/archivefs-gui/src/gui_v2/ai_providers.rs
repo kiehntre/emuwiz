@@ -356,6 +356,22 @@ pub(super) fn show(ui: &mut egui::Ui, r: &mut Rosetta) {
     r.form = form;
 }
 
+/// Offers the helper that ships with this EmuWiz when the collection's own copy is missing or out of date. Writes only on click.
+pub(super) fn helper_update_row(ui: &mut egui::Ui, r: &mut super::rosetta_hub::Rosetta) {
+    if !r.can_update_helper() {
+        return;
+    }
+    wrapped(
+        ui,
+        "This EmuWiz includes the current research helper. Updating writes three files into your ROSETTA tools folder (the old ones are kept as .previous) and touches nothing else.".to_string(),
+        kit::SMALL,
+    );
+    if kit::secondary_button(ui, "Update research tools").clicked() {
+        let ctx = ui.ctx().clone();
+        r.update_helper(&ctx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,21 +401,5 @@ mod tests {
         assert_eq!(f.profile(Some(&saved)).tools_ok, Some(true));
         f.model = "m2".into();
         assert_eq!(f.profile(Some(&saved)).tools_ok, None);
-    }
-}
-
-/// Offers the helper that ships with this EmuWiz when the collection's own copy is missing or out of date. Writes only on click.
-pub(super) fn helper_update_row(ui: &mut egui::Ui, r: &mut super::rosetta_hub::Rosetta) {
-    if !r.can_update_helper() {
-        return;
-    }
-    wrapped(
-        ui,
-        "This EmuWiz includes the current research helper. Updating writes three files into your ROSETTA tools folder (the old ones are kept as .previous) and touches nothing else.".to_string(),
-        kit::SMALL,
-    );
-    if kit::secondary_button(ui, "Update research tools").clicked() {
-        let ctx = ui.ctx().clone();
-        r.update_helper(&ctx);
     }
 }
