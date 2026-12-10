@@ -187,7 +187,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuidanceState, context: Guidan
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                super::character::face(ui, selected.mascot, FACE_SIZE, colour);
+                super::character::face(ui, selected.mascot, super::character::Size::Slot, colour);
                 ui.vertical(|ui| {
                     ui.strong(format!("Mr Wizzy · {}", selected.category.label()));
                     ui.add(egui::Label::new(&selected.message).wrap());
@@ -221,9 +221,6 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuidanceState, context: Guidan
         state.dismissed.insert(selected.key);
     }
 }
-
-/// Side of Mr Wizzy's face in the slot.
-const FACE_SIZE: f32 = 56.0;
 
 /// Page-authored explanation using the same approved Blue Mr Wizzy presentation.
 /// The owning workflow supplies its own explicit-choice context, never an authority claim.

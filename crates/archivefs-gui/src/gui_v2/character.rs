@@ -4,12 +4,19 @@
 //! looks like. The art is replaceable without touching any page:
 //!
 //! 1. A picture the person (or a developer) drops into
-//!    `<EmuWiz config folder>/mr-wizzy/art/` is used at once on the next start:
+//!    `<EmuWiz config folder>/mr-wizzy/art/` is used on the next start:
 //!    `neutral.png`, `helpful.png`, `thinking.png`, `warning.png`, `concerned.png`,
-//!    `success.png`, and `default.png` for any mood without its own file.
+//!    `success.png`, and `default.png` for any mood without its own file. An
+//!    optional `manifest.json` in the same folder renames the files and sets
+//!    where the picture sits in its square:
+//!    `{"states": {"helpful": "wizzy-smile.webp"}, "default": "wizzy.png", "anchor": [0.5, 0.6]}`.
 //! 2. Finished art that ships with EmuWiz is listed in `bundled` (one
 //!    `include_bytes!` line per picture).
-//! 3. Until then a small painted placeholder is drawn.
+//! 3. Until then a small painted placeholder is drawn. Every face carries a
+//!    plain-words description of the mood (hover text and screen readers), so
+//!    the meaning never depends on the picture.
+//!
+//! Sizes are defined once, in [`Size`].
 //!
 //! Pictures are square-ish PNG/JPEG/WebP; they are scaled to the slot and never
 //! stretched out of shape.
@@ -18,6 +25,58 @@ use super::guidance::MascotState;
 use eframe::egui;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// Where Mr Wizzy is drawn. Every screen picks one; none picks its own number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Size {
+    /// The quiet slot under a page header.
+    Slot,
+    /// The head of the drawer and of the Mr Wizzy page.
+    Header,
+    /// A large portrait on the Mr Wizzy home.
+    Portrait,
+}
+
+impl Size {
+    pub(super) fn points(self) -> f32 {
+        match self {
+            Self::Slot => 56.0,
+            Self::Header => 80.0,
+            Self::Portrait => 176.0,
+        }
+    }
+}
+
+/// What the face looks like in words, for hover text and screen readers.
+pub(super) fn describe(mood: MascotState) -> &'static str {
+    match mood {
+        MascotState::Neutral => "Mr Wizzy, calm",
+        MascotState::Helpful => "Mr Wizzy, smiling and ready to help",
+        MascotState::Thinking => "Mr Wizzy, thinking it over",
+        MascotState::Warning => "Mr Wizzy, with a careful look",
+        MascotState::Concerned => "Mr Wizzy, concerned but calm",
+        MascotState::Success => "Mr Wizzy, pleased",
+    }
+}
+
+/// `manifest.json` in the art folder: every field is optional.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct Manifest {
+    /// File name per mood stem (`neutral`, `helpful`, ...).
+    states: HashMap<String, String>,
+    /// File used for a mood without its own entry or file.
+    default: Option<String>,
+    /// Where the picture sits in its square, 0..1 from the top-left
+    /// (0.5, 0.5 centres it).
+    anchor: Option<[f32; 2]>,
+}
+
+/// A picture with where it sits.
+pub(super) struct Art {
+    pub(super) image: egui::ColorImage,
+    pub(super) anchor: [f32; 2],
+}
 
 /// The folder inside the EmuWiz config folder that holds replacement art.
 const ART_FOLDER: [&str; 2] = ["mr-wizzy", "art"];
@@ -50,18 +109,42 @@ pub(super) fn art_dir_in(config: &Path) -> PathBuf {
         .fold(config.to_path_buf(), |dir, part| dir.join(part))
 }
 
-/// A picture for `mood` from `dir`: its own file, else `default`.
-pub(super) fn load_art_from(dir: &Path, mood: MascotState) -> Option<egui::ColorImage> {
-    for stem in [art_stem(mood), DEFAULT_STEM] {
-        for extension in EXTENSIONS {
-            let path = dir.join(format!("{stem}.{extension}"));
-            // A missing file is the normal case; a damaged one falls through
-            // to the next choice instead of breaking the page.
-            if let Ok(bytes) = std::fs::read(&path)
-                && let Some(image) = decode(&bytes)
-            {
-                return Some(image);
-            }
+/// A picture for `mood` from `dir`: its manifest entry or own file, else
+/// the default.
+pub(super) fn load_art_from(dir: &Path, mood: MascotState) -> Option<Art> {
+    let manifest: Manifest = std::fs::read(dir.join("manifest.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let anchor = manifest
+        .anchor
+        .map(|[x, y]| [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)])
+        .unwrap_or([0.5, 0.5]);
+    let mut names: Vec<String> = Vec::new();
+    for (stem, listed) in [
+        (art_stem(mood), manifest.states.get(art_stem(mood))),
+        (DEFAULT_STEM, manifest.default.as_ref()),
+    ] {
+        if let Some(name) = listed {
+            names.push(name.clone());
+        }
+        names.extend(
+            EXTENSIONS
+                .iter()
+                .map(|extension| format!("{stem}.{extension}")),
+        );
+    }
+    for name in names {
+        // A file name from the manifest must stay inside the art folder.
+        if name.contains('/') || name.contains('\\') || name.starts_with('.') {
+            continue;
+        }
+        // A missing file is the normal case; a damaged one falls through
+        // to the next choice instead of breaking the page.
+        if let Ok(bytes) = std::fs::read(dir.join(&name))
+            && let Some(image) = decode(&bytes)
+        {
+            return Some(Art { image, anchor });
         }
     }
     None
@@ -77,57 +160,74 @@ fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
 
 /// What has been decided for each mood this run: loaded once, never per frame.
 #[derive(Clone, Default)]
-struct Loaded(HashMap<&'static str, Option<egui::TextureHandle>>);
+struct Loaded(HashMap<&'static str, Option<(egui::TextureHandle, [f32; 2])>>);
 
 /// Mr Wizzy's face for this mood at `size` points square.
-pub(super) fn face(ui: &mut egui::Ui, mood: MascotState, size: f32, accent: egui::Color32) {
+pub(super) fn face(ui: &mut egui::Ui, mood: MascotState, size: Size, accent: egui::Color32) {
+    let size = size.points();
     let id = egui::Id::new("mr_wizzy_character_art");
     let stem = art_stem(mood);
     let mut loaded: Loaded = ui
         .ctx()
         .data_mut(|data| data.get_temp(id).unwrap_or_default());
     if !loaded.0.contains_key(stem) {
-        let image = bundled(stem)
+        let art = bundled(stem)
             .or_else(|| bundled(DEFAULT_STEM))
             .and_then(decode)
+            .map(|image| Art {
+                image,
+                anchor: [0.5, 0.5],
+            })
             .or_else(|| {
                 archivefs_core::app_dirs::config_dir()
                     .ok()
                     .and_then(|config| load_art_from(&art_dir_in(&config), mood))
             });
-        let texture = image.map(|image| {
-            ui.ctx().load_texture(
+        let texture = art.map(|art| {
+            let handle = ui.ctx().load_texture(
                 format!("mr-wizzy-{stem}"),
-                image,
+                art.image,
                 egui::TextureOptions::LINEAR,
-            )
+            );
+            (handle, art.anchor)
         });
         loaded.0.insert(stem, texture);
         ui.ctx()
             .data_mut(|data| data.insert_temp(id, loaded.clone()));
     }
-    match loaded.0.get(stem).and_then(Option::as_ref) {
-        Some(texture) => {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let response = match loaded.0.get(stem).and_then(Option::as_ref) {
+        Some((texture, anchor)) => {
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
             let fit = texture.size_vec2();
             let scale = (size / fit.x).min(size / fit.y);
-            let shown = egui::Rect::from_center_size(rect.center(), fit * scale);
+            let shown_size = fit * scale;
+            // The spare room (if the picture is not square) is split by the anchor.
+            let spare = egui::vec2(size, size) - shown_size;
+            let origin = rect.min + egui::vec2(spare.x * anchor[0], spare.y * anchor[1]);
             ui.painter().image(
                 texture.id(),
-                shown,
+                egui::Rect::from_min_size(origin, shown_size),
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
+            response
         }
         None => paint_placeholder(ui, mood, size, accent),
-    }
+    };
+    response.on_hover_text(describe(mood));
 }
 
 /// A small painted placeholder for the character while the final artwork is
 /// chosen: hat, face, beard and an expression that follows the message's mood.
 /// Painted, not bitmap, so it stays sharp at every scale.
-fn paint_placeholder(ui: &mut egui::Ui, mood: MascotState, size: f32, accent: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+fn paint_placeholder(
+    ui: &mut egui::Ui,
+    mood: MascotState,
+    size: f32,
+    accent: egui::Color32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     let c = rect.center();
     let u = size / 56.0;
@@ -244,6 +344,7 @@ fn paint_placeholder(ui: &mut egui::Ui, mood: MascotState, size: f32, accent: eg
             );
         }
     }
+    response
 }
 
 #[cfg(test)]
@@ -255,6 +356,10 @@ mod tests {
         image.save(path).expect("write the test picture");
     }
 
+    fn side(art: Option<Art>) -> Option<usize> {
+        art.map(|art| art.image.size[0])
+    }
+
     #[test]
     fn a_mood_uses_its_own_file_then_default_then_the_placeholder() {
         let dir = tempfile::tempdir().expect("scratch folder");
@@ -262,15 +367,21 @@ mod tests {
         assert!(load_art_from(dir.path(), MascotState::Helpful).is_none());
 
         write_png(&dir.path().join("default.png"), [1, 2, 3, 255], 4);
-        let fallback = load_art_from(dir.path(), MascotState::Helpful).expect("default");
-        assert_eq!(fallback.size, [4, 4]);
+        assert_eq!(
+            side(load_art_from(dir.path(), MascotState::Helpful)),
+            Some(4)
+        );
 
         write_png(&dir.path().join("helpful.png"), [9, 9, 9, 255], 8);
-        let own = load_art_from(dir.path(), MascotState::Helpful).expect("its own file");
-        assert_eq!(own.size, [8, 8], "a mood's own file wins over default");
-        // Another mood still gets the default.
-        let other = load_art_from(dir.path(), MascotState::Warning).expect("default");
-        assert_eq!(other.size, [4, 4]);
+        assert_eq!(
+            side(load_art_from(dir.path(), MascotState::Helpful)),
+            Some(8),
+            "a mood's own file wins over default"
+        );
+        assert_eq!(
+            side(load_art_from(dir.path(), MascotState::Warning)),
+            Some(4)
+        );
     }
 
     #[test]
@@ -279,14 +390,72 @@ mod tests {
         std::fs::write(dir.path().join("success.png"), b"not a picture").unwrap();
         assert!(load_art_from(dir.path(), MascotState::Success).is_none());
         write_png(&dir.path().join("default.png"), [5, 5, 5, 255], 6);
-        let image = load_art_from(dir.path(), MascotState::Success).expect("default");
-        assert_eq!(image.size, [6, 6]);
+        assert_eq!(
+            side(load_art_from(dir.path(), MascotState::Success)),
+            Some(6)
+        );
     }
 
     #[test]
-    fn the_art_folder_sits_inside_the_config_folder() {
+    fn the_manifest_renames_files_and_sets_the_anchor() {
+        let dir = tempfile::tempdir().expect("scratch folder");
+        write_png(&dir.path().join("wizzy-smile.png"), [7, 7, 7, 255], 10);
+        write_png(&dir.path().join("wizzy.png"), [8, 8, 8, 255], 12);
+        std::fs::write(
+            dir.path().join("manifest.json"),
+            br#"{"states": {"helpful": "wizzy-smile.png"}, "default": "wizzy.png", "anchor": [0.25, 2.0]}"#,
+        )
+        .unwrap();
+        let helpful = load_art_from(dir.path(), MascotState::Helpful).expect("listed file");
+        assert_eq!(helpful.image.size[0], 10);
+        assert_eq!(
+            helpful.anchor,
+            [0.25, 1.0],
+            "the anchor is kept inside 0..1"
+        );
+        let other = load_art_from(dir.path(), MascotState::Thinking).expect("manifest default");
+        assert_eq!(other.image.size[0], 12);
+    }
+
+    #[test]
+    fn a_manifest_cannot_point_outside_the_art_folder() {
+        let dir = tempfile::tempdir().expect("scratch folder");
+        let outside = tempfile::tempdir().expect("another folder");
+        write_png(&outside.path().join("secret.png"), [1, 1, 1, 255], 5);
+        let escape = format!(
+            "../{}/secret.png",
+            outside.path().file_name().unwrap().to_string_lossy()
+        );
+        std::fs::write(
+            dir.path().join("manifest.json"),
+            serde_json::json!({"states": {"neutral": escape}}).to_string(),
+        )
+        .unwrap();
+        assert!(load_art_from(dir.path(), MascotState::Neutral).is_none());
+        // A broken manifest is ignored, not fatal.
+        std::fs::write(dir.path().join("manifest.json"), b"{not json").unwrap();
+        write_png(&dir.path().join("neutral.png"), [2, 2, 2, 255], 3);
+        assert_eq!(
+            side(load_art_from(dir.path(), MascotState::Neutral)),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn sizes_are_defined_once_and_every_mood_has_words() {
+        assert!(Size::Slot.points() < Size::Header.points());
+        assert!(Size::Header.points() < Size::Portrait.points());
+        for mood in [
+            MascotState::Neutral,
+            MascotState::Helpful,
+            MascotState::Thinking,
+            MascotState::Warning,
+            MascotState::Concerned,
+            MascotState::Success,
+        ] {
+            assert!(describe(mood).starts_with("Mr Wizzy"));
+        }
         let dir = art_dir_in(Path::new("/scratch/config"));
         assert_eq!(dir, Path::new("/scratch/config/mr-wizzy/art"));
-        assert_eq!(art_stem(MascotState::Concerned), "concerned");
     }
 }
