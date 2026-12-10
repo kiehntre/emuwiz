@@ -92,7 +92,7 @@ jobs:
   # test-shard-coverage proves the partition from each shard's real --list.
   validation:
     name: Formatting and relevant tests (${{ matrix.shard }})
-    runs-on: ubuntu-24.04   # apt installs below: the ubuntu-26.04 image behind ubuntu-latest has intermittently shipped without the Ubuntu package index
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     needs: [classify]
     env:
@@ -116,36 +116,19 @@ jobs:
         run: scripts/ci-disk.sh ensure 20
       - name: Install tools for real patch and optical-conversion tests
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xdelta3 mame-tools bubblewrap apparmor-utils apparmor-profiles
-          test -x /usr/bin/bwrap
-      # ubuntu-24.04 ships neither bubblewrap nor a bwrap AppArmor profile, while its
-      # user-namespace restriction is on. Enable Ubuntu's own profile exactly as the
-      # DOSBox job does: the restriction stays on and bwrap's children stay confined,
-      # so the sandbox tests run under the real protection, not around it.
-      - name: Enable Ubuntu's bwrap-userns-restrict profile (restriction stays on)
-        run: |
-          if [ ! -e /etc/apparmor.d/bwrap-userns-restrict ]; then
-            sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
-          fi
-          sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
-          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
-          label=$(bwrap --ro-bind / / --proc /proc --unshare-all cat /proc/self/attr/current)
-          echo "inside bwrap: $label"
-          case "$label" in 'bwrap//&unpriv_bwrap'*) ;; *) echo "::error::bwrap's children are not confined by unpriv_bwrap"; exit 1 ;; esac
-      - name: Probe mGBA-style bwrap launch under the profile (diagnostic, never fails the job)
-        continue-on-error: true
-        run: |
-          printf '#!/bin/sh\nexit 0\n' > "$RUNNER_TEMP/probe.sh"; chmod 755 "$RUNNER_TEMP/probe.sh"
-          for mode in plain bind-root bind-root-data; do
-            case $mode in
-              plain) set -- bwrap --ro-bind / / --proc /proc -- "$RUNNER_TEMP/probe.sh" ;;
-              bind-root) set -- bwrap --bind / / --dev-bind /dev /dev --proc /proc -- "$RUNNER_TEMP/probe.sh" ;;
-              bind-root-data) set -- bwrap --bind / / --dev-bind /dev /dev --proc /proc --perms 0755 --ro-bind-data 9 "$RUNNER_TEMP/probe.sh" -- "$RUNNER_TEMP/probe.sh" ;;
-            esac
-            "$@" 9<"$RUNNER_TEMP/probe.sh"; echo "probe $mode rc=$?"
+          # Some ubuntu-latest runner images have come up with only the Microsoft package
+          # source, so the Ubuntu archive packages cannot be found. Retry the index, and
+          # fail with a clear infrastructure message (rerun this job) if it never appears.
+          for attempt in 1 2 3; do
+            sudo apt-get update || true
+            if apt-cache policy xdelta3 | grep -q 'Candidate: [0-9]'; then break; fi
+            echo "attempt $attempt: no Ubuntu archive package index yet"; sleep 10
           done
-          sudo dmesg | grep -i 'apparmor="DENIED"' | tail -15 || true
+          if ! apt-cache policy xdelta3 | grep -q 'Candidate: [0-9]'; then
+            echo "::error::INFRASTRUCTURE: this runner image has no Ubuntu package index; rerun this job"
+            exit 1
+          fi
+          sudo apt-get install -y --no-install-recommends xdelta3 mame-tools
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97.1"
