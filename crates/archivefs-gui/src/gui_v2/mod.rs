@@ -76,7 +76,6 @@ mod imagery;
 mod installed_look;
 mod job_card;
 mod known_discoveries_view;
-mod museum_explore;
 pub(crate) mod launch_readiness_summary;
 mod legacy;
 pub(crate) mod library;
@@ -92,6 +91,7 @@ mod mame_collection_health;
 mod mame_reconstruction;
 mod manual_viewer;
 mod media_sets;
+mod museum_explore;
 #[cfg(test)]
 pub(crate) use media_sets::{
     confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
