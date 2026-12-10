@@ -36,6 +36,13 @@ pub enum LaunchSupport {
     NotLaunchableYet {
         reason: String,
     },
+    /// An AppImage EmuWiz found by itself. EmuWiz never starts a program it
+    /// found on its own beside someone else's settings folder: the user
+    /// confirms it once with "Use this installation", which is exactly the
+    /// caller-confirmed executable the launch binding accepts.
+    AwaitingConfirmation {
+        path: PathBuf,
+    },
     /// This emulator's launch adapter does not report installation support.
     NotAssessed,
 }
@@ -48,6 +55,10 @@ impl LaunchSupport {
             Self::NotLaunchableYet { reason } => {
                 format!("Installed, but this installation type is not launchable yet: {reason}")
             }
+            Self::AwaitingConfirmation { path } => format!(
+                "Found at {}, but not confirmed yet. Choose \"Use this installation\" to confirm it; Play stays off until you do.",
+                path.display()
+            ),
             Self::NotAssessed => "Launch support not assessed for this emulator".into(),
         }
     }
@@ -123,6 +134,19 @@ impl LaunchAssessment {
             return LaunchSupport::Launchable {
                 kind: found.installation.kind(),
             };
+        }
+        // Only where the confirmation is proven to bind: PPSSPP's launch
+        // binding accepts a caller-confirmed executable for a settings
+        // folder in the normal config location (see the regression test).
+        if emulator_id.eq_ignore_ascii_case(PPSSPP.id)
+            && let ExactBinding::NativeExecutable { path }
+            | ExactBinding::PortableExecutable { path }
+            | ExactBinding::UnknownExternal { path } = binding
+            && self.appimages.iter().any(|known| {
+                known.emulator_id.eq_ignore_ascii_case(emulator_id) && &known.path == path
+            })
+        {
+            return LaunchSupport::AwaitingConfirmation { path: path.clone() };
         }
         let first = self
             .blockers
@@ -381,6 +405,38 @@ mod tests {
             a.support_for("DuckStation", &binding("/a/DuckStation.AppImage"))
                 .label()
                 .starts_with("Installed, but this installation type is not launchable yet")
+        );
+    }
+
+    #[test]
+    fn an_appimage_found_on_its_own_awaits_confirmation_instead_of_a_dead_end() {
+        let mut a = LaunchAssessment::default();
+        a.assessed.push("PPSSPP");
+        a.add_blocker("PPSSPP", "no native or caller-confirmed executable".into());
+        a.appimages.push(KnownAppImage {
+            emulator_id: "PPSSPP",
+            path: "/a/PPSSPP.AppImage".into(),
+            portable_marker: None,
+        });
+        let support = a.support_for("PPSSPP", &binding("/a/PPSSPP.AppImage"));
+        assert!(
+            matches!(&support, LaunchSupport::AwaitingConfirmation { path } if path == Path::new("/a/PPSSPP.AppImage")),
+            "{support:?}"
+        );
+        assert!(support.label().contains("Use this installation"));
+        // Once confirmed (the binding resolves) it is simply launchable.
+        a.add_resolved(
+            "PPSSPP",
+            "/a/PPSSPP.AppImage".into(),
+            LaunchInstallation::AppImage {
+                extract_and_run: false,
+            },
+        );
+        assert_eq!(
+            a.support_for("PPSSPP", &binding("/a/PPSSPP.AppImage")),
+            LaunchSupport::Launchable {
+                kind: InstallationKind::AppImage
+            }
         );
     }
 
