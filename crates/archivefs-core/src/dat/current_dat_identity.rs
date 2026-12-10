@@ -194,7 +194,7 @@ mod candidate_name_tests {
                 ecosystem: Some(DatEcosystem::NoIntro),
                 variant: None,
                 source_revision: Some("v1".into()),
-                catalogue_sha256: None,
+                catalogue_sha256: Some("aa11".into()),
                 author: None,
                 configured_platform: Some("PSX".into()),
                 catalogue_names: vec!["cat".into()],
@@ -244,6 +244,10 @@ mod candidate_name_tests {
     }
 
     fn configured(revision: &str) -> HashMap<String, ConfiguredCatalogue> {
+        configured_with("aa11", revision)
+    }
+
+    fn configured_with(sha256: &str, revision: &str) -> HashMap<String, ConfiguredCatalogue> {
         HashMap::from([(
             "src".to_string(),
             ConfiguredCatalogue {
@@ -252,7 +256,7 @@ mod candidate_name_tests {
                 display_name: "No-Intro: Sony - PlayStation".into(),
                 path: "/dats/src.dat".into(),
                 kind: DatSourceKind::File,
-                sha256: None,
+                sha256: Some(sha256.into()),
                 revision: Some(revision.into()),
             },
         )])
@@ -310,6 +314,15 @@ mod candidate_name_tests {
     fn a_catalogue_that_is_no_longer_configured_gives_no_name() {
         let fx = verified_item("Sony - PlayStation");
         assert!(names(&fx, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_catalogue_whose_content_changed_gives_no_name() {
+        let fx = verified_item("Sony - PlayStation");
+        assert!(
+            names(&fx, &configured_with("bb22", "v1")).is_empty(),
+            "the catalogue file is not the one that matched"
+        );
     }
 
     #[test]
