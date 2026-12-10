@@ -2693,6 +2693,33 @@ fn only_allowlisted_core_options_with_fixed_values_are_accepted() {
 }
 
 #[test]
+fn n64_exploration_settings_are_exact_pairs_and_nothing_else() {
+    for (name, value) in [
+        ("parallel-n64-gfxplugin", "angrylion"),
+        ("parallel-n64-rspplugin", "cxd4"),
+        ("parallel-n64-OverrideSaveType", "Flash"),
+        ("parallel-n64-OverrideSaveType", "None"),
+        ("parallel-n64-pak1", "memory"),
+    ] {
+        let option = CoreOption::from_pair(name, value).unwrap();
+        assert_eq!((option.name(), option.value()), (name, value));
+    }
+    for (name, value) in [
+        ("parallel-n64-gfxplugin", "glide64"),
+        ("parallel-n64-gfxplugin", "Angrylion"),
+        ("parallel-n64-pak1", "rumble\"\nnetwork_cmd_enable = \"true"),
+        ("parallel-n64-unknown", "x"),
+        ("parallel-n64-", ""),
+        ("parallel-n64-pak1", ""),
+    ] {
+        assert!(
+            CoreOption::from_pair(name, value).is_err(),
+            "{name:?}={value:?}"
+        );
+    }
+}
+
+#[test]
 fn core_options_are_written_to_scratch_once_each() {
     let both = [
         CoreOption::FuseMachine(FuseMachine::Spectrum48K),

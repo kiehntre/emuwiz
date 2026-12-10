@@ -1,0 +1,429 @@
+//! Museum "Explore": starts a verified discovery in a disposable RetroArch
+//! session (see `archivefs_core::research_launch`). The work (finding the
+//! tested core, hashing the game, building the session, starting RetroArch)
+//! runs on a worker thread; the screen only shows its progress.
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::mpsc::{Receiver, channel};
+
+use archivefs_core::patch_manager::KnownDiscovery;
+use archivefs_core::research_launch::{Refusal, ResearchCheat, ResearchRequest, Runner, prepare};
+use eframe::egui;
+use sha2::{Digest as _, Sha256};
+
+/// What the worker tells the screen.
+pub(super) enum Update {
+    /// The disposable session is running; these are the steps for the person.
+    Running { instructions: Vec<String> },
+    /// It could not start, and what the person can do about it.
+    Failed(String),
+    /// RetroArch was closed and the disposable session folder was removed.
+    Ended,
+}
+
+/// The state shown on the entry being explored.
+#[derive(Default)]
+pub(super) enum Explore {
+    #[default]
+    Idle,
+    Preparing {
+        entry: String,
+        updates: Receiver<Update>,
+    },
+    Running {
+        entry: String,
+        instructions: Vec<String>,
+        updates: Receiver<Update>,
+    },
+    Failed {
+        entry: String,
+        message: String,
+    },
+}
+
+impl Explore {
+    pub(super) fn entry(&self) -> Option<&str> {
+        match self {
+            Self::Idle => None,
+            Self::Preparing { entry, .. }
+            | Self::Running { entry, .. }
+            | Self::Failed { entry, .. } => Some(entry),
+        }
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        matches!(self, Self::Preparing { .. } | Self::Running { .. })
+    }
+
+    /// Takes in what the worker has said so far.
+    pub(super) fn poll(&mut self, ctx: &egui::Context) {
+        let (Self::Preparing { updates, .. } | Self::Running { updates, .. }) = &*self else {
+            return;
+        };
+        let mut latest = None;
+        while let Ok(update) = updates.try_recv() {
+            latest = Some(update);
+        }
+        let entry = self.entry().map(str::to_string).unwrap_or_default();
+        match latest {
+            Some(Update::Running { instructions }) => {
+                let (Self::Preparing { updates, .. } | Self::Running { updates, .. }) =
+                    std::mem::take(self)
+                else {
+                    return;
+                };
+                *self = Self::Running {
+                    entry,
+                    instructions,
+                    updates,
+                };
+            }
+            Some(Update::Failed(message)) => *self = Self::Failed { entry, message },
+            Some(Update::Ended) => *self = Self::Idle,
+            None => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
+        }
+    }
+
+    /// Starts exploring `entry` with the person's own game file.
+    pub(super) fn start(&mut self, ctx: &egui::Context, entry: &KnownDiscovery, rom: PathBuf) {
+        if self.busy() {
+            return;
+        }
+        let (sender, updates) = channel();
+        let (entry_copy, repaint) = (entry.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            run(&entry_copy, &rom, |update| {
+                let _ = sender.send(update);
+                repaint.request_repaint();
+            });
+        });
+        *self = Self::Preparing {
+            entry: entry.id.clone(),
+            updates,
+        };
+    }
+}
+
+/// Where a libretro core file may be installed.
+fn core_folders(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut folders = vec![
+        PathBuf::from("/usr/lib/x86_64-linux-gnu/libretro"),
+        PathBuf::from("/usr/lib64/libretro"),
+        PathBuf::from("/usr/lib/libretro"),
+        PathBuf::from("/usr/local/lib/libretro"),
+    ];
+    if let Some(home) = home {
+        folders.push(home.join(".config/retroarch/cores"));
+        folders.push(home.join(".local/share/libretro/cores"));
+    }
+    folders
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha256_of(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 256 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(256 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
+    Some(hex(&Sha256::digest(&bytes)))
+}
+
+/// The installed core file whose complete SHA-256 is the tested one, or what
+/// was found instead.
+fn find_core(name: &str, want: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+    let mut other = None;
+    for folder in core_folders(home) {
+        let path = folder.join(format!("{name}.so"));
+        if !path.is_file() {
+            continue;
+        }
+        match sha256_of(&path) {
+            Some(found) if found == want.to_ascii_lowercase() => return Ok(path),
+            Some(found) => other = Some((path, found)),
+            None => {}
+        }
+    }
+    let tested = want.get(..12).unwrap_or(want);
+    Err(match other {
+        Some((path, found)) => format!(
+            "The core installed at {} is a different build from the one this was verified with \
+             (installed {}…, tested {tested}…), so Explore will not use it. Install the tested \
+             ParaLLEl N64 core build, then try again.",
+            path.display(),
+            found.get(..12).unwrap_or(&found)
+        ),
+        None => format!(
+            "No {name} core is installed. Install RetroArch's ParaLLEl N64 core (the tested build \
+             has SHA-256 {tested}…), then try again."
+        ),
+    })
+}
+
+/// RetroArch's own program, else the Flatpak.
+fn find_runner(home: Option<&Path>) -> Result<Runner, String> {
+    let mut native = vec![
+        PathBuf::from("/usr/bin/retroarch"),
+        PathBuf::from("/usr/games/retroarch"),
+        PathBuf::from("/usr/local/bin/retroarch"),
+    ];
+    if let Some(home) = home {
+        native.insert(0, home.join(".local/bin/retroarch"));
+    }
+    if let Some(program) = native.into_iter().find(|p| p.is_file()) {
+        return Ok(Runner::Native { program });
+    }
+    let user_dir = home.map(|h| h.join(".local/share/flatpak"));
+    let flatpak = Path::new("/usr/bin/flatpak");
+    let installed = |dir: &Path| dir.join("app/org.libretro.RetroArch").is_dir();
+    if flatpak.is_file()
+        && let Some(user_dir) = user_dir
+        && (installed(&user_dir) || installed(Path::new("/var/lib/flatpak")))
+    {
+        return Ok(Runner::Flatpak {
+            program: flatpak.to_path_buf(),
+            user_dir,
+        });
+    }
+    Err(
+        "RetroArch was not found. Install RetroArch (the program or the Flatpak), then try again."
+            .into(),
+    )
+}
+
+fn passthrough_env() -> Vec<(OsString, OsString)> {
+    [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "XAUTHORITY",
+        "PATH",
+        "LANG",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
+    .collect()
+}
+
+const ARCHIVE_SUFFIXES: [&str; 6] = ["zip", "7z", "rar", "tar", "gz", "chd"];
+
+fn run(entry: &KnownDiscovery, rom: &Path, say: impl Fn(Update)) {
+    let fail = |text: String| say(Update::Failed(text));
+    let Some(launch) = entry.launch.as_ref() else {
+        return fail(
+            "This discovery has no launch recipe yet. Read its steps and try it yourself.".into(),
+        );
+    };
+    if rom
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ARCHIVE_SUFFIXES.contains(&e.to_ascii_lowercase().as_str()))
+    {
+        return fail(
+            "Explore needs the plain game file, and this copy is inside an archive. Extract the \
+             game next to it (or use the unpacked copy), then try again."
+                .into(),
+        );
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let core = match find_core(&launch.core, &launch.core_sha256, home.as_deref()) {
+        Ok(core) => core,
+        Err(message) => return fail(message),
+    };
+    let runner = match find_runner(home.as_deref()) {
+        Ok(runner) => runner,
+        Err(message) => return fail(message),
+    };
+    let parent = match archivefs_core::cheat_finder::finder::scratch_parent(None, || {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home.as_ref().map(|h| h.join(".cache")))
+            .ok_or("no cache folder")?;
+        Ok(base.join("emuwiz").join("research"))
+    }) {
+        Ok(parent) => parent,
+        Err(why) => {
+            return fail(format!(
+                "The disposable session folder could not be made: {why}"
+            ));
+        }
+    };
+    retire_stale_sessions(&parent);
+    let cheat = entry
+        .native
+        .as_ref()
+        .filter(|n| n.format == "retroarch_cht" && !n.code.is_empty())
+        .map(|n| ResearchCheat {
+            description: &entry.title,
+            code: &n.code,
+        });
+    let request = ResearchRequest {
+        launch,
+        cheat,
+        rom,
+        core: &core,
+        runner,
+        scratch_parent: &parent,
+        real_home: home.as_deref(),
+        passthrough_env: passthrough_env(),
+    };
+    let prepared = match prepare(&request) {
+        Ok(prepared) => prepared,
+        Err(refusal) => return fail(describe(&refusal)),
+    };
+    use std::os::unix::process::CommandExt;
+    let log = std::fs::File::create(prepared.scratch.join("retroarch.log")).ok();
+    let mut command = std::process::Command::new(&prepared.program);
+    command
+        .args(&prepared.args)
+        .env_clear()
+        .envs(prepared.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(&prepared.scratch)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .process_group(0);
+    match log {
+        Some(file) => command.stderr(file),
+        None => command.stderr(Stdio::null()),
+    };
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            remove_session(&parent, &prepared.scratch);
+            return fail(format!("RetroArch could not be started: {error}"));
+        }
+    };
+    say(Update::Running {
+        instructions: prepared.instructions.clone(),
+    });
+    let status = child.wait();
+    let early = status.as_ref().is_ok_and(|s| !s.success());
+    let tail = early
+        .then(|| std::fs::read_to_string(prepared.scratch.join("retroarch.log")).ok())
+        .flatten()
+        .map(|text| {
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(6)..].join("\n")
+        });
+    remove_session(&parent, &prepared.scratch);
+    match tail {
+        Some(tail) if !tail.is_empty() => say(Update::Failed(format!(
+            "RetroArch stopped with an error. Its last messages:\n{tail}"
+        ))),
+        _ => say(Update::Ended),
+    }
+}
+
+fn describe(refusal: &Refusal) -> String {
+    refusal.explain()
+}
+
+/// Removes one finished session folder: only a folder this feature made
+/// (named `research-…`, a real folder, directly inside `parent`).
+fn remove_session(parent: &Path, scratch: &Path) {
+    let named = scratch
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("research-"));
+    let direct = scratch.parent() == Some(parent);
+    let real = std::fs::symlink_metadata(scratch).is_ok_and(|m| m.is_dir());
+    if named && direct && real {
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+}
+
+/// Removes session folders left by an EmuWiz that no longer runs.
+fn retire_stale_sessions(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("research-"))
+            .and_then(|n| n.split('-').next())
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+            remove_session(parent, &entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_core_is_found_only_by_its_complete_hash_and_a_wrong_one_is_explained() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(".config/retroarch/cores");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("parallel_n64_libretro.so"), b"core").unwrap();
+        let good = hex(&Sha256::digest(b"core"));
+        assert!(find_core("parallel_n64_libretro", &good, Some(dir.path())).is_ok());
+        let wrong = "0".repeat(64);
+        let message = find_core("parallel_n64_libretro", &wrong, Some(dir.path())).unwrap_err();
+        assert!(
+            message.contains("different build") && message.contains("Install the tested"),
+            "{message}"
+        );
+        let none = find_core("other_libretro", &good, Some(dir.path())).unwrap_err();
+        assert!(
+            none.contains("Install RetroArch's ParaLLEl N64 core"),
+            "{none}"
+        );
+    }
+
+    #[test]
+    fn only_a_session_folder_this_feature_made_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        let mine = parent.join("research-1-2");
+        let other = parent.join("something-else");
+        std::fs::create_dir_all(mine.join("home")).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        remove_session(parent, &other);
+        assert!(other.exists(), "not one of ours");
+        let link = parent.join("research-9-9");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        remove_session(parent, &link);
+        assert!(other.exists() && link.exists(), "a link is never followed");
+        remove_session(parent, &mine);
+        assert!(!mine.exists());
+        // A session of a process that no longer exists is retired; ours is not.
+        let stale = parent.join("research-4194999-1");
+        let live = parent.join(format!("research-{}-1", std::process::id()));
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::create_dir(&live).unwrap();
+        retire_stale_sessions(parent);
+        assert!(!stale.exists() && live.exists());
+    }
+
+    #[test]
+    fn an_archived_game_is_explained_not_started() {
+        let entry: KnownDiscovery = serde_json::from_str(
+            r#"{"id":"x","system":"s","game":"g","launch":{"core":"parallel_n64_libretro"}}"#,
+        )
+        .unwrap();
+        let (sender, receiver) = channel();
+        run(&entry, Path::new("/games/pm.zip"), |u| {
+            let _ = sender.send(u);
+        });
+        match receiver.try_recv() {
+            Ok(Update::Failed(text)) => assert!(text.contains("inside an archive"), "{text}"),
+            _ => panic!("expected an explanation"),
+        }
+    }
+}

@@ -76,6 +76,7 @@ mod imagery;
 mod installed_look;
 mod job_card;
 mod known_discoveries_view;
+mod museum_explore;
 pub(crate) mod launch_readiness_summary;
 mod legacy;
 pub(crate) mod library;
