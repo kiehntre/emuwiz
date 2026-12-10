@@ -1,4 +1,10 @@
-//! Bounded, read-only verification of CHD CD images against Redump.
+//! Bounded, read-only verification of CHD CD and Dreamcast GD-ROM images
+//! against Redump.
+//!
+//! A GD-ROM CHD (`CHGD` track entries) is read the same way as a CD: its
+//! tracks are hashed from the CHD's frames, minus the zero pad chdman adds
+//! after the low-density tracks. No specialist backend is needed to hash
+//! bytes; that is only for reading a filesystem inside the disc.
 //!
 //! This is deliberately a verification layer, not a CHD writer or a second
 //! optical decoder. CHD metadata supplies the ordered track description; each
@@ -25,7 +31,7 @@ use sha1::digest::Digest;
 
 use crate::chd_identity::{
     CdromTrackFact, ChdMetadataFact, ChdMetadataOutcome, ChdMetadataTagKind,
-    needs_specialist_optical_backend, observe_chd_identity_open,
+    observe_chd_identity_open,
 };
 use crate::dat::model::DatChecksum;
 use crate::identity_source::hashing::Crc32;
@@ -341,31 +347,46 @@ pub fn verify_open_chd_with(
     let ChdMetadataOutcome::Observed(metadata) = identity.metadata else {
         return Err(ChdRedumpError::MetadataUnavailable);
     };
-    if needs_specialist_optical_backend(&metadata) {
-        return Err(ChdRedumpError::SpecialistBackendRequired);
-    }
     if identity.parent_required {
         return Err(ChdRedumpError::LogicalReader(
             "the CHD needs its parent CHD".into(),
         ));
     }
-    if metadata
-        .entries
-        .iter()
-        .any(|entry| matches!(entry.fact, ChdMetadataFact::GdromTrack(_)))
-    {
-        return Err(ChdRedumpError::SpecialistBackendRequired);
-    }
     // No track may drop out of the list unseen: every entry that declares a
     // disc track must be a CD track read in full. (A frame count check below
     // backs this up: every frame in the CHD must belong to a listed track.)
-    let mut facts: Vec<&CdromTrackFact> = Vec::new();
+    // A GD-ROM's tracks (`CHGD`) state their frames *including* a trailing
+    // pad that chdman adds to bring the low-density area up to its fixed
+    // size; the pad is zeros, not part of the track's file, so it is skipped
+    // when hashing (the track's extent in the CHD still includes it).
+    let mut facts: Vec<(CdromTrackFact, u32)> = Vec::new();
+    let mut gd_rom = false;
+    let mut cd_rom = false;
     for entry in &metadata.entries {
         match (&entry.kind, &entry.fact) {
             (
                 ChdMetadataTagKind::CdromTrack | ChdMetadataTagKind::CdromTrack2,
                 ChdMetadataFact::CdromTrack(track),
-            ) => facts.push(track),
+            ) => {
+                cd_rom = true;
+                facts.push((track.clone(), 0));
+            }
+            (ChdMetadataTagKind::GdromTrack, ChdMetadataFact::GdromTrack(track)) => {
+                gd_rom = true;
+                facts.push((
+                    CdromTrackFact {
+                        track: track.track,
+                        track_type: track.track_type.clone(),
+                        subtype: track.subtype.clone(),
+                        frames: track.frames,
+                        pregap: track.pregap,
+                        pregap_type: track.pregap_type.clone(),
+                        pregap_subtype: track.pregap_subtype.clone(),
+                        postgap: track.postgap,
+                    },
+                    track.pad.unwrap_or(0),
+                ));
+            }
             (
                 ChdMetadataTagKind::CdromOld
                 | ChdMetadataTagKind::CdromTrack
@@ -385,9 +406,19 @@ pub fn verify_open_chd_with(
     if facts.is_empty() {
         return Err(ChdRedumpError::MetadataUnavailable);
     }
-    if facts.iter().any(|fact| fact.frames == 0) {
+    if gd_rom && cd_rom {
+        return Err(ChdRedumpError::LogicalReader(
+            "the CHD mixes CD and GD-ROM track entries".into(),
+        ));
+    }
+    if facts.iter().any(|(fact, _)| fact.frames == 0) {
         return Err(ChdRedumpError::LogicalReader(
             "the CHD lists a track with no frames".into(),
+        ));
+    }
+    if facts.iter().any(|(fact, pad)| *pad >= fact.frames) {
+        return Err(ChdRedumpError::LogicalReader(
+            "the CHD lists a track that is all padding".into(),
         ));
     }
     // A CD's tracks are numbered 1, 2, 3... in order. Anything else (a
@@ -396,7 +427,7 @@ pub fn verify_open_chd_with(
     if facts
         .iter()
         .zip(1_u32..)
-        .any(|(fact, number)| fact.track != number)
+        .any(|((fact, _), number)| fact.track != number)
     {
         return Err(ChdRedumpError::LogicalReader(
             "the CHD's track numbers are not 1, 2, 3... in order".into(),
@@ -425,9 +456,13 @@ pub fn verify_open_chd_with(
     // Where each track starts, and whether its raw bytes are in the CHD.
     let mut plan = Vec::new();
     let mut start = 0_u64;
-    for fact in &facts {
+    for (fact, pad) in &facts {
         let mut track = observed_from_cdrom(fact);
-        let frames = u64::from(fact.frames);
+        // The extent holds the pad (zeros chdman adds after a GD-ROM's
+        // low-density tracks); the track's own sectors are the rest.
+        let extent = u64::from(fact.frames);
+        let frames = extent - u64::from(*pad);
+        track.frames = frames as u32;
         let stored_pregap = fact
             .pregap_type
             .as_deref()
@@ -451,14 +486,14 @@ pub fn verify_open_chd_with(
                 "the CHD does not hold track {}'s pregap",
                 fact.track
             ));
-        } else if start + frames > total_units {
+        } else if start + extent > total_units {
             return Err(ChdRedumpError::LogicalReader(
                 "the track list runs past the end of the CHD".into(),
             ));
         }
         let hashed = track.unsupported_reason.is_none();
         plan.push((track, start, frames, hashed));
-        start += frames.next_multiple_of(CD_TRACK_PADDING_FRAMES);
+        start += extent.next_multiple_of(CD_TRACK_PADDING_FRAMES);
     }
     if start != total_units {
         return Err(ChdRedumpError::LogicalReader(
@@ -791,5 +826,117 @@ mod tests {
             &mut |_| {},
         );
         assert_eq!(stopped, Err(ChdRedumpError::Cancelled));
+    }
+    fn gd_rom() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/chd_cdrom/gdrom-synthetic.chd")
+    }
+
+    fn gd_rom_dat() -> Vec<ExpectedTrack> {
+        vec![
+            redump(
+                1,
+                "82507f3d",
+                "e7d5d58042b27889a7c6cf0a34eb2840",
+                "69c4aac33aadfada1608766d76df1b9d85eaffdd",
+            ),
+            redump(
+                2,
+                "214fb15c",
+                "44b514289c6b04fc20c9f758f8094112",
+                "3c7e340bd59574399d1c0edd67390199767a8a99",
+            ),
+            redump(
+                3,
+                "15e75a2f",
+                "35c92270c05f58c378d30407a860999c",
+                "8a961cfd46af6d60c6eb708f57223ccdb8100611",
+            ),
+            redump(
+                4,
+                "d38ccddf",
+                "a552864f8b82f6d5ed08b7a3d525f957",
+                "a37af4feba8de09b9db0d5526246ca42a9c51914",
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_track_of_a_gd_rom_chd_matches_the_files_redump_hashed() {
+        let report = verify_chd_file(&gd_rom(), &gd_rom_dat()).unwrap();
+        let statuses: Vec<_> = report.tracks.iter().map(|t| t.status).collect();
+        assert_eq!(statuses, [TrackVerificationStatus::Match; 4], "{report:?}");
+        // The low-density audio track's zero pad is not part of its file.
+        let frames: Vec<_> = report
+            .tracks
+            .iter()
+            .map(|t| t.observed.as_ref().unwrap().frames)
+            .collect();
+        assert_eq!(frames, [10, 8, 12, 6]);
+        assert!(!report.specialist_required);
+    }
+
+    #[test]
+    fn a_wrong_gd_rom_track_hash_is_a_mismatch_for_that_track_only() {
+        let mut dat = gd_rom_dat();
+        dat[2].hashes.sha1 = Some("00".repeat(20));
+        let report = verify_chd_file(&gd_rom(), &dat).unwrap();
+        let statuses: Vec<_> = report.tracks.iter().map(|t| t.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                TrackVerificationStatus::Match,
+                TrackVerificationStatus::Match,
+                TrackVerificationStatus::Mismatch,
+                TrackVerificationStatus::Match
+            ]
+        );
+    }
+
+    #[test]
+    fn gd_rom_verification_counts_only_track_frames_in_its_progress() {
+        let mut seen = Vec::new();
+        verify_chd_file_with(
+            &gd_rom(),
+            &gd_rom_dat(),
+            &AtomicBool::new(false),
+            &mut |step| seen.push(step),
+        )
+        .unwrap();
+        let last = seen.last().unwrap();
+        assert_eq!((last.frames_done, last.frames_total), (36, 36));
+    }
+
+    /// A genuine Dreamcast GD-ROM CHD kept privately (not in the repository):
+    /// `EMUWIZ_REAL_GDROM_CHD` names a copy of Midway's Greatest Arcade Hits
+    /// Volume 2 (USA). Its Track 3 is checked against the hashes Redump's
+    /// catalogue lists for it; every one of its 30 tracks must be hashed.
+    #[test]
+    #[ignore = "needs a genuine GD-ROM CHD copy named by EMUWIZ_REAL_GDROM_CHD"]
+    fn a_genuine_gd_rom_chd_track_matches_its_redump_hashes() {
+        let Some(path) = std::env::var_os("EMUWIZ_REAL_GDROM_CHD") else {
+            panic!("EMUWIZ_REAL_GDROM_CHD is not set");
+        };
+        let expected = [ExpectedTrack {
+            number: 3,
+            frames: Some(336_568),
+            ..redump(
+                3,
+                "1393fdf6",
+                "19b3dc333d2a0b0c6f2f94698987b35b",
+                "edf9f206cd4afd497af487e420df390575f6606e",
+            )
+        }];
+        let report = verify_chd_file(std::path::Path::new(&path), &expected).unwrap();
+        assert_eq!(report.tracks.len(), 30, "every track is listed");
+        let third = &report.tracks[2];
+        assert_eq!(third.status, TrackVerificationStatus::Match, "{third:?}");
+        assert!(
+            report
+                .tracks
+                .iter()
+                .all(|t| t.observed.as_ref().is_some_and(|o| o.hashes.is_some())),
+            "every track was hashed"
+        );
     }
 }
