@@ -639,7 +639,18 @@ pub(in crate::gui_v2) struct InstalledPlay {
     pub playing: bool,
     /// What went wrong the last time Play was pressed.
     pub message: Option<String>,
+    /// The game is installed and readable, but no RPCS3 EmuWiz can launch
+    /// it with was found: the way out is Emulator Setup.
+    pub rpcs3_missing: bool,
 }
+
+/// What to do when an installed game's own RPCS3 was not found. EmuWiz
+/// never starts the game with a different RPCS3 profile: its saves and
+/// trophies would end up somewhere else.
+pub(in crate::gui_v2) const RPCS3_MISSING_GUIDANCE: &str = "Install RPCS3 or choose its \
+     program in Emulator Setup, then this game can start. EmuWiz will not start it with a \
+     different RPCS3 profile, because its saves and trophies would end up in another place.";
+pub(in crate::gui_v2) const SET_UP_RPCS3: &str = "Set up RPCS3";
 
 impl App {
     /// Keeps the check of RPCS3 going (on a worker) and says whether Play
@@ -670,6 +681,9 @@ impl App {
                 .as_ref()
                 .is_some_and(|(title_id, _)| *title_id == row.identity.stable_id),
             message: state.message.clone(),
+            rpcs3_missing: scanned
+                && row.last_check == InstalledCheck::Installed
+                && profile.is_none_or(|profile| profile.binding.is_err()),
         })
     }
 
@@ -806,6 +820,7 @@ impl App {
             idle,
             playing,
             message,
+            rpcs3_missing,
         }) = self.installed_play_state(ui.ctx(), id)
         else {
             return;
@@ -844,6 +859,12 @@ impl App {
         }
         if let Err(reason) = &offer {
             ui.label(RichText::new(reason).color(ui.visuals().warn_fg_color));
+        }
+        if rpcs3_missing {
+            ui.label(RPCS3_MISSING_GUIDANCE);
+            if ui.button(SET_UP_RPCS3).clicked() {
+                self.go(Route::Section(Section::Emulators));
+            }
         }
         if let Some(message) = &message {
             ui.label(RichText::new(message).color(ui.visuals().warn_fg_color));
