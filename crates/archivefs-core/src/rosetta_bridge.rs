@@ -49,6 +49,37 @@ pub fn shipped_helper_version() -> Option<u64> {
         .and_then(|n| n.parse().ok())
 }
 
+/// Writes `bytes` as `<dir>/<name>` without ever following a link: the destination must not be a symlink or a non-file, and the
+/// data goes to a fresh temp file created exclusively (`O_EXCL | O_NOFOLLOW`, so an existing file or link there is an error, never
+/// written through) which is then renamed into place (a rename replaces a name, it never writes through one).
+fn write_beside(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dest = dir.join(name);
+    match std::fs::symlink_metadata(&dest) {
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(std::io::Error::other(format!(
+                "{} is not a regular file; refusing to replace it",
+                dest.display()
+            )));
+        }
+        _ => {}
+    }
+    let temp = dir.join(format!(".{name}.new-{}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)?;
+    let done = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temp, &dest));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    done
+}
+
 /// Writes the shipped helper into `<collection>/tools/`, which must already be a real folder (it holds the research engine).
 /// Only the three helper files are touched; a differing file that is replaced is first kept as `<name>.previous`.
 /// Returns the names written. Symlinks are refused and nothing is written outside that folder.
@@ -77,14 +108,14 @@ pub fn install_helper(collection: &Path) -> Result<Vec<String>, BridgeError> {
                 if std::fs::read_to_string(&target).is_ok_and(|old| old == text) {
                     continue;
                 }
-                std::fs::copy(&target, tools.join(format!("{name}.previous")))
+                let old = std::fs::read(&target)
+                    .map_err(|e| BridgeError::Failed(format!("could not keep {name}: {e}")))?;
+                write_beside(&tools, &format!("{name}.previous"), &old)
                     .map_err(|e| BridgeError::Failed(format!("could not keep {name}: {e}")))?;
             }
             Err(_) => {}
         }
-        let temp = tools.join(format!(".{name}.new"));
-        std::fs::write(&temp, text)
-            .and_then(|()| std::fs::rename(&temp, &target))
+        write_beside(&tools, name, text.as_bytes())
             .map_err(|e| BridgeError::Failed(format!("could not write {name}: {e}")))?;
         written.push(name.to_string());
     }
@@ -620,6 +651,37 @@ mod tests {
             Err(BridgeError::Failed(_))
         ));
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn a_symlinked_backup_or_temp_path_is_refused_and_its_target_is_untouched() {
+        for link_name in [
+            "rosetta_bridge.py.previous".to_string(),
+            format!(".rosetta_bridge.py.new-{}", std::process::id()),
+            ".rosetta_bridge.py.new".to_string(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let tools = dir.path().join("tools");
+            std::fs::create_dir_all(&tools).unwrap();
+            std::fs::write(tools.join("rosetta_bridge.py"), "old helper").unwrap();
+            let outside = dir.path().join("outside.txt");
+            std::fs::write(&outside, "keep me").unwrap();
+            std::os::unix::fs::symlink(&outside, tools.join(&link_name)).unwrap();
+            let result = install_helper(dir.path());
+            assert_eq!(
+                std::fs::read_to_string(&outside).unwrap(),
+                "keep me",
+                "{link_name} was written through"
+            );
+            // the fixed `.new` name is no longer used at all, so only the other two paths must make the install fail
+            if link_name != ".rosetta_bridge.py.new" {
+                assert!(result.is_err(), "{link_name}");
+                assert_eq!(
+                    std::fs::read_to_string(tools.join("rosetta_bridge.py")).unwrap(),
+                    "old helper"
+                );
+            }
+        }
     }
 
     #[test]
