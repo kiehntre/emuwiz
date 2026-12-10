@@ -3,12 +3,14 @@
 //! searched only: nothing in it is turned on, installed or written anywhere.
 //! The list is the person's own file (auto-read from `known-discoveries/
 //! index.json` in the EmuWiz data folder, or chosen by hand for the session).
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use archivefs_core::patch_manager::{
-    KnownDiscoveries, KnownDiscovery, KnownFit, KnownTier, load_known_discoveries,
+    KnownDiscoveries, KnownDiscovery, KnownExploration, KnownFit, KnownLoading, KnownTier,
+    load_known_discoveries,
 };
 use eframe::egui;
 
@@ -37,8 +39,11 @@ pub(super) struct KnownView {
     found: Vec<KnownDiscovery>,
     found_for: Option<String>,
     /// Entries for the picked game, recomputed only when the game changes.
-    for_game: Vec<(KnownDiscovery, KnownFit)>,
+    for_game: Vec<(KnownDiscovery, KnownFit, bool)>,
     for_game_key: Option<(String, String, Option<String>)>,
+    /// Where the loaded list lives; its `evidence` folder holds screenshots.
+    list_folder: Option<PathBuf>,
+    thumbs: Thumbs,
 }
 
 impl Default for KnownView {
@@ -50,6 +55,8 @@ impl Default for KnownView {
             found_for: None,
             for_game: Vec::new(),
             for_game_key: None,
+            list_folder: None,
+            thumbs: Thumbs::default(),
         }
     }
 }
@@ -91,7 +98,9 @@ impl KnownView {
             return;
         };
         match receiver.try_recv() {
-            Ok(Some((_, Ok(list)))) => {
+            Ok(Some((path, Ok(list)))) => {
+                self.list_folder = path.parent().map(Path::to_path_buf);
+                self.thumbs = Thumbs::default();
                 self.load = Load::Ready(list);
                 self.found_for = None;
                 self.for_game_key = None;
@@ -157,6 +166,7 @@ impl KnownView {
                 self.show_list(ui, &list, game);
             }
         }
+        self.thumbs.show_enlarged(ui.ctx());
         if choose
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("Discoveries list", &["json"])
@@ -172,12 +182,18 @@ impl KnownView {
             let key = (game.platform.clone(), game.title.clone(), file_sha1.clone());
             if self.for_game_key.as_ref() != Some(&key) {
                 let mut kept: Vec<(KnownDiscovery, KnownFit)> = list
-                    .for_game(&game.platform, &game.title)
+                    .for_game(&game.platform, &game.title, file_sha1.as_deref())
                     .into_iter()
-                    .map(|entry| (entry.clone(), entry.fit(file_sha1.as_deref())))
+                    .map(|entry| {
+                        (
+                            entry.clone(),
+                            entry.fit(file_sha1.as_deref()),
+                            entry.is_truncated_name_match(&game.title),
+                        )
+                    })
                     .collect();
                 // Confirmed first, then possible, unchecked and other versions.
-                kept.sort_by_key(|(entry, fit)| (*fit, entry.tier()));
+                kept.sort_by_key(|(entry, fit, _)| (*fit, entry.tier()));
                 kept.truncate(MAX_ROWS);
                 self.for_game = kept;
                 self.for_game_key = Some(key);
@@ -200,8 +216,12 @@ impl KnownView {
                     .size(kit::SMALL)
                     .color(blue::SECONDARY_TEXT),
                 );
-                for (entry, fit) in &self.for_game {
-                    row(ui, entry, Some(*fit));
+                let mut env = RowEnv {
+                    thumbs: &mut self.thumbs,
+                    folder: self.list_folder.as_deref(),
+                };
+                for (entry, fit, truncated) in &self.for_game {
+                    row(ui, entry, Some(*fit), *truncated, &mut env);
                 }
             }
         }
@@ -226,8 +246,12 @@ impl KnownView {
         if self.found.is_empty() {
             ui.label(egui::RichText::new("No known discovery matches.").size(kit::BODY));
         }
+        let mut env = RowEnv {
+            thumbs: &mut self.thumbs,
+            folder: self.list_folder.as_deref(),
+        };
         for entry in &self.found {
-            row(ui, entry, None);
+            row(ui, entry, None, false, &mut env);
         }
     }
 }
@@ -241,7 +265,13 @@ fn game_sha1(game: &Game) -> Option<String> {
         .filter(|sha1| !sha1.trim().is_empty())
 }
 
-fn row(ui: &mut egui::Ui, entry: &KnownDiscovery, fit: Option<KnownFit>) {
+fn row(
+    ui: &mut egui::Ui,
+    entry: &KnownDiscovery,
+    fit: Option<KnownFit>,
+    truncated: bool,
+    env: &mut RowEnv<'_>,
+) {
     let tier = entry.tier().unwrap_or(KnownTier::KnownUntested);
     let chip = match tier {
         KnownTier::Verified => Chip::Good,
@@ -306,6 +336,45 @@ fn row(ui: &mut egui::Ui, entry: &KnownDiscovery, fit: Option<KnownFit>) {
                 .color(blue::SECONDARY_TEXT),
             );
         }
+        if truncated {
+            ui.label(
+                egui::RichText::new(
+                    "The name in the list is a shortened N64 header name that begins this title: \
+                     a possible match, not confirmed.",
+                )
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+        }
+        let loading = entry.loading_level();
+        if loading != KnownLoading::NotStated {
+            ui.horizontal_wrapped(|ui| {
+                match loading {
+                    KnownLoading::RetroArch => {
+                        kit::status_chip(ui, "Loading verified in RetroArch", Chip::Good)
+                    }
+                    _ => kit::status_chip(
+                        ui,
+                        "Verified in the emulator core only, not yet in RetroArch",
+                        Chip::Attention,
+                    ),
+                };
+                match entry.exploration_level() {
+                    KnownExploration::Verified => {
+                        kit::status_chip(ui, "Playable exploration verified", Chip::Good)
+                    }
+                    KnownExploration::Partly => {
+                        kit::status_chip(ui, "Exploration partly verified", Chip::Attention)
+                    }
+                    KnownExploration::NotReproduced => {
+                        kit::status_chip(ui, "Exploration not reproduced", Chip::Problem)
+                    }
+                    KnownExploration::Untested => {
+                        kit::status_chip(ui, "Exploration not tested", Chip::Neutral)
+                    }
+                };
+            });
+        }
         if !entry.tested.is_empty() {
             ui.label(
                 egui::RichText::new(format!("Tested: {}", entry.tested))
@@ -347,8 +416,157 @@ fn row(ui: &mut egui::Ui, entry: &KnownDiscovery, fit: Option<KnownFit>) {
             }
             None => {}
         }
+        let names = entry.evidence_files();
+        if !names.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for name in names {
+                    match env.thumbs.texture(ui.ctx(), env.folder, &entry.id, name) {
+                        Some(texture) => {
+                            let size = texture.size_vec2();
+                            let scale = (160.0 / size.x).min(120.0 / size.y).min(1.0);
+                            let response = ui
+                                .add(egui::ImageButton::new((texture.id(), size * scale)))
+                                .on_hover_text(format!("{name}: click to enlarge"));
+                            if response.clicked() {
+                                env.thumbs.enlarged = Some(format!("{}/{name}", entry.id));
+                            }
+                        }
+                        None => {
+                            ui.label(egui::RichText::new("Screenshot…").size(kit::SMALL));
+                        }
+                    }
+                }
+            });
+        }
     });
     ui.add_space(6.0);
+}
+
+/// The biggest screenshot file read, and the biggest side kept in memory.
+const MAX_EVIDENCE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_EVIDENCE_SIDE: usize = 1280;
+
+enum Thumb {
+    Loading(Receiver<Option<egui::ColorImage>>),
+    Ready(egui::TextureHandle),
+    Missing,
+}
+
+/// Screenshots shown with discoveries: read only from the `evidence` folder
+/// beside the list, on a worker thread, one plain image file each.
+#[derive(Default)]
+struct Thumbs {
+    map: HashMap<String, Thumb>,
+    enlarged: Option<String>,
+}
+
+/// What a row needs to draw its screenshots.
+struct RowEnv<'a> {
+    thumbs: &'a mut Thumbs,
+    folder: Option<&'a Path>,
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Reads one screenshot: `<folder>/evidence/<id>/<name>` must be a plain file
+/// (no link) that stays inside the evidence folder, within the size cap.
+fn read_evidence(folder: &Path, id: &str, name: &str) -> Option<egui::ColorImage> {
+    if !safe_id(id) {
+        return None;
+    }
+    let root = std::fs::canonicalize(folder.join("evidence")).ok()?;
+    let path = root.join(id).join(name);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_EVIDENCE_BYTES {
+        return None;
+    }
+    if !std::fs::canonicalize(&path).ok()?.starts_with(&root) {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let rgba = image::load_from_memory(&bytes)
+        .ok()?
+        .thumbnail(MAX_EVIDENCE_SIDE as u32, MAX_EVIDENCE_SIDE as u32)
+        .to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_raw(),
+    ))
+}
+
+impl Thumbs {
+    /// The texture for one screenshot, starting its load the first time.
+    fn texture(
+        &mut self,
+        ctx: &egui::Context,
+        folder: Option<&Path>,
+        id: &str,
+        name: &str,
+    ) -> Option<egui::TextureHandle> {
+        let key = format!("{id}/{name}");
+        let thumb = self.map.entry(key.clone()).or_insert_with(|| {
+            let Some(folder) = folder.map(Path::to_path_buf) else {
+                return Thumb::Missing;
+            };
+            let (sender, receiver) = channel();
+            let (id, name, repaint) = (id.to_string(), name.to_string(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = sender.send(read_evidence(&folder, &id, &name));
+                repaint.request_repaint();
+            });
+            Thumb::Loading(receiver)
+        });
+        if let Thumb::Loading(receiver) = thumb {
+            match receiver.try_recv() {
+                Ok(Some(image)) => {
+                    *thumb =
+                        Thumb::Ready(ctx.load_texture(key, image, egui::TextureOptions::LINEAR))
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => *thumb = Thumb::Missing,
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100))
+                }
+            }
+        }
+        match thumb {
+            Thumb::Ready(texture) => Some(texture.clone()),
+            _ => None,
+        }
+    }
+
+    /// The enlarged view, closed by its button or Escape.
+    fn show_enlarged(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.enlarged.clone() else {
+            return;
+        };
+        let Some(Thumb::Ready(texture)) = self.map.get(&key) else {
+            self.enlarged = None;
+            return;
+        };
+        let mut open = true;
+        let limit = ctx.screen_rect().size() * 0.85;
+        egui::Window::new("Screenshot")
+            .open(&mut open)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let size = texture.size_vec2();
+                let scale = (limit.x / size.x).min(limit.y / size.y).min(2.0);
+                ui.add(egui::Image::new((texture.id(), size * scale)));
+                if kit::secondary_button(ui, "Close").clicked() {
+                    self.enlarged = None;
+                }
+            });
+        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.enlarged = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -372,6 +590,11 @@ mod tests {
             for _ in 0..2 {
                 let _ = ctx.run(egui::RawInput::default(), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut thumbs = Thumbs::default();
+                        let mut env = RowEnv {
+                            thumbs: &mut thumbs,
+                            folder: None,
+                        };
                         for entry in list.search("", 10) {
                             row(ui, entry, None);
                         }
