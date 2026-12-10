@@ -510,6 +510,8 @@ impl App {
             self.browse_play_batch_controls(ui, &library);
             self.library_filters_panel(ui, &library, sort_in_toolbar, short);
         } else {
+            self.collection_message(ui);
+            self.collection_journal_note(ui);
             self.browse_play_scope_bar(ui, !short);
             // A short window has no room for another row: the same choices are in a
             // menu beside the systems.
@@ -602,21 +604,41 @@ impl App {
         } else {
             format!("Collections, systems and view · {}", chosen.join(" · "))
         };
-        let open = self.browse_play.filters_open;
-        let response = egui::CollapsingHeader::new(RichText::new(title).size(20.0).strong())
-            .id_salt("v2_library_filters")
-            .open(Some(open))
-            .show(ui, |ui| {
-                self.browse_play_scope_bar(ui, !short);
-                if !short {
-                    self.missing_games_bar(ui, library);
-                }
-                self.edition_notices_bar(ui);
-                ui.add_space(theme::SPACE_XS);
-                self.browse_play_systems(ui, library, !sort_in_toolbar, short);
-            });
-        if response.header_response.clicked() {
-            self.browse_play.filters_open = !open;
+        // Errors, the retry offer and the paused note stay in view whether or
+        // not the panel is open.
+        self.collection_message(ui);
+        self.collection_journal_note(ui);
+        // A collection being worked in keeps the panel open: its sort, rename
+        // and delete controls are what the player is using.
+        let working_in_collection = self
+            .collections
+            .scoped()
+            .is_some_and(|view| !view.favourites);
+        let open = self.browse_play.filters_open || working_in_collection;
+        ui.horizontal(|ui| {
+            let arrow = if open { "▾" } else { "▸" };
+            let header = ui.add(
+                egui::Button::new(
+                    RichText::new(format!("{arrow} {title}"))
+                        .size(20.0)
+                        .strong(),
+                )
+                .frame(false),
+            );
+            if header.clicked() && !working_in_collection {
+                self.browse_play.filters_open = !open;
+            }
+            // Surprise me is a headline action: it keeps its place.
+            self.browse_play_surprise_button(ui);
+        });
+        if open {
+            self.browse_play_scope_bar(ui, !short);
+            if !short {
+                self.missing_games_bar(ui, library);
+            }
+            self.edition_notices_bar(ui);
+            ui.add_space(theme::SPACE_XS);
+            self.browse_play_systems(ui, library, !sort_in_toolbar, short);
         }
     }
 
@@ -1412,7 +1434,9 @@ impl App {
                 self.view_menu(ui);
             }
             self.browse_play_verify_button(ui);
-            self.browse_play_surprise_button(ui);
+            if !library_compact(ui.ctx()) {
+                self.browse_play_surprise_button(ui);
+            }
             if with_sort {
                 self.browse_play_sort_control(ui);
             }
@@ -2281,11 +2305,20 @@ impl App {
                                     }
                                 });
                             }
-                            if super::picture_style::applies_to_platform(&game.platform) {
-                                ui.add_space(theme::SPACE_SM);
-                                let target = self.native_workflows.as_ref().and_then(|w| {
-                                    w.display_target(id, &game.archive.absolute_path)
+                            let style_target =
+                                (super::picture_style::applies_to_platform(&game.platform)
+                                    || super::picture_style::is_retroarch_style_system(
+                                        &game.platform,
+                                    ))
+                                .then(|| {
+                                    self.native_workflows.as_ref().and_then(|w| {
+                                        w.display_target(id, &game.archive.absolute_path)
+                                    })
                                 });
+                            if let Some(target) = style_target.filter(|target| {
+                                super::picture_style::offered_for(&game.platform, target.as_ref())
+                            }) {
+                                ui.add_space(theme::SPACE_SM);
                                 egui::CollapsingHeader::new("Picture style")
                                     .id_salt(("v2_picture_style", id))
                                     .default_open(false)
@@ -2295,6 +2328,21 @@ impl App {
                                             &mut self.picture_style,
                                             id,
                                             target.as_ref(),
+                                        )
+                                    });
+                            }
+                            if super::ps2_style::applies_to_platform(&game.platform) {
+                                ui.add_space(theme::SPACE_SM);
+                                egui::CollapsingHeader::new("Picture, performance and audio")
+                                    .id_salt(("v2_ps2_style", id))
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        super::ps2_style::show(
+                                            ui,
+                                            &mut self.ps2_style,
+                                            id,
+                                            &game.archive.absolute_path,
+                                            &game.title,
                                         )
                                     });
                             }

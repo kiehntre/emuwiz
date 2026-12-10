@@ -172,6 +172,24 @@ pub fn verify_three_dsx(path: &Path) -> Result<ThreeDsxEvidence, ThreeDsxRefusal
         ));
     }
     let unreadable = |e: std::io::Error| refuse(ThreeDsxRefusalKind::Unreadable, e.to_string());
+    // A library link (the file itself, or a linked folder above it): the
+    // bytes are read through the shared link gate and the evidence is bound
+    // to the opened target. Azahar is still given the row path.
+    if let Some(bound) = crate::launch::linked_content::linked_file_identity(path) {
+        let before = bound.map_err(|detail| refuse(ThreeDsxRefusalKind::Unreadable, detail))?;
+        let (file, opened) = crate::launch::linked_content::open_content_file(path)
+            .map_err(|detail| refuse(ThreeDsxRefusalKind::Unreadable, detail))?;
+        if opened != before {
+            return Err(refuse(
+                ThreeDsxRefusalKind::ChangedWhileReading,
+                "the .3dsx changed while it was being opened",
+            ));
+        }
+        return hash_three_dsx(path, file, before, || {
+            crate::launch::linked_content::linked_file_identity(path).and_then(Result::ok)
+                == Some(before)
+        });
+    }
     let link = fs::symlink_metadata(path).map_err(unreadable)?;
     if link.file_type().is_symlink() || !link.is_file() {
         return Err(refuse(
@@ -190,7 +208,7 @@ pub fn verify_three_dsx(path: &Path) -> Result<ThreeDsxEvidence, ThreeDsxRefusal
     // stat above is refused or opened without blocking, then caught by the
     // handle-vs-stat identity comparison below.
     #[cfg(unix)]
-    let mut file = {
+    let file = {
         use std::os::unix::fs::OpenOptionsExt;
         fs::OpenOptions::new()
             .read(true)
@@ -199,12 +217,33 @@ pub fn verify_three_dsx(path: &Path) -> Result<ThreeDsxEvidence, ThreeDsxRefusal
             .map_err(unreadable)?
     };
     #[cfg(not(unix))]
-    let mut file = fs::File::open(path).map_err(unreadable)?;
+    let file = fs::File::open(path).map_err(unreadable)?;
     // The handle we hash must be the file we statted.
     if CapturedFileIdentity::capture(&file.metadata().map_err(unreadable)?) != before {
         return Err(refuse(
             ThreeDsxRefusalKind::ChangedWhileReading,
             "the .3dsx changed while it was being opened",
+        ));
+    }
+    hash_three_dsx(path, file, before, || {
+        fs::symlink_metadata(path)
+            .is_ok_and(|metadata| CapturedFileIdentity::capture(&metadata) == before)
+    })
+}
+
+/// Hashes and validates one already opened and identity-checked `.3dsx`.
+/// `unchanged` re-checks the path's identity after the read.
+fn hash_three_dsx(
+    path: &Path,
+    mut file: fs::File,
+    before: CapturedFileIdentity,
+    unchanged: impl Fn() -> bool,
+) -> Result<ThreeDsxEvidence, ThreeDsxRefusal> {
+    let unreadable = |e: std::io::Error| refuse(ThreeDsxRefusalKind::Unreadable, e.to_string());
+    if before.size > AZAHAR_HOMEBREW_MAX_BYTES {
+        return Err(refuse(
+            ThreeDsxRefusalKind::TooLarge,
+            "the .3dsx is larger than the homebrew inspection limit",
         ));
     }
     let mut hasher = Sha256::new();
@@ -229,8 +268,7 @@ pub fn verify_three_dsx(path: &Path) -> Result<ThreeDsxEvidence, ThreeDsxRefusal
         }
         hasher.update(&buffer[..read]);
     }
-    let after = CapturedFileIdentity::capture(&fs::symlink_metadata(path).map_err(unreadable)?);
-    if after != before || total != before.size {
+    if !unchanged() || total != before.size {
         return Err(refuse(
             ThreeDsxRefusalKind::ChangedWhileReading,
             "the .3dsx changed while it was being read",
@@ -466,15 +504,40 @@ mod tests {
     }
 
     #[test]
-    fn symlinks_are_refused() {
+    fn a_library_link_to_the_homebrew_launches_and_a_broken_one_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let real = write(dir.path(), "real.3dsx", &sample_3dsx());
-        let link = dir.path().join("link.3dsx");
+        let library = dir.path().join("library");
+        fs::create_dir(&library).unwrap();
+        let link = library.join("link.3dsx");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert_eq!(
-            verify_three_dsx(&link).unwrap_err().kind,
-            ThreeDsxRefusalKind::NotRegularFile
-        );
+        let exe = fake_azahar(dir.path(), 0);
+        let before = fs::read(&real).unwrap();
+        // The evidence is the real file's bytes, bound to the row (link)
+        // path, which is the path Azahar is given.
+        let evidence = verify_three_dsx(&link).unwrap();
+        assert_eq!(evidence.path, link);
+        assert_eq!(evidence.sha256, verify_three_dsx(&real).unwrap().sha256);
+        let mut process = preflight_and_launch_azahar_homebrew(
+            &request(evidence, &exe),
+            &roots(&exe, dir.path()),
+        )
+        .unwrap();
+        let mut exited = false;
+        for _ in 0..100 {
+            if process.poll().is_some() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(exited, "fixture process never exited");
+        assert_eq!(fs::read(&real).unwrap(), before);
+        // The link leads nowhere: refused with the cause.
+        fs::remove_file(&real).unwrap();
+        let refusal = verify_three_dsx(&link).unwrap_err();
+        assert_eq!(refusal.kind, ThreeDsxRefusalKind::Unreadable);
+        assert!(refusal.detail.contains("not there"), "{}", refusal.detail);
     }
 
     #[test]

@@ -783,7 +783,7 @@ pub(super) fn show_setup(ui: &mut egui::Ui, state: &mut StandaloneLaunchState, o
                 if ui
                     .checkbox(
                         &mut acknowledged,
-                        "I understand each session is temporary: disk changes and saves are discarded",
+                        "I understand the emulator settings of each session are temporary (the game's disk and its saves are kept)",
                     )
                     .changed()
                 {
@@ -903,6 +903,7 @@ pub(super) fn show_offer(
             ui.small(LIMITATION);
             ui.small(FIRMWARE_CAVEAT);
             ui.small(DISPOSABLE_SESSION_WARNING);
+            super::kept_disk::show(ui, state, &request.path, None);
             show_setup(ui, state, false);
             super::show_standalone_launch_action(
                 ui,
@@ -940,7 +941,7 @@ pub(super) fn show_running(ui: &mut egui::Ui, launched: &LaunchedAtari800) {
         video_label(launched.video),
         if launched.basic { "on" } else { "off" }
     ));
-    ui.small("Temporary session on private copies: disk changes and saves are discarded when it closes. Starting the process does not prove the game ran.");
+    ui.small("Temporary session; the game plays from the working disk EmuWiz keeps for it, so what it saves onto the disk is there next time and your original is never changed. Starting the process does not prove the game ran.");
     show_skipped(ui, launched);
 }
 

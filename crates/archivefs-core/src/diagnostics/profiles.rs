@@ -58,7 +58,7 @@ use crate::patch_manager::{
     discover_ppsspp_profiles, discover_rpcs3_profiles, discover_xemu_profiles,
     discover_xenia_profiles, inspect_rpcs3_game, inspect_xemu_game,
     resolve_ppsspp_native_launch_binding, resolve_rpcs3_native_launch_binding,
-    resolve_xemu_native_launch_binding, resolve_xenia_launch_binding, select_dolphin_profile,
+    resolve_xemu_native_launch_binding, resolve_xenia_launch_binding_with, select_dolphin_profile,
 };
 
 /// The one [`LinuxEmulatorInstallationEvidence::installation_form`] value
@@ -1486,6 +1486,10 @@ pub struct DiscoveredProfilesOverrides {
     pub xemu_configuration_root: Option<PathBuf>,
     pub rpcs3_executable: Option<PathBuf>,
     pub rpcs3_configuration_root: Option<PathBuf>,
+    /// The Xenia program chosen in Set up emulator. Unlike the others it is
+    /// not one more candidate for a search (Xenia is never searched for): it
+    /// is the program a standard `<data home>/Xenia` profile is started with.
+    pub xenia_executable: Option<PathBuf>,
 }
 
 impl DiscoveredProfiles {
@@ -1529,13 +1533,15 @@ impl DiscoveredProfiles {
                 discover_pcsx2_profiles(&roots)
                     .map_err(|error| format!("PCSX2 profiles could not be discovered: {error}"))
             });
-        let xenia = if explicit_xenia_roots.is_empty() {
-            None
-        } else {
-            Some(discover_xenia_profiles(&XeniaProfileDiscoveryRoots {
-                explicit_configuration_roots: explicit_xenia_roots,
-            }))
-        };
+        // The standard profile folder is added when Xenia has made it; with
+        // no folder at all there is nothing to discover.
+        let xenia_roots = XeniaProfileDiscoveryRoots {
+            explicit_configuration_roots: explicit_xenia_roots,
+            chosen_executable: overrides.xenia_executable.clone(),
+        }
+        .with_standard_profile(crate::patch_manager::xenia_data_home_from_environment().as_deref());
+        let xenia = (!xenia_roots.explicit_configuration_roots.is_empty())
+            .then(|| discover_xenia_profiles(&xenia_roots));
         let ppsspp = PpssppProfileDiscoveryRoots::from_environment()
             .map_err(|error| format!("PPSSPP profiles could not be discovered: {error}"))
             .map(|mut roots| {
@@ -1953,7 +1959,7 @@ pub fn findings_from_xemu_readiness(assessments: &[XemuReadinessAssessment]) -> 
 pub struct XeniaReadinessAssessment {
     pub profile_id: String,
     pub root_path: EncodedPath,
-    /// `Some` only when [`resolve_xenia_launch_binding`] succeeded.
+    /// `Some` only when [`resolve_xenia_launch_binding_with`] succeeded.
     pub executable: Option<EncodedPath>,
     pub binding_problem: Option<String>,
     /// `true` when a Windows `xenia_canary.exe` exists in the profile
@@ -1964,12 +1970,21 @@ pub struct XeniaReadinessAssessment {
 
 /// Assesses every eligible discovered Xenia profile's launch readiness.
 ///
-/// Read-only: [`resolve_xenia_launch_binding`] inspects only filesystem
+/// Read-only: [`resolve_xenia_launch_binding_with`] inspects only filesystem
 /// metadata, and the `.exe` check is a single `Path::exists` read solely to
 /// word the "Windows-only install" case precisely - it never influences
 /// which binding is chosen.
 pub fn assess_xenia_readiness(
     discovery: Option<&XeniaProfileDiscovery>,
+) -> Vec<XeniaReadinessAssessment> {
+    assess_xenia_readiness_with(discovery, None)
+}
+
+/// [`assess_xenia_readiness`] with the Xenia program chosen in Set up
+/// emulator, bound exactly as a launch would bind it.
+pub fn assess_xenia_readiness_with(
+    discovery: Option<&XeniaProfileDiscovery>,
+    chosen_executable: Option<&Path>,
 ) -> Vec<XeniaReadinessAssessment> {
     let Some(discovery) = discovery else {
         return Vec::new();
@@ -1979,7 +1994,7 @@ pub fn assess_xenia_readiness(
         .iter()
         .filter(|profile| profile.eligible)
         .map(|profile| {
-            let binding = resolve_xenia_launch_binding(profile);
+            let binding = resolve_xenia_launch_binding_with(profile, chosen_executable);
             XeniaReadinessAssessment {
                 profile_id: profile.profile_id.clone(),
                 root_path: EncodedPath::from_path(&profile.configuration_path),
@@ -2002,10 +2017,14 @@ fn xenia_binding_problem(blocker: &XeniaLaunchBlocker) -> String {
             "the profile configuration no longer matches what was discovered".to_string()
         }
         XeniaLaunchBlockerKind::ExecutableMissing => {
-            "no native Linux Xenia executable (xenia_canary or xenia) was found".to_string()
+            "no Xenia program was found beside its settings, and none has been chosen. Choose \
+             your Xenia program (for example the AppImage) under Executable"
+                .to_string()
         }
         XeniaLaunchBlockerKind::ExecutableUnsafe => {
-            "the candidate executable is a symlink or not a regular file".to_string()
+            "the Xenia program is a link, not a regular file, or not a Linux program (an ELF \
+             executable or an AppImage)"
+                .to_string()
         }
         XeniaLaunchBlockerKind::ExecutableNotExecutable => {
             "the candidate executable does not have the execute permission set".to_string()
@@ -3712,6 +3731,7 @@ mod tests {
         write_executable(&root.join("xenia_canary"), b"#!/bin/sh\nexit 0\n");
         discover_xenia_profiles(&crate::patch_manager::XeniaProfileDiscoveryRoots {
             explicit_configuration_roots: vec![root.to_path_buf()],
+            chosen_executable: None,
         })
     }
 
@@ -3742,6 +3762,7 @@ mod tests {
         let discovery =
             discover_xenia_profiles(&crate::patch_manager::XeniaProfileDiscoveryRoots {
                 explicit_configuration_roots: vec![tree.path().to_path_buf()],
+                chosen_executable: None,
             });
         let assessments = assess_xenia_readiness(Some(&discovery));
         let findings = findings_from_xenia_readiness(&assessments);
@@ -3771,6 +3792,7 @@ mod tests {
         let discovery =
             discover_xenia_profiles(&crate::patch_manager::XeniaProfileDiscoveryRoots {
                 explicit_configuration_roots: vec![tree.path().to_path_buf()],
+                chosen_executable: None,
             });
         let assessments = assess_xenia_readiness(Some(&discovery));
         let findings = findings_from_xenia_readiness(&assessments);
@@ -3780,10 +3802,22 @@ mod tests {
             findings[0].measurements.get("windows_exe_present"),
             Some(&Measurement::Flag(false))
         );
+        // Task 4 (Xenia installation binding): the program is no longer
+        // looked for by name only; the person can choose it, so the finding
+        // says where.
         assert!(
             findings[0]
                 .explanation
-                .contains("no native Linux Xenia executable")
+                .contains("no Xenia program was found beside its settings"),
+            "{}",
+            findings[0].explanation
+        );
+        assert!(
+            findings[0]
+                .explanation
+                .contains("Choose your Xenia program"),
+            "{}",
+            findings[0].explanation
         );
     }
 
@@ -3795,6 +3829,7 @@ mod tests {
         let discovery =
             discover_xenia_profiles(&crate::patch_manager::XeniaProfileDiscoveryRoots {
                 explicit_configuration_roots: vec![tree.path().to_path_buf()],
+                chosen_executable: None,
             });
         let assessments = assess_xenia_readiness(Some(&discovery));
         let findings = findings_from_xenia_readiness(&assessments);
@@ -3816,6 +3851,7 @@ mod tests {
         let discovery =
             discover_xenia_profiles(&crate::patch_manager::XeniaProfileDiscoveryRoots {
                 explicit_configuration_roots: vec![tree.path().to_path_buf()],
+                chosen_executable: None,
             });
         let assessments = assess_xenia_readiness(Some(&discovery));
         let findings = findings_from_xenia_readiness(&assessments);

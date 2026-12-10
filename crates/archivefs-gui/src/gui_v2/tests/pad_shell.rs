@@ -1309,7 +1309,7 @@ mod journey {
         // Verify Games sits under the compact layout's filters panel: open the
         // panel with A, then reach and open Verify Games.
         pad.focus(
-            |l| l.starts_with("Collections, systems and view"),
+            |l| l.contains("Collections, systems and view"),
             "the filters panel",
         );
         pad.tap(south);

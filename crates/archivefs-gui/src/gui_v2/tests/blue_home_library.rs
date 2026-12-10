@@ -1014,7 +1014,7 @@ fn the_first_row_of_covers_is_on_screen_at_1080p_and_150_percent() {
     let layout = frame(&context, &mut app, TV);
     let strings = text(&layout);
     assert!(
-        has(&strings, "Collections, systems and view"),
+        has(&strings, "▸ Collections, systems and view"),
         "{strings:?}"
     );
     assert!(!has(&strings, "One per Game"), "the panel starts closed");
@@ -1029,7 +1029,7 @@ fn the_first_row_of_covers_is_on_screen_at_1080p_and_150_percent() {
         "the first card is not fully on screen: {card:?}"
     );
     // The closed panel opens from its header and shows the View choices.
-    let header = text_bounds(&layout, "Collections, systems and view");
+    let header = text_bounds(&layout, "▸ Collections, systems and view");
     click(&context, &mut app, TV, header[0].center());
     let opened = shown(&context, &mut app, TV);
     assert!(has(&opened, "NES") || has(&opened, "SNES"), "{opened:?}");

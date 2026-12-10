@@ -210,6 +210,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         archive_inspector: super::archive_inspector::ArchiveInspectorPageState::default(),
         bezel: super::bezel::BezelPanelState::default(),
         picture_style: super::picture_style::PictureStyleState::default(),
+        ps2_style: super::ps2_style::Ps2StyleState::default(),
         hackhash: super::hackhash::HackHashPageState::default(),
         romm_library: super::romm_library::RommBrowserState::default(),
         romm_library_job: None,
@@ -4975,7 +4976,12 @@ fn gui_v2_primary_action_is_visible_without_scrolling() {
         let actions = if section == Section::Setup {
             vec!["Setup & Doctor"]
         } else if section == Section::Check {
-            vec!["Choose a platform"]
+            // Identify Games lists systems as cards; with no library the page
+            // leads with its title and says to add a game folder first.
+            vec![
+                "Identify Games",
+                "Add a game folder first, then come back to identify your games.",
+            ]
         } else if section == Section::Problems {
             vec![
                 "Nothing needs attention right now.",

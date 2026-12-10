@@ -329,6 +329,13 @@ impl StorageWatch {
         state.probes.remove(path);
     }
 
+    /// Forgets every held answer of one kind of look, for a change that
+    /// affects them all (a prepared copy was made or removed): the next look
+    /// computes afresh instead of handing over the stale answer.
+    pub fn forget_kind(&self, kind: &'static str) {
+        self.state().found.retain(|(held, _), _| *held != kind);
+    }
+
     /// A probe of `path` taken elsewhere (the selected game's card) is
     /// this watch's answer for the file too.
     pub fn note_probe(&self, path: &Path, result: &ProbeResult) {

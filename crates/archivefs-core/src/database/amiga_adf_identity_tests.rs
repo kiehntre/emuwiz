@@ -495,7 +495,12 @@ fn a_verified_single_disk_adf_reaches_the_fs_uae_command_with_a_positional_confi
     media.push(lab.path("amiga", "speedball.adf"));
     assert_eq!(
         command.arguments,
-        vec![emu.config.clone().into_os_string(), media]
+        vec![
+            emu.config.clone().into_os_string(),
+            media,
+            // A library disk is never written: saves go to FS-UAE's own file.
+            "--writable-floppy-images=0".into(),
+        ]
     );
     assert_eq!(
         fs::read(lab.path("amiga", "speedball.adf")).unwrap(),
@@ -636,7 +641,12 @@ fn a_real_tosec_single_disk_adf_reaches_the_fs_uae_command() {
     media.push(&content);
     assert_eq!(
         command.arguments,
-        vec![emu.config.clone().into_os_string(), media]
+        vec![
+            emu.config.clone().into_os_string(),
+            media,
+            // A library disk is never written: saves go to FS-UAE's own file.
+            "--writable-floppy-images=0".into(),
+        ]
     );
 }
 

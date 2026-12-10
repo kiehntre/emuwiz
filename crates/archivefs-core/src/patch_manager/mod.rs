@@ -160,6 +160,7 @@ mod whdload_trainer;
 mod whdload_trainer_discovery;
 mod whdload_trainer_storage;
 // ScummVM’s documented gameplay options stay separate from memory-write cheats.
+mod known_discoveries;
 mod scummvm_trainer;
 mod shared_preview;
 mod shared_transaction;
@@ -772,6 +773,10 @@ pub use import_safety::{
     ImportSourceKind, ImportTrustState, LocalSafetyScanningState, UNKNOWN_CODE_POLICY,
     automatic_execution_allowed, classify_active_content, trust_after_inspection,
 };
+pub use known_discoveries::{
+    KNOWN_DISCOVERIES_MAX_BYTES, KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery,
+    NOT_TESTED_LABEL, Tier as KnownTier, load_known_discoveries, parse_known_discoveries,
+};
 pub use local_cheat_install::{
     LOCAL_CHEAT_SOURCE_NAME, LocalCheatFileDiscovery, LocalCheatFileError, LocalCheatFileLocation,
     discover_local_retroarch_cheat_file,
@@ -1209,12 +1214,14 @@ pub use xenia_install_plan::{
 };
 pub use xenia_local::{
     LocalXeniaDiscovery, LocalXeniaFileError, LocalXeniaInstallState, MAX_LOCAL_XENIA_PATCH_BYTES,
-    XENIA_MAX_PROFILES, XeniaDirectoryIdentity, XeniaInstallationType, XeniaLaunchBinding,
-    XeniaLaunchBlocker, XeniaLaunchBlockerKind, XeniaPatchesDirectoryState, XeniaProfile,
-    XeniaProfileBlocker, XeniaProfileBlockerKind, XeniaProfileDiscovery,
-    XeniaProfileDiscoveryRoots, XeniaProfileScope, check_local_xenia_install_state,
-    discover_local_xenia_patch_file, discover_xenia_profiles, load_local_xenia_destination,
-    resolve_xenia_launch_binding, stage_local_xenia_patch_file,
+    XENIA_MAX_PROFILES, XENIA_STANDARD_PROFILE_FOLDER, XeniaDirectoryIdentity,
+    XeniaInstallationType, XeniaLaunchBinding, XeniaLaunchBlocker, XeniaLaunchBlockerKind,
+    XeniaPatchesDirectoryState, XeniaProfile, XeniaProfileBlocker, XeniaProfileBlockerKind,
+    XeniaProfileDiscovery, XeniaProfileDiscoveryRoots, XeniaProfileScope,
+    check_local_xenia_install_state, discover_local_xenia_patch_file, discover_xenia_profiles,
+    load_local_xenia_destination, resolve_xenia_launch_binding, resolve_xenia_launch_binding_with,
+    stage_local_xenia_patch_file, standard_xenia_configuration_root,
+    validate_chosen_xenia_executable, xenia_data_home_from_environment, xenia_profile_data_home,
 };
 pub use xenia_patch_document::{
     MAX_BYTE_ARRAY_BYTES, MAX_HASHES_PER_FILE, MAX_MEDIA_IDS_PER_FILE, MAX_PATCH_FILE_BYTES,

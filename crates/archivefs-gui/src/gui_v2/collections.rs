@@ -730,8 +730,6 @@ impl App {
     /// `with_view` puts the View choices (All Games, One per Game, ...) on this
     /// row, so the grid keeps a line of height.
     pub(super) fn browse_play_scope_bar(&mut self, ui: &mut egui::Ui, with_view: bool) {
-        self.collection_message(ui);
-        self.collection_journal_note(ui);
         if !self.collections.ready() {
             if with_view {
                 self.one_per_game_bar(ui);

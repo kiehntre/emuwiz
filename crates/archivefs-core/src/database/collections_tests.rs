@@ -980,3 +980,113 @@ fn a_path_reused_and_saved_after_the_record_never_follows_it() {
         let _ = original;
     }
 }
+
+/// A small valid Game Boy cartridge, so the rows carry a system and an
+/// identity read from the file itself.
+fn game_boy_rom(tag: u8) -> Vec<u8> {
+    const LOGO: [u8; 48] = [
+        0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00,
+        0x0D, 0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E, 0xDC, 0xCC, 0x6E, 0xE6, 0xDD, 0xDD,
+        0xD9, 0x99, 0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC, 0xDD, 0xDC, 0x99, 0x9F, 0xBB,
+        0xB9, 0x33, 0x3E,
+    ];
+    let mut rom = vec![0u8; 0x8000];
+    rom[0x104..0x134].copy_from_slice(&LOGO);
+    rom[0x134..0x13C].copy_from_slice(b"SYNTH GB");
+    rom[0x13C] = tag;
+    rom[0x14D] = crate::gb_header_evidence::compute_header_checksum(&rom).unwrap();
+    rom[0x200] = tag;
+    rom
+}
+
+/// Owner 2026-12-05 (instruction 16): a game that cannot be reached keeps
+/// its library row, identity, details and what is tied to its row (its
+/// Favourites membership; save links are kept by the same row path) across
+/// a reload of the library and a rescan while it is away, and has all of it
+/// back unchanged when it returns. One game is behind a link whose drive
+/// goes away; the other is a plain file that goes away.
+#[test]
+fn a_game_that_cannot_be_reached_keeps_its_row_identity_and_membership_and_gets_them_back() {
+    let mut f = fixture(&[]);
+    let root = f.source.parent().unwrap().to_path_buf();
+    let drive = root.join("drive");
+    fs::create_dir_all(&drive).unwrap();
+    // A folder named for its system, as in an ordinary collection.
+    let games = f.source.join("gb");
+    fs::create_dir_all(&games).unwrap();
+    fs::write(drive.join("Linked.gb"), game_boy_rom(1)).unwrap();
+    std::os::unix::fs::symlink(drive.join("Linked.gb"), games.join("Linked.gb")).unwrap();
+    fs::write(games.join("Plain.gb"), game_boy_rom(2)).unwrap();
+    scan_and_persist(&mut f.database, &f.config, "first").unwrap();
+    let favourites_id = f.database.favourites_collection_id().unwrap();
+    for name in ["Linked.gb", "Plain.gb"] {
+        let id = id_of(&f.database, name);
+        f.database
+            .add_game_to_collection(favourites_id, id)
+            .unwrap();
+    }
+    // Everything a row holds except when it was last seen, and whether it
+    // is marked as not found.
+    let rows = |database: &Database| {
+        let mut rows: Vec<_> = database
+            .load_archives()
+            .unwrap()
+            .into_iter()
+            .map(|mut row| {
+                row.last_seen_at.clear();
+                let away = row.last_verified_missing_at.take().is_some();
+                (row, away)
+            })
+            .collect();
+        rows.sort_by_key(|(row, _)| row.id);
+        rows
+    };
+    let first = rows(&f.database);
+    let members = favourites(&f.database);
+    assert_eq!(first.len(), 2);
+    assert_eq!(members.len(), 2);
+    for (row, away) in &first {
+        assert!(!away);
+        assert!(row.platform.is_some(), "the fixture has a system: {row:?}");
+    }
+    let reloaded = |path: &PathBuf| {
+        let database = Database::open_read_only(path).unwrap();
+        (rows(&database), favourites(&database))
+    };
+    assert_eq!(reloaded(&f.db_path), (first.clone(), members.clone()));
+
+    // The drive goes away and the plain file with it.
+    fs::rename(&drive, root.join("drive.away")).unwrap();
+    fs::rename(games.join("Plain.gb"), root.join("Plain.gb.away")).unwrap();
+    scan_and_persist(&mut f.database, &f.config, "away").unwrap();
+    let while_away = rows(&f.database);
+    assert_eq!(favourites(&f.database), members);
+    assert_eq!(reloaded(&f.db_path), (while_away.clone(), members.clone()));
+    assert_eq!(while_away.len(), 2);
+    for ((before, _), (now, _)) in first.iter().zip(&while_away) {
+        assert_eq!(now, before, "nothing about the game was lost while away");
+    }
+    // The link's target cannot be reached, which is not "not found"; the
+    // plain file is recorded as not found, and is still there.
+    let away_of = |name: &str| {
+        while_away
+            .iter()
+            .find(|(row, _)| row.absolute_path.ends_with(name))
+            .unwrap()
+            .1
+    };
+    assert!(!away_of("Linked.gb"));
+    assert!(away_of("Plain.gb"));
+    assert!(
+        games.join("Linked.gb").is_symlink(),
+        "the link is left alone"
+    );
+
+    // Both return.
+    fs::rename(root.join("drive.away"), &drive).unwrap();
+    fs::rename(root.join("Plain.gb.away"), games.join("Plain.gb")).unwrap();
+    scan_and_persist(&mut f.database, &f.config, "back").unwrap();
+    assert_eq!(rows(&f.database), first);
+    assert_eq!(favourites(&f.database), members);
+    assert_eq!(reloaded(&f.db_path), (first, members));
+}
