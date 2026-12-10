@@ -8,7 +8,7 @@
 use archivefs_core::dat::reaudit::{GameRecheck, ReauditCatalogues, recheck_game};
 use archivefs_core::dat::rom_organisation::game_rename::{
     ApprovalSurface, GameRenamePreview, RetroArchSaveLocations, apply_game_rename, approve_preview,
-    preview_game_rename, refuse_if_unfinished_rename,
+    preview_game_folder_rename, preview_game_rename, refuse_if_unfinished_rename,
 };
 use eframe::egui::{self, RichText};
 

@@ -108,6 +108,9 @@ impl ApprovalSurface {
     }
 }
 
+/// Journal marker on a save entry carried with its game (for History wording).
+pub const SAVE_ENTRY_KEY: &str = crate::database::organisation_paths::SAVE_KEY;
+
 /// Journal marker on every renamed game: which surface approved it.
 pub const APPROVAL_SURFACE_KEY: &str = "emuwiz_rename_approved_by_v1";
 
