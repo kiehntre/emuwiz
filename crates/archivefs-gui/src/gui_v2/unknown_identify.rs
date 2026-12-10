@@ -578,11 +578,20 @@ pub(super) fn hasheous_suggestion_for(
         return None;
     }
     let proposal = result.proposal.as_ref()?;
-    Some(
+    let mut suggestion =
         archivefs_core::dat::current_dat_identity::CandidateName::hasheous_suggestion(
             proposal.title.clone(),
-        ),
-    )
+        );
+    // Hash evidence and the name it points to are different things: the hash
+    // matched a record, and the title is that record's metadata, relayed by
+    // Hasheous. Both are said, and neither is EmuWiz's own verification.
+    let hashes: Vec<String> = proposal.matched_by.iter().map(HashBasis::label).collect();
+    suggestion.source_label = format!(
+        "Hasheous suggestion (matched on {}; title relayed from {}; not verified)",
+        hashes.join(" and "),
+        proposal.sources.join(", ")
+    );
+    Some(suggestion)
 }
 
 /// What one batch needs; tests pass fakes and a zero interval.

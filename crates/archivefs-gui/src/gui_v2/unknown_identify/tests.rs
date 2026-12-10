@@ -318,7 +318,14 @@ fn only_a_settled_match_becomes_a_labelled_hasheous_suggestion() {
     let (results, _) = run(&rows, &deps(&fake, None));
     let suggestion = hasheous_suggestion_for(&results, 1).expect("matched game");
     assert_eq!(suggestion.name, "Fixture Quest (Europe)");
-    assert_eq!(suggestion.source_label, "Hasheous");
+    assert!(suggestion.source_label.starts_with("Hasheous suggestion"));
+    assert!(suggestion.source_label.contains("saved whole-file SHA-1"));
+    assert!(
+        suggestion
+            .source_label
+            .contains("title relayed from No-Intro")
+    );
+    assert!(suggestion.source_label.contains("not verified"));
     assert_eq!(suggestion.source, CandidateSource::Hasheous);
     assert_eq!(suggestion.status, CandidateNameStatus::SuggestionOnly);
     assert!(hasheous_suggestion_for(&results, 2).is_none(), "unmatched");
