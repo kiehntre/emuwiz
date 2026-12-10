@@ -187,7 +187,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuidanceState, context: Guidan
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                paint_face(ui, selected.mascot, FACE_SIZE, colour);
+                super::character::face(ui, selected.mascot, FACE_SIZE, colour);
                 ui.vertical(|ui| {
                     ui.strong(format!("Mr Wizzy · {}", selected.category.label()));
                     ui.add(egui::Label::new(&selected.message).wrap());
@@ -224,129 +224,6 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuidanceState, context: Guidan
 
 /// Side of Mr Wizzy's face in the slot.
 const FACE_SIZE: f32 = 56.0;
-
-/// A small painted placeholder for the character while the final artwork is
-/// chosen: hat, face, beard and an expression that follows the message's mood.
-/// Painted, not bitmap, so it stays sharp at every scale.
-fn paint_face(ui: &mut egui::Ui, mood: MascotState, size: f32, accent: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    let c = rect.center();
-    let u = size / 56.0;
-    painter.circle_filled(c, size * 0.5, egui::Color32::from_rgb(20, 28, 70));
-    painter.circle_stroke(c, size * 0.5 - 0.5, egui::Stroke::new(1.5 * u, accent));
-    // Beard, then face, then hat over the forehead.
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            c + egui::vec2(-15.0 * u, 2.0 * u),
-            c + egui::vec2(15.0 * u, 2.0 * u),
-            c + egui::vec2(0.0, 24.0 * u),
-        ],
-        egui::Color32::from_rgb(240, 243, 255),
-        egui::Stroke::NONE,
-    ));
-    painter.circle_filled(
-        c + egui::vec2(0.0, -3.0 * u),
-        12.0 * u,
-        egui::Color32::from_rgb(243, 203, 166),
-    );
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            c + egui::vec2(-17.0 * u, -8.0 * u),
-            c + egui::vec2(17.0 * u, -8.0 * u),
-            c + egui::vec2(8.0 * u, -26.0 * u),
-        ],
-        egui::Color32::from_rgb(90, 63, 224),
-        egui::Stroke::NONE,
-    ));
-    painter.line_segment(
-        [
-            c + egui::vec2(-17.0 * u, -8.0 * u),
-            c + egui::vec2(17.0 * u, -8.0 * u),
-        ],
-        egui::Stroke::new(2.5 * u, egui::Color32::from_rgb(255, 216, 74)),
-    );
-    let ink = egui::Color32::from_rgb(42, 47, 110);
-    let brow = egui::Stroke::new(1.6 * u, egui::Color32::WHITE);
-    let (left, right) = (
-        c + egui::vec2(-5.0 * u, -3.0 * u),
-        c + egui::vec2(5.0 * u, -3.0 * u),
-    );
-    match mood {
-        MascotState::Success => {
-            // Happy closed eyes and a smile.
-            for eye in [left, right] {
-                painter.line_segment(
-                    [
-                        eye + egui::vec2(-2.5 * u, 0.5 * u),
-                        eye + egui::vec2(0.0, -1.5 * u),
-                    ],
-                    egui::Stroke::new(1.6 * u, ink),
-                );
-                painter.line_segment(
-                    [
-                        eye + egui::vec2(0.0, -1.5 * u),
-                        eye + egui::vec2(2.5 * u, 0.5 * u),
-                    ],
-                    egui::Stroke::new(1.6 * u, ink),
-                );
-            }
-        }
-        _ => {
-            painter.circle_filled(left, 1.9 * u, ink);
-            painter.circle_filled(right, 1.9 * u, ink);
-        }
-    }
-    // Brows and mouth carry the mood.
-    let (lb, rb): ((f32, f32), (f32, f32)) = match mood {
-        MascotState::Thinking => ((0.0, 0.0), (-2.5, -2.5)),
-        MascotState::Warning => ((1.5, -1.5), (-1.5, 1.5)),
-        MascotState::Concerned => ((-1.5, 1.5), (1.5, -1.5)),
-        _ => ((0.0, 0.0), (0.0, 0.0)),
-    };
-    painter.line_segment(
-        [
-            left + egui::vec2(-3.0 * u, (-4.0 + lb.0) * u),
-            left + egui::vec2(3.0 * u, (-4.0 + lb.1) * u),
-        ],
-        brow,
-    );
-    painter.line_segment(
-        [
-            right + egui::vec2(-3.0 * u, (-4.0 + rb.0) * u),
-            right + egui::vec2(3.0 * u, (-4.0 + rb.1) * u),
-        ],
-        brow,
-    );
-    let mouth = c + egui::vec2(0.0, 5.0 * u);
-    match mood {
-        MascotState::Success | MascotState::Helpful | MascotState::Neutral => {
-            painter.line_segment(
-                [
-                    mouth + egui::vec2(-3.0 * u, 0.0),
-                    mouth + egui::vec2(0.0, 1.5 * u),
-                ],
-                egui::Stroke::new(1.4 * u, ink),
-            );
-            painter.line_segment(
-                [
-                    mouth + egui::vec2(0.0, 1.5 * u),
-                    mouth + egui::vec2(3.0 * u, 0.0),
-                ],
-                egui::Stroke::new(1.4 * u, ink),
-            );
-        }
-        _ => {
-            painter.line_segment(
-                [
-                    mouth + egui::vec2(-2.5 * u, 1.0 * u),
-                    mouth + egui::vec2(2.5 * u, 1.0 * u),
-                ],
-                egui::Stroke::new(1.4 * u, ink),
-            );
-        }
-    }
-}
 
 /// Page-authored explanation using the same approved Blue Mr Wizzy presentation.
 /// The owning workflow supplies its own explicit-choice context, never an authority claim.

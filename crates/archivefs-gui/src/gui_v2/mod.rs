@@ -16,6 +16,7 @@ mod bg_readiness;
 mod big_picture;
 mod browse_play;
 mod card_restore;
+mod character;
 mod cheat_extras_page;
 mod cheat_finder_page;
 mod cheats_centre;
