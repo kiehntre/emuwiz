@@ -9379,9 +9379,15 @@ impl Database {
         }
         // A disc verified as a CUE sheet plus its files is only current while
         // every one of those files is still the object that was hashed.
-        if !persisted.disc_members_unchanged() {
-            summary.provenance_freshness =
-                crate::dat::library_identity_summary::DatProvenanceFreshness::Stale;
+        // A file that changed, vanished or was never recorded makes it stale.
+        // One that is merely uncertain (storage that cannot show a change:
+        // network, FUSE, ratarmount) stays Unknown, as for any single file
+        // above: its content is not known to differ, only unproven.
+        match persisted.disc_files_state() {
+            DiscFileState::Unchanged | DiscFileState::IdentityUncertain(_) => {}
+            DiscFileState::Changed(_) | DiscFileState::Missing(_) | DiscFileState::NotRecorded => {
+                summary.provenance_freshness = DatProvenanceFreshness::Stale;
+            }
         }
         Ok(Some(summary))
     }
@@ -23473,6 +23479,7 @@ echo "$out"
                 completeness,
                 archive_member: None,
                 disc_members: Vec::new(),
+                disc_member_hashes: Vec::new(),
                 audit_file: None,
             }
         }
@@ -23498,6 +23505,7 @@ echo "$out"
                 completeness,
                 archive_member: None,
                 disc_members: Vec::new(),
+                disc_member_hashes: Vec::new(),
                 audit_file: None,
             }
         }
