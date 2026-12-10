@@ -178,10 +178,14 @@ impl App {
                 self.check_platform(platform);
             }
             Some(Pressed::SetUpArcade(platform)) => {
-                if let Some(workflows) = self.native_workflows.as_mut() {
-                    workflows.app.sources_ui.arcade_setup_requested = true;
-                }
-                self.check_platform(platform);
+                // The same guided page the readiness card opens, with the
+                // workflows started if this is the first time they are needed.
+                let context = ui.ctx().clone();
+                let workflows = self.native_workflows.get_or_insert_with(|| {
+                    Box::new(super::native_workflows::NativeWorkflows::new(context))
+                });
+                workflows.app.sources_ui.arcade_setup_requested = true;
+                self.go(super::Route::PlatformCheck(platform));
             }
             None => {}
         }
