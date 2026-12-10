@@ -333,7 +333,8 @@ Stop doing:
 These protections stay non-negotiable: game files and source archives are
 read-only, real user data is never used for destructive tests, the HOLD lists and
 guard hooks are never weakened or bypassed, no virtual input devices, stop only your
-own processes, no `gh pr merge --auto`, and hints never become verified identity.
+own processes, `gh pr merge --auto` only in the pinned form authorised in the CI section (own PR, required checks
+and reviews passed, base protected `main`, no owner HOLD), and hints never become verified identity.
 
 ## Automatic repair and security policy
 
