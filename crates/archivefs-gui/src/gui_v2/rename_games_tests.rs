@@ -115,3 +115,22 @@ fn rename_games_library_context_actions_set_scope_and_route_to_the_page() {
         other => panic!("expected a platform scope, got {other:?}"),
     }
 }
+
+#[test]
+fn use_the_whole_library_scopes_every_game_of_every_system() {
+    let ctx = egui::Context::default();
+    let mut app = crate::gui_v2::tests::fixture(&ctx);
+    app.library = std::sync::Arc::new(crate::gui_v2::library::Library::new(vec![
+        crate::gui_v2::tests::archive(1, "Alpha", Some("SNES")),
+        crate::gui_v2::tests::archive(2, "Beta", Some("NES")),
+        crate::gui_v2::tests::archive(3, "Gamma", Some("Mega Drive")),
+    ]));
+    app.rename_games_act(RenameAction::ChooseWholeLibrary);
+    match app.canonical_organisation.scope() {
+        Some(OrganisationScope::Platforms { names, games }) => {
+            assert_eq!(names.len(), 3, "every system");
+            assert_eq!(games.len(), 3, "every game");
+        }
+        other => panic!("expected a whole-library scope, got {other:?}"),
+    }
+}

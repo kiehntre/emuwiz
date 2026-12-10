@@ -2460,3 +2460,101 @@ fn a_refused_undo_leaves_no_recreated_folder_behind() {
         "no empty recreated folder is left behind"
     );
 }
+
+/// A new name that is already another file in the folder is refused in words,
+/// and nothing changes.
+#[test]
+fn a_new_name_that_an_existing_file_already_has_is_refused() {
+    let mut lib = Lib::new("one.nes", Some("nes"));
+    let other = add_game(&mut lib, "two.nes");
+    let refused = preview_game_rename(&lib.db, &lib.game, "two", 1, &none()).unwrap_err();
+    assert!(refused.contains("Nothing was changed"), "{refused}");
+    assert!(lib.game.exists() && other.exists());
+}
+
+/// A batch scoping a playlist AND its own member cue is refused for the
+/// pair: the cue would be renamed twice (once with the set, once alone).
+#[test]
+fn a_batch_scoping_a_playlist_and_its_own_member_cue_is_refused() {
+    use super::name_sources::{NameSource, RuleGame, preview_by_rule};
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let m3u = multi_disc_set(&mut lib);
+    let cue = lib.root.join("nes").join("Final (Disc 1).cue");
+    let games: Vec<RuleGame> = [m3u, cue]
+        .into_iter()
+        .map(|path| RuleGame {
+            title: "t".into(),
+            path,
+            platform: "PSX".into(),
+        })
+        .collect();
+    let rows = preview_by_rule(
+        &lib.db,
+        &games,
+        &NameSource::FindReplace {
+            find: "Final".into(),
+            replace: "Fantasy".into(),
+            case_sensitive: true,
+        },
+        &Default::default(),
+        &Default::default(),
+        1,
+        &none(),
+        false,
+    );
+    let ok = rows.iter().filter(|row| row.preview.is_ok()).count();
+    assert!(
+        ok <= 1,
+        "the set and its own cue are not both renamed: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.preview.is_err()),
+        "one of the pair is refused in words"
+    );
+}
+
+/// A big rule preview is streamed in bounded chunks and nothing is capped.
+#[test]
+fn a_preview_is_streamed_in_bounded_chunks_without_a_cap() {
+    use super::name_sources::{NameSource, PREVIEW_CHUNK, RuleGame, preview_by_rule_streaming};
+    let lib = Lib::new("a.nes", Some("nes"));
+    let games: Vec<RuleGame> = (0..2 * PREVIEW_CHUNK + 5)
+        .map(|n| RuleGame {
+            path: lib.root.join("nes").join(format!("g{n}.nes")),
+            title: format!("g{n}"),
+            platform: "NES".into(),
+        })
+        .collect();
+    let mut sizes = Vec::new();
+    preview_by_rule_streaming(
+        &lib.db,
+        &games,
+        &NameSource::Cleanup,
+        &Default::default(),
+        &Default::default(),
+        1,
+        &none(),
+        false,
+        None,
+        &mut |chunk| sizes.push(chunk.len()),
+    );
+    assert_eq!(sizes, vec![PREVIEW_CHUNK, PREVIEW_CHUNK, 5]);
+}
+
+/// Undo says in words that the old folder was put back.
+#[test]
+fn undo_says_when_the_old_folder_was_put_back() {
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let game = add_game_in_folder(&mut lib, "Old Game", "Old Game.nes");
+    let preview = preview_game_folder_rename(&lib.db, &game, "New Game", 1, &none()).unwrap();
+    let applied =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let message = super::game_rename::undo_rename_by_id(
+        &lib.journal(),
+        &applied.transaction.transaction_id,
+        &no_cancel(),
+    )
+    .unwrap();
+    assert!(message.contains("old folder was put back"), "{message}");
+    assert!(game.exists());
+}

@@ -359,9 +359,44 @@ pub fn preview_by_rule_with_control(
     with_folder: bool,
     control: Option<&PreviewControl>,
 ) -> Vec<RuleRow> {
+    let mut all = Vec::with_capacity(games.len());
+    preview_by_rule_streaming(
+        database,
+        games,
+        source,
+        overrides,
+        catalogues,
+        generation,
+        save_locations,
+        with_folder,
+        control,
+        &mut |chunk| all.extend(chunk),
+    );
+    all
+}
+
+/// Games previewed per chunk handed to the page.
+pub const PREVIEW_CHUNK: usize = 200;
+
+/// The preview built in chunks of [`PREVIEW_CHUNK`] rows: each full chunk is
+/// handed to `sink` and dropped here, so this worker's memory stays bounded
+/// whatever the number of games (no cap). Stops between games on cancel.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_by_rule_streaming(
+    database: &crate::Database,
+    games: &[RuleGame],
+    source: &NameSource,
+    overrides: &HashMap<std::path::PathBuf, NameSource>,
+    catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    generation: u64,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+    with_folder: bool,
+    control: Option<&PreviewControl>,
+    sink: &mut dyn FnMut(Vec<RuleRow>),
+) {
     use std::sync::atomic::Ordering;
     let mut taken: std::collections::HashSet<std::path::PathBuf> = Default::default();
-    let mut rows = Vec::with_capacity(games.len());
+    let mut rows = Vec::with_capacity(PREVIEW_CHUNK);
     for (index, game) in games.iter().enumerate() {
         if let Some(control) = control {
             if control.cancel.load(Ordering::Relaxed) {
@@ -483,8 +518,13 @@ pub fn preview_by_rule_with_control(
             candidates,
             preview,
         });
+        if rows.len() >= PREVIEW_CHUNK {
+            sink(std::mem::take(&mut rows));
+        }
     }
-    rows
+    if !rows.is_empty() {
+        sink(rows);
+    }
 }
 
 /// The previews a rule's reviewed rows would apply, with the person's

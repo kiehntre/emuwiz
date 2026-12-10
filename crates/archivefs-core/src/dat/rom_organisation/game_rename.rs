@@ -1109,10 +1109,20 @@ pub fn undo_rename_by_id(
         .ok_or("That rename is no longer in History. Nothing was changed.")?;
     let mut opened = super::open_history_transaction_for_undo(journal_dir, &found)?;
     let root = PathBuf::from(&opened.source_scan_root);
+    let folder_put_back = opened.entries.iter().any(|entry| {
+        entry
+            .unknown
+            .contains_key(crate::dat::rename_apply::model::RECREATE_SOURCE_DIR_KEY)
+    });
     let done = super::rollback_organisation_transaction(&mut opened, journal_dir, cancel, &root)
         .map_err(|error| error.to_string())?;
     if done.rollback.result == crate::dat::rename_apply::RollbackResult::FullyRolledBack {
-        Ok("Undone: every name, save and sheet is back as it was.".into())
+        Ok(if folder_put_back {
+            "Undone: every name, save and sheet is back as it was, and the game's old folder was put back."
+        } else {
+            "Undone: every name, save and sheet is back as it was."
+        }
+        .into())
     } else {
         Err(format!(
             "Undo did not finish ({:?}). Open History and try Undo there.",

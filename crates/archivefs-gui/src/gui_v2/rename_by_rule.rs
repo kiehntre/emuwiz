@@ -9,13 +9,40 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
 use archivefs_core::dat::rom_organisation::name_sources::{
     CandidateName, CandidateStatus, NameSource, PreviewControl, RuleGame, RuleRow, apply_by_rule,
-    preview_by_rule_with_control, recheck_rule_candidate, rule_previews,
+    recheck_rule_candidate, rule_previews,
 };
 use eframe::egui;
 
 use super::App;
 use crate::rom_organisation_page::scope::OrganisationScope;
 use crate::ui::page_kit::{self, Chip};
+
+/// Games applied per transaction. A smaller batch is one transaction and one
+/// History entry; a larger one is applied in whole batches so progress and
+/// Cancel work between them, and one Undo puts every batch back.
+pub const APPLY_CHUNK: usize = 250;
+
+/// What the preview worker sends the page.
+pub(super) enum PreviewMsg {
+    Rows(Vec<RuleRow>),
+    Done,
+}
+
+fn fingerprint(
+    rows: &[RuleRow],
+    excluded: &std::collections::HashSet<std::path::PathBuf>,
+    keep_title: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let kept: Vec<RuleRow> = rows
+        .iter()
+        .filter(|row| !excluded.contains(&row.source))
+        .cloned()
+        .collect();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!("{:?}", rule_previews(&kept, keep_title)).hash(&mut hasher);
+    hasher.finish()
+}
 
 /// Rows drawn per page of the preview (the preview itself has no cap).
 pub(super) const PAGE_ROWS: usize = 100;
@@ -56,7 +83,7 @@ pub(super) struct RuleState {
     /// Also rename each game's own folder when it holds only that game.
     pub with_folder: bool,
     /// History id of the last Apply on this page, for its one Undo.
-    pub last_transaction: Option<String>,
+    pub last_transaction: Vec<String>,
     /// Games taken out of this rename with their checkbox; Apply and its
     /// approval cover only the others.
     pub excluded: std::collections::HashSet<std::path::PathBuf>,
@@ -70,7 +97,15 @@ pub(super) struct RuleState {
     pub previewed_at: Option<std::time::Instant>,
     last_paths: Vec<std::path::PathBuf>,
     undoing: Option<Receiver<Result<String, String>>>,
-    previewing: Option<Receiver<Vec<RuleRow>>>,
+    previewing: Option<Receiver<PreviewMsg>>,
+    apply_control: Option<std::sync::Arc<PreviewControl>>,
+    /// Games per Apply batch; 0 means [`APPLY_CHUNK`] (a test sets it small).
+    pub apply_chunk: usize,
+    apply_total: usize,
+    /// The games of the preview on show, to rebuild it when it has expired.
+    last_games: Vec<RuleGame>,
+    /// Set while an expired preview is rebuilt for Apply: what it looked like.
+    revalidating: Option<u64>,
     applying: Option<Receiver<Vec<AppliedRow>>>,
     pub message: Option<String>,
     /// Test seam: library database, History folder and save locations.
@@ -143,8 +178,9 @@ impl RuleState {
         self.total = games.len();
         self.page = 0;
         let (sender, receiver) = std::sync::mpsc::channel();
+        self.last_games = games.clone();
         std::thread::spawn(move || {
-            let rows = match archivefs_core::Database::open_read_only(&database) {
+            match archivefs_core::Database::open_read_only(&database) {
                 Ok(db) => {
                     // Read from the person's settings, on the worker.
                     let catalogues = if cfg!(test) {
@@ -154,7 +190,7 @@ impl RuleState {
                             .map(|loaded| loaded.configured())
                             .unwrap_or_default()
                     };
-                    preview_by_rule_with_control(
+                    archivefs_core::dat::rom_organisation::name_sources::preview_by_rule_streaming(
                         &db,
                         &games,
                         &source,
@@ -164,21 +200,27 @@ impl RuleState {
                         &saves,
                         with_folder,
                         Some(&control),
-                    )
+                        &mut |chunk| {
+                            let _ = sender.send(PreviewMsg::Rows(chunk));
+                        },
+                    );
                 }
-                Err(error) => games
-                    .iter()
-                    .map(|game| RuleRow {
-                        source: game.path.clone(),
-                        title: game.title.clone(),
-                        current: String::new(),
-                        proposed: None,
-                        candidates: Vec::new(),
-                        preview: Err(format!("Could not open the library: {error}")),
-                    })
-                    .collect(),
-            };
-            let _ = sender.send(rows);
+                Err(error) => {
+                    let rows = games
+                        .iter()
+                        .map(|game| RuleRow {
+                            source: game.path.clone(),
+                            title: game.title.clone(),
+                            current: String::new(),
+                            proposed: None,
+                            candidates: Vec::new(),
+                            preview: Err(format!("Could not open the library: {error}")),
+                        })
+                        .collect();
+                    let _ = sender.send(PreviewMsg::Rows(rows));
+                }
+            }
+            let _ = sender.send(PreviewMsg::Done);
         });
         self.previewing = Some(receiver);
     }
@@ -195,17 +237,33 @@ impl RuleState {
         if self.previewed_at.is_none_or(|at| {
             at.elapsed() > archivefs_core::dat::rom_organisation::game_rename::APPROVAL_LIFETIME
         }) {
-            self.message = Some(
-                "This preview is out of date. Preview the names again, then rename. Nothing was changed."
-                    .into(),
-            );
-            self.rows.clear();
+            // The preview is too old for its approval: rebuild it on the
+            // worker with the same choices and apply only if it is identical.
+            if self.last_games.is_empty() {
+                self.message =
+                    Some("Preview the names again, then rename. Nothing was changed.".into());
+                return;
+            }
+            let before = fingerprint(&self.rows, &self.excluded, self.keep_title);
+            let games = self.last_games.clone();
+            self.start_preview(games);
+            if self.previewing.is_some() {
+                self.revalidating = Some(before);
+            }
             return;
         }
         let excluded = std::mem::take(&mut self.excluded);
         let mut rows = std::mem::take(&mut self.rows);
         rows.retain(|row| !excluded.contains(&row.source));
         let keep_title = self.keep_title;
+        let chunk = if self.apply_chunk == 0 {
+            APPLY_CHUNK
+        } else {
+            self.apply_chunk
+        };
+        let control = std::sync::Arc::new(PreviewControl::default());
+        self.apply_control = Some(control.clone());
+        self.apply_total = rows.iter().filter(|row| row.preview.is_ok()).count();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             use archivefs_core::dat::rom_organisation::game_rename::{
@@ -216,20 +274,39 @@ impl RuleState {
                     // The person pressed Apply on the preview shown: the
                     // approval is for exactly those previews, one transaction.
                     let previews = rule_previews(&rows, keep_title);
-                    let refs: Vec<_> = previews.iter().collect();
-                    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
-                    let result = apply_by_rule(
-                        &previews,
-                        &approval,
-                        &db,
-                        &journal,
-                        &std::sync::atomic::AtomicBool::new(false),
-                        &saves,
-                    );
-                    previews
-                        .iter()
-                        .map(|preview| (preview.source.clone(), result.clone()))
-                        .collect()
+                    let mut done = Vec::with_capacity(previews.len());
+                    let mut applied = 0;
+                    for batch in previews.chunks(chunk) {
+                        // Cancel is honoured only between whole batches,
+                        // never inside a transaction.
+                        if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            for preview in batch {
+                                done.push((
+                                    preview.source.clone(),
+                                    Err("Cancelled before this batch; left as it was.".to_string()),
+                                ));
+                            }
+                            continue;
+                        }
+                        let refs: Vec<_> = batch.iter().collect();
+                        let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+                        let result = apply_by_rule(
+                            batch,
+                            &approval,
+                            &db,
+                            &journal,
+                            &std::sync::atomic::AtomicBool::new(false),
+                            &saves,
+                        );
+                        applied += batch.len();
+                        control
+                            .done
+                            .store(applied, std::sync::atomic::Ordering::Relaxed);
+                        for preview in batch {
+                            done.push((preview.source.clone(), result.clone()));
+                        }
+                    }
+                    done
                 }
                 Err(error) => vec![(
                     std::path::PathBuf::new(),
@@ -245,23 +322,40 @@ impl RuleState {
     /// finished (the caller reloads the library).
     pub fn poll(&mut self) -> Option<Vec<std::path::PathBuf>> {
         if let Some(receiver) = &self.previewing {
-            match receiver.try_recv() {
-                Ok(rows) => {
-                    let cancelled = self
-                        .control
-                        .as_ref()
-                        .is_some_and(|c| c.cancel.load(std::sync::atomic::Ordering::Relaxed));
-                    if cancelled {
-                        self.message = Some("Preview cancelled. Nothing was changed.".into());
-                    } else {
-                        self.rows = rows;
+            let mut finished = false;
+            loop {
+                match receiver.try_recv() {
+                    Ok(PreviewMsg::Rows(chunk)) => self.rows.extend(chunk),
+                    Ok(PreviewMsg::Done) | Err(TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
                     }
-                    self.control = None;
-                    self.previewed_at = Some(std::time::Instant::now());
-                    self.previewing = None;
+                    Err(TryRecvError::Empty) => break,
                 }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => self.previewing = None,
+            }
+            if finished {
+                let cancelled = self
+                    .control
+                    .as_ref()
+                    .is_some_and(|c| c.cancel.load(std::sync::atomic::Ordering::Relaxed));
+                if cancelled {
+                    self.rows.clear();
+                    self.revalidating = None;
+                    self.message = Some("Preview cancelled. Nothing was changed.".into());
+                }
+                self.control = None;
+                self.previewed_at = Some(std::time::Instant::now());
+                self.previewing = None;
+                if let Some(before) = self.revalidating.take() {
+                    if fingerprint(&self.rows, &self.excluded, self.keep_title) == before {
+                        self.start_apply();
+                    } else {
+                        self.message = Some(
+                            "Something changed since you looked; please check the preview again. Your choices were kept."
+                                .into(),
+                        );
+                    }
+                }
             }
         }
         if let Some(receiver) = &self.rechecking {
@@ -293,7 +387,7 @@ impl RuleState {
                 match result {
                     Ok(message) => {
                         self.message = Some(message);
-                        self.last_transaction = None;
+                        self.last_transaction.clear();
                         self.rows.clear();
                         return Some(std::mem::take(&mut self.last_paths));
                     }
@@ -316,9 +410,16 @@ impl RuleState {
             .filter(|(_, result)| result.is_ok())
             .map(|(path, _)| path.clone())
             .collect();
-        self.last_transaction = done
-            .iter()
-            .find_map(|(_, result)| result.as_ref().ok().cloned());
+        self.apply_control = None;
+        let mut ids: Vec<String> = Vec::new();
+        for (_, result) in &done {
+            if let Ok(id) = result
+                && !ids.contains(id)
+            {
+                ids.push(id.clone());
+            }
+        }
+        self.last_transaction = ids;
         self.last_paths = renamed.clone();
         let failed: Vec<String> = done
             .iter()
@@ -356,6 +457,25 @@ impl RuleState {
         }
     }
 
+    /// Asks a running Apply to stop before its next whole batch.
+    pub fn cancel_apply(&self) {
+        if let Some(control) = &self.apply_control {
+            control
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// (games applied, games in all) while an Apply runs.
+    pub fn apply_progress(&self) -> Option<(usize, usize)> {
+        self.apply_control.as_ref().map(|control| {
+            (
+                control.done.load(std::sync::atomic::Ordering::Relaxed),
+                self.apply_total,
+            )
+        })
+    }
+
     /// (games done, games in all) while a preview runs.
     pub fn progress(&self) -> Option<(usize, usize)> {
         self.control.as_ref().map(|control| {
@@ -379,9 +499,10 @@ impl RuleState {
 
     /// Starts the one Undo of the last Apply on a worker.
     pub fn start_undo(&mut self) {
-        let Some(id) = self.last_transaction.clone() else {
+        if self.last_transaction.is_empty() {
             return;
-        };
+        }
+        let ids = self.last_transaction.clone();
         let journal = match self.locations() {
             Ok((_, journal, _)) => journal,
             Err(reason) => {
@@ -391,13 +512,19 @@ impl RuleState {
         };
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(
-                archivefs_core::dat::rom_organisation::game_rename::undo_rename_by_id(
+            // Last batch first: one Undo puts every batch back.
+            let mut last = Ok(String::new());
+            for id in ids.iter().rev() {
+                last = archivefs_core::dat::rom_organisation::game_rename::undo_rename_by_id(
                     &journal,
-                    &id,
+                    id,
                     &std::sync::atomic::AtomicBool::new(false),
-                ),
-            );
+                );
+                if last.is_err() {
+                    break;
+                }
+            }
+            let _ = sender.send(last);
         });
         self.undoing = Some(receiver);
     }
@@ -604,7 +731,7 @@ pub(super) fn show_rule_card(
         if let Some(message) = &state.message {
             ui.label(egui::RichText::new(message).size(page_kit::BODY));
         }
-        if state.last_transaction.is_some() {
+        if !state.last_transaction.is_empty() {
             ui.add_enabled_ui(!busy, |ui| {
                 if page_kit::secondary_button(ui, "Undo this rename").clicked() {
                     undo = true;
@@ -613,6 +740,14 @@ pub(super) fn show_rule_card(
         }
         if state.busy() {
             ui.label(egui::RichText::new("Working. You can leave this page.").size(page_kit::BODY));
+        }
+        if let Some((done, total)) = state.apply_progress() {
+            ui.label(
+                egui::RichText::new(format!("Applied {done} of {total}")).size(page_kit::BODY),
+            );
+            if page_kit::secondary_button(ui, "Cancel before the next batch").clicked() {
+                state.cancel_apply();
+            }
         }
         if let Some((done, total)) = state.progress() {
             ui.label(
@@ -1244,28 +1379,91 @@ mod tests {
         }
     }
 
-    /// An Apply on a preview older than the approval lifetime is refused in
-    /// words and changes nothing; a fresh preview applies.
+    fn expire(state: &mut RuleState) {
+        state.previewed_at = std::time::Instant::now()
+            .checked_sub(archivefs_core::dat::rom_organisation::game_rename::APPROVAL_LIFETIME)
+            .and_then(|t| t.checked_sub(std::time::Duration::from_secs(60)));
+    }
+
+    /// An expired preview is rebuilt on the worker with the same choices;
+    /// when it comes out identical, Apply goes ahead with a fresh approval
+    /// and the person's exclusions are kept.
     #[test]
-    fn an_old_preview_is_refused_at_apply_and_a_fresh_one_applies() {
-        let (f, games) = fixture(&[("", "old_X.nes")]);
+    fn an_expired_identical_preview_is_rebuilt_and_applied_keeping_exclusions() {
+        let (f, games) = fixture(&[("", "old_X.nes"), ("", "stay_X.nes")]);
         let mut state = state_for(&f);
         state.kind = RuleKind::FindReplace;
         state.find = "_X".into();
         state.start_preview(games.clone());
         wait(&mut state);
-        state.previewed_at = std::time::Instant::now()
-            .checked_sub(archivefs_core::dat::rom_organisation::game_rename::APPROVAL_LIFETIME)
-            .and_then(|t| t.checked_sub(std::time::Duration::from_secs(60)));
+        state.excluded.insert(games[1].path.clone());
+        expire(&mut state);
         state.start_apply();
-        assert!(!state.busy(), "no worker was started");
-        assert!(state.message.as_deref().unwrap().contains("out of date"));
-        assert!(games[0].path.exists());
-        state.start_preview(games);
         wait(&mut state);
-        state.start_apply();
         wait(&mut state);
         assert!(f.root.join("nes").join("old.nes").exists());
+        assert!(games[1].path.exists(), "the excluded game stayed out");
+    }
+
+    /// When the rebuilt preview differs, nothing is applied, the new preview
+    /// is shown in plain words and every choice is kept.
+    #[test]
+    fn an_expired_preview_that_changed_is_shown_again_and_keeps_choices() {
+        let (f, games) = fixture(&[("", "old_X.nes"), ("", "stay_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.start_preview(games.clone());
+        wait(&mut state);
+        state.excluded.insert(games[1].path.clone());
+        // Something changes on disk after the person looked.
+        std::fs::write(f.root.join("nes").join("old.nes"), b"taken").unwrap();
+        expire(&mut state);
+        state.start_apply();
+        wait(&mut state);
+        assert!(
+            state
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("Something changed since you looked"),
+            "{:?}",
+            state.message
+        );
+        assert!(games[0].path.exists(), "nothing was renamed");
+        assert!(state.excluded.contains(&games[1].path), "choices kept");
+        assert!(!state.rows.is_empty(), "the new preview is on show");
+    }
+
+    /// A large apply runs in whole batches; Cancel stops before the next
+    /// batch, never inside one, and one Undo puts every applied batch back.
+    #[test]
+    fn apply_in_batches_can_be_cancelled_between_batches_and_one_undo_restores_all() {
+        let (f, games) = fixture(&[("", "a_X.nes"), ("", "b_X.nes"), ("", "c_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.apply_chunk = 1;
+        state.start_preview(games.clone());
+        wait(&mut state);
+        state.start_apply();
+        state.cancel_apply();
+        wait(&mut state);
+        let renamed = ["a", "b", "c"]
+            .iter()
+            .filter(|n| f.root.join("nes").join(format!("{n}.nes")).exists())
+            .count();
+        let untouched = games.iter().filter(|g| g.path.exists()).count();
+        assert_eq!(renamed + untouched, 3, "every game is whole, old or new");
+        assert_eq!(state.last_transaction.len(), renamed);
+        if renamed > 0 {
+            state.start_undo();
+            wait(&mut state);
+            assert!(
+                games.iter().all(|g| g.path.exists()),
+                "one Undo restores all"
+            );
+        }
     }
 
     fn synthetic_row(n: usize, candidates: Vec<CandidateName>) -> RuleRow {
@@ -1392,5 +1590,36 @@ mod tests {
             "{:?}",
             state.message
         );
+    }
+
+    /// Verified catalogue names chosen for games of two systems apply as ONE
+    /// transaction and one Undo puts both systems back.
+    #[test]
+    fn catalogue_names_for_games_of_two_systems_apply_together_with_one_undo() {
+        let (f, games) = fixture(&[("snes", "one.nes"), ("mega", "two.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::Catalogue;
+        for (game, name) in games.iter().zip(["Verified One", "Verified Two"]) {
+            state.overrides.insert(
+                game.path.clone(),
+                NameSource::Candidate(CandidateName {
+                    stem: name.into(),
+                    label: "catalogue Redump".into(),
+                    status: CandidateStatus::Applicable,
+                    audited: None,
+                }),
+            );
+        }
+        state.start_preview(games.clone());
+        wait(&mut state);
+        assert_eq!(state.ready_count(), 2, "{:?}", state.rows);
+        state.start_apply();
+        wait(&mut state);
+        assert!(f.root.join("nes/snes/Verified One.nes").exists());
+        assert!(f.root.join("nes/mega/Verified Two.nes").exists());
+        assert_eq!(history_files(&f), 1, "one History entry");
+        state.start_undo();
+        wait(&mut state);
+        assert!(games.iter().all(|g| g.path.exists()), "both systems back");
     }
 }
