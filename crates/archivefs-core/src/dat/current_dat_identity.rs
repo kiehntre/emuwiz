@@ -74,3 +74,92 @@ pub fn current_dat_identities(
     }
     Ok(out)
 }
+
+/// How sure a catalogue name is for one library item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateNameFreshness {
+    /// The file still matches the audit exactly, and the catalogue is the
+    /// one that matched.
+    Current,
+}
+
+/// One catalogue's name for a library item, for Rename to offer as a
+/// candidate. Only a verified single match whose file is unchanged and whose
+/// catalogue is still configured ever becomes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateName {
+    /// The catalogue entry's own game name.
+    pub name: String,
+    /// The catalogue that said so, as the person knows it.
+    pub source_label: String,
+    pub freshness: CandidateNameFreshness,
+}
+
+/// The catalogue names of many library items in one pass: `items` pairs each
+/// archive id with its path now. An item with no verified, current match is
+/// simply absent: that is an empty slot, never a guess. Several catalogues
+/// for one item give several separate candidates, in a stable order.
+pub fn current_dat_names_for_items(
+    database: &Database,
+    items: &[(i64, std::path::PathBuf)],
+    configured_sources: &HashMap<String, ConfiguredCatalogue>,
+) -> crate::Result<HashMap<i64, Vec<CandidateName>>> {
+    let mut out: HashMap<i64, Vec<CandidateName>> = HashMap::new();
+    for (archive_id, path) in items {
+        let mut names: Vec<CandidateName> = Vec::new();
+        for identity in current_dat_identities(database, *archive_id, path, configured_sources)? {
+            let Some(summary) = identity.summary.as_ref() else {
+                continue;
+            };
+            if identity.file_state != DiscFileState::Unchanged
+                || !identity.source_configured
+                || !summary.is_verified()
+                || summary.provenance_freshness != DatProvenanceFreshness::Current
+            {
+                continue;
+            }
+            let Some(name) = summary.canonical.canonical_dat_name.clone() else {
+                continue;
+            };
+            let candidate = CandidateName {
+                name,
+                source_label: summary.source.source_name.clone(),
+                freshness: CandidateNameFreshness::Current,
+            };
+            if !names.contains(&candidate) {
+                names.push(candidate);
+            }
+        }
+        if !names.is_empty() {
+            names.sort_by(|a, b| {
+                a.source_label
+                    .cmp(&b.source_label)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            out.insert(*archive_id, names);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod candidate_name_tests {
+    use super::*;
+
+    #[test]
+    fn an_item_with_no_saved_match_has_no_candidate_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::open_or_create(dir.path().join("library.db")).unwrap();
+        let names = current_dat_names_for_items(
+            &database,
+            &[
+                (1, dir.path().join("Game.zip")),
+                (2, dir.path().join("B.zip")),
+            ],
+            &HashMap::new(),
+        )
+        .unwrap();
+        // An empty slot, never a guess: Rename must work without it.
+        assert!(names.is_empty());
+    }
+}
