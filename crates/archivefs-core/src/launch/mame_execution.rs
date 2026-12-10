@@ -219,8 +219,29 @@ pub fn spawn_mame(command: &MameCommand) -> std::io::Result<WatchedProcess> {
 pub fn preflight_and_launch_mame(
     request: &MameLaunchRequest,
 ) -> Result<WatchedProcess, MameLaunchExecutionError> {
-    let command = preflight_mame_launch(request).map_err(MameLaunchExecutionError::Preflight)?;
+    let mut command =
+        preflight_mame_launch(request).map_err(MameLaunchExecutionError::Preflight)?;
+    add_picture_style(&mut command, request);
     spawn_mame(&command).map_err(MameLaunchExecutionError::Spawn)
+}
+
+/// APOLLO: adds the picture style remembered for this game (else for its
+/// system) as launch-only MAME options, after every check and only when the
+/// game is really being started. Nothing is written anywhere. Never blocks
+/// Play: anything missing leaves MAME on the person's own settings.
+fn add_picture_style(command: &mut MameCommand, request: &MameLaunchRequest) {
+    if cfg!(test) {
+        return;
+    }
+    let CanonicalIdentityStatus::Resolved(identity) = &request.identity else {
+        return;
+    };
+    crate::apollo::mame::apply_saved_mame_style(
+        &identity.platform_id,
+        &identity.game_key,
+        &command.executable,
+        &mut command.arguments,
+    );
 }
 
 #[cfg(test)]
