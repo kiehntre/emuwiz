@@ -192,6 +192,21 @@ fn refusal_for(
                     action,
                 );
             }
+            if adapter == Some("ppsspp") {
+                // A PPSSPP program EmuWiz found by itself (an AppImage) is only
+                // started once the user has confirmed it.
+                return refuse(
+                    ReadinessPresentationState::NeedsEmulator,
+                    format!("Confirm which {name} to use"),
+                    format!(
+                        "EmuWiz could not build a launch request for {name} yet. If {name} \
+                         is an AppImage EmuWiz found by itself, open Emulators, then Settings, \
+                         and choose \"Use this installation\". Nothing was launched, and no \
+                         other emulator is used instead."
+                    ),
+                    ReadinessAction::SetUpEmulator,
+                );
+            }
             refuse(
                 ReadinessPresentationState::Blocked,
                 format!("{name} cannot start this game yet"),

@@ -165,7 +165,12 @@ pub fn current_dat_names_for_items(
                 }
                 // The file's identity cannot be proven here (weak storage),
                 // but nothing says it, or its catalogue, changed.
-                (DiscFileState::IdentityUncertain(_), DatProvenanceFreshness::Unknown) => {
+                // A loose disc is judged by its sheet and every track file;
+                // the recheck below reads only one file, so it cannot vouch
+                // for a disc. Withheld until a whole-disc recheck exists.
+                (DiscFileState::IdentityUncertain(_), DatProvenanceFreshness::Unknown)
+                    if identity.persisted.disc_members.is_empty() =>
+                {
                     CandidateNameStatus::RecheckRequired
                 }
                 _ => continue,
@@ -313,6 +318,12 @@ mod candidate_name_tests {
     }
 
     fn verified_item_on(source_name: &str, weak_storage: bool) -> Fixture {
+        verified_item_with(source_name, weak_storage, false)
+    }
+
+    /// `loose_disc`: the saved row also records the disc's track files (a
+    /// loose CUE/GDI), as the audit of such a disc does.
+    fn verified_item_with(source_name: &str, weak_storage: bool, loose_disc: bool) -> Fixture {
         let disk = OrdinaryDisk::pretend(weak_storage);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
@@ -378,7 +389,11 @@ mod candidate_name_tests {
             audited_at: "2026-06-01T00:00:00Z".into(),
             completeness: crate::dat::library_identity_summary::DatAuditCompleteness::Exhaustive,
             archive_member: None,
-            disc_members: Vec::new(),
+            disc_members: if loose_disc {
+                vec![FileFingerprint::observe(&path).expect("fingerprint")]
+            } else {
+                Vec::new()
+            },
             audit_file: Some(FileFingerprint::observe(&path).expect("fingerprint")),
         };
         database
@@ -505,6 +520,18 @@ mod candidate_name_tests {
         assert!(names(&fx, &configured_with("bb22", "v1")).is_empty());
         assert!(names(&fx, &configured("v2")).is_empty());
         assert!(names(&fx, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_loose_disc_on_remote_storage_is_withheld_until_every_track_can_be_rechecked() {
+        let fx = verified_item_with("Sony - PlayStation", true, true);
+        assert!(
+            names(&fx, &configured("v1")).is_empty(),
+            "a sheet-only recheck would pass a disc whose track changed"
+        );
+        // On storage that can prove the files unchanged the disc is unaffected.
+        let local = verified_item_with("Sony - PlayStation", false, true);
+        assert_eq!(names(&local, &configured("v1")).len(), 1);
     }
 
     #[test]

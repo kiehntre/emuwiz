@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""One Research Centre job, run as its own process by rosetta_centre.py:  rosetta_job.py JOB.json
+JOB: {"system": "megadrive", "mode": "independent|documented|combined", "profiles": ["name", ...], "games": ["file.md", ...]}
+Each game is run once per profile, one after another (same game, same budget, same tools), so models can be compared.
+Uses the existing researcher and the same research lock, pause and stop flags as `rosetta`. Launches nothing; talks only to the
+endpoints configured in the profiles. Structured progress goes to stdout as lines starting with 'EVENT '."""
+import json, os, sys, time, datetime, fcntl
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import local_researcher as R
+import rosetta_research as RR
+import rosetta_providers as P
+
+SUPPORTED = {'megadrive': 'Mega Drive'}
+def event(**k): print('EVENT ' + json.dumps(k), flush=True)
+
+def documented_for(fname):
+    """Previously documented discoveries for this exact file name: published codes and CALIBURN-catalogue entries."""
+    notes = [f"published code: {e.get('description') or e.get('desc') or ''} {e['code']}".strip() for e in RR.published_md().get(os.path.basename(fname), [])[:8]]
+    base = R.stem(fname)
+    for path in RR.glob.glob(R.ROOT + '/discoveries/catalogue/*/*.json'):
+        try: rec = json.load(open(path))
+        except Exception: continue
+        for d in rec.get('discoveries', []):
+            if base in d.get('applies_to_files', []) or fname in d.get('applies_to_files', []):
+                notes.append(f"catalogue: {d.get('title')} ({d.get('category')}): {str(d.get('activation'))[:120]}")
+    return notes
+
+def add_to_discoveries(r):
+    """Findings of one run -> discoveries/megadrive/<game>/<sha8>/rosetta-local-<model>.json (format 1, the notes file CALIBURN's importer
+    already reads). Identity and verification are separate fields: `revision.sha1` is the FULL SHA-1 of the exact file the model read
+    (structured, not text in a note); `status` says how far it is established ('documented_not_verified' = the emulator reproduced a screen
+    change, 'unverified_lead' = unproven); `tested` is never set, so nothing here can be imported as Verified. Appends only: an id already
+    present is kept. Nothing here is ever applied or turned on."""
+    out = os.path.join(R.ROOT, r['out'])
+    try: findings = json.load(open(out + '/recipes.json'))
+    except Exception: return 0
+    if not findings: return 0
+    sha = findings[0]['revision_sha1']; game = R.stem(r['file'])
+    model = RR.slug(str(r.get('model') or 'model'))[:30]
+    path = f"{R.ROOT}/discoveries/megadrive/{RR.slug(game)}/{sha[:8]}/rosetta-local-{model}.json"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    doc = json.load(open(path)) if os.path.exists(path) else {'format': 1, 'system': 'megadrive', 'game': game,
+                                                              'revision': {'name': game, 'sha1': sha}, 'discoveries': []}
+    if doc['revision'].get('sha1') != sha: return 0   # never mix two revisions in one file
+    have = {d['id'] for d in doc['discoveries']}; added = 0
+    for f in findings:
+        if f['revision_sha1'] != sha: continue
+        repro = f['status'].startswith('screen')
+        did = R.hashlib.sha1(f"local|{sha}|{f['title']}|{r.get('model')}".encode()).hexdigest()[:12]
+        if did in have: continue
+        doc['discoveries'].append({'id': did, 'rumour': f['title'], 'reveal': f['title'],
+            'activate': {'kind': 'note', 'note': f['description'][:600] + '\n' + ('The emulator reproduced a screen change in a disposable session; a person has not confirmed it. '
+                         if repro else 'An unproven lead from reading the game code. ') + 'Nothing here is applied automatically.'},
+            'status': 'documented_not_verified' if repro else 'unverified_lead', 'verification': 'unverified',
+            'origin': f"local research by {r.get('model')}"})
+        added += 1
+    tmp = path + '.tmp'; json.dump(doc, open(tmp, 'w'), indent=1); os.replace(tmp, path)
+    return added
+
+def main(jobfile):
+    job = json.load(open(jobfile)); mode = job['mode']
+    if job['system'] not in SUPPORTED: sys.exit(f"{job['system']}: not supported yet. Only {', '.join(SUPPORTED.values())} has the disassembler and emulator tools.")
+    # a game is a bare file name in the Mega Drive folder, or an absolute path to a plain game file (from Blue's library)
+    ok = lambda g: os.path.isfile(g) and not os.path.islink(g) if os.path.isabs(g) else g.endswith('.md') and os.sep not in g and os.path.isfile(os.path.join(R.GAMES, g))
+    games = [g for g in job['games'] if ok(g) and os.path.getsize(g if os.path.isabs(g) else os.path.join(R.GAMES, g)) <= 8 << 20]
+    profs = job.get('profiles', []) if mode != 'documented' else [None]
+    if not games or not profs: sys.exit('nothing to do: choose at least one game' + ('' if mode == 'documented' else ' and one provider profile'))
+    os.makedirs(RR.DIR, exist_ok=True)
+    lock = open(RR.LOCK, 'w')
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: sys.exit('research is already running (the `rosetta` loop or another job holds the lock)')
+    open(RR.PIDF, 'w').write(str(os.getpid()))
+    if mode == 'documented': R.set_provider({'name': 'documented', 'model': '-', 'base_url': 'http://127.0.0.1'})   # emulator only: no model, nothing to unload
+    total, n, results = len(games) * len(profs), 0, []
+    event(ev='start', total=total, mode=mode, games=len(games), profiles=[p for p in profs if p])
+    try:
+        for fname in games:
+            sha = R.hashlib.sha1(open(os.path.join(R.GAMES, fname), 'rb').read()).hexdigest()   # join keeps an absolute path as is
+            for pname in profs:
+                n += 1
+                if RR.os.path.exists(RR.STOP): raise RR.Stop()
+                event(ev='item', i=n, total=total, game=os.path.basename(fname), profile=pname, mode=mode)
+                RR.now(f'[{n}/{total}] {fname} / {pname or "documented"} / {mode}')
+                if mode == 'documented':
+                    entries = RR.published_md().get(os.path.basename(fname), [])
+                    for line in documented_for(fname): print('   documented:', line[:200], flush=True)
+                    t = time.time()
+                    if entries: RR.try_published(fname, entries)
+                    else: print('   no published codes for this exact file; nothing offered', flush=True)
+                    r = {'file': fname, 'sha1': sha, 'model': None, 'findings': 0, 'reproduced': 0, 'seconds': round(time.time() - t),
+                         'tokens_in': 0, 'tokens_out': 0, 'documented_entries': len(documented_for(fname))}
+                else:
+                    prov = P.get(pname); R.set_provider(prov)
+                    try: R.start_model()    # only checks the endpoint answers
+                    except SystemExit as e: event(ev='error', game=fname, profile=pname, text=str(e)); continue
+                    if prov.get('tools_ok') is not True: event(ev='error', game=fname, profile=pname, text='this model has not passed the tool-calling capability check'); continue
+                    known = ''
+                    if mode == 'combined':
+                        notes = documented_for(fname)
+                        if notes: known = ('\n\nSUPPORTING REFERENCE ONLY (previously documented for this exact file, untested here; verify in the code '
+                                           'and the emulator, never just repeat):\n' + '\n'.join(notes))
+                    try: r = R.investigate(fname, minutes=job.get('minutes') or prov['minutes_per_game'], max_turns=job.get('max_turns') or prov['max_turns'], known=known)
+                    except RR.Stop: raise   # the person pressed Stop: that is not an error
+                    except Exception as ex: event(ev='error', game=fname, profile=pname, text=f'{type(ex).__name__}: {P.redact(ex, prov)}'[:300]); continue
+                try: r['catalogued'] = add_to_discoveries(r) if mode != 'documented' else 0
+                except Exception as ex: r['catalogued'] = 0; print('   catalogue note not written:', ex, flush=True)
+                r.update(profile=pname, mode=mode); results.append(r)
+                RR.mark(f"centre:{pname}:{mode}:{sha}", **{k: v for k, v in r.items() if k != 'profile'})
+                event(ev='result', **r)
+        RR.now('job finished')
+    except RR.Stop: RR.now('job stopped by you'); event(ev='stopped')
+    finally:
+        if len(profs) > 1 and results:
+            os.makedirs(RR.DIR + '/centre', exist_ok=True)
+            path = RR.DIR + f"/centre/compare-{datetime.datetime.now().strftime('%Y%m%dT%H%M%S')}.json"
+            json.dump({'mode': mode, 'results': results}, open(path, 'w'), indent=1); event(ev='compare_saved', path=path)
+        try: os.remove(RR.PIDF)
+        except OSError: pass
+        event(ev='end')
+
+if __name__ == '__main__': main(sys.argv[1])

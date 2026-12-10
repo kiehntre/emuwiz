@@ -389,3 +389,39 @@ fn real_mame_loads_the_staged_cheat_file_and_the_workspace_is_cleaned() {
         session.receipt().errors
     );
 }
+
+#[test]
+fn a_saved_picture_style_still_applies_when_cheats_are_selected() {
+    use crate::apollo::store::{DisplayChoice, set_display_choice_at};
+    let (fx, request) = Fx::new("testset");
+    // A MAME install that ships a chain beside its executable.
+    let chains = fx.dir.path().join("bgfx/chains");
+    std::fs::create_dir_all(&chains).unwrap();
+    std::fs::write(chains.join("crt-geom-deluxe.json"), "{}").unwrap();
+    let store = fx.dir.path().join("display_presets.json");
+    set_display_choice_at(
+        &store,
+        &DisplayChoice::game(
+            crate::apollo::mame::MAME_EMULATOR_ID,
+            "Arcade",
+            "testset",
+            Some(crate::apollo::VisualPreset::ClassicCrt),
+        ),
+    )
+    .unwrap();
+    let cheat = fx.cheat("testset", CHEAT_XML);
+    let roots = fx.roots("ws");
+    let (mut session, _) = with_cheats(
+        launch_with_cheats_styled(&request, Some(&cheat), "style1", &roots, Some(&store)).unwrap(),
+    );
+    let argv = fx.argv();
+    let at = argv
+        .iter()
+        .position(|a| a == "-bgfx_screen_chains")
+        .unwrap();
+    assert_eq!(argv[at + 1], "crt-geom-deluxe");
+    assert_eq!(argv.iter().filter(|a| *a == "-cheat").count(), 1);
+    assert_eq!(argv[argv.len() - 1], "testset", "machine name stays last");
+    fx.release();
+    finish(&mut session);
+}

@@ -296,12 +296,24 @@ pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<Emulator
     let mut out: Vec<EmulatorTile> = projections
         .iter()
         .map(|p| {
-            let status = tile_status(
+            let mut status = tile_status(
                 p.state,
                 p.installations.len(),
                 p.selected.is_some(),
                 p.stale_selected,
             );
+            // Found, but not yet confirmed by the user: never "Ready".
+            if status == TileStatus::Ready
+                && !p.installations.is_empty()
+                && p.installations.iter().all(|i| {
+                    matches!(
+                        i.launch_support,
+                        archivefs_core::launch::installation_support::LaunchSupport::AwaitingConfirmation { .. }
+                    )
+                })
+            {
+                status = TileStatus::NeedsSetup;
+            }
             let chosen = p
                 .installations
                 .iter()

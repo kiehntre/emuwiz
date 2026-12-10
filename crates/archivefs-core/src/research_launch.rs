@@ -1,0 +1,747 @@
+//! "Explore": starts a verified hidden-content discovery in a DISPOSABLE
+//! RetroArch session, so a person can experience it without touching their
+//! own games, saves or emulator settings.
+//!
+//! Hard rules (the Cheat Finder's, applied here):
+//! - The launch data is validated data, never a script ([`KnownLaunch::validate`]).
+//! - The game file must be the discovery's exact ROM: its COMPLETE SHA-1 (N64
+//!   files are first put in z64 byte order) must equal `rom_sha1`; the core
+//!   file's COMPLETE SHA-256 must equal `core_sha256`. Any difference, or a
+//!   missing or partial hash, refuses to start.
+//! - Everything the session writes lives in one new `0700` folder: a copy of
+//!   the game, a copy of the core, its own settings, core options, saves,
+//!   states, cheat file and `HOME`. The player's own files are only read.
+//! - The one cheat the discovery needs is written into the session's cheat
+//!   file, enabled; no other cheat is, and the file is rebuilt on every start.
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use sha1::{Digest as _, Sha1};
+use sha2::Sha256;
+
+use crate::cheat_finder::retroarch_stdin::profiles::{copy_filtered_profiles, profile_source};
+use crate::cheat_finder::retroarch_stdin::session::{CoreOption, core_options_text};
+use crate::patch_manager::{KnownLaunch, KnownLaunchRefusal};
+
+/// The largest game file read (a 64 MiB N64 cartridge is the biggest).
+pub const MAX_ROM_BYTES: u64 = 80 * 1024 * 1024;
+const MAX_CORE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// How RetroArch is started.
+#[derive(Debug, Clone)]
+pub enum Runner {
+    /// RetroArch's own program.
+    Native { program: PathBuf },
+    /// The Flatpak: `program` is `flatpak`, `user_dir` the REAL flatpak user
+    /// folder (so the installation is found while `HOME` is the session's).
+    Flatpak { program: PathBuf, user_dir: PathBuf },
+}
+
+/// The one cheat to enable, from a discovery entry.
+#[derive(Debug, Clone)]
+pub struct ResearchCheat<'a> {
+    pub description: &'a str,
+    /// RetroArch cheat code text (`800A0000+81000001`).
+    pub code: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResearchRequest<'a> {
+    pub launch: &'a KnownLaunch,
+    pub cheat: Option<ResearchCheat<'a>>,
+    /// The player's game file; only read.
+    pub rom: &'a Path,
+    /// The core file; only read.
+    pub core: &'a Path,
+    pub runner: Runner,
+    /// A folder owned by the user, where the session folder is created.
+    pub scratch_parent: &'a Path,
+    /// The user's `HOME`, only to find controller profiles (read only).
+    pub real_home: Option<&'a Path>,
+    /// Display and runtime variables to pass on; nothing else is inherited.
+    pub passthrough_env: Vec<(OsString, OsString)>,
+}
+
+/// Why Explore did not start, and what the person can do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    Launch(KnownLaunchRefusal),
+    NoCoreHash,
+    RomUnreadable(String),
+    /// The game file is not the discovery's exact ROM.
+    RomMismatch {
+        found: String,
+    },
+    CoreUnreadable(String),
+    /// The core file is not the tested one.
+    CoreMismatch {
+        found: String,
+    },
+    BadCheat,
+    /// A core setting or controller binding that is not on the fixed lists.
+    Setting(String),
+    Scratch(String),
+}
+
+impl Refusal {
+    /// A sentence for the person, with the next step.
+    pub fn explain(&self) -> String {
+        match self {
+            Self::Launch(_) | Self::NoCoreHash => {
+                "This discovery has no complete, valid launch recipe yet, so it cannot be started \
+                 for you. Read its steps and try it yourself."
+                    .into()
+            }
+            Self::RomUnreadable(why) => format!("Your game file could not be read: {why}"),
+            Self::RomMismatch { found } => format!(
+                "Your game file is a different version from the one this was verified on \
+                 (its SHA-1 is {found}), so Explore will not start it. Use the exact version named \
+                 on the entry."
+            ),
+            Self::CoreUnreadable(why) => format!(
+                "The emulator core could not be read ({why}). Install the tested core, then try again."
+            ),
+            Self::CoreMismatch { found } => format!(
+                "The installed emulator core is not the tested one (its SHA-256 is {found}). \
+                 Install the tested core version named on the entry, then try again."
+            ),
+            Self::BadCheat => "The cheat in this entry is not in a form Explore accepts.".into(),
+            Self::Setting(why) => format!(
+                "This entry asks for a setting Explore does not allow, so it was not started: {why}"
+            ),
+            Self::Scratch(why) => format!("The disposable session folder could not be made: {why}"),
+        }
+    }
+}
+
+/// A prepared, not yet started session.
+#[derive(Debug)]
+pub struct Prepared {
+    pub scratch: PathBuf,
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub env: Vec<(OsString, OsString)>,
+    /// What the person should do once the game is up.
+    pub instructions: Vec<String>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The game's bytes in z64 (big-endian) order, or `None` for a file that is
+/// not an N64 ROM. v64 swaps each byte pair; n64 swaps each 32-bit word.
+pub fn to_z64(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    match bytes.get(..4)? {
+        [0x80, 0x37, 0x12, 0x40] => {}
+        [0x37, 0x80, 0x40, 0x12] => bytes.chunks_exact_mut(2).for_each(|c| c.swap(0, 1)),
+        [0x40, 0x12, 0x37, 0x80] => bytes.chunks_exact_mut(4).for_each(|c| c.reverse()),
+        _ => return None,
+    }
+    Some(bytes)
+}
+
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > cap {
+        return Err("not a plain file of a sensible size".into());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+fn safe_stem(rom: &Path) -> String {
+    let stem: String = rom
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("game")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || " -_().,!&'".contains(*c))
+        .take(80)
+        .collect();
+    let stem = stem.trim().trim_start_matches('.').to_string();
+    if stem.is_empty() { "game".into() } else { stem }
+}
+
+fn cheat_text(cheat: &ResearchCheat<'_>) -> Result<String, Refusal> {
+    let code_ok = !cheat.code.is_empty()
+        && cheat.code.len() <= 400
+        && cheat
+            .code
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ' ' || c == '+' || c == ':');
+    let desc_ok = !cheat.description.is_empty()
+        && cheat.description.len() <= 120
+        && cheat
+            .description
+            .chars()
+            .all(|c| c.is_ascii_graphic() || c == ' ')
+        && !cheat.description.contains('"');
+    if !(code_ok && desc_ok) {
+        return Err(Refusal::BadCheat);
+    }
+    Ok(format!(
+        "cheats = 1\n\ncheat0_desc = \"{}\"\ncheat0_code = \"{}\"\ncheat0_enable = true\n",
+        cheat.description, cheat.code
+    ))
+}
+
+/// Controller bindings a discovery may ask for: the left stick on the four
+/// arrow keys (some games ignore the D-pad). Exact keys and values only.
+const BINDING_KEYS: [&str; 4] = [
+    "input_player1_l_x_plus",
+    "input_player1_l_x_minus",
+    "input_player1_l_y_plus",
+    "input_player1_l_y_minus",
+];
+const BINDING_VALUES: [&str; 4] = ["left", "right", "up", "down"];
+
+fn bindings_text(
+    bindings: &[std::collections::BTreeMap<String, String>],
+) -> Result<String, Refusal> {
+    let mut seen = Vec::new();
+    let mut text = String::new();
+    for map in bindings {
+        for (key, value) in map {
+            if !BINDING_KEYS.contains(&key.as_str())
+                || !BINDING_VALUES.contains(&value.as_str())
+                || seen.contains(key)
+            {
+                return Err(Refusal::Setting(format!("binding {key}={value:?}")));
+            }
+            seen.push(key.clone());
+            text.push_str(&format!("{key} = \"{value}\"\n"));
+        }
+    }
+    Ok(text)
+}
+
+fn quoted(path: &Path) -> String {
+    format!("\"{}\"", path.display())
+}
+
+/// The session's own RetroArch settings: every folder inside `scratch`,
+/// nothing saved on exit, no network features, cheats applied on load.
+fn config_text(scratch: &Path, autoconfig: Option<&Path>) -> String {
+    let dir = |name: &str| quoted(&scratch.join(name));
+    let mut lines = vec![
+        ("config_save_on_exit", "\"false\"".to_string()),
+        ("savefile_directory", dir("saves")),
+        ("savestate_directory", dir("states")),
+        ("system_directory", dir("system")),
+        ("cheat_database_path", dir("cheats")),
+        ("libretro_directory", dir("cores")),
+        (
+            "core_options_path",
+            quoted(&scratch.join("cfg/core-options.opt")),
+        ),
+        ("global_core_options", "\"true\"".into()),
+        ("apply_cheats_after_load", "\"true\"".into()),
+        ("video_fullscreen", "\"false\"".into()),
+        ("cloud_sync_enable", "\"false\"".into()),
+        ("ai_service_enable", "\"false\"".into()),
+        ("menu_show_online_updater", "\"false\"".into()),
+        ("netplay_nat_traversal", "\"false\"".into()),
+        ("network_cmd_enable", "\"false\"".into()),
+        ("stdin_cmd_enable", "\"false\"".into()),
+        ("rewind_enable", "\"false\"".into()),
+        ("run_ahead_enabled", "\"false\"".into()),
+        ("content_show_netplay", "\"false\"".into()),
+    ];
+    if let Some(path) = autoconfig {
+        lines.push(("joypad_autoconfig_dir", quoted(path)));
+    }
+    lines
+        .into_iter()
+        .map(|(k, v)| format!("{k} = {v}\n"))
+        .collect()
+}
+
+/// Checks the exact ROM and core, then builds the disposable session and the
+/// command that starts it. Starts nothing.
+pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
+    use std::os::unix::fs::DirBuilderExt;
+    request.launch.validate().map_err(Refusal::Launch)?;
+    let want_core = request.launch.core_sha256.trim().to_ascii_lowercase();
+    if want_core.len() != 64 || !want_core.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Refusal::NoCoreHash);
+    }
+    let cheat_text = request.cheat.as_ref().map(cheat_text).transpose()?;
+    // Core settings only from the finder's fixed list; bindings from ours.
+    let options = request
+        .launch
+        .core_options
+        .iter()
+        .map(|(k, v)| CoreOption::from_pair(k, v))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Refusal::Setting)?;
+    let options = core_options_text(&options).map_err(Refusal::Setting)?;
+    let bindings = bindings_text(&request.launch.input_bindings)?;
+
+    // The exact ROM, by its complete SHA-1 in z64 order.
+    let raw = read_capped(request.rom, MAX_ROM_BYTES).map_err(Refusal::RomUnreadable)?;
+    let rom = to_z64(raw).ok_or_else(|| Refusal::RomUnreadable("not an N64 game file".into()))?;
+    let found = hex(&Sha1::digest(&rom));
+    if found != request.launch.rom_sha1.trim().to_ascii_lowercase() {
+        return Err(Refusal::RomMismatch { found });
+    }
+    // The exact core, by its complete SHA-256.
+    let core = read_capped(request.core, MAX_CORE_BYTES).map_err(Refusal::CoreUnreadable)?;
+    let core_found = sha256_hex(&core);
+    if core_found != want_core {
+        return Err(Refusal::CoreMismatch { found: core_found });
+    }
+
+    // One new private folder; every write below is inside it.
+    let scratch = request.scratch_parent.join(format!(
+        "research-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let make = |path: &Path| {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .map_err(|e| Refusal::Scratch(format!("{}: {e}", path.display())))
+    };
+    make(&scratch)?;
+    for name in [
+        "home",
+        "cfg",
+        "cores",
+        "saves",
+        "states",
+        "system",
+        "cheats",
+        "content",
+        "autoconfig",
+    ] {
+        make(&scratch.join(name))?;
+    }
+    let write = |path: PathBuf, bytes: &[u8]| {
+        std::fs::write(&path, bytes)
+            .map_err(|e| Refusal::Scratch(format!("{}: {e}", path.display())))
+    };
+    let stem = safe_stem(request.rom);
+    let rom_copy = scratch.join("content").join(format!("{stem}.z64"));
+    write(rom_copy.clone(), &rom)?;
+    let core_name = request
+        .core
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| n.ends_with("_libretro.so"))
+        .unwrap_or("core_libretro.so");
+    let core_copy = scratch.join("cores").join(core_name);
+    write(core_copy.clone(), &core)?;
+    // The copy is what runs, so the copy is what was checked.
+    if sha256_hex(&read_capped(&core_copy, MAX_CORE_BYTES).map_err(Refusal::CoreUnreadable)?)
+        != want_core
+    {
+        return Err(Refusal::CoreMismatch {
+            found: "changed while copying".into(),
+        });
+    }
+    write(scratch.join("cfg/core-options.opt"), options.as_bytes())?;
+    if let Some(text) = &cheat_text {
+        let folder = scratch.join("cheats").join(core_label(request.launch));
+        make(&folder)?;
+        write(folder.join(format!("{stem}.cht")), text.as_bytes())?;
+    }
+    // The player's controllers, filtered to game buttons (the finder's copy).
+    let autoconfig = profile_source(None, request.real_home).and_then(|source| {
+        copy_filtered_profiles(&source, &scratch.join("autoconfig"))
+            .ok()
+            .map(|_| scratch.join("autoconfig"))
+    });
+    write(
+        scratch.join("cfg/retroarch.cfg"),
+        (config_text(&scratch, autoconfig.as_deref()) + &bindings).as_bytes(),
+    )?;
+
+    let config = scratch.join("cfg/retroarch.cfg");
+    let mut env: Vec<(OsString, OsString)> = request.passthrough_env.clone();
+    let home = scratch.join("home");
+    for (key, sub) in [
+        ("HOME", ""),
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+    ] {
+        let path = if sub.is_empty() {
+            home.clone()
+        } else {
+            home.join(sub)
+        };
+        let _ = std::fs::create_dir_all(&path);
+        env.push((key.into(), path.into_os_string()));
+    }
+    let no_input = request
+        .passthrough_env
+        .iter()
+        .any(|(k, _)| k == "EMUWIZ_EXPLORE_NO_INPUT");
+    env.retain(|(k, _)| k != "EMUWIZ_EXPLORE_NO_INPUT");
+    let mut args: Vec<OsString> = Vec::new();
+    let program = match &request.runner {
+        Runner::Native { program } => program.clone(),
+        Runner::Flatpak { program, user_dir } => {
+            env.push(("FLATPAK_USER_DIR".into(), user_dir.clone().into_os_string()));
+            for a in [
+                "run".to_string(),
+                "--nofilesystem=host:reset".into(),
+                format!("--filesystem={}", scratch.display()),
+                "--nodevice=all".into(),
+                "--device=dri".into(),
+                "--unshare=network".into(),
+                "--nosocket=session-bus".into(),
+                format!("--env=HOME={}", home.display()),
+                "org.libretro.RetroArch".into(),
+            ] {
+                args.push(a.into());
+            }
+            // Controllers are shared unless the caller asks for a session
+            // with no input devices (a test run beside a live controller).
+            if !no_input {
+                let at = args.len() - 1;
+                args.insert(at, "--device=input".into());
+            }
+            program.clone()
+        }
+    };
+    for a in [
+        OsString::from("--config"),
+        config.into_os_string(),
+        "-L".into(),
+        core_copy.into_os_string(),
+        rom_copy.into_os_string(),
+    ] {
+        args.push(a);
+    }
+    let mut instructions = request.launch.steps.clone();
+    if cheat_text.is_some() {
+        instructions.insert(
+            0,
+            "The cheat for this discovery is already switched on in this disposable session."
+                .into(),
+        );
+    }
+    instructions.push(
+        "This is a disposable session: your own saves, settings and game file are not touched, and \
+         nothing you do here is kept."
+            .into(),
+    );
+    Ok(Prepared {
+        scratch,
+        program,
+        args,
+        env,
+        instructions,
+    })
+}
+
+/// The cheat folder RetroArch looks in: the core's display name.
+fn core_label(launch: &KnownLaunch) -> &'static str {
+    match launch.core.as_str() {
+        "parallel_n64_libretro" => "ParaLLEl N64",
+        _ => "Explore",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct World {
+        _dir: tempfile::TempDir,
+        parent: PathBuf,
+        rom: PathBuf,
+        core: PathBuf,
+        launch: KnownLaunch,
+        z64: Vec<u8>,
+    }
+
+    fn world() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("scratch");
+        std::fs::create_dir(&parent).unwrap();
+        let mut z64 = vec![0x80, 0x37, 0x12, 0x40];
+        z64.extend((0..4092u32).map(|i| (i % 251) as u8));
+        let rom = dir.path().join("Paper Mario (USA).z64");
+        std::fs::write(&rom, &z64).unwrap();
+        let core = dir.path().join("parallel_n64_libretro.so");
+        std::fs::write(&core, b"a pretend core").unwrap();
+        let launch = KnownLaunch {
+            core: "parallel_n64_libretro".into(),
+            core_version: "2.0-rc2".into(),
+            core_options: [("parallel-n64-rspplugin".to_string(), "cxd4".to_string())].into(),
+            input_bindings: vec![],
+            rom_sha1: hex(&Sha1::digest(&z64)),
+            core_sha256: sha256_hex(b"a pretend core"),
+            verified_with: "RetroArch 1.22.2".into(),
+            steps: vec!["Hold L+R".into()],
+            needs: vec![],
+        };
+        World {
+            _dir: dir,
+            parent,
+            rom,
+            core,
+            launch,
+            z64,
+        }
+    }
+
+    fn request<'a>(w: &'a World, cheat: Option<ResearchCheat<'a>>) -> ResearchRequest<'a> {
+        ResearchRequest {
+            launch: &w.launch,
+            cheat,
+            rom: &w.rom,
+            core: &w.core,
+            runner: Runner::Native {
+                program: "/usr/bin/retroarch".into(),
+            },
+            scratch_parent: &w.parent,
+            real_home: None,
+            passthrough_env: vec![("DISPLAY".into(), ":0".into())],
+        }
+    }
+
+    const CHEAT: ResearchCheat<'static> = ResearchCheat {
+        description: "Paper Mario map warp: tst_01",
+        code: "800A0000+81000001",
+    };
+
+    #[test]
+    fn a_session_is_built_in_one_private_folder_and_the_originals_are_untouched() {
+        let w = world();
+        let (rom_before, core_before) = (
+            std::fs::read(&w.rom).unwrap(),
+            std::fs::read(&w.core).unwrap(),
+        );
+        let prepared = prepare(&request(&w, Some(CHEAT))).unwrap();
+        assert_eq!(std::fs::read(&w.rom).unwrap(), rom_before);
+        assert_eq!(std::fs::read(&w.core).unwrap(), core_before);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&prepared.scratch)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(prepared.scratch.starts_with(&w.parent));
+        // Every path the command names is inside the session folder.
+        for arg in &prepared.args {
+            let text = arg.to_string_lossy();
+            if text.starts_with('/') {
+                assert!(
+                    text.starts_with(&*prepared.scratch.to_string_lossy()),
+                    "{text}"
+                );
+            }
+        }
+        let env = |k: &str| {
+            prepared
+                .env
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| PathBuf::from(v))
+        };
+        assert!(env("HOME").unwrap().starts_with(&prepared.scratch));
+        assert!(
+            env("XDG_CONFIG_HOME")
+                .unwrap()
+                .starts_with(&prepared.scratch)
+        );
+        assert_eq!(env("DISPLAY"), Some(PathBuf::from(":0")));
+        let config = std::fs::read_to_string(prepared.scratch.join("cfg/retroarch.cfg")).unwrap();
+        assert!(config.contains("config_save_on_exit = \"false\""));
+        assert!(config.contains("apply_cheats_after_load = \"true\""));
+        assert!(config.contains(&format!(
+            "savefile_directory = \"{}",
+            prepared.scratch.display()
+        )));
+        assert!(!config.contains("/.config/retroarch"));
+    }
+
+    #[test]
+    fn only_the_chosen_cheat_is_enabled_in_a_fresh_file_each_time() {
+        let w = world();
+        let one = prepare(&request(&w, Some(CHEAT))).unwrap();
+        let two = prepare(&request(&w, Some(CHEAT))).unwrap();
+        assert_ne!(one.scratch, two.scratch, "a session folder is never reused");
+        let cht = one
+            .scratch
+            .join("cheats/ParaLLEl N64/Paper Mario (USA).cht");
+        let text = std::fs::read_to_string(cht).unwrap();
+        assert_eq!(text.matches("_enable = true").count(), 1);
+        assert!(text.contains("cheat0_code = \"800A0000+81000001\""));
+        let core_options =
+            std::fs::read_to_string(one.scratch.join("cfg/core-options.opt")).unwrap();
+        assert_eq!(core_options, "parallel-n64-rspplugin = \"cxd4\"\n");
+        // Without a cheat there is no cheat file at all.
+        let none = prepare(&request(&w, None)).unwrap();
+        assert!(!none.scratch.join("cheats/ParaLLEl N64").exists());
+    }
+
+    #[test]
+    fn a_cheat_that_could_carry_anything_else_is_refused() {
+        let w = world();
+        for (desc, code) in [
+            ("ok", "80 0A\n"),
+            ("quote\"", "800A0000"),
+            ("ok", "800A0000\" cheat1_enable = \"true"),
+            ("", "800A0000"),
+            ("ok", ""),
+        ] {
+            let cheat = ResearchCheat {
+                description: desc,
+                code,
+            };
+            assert_eq!(
+                prepare(&request(&w, Some(cheat))).unwrap_err(),
+                Refusal::BadCheat,
+                "{desc}/{code}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(&w.parent).unwrap().count(),
+            0,
+            "nothing was created"
+        );
+    }
+
+    #[test]
+    fn another_version_of_the_game_or_core_never_starts_and_creates_nothing() {
+        let mut w = world();
+        let mut other = w.z64.clone();
+        other[100] ^= 1;
+        std::fs::write(&w.rom, &other).unwrap();
+        assert!(matches!(
+            prepare(&request(&w, None)),
+            Err(Refusal::RomMismatch { .. })
+        ));
+        std::fs::write(&w.rom, &w.z64).unwrap();
+        std::fs::write(&w.core, b"another core").unwrap();
+        assert!(matches!(
+            prepare(&request(&w, None)),
+            Err(Refusal::CoreMismatch { .. })
+        ));
+        std::fs::write(&w.core, b"a pretend core").unwrap();
+        // A partial or missing hash is never enough.
+        w.launch.rom_sha1 = w.launch.rom_sha1[..8].to_string();
+        assert_eq!(
+            prepare(&request(&w, None)).unwrap_err(),
+            Refusal::Launch(KnownLaunchRefusal::RomHash)
+        );
+        w.launch.rom_sha1 = hex(&Sha1::digest(&w.z64));
+        w.launch.core_sha256 = String::new();
+        assert_eq!(
+            prepare(&request(&w, None)).unwrap_err(),
+            Refusal::NoCoreHash
+        );
+        w.launch.core_sha256 = sha256_hex(b"a pretend core")[..16].to_string();
+        assert_eq!(
+            prepare(&request(&w, None)).unwrap_err(),
+            Refusal::NoCoreHash
+        );
+        assert_eq!(
+            std::fs::read_dir(&w.parent).unwrap().count(),
+            0,
+            "nothing was created"
+        );
+    }
+
+    #[test]
+    fn a_swapped_byte_order_file_is_the_same_game() {
+        let w = world();
+        let mut v64 = w.z64.clone();
+        v64.chunks_exact_mut(2).for_each(|c| c.swap(0, 1));
+        std::fs::write(&w.rom, &v64).unwrap();
+        let prepared = prepare(&request(&w, None)).unwrap();
+        let copy = std::fs::read(prepared.scratch.join("content/Paper Mario (USA).z64")).unwrap();
+        assert_eq!(copy, w.z64, "the copy is in z64 order");
+        assert_eq!(
+            std::fs::read(&w.rom).unwrap(),
+            v64,
+            "the original is as it was"
+        );
+        assert_eq!(to_z64(vec![1, 2, 3, 4]), None);
+    }
+
+    #[test]
+    fn settings_and_bindings_come_only_from_the_fixed_lists() {
+        let mut w = world();
+        w.launch
+            .core_options
+            .insert("parallel-n64-pak1".into(), "memory".into());
+        w.launch.input_bindings =
+            vec![[("input_player1_l_x_plus".to_string(), "right".to_string())].into()];
+        let ok = prepare(&request(&w, None)).unwrap();
+        let config = std::fs::read_to_string(ok.scratch.join("cfg/retroarch.cfg")).unwrap();
+        assert!(config.contains("input_player1_l_x_plus = \"right\""));
+        for (key, value) in [("core_options_path", "/real"), ("parallel-n64-pak1", "x")] {
+            w.launch.core_options.insert(key.into(), value.into());
+            assert!(
+                matches!(
+                    prepare(&request(&w, None)),
+                    Err(Refusal::Setting(_)) | Err(Refusal::Launch(_))
+                ),
+                "{key}"
+            );
+            w.launch.core_options.remove(key);
+        }
+        for (key, value) in [
+            ("input_player1_a", "right"),
+            ("input_player1_l_x_plus", "x\nnetwork_cmd_enable = \"true"),
+        ] {
+            w.launch.input_bindings = vec![[(key.to_string(), value.to_string())].into()];
+            assert!(
+                matches!(prepare(&request(&w, None)), Err(Refusal::Setting(_))),
+                "{key}"
+            );
+        }
+        let _ = std::fs::read_dir(&w.parent);
+    }
+
+    #[test]
+    fn the_flatpak_runs_with_the_session_as_its_only_folder() {
+        let w = world();
+        let mut req = request(&w, None);
+        req.runner = Runner::Flatpak {
+            program: "/usr/bin/flatpak".into(),
+            user_dir: "/home/x/.local/share/flatpak".into(),
+        };
+        let prepared = prepare(&req).unwrap();
+        let args: Vec<String> = prepared
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--nofilesystem=host:reset".to_string()));
+        assert!(args.contains(&"--unshare=network".to_string()));
+        assert!(
+            args.iter()
+                .any(|a| a == &format!("--filesystem={}", prepared.scratch.display()))
+        );
+        assert!(args.iter().any(|a| a == "org.libretro.RetroArch"));
+        let user_dir = prepared
+            .env
+            .iter()
+            .find(|(k, _)| k == "FLATPAK_USER_DIR")
+            .unwrap();
+        assert_eq!(user_dir.1, "/home/x/.local/share/flatpak");
+    }
+}

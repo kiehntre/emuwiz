@@ -97,9 +97,11 @@ impl App {
                 );
                 ui.vertical(|ui| {
                     ui.label(
-                        egui::RichText::new(&card.platform)
-                            .size(page_kit::H3)
-                            .strong(),
+                        egui::RichText::new(archivefs_core::platform::display_name_for(
+                            &card.platform,
+                        ))
+                        .size(page_kit::H3)
+                        .strong(),
                     );
                     ui.label(format!(
                         "{} {}",
