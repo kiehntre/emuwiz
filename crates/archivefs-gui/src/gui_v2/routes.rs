@@ -799,10 +799,12 @@ pub(super) enum ToolPage {
     WhatsNew,
     RecentlyPlayed,
     ModsPatches,
+    RosettaMuseum,
+    ResearchCentre,
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 35] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -836,6 +838,8 @@ impl ToolPage {
         Self::WhatsNew,
         Self::RecentlyPlayed,
         Self::ModsPatches,
+        Self::RosettaMuseum,
+        Self::ResearchCentre,
     ];
 
     pub fn title(self) -> &'static str {
@@ -873,6 +877,8 @@ impl ToolPage {
             Self::WhatsNew => "What's New",
             Self::RecentlyPlayed => "Recently Played",
             Self::ModsPatches => "Mods & Patches",
+            Self::RosettaMuseum => "ROSETTA Museum",
+            Self::ResearchCentre => "Research Centre",
         }
     }
 
@@ -960,6 +966,12 @@ impl ToolPage {
             Self::ModsPatches => {
                 "Patches, translations and other changes to a game, each previewed first and kept with an Undo."
             }
+            Self::RosettaMuseum => {
+                "Hidden menus, debug features and unused content: documented, independently verified and still unresolved."
+            }
+            Self::ResearchCentre => {
+                "Investigate games from your library for hidden features, using an AI model you run yourself."
+            }
             Self::WhatsNew => {
                 "The features added since the last build you installed, each with a button that opens it."
             }
@@ -996,7 +1008,7 @@ impl ToolPage {
             Self::GameRecovery => Section::Problems,
             Self::HexWorkshop => Section::Mods,
             Self::WhatsNew | Self::RecentlyPlayed => Section::Home,
-            Self::ModsPatches => Section::Mods,
+            Self::ModsPatches | Self::RosettaMuseum | Self::ResearchCentre => Section::Mods,
         }
     }
 
@@ -1029,7 +1041,7 @@ impl ToolPage {
             Self::GameRecovery => "Health & Recovery",
             Self::HexWorkshop => "Tools",
             Self::WhatsNew | Self::RecentlyPlayed => "Home",
-            Self::ModsPatches => "Mods & Cheats",
+            Self::ModsPatches | Self::RosettaMuseum | Self::ResearchCentre => "Mods & Cheats",
         }
     }
 }

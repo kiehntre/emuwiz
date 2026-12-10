@@ -159,6 +159,7 @@ pub mod retroachievements;
 pub mod retrobios_provider;
 pub mod retrobios_viewer;
 pub mod rom_representation_diagnostics;
+pub mod rosetta_bridge;
 pub mod save_continuity;
 /// Game-specific save editing on copies, committed through `save_snapshots`.
 pub mod save_editor;

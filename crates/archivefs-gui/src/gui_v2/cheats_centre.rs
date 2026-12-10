@@ -29,7 +29,7 @@ const PICKED_COVER: egui::Vec2 = egui::vec2(120.0, 160.0);
 pub(super) struct CheatsCentre {
     game: Option<i64>,
     search: String,
-    known: super::known_discoveries_view::KnownView,
+    pub(super) known: super::known_discoveries_view::KnownView,
 }
 
 /// One thing the person can do, with the page it opens.

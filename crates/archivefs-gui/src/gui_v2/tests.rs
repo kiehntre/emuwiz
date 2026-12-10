@@ -195,6 +195,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         native_workflows: None,
         game_cheats: Default::default(),
         cheats_centre: Default::default(),
+        rosetta: Default::default(),
         environment: None,
         settings_expand_all: false,
         environment_job: None,
