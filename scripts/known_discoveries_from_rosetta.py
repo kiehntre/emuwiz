@@ -164,13 +164,31 @@ def from_notes_json(path):
         kind = {"buttons": "button_sequence", "memory": "memory", "cheat-codes": "code",
                 "patch-copy": "patch"}.get(act.get("kind"), "instruction")
         tested = d.get("tested") or ""
-        out.append(entry(system, game, "verified" if tested else "research_note", kind,
+        tier = "verified" if tested else ("lead" if d.get("status") == "unverified_lead" else "research_note")
+        out.append(entry(system, game, tier, kind,
                          d.get("reveal") or d.get("rumour") or d.get("id", "Discovery"),
                          text="\n".join(lines), tested=tested, origin=d.get("origin"), **ident))
     return out
 
 
-def from_catalogue_md(path):
+def authoritative_sha1(root, cells):
+    """The complete SHA-1 for a catalogue row, only from the SHA1 file inside the revision
+    folder the row itself names (systems/<system>/<game>/<sha8>/). No folder, no file, or a
+    file that does not start with the folder's digits: nothing (the short hash stays partial)."""
+    for cell in cells:
+        m = re.search(r"(systems/[^\s|`]+?/([0-9a-fA-F]{8}))/", cell + "/")
+        if m:
+            sha_file = root / m.group(1) / "SHA1"
+            try:
+                token = sha_file.read_text().split()[0].lower()
+            except (OSError, IndexError):
+                return ""
+            if re.fullmatch(r"[0-9a-f]{40}", token) and token.startswith(m.group(2).lower()):
+                return token
+    return ""
+
+
+def from_catalogue_md(path, root=None):
     out = []
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         if not line.startswith("|") or line.startswith("|---") or line.startswith("| Exp"):
@@ -180,8 +198,9 @@ def from_catalogue_md(path):
             continue
         _, system, game, revision, status, headline, leads = cells[:7]
         sha = re.search(r"\b([0-9a-f]{8})\b", revision)
+        full_sha1 = authoritative_sha1(root, cells) if root else ""
         ident = dict(system=system_name(system), game=game, revision=revision,
-                     sha1=sha.group(1) if sha else "")
+                     sha1=full_sha1 or (sha.group(1) if sha else ""))
         low = status.lower()
         if low.startswith("verified"):
             tier = "verified"
@@ -237,8 +256,55 @@ PUBLISHED_TIERS = {
     "rediscovered": "research_note",
     "unverified_lead": "lead",
     "unresolved": "lead",
+    "verified_in_retroarch": "verified",
+    "verified_in_emulator": "verified",
+    "verified_in_emulator_partly": "verified",
+    "not_reproduced": "lead",
+    "blocked": "lead",
 }
-TEXT_FORMATS = {"button_sequence", "password", "text", "menu_path", "keyboard"}
+TEXT_FORMATS = {"button_sequence", "password", "text", "menu_path", "keyboard", "ini_setting"}
+
+
+MYSTERY_KEYS = ("what_we_know", "attempted", "revision", "next_leads", "solved_by", "contributions")
+
+
+def clean_text(value):
+    """A string or a short list of strings, size-capped; anything else is dropped."""
+    if isinstance(value, str):
+        return value[:2000]
+    if isinstance(value, list):
+        return [v[:2000] for v in value if isinstance(v, str)][:16]
+    return None
+
+
+def clean_mystery(block):
+    if not isinstance(block, dict):
+        return None
+    out = {k: clean_text(block.get(k)) for k in MYSTERY_KEYS}
+    out = {k: v for k, v in out.items() if v not in (None, "", [])}
+    return out or {"what_we_know": ""}
+
+
+def clean_provenance(block):
+    if not isinstance(block, dict) or not isinstance(block.get("class"), str):
+        return None
+    return {"class": block["class"][:40], "reuse": clean_text(block.get("reuse")) or []}
+
+
+def launch_with_own_hash(e):
+    """The launch block, with the row's own full ROM hash filled in when the
+    block omits it. A block whose hash disagrees with the row's is refused
+    (no launch block at all): the data is never guessed between."""
+    launch = e.get("launch")
+    if not isinstance(launch, dict):
+        return None
+    full = lambda v: v.lower() if isinstance(v, str) and re.fullmatch(r"[0-9a-fA-F]{40}", v) else None
+    own, inner = full(e.get("rom_sha1")), full(launch.get("rom_sha1"))
+    if own and inner and own != inner:
+        return None
+    if not inner and own:
+        launch = dict(launch, rom_sha1=own)
+    return launch
 
 
 def from_published(path):
@@ -265,7 +331,19 @@ def from_published(path):
                          text="\n".join(lines), limitations=e.get("limitations"),
                          identity_note=e.get("identity_note"),
                          revision=e.get("source_region_or_version") if e.get("source_region_or_version") != "not stated" else "",
-                         file_name=files[0] if len(files) == 1 else ""))
+                         file_name=files[0] if len(files) == 1 else "",
+                         sha1=e.get("rom_sha1") or (e.get("launch") or {}).get("rom_sha1"),
+                         tested=(e.get("launch") or {}).get("verified_with")
+                         or ("verified in the emulator core" if tier == "verified" else ""),
+                         status=e.get("status") if tier == "verified" else None,
+                         evidence=[n for n in (e.get("evidence") or []) if isinstance(n, str)],
+                         origin_id=e.get("id"),
+                         loading=e.get("loading"), exploration=e.get("exploration"),
+                         launch=launch_with_own_hash(e),
+                         rank=e.get("rank") if isinstance(e.get("rank"), (int, float)) else None,
+                         compat_issue=clean_text(e.get("compat_issue")) if isinstance(e.get("compat_issue"), str) else None,
+                         mystery=clean_mystery(e.get("mystery")) if "mystery" in e else None,
+                         provenance=clean_provenance(e.get("provenance"))))
     return out
 
 
@@ -285,12 +363,15 @@ def collect(root, published):
             print(f"skipped {path}: {error}", file=sys.stderr)
     names, verified = {}, set()
     if (root / "CATALOGUE.md").is_file():
-        rows = from_catalogue_md(root / "CATALOGUE.md")
+        rows = from_catalogue_md(root / "CATALOGUE.md", root)
         for row in rows:
             if row.get("sha1"):
-                names.setdefault(row["sha1"].lower(), row["game"])
+                # Consumers (system-notes folders, promote_verified) identify a revision by its 8-digit prefix, so key by the
+                # prefix even when the row now carries a complete SHA-1 from its SHA1 file.
+                key = row["sha1"].lower()[:8]
+                names.setdefault(key, row["game"])
                 if row["tier"] == "verified":
-                    verified.add(row["sha1"].lower())
+                    verified.add(key)
         found += rows
     found += from_system_notes(root, names)
     found = promote_verified(found, verified)
@@ -301,14 +382,20 @@ def collect(root, published):
 
 def dedupe(entries):
     """Drop only exact repeats (same system, game, revision, kind, title, text/code)."""
-    seen, out = {}, []
+    seen, out, ids = {}, [], set()
     for e in sorted(entries, key=lambda x: TIER_ORDER[x["tier"]]):
         key = (norm(e["system"]), norm(e["game"]), e.get("sha1", "")[:8], e["kind"], norm(e["title"]),
                norm(e.get("text", "") + (e.get("native") or {}).get("code", "")))
         if key in seen:
             continue
         seen[key] = True
-        e["id"] = hashlib.sha256("|".join(map(str, key)).encode()).hexdigest()[:12]
+        # A published entry keeps its own id (its evidence/<id>/ folder is named
+        # by it); anything else, or a repeated or unsafe id, gets a derived one.
+        origin = e.pop("origin_id", None)
+        keep = (isinstance(origin, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", origin)
+                and origin not in (".", "..") and origin not in ids)
+        e["id"] = origin if keep else hashlib.sha256("|".join(map(str, key)).encode()).hexdigest()[:12]
+        ids.add(e["id"])
         out.append(e)
     return out
 

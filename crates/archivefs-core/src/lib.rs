@@ -111,6 +111,7 @@ pub mod homebrew_library;
 pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
+pub mod research_launch;
 pub use http_agent::log_record_may_quote_addresses;
 pub mod identity_attention;
 pub mod job_progress;
@@ -158,6 +159,7 @@ pub mod retroachievements;
 pub mod retrobios_provider;
 pub mod retrobios_viewer;
 pub mod rom_representation_diagnostics;
+pub mod rosetta_bridge;
 pub mod save_continuity;
 /// Game-specific save editing on copies, committed through `save_snapshots`.
 pub mod save_editor;

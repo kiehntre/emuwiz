@@ -25,3 +25,16 @@ synthetic MODE1_RAW image: sector `i` has MSF `00:02:i`, mode 1, and user bytes
 - `cooked-mode1.chd`: `chdman createcd` of a one-track `MODE1/2048` CUE (16
   sectors of `(i*7) % 251`). chdman records `TYPE:MODE1`, a cooked track with no
   raw sectors, so Redump-style track verification must refuse it.
+
+- `gdrom-synthetic.chd`: `chdman createcd` (MAME 0.264, default codecs) of a four-track Dreamcast GDI
+  (`1 0 4 2352 track01.bin`, `2 10 0 2352 track02.raw`, `3 45000 4 2352 track03.bin`,
+  `4 45012 0 2352 track04.raw`). Track 1: MODE1_RAW, 10 frames; track 2: AUDIO, 8 frames;
+  track 3: MODE1_RAW, 12 frames; track 4: AUDIO, 6 frames. Data sector `k` of track `i` has a sync
+  pattern, MSF `00:02:(i*7+k)%75`, mode 1 and user bytes `(k*31 + j*7 + i) % 251`; audio byte `j` of
+  frame `k` is `(k*13 + j*5 + i) % 253`. No real disc content. chdman records `CHGD` entries; track 2 is
+  `FRAMES:44990 PAD:44982` (chdman pads the low-density area to 45000 frames), and `chdman extractcd`
+  gives the four files back byte for byte. The files hash to
+  - track 1: CRC32 `82507f3d`, MD5 `e7d5d58042b27889a7c6cf0a34eb2840`, SHA-1 `69c4aac33aadfada1608766d76df1b9d85eaffdd`
+  - track 2: CRC32 `214fb15c`, MD5 `44b514289c6b04fc20c9f758f8094112`, SHA-1 `3c7e340bd59574399d1c0edd67390199767a8a99`
+  - track 3: CRC32 `15e75a2f`, MD5 `35c92270c05f58c378d30407a860999c`, SHA-1 `8a961cfd46af6d60c6eb708f57223ccdb8100611`
+  - track 4: CRC32 `d38ccddf`, MD5 `a552864f8b82f6d5ed08b7a3d525f957`, SHA-1 `a37af4feba8de09b9db0d5526246ca42a9c51914`

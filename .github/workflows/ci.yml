@@ -116,7 +116,18 @@ jobs:
         run: scripts/ci-disk.sh ensure 20
       - name: Install tools for real patch and optical-conversion tests
         run: |
-          sudo apt-get update
+          # Some ubuntu-latest runner images have come up with only the Microsoft package
+          # source, so the Ubuntu archive packages cannot be found. Retry the index, and
+          # fail with a clear infrastructure message (rerun this job) if it never appears.
+          for attempt in 1 2 3; do
+            sudo apt-get update || true
+            if apt-cache policy xdelta3 | grep -q 'Candidate: [0-9]'; then break; fi
+            echo "attempt $attempt: no Ubuntu archive package index yet"; sleep 10
+          done
+          if ! apt-cache policy xdelta3 | grep -q 'Candidate: [0-9]'; then
+            echo "::error::INFRASTRUCTURE: this runner image has no Ubuntu package index; rerun this job"
+            exit 1
+          fi
           sudo apt-get install -y --no-install-recommends xdelta3 mame-tools
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -576,7 +587,7 @@ jobs:
   # another file's output. Each command still runs exactly once.
   install-script-tests:
     name: Installer script tests (${{ matrix.suite }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # apt installs below: the ubuntu-26.04 image behind ubuntu-latest has intermittently shipped without the Ubuntu package index
     timeout-minutes: 45
     needs: [classify]
     if: needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request'

@@ -197,6 +197,8 @@ impl App {
                     self.go(route);
                 }
             }
+            ToolPage::ResearchCentre => self.research_centre(ui),
+            ToolPage::RosettaMuseum => self.rosetta_museum(ui),
             ToolPage::WhatsNew => {
                 if let Some(route) = super::whats_new::show(ui) {
                     self.go(route);

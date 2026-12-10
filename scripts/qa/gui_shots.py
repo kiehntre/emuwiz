@@ -27,6 +27,16 @@ PAGES = {
     "Manage": {"Section": "OrganisationFamily"},
     "Problems": {"Section": "ProblemsRepair"},
     "DAT": {"Section": "DatVerification"},
+    "IdentifyGames": {"Section": "Check"},
+    "DetectSystems": "FolderSystems",
+    "OrganiseLibrary": {"Tool": "FolderCheck"},
+    "ManageFolders": "LibraryFolders",
+    "Duplicates": {"Section": "Duplicates"},
+    "DatCatalogues": {"Section": "Dat"},
+    "Storage": {"Section": "Storage"},
+    "ImportExport": {"Section": "Build"},
+    "Repair": {"Section": "ProblemsRepair"},
+    "History": {"Section": "History"},
 }
 FIRST_START = None
 

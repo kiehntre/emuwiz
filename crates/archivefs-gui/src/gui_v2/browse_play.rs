@@ -2325,6 +2325,9 @@ impl App {
                                 (super::picture_style::applies_to_platform(&game.platform)
                                     || super::picture_style::is_retroarch_style_system(
                                         &game.platform,
+                                    )
+                                    || super::picture_style::is_mame_style_platform(
+                                        &game.platform,
                                     ))
                                 .then(|| {
                                     self.native_workflows.as_ref().and_then(|w| {
