@@ -326,3 +326,43 @@ fn rename_games_library_context_actions_set_scope_and_route_to_the_page() {
         other => panic!("expected a platform scope, got {other:?}"),
     }
 }
+
+/// At 150% scale every "Needs review" row is drawn on the page, not squeezed
+/// into a strip of its own.
+#[test]
+fn the_needs_review_list_is_not_clipped_to_a_strip_at_150_percent() {
+    let ctx = egui::Context::default();
+    ctx.set_zoom_factor(1.5);
+    let mut state = RomOrganisationPageState::default();
+    state.set_mode(OrganisationMode::RenameInPlace);
+    state.set_plan_for_test(vec![
+        plan_entry("a.sfc", OrganisationStatus::Suggested, None),
+        plan_entry(
+            "g1.sfc",
+            OrganisationStatus::Blocked,
+            Some(NEEDS_VERIFICATION_REASON),
+        ),
+        plan_entry(
+            "g2.sfc",
+            OrganisationStatus::Blocked,
+            Some(NEEDS_VERIFICATION_REASON),
+        ),
+        plan_entry(
+            "g3.sfc",
+            OrganisationStatus::Blocked,
+            Some(NEEDS_VERIFICATION_REASON),
+        ),
+        plan_entry(
+            "g4.sfc",
+            OrganisationStatus::Blocked,
+            Some(NEEDS_VERIFICATION_REASON),
+        ),
+    ]);
+    let mut page = RenameGamesUi::default();
+    frame(&ctx, &mut state, &mut page, vec![]);
+    let (output, _) = frame(&ctx, &mut state, &mut page, vec![]);
+    for name in ["g1.sfc", "g2.sfc", "g3.sfc", "g4.sfc"] {
+        assert!(shows(&output, name), "{name} is not drawn");
+    }
+    assert_eq!(page.shown.review, 4);
+}

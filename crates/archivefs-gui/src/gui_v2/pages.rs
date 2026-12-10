@@ -3432,7 +3432,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("More for this game").color(theme::muted(ui)));
             if ui
-                .small_button("Rename…")
+                .button("Rename this game\u{2026}")
                 .on_hover_text(
                     "Rename this game's file. You see exactly what changes first; Undo is in History.",
                 )

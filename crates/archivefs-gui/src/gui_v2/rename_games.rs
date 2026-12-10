@@ -28,6 +28,9 @@ pub(super) enum RenameAction {
     OpenDatManagement,
     OpenAdvancedRename,
     OpenHistory,
+    /// Open this game's own Rename on Game Details (the case bulk rename
+    /// refuses and the one-game rename can decide).
+    OpenSingle(std::path::PathBuf),
 }
 
 /// Session-only page state (nothing here is saved).
@@ -239,7 +242,12 @@ fn outcome_card(
 
 /// One before/after row. `toggle` is the Selected / Not selected button of a
 /// verified row; review rows have none. Returns whether it was clicked.
-fn change_row(ui: &mut egui::Ui, row: &RenameRow, toggle: Option<bool>) -> bool {
+fn change_row(
+    ui: &mut egui::Ui,
+    row: &RenameRow,
+    toggle: Option<bool>,
+    own_action: Option<&'static str>,
+) -> bool {
     let subtitle = match &row.reason {
         Some(reason) => reason.clone(),
         None => format!("becomes  {}", row.proposed),
@@ -249,11 +257,18 @@ fn change_row(ui: &mut egui::Ui, row: &RenameRow, toggle: Option<bool>) -> bool 
     } else {
         "Not selected"
     }];
+    let own = [own_action.unwrap_or("")];
     let list = ListRow {
         name: &row.current,
         subtitle: &subtitle,
         date: "",
-        actions: if toggle.is_some() { &labels } else { &[] },
+        actions: if toggle.is_some() {
+            &labels
+        } else if own_action.is_some() {
+            &own
+        } else {
+            &[]
+        },
         icon: None,
     };
     let mut clicked = false;
@@ -299,7 +314,7 @@ fn preview_groups(
                 for row in &verified[range] {
                     ui.push_id(&row.source, |ui| {
                         let on = state.rename_is_selected(&row.source);
-                        if change_row(ui, row, Some(on)) {
+                        if change_row(ui, row, Some(on), None) {
                             toggled = Some((row.source.clone(), !on));
                         }
                     });
@@ -356,7 +371,7 @@ fn preview_groups(
                 .size(page_kit::BODY),
         );
         page.shown.review = review.len();
-        read_only_list(ui, "rename-games-review", &review);
+        read_only_list(ui, "rename-games-review", &review, None);
         ui.add_space(page_kit::GAP);
     }
     if !cannot.is_empty() {
@@ -366,7 +381,14 @@ fn preview_groups(
             .default_open(false)
             .show(ui, |ui| {
                 page.shown.cannot = cannot.len();
-                read_only_list(ui, "rename-games-cannot-list", &cannot);
+                if let Some(path) = read_only_list(
+                    ui,
+                    "rename-games-cannot-list",
+                    &cannot,
+                    Some("Rename on its own"),
+                ) {
+                    *action = Some(RenameAction::OpenSingle(path));
+                }
             });
     }
     if already > 0 {
@@ -381,17 +403,41 @@ fn preview_groups(
     }
 }
 
-fn read_only_list(ui: &mut egui::Ui, id: &str, rows: &[&RenameRow]) {
+/// Up to this many rows are drawn in full on the page itself (which scrolls),
+/// so a short list is never squeezed into a strip of its own at a large UI
+/// scale. Longer lists keep their own bounded, virtualised scroll area.
+const PLAIN_LIST_ROWS: usize = 8;
+
+fn read_only_list(
+    ui: &mut egui::Ui,
+    id: &str,
+    rows: &[&RenameRow],
+    own_action: Option<&'static str>,
+) -> Option<std::path::PathBuf> {
+    let mut chosen = None;
+    if rows.len() <= PLAIN_LIST_ROWS {
+        for row in rows {
+            ui.push_id((id, &row.source), |ui| {
+                if change_row(ui, row, None, own_action) {
+                    chosen = Some(std::path::PathBuf::from(&row.source));
+                }
+            });
+        }
+        return chosen;
+    }
     egui::ScrollArea::vertical()
         .id_salt(id)
         .max_height(LIST_HEIGHT)
         .show_rows(ui, ROW_HEIGHT + 8.0, rows.len(), |ui, range| {
             for row in &rows[range] {
                 ui.push_id(&row.source, |ui| {
-                    change_row(ui, row, None);
+                    if change_row(ui, row, None, own_action) {
+                        chosen = Some(std::path::PathBuf::from(&row.source));
+                    }
                 });
             }
         });
+    chosen
 }
 
 fn apply_confirmation(
@@ -466,6 +512,7 @@ impl App {
                 &input,
             )
         };
+        self.rename_rule_card(ui);
         if action.is_none() && self.rename_games.auto_preview && !busy {
             self.rename_games.auto_preview = false;
             action = Some(RenameAction::Preview);
@@ -493,6 +540,17 @@ impl App {
                 self.go(Route::Section(Section::Build));
             }
             RenameAction::OpenHistory => self.go(Route::Section(Section::History)),
+            RenameAction::OpenSingle(path) => {
+                let library = self.library.clone();
+                if let Some(game) = library
+                    .games
+                    .iter()
+                    .find(|g| g.archive.absolute_path == path)
+                {
+                    self.game_rename.open(game);
+                    self.go(Route::Game(game.archive.id));
+                }
+            }
         }
     }
 

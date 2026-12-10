@@ -145,6 +145,7 @@ mod psp_iso_analyser;
 mod quarantine_confirm;
 mod quarantine_outcome;
 mod r2_rename;
+mod rename_by_rule;
 mod rename_games;
 mod rename_scope;
 #[cfg(test)]
@@ -471,6 +472,7 @@ pub(super) struct App {
     collections: collections::State,
     one_per_game: one_per_game::State,
     game_rename: game_rename::State,
+    rename_rule: rename_by_rule::RuleState,
     filter_generation: u64,
     filter_inflight: bool,
     big_picture: Option<Box<big_picture::BigPicture>>,
@@ -664,6 +666,7 @@ impl App {
             ),
             one_per_game: one_per_game::State::default(),
             game_rename: game_rename::State::default(),
+            rename_rule: Default::default(),
             filter_generation: 0,
             filter_inflight: false,
             big_picture: None,
@@ -1864,6 +1867,13 @@ impl App {
         ) {
             // Files may have moved, also when it stopped part way.
             self.forget_zip_loose_results();
+        }
+        if kind == CanonicalOrganisationJobKind::Apply {
+            // The library rows were re-pointed at the new file names: read
+            // them again, so the Library and Game Details show the new names
+            // and paths (not "file not found" until a restart). A refused or
+            // empty Apply costs one harmless re-read.
+            self.game_rename.reload_pending = true;
         }
         let previous_transaction_id = self
             .canonical_organisation
@@ -3274,6 +3284,14 @@ impl eframe::App for App {
             reload_library = true;
         }
         if self.load_job.is_none() && self.saved_recheck.take_saved() {
+            reload_library = true;
+        }
+        if self.load_job.is_none()
+            && self
+                .native_workflows
+                .as_mut()
+                .is_some_and(|workflows| workflows.take_library_reload())
+        {
             reload_library = true;
         }
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
