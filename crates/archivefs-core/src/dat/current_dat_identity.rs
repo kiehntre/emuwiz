@@ -13,7 +13,8 @@ use std::path::Path;
 
 use super::configured_catalogues::ConfiguredCatalogue;
 use super::library_identity_summary::{
-    DatProvenanceFreshness, DiscFileState, LibraryDatIdentitySummary, PersistedLibraryDatIdentity,
+    DatProvenanceFreshness, DiscFileState, LibraryDatIdentitySummary, LibraryItemHashes,
+    PersistedLibraryDatIdentity,
 };
 use crate::database::Database;
 
@@ -78,14 +79,18 @@ pub fn current_dat_identities(
 /// How sure a catalogue name is for one library item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateNameFreshness {
-    /// The file still matches the audit exactly, and the catalogue is the
-    /// one that matched.
+    /// The file is proven unchanged since the audit that matched it.
     Current,
+    /// The game was verified, but this storage (network, FUSE, ratarmount)
+    /// cannot prove the file is unchanged. The name is a suggestion that
+    /// needs [`recheck_candidate_content`] before a rename is applied.
+    RecheckRequired,
 }
 
-/// One catalogue's name for a library item, for Rename to offer as a
-/// candidate. Only a verified single match whose file is unchanged and whose
-/// catalogue is still configured ever becomes one.
+/// One catalogue's name for a library item, for Rename (and any other
+/// catalogue consumer) to offer as a candidate. Only a verified single match
+/// from a still-configured catalogue ever becomes one, and a file known to
+/// have changed or gone never does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateName {
     /// The catalogue entry's own game name.
@@ -93,12 +98,15 @@ pub struct CandidateName {
     /// The catalogue that said so, as the person knows it.
     pub source_label: String,
     pub freshness: CandidateNameFreshness,
+    /// The hashes the audit compared: what a recheck must find again.
+    pub audited: LibraryItemHashes,
 }
 
 /// The catalogue names of many library items in one pass: `items` pairs each
-/// archive id with its path now. An item with no verified, current match is
-/// simply absent: that is an empty slot, never a guess. Several catalogues
-/// for one item give several separate candidates, in a stable order.
+/// archive id with its path now. An item with no verified match, a changed or
+/// missing file, or a catalogue that moved on is simply absent: that is an
+/// empty slot, never a guess. Several catalogues for one item give several
+/// separate candidates, in a stable order. Read-only.
 pub fn current_dat_names_for_items(
     database: &Database,
     items: &[(i64, std::path::PathBuf)],
@@ -111,20 +119,28 @@ pub fn current_dat_names_for_items(
             let Some(summary) = identity.summary.as_ref() else {
                 continue;
             };
-            if identity.file_state != DiscFileState::Unchanged
-                || !identity.source_configured
-                || !summary.is_verified()
-                || summary.provenance_freshness != DatProvenanceFreshness::Current
-            {
+            if !identity.source_configured || !summary.is_verified() {
                 continue;
             }
+            let freshness = match (&identity.file_state, summary.provenance_freshness) {
+                (DiscFileState::Unchanged, DatProvenanceFreshness::Current) => {
+                    CandidateNameFreshness::Current
+                }
+                // The file's identity cannot be proven here (weak storage),
+                // but nothing says it, or its catalogue, changed.
+                (DiscFileState::IdentityUncertain(_), DatProvenanceFreshness::Unknown) => {
+                    CandidateNameFreshness::RecheckRequired
+                }
+                _ => continue,
+            };
             let Some(name) = summary.canonical.canonical_dat_name.clone() else {
                 continue;
             };
             let candidate = CandidateName {
                 name,
                 source_label: summary.source.source_name.clone(),
-                freshness: CandidateNameFreshness::Current,
+                freshness,
+                audited: identity.persisted.audited_hashes.clone(),
             };
             if !names.contains(&candidate) {
                 names.push(candidate);
@@ -140,6 +156,64 @@ pub fn current_dat_names_for_items(
         }
     }
     Ok(out)
+}
+
+/// What reading the file again found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecheckOutcome {
+    /// The content is still what the catalogue matched: the suggestion stands.
+    Matches,
+    /// The content differs now: withdraw the suggestion, and say why.
+    Differs(String),
+    /// The file could not be read (gone, unavailable, not allowed): nothing
+    /// is applied, and the reason is shown.
+    Unreadable(String),
+}
+
+/// Reads the file again and compares it with the hashes the audit matched.
+/// Rename calls this before applying a catalogue-based name to a
+/// [`CandidateNameFreshness::RecheckRequired`] candidate. Reads the file only.
+pub fn recheck_candidate_content(
+    path: &Path,
+    candidate: &CandidateName,
+    trusted: &crate::safe_read::TrustedRoots,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> RecheckOutcome {
+    let hashes = match crate::identity_source::hashing::hash_file(path, trusted, cancel) {
+        Ok(hashes) => hashes,
+        Err(refusal) => return RecheckOutcome::Unreadable(format!("{refusal:?}")),
+    };
+    let audited = &candidate.audited;
+    let checks = [
+        ("SHA-256", audited.sha256.as_deref(), None),
+        ("SHA-1", audited.sha1.as_deref(), Some(hashes.sha1.as_str())),
+        ("MD5", audited.md5.as_deref(), Some(hashes.md5.as_str())),
+        (
+            "CRC32",
+            audited.crc32.as_deref(),
+            Some(hashes.crc32.as_str()),
+        ),
+    ];
+    let mut compared = false;
+    for (label, saved, now) in checks {
+        if let (Some(saved), Some(now)) = (saved, now) {
+            compared = true;
+            if !saved.trim().eq_ignore_ascii_case(now.trim()) {
+                return RecheckOutcome::Differs(format!(
+                    "the file's {label} is no longer the one {} matched, so the catalogue name \
+                     is withdrawn",
+                    candidate.source_label
+                ));
+            }
+        }
+    }
+    if compared {
+        RecheckOutcome::Matches
+    } else {
+        RecheckOutcome::Unreadable(
+            "no saved fingerprint can be compared with the file now".to_string(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -164,13 +238,14 @@ mod candidate_name_tests {
     struct OrdinaryDisk;
 
     impl OrdinaryDisk {
-        fn pretend() -> Self {
+        fn pretend(weak: bool) -> Self {
             use crate::recovery::prepared_media::{FILESYSTEM_OVERRIDE, Filesystem};
             FILESYSTEM_OVERRIDE.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(|_| {
+                *hook.borrow_mut() = Some(Box::new(move |_| {
                     Some(Filesystem {
                         device: 1,
-                        id: Some(42),
+                        // FUSE, network and ratarmount report no identity.
+                        id: (!weak).then_some(42),
                     })
                 }));
             });
@@ -196,7 +271,11 @@ mod candidate_name_tests {
     /// A real file registered as a library item, with a verified single
     /// match saved for source `src` as the audit would have stored it.
     fn verified_item(source_name: &str) -> Fixture {
-        let disk = OrdinaryDisk::pretend();
+        verified_item_on(source_name, false)
+    }
+
+    fn verified_item_on(source_name: &str, weak_storage: bool) -> Fixture {
+        let disk = OrdinaryDisk::pretend(weak_storage);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
@@ -337,6 +416,7 @@ mod candidate_name_tests {
                 name: "Super Game (USA)".into(),
                 source_label: "Sony - PlayStation".into(),
                 freshness: CandidateNameFreshness::Current,
+                audited: names(&fx, &configured("v1"))[0].audited.clone(),
             }],
             "{seen:?}"
         );
@@ -354,6 +434,48 @@ mod candidate_name_tests {
         // Missing is the same.
         std::fs::remove_file(&fx.path).unwrap();
         assert!(names(&fx, &configured("v1")).is_empty());
+    }
+
+    #[test]
+    fn remote_storage_gets_the_name_labelled_recheck_required() {
+        let fx = verified_item_on("Sony - PlayStation", true);
+        let found = names(&fx, &configured("v1"));
+        assert_eq!(
+            found.len(),
+            1,
+            "a verified game is not hidden on weak storage"
+        );
+        assert_eq!(found[0].name, "Super Game (USA)");
+        assert_eq!(found[0].freshness, CandidateNameFreshness::RecheckRequired);
+        // A changed catalogue still withdraws it, even on weak storage.
+        assert!(names(&fx, &configured_with("bb22", "v1")).is_empty());
+        assert!(names(&fx, &configured("v2")).is_empty());
+        assert!(names(&fx, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_recheck_keeps_a_matching_file_and_withdraws_a_changed_one() {
+        use crate::safe_read::TrustedRoots;
+        let fx = verified_item_on("Sony - PlayStation", true);
+        let candidate = names(&fx, &configured("v1")).remove(0);
+        let trusted = TrustedRoots::from_paths([fx.dir.path()]);
+        assert_eq!(
+            recheck_candidate_content(&fx.path, &candidate, &trusted, None),
+            RecheckOutcome::Matches
+        );
+        std::fs::write(&fx.path, b"other").unwrap();
+        match recheck_candidate_content(&fx.path, &candidate, &trusted, None) {
+            RecheckOutcome::Differs(why) => {
+                assert!(why.contains("withdrawn"), "{why}");
+                assert!(why.contains("Sony - PlayStation"), "{why}");
+            }
+            other => panic!("expected the name to be withdrawn, got {other:?}"),
+        }
+        std::fs::remove_file(&fx.path).unwrap();
+        assert!(matches!(
+            recheck_candidate_content(&fx.path, &candidate, &trusted, None),
+            RecheckOutcome::Unreadable(_)
+        ));
     }
 
     #[test]
