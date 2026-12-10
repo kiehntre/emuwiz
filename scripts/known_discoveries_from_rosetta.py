@@ -291,6 +291,22 @@ def clean_provenance(block):
     return {"class": block["class"][:40], "reuse": clean_text(block.get("reuse")) or []}
 
 
+def launch_with_own_hash(e):
+    """The launch block, with the row's own full ROM hash filled in when the
+    block omits it. A block whose hash disagrees with the row's is refused
+    (no launch block at all): the data is never guessed between."""
+    launch = e.get("launch")
+    if not isinstance(launch, dict):
+        return None
+    full = lambda v: v.lower() if isinstance(v, str) and re.fullmatch(r"[0-9a-fA-F]{40}", v) else None
+    own, inner = full(e.get("rom_sha1")), full(launch.get("rom_sha1"))
+    if own and inner and own != inner:
+        return None
+    if not inner and own:
+        launch = dict(launch, rom_sha1=own)
+    return launch
+
+
 def from_published(path):
     """The v1 hand-over: untested published codes plus researched entries (any status it knows)."""
     out = []
@@ -322,7 +338,7 @@ def from_published(path):
                          status=e.get("status") if tier == "verified" else None,
                          evidence=[n for n in (e.get("evidence") or []) if isinstance(n, str)],
                          loading=e.get("loading"), exploration=e.get("exploration"),
-                         launch=e.get("launch") if isinstance(e.get("launch"), dict) else None,
+                         launch=launch_with_own_hash(e),
                          rank=e.get("rank") if isinstance(e.get("rank"), (int, float)) else None,
                          compat_issue=clean_text(e.get("compat_issue")) if isinstance(e.get("compat_issue"), str) else None,
                          mystery=clean_mystery(e.get("mystery")) if "mystery" in e else None,

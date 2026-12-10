@@ -344,7 +344,12 @@ fn explore_section(
     fit: Option<KnownFit>,
     env: &mut RowEnv<'_>,
 ) {
-    if entry.launch.is_none() || entry.compat_limit().is_some() {
+    // Only a verified discovery with a recipe is offered; notes and leads
+    // that merely carry launch data stay cards to read.
+    if entry.launch.is_none()
+        || entry.compat_limit().is_some()
+        || entry.tier() != Some(KnownTier::Verified)
+    {
         return;
     }
     match fit {
