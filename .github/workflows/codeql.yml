@@ -17,6 +17,7 @@ on:
     # ready_for_review: a draft's Rust analysis is skipped (see analyze-rust),
     # so marking the pull request ready must start it.
     types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
   schedule:
     - cron: "23 3 * * 1"
   workflow_dispatch:
