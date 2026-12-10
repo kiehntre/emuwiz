@@ -38,8 +38,6 @@ pub(super) struct KnownView {
     found_for: Option<String>,
     /// Entries for the picked game, recomputed only when the game changes.
     for_game: Vec<(KnownDiscovery, KnownFit)>,
-    /// Same-title entries not confirmed for this exact file, left to the Museum.
-    other_version: usize,
     for_game_key: Option<(String, String, Option<String>)>,
 }
 
@@ -51,7 +49,6 @@ impl Default for KnownView {
             found: Vec::new(),
             found_for: None,
             for_game: Vec::new(),
-            other_version: 0,
             for_game_key: None,
         }
     }
@@ -174,49 +171,38 @@ impl KnownView {
             let file_sha1 = game_sha1(game);
             let key = (game.platform.clone(), game.title.clone(), file_sha1.clone());
             if self.for_game_key.as_ref() != Some(&key) {
-                let mut kept = Vec::new();
-                let mut elsewhere = 0;
-                for entry in list.for_game(&game.platform, &game.title) {
-                    // Only an entry made for this exact file is offered here;
-                    // everything else is for the Museum.
-                    if entry.fit(file_sha1.as_deref()) == KnownFit::Exact {
-                        if kept.len() < MAX_ROWS {
-                            kept.push((entry.clone(), KnownFit::Exact));
-                        }
-                    } else {
-                        elsewhere += 1;
-                    }
-                }
-                kept.sort_by_key(|(entry, _)| entry.tier());
+                let mut kept: Vec<(KnownDiscovery, KnownFit)> = list
+                    .for_game(&game.platform, &game.title)
+                    .into_iter()
+                    .map(|entry| (entry.clone(), entry.fit(file_sha1.as_deref())))
+                    .collect();
+                // Confirmed first, then possible, unchecked and other versions.
+                kept.sort_by_key(|(entry, fit)| (*fit, entry.tier()));
+                kept.truncate(MAX_ROWS);
                 self.for_game = kept;
-                self.other_version = elsewhere;
                 self.for_game_key = Some(key);
             }
             kit::section_title(ui, "Known for this game");
             if self.for_game.is_empty() {
                 ui.label(
                     egui::RichText::new(
-                        "Nothing in your list is confirmed for this exact file (matched by its \
-                         complete SHA-1). Other regions and revisions are never matched.",
+                        "Nothing in your list has this exact system and game name. Other regions \\
+                         and revisions are never matched by name.",
                     )
                     .size(kit::BODY),
                 );
             } else {
-                for (entry, fit) in &self.for_game {
-                    row(ui, entry, Some(*fit));
-                }
-            }
-            if self.other_version > 0 {
                 ui.label(
-                    egui::RichText::new(format!(
-                        "{} more entries with this title are in the ROSETTA Museum: they are for \
-                         another version or are not confirmed for your file, so they are not \
-                         offered as compatible.",
-                        self.other_version
-                    ))
+                    egui::RichText::new(
+                        "Only an entry whose complete SHA-1 equals your file's is confirmed. \\
+                         Nothing here is applied for you: read it and try it yourself.",
+                    )
                     .size(kit::SMALL)
                     .color(blue::SECONDARY_TEXT),
                 );
+                for (entry, fit) in &self.for_game {
+                    row(ui, entry, Some(*fit));
+                }
             }
         }
         kit::section_title(ui, "Search all discoveries");
@@ -333,7 +319,13 @@ fn row(ui: &mut egui::Ui, entry: &KnownDiscovery, fit: Option<KnownFit>) {
                 ui.ctx().copy_text(entry.text.clone());
             }
         }
-        match entry.code() {
+        let code = if fit == Some(KnownFit::Other) {
+            // A code for another revision is described, never offered to copy.
+            None
+        } else {
+            entry.code()
+        };
+        match code {
             Some(code) => {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(code).monospace().size(kit::BODY));
@@ -341,6 +333,14 @@ fn row(ui: &mut egui::Ui, entry: &KnownDiscovery, fit: Option<KnownFit>) {
                         ui.ctx().copy_text(code.to_string());
                     }
                 });
+            }
+            None if fit == Some(KnownFit::Other) && entry.code().is_some() => {
+                ui.label(
+                    egui::RichText::new(
+                        "Its code is for another version, so it is not offered to copy.",
+                    )
+                    .size(kit::SMALL),
+                );
             }
             None if entry.text.is_empty() => {
                 ui.label(egui::RichText::new("A note only: no code to copy.").size(kit::SMALL));

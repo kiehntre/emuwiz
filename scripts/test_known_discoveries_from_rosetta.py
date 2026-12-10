@@ -90,6 +90,23 @@ class Convert(unittest.TestCase):
         self.assertEqual(tiers["Test Game"], "research_note")
         self.assertNotIn("Cool", tiers)  # "nothing found" with 0 findings carries nothing to read
 
+    def test_a_row_gets_a_complete_hash_only_from_the_sha1_file_of_the_folder_it_names(self):
+        root = Path(tempfile.mkdtemp())
+        folder = root / "systems/megadrive/g/14dd06fc"
+        folder.mkdir(parents=True)
+        (folder / "SHA1").write_text("14dd06fc" + "0" * 32 + "  file\n")
+        wrong = root / "systems/megadrive/g/9b42bb33"
+        wrong.mkdir(parents=True)
+        (wrong / "SHA1").write_text("ffffffff" + "0" * 32 + "\n")  # does not start with its folder's digits
+        row = "|1|Mega Drive|G|USA 14dd06fc|explored|h|systems/megadrive/g/14dd06fc/|"
+        bad = "|2|Mega Drive|H|USA 9b42bb33|explored|h|systems/megadrive/g/9b42bb33/|"
+        none = "|3|Mega Drive|I|USA aaaaaaaa|explored|h|no folder named|"
+        (root / "CATALOGUE.md").write_text("| Exp | S | G | R | St | H | L |\n|---|\n" + "\n".join([row, bad, none]))
+        by = {e["game"]: e["sha1"] for e in conv.from_catalogue_md(root / "CATALOGUE.md", root)}
+        self.assertEqual(by["G"], "14dd06fc" + "0" * 32)  # complete, from the named folder's SHA1 file
+        self.assertEqual(by["H"], "9b42bb33")  # file disagrees with its folder: stays partial
+        self.assertEqual(by["I"], "aaaaaaaa")  # nothing authoritative: stays partial
+
     def test_dedupe_keeps_unique_discoveries_and_drops_only_exact_repeats(self):
         one = conv.entry("S", "G", "verified", "code", "T", text="x", sha1="a" * 8)
         two = conv.entry("S", "G", "known_untested", "code", "T", text="x", sha1="a" * 8)

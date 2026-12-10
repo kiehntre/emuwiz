@@ -76,16 +76,21 @@ pub struct KnownDiscovery {
     pub limitations: String,
 }
 
-/// Whether an entry was made for the user's exact game file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How an entry's revision relates to the user's game file. Only `Exact`
+/// confirms compatibility; nothing else is ever applied or offered as
+/// compatible, but all of it can be shown, labelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Fit {
-    /// The entry's revision hash is the file's hash.
+    /// The entry's complete SHA-1 is the file's complete SHA-1.
     Exact,
-    /// Both are complete SHA-1s and they differ: another version of the game.
-    Other,
-    /// A partial hash, no hash, or no known file hash: the same title only,
-    /// nothing confirmed. Never offered as compatible with a selected file.
+    /// The entry carries only a partial hash and it is the start of the
+    /// file's SHA-1: a possible match, unverified.
+    Partial,
+    /// The entry names no hash, or the file's hash is not known: the same
+    /// title, compatibility not established.
     Unchecked,
+    /// The hashes differ: another revision of the game, incompatible.
+    Other,
 }
 
 /// How far an entry is established, best first.
@@ -122,16 +127,29 @@ impl KnownDiscovery {
     }
 
     /// Compares the entry's revision hash with the file's SHA-1, case ignored.
-    /// Only a COMPLETE 40-digit SHA-1 on both sides can be `Exact` or `Other`;
-    /// a partial hash, no hash or an unknown file hash is `Unchecked`.
+    /// A partial hash (8 or more hex digits) is never `Exact`: it can only be
+    /// `Partial` (a possible match) or `Other` (it is not the file's prefix).
     pub fn fit(&self, file_sha1: Option<&str>) -> Fit {
-        fn full(hash: &str) -> Option<String> {
+        fn hex(hash: &str, min: usize) -> Option<String> {
             let hash = hash.trim().to_ascii_lowercase();
-            (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+            (hash.len() >= min && hash.len() <= 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then_some(hash)
         }
-        match (full(&self.sha1), file_sha1.and_then(full)) {
-            (Some(entry), Some(file)) if entry == file => Fit::Exact,
-            (Some(_), Some(_)) => Fit::Other,
+        match (hex(&self.sha1, 8), file_sha1.and_then(|f| hex(f, 40))) {
+            (Some(entry), Some(file)) if entry.len() == 40 => {
+                if entry == file {
+                    Fit::Exact
+                } else {
+                    Fit::Other
+                }
+            }
+            (Some(entry), Some(file)) => {
+                if file.starts_with(&entry) {
+                    Fit::Partial
+                } else {
+                    Fit::Other
+                }
+            }
             _ => Fit::Unchecked,
         }
     }
@@ -409,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn fit_is_exact_only_for_a_complete_matching_sha1_and_never_guessed() {
+    fn only_a_complete_matching_sha1_is_exact_and_a_partial_one_is_never_exact() {
         let entry = |sha1: &str| KnownDiscovery {
             sha1: sha1.to_string(),
             ..serde_json::from_str(r#"{"id":"x","system":"s","game":"g"}"#).unwrap()
@@ -417,13 +435,19 @@ mod tests {
         let file = "34DEB427AAAA1111222233334444555566667777";
         let lower = file.to_lowercase();
         assert_eq!(entry(&lower).fit(Some(file)), Fit::Exact);
-        let other = "34deb427aaaa1111222233334444555566667778";
-        assert_eq!(entry(other).fit(Some(file)), Fit::Other);
-        // A prefix, however long, is not a match; nor is no hash or no file hash.
-        assert_eq!(entry("34deb427").fit(Some(file)), Fit::Unchecked);
-        assert_eq!(entry(&lower[..39]).fit(Some(file)), Fit::Unchecked);
-        assert_eq!(entry("").fit(Some(file)), Fit::Unchecked);
+        assert_eq!(
+            entry("34deb427aaaa1111222233334444555566667778").fit(Some(file)),
+            Fit::Other
+        );
+        // A prefix of the file's hash is only a possible match; a different
+        // prefix is another revision.
+        assert_eq!(entry("34deb427").fit(Some(file)), Fit::Partial);
+        assert_eq!(entry(&lower[..39]).fit(Some(file)), Fit::Partial);
+        assert_eq!(entry("34deb428").fit(Some(file)), Fit::Other);
+        // Too short, not hex, no entry hash or no (complete) file hash: unchecked.
+        assert_eq!(entry("34deb4").fit(Some(file)), Fit::Unchecked);
         assert_eq!(entry(&"z".repeat(40)).fit(Some(file)), Fit::Unchecked);
+        assert_eq!(entry("").fit(Some(file)), Fit::Unchecked);
         assert_eq!(entry(&lower).fit(None), Fit::Unchecked);
         assert_eq!(entry(&lower).fit(Some("34deb427")), Fit::Unchecked);
     }
