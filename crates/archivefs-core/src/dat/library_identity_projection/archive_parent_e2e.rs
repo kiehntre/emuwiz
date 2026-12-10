@@ -41,6 +41,8 @@ enum Dat<'a> {
     Full(&'a str, &'a str, &'a [u8]),
     CrcOnly(&'a str, &'a str, &'a [u8]),
     FilenameOnly(&'a str, &'a str, usize),
+    /// One game with several ROMs, as an arcade machine has.
+    Set(&'a str, Vec<(&'a str, &'a [u8])>),
 }
 
 fn crc32_hex(bytes: &[u8]) -> String {
@@ -61,6 +63,19 @@ fn dat_xml(entries: &[Dat<'_>]) -> String {
                 bytes.len(),
                 crc32_hex(bytes)
             ),
+            Dat::Set(game, roms) => {
+                let roms: String = roms
+                    .iter()
+                    .map(|(rom, bytes)| {
+                        format!(
+                            r#"<rom name="{rom}" size="{}" sha1="{}"/>"#,
+                            bytes.len(),
+                            sha1_hex(bytes)
+                        )
+                    })
+                    .collect();
+                format!(r#"<game name="{game}">{roms}</game>"#)
+            }
             Dat::FilenameOnly(game, rom, size) => {
                 format!(r#"<game name="{game}"><rom name="{rom}" size="{size}"/></game>"#)
             }
@@ -103,6 +118,8 @@ fn write_7z(path: &Path, members: &[(&str, &[u8])]) {
 #[derive(Clone, Copy)]
 enum Format {
     Zip,
+    /// A zip named for an arcade machine's shortname, as MAME sets are.
+    NamedZip,
     SevenZ,
     Lha,
     Rar,
@@ -113,6 +130,7 @@ impl Format {
     fn file_name(self) -> &'static str {
         match self {
             Self::Zip => "Game.zip",
+            Self::NamedZip => "pacman.zip",
             Self::SevenZ => "Game.7z",
             Self::Lha => "Game.lha",
             Self::Rar => "Game.rar",
@@ -121,7 +139,7 @@ impl Format {
     }
     fn write(self, path: &Path, members: &[(&str, &[u8])]) {
         match self {
-            Self::Zip => write_zip(path, members),
+            Self::Zip | Self::NamedZip => write_zip(path, members),
             Self::SevenZ => write_7z(path, members),
             Self::Lha => write_lha(path, members),
             Self::Rar | Self::RarEncrypted => {
@@ -1697,4 +1715,71 @@ fn an_unclassified_zip_of_two_games_or_a_crc_match_gets_nothing() {
         Some("Game Boy"),
         "a CRC match corrects nothing"
     );
+}
+
+// ---- arcade sets: shared chips, chosen by the archive's machine name ----------
+
+const CHIP_A: &[u8] = b"pacman rom 6e";
+const CHIP_B: &[u8] = b"pacman rom 6f";
+const CHIP_C: &[u8] = b"mspacman rom 6g";
+
+fn machines() -> Vec<Dat<'static>> {
+    vec![
+        Dat::Set("pacman", vec![("a.6e", CHIP_A), ("b.6f", CHIP_B)]),
+        Dat::Set("puckman", vec![("a.6e", CHIP_A), ("b.6f", CHIP_B)]),
+        Dat::Set("mspacman", vec![("a.6e", CHIP_A), ("c.6g", CHIP_C)]),
+    ]
+}
+
+#[test]
+fn a_complete_arcade_set_named_for_its_machine_verifies_that_machine() {
+    let mut fx = Fixture::new(
+        Format::NamedZip,
+        &[("a.6e", CHIP_A), ("b.6f", CHIP_B)],
+        &machines(),
+    );
+    let (outcome, row) = fx.run();
+    let seen = format!(
+        "sets={:?} members={:?}",
+        outcome
+            .sets
+            .iter()
+            .map(|set| (&set.identity.game_name, &set.state))
+            .collect::<Vec<_>>(),
+        outcome.archives[0]
+            .members
+            .iter()
+            .map(|m| (&m.verdict, m.matched_refs.len()))
+            .collect::<Vec<_>>()
+    );
+    let row = row.unwrap_or_else(|| panic!("the arcade set has no identity: {seen}"));
+    assert_eq!(row.canonical.canonical_dat_name.as_deref(), Some("pacman"));
+    assert!(is_verified(&Some(row)));
+    assert!(
+        outcome
+            .sets
+            .iter()
+            .any(|set| set.identity.game_name == "pacman"
+                && set.state == crate::dat::set::SetState::Complete),
+        "{:?}",
+        outcome.sets
+    );
+}
+
+#[test]
+fn an_incomplete_arcade_set_never_verifies_even_when_named_for_a_machine() {
+    let mut fx = Fixture::new(Format::NamedZip, &[("a.6e", CHIP_A)], &machines());
+    let (_, row) = fx.run();
+    assert!(!is_verified(&row));
+}
+
+#[test]
+fn the_same_chips_in_an_archive_not_named_for_a_machine_stay_unverified() {
+    let mut fx = Fixture::new(
+        Format::Zip,
+        &[("a.6e", CHIP_A), ("b.6f", CHIP_B)],
+        &machines(),
+    );
+    let (_, row) = fx.run();
+    assert!(!is_verified(&row));
 }
