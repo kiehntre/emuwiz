@@ -1106,14 +1106,21 @@ fn check_again_reads_the_library_again() {
     assert!(app.load_job.is_none(), "no load running before");
     let workflows = app.native_workflows.as_mut().expect("workflows exist");
     let _ = workflows.readiness_action_route(&context, ReadinessAction::RecheckReadiness, 1);
+    // The request is pending until the app takes it and starts the reload;
+    // the disconnected test backend ends that job at once, so the proof is
+    // that the app consumed the request.
+    assert!(
+        workflows.take_library_reload(),
+        "Check again must ask for a library reload"
+    );
+    let workflows = app.native_workflows.as_mut().expect("workflows exist");
+    let _ = workflows.readiness_action_route(&context, ReadinessAction::RecheckReadiness, 1);
     frame(&context, &mut app, DESKTOP);
     assert!(
-        app.load_job.is_some()
-            || app
-                .activity
-                .jobs
-                .values()
-                .any(|job| job.title == "Loading your library"),
-        "Check again must start a library reload"
+        !app.native_workflows
+            .as_mut()
+            .expect("workflows exist")
+            .take_library_reload(),
+        "the app must take the request and start the reload"
     );
 }

@@ -328,6 +328,17 @@ impl App {
                 || self.tools.database.upgrading()
                 || self.tools.homebrew_browser.changing_library();
         }
+        // "Check again" on a game asks for the library to be read again, so a
+        // renamed or moved game is looked for at its path in the database.
+        // Here, on the path every frame takes (eframe and tests alike).
+        if self.load_job.is_none()
+            && self
+                .native_workflows
+                .as_mut()
+                .is_some_and(|workflows| workflows.take_library_reload())
+        {
+            self.load(false);
+        }
         // Kept until no other load is in flight, so the reload is not lost.
         if self.load_job.is_none() && std::mem::take(&mut self.tools.database.library_changed) {
             self.load(false);

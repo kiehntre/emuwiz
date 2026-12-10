@@ -3286,14 +3286,6 @@ impl eframe::App for App {
         if self.load_job.is_none() && self.saved_recheck.take_saved() {
             reload_library = true;
         }
-        if self.load_job.is_none()
-            && self
-                .native_workflows
-                .as_mut()
-                .is_some_and(|workflows| workflows.take_library_reload())
-        {
-            reload_library = true;
-        }
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
             reload_library = true;
         }
