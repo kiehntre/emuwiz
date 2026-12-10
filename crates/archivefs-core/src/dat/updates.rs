@@ -421,12 +421,11 @@ impl RedumpGameSystem {
     }
 
     pub fn acquisition_mode(self) -> RedumpAcquisitionMode {
-        match self {
-            Self::PlayStation | Self::PlayStation2 | Self::Xbox => {
-                RedumpAcquisitionMode::RemoteManaged
-            }
-            _ => RedumpAcquisitionMode::UnavailableOrUnverified,
-        }
+        // Every reviewed system has a public per-system datfile on
+        // redump.info (`/datfile/<slug>`), checked one by one on 2026-12-10:
+        // each answers 200 with that system's own zip. Redump offers no bulk
+        // download, so each system is its own explicit, rate-limited request.
+        RedumpAcquisitionMode::RemoteManaged
     }
 
     fn slug(self) -> &'static str {
@@ -4285,29 +4284,16 @@ mod tests {
     }
 
     #[test]
-    fn mapped_systems_retain_stable_keys_but_unverified_endpoints_cannot_update() {
+    fn mapped_systems_retain_stable_keys_and_every_reviewed_system_is_remote_managed() {
         assert_eq!(RedumpGameSystem::PlayStation.source_key(), "playstation");
         assert_eq!(RedumpGameSystem::PlayStation2.source_key(), "playstation2");
         assert_eq!(RedumpGameSystem::Xbox.source_key(), "xbox");
+        // Every reviewed system is remote-managed since the endpoints were
+        // checked; an unknown system still cannot update (see below).
         assert_eq!(
             RedumpGameSystem::Dreamcast.acquisition_mode(),
-            RedumpAcquisitionMode::UnavailableOrUnverified
+            RedumpAcquisitionMode::RemoteManaged
         );
-        let root = tempfile::tempdir().unwrap().path().to_path_buf();
-        let transport = FakeTransport::new(Vec::new());
-        let outcome = check_managed_dat_update(
-            &redump_games_descriptor(RedumpGameSystem::Dreamcast),
-            &update_options(root),
-            &transport,
-        )
-        .unwrap();
-        assert!(matches!(
-            outcome,
-            ManagedDatUpdateOutcome::Failed {
-                kind: ManagedDatUpdateFailureKind::UnsupportedAcquisition,
-                ..
-            }
-        ));
     }
 
     #[test]
