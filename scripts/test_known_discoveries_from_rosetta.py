@@ -54,7 +54,11 @@ PUBLISHED = {"version": 1, "entries": [
      "loading": "retroarch", "exploration": "verified",
      "launch": {"core": "parallel_n64_libretro", "rom_sha1": "3837f44cda784b466c9a2d99df70d77c322b97a0",
                 "verified_with": "RetroArch 1.22.2", "core_options": {"k": "v"}, "steps": [], "needs": []}},
-    {"system": "Nintendo - Nintendo 64", "game": "Armorines", "title": "x", "status": "not_reproduced"}]}
+    {"system": "Nintendo - Nintendo 64", "game": "Armorines", "title": "x", "status": "not_reproduced",
+     "mystery": {"what_we_know": "a menu", "next_leads": ["find the DMA"], "solved_by": None, "contributions": [], "junk": "x"},
+     "provenance": {"class": "rosetta_finding", "reuse": "ours"}},
+    {"system": "Nintendo - Nintendo 64", "game": "Excitebike 64", "title": "debug", "status": "verified_in_emulator",
+     "compat_issue": "black screen in RetroArch"}]}
 
 
 class Convert(unittest.TestCase):
@@ -99,6 +103,10 @@ class Convert(unittest.TestCase):
         self.assertEqual(pm["tested"], "RetroArch 1.22.2")
         self.assertFalse(pm["enabled_by_default"])
         self.assertEqual(by(game="Armorines")[0]["tier"], "lead")
+        mystery = by(game="Armorines")[0]["mystery"]
+        self.assertEqual(mystery, {"what_we_know": "a menu", "next_leads": ["find the DMA"]})  # only known keys, empties dropped
+        self.assertEqual(by(game="Armorines")[0]["provenance"], {"class": "rosetta_finding", "reuse": "ours"})
+        self.assertEqual(by(game="Excitebike 64")[0]["compat_issue"], "black screen in RetroArch")
         tiers = {e["game"]: e["tier"] for e in by(kind="note")}
         self.assertEqual(tiers["Parked Game"], "lead")
         self.assertEqual(tiers["Test Game"], "research_note")
@@ -121,6 +129,20 @@ class Convert(unittest.TestCase):
         self.assertEqual(by["H"], "9b42bb33")  # file disagrees with its folder: stays partial
         self.assertEqual(by["I"], "aaaaaaaa")  # nothing authoritative: stays partial
 
+    def test_a_complete_sha1_still_names_and_promotes_the_notes_of_its_eight_digit_folder(self):
+        root = Path(tempfile.mkdtemp())
+        folder = root / "systems/megadrive/slug-name/14dd06fc"
+        folder.mkdir(parents=True)
+        (folder / "SHA1").write_text("14dd06fc" + "0" * 32 + "  file\n")
+        (folder / "NOTES.txt").write_text("Press A at the title.")
+        row = "|1|Mega Drive|Canonical Game|USA 14dd06fc|explored|h|systems/megadrive/slug-name/14dd06fc/|"
+        (root / "CATALOGUE.md").write_text("| Exp | S | G | R | St | H | L |\n|---|\n" + row)
+        found = conv.collect(root, None)
+        notes = [e for e in found if e.get("text") == "Press A at the title."]
+        self.assertEqual(len(notes), 1)
+        # with the full SHA-1 present the note must still take the catalogue's canonical name, not the folder slug
+        self.assertEqual(notes[0]["game"], "Canonical Game")
+
     def test_dedupe_keeps_unique_discoveries_and_drops_only_exact_repeats(self):
         one = conv.entry("S", "G", "verified", "code", "T", text="x", sha1="a" * 8)
         two = conv.entry("S", "G", "known_untested", "code", "T", text="x", sha1="a" * 8)
@@ -137,6 +159,18 @@ class Convert(unittest.TestCase):
         with self.assertRaises(SystemExit):
             conv.main([str(root), "--output", str(out)])
         self.assertEqual(out.read_text(), "keep")
+
+
+class LaunchHashTests(unittest.TestCase):
+    def test_hash_is_inherited_only_from_the_same_row_and_conflicts_are_refused(self):
+        mod = conv
+        a, b = "a" * 40, "b" * 40
+        base = {"core": "x_libretro"}
+        self.assertEqual(mod.launch_with_own_hash({"rom_sha1": a, "launch": dict(base)})["rom_sha1"], a)
+        self.assertEqual(mod.launch_with_own_hash({"rom_sha1": a, "launch": dict(base, rom_sha1=a.upper())})["rom_sha1"].lower(), a)
+        self.assertIsNone(mod.launch_with_own_hash({"rom_sha1": a, "launch": dict(base, rom_sha1=b)}))
+        self.assertIsNone(mod.launch_with_own_hash({"rom_sha1": "abcd1234", "launch": dict(base)}).get("rom_sha1"))
+        self.assertIsNone(mod.launch_with_own_hash({"rom_sha1": a}))
 
 
 if __name__ == "__main__":

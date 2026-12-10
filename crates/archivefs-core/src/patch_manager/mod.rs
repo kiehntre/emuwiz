@@ -775,9 +775,9 @@ pub use import_safety::{
 };
 pub use known_discoveries::{
     ExplorationLevel as KnownExploration, Fit as KnownFit, KNOWN_DISCOVERIES_MAX_BYTES,
-    KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery, KnownLaunch,
-    LaunchRefusal as KnownLaunchRefusal, LoadingLevel as KnownLoading, NOT_TESTED_LABEL,
-    Tier as KnownTier, load_known_discoveries, parse_known_discoveries,
+    KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery, KnownLaunch, KnownMystery,
+    KnownProvenance, LaunchRefusal as KnownLaunchRefusal, LoadingLevel as KnownLoading, MuseumKind,
+    NOT_TESTED_LABEL, Tier as KnownTier, load_known_discoveries, parse_known_discoveries,
 };
 pub use local_cheat_install::{
     LOCAL_CHEAT_SOURCE_NAME, LocalCheatFileDiscovery, LocalCheatFileError, LocalCheatFileLocation,

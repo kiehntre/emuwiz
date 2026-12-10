@@ -16,7 +16,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 /// The most bytes read from a discoveries file.
 pub const KNOWN_DISCOVERIES_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -32,6 +32,99 @@ pub struct KnownDiscoveryNative {
     pub format: String,
     #[serde(default)]
     pub code: String,
+}
+
+/// A text field that may arrive as one string or a list of strings; kept as a
+/// short, size-capped list so one entry can never flood the screen.
+fn text_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<serde_json::Value>),
+        Other(serde_json::Value),
+    }
+    let cap = |s: String| s.chars().take(2000).collect::<String>();
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(s) => vec![cap(s)],
+        OneOrMany::Many(items) => items
+            .into_iter()
+            .filter_map(|v| v.as_str().map(|s| cap(s.to_string())))
+            .take(16)
+            .collect(),
+        OneOrMany::Other(_) => Vec::new(),
+    })
+}
+
+/// A rank as a whole number, whether the file wrote it as 7 or 7.0; anything
+/// else counts as 0.
+fn lenient_rank<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_i64()
+        .or_else(|| value.as_f64().map(|f| f.round() as i64))
+        .unwrap_or(0))
+}
+
+/// An unfinished discovery's permanent card (ROSETTA's `mystery` block). The
+/// `solved_by` and `contributions` fields are placeholders for later: they
+/// are shown only when they have content, and nothing here submits anything.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct KnownMystery {
+    #[serde(default, deserialize_with = "text_list")]
+    pub what_we_know: Vec<String>,
+    #[serde(default, deserialize_with = "text_list")]
+    pub attempted: Vec<String>,
+    #[serde(default, deserialize_with = "text_list")]
+    pub revision: Vec<String>,
+    #[serde(default, deserialize_with = "text_list")]
+    pub next_leads: Vec<String>,
+    #[serde(default, deserialize_with = "text_list")]
+    pub solved_by: Vec<String>,
+    #[serde(default, deserialize_with = "text_list")]
+    pub contributions: Vec<String>,
+}
+
+/// Where an entry comes from: our own finding, or a public reference kept as
+/// a link only.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct KnownProvenance {
+    #[serde(default)]
+    pub class: String,
+    #[serde(default, deserialize_with = "text_list")]
+    pub reuse: Vec<String>,
+}
+
+/// What a person is looking at in the Museum. Exactly one per entry; the
+/// first that applies wins, so a limit is never hidden behind "playable".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MuseumKind {
+    /// Verified, with a launch recipe, and nothing known to stop it working.
+    Playable,
+    /// Findings, notes and published codes to read.
+    Documented,
+    /// An unfinished discovery with its own card.
+    Mystery,
+    /// A known emulator compatibility limit: Explore is not offered.
+    Limited,
+}
+
+impl MuseumKind {
+    pub const ALL: [Self; 4] = [
+        Self::Playable,
+        Self::Documented,
+        Self::Mystery,
+        Self::Limited,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Playable => "Playable",
+            Self::Documented => "Documented",
+            Self::Mystery => "Unsolved mysteries",
+            Self::Limited => "Emulator limits",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -87,6 +180,16 @@ pub struct KnownDiscovery {
     /// Structured instructions for the research launcher, validated before use.
     #[serde(default)]
     pub launch: Option<KnownLaunch>,
+    /// Why this cannot be explored in the emulator yet (e.g. a black screen).
+    #[serde(default)]
+    pub compat_issue: String,
+    /// Higher = developer menus, test rooms and hidden content above ordinary cheats.
+    #[serde(default, deserialize_with = "lenient_rank")]
+    pub rank: i64,
+    #[serde(default)]
+    pub mystery: Option<KnownMystery>,
+    #[serde(default)]
+    pub provenance: Option<KnownProvenance>,
 }
 
 /// Structured, data-only launch instructions. Never a script: every field is
@@ -293,6 +396,24 @@ impl KnownDiscovery {
             .collect()
     }
 
+    /// The Museum group this entry belongs to.
+    pub fn kind(&self) -> MuseumKind {
+        if !self.compat_issue.trim().is_empty() {
+            MuseumKind::Limited
+        } else if self.mystery.is_some() {
+            MuseumKind::Mystery
+        } else if self.launch.is_some() && self.tier() == Some(Tier::Verified) {
+            MuseumKind::Playable
+        } else {
+            MuseumKind::Documented
+        }
+    }
+
+    /// The compatibility limit, when Explore must not be offered.
+    pub fn compat_limit(&self) -> Option<&str> {
+        Some(self.compat_issue.trim()).filter(|s| !s.is_empty())
+    }
+
     pub fn loading_level(&self) -> LoadingLevel {
         match self.loading.as_str() {
             "retroarch" => LoadingLevel::RetroArch,
@@ -455,10 +576,32 @@ impl KnownDiscoveries {
     /// Entries whose game, title, system or category contains every word of
     /// `query` (any order, any case). An empty query lists the first `limit`.
     pub fn search(&self, query: &str, limit: usize) -> Vec<&KnownDiscovery> {
+        self.browse(query, None, limit)
+    }
+
+    /// How many entries fall in each Museum group.
+    pub fn kind_counts(&self) -> [usize; 4] {
+        let mut counts = [0; 4];
+        for entry in &self.entries {
+            if let Some(i) = MuseumKind::ALL.iter().position(|k| *k == entry.kind()) {
+                counts[i] += 1;
+            }
+        }
+        counts
+    }
+
+    /// Entries matching every word of `query`, only those of `kind` when given.
+    pub fn browse(
+        &self,
+        query: &str,
+        kind: Option<MuseumKind>,
+        limit: usize,
+    ) -> Vec<&KnownDiscovery> {
         let words: Vec<String> = query.split_whitespace().map(normalise).collect();
         let mut found: Vec<&KnownDiscovery> = self
             .entries
             .iter()
+            .filter(|entry| kind.is_none_or(|k| entry.kind() == k))
             .filter(|entry| {
                 let hay = normalise(&format!(
                     "{} {} {} {} {} {} {}",
@@ -475,7 +618,7 @@ impl KnownDiscoveries {
                     .all(|word| word.is_empty() || hay.contains(word))
             })
             .collect();
-        found.sort_by_key(|entry| entry.tier());
+        found.sort_by_key(|entry| (entry.tier(), std::cmp::Reverse(entry.rank)));
         found.truncate(limit);
         found
     }
@@ -685,6 +828,50 @@ mod tests {
         assert!(
             list.for_game("Mega Drive", "Sonic The Hedgehog 2 (World)", None)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn entries_fall_in_exactly_one_museum_group_and_a_limit_is_never_hidden() {
+        let list = parse_known_discoveries(
+            br#"{"version":2,"entries":[
+              {"id":"a","system":"s","game":"g","tier":"verified","title":"play","launch":{"core":"c_libretro"}},
+              {"id":"b","system":"s","game":"g","tier":"research_note","title":"doc"},
+              {"id":"c","system":"s","game":"g","tier":"lead","title":"mys","mystery":{"what_we_know":"x","next_leads":["a","b"],"solved_by":null,"contributions":[]}},
+              {"id":"d","system":"s","game":"g","tier":"verified","title":"lim","launch":{"core":"c_libretro"},"compat_issue":"black screen","mystery":{"what_we_know":"x"}},
+              {"id":"e","system":"s","game":"g","tier":"verified","title":"partly","status":"verified_in_emulator_partly","mystery":{"what_we_know":["a"]}}
+            ]}"#,
+        )
+        .unwrap();
+        let kind = |id: &str| {
+            list.search(id, 9)
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.kind())
+        };
+        assert_eq!(list.len(), 5);
+        let by = |k| {
+            list.browse("", Some(k), 9)
+                .iter()
+                .map(|e| e.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(by(MuseumKind::Playable), ["a"]);
+        assert_eq!(by(MuseumKind::Documented), ["b"]);
+        assert_eq!(by(MuseumKind::Mystery).len(), 2);
+        assert_eq!(by(MuseumKind::Limited), ["d"]);
+        assert_eq!(list.kind_counts(), [1, 1, 2, 1]);
+        let _ = kind;
+        // A mystery keeps its own tier: the card never upgrades verification.
+        let c = list.browse("mys", None, 9)[0];
+        assert_eq!(c.tier(), Some(Tier::Lead));
+        let m = c.mystery.as_ref().unwrap();
+        assert_eq!(m.what_we_know, ["x"]);
+        assert_eq!(m.next_leads, ["a", "b"]);
+        assert!(m.solved_by.is_empty() && m.contributions.is_empty());
+        assert_eq!(
+            list.browse("lim", None, 9)[0].compat_limit(),
+            Some("black screen")
         );
     }
 

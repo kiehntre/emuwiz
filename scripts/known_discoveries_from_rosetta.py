@@ -262,7 +262,49 @@ PUBLISHED_TIERS = {
     "not_reproduced": "lead",
     "blocked": "lead",
 }
-TEXT_FORMATS = {"button_sequence", "password", "text", "menu_path", "keyboard"}
+TEXT_FORMATS = {"button_sequence", "password", "text", "menu_path", "keyboard", "ini_setting"}
+
+
+MYSTERY_KEYS = ("what_we_know", "attempted", "revision", "next_leads", "solved_by", "contributions")
+
+
+def clean_text(value):
+    """A string or a short list of strings, size-capped; anything else is dropped."""
+    if isinstance(value, str):
+        return value[:2000]
+    if isinstance(value, list):
+        return [v[:2000] for v in value if isinstance(v, str)][:16]
+    return None
+
+
+def clean_mystery(block):
+    if not isinstance(block, dict):
+        return None
+    out = {k: clean_text(block.get(k)) for k in MYSTERY_KEYS}
+    out = {k: v for k, v in out.items() if v not in (None, "", [])}
+    return out or {"what_we_know": ""}
+
+
+def clean_provenance(block):
+    if not isinstance(block, dict) or not isinstance(block.get("class"), str):
+        return None
+    return {"class": block["class"][:40], "reuse": clean_text(block.get("reuse")) or []}
+
+
+def launch_with_own_hash(e):
+    """The launch block, with the row's own full ROM hash filled in when the
+    block omits it. A block whose hash disagrees with the row's is refused
+    (no launch block at all): the data is never guessed between."""
+    launch = e.get("launch")
+    if not isinstance(launch, dict):
+        return None
+    full = lambda v: v.lower() if isinstance(v, str) and re.fullmatch(r"[0-9a-fA-F]{40}", v) else None
+    own, inner = full(e.get("rom_sha1")), full(launch.get("rom_sha1"))
+    if own and inner and own != inner:
+        return None
+    if not inner and own:
+        launch = dict(launch, rom_sha1=own)
+    return launch
 
 
 def from_published(path):
@@ -296,7 +338,11 @@ def from_published(path):
                          status=e.get("status") if tier == "verified" else None,
                          evidence=[n for n in (e.get("evidence") or []) if isinstance(n, str)],
                          loading=e.get("loading"), exploration=e.get("exploration"),
-                         launch=e.get("launch") if isinstance(e.get("launch"), dict) else None))
+                         launch=launch_with_own_hash(e),
+                         rank=e.get("rank") if isinstance(e.get("rank"), (int, float)) else None,
+                         compat_issue=clean_text(e.get("compat_issue")) if isinstance(e.get("compat_issue"), str) else None,
+                         mystery=clean_mystery(e.get("mystery")) if "mystery" in e else None,
+                         provenance=clean_provenance(e.get("provenance"))))
     return out
 
 
@@ -319,9 +365,12 @@ def collect(root, published):
         rows = from_catalogue_md(root / "CATALOGUE.md", root)
         for row in rows:
             if row.get("sha1"):
-                names.setdefault(row["sha1"].lower(), row["game"])
+                # Consumers (system-notes folders, promote_verified) identify a revision by its 8-digit prefix, so key by the
+                # prefix even when the row now carries a complete SHA-1 from its SHA1 file.
+                key = row["sha1"].lower()[:8]
+                names.setdefault(key, row["game"])
                 if row["tier"] == "verified":
-                    verified.add(row["sha1"].lower())
+                    verified.add(key)
         found += rows
     found += from_system_notes(root, names)
     found = promote_verified(found, verified)

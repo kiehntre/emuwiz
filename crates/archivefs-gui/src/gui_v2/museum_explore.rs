@@ -15,7 +15,12 @@ use sha2::{Digest as _, Sha256};
 /// What the worker tells the screen.
 pub(super) enum Update {
     /// The disposable session is running; these are the steps for the person.
-    Running { instructions: Vec<String> },
+    Running {
+        instructions: Vec<String>,
+        /// The process this session started (the person closes RetroArch
+        /// themselves; the number lets a test stop exactly this one).
+        pid: u32,
+    },
     /// It could not start, and what the person can do about it.
     Failed(String),
     /// RetroArch was closed and the disposable session folder was removed.
@@ -67,7 +72,7 @@ impl Explore {
         }
         let entry = self.entry().map(str::to_string).unwrap_or_default();
         match latest {
-            Some(Update::Running { instructions }) => {
+            Some(Update::Running { instructions, .. }) => {
                 let (Self::Preparing { updates, .. } | Self::Running { updates, .. }) =
                     std::mem::take(self)
                 else {
@@ -167,19 +172,20 @@ fn find_core(name: &str, want: &str, home: Option<&Path>) -> Result<PathBuf, Str
     })
 }
 
-/// RetroArch's own program, else the Flatpak.
+/// A real program (ELF), not a script: a wrapper script would start
+/// RetroArch outside the session's sandbox and settings.
+fn is_elf(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == *b"\x7fELF"
+}
+
+/// The Flatpak RetroArch (the build the discoveries were verified with),
+/// else RetroArch's own program.
 fn find_runner(home: Option<&Path>) -> Result<Runner, String> {
-    let mut native = vec![
-        PathBuf::from("/usr/bin/retroarch"),
-        PathBuf::from("/usr/games/retroarch"),
-        PathBuf::from("/usr/local/bin/retroarch"),
-    ];
-    if let Some(home) = home {
-        native.insert(0, home.join(".local/bin/retroarch"));
-    }
-    if let Some(program) = native.into_iter().find(|p| p.is_file()) {
-        return Ok(Runner::Native { program });
-    }
     let user_dir = home.map(|h| h.join(".local/share/flatpak"));
     let flatpak = Path::new("/usr/bin/flatpak");
     let installed = |dir: &Path| dir.join("app/org.libretro.RetroArch").is_dir();
@@ -192,8 +198,24 @@ fn find_runner(home: Option<&Path>) -> Result<Runner, String> {
             user_dir,
         });
     }
+    let mut native = vec![
+        PathBuf::from("/usr/games/retroarch"),
+        PathBuf::from("/usr/bin/retroarch"),
+        PathBuf::from("/usr/local/bin/retroarch"),
+    ];
+    if let Some(home) = home {
+        native.insert(0, home.join(".local/bin/retroarch"));
+    }
+    if let Some(program) = native
+        .into_iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .find(|p| is_elf(p))
+    {
+        return Ok(Runner::Native { program });
+    }
     Err(
-        "RetroArch was not found. Install RetroArch (the program or the Flatpak), then try again."
+        "RetroArch was not found. Install RetroArch (the Flatpak org.libretro.RetroArch is the \
+         tested build), then try again."
             .into(),
     )
 }
@@ -206,6 +228,7 @@ fn passthrough_env() -> Vec<(OsString, OsString)> {
         "XAUTHORITY",
         "PATH",
         "LANG",
+        "EMUWIZ_EXPLORE_NO_INPUT",
     ]
     .into_iter()
     .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
@@ -214,7 +237,7 @@ fn passthrough_env() -> Vec<(OsString, OsString)> {
 
 const ARCHIVE_SUFFIXES: [&str; 6] = ["zip", "7z", "rar", "tar", "gz", "chd"];
 
-fn run(entry: &KnownDiscovery, rom: &Path, say: impl Fn(Update)) {
+pub(super) fn run(entry: &KnownDiscovery, rom: &Path, say: impl Fn(Update)) {
     let fail = |text: String| say(Update::Failed(text));
     let Some(launch) = entry.launch.as_ref() else {
         return fail(
@@ -303,6 +326,7 @@ fn run(entry: &KnownDiscovery, rom: &Path, say: impl Fn(Update)) {
     };
     say(Update::Running {
         instructions: prepared.instructions.clone(),
+        pid: child.id(),
     });
     let status = child.wait();
     let early = status.as_ref().is_ok_and(|s| !s.success());
@@ -387,6 +411,19 @@ mod tests {
     }
 
     #[test]
+    fn a_wrapper_script_is_never_taken_for_retroarch() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("retroarch");
+        std::fs::write(
+            &script,
+            "#!/usr/bin/env bash\nexec flatpak run org.libretro.RetroArch \"$@\"\n",
+        )
+        .unwrap();
+        assert!(!is_elf(&script));
+        assert!(is_elf(Path::new("/bin/sh")) || is_elf(Path::new("/usr/bin/env")));
+    }
+
+    #[test]
     fn only_a_session_folder_this_feature_made_is_removed() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path();
@@ -424,6 +461,77 @@ mod tests {
         match receiver.try_recv() {
             Ok(Update::Failed(text)) => assert!(text.contains("inside an archive"), "{text}"),
             _ => panic!("expected an explanation"),
+        }
+    }
+
+    /// A hand-run demonstration, never part of a normal test run: starts the
+    /// first entry of `EXPLORE_DEMO_LIST` whose title contains
+    /// `EXPLORE_DEMO_TITLE` with `EXPLORE_DEMO_ROM`, on the display in
+    /// `DISPLAY` (a private one), waits `EXPLORE_DEMO_SECONDS`, saves a
+    /// screenshot to `EXPLORE_DEMO_SHOT` (xwd), then stops exactly the
+    /// process it started.
+    #[test]
+    #[ignore]
+    fn demo_a_real_explore_session() {
+        let (Some(list), Some(title), Some(rom), Some(shot)) = (
+            std::env::var_os("EXPLORE_DEMO_LIST"),
+            std::env::var("EXPLORE_DEMO_TITLE").ok(),
+            std::env::var_os("EXPLORE_DEMO_ROM"),
+            std::env::var_os("EXPLORE_DEMO_SHOT"),
+        ) else {
+            return;
+        };
+        let seconds: u64 = std::env::var("EXPLORE_DEMO_SECONDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(40);
+        let list = archivefs_core::patch_manager::load_known_discoveries(Path::new(&list)).unwrap();
+        let entry = list
+            .search(&title, 50)
+            .into_iter()
+            .find(|e| e.title.contains(&title) && e.launch.is_some())
+            .cloned()
+            .expect("an entry with a launch recipe");
+        let (sender, receiver) = channel();
+        let rom = PathBuf::from(rom);
+        let worker = std::thread::spawn(move || {
+            run(&entry, &rom, |u| {
+                let _ = sender.send(u);
+            })
+        });
+        let mut pid = None;
+        for update in receiver.iter() {
+            match update {
+                Update::Running {
+                    instructions,
+                    pid: p,
+                } => {
+                    println!("RUNNING pid {p}");
+                    for line in &instructions {
+                        println!("  - {line}");
+                    }
+                    pid = Some(p);
+                    break;
+                }
+                Update::Failed(text) => panic!("did not start: {text}"),
+                Update::Ended => panic!("ended at once"),
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        let status = std::process::Command::new("xwd")
+            .args(["-root", "-silent", "-out"])
+            .arg(&shot)
+            .status();
+        println!("screenshot: {status:?}");
+        if let Some(pid) = pid {
+            // SAFETY: this number is the child this test's own session started.
+            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        }
+        let _ = worker.join();
+        for update in receiver.try_iter() {
+            if let Update::Failed(text) = update {
+                println!("closed with: {text}");
+            }
         }
     }
 }

@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use archivefs_core::patch_manager::{
     KnownDiscoveries, KnownDiscovery, KnownExploration, KnownFit, KnownLoading, KnownTier,
-    load_known_discoveries,
+    MuseumKind, load_known_discoveries,
 };
 use eframe::egui;
 
@@ -38,7 +38,9 @@ pub(super) struct KnownView {
     query: String,
     /// Search results, recomputed only when the query or the list changes.
     found: Vec<KnownDiscovery>,
-    found_for: Option<String>,
+    found_for: Option<(String, Option<MuseumKind>)>,
+    /// The Museum group being browsed; `None` shows nothing until a search.
+    kind: Option<MuseumKind>,
     /// Entries for the picked game, recomputed only when the game changes.
     for_game: Vec<(KnownDiscovery, KnownFit, bool)>,
     for_game_key: Option<(String, String, Option<String>)>,
@@ -55,6 +57,7 @@ impl Default for KnownView {
             query: String::new(),
             found: Vec::new(),
             found_for: None,
+            kind: None,
             for_game: Vec::new(),
             for_game_key: None,
             list_folder: None,
@@ -237,6 +240,40 @@ impl KnownView {
             }
         }
         kit::section_title(ui, "Search all discoveries");
+        let counts = list.kind_counts();
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.kind.is_none(), "All").clicked() {
+                self.kind = None;
+            }
+            for (kind, count) in MuseumKind::ALL.into_iter().zip(counts) {
+                let label = format!("{} ({count})", kind.label());
+                if ui
+                    .selectable_label(self.kind == Some(kind), label)
+                    .clicked()
+                {
+                    self.kind = Some(kind);
+                }
+            }
+        });
+        ui.label(
+            egui::RichText::new(match self.kind {
+                None => "Search, or pick a group to browse it.",
+                Some(MuseumKind::Playable) => {
+                    "Verified discoveries you can open in a disposable session with Explore."
+                }
+                Some(MuseumKind::Documented) => {
+                    "Findings and published codes to read; nobody here has made them playable."
+                }
+                Some(MuseumKind::Mystery) => {
+                    "Unfinished discoveries: what is known, what was tried and where to look next."
+                }
+                Some(MuseumKind::Limited) => {
+                    "Discoveries the emulator cannot show yet: Explore is not offered."
+                }
+            })
+            .size(kit::SMALL)
+            .color(blue::SECONDARY_TEXT),
+        );
         ui.add(
             egui::TextEdit::singleline(&mut self.query)
                 .hint_text("Game, system or kind (for example: ristar debug)…")
@@ -245,14 +282,19 @@ impl KnownView {
         );
         ui.add_space(kit::GAP);
         let query = self.query.trim().to_string();
-        if query.is_empty() {
+        if query.is_empty() && self.kind.is_none() {
             self.found.clear();
             self.found_for = None;
             return;
         }
-        if self.found_for.as_deref() != Some(query.as_str()) {
-            self.found = list.search(&query, MAX_ROWS).into_iter().cloned().collect();
-            self.found_for = Some(query);
+        let key = (query.clone(), self.kind);
+        if self.found_for.as_ref() != Some(&key) {
+            self.found = list
+                .browse(&query, self.kind, MAX_ROWS)
+                .into_iter()
+                .cloned()
+                .collect();
+            self.found_for = Some(key);
         }
         if self.found.is_empty() {
             ui.label(egui::RichText::new("No known discovery matches.").size(kit::BODY));
@@ -270,6 +312,30 @@ impl KnownView {
     }
 }
 
+/// The unfinished-discovery card: what is known, what was tried, where to
+/// look next. Credit fields appear only when they have content.
+fn mystery_card(ui: &mut egui::Ui, mystery: &archivefs_core::patch_manager::KnownMystery) {
+    let part = |ui: &mut egui::Ui, title: &str, lines: &[String]| {
+        if lines.is_empty() {
+            return;
+        }
+        ui.label(
+            egui::RichText::new(title)
+                .size(kit::SMALL)
+                .strong()
+                .color(blue::SECONDARY_TEXT),
+        );
+        for line in lines {
+            ui.label(egui::RichText::new(line).size(kit::BODY));
+        }
+    };
+    part(ui, "What we know", &mystery.what_we_know);
+    part(ui, "What was tried", &mystery.attempted);
+    part(ui, "Where to look next", &mystery.next_leads);
+    part(ui, "Solved by", &mystery.solved_by);
+    part(ui, "Contributions", &mystery.contributions);
+}
+
 /// The Explore part of a row: the button on a confirmed game, the reason
 /// otherwise, and what the disposable session is doing.
 fn explore_section(
@@ -278,7 +344,12 @@ fn explore_section(
     fit: Option<KnownFit>,
     env: &mut RowEnv<'_>,
 ) {
-    if entry.launch.is_none() {
+    // Only a verified discovery with a recipe is offered; notes and leads
+    // that merely carry launch data stay cards to read.
+    if entry.launch.is_none()
+        || entry.compat_limit().is_some()
+        || entry.tier() != Some(KnownTier::Verified)
+    {
         return;
     }
     match fit {
@@ -385,6 +456,21 @@ fn row(
                     .color(blue::PRIMARY_TEXT),
             );
             kit::status_chip(ui, tier.label(), chip);
+            match entry.kind() {
+                MuseumKind::Playable => kit::status_chip(ui, "Playable", Chip::Good),
+                MuseumKind::Documented => kit::status_chip(ui, "Documented", Chip::Neutral),
+                MuseumKind::Mystery => kit::status_chip(ui, "Unsolved mystery", Chip::Attention),
+                MuseumKind::Limited => kit::status_chip(ui, "Emulator limit", Chip::Problem),
+            };
+            if let Some(provenance) = &entry.provenance {
+                match provenance.class.as_str() {
+                    "rosetta_finding" => kit::status_chip(ui, "Our own finding", Chip::Neutral),
+                    "publicly_documented" => {
+                        kit::status_chip(ui, "Public reference (link only)", Chip::Neutral)
+                    }
+                    _ => kit::status_chip(ui, "Source not classified", Chip::Neutral),
+                };
+            }
             match fit {
                 Some(KnownFit::Exact) => {
                     kit::status_chip(ui, "Matches your file exactly", Chip::Good);
@@ -513,6 +599,26 @@ fn row(
                 ui.label(egui::RichText::new("A note only: no code to copy.").size(kit::SMALL));
             }
             None => {}
+        }
+        if let Some(provenance) = entry.provenance.as_ref().filter(|p| !p.reuse.is_empty()) {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Source and licence: {}",
+                    provenance.reuse.join(" · ")
+                ))
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+        }
+        if let Some(limit) = entry.compat_limit() {
+            ui.label(
+                egui::RichText::new(format!("Emulator limit: {limit}. Explore is not offered."))
+                    .size(kit::BODY)
+                    .color(ui.visuals().warn_fg_color),
+            );
+        }
+        if let Some(mystery) = &entry.mystery {
+            mystery_card(ui, mystery);
         }
         explore_section(ui, entry, fit, env);
         let names = entry.evidence_files();
