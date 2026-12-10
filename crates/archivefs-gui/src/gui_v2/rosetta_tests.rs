@@ -28,7 +28,7 @@ case "$1" in
 providers) echo '{{"profiles":[{{"name":"home","base_url":"http://127.0.0.1:8080/v1","model":"m","minutes_per_game":12,"max_turns":50,"tools_ok":true,"vision":false,"has_key":true}}]}}';;
 systems) echo '{{"systems":{{"megadrive":{{"supported":true,"reason":""}},"snes":{{"supported":false,"reason":"no tools yet"}}}}}}';;
 compare) echo '{{"runs":[{{"job":"centre:home:independent:x","model":"m","file":"G.md","reproduced":1,"findings":2,"seconds":90,"tokens_in":1000,"tokens_out":200}}]}}';;
-version) echo '{{"bridge_version":2}}';;
+version) echo '{{"bridge_version":3}}';;
 job-status) echo '{status}';;
 *) echo '{{"ok":true}}';;
 esac
@@ -174,7 +174,7 @@ fn a_stale_research_helper_is_refused_with_an_explanation_and_nothing_starts() {
     let script = dir.path().join("tools/rosetta_bridge.py");
     let text = std::fs::read_to_string(&script)
         .unwrap()
-        .replace(r#""bridge_version":2"#, r#""bridge_version":1"#);
+        .replace(r#""bridge_version":3"#, r#""bridge_version":1"#);
     std::fs::write(&script, text).unwrap();
     let context = egui::Context::default();
     let mut app = fixture(&context);
@@ -230,5 +230,32 @@ fn updating_the_research_tools_installs_the_shipped_helper_only_when_asked() {
             .notes
             .iter()
             .any(|n| n.contains("Research tools updated"))
+    );
+}
+
+#[test]
+fn updating_never_replaces_a_newer_research_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = dir.path().join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::write(tools.join("rosetta_bridge.py"), "BRIDGE_VERSION = 99\n").unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.folder = dir.path().display().to_string();
+    app.rosetta.relocate();
+    app.rosetta.update_helper(&context);
+    for _ in 0..8 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    assert_eq!(
+        std::fs::read_to_string(tools.join("rosetta_bridge.py")).unwrap(),
+        "BRIDGE_VERSION = 99\n"
+    );
+    assert!(
+        app.rosetta
+            .notes
+            .iter()
+            .any(|n| n.contains("newer than the ones in this EmuWiz"))
     );
 }

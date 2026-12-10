@@ -6,7 +6,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 class Bridge(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix='rosetta-bridge-test-')
-        shutil.copytree(HERE, self.root + '/tools', ignore=shutil.ignore_patterns('__pycache__'))
+        os.makedirs(self.root + '/tools')   # only the shippable bundle: the bridge must not need the private research engine
+        for name in ('rosetta_bridge.py', 'rosetta_providers.py', 'rosetta_systems.py'): shutil.copy(os.path.join(HERE, name), self.root + '/tools/' + name)
         self.jobs = self.root + '/research/centre/jobs'
         os.makedirs(self.jobs + '/J1')
         with open(self.jobs + '/J1/log.txt', 'w') as f:
@@ -33,6 +34,14 @@ class Bridge(unittest.TestCase):
         self.assertEqual(d['progress'], {'i': 1, 'total': 1, 'game': 'G.md', 'profile': 'p'})
 
     def test_version_is_reported(self):
-        self.assertGreaterEqual(self.call('version')['bridge_version'], 2)
+        self.assertGreaterEqual(self.call('version')['bridge_version'], 3)
+
+    def test_systems_come_from_the_profile_table_and_unsupported_ones_are_refused(self):
+        systems = self.call('systems')['systems']
+        self.assertTrue(systems['megadrive']['supported'] and systems['snes']['supported'])
+        self.assertFalse(systems['nes']['supported']); self.assertTrue(systems['nes']['reason'])
+        r = subprocess.run([sys.executable, '-I', self.root + '/tools/rosetta_bridge.py', 'job-start'], input='{"system": "nes", "games": [], "mode": "independent"}',
+                           capture_output=True, text=True, env=self.env)
+        self.assertIn('not supported yet', r.stdout)
 
 if __name__ == '__main__': unittest.main()
