@@ -106,11 +106,14 @@ fn a_remembered_game_style_goes_in_front_of_the_machine_name() {
     assert_eq!(applied.preset, VisualPreset::ClassicCrt);
     assert_eq!(applied.source, DisplayChoiceSource::Game);
     assert_eq!(args.last().unwrap(), "sf2");
-    assert_eq!(
-        args[..4],
-        ["-video", "bgfx", "-bgfx_screen_chains", "crt-geom-deluxe"].map(OsString::from)
-    );
-    assert_eq!(args[4..], base_args()[..]);
+    // -video bgfx -bgfx_path <install>/bgfx -artpath <..> -bgfx_screen_chains <chain>
+    assert_eq!(args[..2], ["-video", "bgfx"].map(OsString::from));
+    assert_eq!(args[2], "-bgfx_path");
+    assert_eq!(args[4], "-artpath");
+    assert_eq!(args[6], "-bgfx_screen_chains");
+    assert_eq!(args[7], "crt-geom-deluxe");
+    // The person's own arguments, machine name last, follow unchanged.
+    assert_eq!(args[8..], base_args()[..]);
 }
 
 #[test]
