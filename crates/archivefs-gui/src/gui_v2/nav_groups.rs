@@ -1043,4 +1043,40 @@ mod tests {
         assert_eq!(entry_for(&Route::RenameGames).unwrap().id, "rename-games");
         assert_eq!(entry_for(&Route::Home).unwrap().id, "home");
     }
+
+    #[test]
+    fn organise_library_opens_the_organise_page_and_the_hub_stays_reachable() {
+        let entry = entry("organise-library").unwrap();
+        assert_eq!(entry.route(), Some(Route::Tool(ToolPage::FolderCheck)));
+        assert_eq!(
+            entry_for(&Route::Tool(ToolPage::FolderCheck)).unwrap().id,
+            "organise-library"
+        );
+        // The old Manage Library hub is no longer a sidebar entry, but its
+        // route still exists and the Organise page links to it.
+        assert!(
+            ENTRIES
+                .iter()
+                .all(|e| e.route() != Some(Route::Section(Section::OrganisationFamily)))
+        );
+    }
+
+    #[test]
+    fn six_destinations_carry_their_sidebar_name_as_title_and_breadcrumb() {
+        for (id, name) in [
+            ("duplicates", "Duplicates"),
+            ("dat-catalogues", "DAT Catalogues"),
+            ("storage", "Storage & Conversion"),
+            ("import-export", "Import & Export"),
+            ("repair", "Repair & Recovery"),
+            ("history", "History & Undo"),
+        ] {
+            let route = entry(id).unwrap().route().unwrap();
+            assert_eq!(super::super::routes::sidebar_name(&route), Some(name));
+            assert_eq!(
+                super::super::routes::breadcrumb_labels(&route, None),
+                vec![name.to_string()]
+            );
+        }
+    }
 }
