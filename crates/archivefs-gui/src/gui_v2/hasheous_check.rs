@@ -702,8 +702,12 @@ pub(super) fn status_line(outcome: &HasheousCheckOutcome) -> String {
         HasheousCheckOutcome::Timeout => {
             "Hasheous did not answer in time. Try again later.".to_string()
         }
-        HasheousCheckOutcome::RateLimited => {
-            "Hasheous is busy and asked EmuWiz to slow down. Try again later.".to_string()
+        HasheousCheckOutcome::RateLimited(Some(seconds)) => format!(
+            "Hasheous asked EmuWiz to wait {seconds} seconds before asking again. Nothing more was sent."
+        ),
+        HasheousCheckOutcome::RateLimited(None) => {
+            "Hasheous is busy and asked EmuWiz to slow down. Nothing more was sent; try again later."
+                .to_string()
         }
         HasheousCheckOutcome::AuthRefused => {
             "Hasheous did not accept the key. Nothing more was sent.".to_string()

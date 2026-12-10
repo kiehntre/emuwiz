@@ -435,6 +435,18 @@ fn a_rate_limit_stops_the_batch_and_nothing_more_is_sent() {
     assert!(matches!(&results[1].outcome, Outcome::Skipped(why) if why.starts_with("Not sent")));
     assert!(matches!(results[2].outcome, Outcome::Skipped(_)));
     assert!(totals.stopped.is_some());
+    // Hasheous's Retry-After is kept and said in words, and the request that
+    // was refused was authenticated or anonymous exactly as configured: it
+    // never falls back to anonymous.
+    assert_eq!(totals.retry_after_secs, Some(60));
+    assert!(
+        totals
+            .stopped
+            .as_deref()
+            .is_some_and(|why| why.contains("60 seconds")),
+        "{:?}",
+        totals.stopped
+    );
     // A failure is never cached: the next batch asks again.
     assert!(deps.cache.lock().unwrap().is_empty());
 }

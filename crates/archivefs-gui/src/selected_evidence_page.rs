@@ -1168,7 +1168,8 @@ pub(crate) enum HasheousCheckOutcome {
     NoMatch,
     Found(Vec<EvidenceObservation>),
     Timeout,
-    RateLimited,
+    /// Hasheous asked EmuWiz to slow down; the seconds are its Retry-After.
+    RateLimited(Option<u64>),
     /// Hasheous refused the key that was sent (or asked for one).
     AuthRefused,
     /// The person's key file cannot be used, said plainly; nothing was sent.
@@ -1233,7 +1234,9 @@ pub(crate) fn run_hasheous_check_keyed<
         Ok(HasheousLookupOutcome::NoMatch) => HasheousCheckOutcome::NoMatch,
         Err(HasheousRequestError::Disabled) => HasheousCheckOutcome::Disabled,
         Err(HasheousRequestError::Timeout) => HasheousCheckOutcome::Timeout,
-        Err(HasheousRequestError::RateLimited { .. }) => HasheousCheckOutcome::RateLimited,
+        Err(HasheousRequestError::RateLimited {
+            retry_after_secs, ..
+        }) => HasheousCheckOutcome::RateLimited(retry_after_secs),
         Err(
             HasheousRequestError::Authentication { .. }
             | HasheousRequestError::PermissionDenied { .. },
@@ -1431,8 +1434,20 @@ fn hasheous_status_line(outcome: &HasheousCheckOutcome) -> (String, widgets::Sta
             "Hasheous: timed out".to_string(),
             widgets::StatusTone::Blocked,
         ),
-        HasheousCheckOutcome::RateLimited => (
+        HasheousCheckOutcome::RateLimited(Some(seconds)) => (
+            format!("Hasheous: rate limited, it asked to wait {seconds} seconds"),
+            widgets::StatusTone::Blocked,
+        ),
+        HasheousCheckOutcome::RateLimited(None) => (
             "Hasheous: rate limited, try again later".to_string(),
+            widgets::StatusTone::Blocked,
+        ),
+        HasheousCheckOutcome::AuthRefused => (
+            "Hasheous: the key was not accepted; nothing more was sent".to_string(),
+            widgets::StatusTone::Blocked,
+        ),
+        HasheousCheckOutcome::KeyProblem(why) => (
+            format!("Hasheous: your key file cannot be used ({why}); nothing was sent"),
             widgets::StatusTone::Blocked,
         ),
         HasheousCheckOutcome::NetworkError(detail) => {
@@ -3102,7 +3117,10 @@ mod tests {
             }),
         };
         let outcome = run_hasheous_check(&enabled_config(), &transport, "abc123");
-        assert!(matches!(outcome, HasheousCheckOutcome::RateLimited));
+        assert!(matches!(
+            outcome,
+            HasheousCheckOutcome::RateLimited(Some(30))
+        ));
     }
 
     #[test]
@@ -3145,7 +3163,7 @@ mod tests {
     #[test]
     fn hasheous_timeout_and_rate_limited_are_distinct_states() {
         let (timeout_line, _) = hasheous_status_line(&HasheousCheckOutcome::Timeout);
-        let (rate_line, _) = hasheous_status_line(&HasheousCheckOutcome::RateLimited);
+        let (rate_line, _) = hasheous_status_line(&HasheousCheckOutcome::RateLimited(None));
         assert_ne!(timeout_line, rate_line);
     }
 

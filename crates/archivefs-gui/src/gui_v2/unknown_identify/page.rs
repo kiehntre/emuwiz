@@ -128,12 +128,17 @@ impl App {
                 }
             } else if ui
                 .add_enabled(
-                    state.consent && !planned.is_empty(),
+                    state.consent && !planned.is_empty() && state.waiting_secs().is_none(),
                     egui::Button::new(format!("Look up {} on Hasheous", planned.len())),
                 )
                 .clicked()
             {
                 start = true;
+            }
+            if let Some(seconds) = state.waiting_secs() {
+                ui.label(format!(
+                    "Hasheous asked EmuWiz to wait. You can look up again in about {seconds} seconds."
+                ));
             }
         });
         if start {

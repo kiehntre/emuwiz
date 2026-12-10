@@ -579,6 +579,8 @@ pub(super) struct Totals {
     pub cache_hits: usize,
     /// Why the batch stopped sending, when it did.
     pub stopped: Option<String>,
+    /// Hasheous's Retry-After, when it rate limited the batch and said so.
+    pub retry_after_secs: Option<u64>,
 }
 
 /// One batch, run in order on the calling thread. Calls `report` once per
@@ -728,6 +730,9 @@ impl Runner<'_> {
                     .insert(sha1.clone(), outcome.clone());
             }
             other => {
+                if let HasheousCheckOutcome::RateLimited(seconds) = other {
+                    self.totals.retry_after_secs = *seconds;
+                }
                 self.totals.stopped = Some(
                     hasheous_check::status_line(other)
                         .trim_end_matches('.')
@@ -848,6 +853,9 @@ pub(super) struct State {
     /// How many games one batch looks up; the person's choice among
     /// [`BATCH_SIZES`].
     pub batch_size: usize,
+    /// When Hasheous said to wait (Retry-After), until which time no new
+    /// batch starts.
+    wait_until: Option<Instant>,
 }
 
 impl Default for State {
@@ -869,7 +877,15 @@ impl State {
             consent: false,
             scope: Scope::Unidentified,
             batch_size: BATCH_CAP,
+            wait_until: None,
         }
+    }
+
+    /// Seconds left of a wait Hasheous asked for, so a new batch is not
+    /// started before then.
+    pub(super) fn waiting_secs(&self) -> Option<u64> {
+        let left = self.wait_until?.checked_duration_since(Instant::now())?;
+        Some(left.as_secs().max(1))
     }
 
     pub(super) fn running(&self) -> bool {
@@ -878,7 +894,7 @@ impl State {
 
     /// Starts one batch over `rows` (already capped) off the UI thread.
     pub(super) fn start(&mut self, rows: Vec<Row>, context: Option<eframe::egui::Context>) {
-        if self.running() || rows.is_empty() || !self.consent {
+        if self.running() || rows.is_empty() || !self.consent || self.waiting_secs().is_some() {
             return;
         }
         let (sender, receiver) = mpsc::channel();
@@ -925,6 +941,9 @@ impl State {
             match receiver.try_recv() {
                 Ok(Message::Item(item)) => run.results.push(*item),
                 Ok(Message::Finished(totals)) => {
+                    if let Some(seconds) = totals.retry_after_secs {
+                        self.wait_until = Some(Instant::now() + Duration::from_secs(seconds));
+                    }
                     run.totals = Some(totals);
                     run.receiver = None;
                     break;
