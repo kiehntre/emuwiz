@@ -4462,6 +4462,25 @@ impl App {
         collapsible_section(ui, "settings_history", "Play history", false, &mut |ui| {
             super::play_history_settings::show(ui, &mut self.play_history);
         });
+        if std::mem::take(&mut self.rosetta.setup_from_research) {
+            // Arrived from the Research Centre: open this section and bring it into view, and offer the way back.
+            let id = ui.make_persistent_id("settings_ai_providers");
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                false,
+            );
+            state.set_open(true);
+            state.store(ui.ctx());
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+            self.rosetta.back_to_research = true;
+        }
+        if self.rosetta.back_to_research
+            && crate::ui::page_kit::secondary_button(ui, "‹ Back to the Research Centre").clicked()
+        {
+            self.rosetta.back_to_research = false;
+            self.go(Route::Tool(super::routes::ToolPage::ResearchCentre));
+        }
         collapsible_section(
             ui,
             "settings_ai_providers",
