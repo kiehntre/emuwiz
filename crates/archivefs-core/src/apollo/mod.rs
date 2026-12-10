@@ -12,6 +12,8 @@
 //! * [`store`] - the remembered choices, with Undo.
 //! * [`fsuae`] - FS-UAE: which shaders this installation ships, and how each
 //!   style maps onto FS-UAE options.
+//! * [`mame`] - MAME: which bundled screen chains this installation has, and
+//!   the launch-only options for each style.
 //! * [`retroarch`] - RetroArch: which shader presets this installation has,
 //!   and the launch-only arguments for each style.
 //!
@@ -20,6 +22,7 @@
 //! emulator update) is skipped with a warning; it never blocks Play.
 
 pub mod fsuae;
+pub mod mame;
 pub mod pcsx2;
 pub mod presets;
 pub mod retroarch;
