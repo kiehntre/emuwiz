@@ -620,7 +620,7 @@ pub use snes9x_execution::{
 };
 pub use stella_command::{
     STELLA_SUPPORTED_PLATFORM_ID, StellaCommand, StellaCommandPlan, StellaCommandSelection,
-    StellaReadiness, build_stella_command_plan, classify_stella_readiness,
+    StellaReadiness, build_stella_command_plan, classify_stella_readiness, stella_accepts_content,
 };
 pub use stella_execution::{
     StellaLaunchPreflightError, StellaLaunchPreflightErrorKind, StellaLaunchRequest,

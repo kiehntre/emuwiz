@@ -1669,8 +1669,19 @@ impl ReadinessSources<'_> {
                     firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
                 }),
         );
-        let stella_roots =
+        let mut stella_roots =
             archivefs_core::patch_manager::StellaProfileDiscoveryRoots::from_environment();
+        // A remembered "Use this installation" choice is evidence for
+        // discovery; the native preflight still checks the same exact path.
+        if let Some(executable) = self
+            .readiness
+            .emulator_setup_overrides
+            .executable(crate::emulator_setup_overrides::OverridableEmulator::Stella)
+        {
+            stella_roots
+                .explicit_executables
+                .push(executable.to_path_buf());
+        }
         standalone_profiles.extend(
             archivefs_core::patch_manager::discover_stella_profiles(&stella_roots)
                 .profiles
