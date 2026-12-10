@@ -965,6 +965,7 @@ impl ToolPage {
             }
             Self::WhatsNew => {
                 "The features added since the last build you installed, each with a button that opens it."
+            }
             Self::UnknownGames => {
                 "List games EmuWiz cannot yet name, and optionally ask Hasheous what they are by SHA-1. Proposals only; nothing is changed."
             }
