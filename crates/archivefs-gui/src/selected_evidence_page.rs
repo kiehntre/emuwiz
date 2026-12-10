@@ -1185,13 +1185,34 @@ pub(crate) fn run_hasheous_check<
     transport: &T,
     sha1_hash: &str,
 ) -> HasheousCheckOutcome {
-    let client = HasheousClient::new(config, transport);
+    run_hasheous_check_keyed(config, transport, sha1_hash, None)
+}
+
+/// [`run_hasheous_check`] with the person's own Hasheous application key,
+/// when one is given. The key is read from its file by the caller, held only
+/// for this call, and is never part of an outcome, an error or a log line.
+pub(crate) fn run_hasheous_check_keyed<
+    T: archivefs_core::identity_source::hasheous::client::HasheousTransport,
+>(
+    config: &HasheousConfig,
+    transport: &T,
+    sha1_hash: &str,
+    key: Option<&archivefs_core::metadata_engine::keys::ProviderKey>,
+) -> HasheousCheckOutcome {
     let hash_set = HasheousHashSet {
         sha1: Some(sha1_hash.to_string()),
         ..Default::default()
     };
     let cancel: Option<&AtomicBool> = None;
-    match client.lookup(&hash_set, cancel) {
+    let looked_up = match key {
+        Some(key) => key.with_value(|value| {
+            HasheousClient::new(config, transport)
+                .with_client_api_key(Some(value))
+                .lookup(&hash_set, cancel)
+        }),
+        None => HasheousClient::new(config, transport).lookup(&hash_set, cancel),
+    };
+    match looked_up {
         Ok(HasheousLookupOutcome::Found(response)) => {
             let observations = observations_from_hash_lookup(
                 &response,
@@ -1222,8 +1243,18 @@ pub(crate) fn run_hasheous_check_live(
     sha1_hash: &str,
 ) -> HasheousCheckOutcome {
     let transport = UreqTransport::new(config.timeout);
-    run_hasheous_check(config, &transport, sha1_hash)
+    // The person's own key, if the key file exists and is safe. Anonymous
+    // otherwise: a missing key never stops a lookup.
+    let key = archivefs_core::app_dirs::config_path(HASHEOUS_KEY_FILE_NAME)
+        .ok()
+        .and_then(|path| {
+            archivefs_core::metadata_engine::keys::ProviderKey::load("Hasheous", Some(&path)).ok()
+        });
+    run_hasheous_check_keyed(config, &transport, sha1_hash, key.as_ref())
 }
+
+/// The default name of the Hasheous key file in the settings folder.
+pub(crate) const HASHEOUS_KEY_FILE_NAME: &str = "hasheous-key";
 
 // ---------------------------------------------------------------------
 // View state
