@@ -615,7 +615,24 @@ mod candidate_name_tests {
     fn a_remote_loose_disc_is_rechecked_track_by_track() {
         use crate::safe_read::TrustedRoots;
         let fx = verified_item_with("Sony - PlayStation", true, Disc::WithHashes);
-        let candidate = names(&fx, &configured("v1")).remove(0);
+        let seen: Vec<_> =
+            current_dat_identities(&fx.database, fx.archive_id, &fx.path, &configured("v1"))
+                .unwrap()
+                .iter()
+                .map(|i| {
+                    (
+                        format!("{:?}", i.file_state),
+                        i.summary
+                            .as_ref()
+                            .map(|s| (format!("{:?}", s.provenance_freshness), s.is_verified())),
+                        i.source_configured,
+                    )
+                })
+                .collect();
+        let candidate = names(&fx, &configured("v1"))
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("no candidate: {seen:?}"));
         assert_eq!(candidate.status, CandidateNameStatus::RecheckRequired);
         assert_eq!(candidate.disc_tracks.len(), 2, "sheet and track");
         let trusted = TrustedRoots::from_paths([fx.dir.path()]);
