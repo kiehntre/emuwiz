@@ -8,8 +8,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    CandidateName, CandidateStatus, NameSource, PreviewControl, RuleGame, RuleRow, apply_by_rule,
-    recheck_rule_candidate, rule_previews,
+    CandidateName, CandidateStatus, NameSource, PreviewControl, RuleGame, RuleRow,
+    apply_by_rule_in_group, recheck_rule_candidate, rule_previews,
 };
 use eframe::egui;
 
@@ -276,7 +276,14 @@ impl RuleState {
                     let previews = rule_previews(&rows, keep_title);
                     let mut done = Vec::with_capacity(previews.len());
                     let mut applied = 0;
-                    for batch in previews.chunks(chunk) {
+                    let steps = previews.len().div_ceil(chunk);
+                    let group_id = format!(
+                        "bulk-{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_nanos())
+                    );
+                    for (step, batch) in previews.chunks(chunk).enumerate() {
                         // Cancel is honoured only between whole batches,
                         // never inside a transaction.
                         if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -290,13 +297,22 @@ impl RuleState {
                         }
                         let refs: Vec<_> = batch.iter().collect();
                         let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
-                        let result = apply_by_rule(
+                        let group = (steps > 1).then(|| {
+                            archivefs_core::dat::rom_organisation::game_rename::RenameGroup {
+                                id: group_id.clone(),
+                                step: step + 1,
+                                of: steps,
+                                games: previews.len(),
+                            }
+                        });
+                        let result = apply_by_rule_in_group(
                             batch,
                             &approval,
                             &db,
                             &journal,
                             &std::sync::atomic::AtomicBool::new(false),
                             &saves,
+                            group.as_ref(),
                         );
                         applied += batch.len();
                         control

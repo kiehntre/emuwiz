@@ -559,14 +559,36 @@ pub fn apply_by_rule(
     cancel: &std::sync::atomic::AtomicBool,
     save_locations: &super::game_rename::RetroArchSaveLocations,
 ) -> Result<String, String> {
+    apply_by_rule_in_group(
+        previews,
+        approval,
+        database,
+        journal_dir,
+        cancel,
+        save_locations,
+        None,
+    )
+}
+
+/// [`apply_by_rule`] as one step of a split bulk rename.
+pub fn apply_by_rule_in_group(
+    previews: &[super::game_rename::GameRenamePreview],
+    approval: &super::game_rename::RenameApproval,
+    database: &crate::Database,
+    journal_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+    group: Option<&super::game_rename::RenameGroup>,
+) -> Result<String, String> {
     let refs: Vec<&super::game_rename::GameRenamePreview> = previews.iter().collect();
-    super::game_rename::apply_game_rename_batch(
+    super::game_rename::apply_game_rename_batch_in_group(
         &refs,
         approval,
         database,
         journal_dir,
         cancel,
         save_locations,
+        group,
     )
     .map(|outcome| outcome.transaction.transaction_id)
 }

@@ -19,6 +19,7 @@
 //!   RetroArch refuses the whole rename;
 //! - the preview lists the consequences it cannot carry out yet.
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -901,6 +902,54 @@ pub fn apply_game_rename_batch(
     cancel: &AtomicBool,
     save_locations: &RetroArchSaveLocations,
 ) -> Result<ApplyOutcome, String> {
+    apply_game_rename_batch_in_group(
+        previews,
+        approval,
+        database,
+        journal_dir,
+        cancel,
+        save_locations,
+        None,
+    )
+}
+
+/// One step of a bulk rename that was split into several transactions.
+/// Every step's journal carries it, so History can show the steps as one
+/// bulk rename and one Undo can put them all back, after a restart too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameGroup {
+    pub id: String,
+    /// 1-based position of this step.
+    pub step: usize,
+    /// Steps in all.
+    pub of: usize,
+    /// Games in the whole bulk rename.
+    pub games: usize,
+}
+
+/// Journal marker holding the [`RenameGroup`] on every entry of a step.
+pub const RENAME_GROUP_KEY: &str = "emuwiz_rename_group_v1";
+
+/// The group a journalled rename step belongs to, if any.
+pub fn rename_group_of(transaction: &RenameTransaction) -> Option<RenameGroup> {
+    transaction
+        .entries
+        .first()?
+        .unknown
+        .get(RENAME_GROUP_KEY)
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+}
+
+/// [`apply_game_rename_batch`] stamping the step's group on its journal.
+pub fn apply_game_rename_batch_in_group(
+    previews: &[&GameRenamePreview],
+    approval: &RenameApproval,
+    database: &crate::Database,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    save_locations: &RetroArchSaveLocations,
+    group: Option<&RenameGroup>,
+) -> Result<ApplyOutcome, String> {
     let Some(first) = previews.first() else {
         return Err("There is nothing to rename. Nothing was changed.".into());
     };
@@ -978,6 +1027,11 @@ pub fn apply_game_rename_batch(
             APPROVAL_SURFACE_KEY.into(),
             serde_json::Value::String(approval.surface.key().into()),
         );
+        if let Some(group) = group
+            && let Ok(value) = serde_json::to_value(group)
+        {
+            entry.unknown.insert(RENAME_GROUP_KEY.into(), value);
+        }
     }
     for preview in previews {
         if let Some(folder) = &preview.folder
@@ -1129,6 +1183,70 @@ pub fn undo_rename_by_id(
             done.rollback.result
         ))
     }
+}
+
+/// One Undo for a whole bulk rename: when `transaction_id` is a step of a
+/// group, every step still applied is undone, last step first. It stops at
+/// the first step that cannot be undone and says so; steps already undone
+/// stay undone and steps not reached are left as they were. A rename that
+/// is not part of a group is undone like [`undo_rename_by_id`].
+pub fn undo_rename_group(
+    journal_dir: &Path,
+    transaction_id: &str,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    let Some(found) = journals
+        .iter()
+        .find(|journal| journal.transaction_id == transaction_id)
+    else {
+        return Err("That rename is no longer in History. Nothing was changed.".into());
+    };
+    let Some(group) = rename_group_of(found) else {
+        return undo_rename_by_id(journal_dir, transaction_id, cancel);
+    };
+    let mut steps: Vec<(usize, String, bool)> = journals
+        .iter()
+        .filter_map(|journal| {
+            let other = rename_group_of(journal)?;
+            (other.id == group.id).then(|| {
+                let settled = journal.state
+                    == crate::dat::rename_apply::model::TransactionState::RolledBack
+                    && journal.is_fully_rolled_back();
+                (other.step, journal.transaction_id.clone(), settled)
+            })
+        })
+        .collect();
+    steps.sort_by_key(|step| std::cmp::Reverse(step.0));
+    let mut undone = 0;
+    for (step, id, settled) in &steps {
+        if *settled {
+            continue;
+        }
+        match undo_rename_by_id(journal_dir, id, cancel) {
+            Ok(_) => undone += 1,
+            Err(why) => {
+                return Err(format!(
+                    "Step {step} of {} could not be undone: {why} {undone} later step{} {} put back; the other steps were left as they were.",
+                    group.of,
+                    if undone == 1 { "" } else { "s" },
+                    if undone == 1 { "was" } else { "were" },
+                ));
+            }
+        }
+    }
+    let applied = steps.len();
+    Ok(format!(
+        "Undone: the {applied} applied step{} of this bulk rename {} back as {} {}.",
+        if applied == 1 { "" } else { "s" },
+        if applied == 1 { "is" } else { "are" },
+        if applied == 1 { "it was" } else { "they were" },
+        if group.of > applied {
+            "(the rename was stopped before the other steps)"
+        } else {
+            ""
+        }
+    ))
 }
 
 /// Rewrites each sheet of every disc set (atomically, only while it is still

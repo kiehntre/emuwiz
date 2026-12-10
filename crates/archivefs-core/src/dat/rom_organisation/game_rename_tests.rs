@@ -2558,3 +2558,207 @@ fn undo_says_when_the_old_folder_was_put_back() {
     assert!(message.contains("old folder was put back"), "{message}");
     assert!(game.exists());
 }
+
+/// Three games applied as three steps of one bulk rename (batch size 1).
+fn three_step_bulk(lib: &mut Lib) -> Vec<(String, Vec<u8>)> {
+    use super::game_rename::RenameGroup;
+    use super::name_sources::{
+        NameSource, RuleGame, apply_by_rule_in_group, preview_by_rule, rule_previews,
+    };
+    let second = add_game(lib, "two_X.nes");
+    let third = add_game(lib, "three_X.nes");
+    let before = snapshot(&lib.root.join("nes"));
+    let games: Vec<RuleGame> = [lib.game.clone(), second, third]
+        .into_iter()
+        .map(|path| RuleGame {
+            title: "t".into(),
+            path,
+            platform: "NES".into(),
+        })
+        .collect();
+    let rows = preview_by_rule(
+        &lib.db,
+        &games,
+        &NameSource::FindReplace {
+            find: "_X".into(),
+            replace: "".into(),
+            case_sensitive: true,
+        },
+        &Default::default(),
+        &Default::default(),
+        1,
+        &none(),
+        false,
+    );
+    let previews = rule_previews(&rows, false);
+    assert_eq!(previews.len(), 3);
+    for (step, batch) in previews.chunks(1).enumerate() {
+        let refs: Vec<&GameRenamePreview> = batch.iter().collect();
+        let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+        let group = RenameGroup {
+            id: "bulk-test".into(),
+            step: step + 1,
+            of: 3,
+            games: 3,
+        };
+        apply_by_rule_in_group(
+            batch,
+            &approval,
+            &lib.db,
+            &lib.journal(),
+            &no_cancel(),
+            &none(),
+            Some(&group),
+        )
+        .unwrap();
+    }
+    before
+}
+
+/// A bulk rename split into three steps is undone by ONE History Undo on any
+/// step of a reopened journal, last step first, byte for byte.
+#[test]
+fn one_history_undo_restores_every_step_of_a_bulk_rename_after_a_restart() {
+    let mut lib = Lib::new("one_X.nes", Some("nes"));
+    let before = three_step_bulk(&mut lib);
+    assert_ne!(snapshot(&lib.root.join("nes")), before);
+    // Restart: only the journal folder on disk is left. Undo from the FIRST step.
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    assert_eq!(journals.len(), 3, "one journal per step");
+    let first = journals
+        .iter()
+        .find(|j| super::game_rename::rename_group_of(j).is_some_and(|g| g.step == 1))
+        .unwrap();
+    let message =
+        super::game_rename::undo_rename_group(&lib.journal(), &first.transaction_id, &no_cancel())
+            .unwrap();
+    assert!(message.contains("3 applied steps"), "{message}");
+    assert_eq!(snapshot(&lib.root.join("nes")), before);
+}
+
+/// When one step cannot be undone the Undo stops there and says which step,
+/// the later steps are already back and the earlier ones are left alone.
+#[test]
+fn a_group_undo_stops_at_a_step_that_cannot_be_undone_and_says_so() {
+    let mut lib = Lib::new("one_X.nes", Some("nes"));
+    let _ = three_step_bulk(&mut lib);
+    let dir = lib.root.join("nes");
+    // Step 2's renamed file is changed by someone after the rename.
+    std::fs::write(dir.join("two.nes"), b"someone edited this").unwrap();
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    let last = journals
+        .iter()
+        .find(|j| super::game_rename::rename_group_of(j).is_some_and(|g| g.step == 3))
+        .unwrap();
+    let refused =
+        super::game_rename::undo_rename_group(&lib.journal(), &last.transaction_id, &no_cancel())
+            .unwrap_err();
+    assert!(
+        refused.contains("Step 2 of 3 could not be undone"),
+        "{refused}"
+    );
+    assert!(dir.join("three_X.nes").exists(), "the later step is back");
+    assert!(
+        dir.join("one.nes").exists(),
+        "the earlier step is untouched"
+    );
+    assert!(
+        dir.join("two.nes").exists(),
+        "the refused step is untouched"
+    );
+}
+
+/// A refused step is retryable: once the cause is put right a second Undo
+/// restores the rest and does not repeat the steps already undone.
+#[test]
+fn a_group_undo_retry_skips_what_was_already_undone() {
+    let mut lib = Lib::new("one_X.nes", Some("nes"));
+    let before = three_step_bulk(&mut lib);
+    let dir = lib.root.join("nes");
+    // Something now sits where step 2's game has to go back to.
+    let blocker = dir.join("two_X.nes");
+    std::fs::write(&blocker, b"in the way").unwrap();
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    let last = journals
+        .iter()
+        .find(|j| super::game_rename::rename_group_of(j).is_some_and(|g| g.step == 3))
+        .unwrap()
+        .transaction_id
+        .clone();
+    assert!(super::game_rename::undo_rename_group(&lib.journal(), &last, &no_cancel()).is_err());
+    // Put the file right, then retry from the same row (the newest step,
+    // already undone: it is skipped, not undone twice).
+    std::fs::remove_file(&blocker).unwrap();
+    let message =
+        super::game_rename::undo_rename_group(&lib.journal(), &last, &no_cancel()).unwrap();
+    assert!(message.contains("applied steps"), "{message}");
+    assert_eq!(snapshot(&dir), before);
+}
+
+/// A bulk rename cancelled after its first batch (of three) leaves that
+/// batch grouped and undoable after a restart, with one Undo.
+#[test]
+fn a_cancelled_bulk_rename_keeps_its_applied_batches_undoable_after_restart() {
+    use super::game_rename::RenameGroup;
+    use super::name_sources::{
+        NameSource, RuleGame, apply_by_rule_in_group, preview_by_rule, rule_previews,
+    };
+    let mut lib = Lib::new("one_X.nes", Some("nes"));
+    let second = add_game(&mut lib, "two_X.nes");
+    let third = add_game(&mut lib, "three_X.nes");
+    let dir = lib.root.join("nes");
+    let before = snapshot(&dir);
+    let games: Vec<RuleGame> = [lib.game.clone(), second, third]
+        .into_iter()
+        .map(|path| RuleGame {
+            title: "t".into(),
+            path,
+            platform: "NES".into(),
+        })
+        .collect();
+    let rows = preview_by_rule(
+        &lib.db,
+        &games,
+        &NameSource::FindReplace {
+            find: "_X".into(),
+            replace: "".into(),
+            case_sensitive: true,
+        },
+        &Default::default(),
+        &Default::default(),
+        1,
+        &none(),
+        false,
+    );
+    let previews = rule_previews(&rows, false);
+    // Only batch 1 of 3 ran before the cancel.
+    let refs: Vec<&GameRenamePreview> = previews[..1].iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let group = RenameGroup {
+        id: "bulk-cancelled".into(),
+        step: 1,
+        of: 3,
+        games: 3,
+    };
+    apply_by_rule_in_group(
+        &previews[..1],
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+        Some(&group),
+    )
+    .unwrap();
+    assert_ne!(snapshot(&dir), before);
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    assert_eq!(journals.len(), 1);
+    let message = super::game_rename::undo_rename_group(
+        &lib.journal(),
+        &journals[0].transaction_id,
+        &no_cancel(),
+    )
+    .unwrap();
+    assert!(message.contains("stopped before"), "{message}");
+    assert_eq!(snapshot(&dir), before);
+}
