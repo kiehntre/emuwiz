@@ -256,6 +256,11 @@ PUBLISHED_TIERS = {
     "rediscovered": "research_note",
     "unverified_lead": "lead",
     "unresolved": "lead",
+    "verified_in_retroarch": "verified",
+    "verified_in_emulator": "verified",
+    "verified_in_emulator_partly": "verified",
+    "not_reproduced": "lead",
+    "blocked": "lead",
 }
 TEXT_FORMATS = {"button_sequence", "password", "text", "menu_path", "keyboard"}
 
@@ -284,7 +289,14 @@ def from_published(path):
                          text="\n".join(lines), limitations=e.get("limitations"),
                          identity_note=e.get("identity_note"),
                          revision=e.get("source_region_or_version") if e.get("source_region_or_version") != "not stated" else "",
-                         file_name=files[0] if len(files) == 1 else ""))
+                         file_name=files[0] if len(files) == 1 else "",
+                         sha1=e.get("rom_sha1") or (e.get("launch") or {}).get("rom_sha1"),
+                         tested=(e.get("launch") or {}).get("verified_with")
+                         or ("verified in the emulator core" if tier == "verified" else ""),
+                         status=e.get("status") if tier == "verified" else None,
+                         evidence=[n for n in (e.get("evidence") or []) if isinstance(n, str)],
+                         loading=e.get("loading"), exploration=e.get("exploration"),
+                         launch=e.get("launch") if isinstance(e.get("launch"), dict) else None))
     return out
 
 

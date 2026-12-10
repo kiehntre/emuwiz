@@ -47,7 +47,14 @@ PUBLISHED = {"version": 1, "entries": [
     {"system": "Nintendo - Nintendo 64", "game": "N", "title": "Stage select", "status": "documented_not_verified",
      "activation": "At the opening.", "native": {"format": "button_sequence", "code": "Up, Down"},
      "source": {"name": "Site", "url": "https://x.example/"}, "applies_to_files": ["N (U).z64"]},
-    {"system": "Nintendo - Nintendo 64", "game": "N", "title": "Lead", "status": "unresolved"}]}
+    {"system": "Nintendo - Nintendo 64", "game": "N", "title": "Lead", "status": "unresolved"},
+    {"system": "Nintendo - Nintendo 64", "game": "Paper Mario (USA)", "title": "Paper Mario map warp: tst_01",
+     "status": "verified_in_retroarch", "rom_sha1": "3837f44cda784b466c9a2d99df70d77c322b97a0",
+     "native": {"format": "retroarch_cht", "code": "800A0000+81000001"}, "evidence": ["a.png"],
+     "loading": "retroarch", "exploration": "verified",
+     "launch": {"core": "parallel_n64_libretro", "rom_sha1": "3837f44cda784b466c9a2d99df70d77c322b97a0",
+                "verified_with": "RetroArch 1.22.2", "core_options": {"k": "v"}, "steps": [], "needs": []}},
+    {"system": "Nintendo - Nintendo 64", "game": "Armorines", "title": "x", "status": "not_reproduced"}]}
 
 
 class Convert(unittest.TestCase):
@@ -68,8 +75,8 @@ class Convert(unittest.TestCase):
     def test_every_source_is_read_with_its_tier_and_nothing_is_dropped(self):
         entries = conv.dedupe(conv.collect(self.build(), self.build() / "discoveries/export/index.json"))
         by = lambda **kw: [e for e in entries if all(e.get(k) == v for k, v in kw.items())]
-        self.assertEqual(len(by(kind="code", tier="verified")), 1)  # the .cht cheat
-        code = by(kind="code", tier="verified")[0]
+        self.assertEqual(len(by(kind="code", tier="verified", game="Test Game (USA)")), 1)  # the .cht cheat
+        code = by(kind="code", tier="verified", game="Test Game (USA)")[0]
         self.assertFalse(code["enabled_by_default"])
         self.assertEqual(code["sha1"], "a" * 40)
         self.assertTrue(by(kind="instruction", game="Test Game (USA)"))  # readable how-to
@@ -85,6 +92,13 @@ class Convert(unittest.TestCase):
         self.assertIn("Up, Down", seq["text"])  # a button sequence is readable text
         self.assertNotIn("native", seq)  # never an executable code
         self.assertEqual(seq["file_name"], "N (U).z64")
+        pm = by(game="Paper Mario (USA)")[0]
+        self.assertEqual((pm["tier"], pm["kind"], pm["sha1"]), ("verified", "code", "3837f44cda784b466c9a2d99df70d77c322b97a0"))
+        self.assertEqual((pm["loading"], pm["exploration"], pm["evidence"]), ("retroarch", "verified", ["a.png"]))
+        self.assertEqual(pm["launch"]["core"], "parallel_n64_libretro")
+        self.assertEqual(pm["tested"], "RetroArch 1.22.2")
+        self.assertFalse(pm["enabled_by_default"])
+        self.assertEqual(by(game="Armorines")[0]["tier"], "lead")
         tiers = {e["game"]: e["tier"] for e in by(kind="note")}
         self.assertEqual(tiers["Parked Game"], "lead")
         self.assertEqual(tiers["Test Game"], "research_note")
