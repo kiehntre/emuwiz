@@ -21,6 +21,8 @@ use crate::ui::page_kit::{self, Chip};
 pub(super) enum RenameAction {
     Preview,
     ChoosePlatform(String),
+    /// Every game in the library.
+    ChooseWholeLibrary,
     OpenQuickRename,
     OpenDatManagement,
     OpenAdvancedRename,
@@ -125,6 +127,11 @@ fn scope_card(
                     *action = Some(RenameAction::ChoosePlatform(page.platform_choice.clone()));
                 }
             });
+            ui.add_enabled_ui(!input.busy && !input.platforms.is_empty(), |ui| {
+                if page_kit::secondary_button(ui, "Use the whole library").clicked() {
+                    *action = Some(RenameAction::ChooseWholeLibrary);
+                }
+            });
             ui.add_enabled_ui(!input.busy && state.scope().is_some(), |ui| {
                 if page_kit::primary_button(ui, "Check names").clicked() {
                     *action = Some(RenameAction::Preview);
@@ -188,6 +195,11 @@ impl App {
             RenameAction::Preview => self.start_rule_preview(),
             RenameAction::ChoosePlatform(name) => {
                 let names: BTreeSet<String> = [name].into();
+                let scope = super::rename_scope::platform_scope(&self.library, &names);
+                self.open_rename_games(scope);
+            }
+            RenameAction::ChooseWholeLibrary => {
+                let names: BTreeSet<String> = self.library.platforms.keys().cloned().collect();
                 let scope = super::rename_scope::platform_scope(&self.library, &names);
                 self.open_rename_games(scope);
             }

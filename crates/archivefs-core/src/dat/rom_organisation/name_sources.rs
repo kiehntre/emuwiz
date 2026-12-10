@@ -57,6 +57,8 @@ pub struct CandidateName {
     pub stem: String,
     pub label: String,
     pub status: CandidateStatus,
+    /// What the audit matched, for a candidate that needs a recheck.
+    pub audited: Option<crate::dat::library_identity_summary::LibraryItemHashes>,
 }
 
 /// Whether a candidate may be applied as it is.
@@ -127,6 +129,7 @@ impl NameSource {
             stem: new,
             label: label.into(),
             status: CandidateStatus::Applicable,
+            audited: None,
         }))
     }
 }
@@ -218,38 +221,75 @@ pub fn catalogue_candidates(
     path: &Path,
     configured: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
 ) -> Vec<CandidateName> {
-    use crate::dat::current_dat_identity::current_dat_identities;
-    use crate::dat::library_identity_summary::DatProvenanceFreshness;
-    let Ok(rows) = current_dat_identities(database, archive_id, path, configured) else {
+    use crate::dat::current_dat_identity::{CandidateNameStatus, current_dat_names_for_items};
+    let Ok(mut found) =
+        current_dat_names_for_items(database, &[(archive_id, path.to_path_buf())], configured)
+    else {
         return Vec::new();
     };
     let mut out: Vec<CandidateName> = Vec::new();
-    for row in rows {
-        let fresh = row.summary.as_ref().is_some_and(|summary| {
-            summary.is_verified() && summary.provenance_freshness == DatProvenanceFreshness::Current
-        });
-        if row.file_state != crate::dat::library_identity_summary::DiscFileState::Unchanged
-            || !row.source_configured
-            || !fresh
-        {
+    for core in found.remove(&archive_id).unwrap_or_default() {
+        if check_stem(&core.name).is_err() {
             continue;
         }
-        let Some(name) = row.persisted.canonical.canonical_dat_name.clone() else {
-            continue;
+        let status = match core.status {
+            CandidateNameStatus::Applicable => CandidateStatus::Applicable,
+            CandidateNameStatus::RecheckRequired => CandidateStatus::RecheckRequired,
+            CandidateNameStatus::SuggestionOnly => CandidateStatus::SuggestionOnly,
         };
-        if check_stem(&name).is_err() {
-            continue;
-        }
         let candidate = CandidateName {
-            stem: name,
-            label: format!("catalogue {}", row.persisted.source.source_name),
-            status: CandidateStatus::Applicable,
+            stem: core.name,
+            label: format!("catalogue {}", core.source_label),
+            status,
+            audited: Some(core.audited),
         };
         if !out.contains(&candidate) {
             out.push(candidate);
         }
     }
     out
+}
+
+/// Reads the file again (on a worker) and, when it is still what the
+/// catalogue matched, returns the candidate as applicable. Otherwise says in
+/// words why it is withdrawn. Never changes anything.
+pub fn recheck_rule_candidate(
+    path: &Path,
+    candidate: &CandidateName,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<CandidateName, String> {
+    use crate::dat::current_dat_identity::{
+        CandidateName as Core, CandidateNameStatus, CandidateSource, RecheckOutcome,
+        recheck_candidate_content,
+    };
+    let audited = candidate
+        .audited
+        .clone()
+        .ok_or("This name has no saved fingerprint to recheck.")?;
+    let core = Core {
+        name: candidate.stem.clone(),
+        source_label: candidate.label.clone(),
+        status: CandidateNameStatus::RecheckRequired,
+        source: CandidateSource::Catalogue,
+        audited,
+    };
+    let parent = path.parent().ok_or("This game has no folder.")?;
+    let trusted = crate::safe_read::TrustedRoots::from_paths(vec![parent.to_path_buf()]);
+    match recheck_candidate_content(path, &core, &trusted, cancel) {
+        RecheckOutcome::Matches => Ok(CandidateName {
+            status: CandidateStatus::Applicable,
+            ..candidate.clone()
+        }),
+        RecheckOutcome::Differs(why) | RecheckOutcome::Unreadable(why) => Err(why),
+    }
+}
+
+/// Progress and cancel for a long preview: the worker counts games done and
+/// stops between games when asked.
+#[derive(Default)]
+pub struct PreviewControl {
+    pub done: std::sync::atomic::AtomicUsize,
+    pub cancel: std::sync::atomic::AtomicBool,
 }
 
 /// One game's row in a rename by rule: what it is now, what the rule would
@@ -292,9 +332,43 @@ pub fn preview_by_rule(
     save_locations: &super::game_rename::RetroArchSaveLocations,
     with_folder: bool,
 ) -> Vec<RuleRow> {
+    preview_by_rule_with_control(
+        database,
+        games,
+        source,
+        overrides,
+        catalogues,
+        generation,
+        save_locations,
+        with_folder,
+        None,
+    )
+}
+
+/// [`preview_by_rule`] with progress and cancel: there is no cap on the
+/// number of games. A cancelled preview returns the rows made so far.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_by_rule_with_control(
+    database: &crate::Database,
+    games: &[RuleGame],
+    source: &NameSource,
+    overrides: &HashMap<std::path::PathBuf, NameSource>,
+    catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    generation: u64,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+    with_folder: bool,
+    control: Option<&PreviewControl>,
+) -> Vec<RuleRow> {
+    use std::sync::atomic::Ordering;
     let mut taken: std::collections::HashSet<std::path::PathBuf> = Default::default();
     let mut rows = Vec::with_capacity(games.len());
     for (index, game) in games.iter().enumerate() {
+        if let Some(control) = control {
+            if control.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            control.done.store(index, Ordering::Relaxed);
+        }
         let current = game
             .path
             .file_name()
@@ -532,6 +606,7 @@ mod tests {
                 stem: "New (USA)".into(),
                 label: "Hasheous".into(),
                 status,
+                audited: None,
             })
         };
         assert_eq!(
@@ -552,5 +627,103 @@ mod tests {
             suggestion.contains("never applied automatically"),
             "{suggestion}"
         );
+    }
+
+    fn audited_abc(sha1: &str) -> crate::dat::library_identity_summary::LibraryItemHashes {
+        crate::dat::library_identity_summary::LibraryItemHashes {
+            size_bytes: Some(3),
+            crc32: Some("352441c2".into()),
+            md5: Some("900150983cd24fb0d6963f7d28e17f72".into()),
+            sha1: Some(sha1.into()),
+            sha256: None,
+        }
+    }
+
+    /// A catalogue name on storage that cannot prove the file unchanged is
+    /// shown but never applied; the recheck reads the file again and only a
+    /// match makes it applicable, a different file withdraws it in words.
+    #[test]
+    fn a_recheck_required_name_applies_only_after_the_file_matches_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let candidate = |sha1: &str| CandidateName {
+            stem: "Verified Name".into(),
+            label: "catalogue Redump".into(),
+            status: CandidateStatus::RecheckRequired,
+            audited: Some(audited_abc(sha1)),
+        };
+        // Not applicable before the recheck.
+        let before = NameSource::Candidate(candidate("a9993e364706816aba3e25717850c26c9cd0d89d"));
+        assert!(
+            before
+                .propose(&input(&path, 1))
+                .unwrap_err()
+                .contains("Recheck required")
+        );
+        // Still the matched file: applicable.
+        let done = recheck_rule_candidate(
+            &path,
+            &candidate("a9993e364706816aba3e25717850c26c9cd0d89d"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(done.status, CandidateStatus::Applicable);
+        assert!(
+            NameSource::Candidate(done)
+                .propose(&input(&path, 1))
+                .unwrap()
+                .is_some()
+        );
+        // A different file: withdrawn, with the reason.
+        let why = recheck_rule_candidate(
+            &path,
+            &candidate("0000000000000000000000000000000000000000"),
+            None,
+        )
+        .unwrap_err();
+        assert!(why.contains("no longer"), "{why}");
+    }
+
+    /// There is no cap on a preview, and a cancel stops it between games.
+    #[test]
+    fn a_preview_has_no_cap_and_a_cancel_stops_it_between_games() {
+        let games: Vec<RuleGame> = (0..3000)
+            .map(|n| RuleGame {
+                path: std::path::PathBuf::from(format!("/nowhere/game {n}.nes")),
+                title: format!("game {n}"),
+                platform: "NES".into(),
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Database::open_or_create(dir.path().join("l.sqlite3")).unwrap();
+        let rule = NameSource::Cleanup;
+        let all = preview_by_rule(
+            &db,
+            &games,
+            &rule,
+            &Default::default(),
+            &Default::default(),
+            1,
+            &Default::default(),
+            false,
+        );
+        assert_eq!(all.len(), 3000, "every game gets a row");
+        let control = PreviewControl::default();
+        control
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let stopped = preview_by_rule_with_control(
+            &db,
+            &games,
+            &rule,
+            &Default::default(),
+            &Default::default(),
+            1,
+            &Default::default(),
+            false,
+            Some(&control),
+        );
+        assert!(stopped.is_empty());
     }
 }

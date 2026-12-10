@@ -8,13 +8,17 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    NameSource, RuleGame, RuleRow, apply_by_rule, preview_by_rule, rule_previews,
+    CandidateName, CandidateStatus, NameSource, PreviewControl, RuleGame, RuleRow, apply_by_rule,
+    preview_by_rule_with_control, recheck_rule_candidate, rule_previews,
 };
 use eframe::egui;
 
 use super::App;
 use crate::rom_organisation_page::scope::OrganisationScope;
 use crate::ui::page_kit::{self, Chip};
+
+/// Rows drawn per page of the preview (the preview itself has no cap).
+pub(super) const PAGE_ROWS: usize = 100;
 
 /// A name picked for one game: its path and where the name comes from.
 type ChosenName = (std::path::PathBuf, NameSource);
@@ -53,6 +57,15 @@ pub(super) struct RuleState {
     pub with_folder: bool,
     /// History id of the last Apply on this page, for its one Undo.
     pub last_transaction: Option<String>,
+    /// Games taken out of this rename with their checkbox; Apply and its
+    /// approval cover only the others.
+    pub excluded: std::collections::HashSet<std::path::PathBuf>,
+    /// The page of the preview on show (rows are drawn a page at a time).
+    pub page: usize,
+    control: Option<std::sync::Arc<PreviewControl>>,
+    total: usize,
+    rechecking: Option<Receiver<(std::path::PathBuf, Result<CandidateName, String>)>>,
+    repreview: bool,
     /// When the rows on show were previewed: Apply refuses an older preview.
     pub previewed_at: Option<std::time::Instant>,
     last_paths: Vec<std::path::PathBuf>,
@@ -83,7 +96,10 @@ impl RuleState {
     }
 
     pub fn busy(&self) -> bool {
-        self.previewing.is_some() || self.applying.is_some() || self.undoing.is_some()
+        self.previewing.is_some()
+            || self.applying.is_some()
+            || self.undoing.is_some()
+            || self.rechecking.is_some()
     }
 
     fn locations(
@@ -122,6 +138,10 @@ impl RuleState {
         let source = self.source();
         let overrides = self.overrides.clone();
         let with_folder = self.with_folder;
+        let control = std::sync::Arc::new(PreviewControl::default());
+        self.control = Some(control.clone());
+        self.total = games.len();
+        self.page = 0;
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let rows = match archivefs_core::Database::open_read_only(&database) {
@@ -134,7 +154,7 @@ impl RuleState {
                             .map(|loaded| loaded.configured())
                             .unwrap_or_default()
                     };
-                    preview_by_rule(
+                    preview_by_rule_with_control(
                         &db,
                         &games,
                         &source,
@@ -143,6 +163,7 @@ impl RuleState {
                         1,
                         &saves,
                         with_folder,
+                        Some(&control),
                     )
                 }
                 Err(error) => games
@@ -181,7 +202,9 @@ impl RuleState {
             self.rows.clear();
             return;
         }
-        let rows = std::mem::take(&mut self.rows);
+        let excluded = std::mem::take(&mut self.excluded);
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.retain(|row| !excluded.contains(&row.source));
         let keep_title = self.keep_title;
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -224,12 +247,39 @@ impl RuleState {
         if let Some(receiver) = &self.previewing {
             match receiver.try_recv() {
                 Ok(rows) => {
-                    self.rows = rows;
+                    let cancelled = self
+                        .control
+                        .as_ref()
+                        .is_some_and(|c| c.cancel.load(std::sync::atomic::Ordering::Relaxed));
+                    if cancelled {
+                        self.message = Some("Preview cancelled. Nothing was changed.".into());
+                    } else {
+                        self.rows = rows;
+                    }
+                    self.control = None;
                     self.previewed_at = Some(std::time::Instant::now());
                     self.previewing = None;
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => self.previewing = None,
+            }
+        }
+        if let Some(receiver) = &self.rechecking {
+            match receiver.try_recv() {
+                Ok((path, Ok(candidate))) => {
+                    self.rechecking = None;
+                    self.overrides
+                        .insert(path, NameSource::Candidate(candidate));
+                    self.repreview = true;
+                    self.message =
+                        Some("Rechecked: the file still matches its catalogue name.".into());
+                }
+                Ok((_, Err(why))) => {
+                    self.rechecking = None;
+                    self.message = Some(format!("Recheck: {why}. The name was not applied."));
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.rechecking = None,
             }
         }
         if let Some(receiver) = &self.undoing {
@@ -297,6 +347,36 @@ impl RuleState {
         Some(renamed)
     }
 
+    /// Asks a running preview to stop between games.
+    pub fn cancel_preview(&self) {
+        if let Some(control) = &self.control {
+            control
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// (games done, games in all) while a preview runs.
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        self.control.as_ref().map(|control| {
+            (
+                control.done.load(std::sync::atomic::Ordering::Relaxed),
+                self.total,
+            )
+        })
+    }
+
+    /// Reads the file of a catalogue name that needs a recheck again, on a
+    /// worker; a match makes the name applicable and previews again.
+    pub fn start_recheck(&mut self, path: std::path::PathBuf, candidate: CandidateName) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = recheck_rule_candidate(&path, &candidate, None);
+            let _ = sender.send((path, result));
+        });
+        self.rechecking = Some(receiver);
+    }
+
     /// Starts the one Undo of the last Apply on a worker.
     pub fn start_undo(&mut self) {
         let Some(id) = self.last_transaction.clone() else {
@@ -323,7 +403,10 @@ impl RuleState {
     }
 
     pub fn ready_count(&self) -> usize {
-        self.rows.iter().filter(|row| row.preview.is_ok()).count()
+        self.rows
+            .iter()
+            .filter(|row| row.preview.is_ok() && !self.excluded.contains(&row.source))
+            .count()
     }
 }
 
@@ -446,7 +529,7 @@ pub(super) fn show_rule_card(
     let mut preview = false;
     let mut apply = false;
     let mut undo = false;
-    let mut rechoose = false;
+    let mut rechoose = std::mem::take(&mut state.repreview);
     page_kit::card_frame(ui, |ui| {
         page_kit::section_title(ui, "Choose the names");
         ui.label(
@@ -531,16 +614,55 @@ pub(super) fn show_rule_card(
         if state.busy() {
             ui.label(egui::RichText::new("Working. You can leave this page.").size(page_kit::BODY));
         }
+        if let Some((done, total)) = state.progress() {
+            ui.label(
+                egui::RichText::new(format!("Checked {done} of {total} games"))
+                    .size(page_kit::BODY),
+            );
+            if page_kit::secondary_button(ui, "Cancel the preview").clicked() {
+                state.cancel_preview();
+            }
+        }
         if !state.rows.is_empty() {
             let ready = state.ready_count();
             page_kit::status_chip(ui, &format!("Ready to rename: {ready}"), Chip::Good);
+            let pages = state.rows.len().div_ceil(PAGE_ROWS);
+            state.page = state.page.min(pages.saturating_sub(1));
+            if pages > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(state.page > 0, egui::Button::new("Previous page"))
+                        .clicked()
+                    {
+                        state.page -= 1;
+                    }
+                    ui.label(format!(
+                        "Page {} of {pages} ({} games)",
+                        state.page + 1,
+                        state.rows.len()
+                    ));
+                    if ui
+                        .add_enabled(state.page + 1 < pages, egui::Button::new("Next page"))
+                        .clicked()
+                    {
+                        state.page += 1;
+                    }
+                });
+            }
             egui::ScrollArea::vertical()
                 .id_salt("rename-rule-rows")
                 .max_height(360.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     let mut chosen: Option<ChosenName> = None;
-                    for row in &state.rows {
+                    let mut rechecked: Option<(std::path::PathBuf, CandidateName)> = None;
+                    let mut toggled: Option<(std::path::PathBuf, bool)> = None;
+                    for row in state
+                        .rows
+                        .iter()
+                        .skip(state.page * PAGE_ROWS)
+                        .take(PAGE_ROWS)
+                    {
                         ui.push_id(&row.source, |ui| {
                             ui.label(
                                 egui::RichText::new(format!("File name: {}", row.current))
@@ -556,6 +678,13 @@ pub(super) fn show_rule_card(
                                     for line in preview_details(preview, state.keep_title) {
                                         ui.label(egui::RichText::new(line).size(page_kit::SMALL));
                                     }
+                                    let mut included = !state.excluded.contains(&row.source);
+                                    if ui
+                                        .checkbox(&mut included, "Include in this rename")
+                                        .changed()
+                                    {
+                                        toggled = Some((row.source.clone(), included));
+                                    }
                                 }
                                 Err(why) => {
                                     ui.label(
@@ -565,6 +694,18 @@ pub(super) fn show_rule_card(
                                 }
                             }
                             for candidate in &row.candidates {
+                                if candidate.status == CandidateStatus::RecheckRequired {
+                                    if ui
+                                        .small_button(format!(
+                                            "Recheck \"{}\" ({})",
+                                            candidate.stem, candidate.label
+                                        ))
+                                        .clicked()
+                                    {
+                                        rechecked = Some((row.source.clone(), candidate.clone()));
+                                    }
+                                    continue;
+                                }
                                 if ui
                                     .small_button(format!(
                                         "Use \"{}\" ({})",
@@ -596,6 +737,16 @@ pub(super) fn show_rule_card(
                             });
                             ui.separator();
                         });
+                    }
+                    if let Some((path, included)) = toggled {
+                        if included {
+                            state.excluded.remove(&path);
+                        } else {
+                            state.excluded.insert(path);
+                        }
+                    }
+                    if let Some((path, candidate)) = rechecked {
+                        state.start_recheck(path, candidate);
                     }
                     if let Some((path, source)) = chosen {
                         state.overrides.insert(path, source);
@@ -947,6 +1098,7 @@ mod tests {
                 stem: "Alpha The Verified".into(),
                 label: "Verified catalogue".into(),
                 status: CandidateStatus::Applicable,
+                audited: None,
             }),
         );
         state.start_preview(games.clone());
@@ -1114,5 +1266,131 @@ mod tests {
         state.start_apply();
         wait(&mut state);
         assert!(f.root.join("nes").join("old.nes").exists());
+    }
+
+    fn synthetic_row(n: usize, candidates: Vec<CandidateName>) -> RuleRow {
+        RuleRow {
+            source: std::path::PathBuf::from(format!("/library/game {n}.nes")),
+            title: format!("game {n}"),
+            current: format!("game {n}.nes"),
+            proposed: None,
+            candidates,
+            preview: Err("Not renamed in this synthetic list.".into()),
+        }
+    }
+
+    /// 20,000 games: every one has a row (no cap), the page draws only a
+    /// bounded window, a frame stays quick, and Next page moves the window.
+    #[test]
+    fn a_preview_of_20000_games_is_drawn_a_page_at_a_time() {
+        let mut state = RuleState {
+            rows: (0..20_000).map(|n| synthetic_row(n, Vec::new())).collect(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let started = std::time::Instant::now();
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        let (output2, _) = card_frame(&ctx, &mut state, Vec::new());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "two frames took {elapsed:?}"
+        );
+        assert!(text_rect(&output, "File name: game 0.nes").is_some());
+        assert!(text_rect(&output2, "File name: game 0.nes").is_some());
+        assert!(text_rect(&output2, "File name: game 100.nes").is_none());
+        assert!(text_rect(&output2, "Page 1 of 200 (20000 games)").is_some());
+        assert_eq!(state.rows.len(), 20_000, "nothing was dropped");
+        state.page = 199;
+        let (last, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&last, "Page 200 of 200 (20000 games)").is_some());
+    }
+
+    /// A game taken out with its checkbox is not renamed, and the one
+    /// approval covers only the games that stay in.
+    #[test]
+    fn an_excluded_game_is_left_alone_by_apply() {
+        let (f, games) = fixture(&[("", "keep_X.nes"), ("", "skip_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.start_preview(games.clone());
+        wait(&mut state);
+        assert_eq!(state.ready_count(), 2);
+        state.excluded.insert(games[1].path.clone());
+        assert_eq!(state.ready_count(), 1);
+        state.start_apply();
+        wait(&mut state);
+        assert!(f.root.join("nes").join("keep.nes").exists());
+        assert!(games[1].path.exists(), "the excluded game is untouched");
+        assert!(!f.root.join("nes").join("skip.nes").exists());
+        assert_eq!(history_files(&f), 1);
+    }
+
+    /// The Include checkbox is on the page for each renamable game.
+    #[test]
+    fn each_renamable_game_has_an_include_checkbox_on_the_page() {
+        let (f, games) = fixture(&[("", "one_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.start_preview(games.clone());
+        wait(&mut state);
+        let ctx = egui::Context::default();
+        click(&ctx, &mut state, "Include in this rename");
+        assert!(state.excluded.contains(&games[0].path));
+        click(&ctx, &mut state, "Include in this rename");
+        assert!(state.excluded.is_empty());
+    }
+
+    /// A preview can be cancelled; nothing is shown and nothing changes.
+    #[test]
+    fn a_preview_can_be_cancelled_before_apply() {
+        let (f, games) = fixture(&[("", "a_X.nes"), ("", "b_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.start_preview(games.clone());
+        state.cancel_preview();
+        wait(&mut state);
+        assert!(state.rows.is_empty());
+        assert!(state.message.as_deref().unwrap().contains("cancelled"));
+        assert!(games[0].path.exists());
+    }
+
+    /// A catalogue name that needs a recheck shows a Recheck button; the
+    /// recheck runs on a worker and a match makes the name usable.
+    #[test]
+    fn the_recheck_button_reads_the_file_again_and_offers_the_name() {
+        use archivefs_core::dat::library_identity_summary::LibraryItemHashes;
+        let (f, games) = fixture(&[("", "plain.nes")]);
+        std::fs::write(&games[0].path, b"abc").unwrap();
+        let candidate = CandidateName {
+            stem: "Verified Name".into(),
+            label: "catalogue Redump".into(),
+            status: CandidateStatus::RecheckRequired,
+            audited: Some(LibraryItemHashes {
+                size_bytes: Some(3),
+                crc32: Some("352441c2".into()),
+                md5: Some("900150983cd24fb0d6963f7d28e17f72".into()),
+                sha1: Some("a9993e364706816aba3e25717850c26c9cd0d89d".into()),
+                sha256: None,
+            }),
+        };
+        let mut state = state_for(&f);
+        let mut row = synthetic_row(0, vec![candidate]);
+        row.source = games[0].path.clone();
+        state.rows = vec![row];
+        let ctx = egui::Context::default();
+        click(&ctx, &mut state, "Recheck \"Verified Name\"");
+        wait(&mut state);
+        assert!(
+            matches!(
+                state.overrides.get(&games[0].path),
+                Some(NameSource::Candidate(c)) if c.status == CandidateStatus::Applicable
+            ),
+            "{:?}",
+            state.message
+        );
     }
 }
