@@ -84,6 +84,14 @@ def models(p):
     d = _req(p, '/models', timeout=15)
     return sorted(m.get('id', '') for m in d.get('data', d.get('models', [])) if isinstance(m, dict))
 
+def address_hint(p):
+    """Plain help when a server cannot be reached: the usual addresses differ by program, and mixing them up is the common mistake."""
+    u = str(p.get('base_url', ''))
+    note = ' Ollama usually listens on http://localhost:11434/v1 and a llama.cpp server on http://127.0.0.1:8080/v1.'
+    if ':11434' in u: return ' That is the Ollama port: is Ollama running? (A llama.cpp server is on :8080 instead.)'
+    if ':8080' in u: return ' That is the usual llama.cpp port: is the server running? (Ollama is on :11434 instead.)'
+    return note
+
 def test(p):
     """Connection test. Returns (ok, text)."""
     t = time.time()
@@ -91,7 +99,7 @@ def test(p):
         ms = models(p)
         return True, f'connected in {time.time()-t:.1f}s; {len(ms)} model(s): ' + ', '.join(ms[:8])
     except urllib.error.HTTPError as e: return False, f'HTTP {e.code} {e.reason} (wrong address, or a key is needed)'
-    except Exception as e: return False, redact(f'{type(e).__name__}: {e}', p)
+    except Exception as e: return False, redact(f'{type(e).__name__}: {e}', p) + address_hint(p)
 
 def capabilities(p):
     """Checks the model can do what the investigator needs. Returns dict of name -> (ok, note); also stores tools_ok / vision."""
@@ -139,7 +147,7 @@ def ask(p, question, context):
         if e.code == 404: raise AskError('The server does not know this model or address (HTTP 404). Open AI Providers, press "Find models" and pick one that is listed.')
         raise AskError('The server answered with an error (HTTP %d %s).' % (e.code, e.reason))
     except urllib.error.URLError as e:
-        raise AskError('Could not reach the model server at %s. Is it running? (%s)' % (p.get('base_url'), redact(str(e.reason), p)[:100]))
+        raise AskError('Could not reach the model server at %s. Is it running? (%s)%s' % (p.get('base_url'), redact(str(e.reason), p)[:100], address_hint(p)))
     except (TimeoutError, OSError) as e:
         raise AskError('The model took too long to answer or the connection dropped (%s). A smaller model, or a shorter question, may help.' % redact(type(e).__name__, p))
     msg = (r.get('choices') or [{}])[0].get('message', {})

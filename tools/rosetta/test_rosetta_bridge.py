@@ -126,7 +126,9 @@ class Ask(unittest.TestCase):
         self.assertIn('Type a question', self.ask(question='  ')['ask_error'])
         self.mode = '404'; self.assertIn('does not know this model', self.ask()['ask_error'])
         self.mode = 'empty'; self.assertIn('empty answer', self.ask()['ask_error'])
-        self.assertIn('Could not reach the model server', self.ask(port=1)['ask_error'])
+        unreachable = self.ask(port=1)['ask_error']
+        self.assertIn('Could not reach the model server', unreachable)
+        self.assertIn('Ollama', unreachable)                    # the usual-address hint is always there when nothing answers
 
 
 if __name__ == '__main__': unittest.main()
